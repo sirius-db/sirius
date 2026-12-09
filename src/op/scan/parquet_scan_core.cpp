@@ -16,6 +16,7 @@
  */
 
 // sirius
+#include "cudf/column_data_buffer.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "io/bulk_read.hpp"
 #include "io/path_utils.hpp"
@@ -2281,12 +2282,12 @@ namespace {
 
 // Upload small CPU metadata arrays once; the host storage must remain alive until
 // the copy completes. This wait protects staging lifetime, not a device-value check.
-rmm::device_buffer upload_metadata(void const* data,
+column_data_buffer upload_metadata(void const* data,
                                    std::size_t bytes,
                                    ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
-  rmm::device_buffer buffer(data, bytes, stream, mr);
+  auto buffer = copy_column_data_buffer(data, bytes, stream, mr);
   stream.sync();
   return buffer;
 }
@@ -2335,7 +2336,7 @@ std::unique_ptr<cudf::column> source_dictionary(std::vector<row_group_slice cons
   return cudf::make_strings_column(
     static_cast<cudf::size_type>(sources.size()),
     std::move(offsets_column),
-    upload_metadata(chars.data(), chars.size(), stream, mr),
+    strings_data_buffer(upload_metadata(chars.data(), chars.size(), stream, mr)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
@@ -2572,7 +2573,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   cucascade::memory::memory_space const& space,
   ::cuda::stream_ref stream,
   bool like,
-  std::shared_ptr<like_multiliteral_cache const> cache,
+  std::shared_ptr<expression_query_caches const> cache,
   expression_query_policy policy,
   std::shared_ptr<visibility_bindings const> visibility,
   std::vector<required_visibility_input> visibility_owners,
@@ -2619,7 +2620,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
                                          target,
                                          task_stream,
                                          inputs.like_swar_fastpath,
-                                         inputs.like_cache,
+                                         inputs.expression_caches,
                                          inputs.expression_policy,
                                           {split.attempt, split.logical_input, split.stop}),
                 {}};
@@ -2715,7 +2716,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   inputs.mapping             = std::move(mapping);
   inputs.expression_policy   = policy;
   inputs.like_swar_fastpath  = like;
-  inputs.like_cache          = cache;
+  inputs.expression_caches   = cache;
   inputs.phase               = materialization_phase::decoded;
   inputs.validation          = (_decode_override || physical.requires_row_positions)
                                  ? validation_policy::qualified_lineage
@@ -2740,7 +2741,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
   const cucascade::memory::memory_space& mem_space,
   ::cuda::stream_ref stream,
   bool like_swar_fastpath,
-  std::shared_ptr<const like_multiliteral_cache> like_cache,
+  std::shared_ptr<const expression_query_caches> expression_caches,
   expression_query_policy policy,
   scan_execution_context execution)
 {
@@ -2999,7 +3000,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     semantic_options options;
     options.policy             = policy;
     options.like_swar_fastpath = like_swar_fastpath;
-    options.like_cache         = like_cache;
+    options.expression_caches  = expression_caches;
     options.logical_input =
       execution.logical_input ? execution.logical_input : reinterpret_cast<uintptr_t>(&info);
     options.attempt = execution.attempt;
@@ -3208,7 +3209,7 @@ std::unique_ptr<cudf::table> parquet_scan_core::post_filter_and_project(
   ::cucascade::memory::memory_space const& mem_space,
   ::cuda::stream_ref stream,
   bool like_swar_fastpath,
-  std::shared_ptr<const like_multiliteral_cache> like_cache,
+  std::shared_ptr<const expression_query_caches> expression_caches,
   std::unique_ptr<cudf::column>* survivors,
   std::span<std::size_t const> elided,
   expression_query_policy policy)
@@ -3246,7 +3247,7 @@ std::unique_ptr<cudf::table> parquet_scan_core::post_filter_and_project(
   semantic_options options;
   options.policy             = policy;
   options.like_swar_fastpath = like_swar_fastpath;
-  options.like_cache         = std::move(like_cache);
+  options.expression_caches  = std::move(expression_caches);
   options.survivors          = survivors;
   options.elided             = elided;
   options.attempt            = input.attempt;

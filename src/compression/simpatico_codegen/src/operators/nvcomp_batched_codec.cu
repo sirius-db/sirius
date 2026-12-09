@@ -53,7 +53,7 @@ __global__ void scatter_chunks_kernel(std::uint8_t const* __restrict__ src,
 
 }  // namespace
 
-std::pair<std::unique_ptr<rmm::device_buffer>, std::size_t> batched_compress_bytes(
+std::pair<std::unique_ptr<column_data_buffer>, std::size_t> batched_compress_bytes(
   batched_codec_ops const& ops,
   void const* src,
   std::size_t n_bytes,
@@ -61,7 +61,9 @@ std::pair<std::unique_ptr<rmm::device_buffer>, std::size_t> batched_compress_byt
   rmm::device_async_resource_ref mr)
 {
   cudaStream_t const s = stream.get();
-  if (n_bytes == 0) { return {std::make_unique<rmm::device_buffer>(0, stream, mr), 0}; }
+  if (n_bytes == 0) {
+    return {std::make_unique<column_data_buffer>(make_column_data_buffer(0, stream, mr)), 0};
+  }
 
   std::size_t const chunk      = ops.chunk_size;
   std::size_t const num_chunks = (n_bytes + chunk - 1) / chunk;
@@ -157,7 +159,8 @@ std::pair<std::unique_ptr<rmm::device_buffer>, std::size_t> batched_compress_byt
   }
   std::size_t const frame_size = h_dst_off[num_chunks - 1] + h_comp_bytes[num_chunks - 1];
 
-  auto frame = std::make_unique<rmm::device_buffer>(frame_size, stream, mr);
+  auto frame =
+    std::make_unique<column_data_buffer>(make_column_data_buffer(frame_size, stream, mr));
 
   // Header + sizes assembled on host, one H2D.
   std::vector<std::uint8_t> h_hdr(header, 0);
@@ -178,7 +181,7 @@ std::pair<std::unique_ptr<rmm::device_buffer>, std::size_t> batched_compress_byt
   scatter_chunks_kernel<<<static_cast<unsigned>(num_chunks), 256, 0, s>>>(
     static_cast<std::uint8_t const*>(scratch.data()),
     out_stride,
-    static_cast<std::uint8_t*>(frame->data()),
+    reinterpret_cast<std::uint8_t*>(frame->data()),
     static_cast<std::size_t const*>(d_dst_off),
     static_cast<std::size_t const*>(d_comp_bytes),
     num_chunks);

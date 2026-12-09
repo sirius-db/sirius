@@ -39,6 +39,8 @@
 #include "cuda/scan/strings/dictionary.cuh"
 #include "cuda/scan/strings/fsst.cuh"
 #include "cuda/scan/strings/uncompressed.cuh"
+#include "cuda/scan/validity_overlay.cuh"
+#include "cudf/column_data_buffer.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -70,34 +72,6 @@
 namespace sirius::cuda::scan {
 
 namespace {
-
-/// Overlays an UNCOMPRESSED validity run onto the null mask (sibling to
-/// `dispatch_validity_run` in gpu_native_decode.cu).
-void overlay_validity_run(gpu_codec_run const& run, uint8_t* d_mask, ::cuda::stream_ref stream)
-{
-  if (run.codec != duckdb::CompressionType::COMPRESSION_UNCOMPRESSED) {
-    throw std::runtime_error(
-      "gpu_decode_strings_column: viability invariant violated — "
-      "validity codec " +
-      std::to_string(static_cast<int>(run.codec)) + " not implemented");
-  }
-  for (auto const& seg : run.segments) {
-    if (seg.row_count == 0) continue;
-    if (seg.row_offset % 8 != 0) {
-      throw std::runtime_error("gpu_decode_strings_column: validity row_offset (" +
-                               std::to_string(seg.row_offset) + ") not byte-aligned");
-    }
-    auto const bytes  = ::cuda::ceil_div(seg.row_count, 8);
-    auto const offset = seg.row_offset / 8;
-    if (seg.bytes_size < bytes) {
-      throw std::runtime_error("gpu_decode_strings_column: validity segment bytes_size (" +
-                               std::to_string(seg.bytes_size) + ") < required " +
-                               std::to_string(bytes));
-    }
-    RMM_CUDA_TRY(
-      cudaMemcpyAsync(d_mask + offset, seg.d_bytes, bytes, cudaMemcpyDeviceToDevice, stream.get()));
-  }
-}
 
 /// Appends one run's prepared DICT_FSST state, rebasing its descriptors onto the merged arrays.
 void append_dict_fsst(prepared_dict_fsst& merged, prepared_dict_fsst run)
@@ -207,7 +181,8 @@ std::unique_ptr<cudf::column> decode_strings_column(
 
   // Allocate output and intermediate buffers.
   rmm::device_uvector<uint32_t> d_lengths(size_t{total_rows} + 1, stream, mr);
-  rmm::device_uvector<int32_t> d_offsets(size_t{total_rows} + 1, stream, mr);
+  auto d_offsets = make_column_data_buffer((size_t{total_rows} + 1) * sizeof(int32_t), stream, mr);
+  auto* offsets_data = reinterpret_cast<int32_t*>(d_offsets.data());
   rmm::device_buffer d_comp_offsets(prep_fsst.total_fsst_row_count * sizeof(uint32_t), stream, mr);
 
   // Per-row kernels take chunked descriptors; predecode + mark_nulls stay
@@ -315,14 +290,14 @@ std::unique_ptr<cudf::column> decode_strings_column(
   cub::DeviceScan::ExclusiveSum(nullptr,
                                 cub_bytes,
                                 d_lengths.data(),
-                                reinterpret_cast<uint32_t*>(d_offsets.data()),
+                                reinterpret_cast<uint32_t*>(offsets_data),
                                 scan_n,
                                 stream.get());
   rmm::device_buffer cub_temp_buf(cub_bytes, stream, mr);
   cub::DeviceScan::ExclusiveSum(cub_temp_buf.data(),
                                 cub_bytes,
                                 d_lengths.data(),
-                                reinterpret_cast<uint32_t*>(d_offsets.data()),
+                                reinterpret_cast<uint32_t*>(offsets_data),
                                 scan_n,
                                 stream.get());
 
@@ -339,7 +314,7 @@ std::unique_ptr<cudf::column> decode_strings_column(
     RMM_CUDA_TRY(cudaStreamSynchronize(stream.get()));
     uint32_t total_chars_u = 0;
     RMM_CUDA_TRY(cudaMemcpy(
-      &total_chars_u, d_offsets.data() + total_rows, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      &total_chars_u, offsets_data + total_rows, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (total_chars_u > static_cast<uint32_t>(INT32_MAX_SIZE)) {
       throw std::runtime_error("gpu_decode_strings_column: total_chars (" +
                                std::to_string(total_chars_u) + ") exceeds int32 max");
@@ -347,34 +322,31 @@ std::unique_ptr<cudf::column> decode_strings_column(
     alloc_chars = total_chars_u;
   }
 
-  rmm::device_buffer d_chars(alloc_chars > 0 ? alloc_chars : 1u, stream, mr);
-  auto* d_chars_p = static_cast<uint8_t*>(d_chars.data());
+  auto d_chars    = make_column_data_buffer(alloc_chars > 0 ? alloc_chars : 1u, stream, mr);
+  auto* d_chars_p = reinterpret_cast<uint8_t*>(d_chars.data());
 
   // Pass 2: gather. See DICT_WARP_COOP_MIN_LEN for the partition rationale.
   launch_uncomp_gather(d_uncomp_chunks_p,
-                       d_offsets.data(),
+                       offsets_data,
                        d_chars_p,
                        static_cast<uint32_t>(uncomp_chunks.size()),
                        stream);
   launch_dict_gather_short(d_dict_short_p,
-                           d_offsets.data(),
+                           offsets_data,
                            d_chars_p,
                            static_cast<uint32_t>(dict_chunks_short.size()),
                            stream);
-  launch_dict_gather_long(d_dict_long_p,
-                          d_offsets.data(),
-                          d_chars_p,
-                          static_cast<uint32_t>(dict_chunks_long.size()),
-                          stream);
+  launch_dict_gather_long(
+    d_dict_long_p, offsets_data, d_chars_p, static_cast<uint32_t>(dict_chunks_long.size()), stream);
   launch_fsst_gather(d_fsst_chunks_p,
-                     d_offsets.data(),
+                     offsets_data,
                      d_chars_p,
                      d_comp_offsets_p,
                      d_fsst_decs_p,
                      static_cast<uint32_t>(prep_fsst.gather_chunks.size()),
                      stream);
   launch_dict_fsst_gather(d_dict_fsst_chunks_p,
-                          d_offsets.data(),
+                          offsets_data,
                           d_chars_p,
                           d_byte_off_p,
                           d_decoded_off_p,
@@ -394,7 +366,12 @@ std::unique_ptr<cudf::column> decode_strings_column(
     null_mask = cudf::create_null_mask(
       static_cast<cudf::size_type>(total_rows), cudf::mask_state::ALL_VALID, stream, mr);
     for (auto const& run : col.validity) {
-      overlay_validity_run(run, reinterpret_cast<uint8_t*>(null_mask.data()), stream);
+      overlay_validity_run(run,
+                           static_cast<cudf::bitmask_type*>(null_mask.data()),
+                           total_rows,
+                           "gpu_decode_strings_column",
+                           stream,
+                           mr);
     }
     if (prep_dict_fsst.any_inline_nulls) {
       launch_dict_fsst_mark_nulls(d_dict_fsst_p,
@@ -411,14 +388,14 @@ std::unique_ptr<cudf::column> decode_strings_column(
   auto offsets_col = std::make_unique<cudf::column>(
     cudf::data_type{cudf::type_id::INT32},
     static_cast<cudf::size_type>(total_rows + 1u),
-    d_offsets.release(),
+    std::move(d_offsets),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
     0);
 
   RMM_CUDA_TRY(cudaPeekAtLastError());
   return cudf::make_strings_column(static_cast<cudf::size_type>(total_rows),
                                    std::move(offsets_col),
-                                   std::move(d_chars),
+                                   strings_data_buffer(std::move(d_chars)),
                                    null_count,
                                    std::move(null_mask));
 }
@@ -531,13 +508,13 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
   auto slot_to_key =
     std::move(contents.children[cudf::dictionary_column_view::indices_column_index]);
 
-  rmm::device_uvector<int32_t> d_codes(total_rows, stream, mr);
+  auto d_codes = make_column_data_buffer(size_t{total_rows} * sizeof(int32_t), stream, mr);
   rmm::device_scalar<int32_t> d_out_of_range(stream, mr);
   d_out_of_range.set_value_to_zero_async(stream);
   launch_dict_fsst_codes(static_cast<dict_fsst_desc const*>(d_chunks.data()),
                          static_cast<uint32_t>(chunks.size()),
                          slot_to_key->view().data<int32_t>(),
-                         d_codes.data(),
+                         reinterpret_cast<int32_t*>(d_codes.data()),
                          d_out_of_range.data(),
                          stream);
   if (d_out_of_range.value(stream) != 0) {
@@ -550,7 +527,12 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
     null_mask = cudf::create_null_mask(
       static_cast<cudf::size_type>(total_rows), cudf::mask_state::ALL_VALID, stream, mr);
     for (auto const& run : col.validity) {
-      overlay_validity_run(run, reinterpret_cast<uint8_t*>(null_mask.data()), stream);
+      overlay_validity_run(run,
+                           static_cast<cudf::bitmask_type*>(null_mask.data()),
+                           total_rows,
+                           "gpu_decode_strings_dictionary_column",
+                           stream,
+                           mr);
     }
     if (prep.any_inline_nulls) {
       launch_dict_fsst_mark_nulls(
@@ -563,7 +545,7 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
   }
   auto indices = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                                 static_cast<cudf::size_type>(total_rows),
-                                                d_codes.release(),
+                                                std::move(d_codes),
                                                 std::move(null_mask),
                                                 null_count);
   RMM_CUDA_TRY(cudaPeekAtLastError());

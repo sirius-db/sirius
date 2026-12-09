@@ -16,6 +16,7 @@
 
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
 
+#include "cudf/parquet_metadata_compat.hpp"
 #include "io/parquet_helpers.hpp"
 #include "op/scan/parquet_metadata.hpp"
 
@@ -234,8 +235,7 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
     cudf::io::parquet::experimental::hybrid_scan_reader reader(
       cudf::host_span<uint8_t const>(footer->data(), footer->size()),
       canonical ? default_options : options);
-    auto parsed =
-      std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata());
+    auto parsed = sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata());
     std::string arrow_schema;
     for (auto const& entry : parsed->key_value_metadata) {
       if (entry.key == "ARROW:schema") {

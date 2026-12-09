@@ -927,7 +927,7 @@ TEST_CASE("Native decode rejects metadata from an earlier checkpoint",
   REQUIRE_FALSE(split->dependencies().empty());
   REQUIRE(split->dependencies().front().checkpoint_iteration);
   // End the original window, advance storage, then deliberately present the stale split.
-  fixture.window->finish();
+  std::move(*fixture.window).finish();
   fixture.window.reset();
   exec_ok(con, "COMMIT");
   exec_ok(con, "INSERT INTO items VALUES (100)");
@@ -947,7 +947,7 @@ TEST_CASE("Native decode rejects metadata from an earlier checkpoint",
   auto const after = context->get_transparent_execution_stats();
   CHECK(after.checkpoint_revalidation_failures == before.checkpoint_revalidation_failures + 1);
   CHECK(after.certificate_mismatches == before.certificate_mismatches);
-  fixture.window->finish();
+  std::move(*fixture.window).finish();
   fixture.window.reset();
   exec_ok(con, "ROLLBACK");
 }

@@ -35,6 +35,7 @@
 //                  (identical to prefetch_hybrid_scan_benchmark's baseline)
 //   c  columnar  — columnar_parquet_parser per file, as described above
 
+#include "cudf/parquet_metadata_compat.hpp"
 #include "exec/scoped_dispatcher.hpp"
 #include "exec/semi_future.hpp"
 #include "exec/thread_pool.hpp"
@@ -669,7 +670,7 @@ int main(int argc, char** argv)
                               disc_opts);
 
     fi.row_groups = reader.all_row_groups(disc_opts);
-    fi.metadata   = reader.parquet_metadata();
+    fi.metadata   = sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
 
     // The per-column grouping.  A reader's column selection is fixed at
     // construction — passing single-column options to a reader built over all

@@ -42,10 +42,10 @@
 #include "memory/resource_ref_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
-#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
+#include "transparent/gpu_plan_validation.hpp"
 #include "transparent/physical_sirius_execution.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -592,45 +592,6 @@ void SiriusContext::throw_runtime_unavailable() const
   throw SiriusRuntimeUnavailableException(message);
 }
 
-void SiriusContext::begin_execution_window(ClientContext& context,
-                                           sirius::query_id_t query_id,
-                                           std::string_view window_label,
-                                           std::string_view pool_tag)
-{
-  if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
-  // Runs inside the held slot, after acquire and the health check.
-  // Logging around the mutations is best-effort: a logging failure must never
-  // leave the runtime half-begun (the mutations themselves are the only
-  // throwing steps that matter; a throw here is handled by the scope ctor's
-  // backstop-then-release path).
-  try {
-    log_pool_stats(pool_tag);
-    SIRIUS_LOG_INFO("QueryBegin: {}", window_label);
-  } catch (...) {  // best-effort observability
-  }
-  auto connection_state = get_sirius_connection_state(context);
-  if (connection_state) {
-    connection_state->execution_options.reset();
-    connection_state->execution_options = query_operator_options(context);
-  }
-  // Open the enqueue gate before anything can schedule. Every producer consults it, so this must
-  // precede repository/task_creator registration.
-  try {
-    query_lifecycle_.open_query(query_id);
-  } catch (sirius::exec::query_lifecycle_registry::runtime_unavailable_error const&) {
-    // Health can fail after the check above. Nothing was registered by this refusal;
-    // discard the options snapshot and preserve the normal CPU fallback path.
-    if (connection_state) connection_state->execution_options.reset();
-    throw_runtime_unavailable();
-  }
-  // Register this query's repository manager up front
-  data_repository_registry_.create_for_query(query_id);
-  // Registers this query's task_creator state. No reset of a previous query here: each query
-  // owns its own entry now, and run_mandatory_cleanup drops it by id.
-  task_creator_->register_query(query_id, telemetry_context_);
-  // GPU admission runs later, in sirius_engine::initialize_internal().
-}
-
 void SiriusContext::retire_query_work(sirius::query_id_t query_id, query_retirement_mode mode)
 {
   // Publication must settle before producers stop and queues drain. A snapshot check alone
@@ -776,209 +737,325 @@ SiriusContext::SlotGuard::SlotGuard(SiriusContext& ctx,
 }
 SiriusContext::SlotGuard::~SlotGuard() noexcept = default;
 
-void SiriusContext::StandaloneQueryScope::release() noexcept
-{
+struct SiriusContext::WindowRegistration {
+  struct ConnectionBinding {
+    ConnectionBinding(SiriusContext& runtime, ClientContext& host, sirius::query_id_t id)
+      : runtime(runtime), host(host), id(id), state(get_sirius_connection_state(host))
+    {
+    }
+
+    void attach()
+    {
+      Value mode;
+      if (host.TryGetCurrentSetting("sirius_test_internal_start_mode", mode)) {
+        auto value = mode.ToString();
+        if (value != "read_only" && value != "read_write")
+          throw InvalidInputException(
+            "sirius_test_internal_start_mode must be read_only or read_write");
+        read_only = value == "read_only";
+      }
+
+      attached = true;
+      if (state) {
+        state->execution_window_active = true;
+        state->active_window           = sirius::value_of(id);
+      }
+      {
+        std::lock_guard lock(runtime.window_completions_mutex_);
+        runtime.active_windows_.emplace(sirius::value_of(id),
+                                        active_execution_window{&host, id, read_only});
+      }
+      if (state) {
+        state->execution_options.reset();
+        state->execution_options = query_operator_options(host);
+      }
+    }
+
+    ~ConnectionBinding() noexcept
+    {
+      if (!attached) return;
+      {
+        std::lock_guard lock(runtime.window_completions_mutex_);
+        runtime.active_windows_.erase(sirius::value_of(id));
+      }
+      if (state) {
+        state->execution_window_active = false;
+        state->active_window           = 0;
+        state->execution_options.reset();
+      }
+    }
+
+    SiriusContext& runtime;
+    ClientContext& host;
+    sirius::query_id_t id;
+    shared_ptr<SiriusConnectionState> state;
+    bool read_only = true;
+    bool attached  = false;
+  };
+
+  WindowRegistration(SiriusContext& ctx,
+                     sirius::exec::query_admission::permit permit,
+                     std::function<bool()> interrupted)
+    : runtime(ctx),
+      permit(std::move(permit)),
+      id(sirius::make_query_id(static_cast<std::uint32_t>(this->permit.ticket()))),
+      completion(std::make_shared<sirius::pipeline::completion_handler>(
+        ctx.window_task_counter(), [&ctx, id = id](std::exception_ptr error) {
+          ctx.get_query_lifecycle_registry().report_failure(error, id);
+          ctx.abort_distributed_query(id, error);
+        }))
   {
-    std::lock_guard lock(ctx_.window_completions_mutex_);
-    ctx_.active_windows_.erase(sirius::value_of(window_id_));
+    completion->interrupted = std::move(interrupted);
   }
-  if (connection_state_) {
-    connection_state_->execution_window_active = false;
-    connection_state_->active_window           = 0;
-    connection_state_->execution_options.reset();
+
+  uint64_t bind_host(ClientContext& host)
+  {
+    binding.emplace(runtime, host, id);
+    if (!binding->state) return 0;
+    connection_id = binding->state->connection_id();
+    query_ordinal = binding->state->current_query_ordinal();
+    return std::exchange(binding->state->planned_distributed_query, 0);
   }
-  permit_.reset();
+
+  void configure_host(ClientContext& host)
+  {
+    Value inject;
+    inject_cleanup_failure =
+      host.TryGetCurrentSetting("sirius_test_inject_checkpoint_cleanup_failure", inject) &&
+      !inject.IsNull() && inject.GetValue<bool>();
+    completion->injections = sirius::transparent::latch_replay_injections(host);
+    if (completion->injections) runtime.record_certification_budget(false, false, 10);
+    completion->non_rollbackable_state =
+      completion->injections && completion->injections->non_rollbackable_state;
+  }
+
+  ~WindowRegistration() noexcept
+  {
+    if (auto* session = runtime.distributed()) session->forget_window(sirius::value_of(id));
+    std::lock_guard lock(runtime.window_completions_mutex_);
+    runtime.window_completions_.erase(sirius::value_of(id));
+    // The connection binding detaches before the permit releases the slot.
+  }
+
+  void log_event(const char* event, const char* outcome) const noexcept
+  {
+    sirius::log::log_noexcept([&] {
+      SIRIUS_LOG_INFO("[window] {} instance={} connection={} window={} query={} outcome={}",
+                      event,
+                      static_cast<const void*>(&runtime),
+                      connection_id,
+                      id,
+                      query_ordinal,
+                      outcome);
+    });
+  }
+
+  void format_tag(char (&tag)[192], const char* event) const noexcept
+  {
+    std::snprintf(tag,
+                  sizeof(tag),
+                  "%s instance=%p connection=%llu window=%llu query=%llu",
+                  event,
+                  static_cast<const void*>(&runtime),
+                  static_cast<unsigned long long>(connection_id),
+                  static_cast<unsigned long long>(sirius::value_of(id)),
+                  static_cast<unsigned long long>(query_ordinal));
+  }
+
+  SiriusContext& runtime;
+  sirius::exec::query_admission::permit permit;
+  sirius::query_id_t id;
+  std::shared_ptr<sirius::pipeline::completion_handler> completion;
+  std::optional<ConnectionBinding> binding;
+  uint64_t connection_id      = 0;
+  uint64_t query_ordinal      = 0;
+  char end_tag[192]           = {};
+  bool inject_cleanup_failure = false;
+};
+
+SiriusContext::AdmittedQuery SiriusContext::AdmittedQuery::acquire(
+  SiriusContext& runtime, std::function<bool()> interrupted)
+{
+  runtime.throw_if_not_initialized();
+  auto permit =
+    runtime.acquire_window_permit(sirius::exec::query_admission::access::query, interrupted);
+  return AdmittedQuery(runtime, std::move(permit), std::move(interrupted));
 }
 
-void SiriusContext::StandaloneQueryScope::log_window_event(char const* event,
-                                                           char const* outcome) const noexcept
+SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view label) &&
 {
-  try {
-    SIRIUS_LOG_INFO("[window] {} instance={} connection={} window={} query={} outcome={}",
-                    event,
-                    static_cast<const void*>(&ctx_),
-                    connection_id_,
-                    window_id_,
-                    query_ordinal_,
-                    outcome);
-  } catch (...) {  // logging is best-effort and must never retain the slot
-  }
+  return std::move(*this).open(label, nullptr);
 }
 
 SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   SiriusContext& ctx,
   ClientContext& context,
-  std::string_view window_label,
+  std::string_view label,
   sirius::exec::query_admission::access kind)
-  : ctx_(ctx), window_id_(sirius::make_query_id(0)), connection_id_(0), query_ordinal_(0)
+  : ActiveQuery(AdmittedQuery(ctx, ctx.acquire_query_lifecycle_slot(&context, kind), [&context] {
+                  return context.IsInterrupted();
+                }).open(label, &context))
 {
-  Value inject;
-  inject_cleanup_failure_ =
-    context.TryGetCurrentSetting("sirius_test_inject_checkpoint_cleanup_failure", inject) &&
-    !inject.IsNull() && inject.GetValue<bool>();
-  if (auto conn_state = get_sirius_connection_state(context)) {
-    connection_id_ = conn_state->connection_id();
-    query_ordinal_ = conn_state->current_query_ordinal();
-  }
-  bool internal_start_read_only = true;
-  Value internal_start_mode;
-  if (context.TryGetCurrentSetting("sirius_test_internal_start_mode", internal_start_mode)) {
-    auto const mode = internal_start_mode.ToString();
-    if (mode != "read_only" && mode != "read_write") {
-      throw InvalidInputException(
-        "sirius_test_internal_start_mode must be read_only or read_write");
+}
+
+SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view label,
+                                                              ClientContext* host) &&
+{
+  if (!permit_) throw std::logic_error("query admission has already been consumed");
+  auto permit = std::move(permit_);
+  struct Opening {
+    std::unique_ptr<WindowRegistration> registration;
+    bool gate_open = false;
+    std::exception_ptr failure;
+    const char* outcome = "begin_failed";
+    ~Opening() noexcept
+    {
+      if (!registration) return;  // Committed to ActiveQuery.
+      auto& window = *registration;
+      if (failure) {
+        window.runtime.query_lifecycle_.report_failure(failure, window.id);
+        if (auto* session = window.runtime.distributed())
+          session->fail_window_begin(sirius::value_of(window.id), failure);
+      }
+      if (gate_open) window.runtime.run_mandatory_cleanup_backstop(window.id, window.end_tag);
+      window.log_event("end", outcome);
     }
-    internal_start_read_only = mode == "read_only";
-  }
-  // The arrival ticket establishes FIFO priority. The member permit releases on
-  // constructor failure, including failures before the explicit begin rollback.
-  permit_     = ctx_.acquire_query_lifecycle_slot(&context, kind);
-  window_id_  = sirius::make_query_id(static_cast<std::uint32_t>(permit_.ticket()));
-  completion_ = std::make_shared<sirius::pipeline::completion_handler>(
-    ctx.window_task_counter(),
-    [registry = &ctx_.query_lifecycle_, id = window_id_, owner = &ctx_](std::exception_ptr error) {
-      registry->report_failure(error, id);
-      owner->abort_distributed_query(id, error);
-    });
-  completion_->injections = sirius::transparent::latch_replay_injections(context);
-  if (completion_->injections) ctx.record_certification_budget(false, false, 10);
-  completion_->non_rollbackable_state =
-    completion_->injections && completion_->injections->non_rollbackable_state;
-  connection_state_ = get_sirius_connection_state(context);
-  if (connection_state_) {
-    connection_state_->execution_window_active = true;
-    connection_state_->active_window           = sirius::value_of(window_id_);
-    if (auto const planned = std::exchange(connection_state_->planned_distributed_query, 0)) {
-      if (auto* session = ctx_.distributed()) {
-        session->tie(sirius::value_of(window_id_), planned);
+  } opening{
+    std::make_unique<WindowRegistration>(runtime_, std::move(permit), std::move(interrupted_)),
+    false,
+    {}};
+  auto& window       = *opening.registration;
+  auto const planned = host ? window.bind_host(*host) : 0;
+  char begin_tag[192];
+  window.format_tag(begin_tag, "QueryBegin");
+  window.format_tag(window.end_tag, "QueryEnd");
+  window.log_event("begin", "-");
+  try {
+    if (planned) {
+      if (auto* session = runtime_.distributed())
+        session->tie(sirius::value_of(window.id), planned);
+    }
+    auto check_health = [&] {
+      if (runtime_.get_runtime_health() == runtime_health::UNAVAILABLE)
+        runtime_.throw_runtime_unavailable();
+    };
+    check_health();
+    // A permit may have been held or transferred between acquisition and open.
+    if (window.completion->interrupted && window.completion->interrupted())
+      throw InterruptException();
+    if (window.binding) {
+      try {
+        window.configure_host(*host);
+        window.binding->attach();
+      } catch (...) {
+        check_health();
+        throw;
       }
     }
-  }
-  std::snprintf(begin_tag_,
-                sizeof(begin_tag_),
-                "QueryBegin instance=%p connection=%llu window=%llu query=%llu",
-                static_cast<const void*>(&ctx_),
-                static_cast<unsigned long long>(connection_id_),
-                static_cast<unsigned long long>(sirius::value_of(window_id_)),
-                static_cast<unsigned long long>(query_ordinal_));
-  std::snprintf(end_tag_,
-                sizeof(end_tag_),
-                "QueryEnd instance=%p connection=%llu window=%llu query=%llu",
-                static_cast<const void*>(&ctx_),
-                static_cast<unsigned long long>(connection_id_),
-                static_cast<unsigned long long>(sirius::value_of(window_id_)),
-                static_cast<unsigned long long>(query_ordinal_));
-
-  log_window_event("begin", "-");
-  try {
     {
-      std::lock_guard lock(ctx_.window_completions_mutex_);
-      ctx_.window_completions_.emplace(sirius::value_of(window_id_), completion_);
-      ctx_.active_windows_.emplace(
-        sirius::value_of(window_id_),
-        active_execution_window{&context, window_id_, internal_start_read_only});
+      std::lock_guard lock(runtime_.window_completions_mutex_);
+      runtime_.window_completions_.emplace(sirius::value_of(window.id), window.completion);
     }
-    ctx_.begin_execution_window(context, window_id_, window_label, begin_tag_);
-    lease_release_.state = lease_release_state::cleanup_failed;
-  } catch (SiriusRuntimeUnavailableException&) {
-    // Both the initial health check and a refused lifecycle registration precede
-    // query resource registration. Preserve the typed refusal for CPU fallback.
-    state_ = scope_state::FAILED;
-    if (auto* session = ctx_.distributed()) {
-      session->fail_window_begin(sirius::value_of(window_id_), std::current_exception());
+    sirius::log::log_noexcept([&] {
+      runtime_.log_pool_stats(begin_tag);
+      SIRIUS_LOG_INFO("QueryBegin: {}", label);
+    });
+    check_health();
+    try {
+      runtime_.query_lifecycle_.open_query(window.id);
+    } catch (sirius::exec::query_lifecycle_registry::runtime_unavailable_error const&) {
+      runtime_.throw_runtime_unavailable();
     }
-    {
-      std::lock_guard lock(ctx_.window_completions_mutex_);
-      ctx_.window_completions_.erase(sirius::value_of(window_id_));
-    }
-    lease_release_.state = lease_release_state::begin_failed;
-    log_window_event("end", "unavailable");
-    release();
-    throw;
-  } catch (std::exception& e) {
-    // Roll back this execution's registrations. Report fatal CUDA evidence before wrapping
-    // the error; ordinary setup failures do not poison another connection.
-    state_ = scope_state::FAILED;
-    {
-      std::lock_guard lock(ctx_.window_completions_mutex_);
-      ctx_.window_completions_.erase(sirius::value_of(window_id_));
-    }
-    lease_release_.state = lease_release_state::begin_failed;
-    ctx_.query_lifecycle_.report_failure(std::current_exception(), window_id_);
-    if (auto* session = ctx_.distributed()) {
-      session->fail_window_begin(sirius::value_of(window_id_), std::current_exception());
-    }
-    ctx_.run_mandatory_cleanup_backstop(window_id_, end_tag_);
-    log_window_event("end", "begin_failed");
-    release();
-    throw SiriusBeginWindowFailureException(
-      string("Sirius execution-window initialization failed: ") + e.what());
+    opening.gate_open = true;
+    runtime_.data_repository_registry_.create_for_query(window.id);
+    if (runtime_.window_repository_hook_for_testing)
+      runtime_.window_repository_hook_for_testing(window.id);
+    runtime_.task_creator_->register_query(window.id, runtime_.telemetry_context_);
+    return ActiveQuery(std::move(opening.registration));
   } catch (...) {
-    {
-      std::lock_guard lock(ctx_.window_completions_mutex_);
-      ctx_.window_completions_.erase(sirius::value_of(window_id_));
+    opening.failure = std::current_exception();
+    try {
+      throw;
+    } catch (SiriusRuntimeUnavailableException&) {
+      opening.outcome = "unavailable";
+      throw;
+    } catch (InterruptException&) {
+      opening.outcome = "interrupted";
+      throw;
+    } catch (const std::exception& e) {
+      throw SiriusBeginWindowFailureException(
+        string("Sirius execution-window initialization failed: ") + e.what());
+    } catch (...) {
+      throw SiriusBeginWindowFailureException(
+        "Sirius execution-window initialization failed: unknown exception");
     }
-    state_               = scope_state::FAILED;
-    lease_release_.state = lease_release_state::begin_failed;
-    ctx_.query_lifecycle_.report_failure(std::current_exception(), window_id_);
-    if (auto* session = ctx_.distributed()) {
-      session->fail_window_begin(sirius::value_of(window_id_), std::current_exception());
-    }
-    ctx_.run_mandatory_cleanup_backstop(window_id_, end_tag_);
-    log_window_event("end", "begin_failed");
-    release();
-    throw SiriusBeginWindowFailureException(
-      "Sirius execution-window initialization failed: "
-      "unknown exception");
   }
 }
 
-void SiriusContext::StandaloneQueryScope::finish()
+SiriusContext::ActiveQuery::ActiveQuery(std::unique_ptr<WindowRegistration> registration) noexcept
+  : registration_(std::move(registration))
 {
-  if (state_ != scope_state::ACTIVE) { return; }
-  // Release is guaranteed on EVERY path out of this function — including a
-  // logging throw — by this non-throwing releaser; nothing below can retain
-  // the slot.
-  struct slot_releaser {
-    StandaloneQueryScope& scope;
-    ~slot_releaser() noexcept { scope.release(); }
-  } releaser{*this};
+}
+SiriusContext::ActiveQuery::ActiveQuery(ActiveQuery&&) noexcept = default;
 
-  try {
-    lease_release_.keys_released =
-      ctx_.run_mandatory_cleanup(window_id_, end_tag_, inject_cleanup_failure_);
-    lease_release_.state = lease_release_state::released;
-  } catch (...) {
-    // A mandatory-cleanup failure means the shared runtime can no longer be
-    // trusted; the destructor must NOT run a second pass over half-cleaned
-    // state. Latch unavailability, drop task_creator's per-query state (the
-    // failed cleanup may have thrown before that step, and no later window
-    // will run it once the latch is set — retained buffer handles must not
-    // survive to DB teardown), release (via the releaser), and let the query
-    // error.
-    state_ = scope_state::FAILED;
-    ctx_.mark_runtime_unavailable();
-    ctx_.drop_query_runtime_state_best_effort(window_id_);
-    log_window_event("end", "cleanup_failed");
-    throw;
-  }
-  state_ = scope_state::FINISHED;
-  log_window_event("end", "ok");
+SiriusContext::WindowRegistration& SiriusContext::ActiveQuery::registration() const
+{
+  if (!registration_) throw std::logic_error("active query has already been consumed");
+  return *registration_;
 }
 
-SiriusContext::StandaloneQueryScope::~StandaloneQueryScope() noexcept
+sirius::query_id_t SiriusContext::ActiveQuery::query_id() const { return registration().id; }
+SiriusContext& SiriusContext::ActiveQuery::runtime() const { return registration().runtime; }
+void SiriusContext::ActiveQuery::report_failure(std::exception_ptr error) const
 {
-  if (state_ == scope_state::ACTIVE) {
-    // Keep the completion registered through backstop cleanup so discarded batches
-    // are attributed just as they are on an explicit finish().
-    ctx_.run_mandatory_cleanup_backstop(window_id_, end_tag_);
-    log_window_event("end", "unwind");
-    release();
-    state_ = scope_state::FAILED;
+  auto& window = registration();
+  window.completion->report_error(error);
+  // A later fatal report still affects admission after the query has a terminal winner.
+  if (!window.runtime.query_lifecycle_.runtime_failed())
+    window.runtime.query_lifecycle_.report_failure(error);
+}
+sirius::transparent::failure_cause SiriusContext::StandaloneQueryScope::failure() const
+{
+  return registration().completion->failure();
+}
+bool SiriusContext::StandaloneQueryScope::non_rollbackable_state() const
+{
+  return registration().completion->non_rollbackable_state;
+}
+std::shared_ptr<sirius::op::scan::test_injections const>
+SiriusContext::StandaloneQueryScope::injections() const
+{
+  return registration().completion->injections;
+}
+
+SiriusContext::RetiredQuery SiriusContext::ActiveQuery::finish() &&
+{
+  auto& window = registration();
+  // Consume the owner before cleanup. Even a throwing finish must detach and release exactly once.
+  auto owner = std::move(registration_);
+  std::size_t keys;
+  try {
+    keys = window.runtime.run_mandatory_cleanup(
+      window.id, window.end_tag, window.inject_cleanup_failure);
+  } catch (...) {
+    window.runtime.mark_runtime_unavailable();
+    window.runtime.drop_query_runtime_state_best_effort(window.id);
+    window.log_event("end", "cleanup_failed");
+    throw;
   }
-  if (auto* session = ctx_.distributed()) { session->forget_window(sirius::value_of(window_id_)); }
-  std::lock_guard lock(ctx_.window_completions_mutex_);
-  ctx_.window_completions_.erase(sirius::value_of(window_id_));
+  window.log_event("end", "ok");
+  return RetiredQuery(
+    keys,
+    window.completion->has_error() ? std::optional(window.completion->failure()) : std::nullopt);
+}
+
+SiriusContext::ActiveQuery::~ActiveQuery() noexcept
+{
+  if (registration_) {
+    auto& window = *registration_;
+    window.runtime.run_mandatory_cleanup_backstop(window.id, window.end_tag);
+    window.log_event("end", "unwind");
+  }
 }
 
 void SiriusContext::restore_cudf_pinned_memory_resource() noexcept
@@ -1202,7 +1279,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     }
   }
 
-  // Managers are created per execution window (begin_execution_window), not here; the registry
+  // Managers are created per execution window (AdmittedQuery::open), not here; the registry
   // starts empty and only ever holds entries for in-flight queries.
 
   // Create the downgrade executors BEFORE task_scheduler, so pointers are available for
@@ -1761,6 +1838,7 @@ SiriusContext::transparent_execution_stats SiriusContext::get_transparent_execut
     .exists_minmax_rewrites = exists_minmax_rewrite_count_.load(std::memory_order_relaxed),
     .partial_aggregate_pushdowns =
       partial_aggregate_pushdown_count_.load(std::memory_order_relaxed),
+    .equal_join_shares = equal_join_share_count_.load(std::memory_order_relaxed),
     .provider_internal_skips =
       transparent_provider_internal_skip_count_.load(std::memory_order_relaxed),
     .hidden_catalog_skips = transparent_hidden_catalog_skip_count_.load(std::memory_order_relaxed),
@@ -1984,6 +2062,11 @@ void SiriusContext::record_partial_aggregate_pushdowns(uint64_t count) noexcept
   partial_aggregate_pushdown_count_.fetch_add(count, std::memory_order_relaxed);
 }
 
+void SiriusContext::record_equal_join_shares(uint64_t count) noexcept
+{
+  equal_join_share_count_.fetch_add(count, std::memory_order_relaxed);
+}
+
 void SiriusContext::record_transparent_certificate_incomplete() noexcept
 {
   transparent_certificate_incomplete_count_.fetch_add(1, std::memory_order_relaxed);
@@ -2041,6 +2124,59 @@ bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
     throw duckdb::ExecutorException(prefix + err.RawMessage());
   }
   err.Throw(prefix);
+}
+
+enum class plan_decline_stage { replan, validation };
+
+void apply_plan_decline_policy(std::exception_ptr error,
+                               plan_decline_stage stage,
+                               sirius::transparent::plan_source_policy const& source_policy,
+                               std::string const& sql,
+                               ClientContext& context,
+                               SiriusContext& sirius_context)
+{
+  try {
+    std::rethrow_exception(error);
+  } catch (InterruptException&) {
+    // Cancellation is never a fallback candidate — propagate as-is.
+    throw;
+  } catch (SiriusRuntimeUnavailableException& e) {
+    // Keep the typed error for Sirius-owned S3 reads; replay local queries only when permitted.
+    if (source_policy.reads_sirius_owned_s3() || sirius::references_sirius_owned_s3_parquet(sql)) {
+      throw;
+    }
+    if (!duckdb_fallback_enabled(context)) { throw; }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
+    sirius_context.record_transparent_fallback();
+    SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
+                    sirius::sanitized_message(e));
+  } catch (NotImplementedException& e) {
+    auto const message = sirius::sanitized_message(e);
+    sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
+    if (!duckdb_fallback_enabled(context)) {
+      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
+    }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
+    sirius_context.record_transparent_fallback();
+    if (stage == plan_decline_stage::replan) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}", message);
+    } else if (!message.starts_with("read-view mismatch:")) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
+    }
+  } catch (std::exception& e) {
+    auto const message = sirius::sanitized_message(e);
+    sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
+    if (!duckdb_fallback_enabled(context)) {
+      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
+    }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
+    sirius_context.record_transparent_fallback();
+    if (stage == plan_decline_stage::replan) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (replan failed): {}", message);
+    } else {
+      SIRIUS_LOG_INFO("Transparent execution fallback: {}", message);
+    }
+  }
 }
 
 }  // namespace
@@ -2239,46 +2375,16 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       if (parser.statements.size() != 1) { return leave_to_duckdb(); }
       Planner planner(context);
       planner.CreatePlan(std::move(parser.statements[0]));
+      if (!planner.plan) { throw ExecutorException("replan produced no logical plan"); }
       Optimizer optimizer(*planner.binder, context);
       logical_plan = optimizer.Optimize(std::move(planner.plan));
-    } catch (InterruptException&) {
-      // Cancellation is never a fallback candidate — propagate as-is.
-      throw;
-    } catch (SiriusRuntimeUnavailableException& e) {
-      // Stable typed unavailable error: S3 keeps it as-is (no rewrite); a
-      // LOCAL query falls back to the retained CPU plan when allowed.
-      if (source_policy.reads_sirius_owned_s3() ||
-          sirius::references_sirius_owned_s3_parquet(current_query_sql)) {
-        throw;
-      }
-      if (!duckdb_fallback_enabled(context)) { throw; }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
-                      sirius::sanitized_message(e));
-      return leave_to_duckdb();
-    } catch (NotImplementedException& e) {
-      // The retained physical plan also exposes sources hidden behind views.
-      sirius::transparent::require_s3_cpu_replay(
-        source_policy, current_query_sql, sirius::sanitized_message(e));
-      if (!duckdb_fallback_enabled(context)) {
-        rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-      }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}",
-                      sirius::sanitized_message(e));
-      return leave_to_duckdb();
-    } catch (std::exception& e) {
-      sirius::transparent::require_s3_cpu_replay(
-        source_policy, current_query_sql, sirius::sanitized_message(e));
-      if (!duckdb_fallback_enabled(context)) {
-        rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-      }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (replan failed): {}",
-                      sirius::sanitized_message(e));
+    } catch (std::exception&) {
+      apply_plan_decline_policy(std::current_exception(),
+                                plan_decline_stage::replan,
+                                source_policy,
+                                current_query_sql,
+                                context,
+                                *this);
       return leave_to_duckdb();
     }
     if (!logical_plan) { return leave_to_duckdb(); }
@@ -2300,79 +2406,18 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // replanning and logical-plan copying must finish before entering this window.
     // Keep acquisition inside this try so runtime-unavailable errors use the fallback below.
     SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
-    auto physical_original_views =
-      prepared.physical_plan
-        ? sirius::op::scan::capture_bound_read_views(prepared.physical_plan->Root(), context)
-        : std::vector<sirius::op::scan::bound_read_view>{};
-    // Validate that the captured logical plan is GPU-translatable before we
-    // install a reusable transparent execution operator for prepared statements.
-    //
-    // For plans whose LogicalGet does not implement Copy (bind_data has no
-    // serializer), validation runs against `logical_plan`
-    // directly and consumes it; we then re-plan from `unbound_statement` for
-    // the actual execution path. PhysicalSiriusExecution falls back to
-    // re-planning per execute when its `logical_plan_` is null.
-    auto planner = conn_state
-                     ? std::make_unique<sirius::planner::sirius_physical_plan_generator>(
-                         context,
-                         sirius::planner::scan_contract_provenance{
-                           std::nullopt, conn_state->planning_generation()})
-                     : std::make_unique<sirius::planner::sirius_physical_plan_generator>(context);
-
-    planner->cte_reader_proofs  = cte_reader_proofs;
-    planner->copy_statement_sql = current_query_sql;
-    // Hand the validated plan over instead of discarding it, so the first execution can skip
-    // an identical rebuild. Stamp the pinned-registry epoch the plan was built against: the
-    // execution window re-checks it and rebuilds if a pin or unpin landed in between.
-    auto const validated_plan_pin_epoch = get_scan_manager().pin_registry_epoch();
-    duckdb::unique_ptr<sirius::op::sirius_physical_operator> validated_sirius_plan;
-    if (plan_is_copyable) {
-      validated_sirius_plan = planner->create_plan(std::move(validation_plan));
-    } else {
-      // Validate by consuming the freshly re-planned logical_plan; the
-      // PhysicalSiriusExecution operator re-plans from the SQL string we
-      // cached above when the one-shot validated plan has been consumed.
-      validated_sirius_plan = planner->create_plan(std::move(logical_plan));
-      logical_plan.reset();  // signal PhysicalSiriusExecution to use the SQL replan path
-    }
-    // The plan's distributed query number, if it has one: a later statement that reuses the plan
-    // (EXECUTE of a prepared statement) ties it to its own execution window.
-    auto const validated_distributed_query = conn_state ? conn_state->planned_distributed_query : 0;
-
-    duckdb::Value read_view_injection;
-    if (context.TryGetCurrentSetting("sirius_test_inject_read_view_mismatch",
-                                     read_view_injection) &&
-        !read_view_injection.IsNull()) {
-      auto const stage = read_view_injection.ToString();
-      if (stage == "finalize" || stage == "swap") {
-        planner->read_views->inject_mismatch_for_testing(stage == "swap");
-      }
-    }
-
-    auto comparison = sirius::transparent::compare_read_views(
+    // If Copy is unsupported, consume the logical plan for the first execution. Once that
+    // validated plan is consumed, PhysicalSiriusExecution re-plans from SQL.
+    auto validated = sirius::transparent::validate_gpu_plan(
+      *this,
+      context,
+      prepared,
+      std::move(plan_is_copyable ? validation_plan : logical_plan),
       candidate_source,
       logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
-    if (!comparison.equal) {
-      auto message = sirius::transparent::describe_read_view_mismatch(comparison);
-      record_transparent_read_view_mismatch();
-      SIRIUS_LOG_INFO(
-        "Transparent execution read-view comparison failed ({}): {}",
-        candidate_source == sirius::transparent::candidate_origin::copy ? "copy" : "replan",
-        message);
-      throw NotImplementedException(message);
-    }
-    sirius::transparent::share_equal_read_view_identities(
-      logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
-    planner->read_views->publish_correspondence(
-      sirius::op::scan::certificate_evidence_scope::binding_correspondence,
-      comparison.correspondence,
-      physical_original_views);
-
-    SIRIUS_LOG_INFO("Transparent execution: Sirius physical plan generated successfully");
+      cte_reader_proofs,
+      current_query_sql,
+      conn_state.get());
 
     // Stash DuckDB's CPU plan before overwriting it, wrapped in a minimal
     // PreparedStatementData. On a runtime GPU failure PhysicalSiriusExecution runs
@@ -2390,18 +2435,18 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       std::move(logical_plan),
       candidate_source,
       std::move(logical_original_views),
-      std::move(physical_original_views),
+      std::move(validated.physical_original_views),
       current_query_sql,
       prepared.types,
       prepared.names,
       std::move(cpu_fallback),
       source_policy,
       0,
-      std::move(validated_sirius_plan),
-      validated_plan_pin_epoch,
+      std::move(validated.plan),
+      validated.pin_epoch,
       context.transaction.ActiveTransaction().global_transaction_id,
       std::move(cte_reader_proofs),
-      validated_distributed_query,
+      validated.distributed_query,
       conn_state && conn_state->plan_rewritten());
     new_physical_plan->SetRoot(sirius_op);
 
@@ -2411,42 +2456,13 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     record_transparent_rebind_success();
 
     SIRIUS_LOG_INFO("Transparent execution: physical plan replaced with GPU operator");
-  } catch (InterruptException&) {
-    // Cancellation is never a fallback candidate — propagate as-is.
-    throw;
-  } catch (SiriusRuntimeUnavailableException& e) {
-    // Stable typed unavailable error: S3 keeps it as-is; LOCAL falls back to
-    // the retained CPU plan when allowed.
-    if (source_policy.reads_sirius_owned_s3() ||
-        sirius::references_sirius_owned_s3_parquet(current_query_sql)) {
-      throw;
-    }
-    if (!duckdb_fallback_enabled(context)) { throw; }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
-                    sirius::sanitized_message(e));
-  } catch (NotImplementedException& e) {
-    sirius::transparent::require_s3_cpu_replay(
-      source_policy, current_query_sql, sirius::sanitized_message(e));
-    if (!duckdb_fallback_enabled(context)) {
-      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-    }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    auto const message = sirius::sanitized_message(e);
-    if (!message.starts_with("read-view mismatch:")) {
-      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
-    }
-  } catch (std::exception& e) {
-    sirius::transparent::require_s3_cpu_replay(
-      source_policy, current_query_sql, sirius::sanitized_message(e));
-    if (!duckdb_fallback_enabled(context)) {
-      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-    }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    SIRIUS_LOG_INFO("Transparent execution fallback: {}", sirius::sanitized_message(e));
+  } catch (std::exception&) {
+    apply_plan_decline_policy(std::current_exception(),
+                              plan_decline_stage::validation,
+                              source_policy,
+                              current_query_sql,
+                              context,
+                              *this);
   }
 
   return took_over ? RebindQueryInfo::DO_NOT_REBIND : leave_to_duckdb();
@@ -2506,11 +2522,20 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
       writer = &state->pinned_update_guard();
     }
   }
+  return acquire_window_permit(
+    kind, [context] { return context && context->IsInterrupted(); }, writer);
+}
+
+sirius::exec::query_admission::permit SiriusContext::acquire_window_permit(
+  sirius::exec::query_admission::access kind,
+  const std::function<bool()>& interrupted,
+  const sirius::exec::query_admission::permit* writer)
+{
   return admission_.acquire(
     kind,
     [&] {
       if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
-      if (context && context->IsInterrupted()) throw InterruptException();
+      if (interrupted && interrupted()) throw InterruptException();
     },
     writer);
 }

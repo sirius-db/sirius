@@ -53,7 +53,7 @@ class parquet_scan_core {
     const cucascade::memory::memory_space& mem_space,
     ::cuda::stream_ref stream,
     bool like_swar_fastpath,
-    std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+    std::shared_ptr<const sirius::expression_query_caches> expression_caches,
     expression_query_policy policy                           = {},
     std::shared_ptr<visibility_bindings const> visibility    = {},
     std::vector<required_visibility_input> visibility_owners = {},
@@ -64,7 +64,7 @@ class parquet_scan_core {
     const cucascade::memory::memory_space& mem_space,
     ::cuda::stream_ref stream,
     bool like_swar_fastpath,
-    std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+    std::shared_ptr<const sirius::expression_query_caches> expression_caches,
     std::unique_ptr<cudf::column>* survivors,
     std::span<std::size_t const> elided,
     expression_query_policy policy = {});
@@ -101,7 +101,7 @@ class parquet_scan_core {
                                           cucascade::memory::memory_space const&,
                                           ::cuda::stream_ref,
                                           bool,
-                                          std::shared_ptr<like_multiliteral_cache const>,
+                                          std::shared_ptr<expression_query_caches const>,
                                           expression_query_policy,
                                           scan_execution_context);
   decode_fn _decode_override;

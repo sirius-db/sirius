@@ -108,20 +108,37 @@ set(TEST_SOURCES
     test/cpp/expression/test_ast_aggregate.cpp
     test/cpp/expression/test_ast_clone.cpp
     test/cpp/expression/test_ast_substitute.cpp
+    test/cpp/expression/test_ast_to_string.cpp
     test/cpp/expression/test_ast_from_duckdb.cpp
     test/cpp/expression/test_ast_scaffold.cpp
     test/cpp/expression/test_comparison_type_mapping.cpp
     test/cpp/expression/test_function_id.cpp
     test/cpp/expression/test_value.cpp
+    test/cpp/expression_evaluator/bench_expression_evaluator.cpp
     test/cpp/expression_evaluator/test_checked_division.cpp
     test/cpp/expression_evaluator/test_conditional_unselected_errors.cpp
     test/cpp/expression_evaluator/test_expression_evaluator.cpp
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
+    test/cpp/expression_evaluator/test_nvrtc_arithmetic.cpp
+    test/cpp/expression_evaluator/test_nvrtc_casts.cpp
+    test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
+    test/cpp/expression_evaluator/test_nvrtc_constant_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_evaluator.cpp
+    test/cpp/expression_evaluator/test_nvrtc_in_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_kernel_launches.cpp
+    test/cpp/expression_evaluator/test_nvrtc_constant_pool_cache.cpp
+    test/cpp/expression_evaluator/test_nvrtc_overflow_poison.cpp
+    test/cpp/expression_evaluator/test_nvrtc_poison_mask.cpp
+    test/cpp/expression_evaluator/test_nvrtc_predicates.cpp
+    test/cpp/expression_evaluator/test_nvrtc_strings.cpp
+    test/cpp/expression_evaluator/test_nvrtc_temporal.cpp
+    test/cpp/expression_evaluator/test_nvrtc_translation.cpp
     test/cpp/expression_evaluator/test_round_floating_point.cpp
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
+    test/cpp/helper/test_column_data_buffer.cpp
     test/cpp/helper/test_cudf_utils.cpp
     test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
@@ -139,6 +156,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_constant_or_null.cpp
     test/cpp/integration/test_gpu_execution_cross_product.cpp
     test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
+    test/cpp/integration/test_gpu_execution_string_constants.cpp
     test/cpp/integration/test_gpu_execution_cte.cpp
     test/cpp/integration/test_gpu_execution_decimal_avg.cpp
     test/cpp/integration/test_gpu_execution_decimal_sum_overflow.cpp
@@ -146,6 +164,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
     test/cpp/integration/test_gpu_execution_delim_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
+    test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
@@ -179,7 +198,12 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_integer_varchar_cast.cpp
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
     test/cpp/integration/test_gpu_execution_abs.cpp
+    test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
     test/cpp/integration/test_gpu_execution_negate.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
+    test/cpp/integration/test_gpu_execution_sql_errors.cpp
     test/cpp/integration/test_gpu_execution_round.cpp
     test/cpp/integration/test_gpu_execution_substring.cpp
     test/cpp/integration/test_gpu_execution_table_function.cpp
@@ -278,6 +302,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_cross_join_slicing.cpp
     test/cpp/operator/test_join_gather_map.cpp
     test/cpp/operator/window/test_cumulative.cpp
+    test/cpp/operator/window/test_framed.cpp
     test/cpp/operator/window/test_ranking.cpp
     test/cpp/operator/window/test_whole_partition.cpp
     test/cpp/operator/aggregate/test_average_as_double.cpp
@@ -336,6 +361,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_dense_count_join_detection.cpp
     test/cpp/planner/test_delim_aggregate_reuse.cpp
     test/cpp/planner/test_delim_cte_rewrites.cpp
+    test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
     test/cpp/planner/test_one_worker_parity.cpp
@@ -359,9 +385,11 @@ set(TEST_SOURCES
     test/cpp/planner/test_dynamic_filter_target_discovery.cpp
     test/cpp/planner/test_join_expression_key.cpp
     test/cpp/planner/test_plan_aggregate_filter.cpp
+    test/cpp/planner/test_plan_snapshot.cpp
     test/cpp/planner/test_plan_tree_shape.cpp
     test/cpp/planner/test_projection_fold.cpp
     test/cpp/planner/test_set_operation_lowering.cpp
+    test/cpp/planner/test_sort_exchange.cpp
     test/cpp/planner/test_sirius_read_parquet_scan.cpp
     test/cpp/planner/test_substrait_scan_ranges.cpp
     test/cpp/planner/test_query_id.cpp

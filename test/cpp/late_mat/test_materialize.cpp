@@ -27,6 +27,7 @@
 // repeats, and that path — dedup, materialize in table order, gather back — has
 // three places to permute the result and no way to notice from row counts.
 
+#include "cudf/column_data_buffer.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
@@ -135,7 +136,7 @@ struct fake_string_pin {
                       offsets.size() * sizeof(std::int32_t),
                       cudaMemcpyHostToDevice,
                       stream.get());
-      rmm::device_buffer chars_buf(chars.size(), stream, mr);
+      auto chars_buf = sirius::make_column_data_buffer(chars.size(), stream, mr);
       cudaMemcpyAsync(
         chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice, stream.get());
       cudaStreamSynchronize(stream.get());
@@ -143,7 +144,7 @@ struct fake_string_pin {
       batches.push_back(cudf::make_strings_column(
         static_cast<cudf::size_type>(rows),
         std::move(offsets_col),
-        std::move(chars_buf),
+        sirius::strings_data_buffer(std::move(chars_buf)),
         0,
         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)));
     }
@@ -261,14 +262,14 @@ struct spread_pin {
                       offsets.size() * sizeof(std::int32_t),
                       cudaMemcpyHostToDevice,
                       stream.get());
-      rmm::device_buffer chars_buf(chars.size(), stream, mr);
+      auto chars_buf = sirius::make_column_data_buffer(chars.size(), stream, mr);
       cudaMemcpyAsync(
         chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice, stream.get());
       cudaStreamSynchronize(stream.get());
       auto strings = cudf::make_strings_column(
         static_cast<cudf::size_type>(rows),
         std::move(offsets_col),
-        std::move(chars_buf),
+        sirius::strings_data_buffer(std::move(chars_buf)),
         0,
         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
       batches.push_back({std::move(ints), std::move(strings), space});

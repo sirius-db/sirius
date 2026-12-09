@@ -69,6 +69,49 @@ add_custom_command(
   COMMENT "Embedding CCCL JIT header bundle into ${EMBED_CCCL_HEADERS_OUT}"
   VERBATIM)
 
+# onpair_train: the OnPair dictionary trainer from the reference C++ codec
+# (gargiulofrancesco/onpair_cpp, MIT), the only host step of the GPU OnPair
+# encoder. Pinned to the commit Vortex's onpair-sys uses. Only the trainer and
+# its longest-prefix matcher are compiled, with Boost's flat map patched out.
+# vcpkg builds pass the same commit as FETCHCONTENT_SOURCE_DIR_ONPAIR_CPP_SRC.
+include(FetchContent)
+set(onpair_cpp_ref ae590713515c7bb7893e14a757b484545e5339c3)
+FetchContent_Declare(
+  onpair_cpp_src
+  URL https://github.com/gargiulofrancesco/onpair_cpp/archive/${onpair_cpp_ref}.tar.gz
+  URL_HASH
+    SHA256=175ba51d5d10f77aa67aaa872a1408a7e470fa182d7c156dc5bc135d5ba947ff
+  SOURCE_SUBDIR do-not-build)
+FetchContent_MakeAvailable(onpair_cpp_src)
+set(onpair_cpp_patched_dir "${CMAKE_CURRENT_BINARY_DIR}/onpair_cpp_patched")
+set(SRC_DIR "${onpair_cpp_src_SOURCE_DIR}")
+set(DEST_DIR "${onpair_cpp_patched_dir}")
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/onpair_std_unordered.cmake)
+unset(SRC_DIR)
+unset(DEST_DIR)
+add_library(
+  onpair_train STATIC
+  ${onpair_cpp_patched_dir}/src/onpair/encoding/training/trainer.cpp
+  ${onpair_cpp_src_SOURCE_DIR}/src/onpair/core/dictionary_view.cpp)
+set_target_properties(
+  onpair_train
+  PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_SCAN_FOR_MODULES OFF
+             CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON)
+# The patched copies come first so they shadow the originals.
+target_include_directories(
+  onpair_train PUBLIC $<BUILD_INTERFACE:${onpair_cpp_patched_dir}/include>
+                      $<BUILD_INTERFACE:${onpair_cpp_src_SOURCE_DIR}/include>)
+set_property(
+  DIRECTORY
+  APPEND
+  PROPERTY CMAKE_CONFIGURE_DEPENDS
+           "${CMAKE_CURRENT_SOURCE_DIR}/cmake/onpair_std_unordered.cmake")
+set_property(GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_SOURCE_DIR
+                             "${onpair_cpp_src_SOURCE_DIR}")
+set_property(GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_REF "${onpair_cpp_ref}")
+
 add_library(
   simpatico STATIC
   src/decode/decode_session.cpp
@@ -81,6 +124,8 @@ add_library(
   src/selection/chunk_row_set_build.cu
   src/selection/row_id_space.cu
   src/selection/chunk_row_set_convert.cu
+  src/operators/onpair_compressor.cu
+  src/operators/onpair_encoder.cu
   src/operators/alp_compressor.cu
   src/operators/alp_rd_compressor.cu
   src/operators/ans_compressor.cu
@@ -181,7 +226,7 @@ target_link_libraries(
   simpatico
   PUBLIC cudf::cudf rmm::rmm nvcomp::nvcomp ${SIMPATICO_CUDART_LIB}
          ${SIMPATICO_NVRTC_LIB} CUDA::cuda_driver
-  PRIVATE simpatico_cache_identity)
+  PRIVATE simpatico_cache_identity onpair_train)
 
 # Sirius already provides cuCascade. Standalone Simpatico keeps its CUDA-only
 # backend and does not acquire a dependency on the rest of the engine.
@@ -242,6 +287,10 @@ add_codegen_host_test(test_plan_tree)
 add_codegen_host_test(test_fused_tree_build)
 add_codegen_host_test(test_jit_kernel_cache_plain)
 add_codegen_host_test(test_jit_kernel_cache)
+add_codegen_host_test(test_jit_kernel_cache_single_flight)
+target_link_options(
+  test_jit_kernel_cache_single_flight PRIVATE "-Wl,--wrap=nvrtcCompileProgram"
+  "-Wl,--wrap=cuLibraryLoadData")
 add_codegen_host_test(test_fused_operator_sweep)
 add_codegen_host_test(test_operator_sweep)
 add_codegen_host_test(test_representation_contract)
@@ -283,6 +332,8 @@ add_test(NAME plan_tree COMMAND test_plan_tree)
 add_test(NAME fused_tree_build COMMAND test_fused_tree_build)
 add_test(NAME jit_kernel_cache_plain COMMAND test_jit_kernel_cache_plain)
 add_test(NAME jit_kernel_cache COMMAND test_jit_kernel_cache)
+add_test(NAME jit_kernel_cache_single_flight
+         COMMAND test_jit_kernel_cache_single_flight)
 add_test(NAME fused_operator_sweep COMMAND test_fused_operator_sweep)
 add_test(NAME operator_sweep COMMAND test_operator_sweep)
 add_test(NAME representation_contract COMMAND test_representation_contract)

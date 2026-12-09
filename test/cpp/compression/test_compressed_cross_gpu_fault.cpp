@@ -26,6 +26,7 @@
 #include "compression/compressed_representation.hpp"
 #include "compression/device_compressed_blob.hpp"
 #include "cuda/device_health.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "utils/cuda_status_fault.hpp"
@@ -117,8 +118,8 @@ owned_chunk make_compressed_chunk(cucascade::memory::memory_space& space, bool w
   ::cuda::stream_ref const stream_ref{stream.value()};
   std::vector<std::int64_t> values(kNumRows);
   std::iota(values.begin(), values.end(), std::int64_t{1000});
-  rmm::device_buffer data(
-    values.data(), values.size() * sizeof(std::int64_t), stream, space.get_default_allocator());
+  auto data = sirius::copy_column_data_buffer(
+    values.data(), values.size() * sizeof(std::int64_t), stream_ref, space.get_default_allocator());
   cudf::column column(
     cudf::data_type{cudf::type_id::INT64},
     kNumRows,

@@ -1,47 +1,36 @@
 set_target_properties(sirius_objects PROPERTIES POSITION_INDEPENDENT_CODE ON
                                                 CXX_VISIBILITY_PRESET hidden)
-# Only the sources that read SIRIUS_DISTRIBUTION_DEFAULTS get the definition, so
-# a change of the option compiles two files and not all of Sirius.
-set(_sirius_release_sources ${PROJECT_SOURCE_DIR}/src/config.cpp
-                            ${PROJECT_SOURCE_DIR}/src/sirius_config.cpp)
-# A source outside that list would read the option as off in a released
-# extension: refuse it.
-file(
-  GLOB_RECURSE
-  _sirius_sources
-  ${PROJECT_SOURCE_DIR}/src/*.cpp
-  ${PROJECT_SOURCE_DIR}/src/*.hpp
-  ${PROJECT_SOURCE_DIR}/src/*.cu
-  ${PROJECT_SOURCE_DIR}/src/*.cuh
-  ${PROJECT_SOURCE_DIR}/src/*.h
-  ${PROJECT_SOURCE_DIR}/include/*.h
-  ${PROJECT_SOURCE_DIR}/include/*.hpp)
-foreach(_source IN LISTS _sirius_sources)
-  # EXISTS skips a dangling link, such as an editor's lock file.
-  if(EXISTS ${_source} AND NOT _source IN_LIST _sirius_release_sources)
-    file(
-      STRINGS ${_source} _reads
-      LIMIT_COUNT 1
-      REGEX "^[ \t]*#[ \t]*(if|elif).*SIRIUS_DISTRIBUTION_DEFAULTS")
-    if(_reads)
-      message(
-        FATAL_ERROR
-          "${_source} reads SIRIUS_DISTRIBUTION_DEFAULTS, which only the sources in "
-          "_sirius_release_sources (cmake/sirius-targets.cmake) get")
-    endif()
-  endif()
-endforeach()
+# Only the sources that include this header recompile when the option changes.
 if(SIRIUS_DISTRIBUTION_DEFAULTS)
-  set_source_files_properties(
-    ${_sirius_release_sources} TARGET_DIRECTORY sirius_objects
-    PROPERTIES COMPILE_DEFINITIONS SIRIUS_DISTRIBUTION_DEFAULTS)
+  set(SIRIUS_DISTRIBUTION_DEFAULTS_VALUE true)
+else()
+  set(SIRIUS_DISTRIBUTION_DEFAULTS_VALUE false)
 endif()
+file(
+  CONFIGURE
+  OUTPUT
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/distribution_defaults.hpp"
+  CONTENT
+  [=[
+#pragma once
+
+namespace sirius {
+
+/// Whether this is a released extension build (SIRIUS_DISTRIBUTION_DEFAULTS).
+inline constexpr bool distribution_defaults = @SIRIUS_DISTRIBUTION_DEFAULTS_VALUE@;
+
+}  // namespace sirius
+]=]
+  @ONLY)
+target_include_directories(sirius_objects
+                           PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(SIRIUS_DEVELOPER_MODE)
   target_compile_definitions(sirius_objects PRIVATE SIRIUS_DEVELOPER_MODE)
 endif()
 
 set(SIRIUS_PLAN_BUILDER_LIBRARIES absl::strings utf8proc::utf8proc)
-add_library(sirius_plan_builder OBJECT src/c_api/plan.cpp src/c_api/error.cpp)
+add_library(sirius_plan_builder OBJECT src/c_api/plan.cpp src/c_api/error.cpp
+                                       src/c_api/version.cpp)
 set_target_properties(
   sirius_plan_builder
   PROPERTIES POSITION_INDEPENDENT_CODE ON
@@ -57,10 +46,15 @@ set_target_properties(sirius_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(sirius_shared SHARED src/sirius_library_anchor.cpp
                                  $<TARGET_OBJECTS:sirius_objects>)
-# Link the isolated implementations into both Sirius libraries.
+# Shared builds export the entire plan API. Static consumers extract its objects
+# after the embedded Rust archive has introduced its plan-builder references.
+target_sources(sirius_shared PRIVATE $<TARGET_OBJECTS:sirius_plan_builder>)
+add_library(sirius_plan_native STATIC EXCLUDE_FROM_ALL
+            $<TARGET_OBJECTS:sirius_plan_builder>)
+target_link_libraries(sirius_plan_native
+                      PRIVATE ${SIRIUS_PLAN_BUILDER_LIBRARIES})
 foreach(_target sirius_core sirius_shared)
-  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>
-                                    $<TARGET_OBJECTS:sirius_plan_builder>)
+  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>)
 endforeach()
 
 if(VCPKG_BUILD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -224,7 +218,8 @@ target_link_libraries(sirius_core
 # WHOLE_ARCHIVE item instead; DuckDB and every other final consumer then retain
 # the static NVTX pointer shim as well.
 target_link_libraries(
-  sirius_core PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sirius_engine-static>")
+  sirius_core PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sirius_engine-static>"
+                      sirius_plan_native)
 
 # A statically embedded Sirius cannot give NVTX a DSO path. Its private dlopen
 # interposer maps one sentinel path to the running executable instead. Carry

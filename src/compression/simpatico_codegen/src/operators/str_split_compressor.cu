@@ -34,13 +34,13 @@ std::unique_ptr<cudf::column> str_split_compressed_representation::decompress(
 
   auto const chars_bytes = static_cast<std::size_t>(chars->size()) *
                            static_cast<std::size_t>(cudf::size_of(chars->type()));
-  rmm::device_buffer chars_buf(chars->view().head<void>(), chars_bytes, stream, mr);
+  auto chars_buf = copy_column_data_buffer(chars->view().head<void>(), chars_bytes, stream, mr);
 
   auto offsets_copy = std::make_unique<cudf::column>(*offsets, stream, mr);
   return cudf::make_strings_column(
     num_rows,
     std::move(offsets_copy),
-    std::move(chars_buf),
+    strings_data_buffer(std::move(chars_buf)),
     /*null_count=*/0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }

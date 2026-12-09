@@ -137,6 +137,10 @@ constexpr bool DEFAULT_ENABLE_DENSE_COUNT_JOIN = true;
 
 constexpr bool DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE = true;
 
+/// Compute two equal inner-join regions under one operator once, as a materialized CTE read in
+/// both places (TPC-H q11).
+constexpr bool DEFAULT_ENABLE_EQUAL_JOIN_SHARING = true;
+
 /// Merge sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same
 /// table into one scan and a per-key MIN/MAX aggregate.
 constexpr bool DEFAULT_ENABLE_EXISTS_MINMAX_REWRITE = true;
@@ -201,10 +205,13 @@ struct operator_params {
   bool like_swar_fastpath                           = false;
   expression_evaluator_strategy expression_strategy = expression_query_policy{}.strategy;
   bool enable_regex_jit                             = expression_query_policy{}.regex_jit;
+  bool nvrtc_jit_fuse_multiply_add = expression_query_policy{}.nvrtc_jit_fuse_multiply_add;
 
   [[nodiscard]] expression_query_policy expression_policy() const noexcept
   {
-    return {expression_strategy, enable_regex_jit};
+    return {.strategy                    = expression_strategy,
+            .regex_jit                   = enable_regex_jit,
+            .nvrtc_jit_fuse_multiply_add = nvrtc_jit_fuse_multiply_add};
   }
 
   /// Target batch size (bytes) for DuckDB scan tasks.
@@ -412,6 +419,10 @@ struct operator_params {
   /// same. See `reuse_delim_rows_for_subquery_aggregates`.
   bool enable_delim_aggregate_reuse = config::DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE;
 
+  /// Compute two inner-join regions that hold the same rows under one operator once, as a
+  /// materialized CTE read in both places. See `share_equal_joins`.
+  bool enable_equal_join_sharing = config::DEFAULT_ENABLE_EQUAL_JOIN_SHARING;
+
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
   /// same table into one scan and `MIN(t.x), MAX(t.x) GROUP BY k`. See
   /// `rewrite_correlated_inequality_exists`.
@@ -439,16 +450,21 @@ struct operator_params {
   /// Share of GPU tier capacity for the histogram when the budget above is 0.
   double dense_count_join_memory_fraction = config::DEFAULT_DENSE_COUNT_JOIN_MEMORY_FRACTION;
 
-  /// Admission-time GPU allocation: target bytes of projected scan input per GPU.
+  /// Admission-time GPU allocation: target bytes of projected input per GPU.
   /// At query start, the engine estimates the bytes the query's scans decode from each scan's
   /// row count (the larger of the planner's estimate and the table's unfiltered count) × the
-  /// width of the columns it reads (output and filter-only), then assigns
-  /// ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to [1, active_gpu_count].
+  /// width of the columns it reads (output and filter-only), plus the bytes each streaming
+  /// source holds (its declared rows × the width of its columns while it is still open), then
+  /// assigns ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to
+  /// [1, active_gpu_count].
   /// 0 disables dynamic estimation and falls back to topology.gpus_per_query.
   uint64_t admission_bytes_per_gpu = 0;
 
-  /// Bytes assumed per variable-width column (VARCHAR, LIST, etc.) when computing
-  /// per-row byte estimates for admission. Only used when admission_bytes_per_gpu > 0.
+  /// Bytes assumed per variable-width column (VARCHAR, LIST, STRUCT) when computing per-row
+  /// byte estimates; a fixed-size ARRAY is sized from its element type and length instead.
+  /// Admission reads it only when admission_bytes_per_gpu > 0. The planner reads it for every
+  /// RIGHT SEMI / RIGHT ANTI join, to size the join's kept side against
+  /// max_build_probe_resident_bytes.
   uint64_t avg_variable_column_bytes = 32;
 
   /// Most uncached footers the footer-statistics pass reads for one scan, remote and local files
