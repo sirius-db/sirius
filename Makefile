@@ -94,7 +94,7 @@ clang-tsan: $(BUILD_DIR)/clang-tsan/build.ninja
 
 # The C++ unit tests run through scripts/run_unit_tests.py, as in CI. Pass options through
 # UNITTEST_ARGS, e.g. `make test UNITTEST_ARGS="--steps shards -- --order rand"`. `make test` then
-# runs the GPU SQL tests (scripts/run_sql_tests.py), but not when UNITTEST_ARGS selects C++ tests.
+# runs the GPU SQL tests (scripts/run_sql_tests.py), but not when UNITTEST_ARGS is set.
 RUN_UNIT_TESTS = python3 scripts/run_unit_tests.py
 
 test: test_release
