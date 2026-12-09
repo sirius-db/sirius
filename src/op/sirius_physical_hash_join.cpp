@@ -27,7 +27,6 @@
 #include "cudf/null_mask.hpp"
 #include "cudf/reduction/distinct_count.hpp"
 #include "cudf/stream_compaction.hpp"
-#include "cudf/strings/strings_column_view.hpp"
 #include "cudf/table/table_view.hpp"
 #include "cudf/transform.hpp"
 #include "cudf/types.hpp"
@@ -45,6 +44,7 @@
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/join/gather_map.hpp"
 #include "op/join/kept_build_marks.hpp"
+#include "op/join/output_slices.hpp"
 #include "op/key_preparation.hpp"
 #include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
@@ -1561,38 +1561,6 @@ static cudf::column_view as_gather_map(rmm::device_uvector<cudf::size_type> cons
   return join::as_gather_map(indices, "HASH_JOIN");
 }
 
-// Bytes of the rows of @p col, with every child and string character.
-static std::size_t column_view_bytes(cudf::column_view const& col, ::cuda::stream_ref stream)
-{
-  std::size_t bytes = col.nullable() ? cudf::bitmask_allocation_size_bytes(col.size()) : 0;
-  if (cudf::is_fixed_width(col.type())) {
-    return bytes + static_cast<std::size_t>(col.size()) * cudf::size_of(col.type());
-  }
-  if (col.type().id() == cudf::type_id::STRING) {
-    cudf::strings_column_view const strings(col);
-    bytes += static_cast<std::size_t>(col.size() + 1) * cudf::size_of(strings.offsets().type());
-    return col.size() > 0 ? bytes + static_cast<std::size_t>(strings.chars_size(stream)) : bytes;
-  }
-  for (auto child = col.child_begin(); child != col.child_end(); ++child) {
-    bytes += column_view_bytes(*child, stream);
-  }
-  return bytes;
-}
-
-// Estimated bytes of gathering @p num_rows rows of @p table, at its average row size.
-static std::size_t gathered_bytes(cudf::table_view const& table,
-                                  std::size_t num_rows,
-                                  ::cuda::stream_ref stream)
-{
-  if (table.num_rows() == 0 || num_rows == 0) { return 0; }
-  std::size_t table_bytes = 0;
-  for (auto const& col : table) {
-    table_bytes += column_view_bytes(col, stream);
-  }
-  return memory::saturating_mul(table_bytes / static_cast<std::size_t>(table.num_rows()) + 1,
-                                num_rows);
-}
-
 static void gather_join_output_slice(duckdb::JoinType join_type,
                                      const cudf::table_view& left_cols_to_gather,
                                      const cudf::table_view& right_cols_to_gather,
@@ -1604,8 +1572,9 @@ static void gather_join_output_slice(duckdb::JoinType join_type,
                                      std::vector<std::shared_ptr<::cucascade::data_batch>>& out);
 
 // Core of gather_join_output over cuDF gather maps; a null map means that side is not gathered.
-// An output estimated above @p max_batch_bytes is gathered as consecutive row slices of the maps,
-// one batch each, so no batch grows past what a downstream task can hold or spill.
+// An output above @p max_batch_bytes is gathered as consecutive row slices of the maps, one batch
+// each, so no batch grows past what a downstream task can hold or spill. Slices are sized by the
+// bytes of the rows each output row gathers (join::plan_output_slices).
 static std::unique_ptr<operator_data> gather_join_output_from_maps(
   duckdb::JoinType join_type,
   const cudf::table_view& left_full,
@@ -1627,24 +1596,23 @@ static std::unique_ptr<operator_data> gather_join_output_from_maps(
   auto const* const any_map         = collect_left ? left_map : right_map;
   auto const num_rows = any_map ? static_cast<std::size_t>(any_map->size()) : std::size_t{0};
 
-  std::size_t num_slices = 1;
+  std::vector<cudf::size_type> slice_ends;
   if (max_batch_bytes > 0 && num_rows > 1) {
-    std::size_t const output_bytes =
-      memory::saturating_add(collect_left ? gathered_bytes(left_cols, num_rows, stream) : 0,
-                             collect_right ? gathered_bytes(right_cols, num_rows, stream) : 0);
-    num_slices = std::clamp<std::size_t>(
-      output_bytes / max_batch_bytes + (output_bytes % max_batch_bytes != 0 ? 1 : 0), 1, num_rows);
-    if (num_slices > 1) {
-      SIRIUS_LOG_DEBUG("HASH_JOIN: gathering {} output rows (~{} bytes) as {} batches",
-                       num_rows,
-                       output_bytes,
-                       num_slices);
+    slice_ends = join::plan_output_slices(left_cols,
+                                          collect_left ? left_map : nullptr,
+                                          right_cols,
+                                          collect_right ? right_map : nullptr,
+                                          max_batch_bytes,
+                                          stream);
+    if (slice_ends.size() > 1) {
+      SIRIUS_LOG_DEBUG(
+        "HASH_JOIN: gathering {} output rows as {} batches", num_rows, slice_ends.size());
     }
   }
 
   std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
-  batches.reserve(num_slices);
-  if (num_slices == 1) {
+  batches.reserve(std::max<std::size_t>(slice_ends.size(), 1));
+  if (slice_ends.size() <= 1) {
     gather_join_output_slice(join_type,
                              left_cols,
                              right_cols,
@@ -1655,9 +1623,8 @@ static std::unique_ptr<operator_data> gather_join_output_from_maps(
                              telemetry_info,
                              batches);
   } else {
-    for (std::size_t slice = 0; slice < num_slices; ++slice) {
-      auto const begin = static_cast<cudf::size_type>(num_rows * slice / num_slices);
-      auto const end   = static_cast<cudf::size_type>(num_rows * (slice + 1) / num_slices);
+    cudf::size_type begin = 0;
+    for (auto const end : slice_ends) {
       std::optional<cudf::column_view> left_slice, right_slice;
       if (collect_left) { left_slice = cudf::slice(*left_map, {begin, end})[0]; }
       if (collect_right) { right_slice = cudf::slice(*right_map, {begin, end})[0]; }
@@ -1670,6 +1637,7 @@ static std::unique_ptr<operator_data> gather_join_output_from_maps(
                                stream,
                                telemetry_info,
                                batches);
+      begin = end;
     }
   }
   return std::make_unique<pipelineable_operator_data>(std::move(batches));

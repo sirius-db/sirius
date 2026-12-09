@@ -171,15 +171,22 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
   const pipelineable_operator_data& input, ::cuda::stream_ref stream)
 {
   // An operator ahead of this one in the pipeline can emit several batches per task (a hash join
-  // gathers a large output in slices). Each batch claims its own rows.
+  // gathers a large output in slices). Each batch claims its own rows; a batch claimed whole is
+  // forwarded, and only a partly claimed one is copied.
   std::deque<claim_request> claims;
   std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
   auto const& batches = input.get_read_only_batches();
-  for (auto const& batch : batches) {
+  for (std::size_t i = 0; i < batches.size(); ++i) {
+    auto const& batch = batches[i];
     auto const view   = sirius::get_cudf_table_view(batch);
     auto const& claim = claims.emplace_back(*this, static_cast<std::size_t>(view.num_rows()));
+    bool const last   = i + 1 == batches.size();
     // The same 0-row output as a single-batch task that claims nothing.
-    if (claim.slice_count() == 0 && (!outputs.empty() || &batch != &batches.back())) { continue; }
+    if (claim.slice_count() == 0 && (!outputs.empty() || !last)) { continue; }
+    if (claim.slice_count() == static_cast<std::size_t>(view.num_rows())) {
+      outputs.push_back(input.get_data_batches()[i]);
+      continue;
+    }
     auto const begin = static_cast<cudf::size_type>(claim.slice_begin());
     auto const end   = static_cast<cudf::size_type>(claim.slice_begin() + claim.slice_count());
     auto slices      = cudf::slice(view, {begin, end}, stream);
@@ -193,7 +200,8 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
   for (auto& claim : claims) {
     claim.approve();
   }
-  return std::make_unique<pipelineable_operator_data>(std::move(outputs));
+  // The next inline operator runs without another preparation step, as in execute_slice.
+  return input.forward_with_read_only_locks(std::move(outputs), std::nullopt);
 }
 
 sirius_physical_streaming_limit::sirius_physical_streaming_limit(

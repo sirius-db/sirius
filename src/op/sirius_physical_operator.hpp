@@ -356,6 +356,17 @@ class pipelineable_operator_data : public operator_data {
     std::optional<std::size_t> position) const;
 
   /**
+   * @brief Output of @p batches, some of which this payload forwards, holding a read handle for
+   * each.
+   *
+   * A forwarded batch keeps this payload's handle, as in the overload above; any other batch (one
+   * the operator just produced) gets a new handle.
+   */
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> forward_with_read_only_locks(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+    std::optional<std::size_t> position) const;
+
+  /**
    * @brief Release all read-only locks by resetting _read_only_data_batches.
    */
   void remove_read_only_lock()

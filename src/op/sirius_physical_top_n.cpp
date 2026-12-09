@@ -270,30 +270,26 @@ std::unique_ptr<operator_data> sirius_physical_top_n::execute(const operator_dat
   }
 
   // An operator ahead of this one in the pipeline can emit several batches per task (a hash join
-  // gathers a large output in slices). Each batch's top rows are kept, then the top of those.
-  std::vector<std::unique_ptr<cudf::table>> batch_tops;
-  batch_tops.reserve(input_batches.size());
+  // gathers a large output in slices). Each batch's top rows are merged into the running top, so
+  // at most about four times LIMIT + OFFSET rows are held at once, however many batches arrive.
+  auto const mr = space->get_default_allocator();
+  std::unique_ptr<cudf::table> output_table;
   for (auto const& batch : input_batches) {
-    batch_tops.push_back(compute_top_n_table(
+    auto batch_top = compute_top_n_table(
       batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view(),
       orders,
       limit,
       offset,
       stream,
-      space->get_default_allocator()));
-  }
-  std::unique_ptr<cudf::table> output_table;
-  if (batch_tops.size() == 1) {
-    output_table = std::move(batch_tops.front());
-  } else {
-    std::vector<cudf::table_view> views;
-    views.reserve(batch_tops.size());
-    for (auto const& top : batch_tops) {
-      views.push_back(top->view());
+      mr);
+    if (!output_table) {
+      output_table = std::move(batch_top);
+      continue;
     }
-    auto const combined = cudf::concatenate(views, stream, space->get_default_allocator());
-    output_table        = compute_top_n_table(
-      combined->view(), orders, limit, offset, stream, space->get_default_allocator());
+    auto const combined = cudf::concatenate(
+      std::vector<cudf::table_view>{output_table->view(), batch_top->view()}, stream, mr);
+    batch_top.reset();
+    output_table = compute_top_n_table(combined->view(), orders, limit, offset, stream, mr);
   }
   publish_top_n_boundary(output_table->view(),
                          orders,

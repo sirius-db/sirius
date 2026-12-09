@@ -17,8 +17,13 @@
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
 #include "mgpu_test_utils.hpp"
+#include "op/join/output_slices.hpp"
 #include "operator_test_utils.hpp"
 #include "utils/test_physical_operator.hpp"
+
+#include <rmm/device_uvector.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <catch.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -29,6 +34,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -228,6 +234,79 @@ bool log_dir_contains(std::filesystem::path const& log_dir, std::string const& n
 
 }  // namespace
 
+namespace {
+
+//! A gather map on the device; the returned view is valid while @p storage lives.
+cudf::column_view device_map(std::vector<cudf::size_type> const& rows,
+                             std::unique_ptr<rmm::device_uvector<cudf::size_type>>& storage)
+{
+  auto const stream = default_stream();
+  storage           = std::make_unique<rmm::device_uvector<cudf::size_type>>(rows.size(), stream);
+  REQUIRE(cudaMemcpyAsync(storage->data(),
+                          rows.data(),
+                          rows.size() * sizeof(cudf::size_type),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  stream.sync();
+  return cudf::column_view(cudf::data_type{cudf::type_id::INT32},
+                           static_cast<cudf::size_type>(rows.size()),
+                           storage->data(),
+                           nullptr,
+                           0);
+}
+
+}  // namespace
+
+TEST_CASE("plan_output_slices sizes slices by the rows each output row gathers",
+          "[hash_join_output_slices]")
+{
+  auto& space = *get_default_gpu_space();
+  // Right row 0 holds a 10,000-character string; the other right rows hold one character.
+  std::vector<std::string> right_values(10, "x");
+  right_values[0]        = std::string(10'000, 'w');
+  auto const right_batch = make_string_batch(space, right_values);
+  auto const left_batch =
+    make_numeric_batch<int32_t>(space, std::vector<int32_t>(100, 7), cudf::type_id::INT32);
+  auto const left  = sirius::get_cudf_table_view(*left_batch);
+  auto const right = sirius::get_cudf_table_view(*right_batch);
+
+  // Output rows 0..9 gather the wide right row (a hot key); rows 10..99 gather narrow ones.
+  std::vector<cudf::size_type> left_rows(100), right_rows(100);
+  for (cudf::size_type i = 0; i < 100; ++i) {
+    left_rows[i]  = i;
+    right_rows[i] = i < 10 ? 0 : 1 + i % 9;
+  }
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
+  auto const left_map  = device_map(left_rows, left_storage);
+  auto const right_map = device_map(right_rows, right_storage);
+  auto const stream    = default_stream();
+  using ends           = std::vector<cudf::size_type>;
+
+  SECTION("every wide row gets a slice of its own and the narrow rows share one")
+  {
+    CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 4096, stream) ==
+          ends{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100});
+  }
+  SECTION("an output within the bound is one slice")
+  {
+    CHECK(sirius::op::join::plan_output_slices(
+            left, &left_map, right, &right_map, 1 << 20, stream) == ends{100});
+  }
+  SECTION("a side without a map adds no bytes")
+  {
+    CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, nullptr, 4096, stream) ==
+          ends{100});
+  }
+  SECTION("an unmatched row adds no bytes for its missing side")
+  {
+    std::vector<cudf::size_type> unmatched(100, INT_MIN);
+    std::unique_ptr<rmm::device_uvector<cudf::size_type>> unmatched_storage;
+    auto const unmatched_map = device_map(unmatched, unmatched_storage);
+    CHECK(sirius::op::join::plan_output_slices(
+            left, &left_map, right, &unmatched_map, 4096, stream) == ends{100});
+  }
+}
+
 TEST_CASE("hash join splits an output above hash_partition_bytes into row slices",
           "[physical_hash_join][hash_join_output_slices]")
 {
@@ -348,6 +427,19 @@ TEST_CASE("BUILD_PROBE join output slices match DuckDB", "[hash_join_output_slic
                                   "SELECT count(*) FROM (" + query + " LIMIT 1000)",
                                   /*force_cpu_reference=*/true);
   }
+
+  // A GPU filter that keeps only empty lists leaves a VARCHAR[] payload whose strings have no rows.
+  mgpu::generate_parquet_surface(tmp / "tags",
+                                 "SELECT range % 40 AS k, range % 7 = 0 AS untagged, CASE WHEN "
+                                 "range % 7 = 0 THEN []::VARCHAR[] ELSE ['a' || range, 'b'] END "
+                                 "AS tags FROM range(400)",
+                                 /*num_files=*/1);
+  mgpu::require_gpu_matches_cpu(
+    con,
+    "SELECT probe.k, probe.v, tagged.tags FROM read_parquet('" + mgpu::parquet_glob(tmp / "probe") +
+      "') AS probe JOIN (SELECT k, tags FROM read_parquet('" + mgpu::parquet_glob(tmp / "tags") +
+      "') WHERE untagged) AS tagged ON probe.k = tagged.k",
+    /*force_cpu_reference=*/true);
 
   CHECK(log_dir_contains(logs.path(), "Join Mode: BUILD_PROBE"));
   CHECK(log_dir_contains(logs.path(), "HASH_JOIN: gathering"));
