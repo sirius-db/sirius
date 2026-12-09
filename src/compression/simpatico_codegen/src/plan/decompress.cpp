@@ -1545,6 +1545,18 @@ std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
     case cudf::type_id::FLOAT64: cxx_dtype = "int64_t"; break;
     default: return std::nullopt;
   }
+  // A plan read back does not say that a bitpack's encoder folded in a divisor.
+  for (auto const& origin : built->preorder) {
+    if (origin.is_raw_passthrough || tree.nodes[origin.plan_node].op != "bitpack") continue;
+    for (auto const& edge : tree.nodes[origin.plan_node].children) {
+      if (edge.channel == "chunk_divisors") return std::nullopt;
+    }
+    auto const* owner = node_rep(origin.plan_node, tree);
+    if (owner == nullptr) return std::nullopt;
+    for (auto const& channel : owner->named_channels(stream)) {
+      if (channel.name == "chunk_divisors" && channel.view.size() > 0) return std::nullopt;
+    }
+  }
   auto scheme = meld::decode_scheme(*built->tree, cxx_dtype);
   if (!scheme) return std::nullopt;
   auto const layout = meld::scheme_channels(*scheme);

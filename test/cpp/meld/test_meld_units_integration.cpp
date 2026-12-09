@@ -301,6 +301,35 @@ TEST_CASE_METHOD(MeldUnitsFixture,
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld decodes a pinned column that bitpack_gcd divided before reading it",
+                 "[meld_units][integration]")
+{
+  auto const parquet = dir.file("g_values.parquet");
+  run_ok(
+    "COPY (SELECT (i % 4 + (1::BIGINT << 40)) AS k, (3 + (1::BIGINT << 40) + 1000 * (i % 97)) "
+    "AS v FROM range(200000) t(i)) TO '" +
+    parquet + "' (FORMAT PARQUET);");
+  auto const plans = dir.path() / "plans";
+  std::filesystem::create_directories(plans);
+  std::ofstream(plans / "g_values.txt") << "input -> identity\n---\ninput -> bitpack_gcd\n";
+  run_ok("SET pin_table_compression = true;");
+  run_ok("SET pin_table_compression_min_batch_size_bytes = 0;");
+  run_ok("SET pin_table_compression_max_compressed_fraction = 1000;");
+  run_ok("SET pin_table_input_compression_plan_dir = '" + plans.string() + "';");
+  run_ok("CALL pin_table('" + parquet + "', tier='gpu', name='g_values');");
+  run_ok("SET pin_table_compression = false;");
+  auto const census = sirius::test::census_entry(*con, "g_values");
+  REQUIRE(census.chunks > 0);
+  REQUIRE(census.compressed_chunks == census.chunks);
+
+  auto const encoded = sirius::meld::meld_unit::columns_read_encoded();
+  // Grouped, so that DuckDB does not answer MAX and MIN from the Parquet statistics.
+  compare_in_meld("SELECT k, max(v), min(v) FROM read_parquet('" + parquet + "') GROUP BY k");
+  CHECK(sirius::meld::meld_unit::columns_read_encoded() == encoded);
+  run_ok("CALL unpin_table('g_values');");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
                  "Meld runs a grouped COUNT(*), SUM, AVG, MIN and MAX",
                  "[meld_units][integration]")
 {

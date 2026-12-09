@@ -264,6 +264,12 @@ void test_declines_other_codecs()
          "a childless Zigzag has a scheme");
   expect(!simpatico::meld::decode_scheme(*jit::FusedTree::make(OpKind::Bitpack), "float"),
          "a float column has a scheme");
+  auto const gcd   = jit::FusedTree::make(OpKind::Bitpack);
+  gcd->bitpack_gcd = true;
+  expect(!simpatico::meld::decode_scheme(*gcd, "int32_t"), "a bitpack_gcd has a scheme");
+  expect(!simpatico::meld::decode_scheme(*jit::FusedTree::make(OpKind::For, {{"deltas", gcd}}),
+                                         "int64_t"),
+         "For(bitpack_gcd) has a scheme");
 }
 
 // Rows past one grid's worth, so the kernel's grid-stride loop is exercised.
@@ -400,15 +406,14 @@ std::vector<T> meld_decode_encoding(simpatico::fused_column_encoding const& enco
 }
 
 template <typename T>
-void check_encoding(char const* what,
-                    std::vector<T> const& values,
-                    cudf::type_id type,
-                    std::string const& plan,
-                    Tree const& tree,
-                    char const* cxx,
-                    std::vector<bool> const& valid = {})
+void check_table_encoding(char const* what,
+                          simpatico::compressed_table const& table,
+                          std::vector<T> const& values,
+                          cudf::type_id type,
+                          Tree const& tree,
+                          char const* cxx,
+                          std::vector<bool> const& valid = {})
 {
-  auto const table    = compress_values(values, type, plan, valid);
   auto const encoding =
     simpatico::fused_encoding_of(*table.columns[0].plan_tree, cudf::get_default_stream());
   expect(encoding.has_value(), std::string(what) + ": no encoding");
@@ -452,6 +457,19 @@ void check_encoding(char const* what,
     expect(((bits[row / 8] >> (row % 8)) & 1) == (valid[row] ? 1 : 0),
            std::string(what) + ": validity of row " + std::to_string(row));
   }
+}
+
+template <typename T>
+void check_encoding(char const* what,
+                    std::vector<T> const& values,
+                    cudf::type_id type,
+                    std::string const& plan,
+                    Tree const& tree,
+                    char const* cxx,
+                    std::vector<bool> const& valid = {})
+{
+  check_table_encoding(
+    what, compress_values(values, type, plan, valid), values, type, tree, cxx, valid);
 }
 
 void test_fused_encoding()
@@ -512,6 +530,7 @@ void test_fused_encoding()
            "input -> for -> deltas, references\n"
            "for.deltas -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n"
            "for.deltas.packed -> ans\n");
+  declines("bitpack_gcd", "input -> bitpack_gcd\n");
   {
     auto table = compress_values(ints, cudf::type_id::INT32, "input -> bitpack\n");
     for (auto& node : table.columns[0].plan_tree->nodes) {
@@ -522,6 +541,33 @@ void test_fused_encoding()
     expect(!simpatico::fused_encoding_of(*table.columns[0].plan_tree, cudf::get_default_stream()),
            "a bitpack without the word offsets it keeps has an encoding");
   }
+  declines("for/bitpack_gcd", "input -> for -> deltas, references\nfor.deltas -> bitpack_gcd\n");
+  // A plan read back no longer says a bitpack was a bitpack_gcd, so only the divisors it stored do.
+  auto const read_back = [](simpatico::compressed_table& table) {
+    for (auto& node : table.columns[0].plan_tree->nodes)
+      node.attrs.bitpack_gcd = false;
+  };
+  {
+    std::vector<std::int32_t> hundreds(n);
+    for (std::size_t row = 0; row < n; ++row)
+      hundreds[row] = static_cast<std::int32_t>(100 * (1 + row % 50));
+    auto table = compress_values(hundreds, cudf::type_id::INT32, "input -> bitpack_gcd\n");
+    read_back(table);
+    expect(!simpatico::fused_encoding_of(*table.columns[0].plan_tree, cudf::get_default_stream()),
+           "a bitpack read back with its divisors has an encoding");
+  }
+  {
+    auto table = compress_values(ints, cudf::type_id::INT32, "input -> bitpack_gcd\n");
+    read_back(table);
+    check_table_encoding(
+      "a bitpack read back without divisors", table, ints, cudf::type_id::INT32, bp(), "int32_t");
+  }
+  auto const gcd   = bp();
+  gcd->bitpack_gcd = true;
+  expect(simpatico::meld::plain_decode_kernel(*bp(), "int32_t").has_value(),
+         "Meld declines a plain Bitpack");
+  expect(!simpatico::meld::plain_decode_kernel(*gcd, "int32_t"),
+         "Meld has a decoder for a bitpack_gcd");
   std::printf("  [encoding] OK\n");
 }
 

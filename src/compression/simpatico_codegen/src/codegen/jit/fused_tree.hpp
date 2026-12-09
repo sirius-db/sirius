@@ -93,6 +93,7 @@ struct FusedTree {
 inline void append_tree_shape(std::string& key, FusedTree const& node)
 {
   key += std::to_string(static_cast<int>(node.op));
+  if (node.bitpack_gcd) key += 'g';
   key += '(';
   for (auto const& [port, child] : node.children) {
     key += port;

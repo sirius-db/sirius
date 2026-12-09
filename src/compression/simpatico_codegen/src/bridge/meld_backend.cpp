@@ -89,7 +89,7 @@ class SchemeWriter {
 
     switch (node.op) {
       case cg::OpKind::Bitpack: {
-        if (!node.is_leaf()) return false;
+        if (!node.is_leaf() || node.bitpack_gcd) return false;
         auto bitpack = codec::BitpackOp::create(builder_, loc_, input, id);
         channels_.append(bitpack->result_begin(), bitpack->result_end());
         return true;
