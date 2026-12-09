@@ -109,13 +109,15 @@ located through(located const& in, std::span<cudf::size_type const> source)
   return placement::spread;
 }
 
-/// The equality conditions of @p join as (probe column, build column).
+/// The equality conditions of @p join as (probe column, build column). A key range puts every NULL
+/// key on worker 0, so an IS NOT DISTINCT FROM pair meets there as an equal pair does.
 std::vector<std::pair<int, int>> equal_keys(op::sirius_physical_hash_join const& join)
 {
   std::vector<std::pair<int, int>> out;
   for (auto const& c : join.conditions) {
-    if (c.comparison == comparison_type::equal && c.left && c.right &&
-        c.left->holds<ast::reference>() && c.right->holds<ast::reference>()) {
+    if ((c.comparison == comparison_type::equal ||
+         c.comparison == comparison_type::not_distinct_from) &&
+        c.left && c.right && c.left->holds<ast::reference>() && c.right->holds<ast::reference>()) {
       out.emplace_back(static_cast<int>(c.left->get<ast::reference>().column_index),
                        static_cast<int>(c.right->get<ast::reference>().column_index));
     }
@@ -467,10 +469,12 @@ struct rewriter {
         // A MARK join needs every NULL build key on every worker, which a key range does not give.
         bool const rangeable = join.join_type != duckdb::JoinType::MARK;
         auto const keys      = equal_keys(join);
-        // Both sides split on one key range, on a key they are joined on: each worker's rows meet
-        // all their matches on it, as on one GPU, Bloom filters included.
+        // Both sides split on like boundaries, on a key they are joined on: each worker's rows meet
+        // all their matches on it, as on one GPU, Bloom filters included. Splits the pre-pass
+        // could not tie (a CTE scan's) still match when their boundaries do.
         if (rangeable && probe_rows == placement::key_ranged &&
-            build_rows == placement::key_ranged && probe_rows.split == build_rows.split &&
+            build_rows == placement::key_ranged &&
+            split_boundaries.at(probe_rows.split) == split_boundaries.at(build_rows.split) &&
             std::find(keys.begin(), keys.end(), std::pair{probe_rows.key, build_rows.key}) !=
               keys.end()) {
           shape += "K";
