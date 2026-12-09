@@ -32,6 +32,7 @@
 #include "cudf/types.hpp"
 #include "cudf/unary.hpp"
 #include "cudf/utilities/memory_resource.hpp"
+#include "data/batch_ordering.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "expression/ast/node.hpp"
@@ -2275,6 +2276,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
 
   cudf::table_view left_full, right_full;
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices, right_indices;
+  // A distinct hash join's inner join returns probe indices in ascending order.
+  bool probe_order_kept = false;
 
   if (_join_mode == HASH_JOIN_MODE::BUILD_PROBE) {
     // Each partition owns one hash table. The incoming batch carries its partition index
@@ -2440,20 +2443,24 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         if (slot.distinct_hash_table) {
           // Distinct hash join path (unique build keys, INNER or LEFT only).
           if (join_type == duckdb::JoinType::INNER) {
-            auto result   = slot.distinct_hash_table->inner_join(probe_keys, stream);
-            left_indices  = std::move(result.first);
-            right_indices = std::move(result.second);
+            auto result      = slot.distinct_hash_table->inner_join(probe_keys, stream);
+            left_indices     = std::move(result.first);
+            right_indices    = std::move(result.second);
+            probe_order_kept = true;
           } else {
             // LEFT: returns only build indices; probe indices are implicit [0..N-1].
             auto build_indices = slot.distinct_hash_table->left_join(probe_keys, stream);
-            return gather_distinct_left_join_output(left_full,
-                                                    right_full,
-                                                    lhs_output_columns.col_idxs,
-                                                    rhs_output_columns.col_idxs,
-                                                    std::move(build_indices),
-                                                    *input_batches[0].get_memory_space(),
-                                                    stream,
-                                                    batch_telemetry());
+            return with_probe_ordering(
+              gather_distinct_left_join_output(left_full,
+                                               right_full,
+                                               lhs_output_columns.col_idxs,
+                                               rhs_output_columns.col_idxs,
+                                               std::move(build_indices),
+                                               *input_batches[0].get_memory_space(),
+                                               stream,
+                                               batch_telemetry()),
+              input_batches[0],
+              stream);
           }
         } else {
           if (join_type == duckdb::JoinType::INNER) {
@@ -2649,20 +2656,24 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       SIRIUS_LOG_DEBUG("sirius_physical_hash_join id {}: using distinct_hash_join (STANDARD)",
                        this->get_operator_id());
       if (join_type == duckdb::JoinType::INNER) {
-        auto result   = dht.inner_join(left_keys, stream);
-        left_indices  = std::move(result.first);
-        right_indices = std::move(result.second);
+        auto result      = dht.inner_join(left_keys, stream);
+        left_indices     = std::move(result.first);
+        right_indices    = std::move(result.second);
+        probe_order_kept = true;
       } else {
         // LEFT: returns only build indices; probe indices are implicit.
         auto build_indices = dht.left_join(left_keys, stream);
-        return gather_distinct_left_join_output(left_full,
-                                                right_full,
-                                                lhs_output_columns.col_idxs,
-                                                rhs_output_columns.col_idxs,
-                                                std::move(build_indices),
-                                                *input_batches[0].get_memory_space(),
-                                                stream,
-                                                batch_telemetry());
+        return with_probe_ordering(
+          gather_distinct_left_join_output(left_full,
+                                           right_full,
+                                           lhs_output_columns.col_idxs,
+                                           rhs_output_columns.col_idxs,
+                                           std::move(build_indices),
+                                           *input_batches[0].get_memory_space(),
+                                           stream,
+                                           batch_telemetry()),
+          input_batches[0],
+          stream);
       }
     } else if (join_type == duckdb::JoinType::INNER) {
       auto join_result = cudf::inner_join(left_keys, right_keys, compare_nulls(), stream);
@@ -2771,16 +2782,48 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                         batch_telemetry());
   }
 
-  return gather_join_output(join_type,
-                            left_full,
-                            right_full,
-                            lhs_output_columns.col_idxs,
-                            rhs_output_columns.col_idxs,
-                            std::move(left_indices),
-                            std::move(right_indices),
-                            *input_batches[0].get_memory_space(),
-                            stream,
-                            batch_telemetry());
+  auto output = gather_join_output(join_type,
+                                   left_full,
+                                   right_full,
+                                   lhs_output_columns.col_idxs,
+                                   rhs_output_columns.col_idxs,
+                                   std::move(left_indices),
+                                   std::move(right_indices),
+                                   *input_batches[0].get_memory_space(),
+                                   stream,
+                                   batch_telemetry());
+  return probe_order_kept ? with_probe_ordering(std::move(output), input_batches[0], stream)
+                          : std::move(output);
+}
+
+std::unique_ptr<operator_data> sirius_physical_hash_join::with_probe_ordering(
+  std::unique_ptr<operator_data> output,
+  cucascade::read_only_data_batch const& probe,
+  ::cuda::stream_ref stream) const
+{
+  if (!operator_options().enable_batch_ordering) { return output; }
+  auto const input = data::ordering_of(probe);
+  if (!input) { return output; }
+  auto const num_lhs = lhs_output_columns.col_idxs.size();
+  std::vector<cudf::size_type> source(lhs_output_columns.col_idxs);
+  source.resize(num_lhs + rhs_output_columns.col_idxs.size(), -1);
+  auto remapped = data::remap_ordering(*input, source);
+  if (!remapped) { return output; }
+  auto ordering = std::make_shared<data::batch_ordering>(*remapped);
+  if (left_key_col_indices.size() == 1 && left_key_col_indices.front() == input->keys.front()) {
+    for (std::size_t j = num_lhs; j < source.size(); ++j) {
+      ordering->determined.push_back(static_cast<cudf::size_type>(j));
+    }
+  }
+  auto const& batches = static_cast<pipelineable_operator_data&>(*output).get_data_batches();
+  for (auto const& batch : batches) {
+    if (operator_options().batch_ordering_verify) {
+      data::verify_ordering(
+        get_cudf_table_view(batch->to_read_only()), *ordering, "distinct hash join output", stream);
+    }
+    data::attach_ordering(batch, ordering);
+  }
+  return output;
 }
 
 void sirius_physical_hash_join::push_data_batch_partitioned(

@@ -472,7 +472,10 @@ std::shared_ptr<cucascade::data_batch> boundary_merge(
   for (std::size_t k = 0; k < nonempty.size(); ++k) {
     spans.push_back({nonempty[k], (*host)[2 * k], (*host)[2 * k + 1]});
   }
-  std::ranges::stable_sort(spans, {}, &span_t::first);
+  // A partial holding only its first key sorts before others that start there.
+  std::ranges::stable_sort(spans, [](span_t const& a, span_t const& b) {
+    return a.first != b.first ? a.first < b.first : a.last < b.last;
+  });
   for (std::size_t k = 0; k + 1 < spans.size(); ++k) {
     if (spans[k].last > spans[k + 1].first) { return nullptr; }
   }
