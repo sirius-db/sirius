@@ -1985,6 +1985,14 @@ void insert_gpu_pipeline_operators_recursive(
           // A window partition must stay whole in one range.
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::no));
+      } else if (window.input_exchange() == sirius::op::window_exchange::sorted_full_key) {
+        slot->children[0] = sirius::planner::build_window_sort_exchange(
+          std::move(slot->children[0]),
+          keys,
+          window.order(),
+          slot->estimated_cardinality,
+          sirius::planner::sort_exchange_options::from(op_params,
+                                                       sirius::op::split_equal_keys::yes));
       } else {
         slot->children[0] = build_window_exchange(std::move(slot->children[0]),
                                                   keys,

@@ -20,6 +20,7 @@
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "expression/ast/node.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_window.hpp"
 #include "op/window/aggregate_types.hpp"
 #include "op/window/cumulative.hpp"
 #include "op/window/frame.hpp"
@@ -94,6 +95,8 @@ struct window_plan {
   std::vector<framed_window_expression> framed;
   // How the framed evaluator computes `framed`, set when there are any.
   std::optional<op::framed_window_plan> framed_plan;
+  // How a framed stage's sort exchange cuts its ranges.
+  op::framed_cut_mode cut_mode = op::framed_cut_mode::partition_keys;
   // Order key slots, direction and NULL placement shared by all `rankings`, all running
   // aggregates or all `framed`.
   op::window_order order;
@@ -126,12 +129,14 @@ struct window_plan {
  *
  * @param window The window to plan. Its column references must be resolved. It must have one child
  * and at least one expression.
+ * @param allow_full_key_cuts Whether framed windows may plan onto full-key sort cuts, including
+ * framed windows without `PARTITION BY`.
  * @return The plan: the prepared input schema, the partition key slots, the aggregate expressions,
  * the ranking functions or the framed aggregates with their order keys, and the output schema.
  * @throws duckdb::NotImplementedException if the window is refused. The query then falls back to
  * the CPU.
  */
-window_plan plan_window(duckdb::LogicalWindow const& window);
+window_plan plan_window(duckdb::LogicalWindow const& window, bool allow_full_key_cuts = false);
 
 /**
  * @brief Build the input side of a window: prepare, PARTITION, then CONCAT.
@@ -167,14 +172,17 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
   uint64_t hash_partition_bytes);
 
 /**
- * @brief Build the sorted input of a framed window: a distributed sort cut on the partition keys.
+ * @brief Build the sorted input of a framed window.
  *
  * Puts `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` on the prepared
  * @p child, built by `build_sort_exchange`. ORDER_BY sorts on the partition keys followed by
- * @p order. Range boundaries are sampled and compared on the partition keys only, and with
- * equal-key splitting disabled rows equal on the compared keys are never split between ranges,
- * so every partition lands whole in one range. MERGE_SORT publishes each range sorted on the
- * full key.
+ * @p order, and MERGE_SORT publishes each range sorted on the full key.
+ *
+ * With `options.split_equal_keys == op::split_equal_keys::no`, range boundaries are sampled and
+ * compared on the partition keys only (`boundary_key_count = partition_slots.size()`), so every
+ * partition lands whole in one range. With `op::split_equal_keys::yes`, range boundaries use the
+ * full window key (partition keys followed by order keys) and equal keys may split across ranges,
+ * allowing windows without `PARTITION BY` so long as @p order is non-empty.
  *
  * Only adjacency of equal partition keys matters to the window, so the partition keys are sorted
  * `ASC NULLS FIRST`. This is the only place that chooses that order.
@@ -182,14 +190,14 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
  * Insert after compressed-schema propagation, alongside the other pipeline wrapper insertions.
  *
  * @param child The prepared window input.
- * @param partition_slots The partition key slots of the prepared input. Must not be empty.
+ * @param partition_slots The partition key slots of the prepared input.
  * @param order The window ORDER BY over slots of the prepared input.
  * @param estimated_cardinality Estimated number of input rows.
- * @param options Sort sizing. Its boundary key count is replaced by the number of partition keys.
- * Its split policy must be `op::split_equal_keys::no`.
+ * @param options Sort sizing and equal-key split policy.
  * @return The MERGE_SORT at the root of the input.
- * @throws std::invalid_argument if @p child is null, @p partition_slots is empty, a slot is
- * outside the child's schema, or @p options enables equal-key splitting.
+ * @throws std::invalid_argument if @p child is null, no sort keys are given, @p partition_slots is
+ * empty with `op::split_equal_keys::no`, a slot is outside the child's schema, or a shorter
+ * boundary prefix is requested with `op::split_equal_keys::yes`.
  */
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,

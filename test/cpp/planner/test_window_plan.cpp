@@ -30,6 +30,7 @@
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
 #include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_window.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "pipeline/repository_wiring.hpp"
@@ -1129,10 +1130,20 @@ TEST_CASE("framed window adapter rejects invalid construction", "[window_adapter
       {{aggregate_id::count, 1, default_window_frame()}});
   };
   CHECK_NOTHROW(sirius_physical_window(output, prepared, 2, plan({0}), 1));
+  CHECK_NOTHROW(
+    sirius_physical_window(output, prepared, 2, plan({}), 1, framed_cut_mode::full_key));
   SECTION("no partition columns")
   {
     CHECK_THROWS_AS(sirius_physical_window(output, prepared, 2, plan({}), 1),
                     std::invalid_argument);
+  }
+  SECTION("no sort keys in full-key mode")
+  {
+    auto unordered = plan_framed_window(
+      {native, native}, {}, window_order{}, {{aggregate_id::count, 1, default_window_frame()}});
+    CHECK_THROWS_AS(
+      sirius_physical_window(output, prepared, 2, unordered, 1, framed_cut_mode::full_key),
+      std::invalid_argument);
   }
   SECTION("an output schema that does not match the prepared input")
   {
@@ -1162,4 +1173,116 @@ TEST_CASE("framed window offsets must be folded to constants", "[planner][window
   REQUIRE(plan.framed.size() == 1);
   CHECK(plan.framed[0].frame.start ==
         sirius::op::frame_bound{sirius::op::frame_row_offset{2, true}});
+}
+
+TEST_CASE("full-key framed window exchange covers unpartitioned and partitioned plans",
+          "[planner][window_plan][window_input_plan]")
+{
+  using namespace sirius::op;
+  window_fixture fixture;
+  auto const partitioned = GENERATE(false, true);
+  std::string const sql =
+    partitioned
+      ? "SELECT sum(v) OVER (PARTITION BY p ORDER BY q DESC ROWS 1 PRECEDING),"
+        "count(*) OVER (PARTITION BY p ORDER BY q DESC) FROM (VALUES (1,2,3)) w(p,q,v)"
+      : "SELECT sum(v) OVER (ORDER BY q DESC ROWS 1 PRECEDING),"
+        "avg(v) OVER (ORDER BY q DESC ROWS UNBOUNDED PRECEDING) FROM (VALUES (1,2,3)) w(p,q,v)";
+  INFO(sql);
+
+  auto logical = fixture.bind(sql, true);
+  if (!partitioned) {
+    CHECK_THROWS_WITH(plan_window(find_window(*logical)),
+                      Catch::Matchers::ContainsSubstring("framed window without PARTITION BY"));
+  } else {
+    CHECK(plan_window(find_window(*logical)).cut_mode == framed_cut_mode::partition_keys);
+  }
+
+  auto const bound = plan_window(find_window(*logical), /*allow_full_key_cuts=*/true);
+  CHECK(bound.kind == window_kind::framed);
+  CHECK(bound.cut_mode == framed_cut_mode::full_key);
+  CHECK(bound.partition_slots.size() == (partitioned ? 1U : 0U));
+  REQUIRE(bound.order.columns.size() == 1);
+
+  sirius::planner::sirius_physical_plan_generator generator(*fixture.con.context);
+  generator.allow_full_key_window_cuts = true;
+  auto physical                        = generator.create_plan(std::move(logical));
+  auto root = duckdb::make_uniq<sirius_physical_passthrough_sink>(physical->types, 1, "default");
+  root->children.push_back(std::move(physical));
+  sirius::planner::sirius_physical_plan_generator::set_parent_ops(*root, nullptr);
+
+  auto find_window_op = [](auto&& self, sirius_physical_operator& op) -> sirius_physical_window* {
+    if (op.type == SiriusPhysicalOperatorType::WINDOW) {
+      return &op.Cast<sirius_physical_window>();
+    }
+    for (auto& child : op.children) {
+      if (auto* found = self(self, *child)) { return found; }
+    }
+    return nullptr;
+  };
+  auto* window = find_window_op(find_window_op, *root);
+  REQUIRE(window != nullptr);
+  CHECK(window->input_exchange() == window_exchange::sorted_full_key);
+  CHECK(window->partition_columns().size() == (partitioned ? 1U : 0U));
+
+  REQUIRE(window->children.size() == 1);
+  auto* merge = window->children[0].get();
+  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
+  CHECK(window->input_barrier_for(*merge) == MemoryBarrierType::FULL);
+
+  auto* partition = merge->children[0].get();
+  REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
+  auto& sample = partition->children[0]->Cast<sirius_physical_sort_sample>();
+  CHECK(sample.split_equal_keys() == split_equal_keys::yes);
+  CHECK(sample.boundary_key_count() == (partitioned ? 2U : 1U));
+  CHECK(sample.orders.size() == (partitioned ? 2U : 1U));
+
+  sirius::pipeline::pipeline_build_context context{nullptr};
+  sirius::pipeline::sirius_pipeline_build_state state;
+  auto meta = std::make_shared<sirius::pipeline::sirius_meta_pipeline>(context, state, nullptr);
+  meta->build(*root);
+  meta->ready();
+  sirius::pipeline::sirius_pipeline_converter converter(context);
+  auto converted = converter.convert(*meta);
+  sirius::pipeline::assign_operator_ids(converted.scheduled_pipelines);
+  cucascade::shared_data_repository_manager repositories;
+  sirius::pipeline::materialize_repository_wiring(converted.repository_wirings, repositories);
+
+  auto* port = window->get_port("default");
+  REQUIRE(port != nullptr);
+  CHECK(port->type == MemoryBarrierType::FULL);
+  auto const hint = window->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  CHECK(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+}
+
+TEST_CASE("window sort exchange validates full-key and prefix-cut invariants",
+          "[planner][window_input_plan]")
+{
+  using namespace sirius::op;
+  duckdb::vector<sirius::logical_type> const types{
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::INTEGER)};
+  auto child = [&] { return duckdb::make_uniq<sirius_physical_dummy_scan>(types, 4); };
+  window_order const order{{1}, {cudf::order::ASCENDING}, {cudf::null_order::BEFORE}};
+
+  CHECK_THROWS_AS(
+    sirius::planner::build_window_sort_exchange(
+      child(), {}, order, 4, sirius::planner::sort_exchange_options{split_equal_keys::no}),
+    std::invalid_argument);
+  CHECK_THROWS_AS(sirius::planner::build_window_sort_exchange(
+                    child(),
+                    {},
+                    window_order{},
+                    4,
+                    sirius::planner::sort_exchange_options{split_equal_keys::yes}),
+                  std::invalid_argument);
+
+  sirius::planner::sort_exchange_options short_prefix{split_equal_keys::yes};
+  short_prefix.boundary_key_count = 1;
+  CHECK_THROWS_AS(sirius::planner::build_window_sort_exchange(child(), {0}, order, 4, short_prefix),
+                  std::invalid_argument);
+
+  auto unpartitioned = sirius::planner::build_window_sort_exchange(
+    child(), {}, order, 4, sirius::planner::sort_exchange_options{split_equal_keys::yes});
+  REQUIRE(unpartitioned->type == SiriusPhysicalOperatorType::MERGE_SORT);
 }

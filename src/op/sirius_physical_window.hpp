@@ -32,8 +32,18 @@ namespace sirius::op {
 enum class window_exchange : std::uint8_t {
   /// Complete hash buckets from PARTITION → CONCAT, unsorted.
   hash,
-  /// Complete groups from MERGE_SORT, sorted on the partition keys followed by the order keys.
+  /// Complete groups from MERGE_SORT, cut on the partition keys only.
   sorted,
+  /// Sorted ranges cut on the full window key, across a FULL barrier.
+  sorted_full_key,
+};
+
+/// How the sorted exchange under a framed window cuts its ranges.
+enum class framed_cut_mode : std::uint8_t {
+  /// Cut on the partition keys only (split_equal_keys::no); each range holds complete partitions.
+  partition_keys,
+  /// Cut on the full window key (split_equal_keys::yes); partitions and peer runs may span ranges.
+  full_key,
 };
 
 /**
@@ -103,12 +113,16 @@ class sirius_physical_window : public sirius_physical_operator {
                          std::size_t estimated_cardinality);
 
   /// A window of framed aggregates over input sorted on the partition and order keys, evaluated by
-  /// @p plan. The plan's group columns are the partition columns and must not be empty.
+  /// @p plan. Partition-cut mode requires at least one partition column; full-key mode requires at
+  /// least one partition or order column.
   sirius_physical_window(duckdb::vector<logical_type> output_types,
                          duckdb::vector<logical_type> prepared_types,
                          std::size_t input_width,
                          framed_window_plan plan,
-                         std::size_t estimated_cardinality);
+                         std::size_t estimated_cardinality,
+                         framed_cut_mode cut_mode = framed_cut_mode::partition_keys);
+
+  bool is_source() const override { return true; }
 
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
@@ -140,12 +154,17 @@ class sirius_physical_window : public sirius_physical_operator {
     std::vector<window_aggregate> aggregates;
   };
 
+  struct framed_mode {
+    framed_window_plan plan;
+    framed_cut_mode cut_mode;
+  };
+
   /// Cold-start estimate of the memory a task needs for a bucket.
   std::size_t workspace_bytes(std::size_t rows, std::size_t input_bytes) const;
   duckdb::vector<logical_type> _prepared_types;
   std::size_t _input_width;
   std::vector<cudf::size_type> _partition_columns;
-  std::variant<whole_partition_plan, ranking_mode, cumulative_mode, framed_window_plan> _mode;
+  std::variant<whole_partition_plan, ranking_mode, cumulative_mode, framed_mode> _mode;
 };
 
 }  // namespace sirius::op

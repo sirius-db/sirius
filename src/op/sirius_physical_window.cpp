@@ -130,19 +130,22 @@ sirius_physical_window::sirius_physical_window(duckdb::vector<logical_type> outp
                                                duckdb::vector<logical_type> prepared_types,
                                                std::size_t input_width,
                                                framed_window_plan plan,
-                                               std::size_t estimated_cardinality)
+                                               std::size_t estimated_cardinality,
+                                               framed_cut_mode cut_mode)
   : sirius_physical_operator(TYPE, std::move(output_types), estimated_cardinality),
     _prepared_types(std::move(prepared_types)),
     _input_width(input_width),
     _partition_columns(plan.group_columns),
-    _mode(std::move(plan))
+    _mode(framed_mode{std::move(plan), cut_mode})
 {
-  auto const& framed    = std::get<framed_window_plan>(_mode);
+  auto const& framed    = std::get<framed_mode>(_mode).plan;
   auto const valid_slot = [&](cudf::size_type slot) {
     return slot >= 0 && static_cast<std::size_t>(slot) < _prepared_types.size();
   };
-  // The sorted exchange cuts ranges on the partition keys, so a framed window needs at least one.
-  if (framed.outputs.empty() || _partition_columns.empty() ||
+  bool const missing_cut_keys = cut_mode == framed_cut_mode::partition_keys
+                                  ? _partition_columns.empty()
+                                  : (_partition_columns.empty() && framed.order.columns.empty());
+  if (framed.outputs.empty() || missing_cut_keys ||
       framed.order.directions.size() != framed.order.columns.size() ||
       framed.order.nulls.size() != framed.order.columns.size() ||
       !std::all_of(_partition_columns.begin(), _partition_columns.end(), valid_slot) ||
@@ -158,8 +161,11 @@ sirius_physical_window::sirius_physical_window(duckdb::vector<logical_type> outp
 
 window_exchange sirius_physical_window::input_exchange() const
 {
-  return std::holds_alternative<framed_window_plan>(_mode) ? window_exchange::sorted
-                                                           : window_exchange::hash;
+  if (auto const* framed = std::get_if<framed_mode>(&_mode)) {
+    return framed->cut_mode == framed_cut_mode::full_key ? window_exchange::sorted_full_key
+                                                         : window_exchange::sorted;
+  }
+  return window_exchange::hash;
 }
 
 window_order const& sirius_physical_window::order() const
@@ -167,7 +173,7 @@ window_order const& sirius_physical_window::order() const
   static window_order const unordered{};
   if (auto const* ranking = std::get_if<ranking_mode>(&_mode)) { return ranking->order; }
   if (auto const* cumulative = std::get_if<cumulative_mode>(&_mode)) { return cumulative->order; }
-  if (auto const* framed = std::get_if<framed_window_plan>(&_mode)) { return framed->order; }
+  if (auto const* framed = std::get_if<framed_mode>(&_mode)) { return framed->plan.order; }
   return unordered;
 }
 
@@ -215,9 +221,9 @@ std::size_t sirius_physical_window::workspace_bytes(std::size_t rows, std::size_
   // scattered result and the INT64 cast. The sort order is shared by all functions.
   // A framed window reads sorted input, so it needs no hash table or sort: a cast argument and a
   // result per aggregate, plus the INT32 bounds pair of a RANGE frame.
-  if (auto const* framed = std::get_if<framed_window_plan>(&_mode)) {
+  if (auto const* framed = std::get_if<framed_mode>(&_mode)) {
     auto const per_row =
-      memory::saturating_add(16, memory::saturating_mul(framed->outputs.size(), 48));
+      memory::saturating_add(16, memory::saturating_mul(framed->plan.outputs.size(), 48));
     return memory::saturating_add(memory::saturating_mul(input_bytes, 2),
                                   memory::saturating_mul(rows, per_row));
   }
@@ -308,15 +314,16 @@ std::unique_ptr<operator_data> sirius_physical_window::execute(operator_data con
           }
           return evaluate_cumulative_window(
             cudf::table_view(columns), _partition_columns, mode.order, mode.aggregates, stream, mr);
-        } else {
+        } else if constexpr (std::is_same_v<mode_type, whole_partition_plan>) {
           for (auto slot : logical_type_columns(mode)) {
             restore(slot);
           }
-          if constexpr (std::is_same_v<mode_type, whole_partition_plan>) {
-            return evaluate_whole_partition_window(mode, cudf::table_view(columns), stream, mr);
-          } else {
-            return evaluate_framed_window(mode, cudf::table_view(columns), stream, mr);
+          return evaluate_whole_partition_window(mode, cudf::table_view(columns), stream, mr);
+        } else {
+          for (auto slot : logical_type_columns(mode.plan)) {
+            restore(slot);
           }
+          return evaluate_framed_window(mode.plan, cudf::table_view(columns), stream, mr);
         }
       },
       _mode);

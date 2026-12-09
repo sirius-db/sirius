@@ -340,6 +340,8 @@ class sirius_physical_plan_generator {
   std::shared_ptr<sirius::transparent::read_view_registry> read_views;
   uint64_t next_scan_node_id = 0;
   scan_contract_provenance contract_provenance;
+  //! Whether framed windows plan onto full-key sort cuts (including unpartitioned windows).
+  bool allow_full_key_window_cuts = false;
 
  public:
   duckdb::ClientContext& context;
