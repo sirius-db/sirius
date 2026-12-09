@@ -155,15 +155,28 @@ Expression comparisons require the column reference on the left and the constant
 
 Plain Parquet virtual-only queries with no physical value dependency or potential dynamic filter can synthesize rows from footer counts without a data read. See [scan_plan](#scan_plan) for column layout and carrier selection.
 
+### Column names of a plain Parquet scan
+
+A plain Parquet scan without a declared schema or a field-ID mapping looks the statistics of its data columns up by name and, when it has a reader projection, names the columns to the reader. Without a reader projection, cuDF reads in file order; an explicit projection uses its column names, even if it includes every data column. A scan DuckDB bound uses the names DuckDB gave the columns; a pinned table keeps the file's own names. Two shapes of a file make a name select another field. A scan that reads a data column of such a file refuses the file with `parquet_type_unqualified` before its reader uses a statistic of the file or decodes a row; a statement is then replayed on the CPU where that is allowed, and a pin of decoded rows fails.
+
+- **Root names that are equal when case is not compared.** DuckDB renames the later ones — `X` after `x` becomes `X_1` — and the file can hold another root of that name.
+- **A name the scan reads that is also the dotted path of a nested field**, such as `a.b` beside a struct `a` with a child `b`. The cuDF reader names nested fields by such paths and takes the first field whose path equals the name.
+
+A pin with `tier='parquet'` keeps a file's bytes, not decoded rows, and is not checked; a scan that reads those bytes is. A scan whose `schema` argument identifies its columns by name is not taken by the GPU path: the argument maps each column onto the file's column of that name, and the scan would read the files by the names the schema gives.
+
+These checks are about names. A read without a reader projection takes the columns in the file's order, and a `schema` argument that identifies columns by field ID is read by the names it gives or, without a reader projection, by position; neither is checked against the file.
+
+A bound Parquet scan declares the file's own names, and its declaration is checked instead.
+
 ### Bound Parquet scan
 
 `planner::make_bound_parquet_scan` (`src/planner/bound_parquet_scan.hpp`) builds a `parquet_gpu_ingestible` scan from a `bound_parquet_scan` instead of a DuckDB table scan. It needs no `ClientContext`.
 
 | Part of the description | Meaning |
 |---|---|
-| `files` | Absolute local paths, each read whole or through byte ranges `(start, length)`. A row group belongs to the range that contains its start offset. |
-| `columns` | The declared read schema: top-level names and types. BOOLEAN, the eight integer types, FLOAT, DOUBLE and VARCHAR are accepted. |
-| `output` | Positions in `columns`, in output order. |
+| `files` | Absolute local paths, each named once: all byte ranges of a file go into its one entry. A range `(start, length)` covers the bytes `[start, start + length)`; its length is positive, its end does not overflow, and the ranges of a file do not overlap. A file without ranges is read whole. A row group belongs to the range that contains its start offset. |
+| `columns` | The declared read schema: at least one column, each with a type and a non-empty top-level name that no other column has. BOOLEAN, the eight integer types, FLOAT, DOUBLE and VARCHAR are accepted. |
+| `output` | At least one position in `columns`, in output order; no position twice. |
 
 The caller supplies the plan's read-view registry, a scan node id that is unique in it, and the scan's provenance; `standalone_scan_contract_provenance()` gives the provenance of a plan built outside an execution window.
 

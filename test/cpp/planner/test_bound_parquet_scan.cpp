@@ -26,8 +26,10 @@
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
 #include "transparent/read_view_registry.hpp"
+#include "transparent/replay_admission.hpp"
 #include "utils/bound_projection_fixture.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/scoped_sirius_setting.hpp"
 #include "utils/sirius_test_env.hpp"
 #include "utils/transparent_execution_test_utils.hpp"
 
@@ -149,6 +151,12 @@ struct execution_result {
   std::exception_ptr error;
 };
 
+struct scoped_unpin {
+  duckdb::Connection& con;
+  std::string name;
+  ~scoped_unpin() { con.Query("CALL unpin_table(" + sql_literal(name) + ")"); }
+};
+
 struct bound_scan_fixture {
   sirius::test::scratch_dir scratch{"bound_scan"};
   std::unique_ptr<duckdb::Connection> con;
@@ -158,15 +166,11 @@ struct bound_scan_fixture {
   bound_scan_fixture()
   {
     REQUIRE(sirius::test::g_integration_env != nullptr);
-    if (!sirius::test::g_integration_env->is_active()) {
-      sirius::test::g_integration_env->resume();
-    }
     REQUIRE(sirius::test::g_integration_env->is_active());
     con = std::make_unique<duckdb::Connection>(sirius::test::g_integration_env->make_connection());
     runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
     REQUIRE(runtime);
     ok("SET gpu_execution = false");
-    ok("SET threads = 1");
     ok("SET enable_compressed_materialization = false");
     planning.read_views   = std::make_shared<sirius::transparent::read_view_registry>();
     planning.scan_node_id = 1;
@@ -365,6 +369,49 @@ struct bound_scan_fixture {
   planner::bound_parquet_scan ids(std::string const& path)
   {
     return {{{path, {}}}, {{"id", logical_type::make(type_id::BIGINT)}}, {0}};
+  }
+
+  void check_sql_read(std::string const& query,
+                      std::string const& expected,
+                      bool decline,
+                      bool allow_replay = true)
+  {
+    using sirius::test::execution_path;
+    ok("SET gpu_execution=true");
+    ok(allow_replay ? "SET enable_duckdb_fallback=true" : "SET enable_duckdb_fallback=false");
+    auto before        = runtime->get_transparent_execution_stats();
+    auto result        = con->Query(query);
+    auto after         = runtime->get_transparent_execution_stats();
+    constexpr auto why = static_cast<size_t>(scan::verdict_reason::parquet_type_unqualified);
+    constexpr auto cause =
+      static_cast<size_t>(sirius::transparent::late_failure_cause::physical_input);
+    CAPTURE(query,
+            allow_replay,
+            after.successful_rebinds - before.successful_rebinds,
+            after.fallbacks - before.fallbacks,
+            after.executions - before.executions,
+            after.runtime_fallbacks - before.runtime_fallbacks,
+            after.split_physical_rejections[why] - before.split_physical_rejections[why]);
+    REQUIRE(result);
+    if (result->HasError()) {
+      UNSCOPED_INFO(result->GetError());
+    } else {
+      auto actual = cpu_rows(*result);
+      CAPTURE(first_two_rows(actual));
+      CHECK(actual == rows{{expected}});
+    }
+    CHECK(result->HasError() == (decline && !allow_replay));
+    CHECK(after.split_physical_rejections[why] == before.split_physical_rejections[why] + decline);
+    CHECK(after.late_failures[cause] == before.late_failures[cause] + decline);
+    if (decline) { CHECK(after.parquet_reader_calls == before.parquet_reader_calls); }
+    if (decline && !allow_replay) {
+      CHECK(after.executions == before.executions + 1);
+      CHECK(after.fallbacks == before.fallbacks);
+      CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    } else {
+      sirius::test::require_execution_path(
+        before, after, decline ? execution_path::cpu_replay : execution_path::gpu);
+    }
   }
 };
 
@@ -568,7 +615,7 @@ TEST_CASE("bound scan: scalar declarations require matching Parquet storage", "[
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: an undeclared decimal256 does not hide declared rows",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto path  = scratch.file("wide.parquet");
   auto quote = [](std::string const& s) {
@@ -583,7 +630,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: pandas index metadata does not change projected columns",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   std::string kind = GENERATE("pandas", "plain", "range");
   CAPTURE(kind);
@@ -633,22 +680,270 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: a dotted root is not a struct child",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
-  std::string kind = GENERATE("struct-first", "dot-first", "dotted");
+  std::string kind = GENERATE("struct-first", "dot-first", "dotted", "sql-literal");
   CAPTURE(kind);
   auto desc            = ids(sirius::test::write_bound_projection(scratch, kind));
   desc.columns[0].name = "a.b";
   if (kind == "dotted") {
     matches(desc, {{"17"}, {"31"}});
+  } else if (kind == "sql-literal") {
+    desc.columns[0].type = logical_type::make(type_id::STRUCT);
+    REQUIRE_THROWS_AS(build(desc), sirius::not_implemented_exception);
   } else {
     schema_refused(desc);
   }
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: SQL reads the literal struct root or replays",
+                 "[bound_scan][integration]")
+{
+  std::string kind  = GENERATE("sql-twins", "sql-twins-wide", "sql-twins-reversed", "sql-literal");
+  bool allow_replay = GENERATE(true, false);
+  CAPTURE(kind);
+  auto path = sirius::test::write_bound_projection(scratch, kind);
+  check_sql_read("SELECT \"a.b\" FROM read_parquet(" + sql_literal(path) + ")",
+                 "{'b': 99}",
+                 kind != "sql-literal",
+                 allow_replay);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: SQL refuses an ambiguous scalar output before decode",
+                 "[bound_scan][integration]")
+{
+  auto path = sirius::test::write_bound_projection(scratch, "sql-scalar");
+  check_sql_read("SELECT \"a.b\" FROM read_parquet(" + sql_literal(path) + ")", "17", true);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: SQL refuses an ambiguous filter-only root before decode",
+                 "[bound_scan][integration]")
+{
+  auto path = sirius::test::write_bound_projection(scratch, "sql-scalar");
+  check_sql_read(
+    "SELECT k FROM read_parquet(" + sql_literal(path) + ") WHERE \"a.b\" = 17", "5", true);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: SQL distinguishes a renamed root from its physical namesake",
+                 "[bound_scan][integration]")
+{
+  auto ambiguous = sirius::test::write_bound_projection(scratch, "sql-case");
+  auto describe  = ok("DESCRIBE SELECT * FROM read_parquet(" + sql_literal(ambiguous) + ")");
+  std::vector<std::string> names;
+  for (duckdb::idx_t r = 0; r < describe->RowCount(); ++r) {
+    names.push_back(describe->Collection().GetValue(0, r).ToString());
+  }
+  REQUIRE(names == std::vector<std::string>{"x", "X_1", "X_1_1"});
+  SECTION("the renamed root")
+  {
+    check_sql_read("SELECT \"X_1\" FROM read_parquet(" + sql_literal(ambiguous) + ")", "17", true);
+  }
+  SECTION("the first spelling in the same ambiguous file")
+  {
+    check_sql_read("SELECT x FROM read_parquet(" + sql_literal(ambiguous) + ")", "1", true);
+  }
+  SECTION("an unused wide decimal does not change which root DuckDB bound")
+  {
+    auto path = sirius::test::write_bound_projection(scratch, "sql-case-wide");
+    check_sql_read("SELECT \"X_1\" FROM read_parquet(" + sql_literal(path) + ")", "17", true);
+  }
+  SECTION("no case-insensitive duplicate")
+  {
+    auto path = sirius::test::write_bound_projection(scratch, "sql-case-control");
+    check_sql_read("SELECT \"X_1\" FROM read_parquet(" + sql_literal(path) + ")", "99", false);
+  }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: factory declarations use exact physical root spellings",
+                 "[bound_scan][integration]")
+{
+  auto desc = ids(sirius::test::write_bound_projection(scratch, "sql-case"));
+  for (auto [name, value] : {std::pair{"X", "17"}, {"x", "1"}, {"X_1", "99"}}) {
+    CAPTURE(name);
+    desc.columns[0].name = name;
+    matches(desc, {{value}});
+  }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: counting a case-colliding file does not change the count",
+                 "[bound_scan][integration][parquet_name_guard]")
+{
+  auto path  = sirius::test::write_bound_projection(scratch, "sql-case");
+  auto query = "SELECT count(*) FROM read_parquet(" + sql_literal(path) + ")";
+  SECTION("ordinary count")
+  {
+    ok("SET gpu_execution=true");
+    auto before = runtime->get_transparent_execution_stats();
+    auto result = ok(query);
+    auto after  = runtime->get_transparent_execution_stats();
+    CHECK(cpu_rows(*result) == rows{{"1"}});
+    sirius::test::require_execution_path(before, after, sirius::test::execution_path::gpu);
+    CHECK(after.split_physical_rejections == before.split_physical_rejections);
+    CHECK(after.parquet_reader_calls == before.parquet_reader_calls);
+  }
+  SECTION("unfolded count with a row-count carrier")
+  {
+    sirius::test::scoped_sirius_setting no_fold{
+      *con, "disabled_optimizers", "statistics_propagation"};
+    check_sql_read(query, "1", true);
+  }
+  SECTION("filename with a planned carrier")
+  {
+    check_sql_read("SELECT filename FROM read_parquet(" + sql_literal(path) + ")", path, true);
+  }
+  SECTION("filename without a carrier opens the footer but decodes no column")
+  {
+    auto only_structs = sirius::test::write_bound_projection(scratch, "sql-case-struct");
+    auto before       = runtime->get_transparent_execution_stats();
+    check_sql_read(
+      "SELECT filename FROM read_parquet(" + sql_literal(only_structs) + ")", only_structs, false);
+    auto after = runtime->get_transparent_execution_stats();
+    CHECK(after.split_physical_checks > before.split_physical_checks);
+    CHECK(after.parquet_reader_calls == before.parquet_reader_calls);
+  }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a file-order read replays both struct twins in order",
+                 "[bound_scan][integration][parquet_name_guard]")
+{
+  auto path = sirius::test::write_bound_projection(scratch, "sql-twins");
+  ok("SET gpu_execution=true");
+  ok("SET enable_duckdb_fallback=true");
+  auto before = runtime->get_transparent_execution_stats();
+  auto result = ok("SELECT * FROM read_parquet(" + sql_literal(path) + ")");
+  auto after  = runtime->get_transparent_execution_stats();
+  CHECK(cpu_rows(*result) == rows{{"{'b': 7}", "{'b': 99}"}});
+  constexpr auto why = static_cast<size_t>(scan::verdict_reason::parquet_type_unqualified);
+  CHECK(after.split_physical_rejections[why] == before.split_physical_rejections[why] + 1);
+  CHECK(after.parquet_reader_calls == before.parquet_reader_calls);
+  sirius::test::require_execution_path(before, after, sirius::test::execution_path::cpu_replay);
+
+  // A whole row pin supplies identity column IDs and no projection IDs, regardless of
+  // whether DuckDB optimized SELECT * into an explicit reader projection.
+  ok("SET gpu_execution=false");
+  scoped_unpin pin{*con, std::filesystem::path(path).parent_path().filename().string()};
+  auto pinned = con->Query("CALL pin_table(" + sql_literal(path) +
+                           ", tier='gpu', name=" + sql_literal(pin.name) + ")");
+  REQUIRE(pinned);
+  INFO(pinned->GetError());
+  CHECK(pinned->HasError());
+  std::array<std::string, 1> paths{path};
+  CHECK_FALSE(runtime->get_scan_manager().find_pinned_entry_for_parquet_files(paths));
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a pin cannot supply rows under a renamed physical root",
+                 "[bound_scan][integration][parquet_name_guard]")
+{
+  auto path        = sirius::test::write_bound_projection(scratch, "sql-case");
+  std::string tier = GENERATE("gpu", "host", "parquet");
+  bool subset      = GENERATE(false, true);
+  CAPTURE(tier, subset);
+  scoped_unpin pin{*con, std::filesystem::path(path).parent_path().filename().string()};
+  auto result = con->Query("CALL pin_table(" + sql_literal(path) + ", tier=" + sql_literal(tier) +
+                           ", name=" + sql_literal(pin.name) + (subset ? ", cols=['X_1'])" : ")"));
+  REQUIRE(result);
+  INFO(result->GetError());
+  if (tier == "parquet") {
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == 1);
+    CHECK(result->Collection().GetValue(0, 0).GetValue<bool>());
+  } else {
+    REQUIRE(result->HasError());
+    CHECK(result->GetError().find("when case is not compared") != std::string::npos);
+  }
+  std::array<std::string, 1> paths{path};
+  CHECK_FALSE(runtime->get_scan_manager().find_pinned_entry_for_parquet_files(paths));
+  check_sql_read("SELECT \"X_1\" FROM read_parquet(" + sql_literal(path) + ")", "17", true);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: the physical-name table function rejects duplicate bindings",
+                 "[bound_scan][integration][parquet_name_guard]")
+{
+  auto path = sirius::test::write_bound_projection(scratch, "sql-case");
+  ok("SET gpu_execution=true");
+  auto before = runtime->get_transparent_execution_stats();
+  auto result = con->Query("SELECT * FROM sirius_read_parquet(" + sql_literal(path) + ")");
+  auto after  = runtime->get_transparent_execution_stats();
+  REQUIRE(result);
+  INFO(result->GetError());
+  REQUIRE(result->HasError());
+  CHECK(result->GetErrorType() == duckdb::ExceptionType::BINDER);
+  CHECK(result->GetError().find("duplicate column name") != std::string::npos);
+  CHECK(after.executions == before.executions);
+  CHECK(after.split_physical_rejections == before.split_physical_rejections);
+
+  // Distinct SQL aliases can get past the binder; they don't change the file's physical names.
+  check_sql_read(
+    "SELECT w FROM sirius_read_parquet(" + sql_literal(path) + ") AS t(u,v,w)", "99", true, false);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: an explicit schema rename never reads its physical namesake",
+                 "[bound_scan][integration][parquet_name_guard]")
+{
+  std::string kind     = GENERATE("sql-case-control", "sql-case-control-wide");
+  std::string function = GENERATE("read_parquet", "parquet_scan");
+  CAPTURE(kind, function);
+  auto path  = sirius::test::write_bound_projection(scratch, kind);
+  auto query = "SELECT \"X_1\" FROM " + function + "(" + sql_literal(path) +
+               ", schema=map{'y':{name:'X_1',type:'BIGINT',default_value:NULL}})";
+  REQUIRE(cpu_rows(*ok(query)) == rows{{"17"}});
+  ok("SET gpu_execution=true");
+  ok("SET enable_duckdb_fallback=true");
+  constexpr auto reason = static_cast<std::size_t>(scan::verdict_reason::interface_unavailable);
+  auto before           = runtime->get_transparent_execution_stats();
+  auto actual           = cpu_rows(*ok(query));
+  auto after            = runtime->get_transparent_execution_stats();
+  CAPTURE(first_two_rows(actual));
+  CHECK(actual == rows{{"17"}});
+  sirius::test::require_execution_path(
+    before, after, sirius::test::execution_path::plan_time_fallback);
+  CHECK(after.semantic_declines[reason] == before.semantic_declines[reason] + 1);
+
+  ok("SET enable_duckdb_fallback=false");
+  before       = runtime->get_transparent_execution_stats();
+  auto refused = con->Query(query);
+  after        = runtime->get_transparent_execution_stats();
+  REQUIRE(refused);
+  INFO(refused->GetError());
+  REQUIRE(refused->HasError());
+  CHECK(refused->GetError().find("schema that maps columns by name") != std::string::npos);
+  CHECK(after.semantic_declines[reason] == before.semantic_declines[reason] + 1);
+  CHECK(after.executions == before.executions);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+}
+
+TEST_CASE("bound scan: fixture preserves the shared database thread count",
+          "[bound_scan][integration]")
+{
+  auto observer = sirius::test::g_integration_env->make_connection();
+  sirius::test::scoped_sirius_setting gpu(observer, "gpu_execution", false);
+  sirius::test::scoped_sirius_setting threads(observer, "threads", std::uint64_t{2});
+  auto read_threads = [&] {
+    auto value = observer.Query("SELECT current_setting('threads')");
+    REQUIRE_FALSE(value->HasError());
+    return value->Collection().GetValue(0, 0).GetValue<std::int64_t>();
+  };
+  auto before = read_threads();
+  REQUIRE(before == 2);
+  {
+    bound_scan_fixture fixture;
+  }
+  CHECK(read_threads() == before);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: a Parquet Null column cannot be declared INTEGER",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   std::string mode = GENERATE("undeclared", "declared but not output", "output");
   CAPTURE(mode);
@@ -664,7 +959,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: a non-output UINT32 declaration checks the stored file type",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   std::string kind = GENERATE("uint32-v1", "uint32-v2");
   auto desc        = ids(sirius::test::write_bound_projection(scratch, kind));
@@ -679,7 +974,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: validation identifies each bad entry without leaking paths",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   std::vector<std::string> messages;
   for (auto condition : {"empty column",
@@ -745,7 +1040,9 @@ TEST_CASE_METHOD(bound_scan_fixture,
   }
 }
 
-TEST_CASE_METHOD(bound_scan_fixture, "bound scan: contract without SQL binding", "[bound_scan]")
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: contract without SQL binding",
+                 "[bound_scan][integration]")
 {
   auto desc = description(scratch.file("unopened.parquet"));
   auto leaf = planner::make_bound_parquet_scan(
@@ -769,7 +1066,7 @@ TEST_CASE_METHOD(bound_scan_fixture, "bound scan: contract without SQL binding",
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: missing file fails only during execution",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto desc = description(scratch.file("missing.parquet"));
   REQUIRE_FALSE(std::filesystem::exists(desc.files[0].path));
@@ -782,7 +1079,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: twelve scalar types preserve values and nulls",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   struct sample {
     type_id type;
@@ -819,7 +1116,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: a real file without row groups is typed empty",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto path = write("empty", "SELECT 1::BIGINT AS id, true AS flag WHERE false");
   require_no_row_groups(path);
@@ -828,7 +1125,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: projection follows declared names and order",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto path = write(
     "reordered", "SELECT 'extra' AS unused, 7::BIGINT AS amount, false AS flag, 42::BIGINT AS id");
@@ -840,7 +1137,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: footer based ranges partition row identities",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto fixture         = ranges();
   auto left            = ids(fixture.path);
@@ -864,7 +1161,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: files with different physical orders form a union",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto first  = write("first", "SELECT 1::BIGINT AS id, true AS flag");
   auto second = write("second", "SELECT false AS flag, 2::BIGINT AS id");
@@ -875,7 +1172,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: declared schema failures retain their reason",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto recipe = GENERATE(0, 1, 2, 3, 4, 5, 6, 7);
   CAPTURE(recipe);
@@ -898,7 +1195,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: malformed inputs leave the registry unchanged",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto anchor            = build(description(scratch.file("anchor.parquet")));
   auto const original    = planning.read_views->entry_for_scan_node(1).contract.contract_id;
@@ -943,7 +1240,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: unsupported paths and types preserve registry",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto anchor           = build(description(scratch.file("anchor.parquet")));
   auto const original   = planning.read_views->entry_for_scan_node(1).contract.contract_id;
@@ -984,7 +1281,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: no files creates an executable typed empty leaf",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto desc = description(scratch.file("unused.parquet"));
   desc.files.clear();
@@ -1001,16 +1298,12 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: populated matching pins cannot bypass ranges or schema",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto fixture = ranges();
   auto pin_name =
     "bound_scan_pin_" + std::filesystem::path(fixture.path).parent_path().filename().string();
-  struct unpin_guard {
-    duckdb::Connection& con;
-    std::string name;
-    ~unpin_guard() { con.Query("CALL unpin_table(" + sql_literal(name) + ")"); }
-  } cleanup{*con, pin_name};
+  scoped_unpin cleanup{*con, pin_name};
   ok("CALL pin_table(" + sql_literal(fixture.path) + ", tier='gpu', name=" + sql_literal(pin_name) +
      ")");
   std::vector<std::string> paths{fixture.path};
@@ -1038,7 +1331,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: scan occurrences have distinct contracts",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto desc              = description(scratch.file("same.parquet"));
   auto first             = build(desc);
@@ -1065,7 +1358,7 @@ TEST_CASE_METHOD(bound_scan_fixture,
 
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: identity preserves path to range association",
-                 "[bound_scan]")
+                 "[bound_scan][integration]")
 {
   auto desc = description(scratch.file("a.parquet"));
   desc.files.push_back({scratch.file("b.parquet"), {}});

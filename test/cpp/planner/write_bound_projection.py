@@ -2,12 +2,101 @@
 
 import json
 import sys
+from decimal import Decimal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 
+def write_sql_projection(kind, path):
+    if kind == "sql-scalar":
+        table = pa.table(
+            {
+                "a": pa.array([{"b": 701}], type=pa.struct([("b", pa.int64())])),
+                "a.b": [17],
+                "k": [5],
+            }
+        )
+        paths = [("a.b", "INT64", 2), ("a.b", "INT64", 1), ("k", "INT64", 1)]
+    elif kind in ("sql-carrier-twin-wide", "sql-carrier-control-wide"):
+        group = "a" if kind == "sql-carrier-twin-wide" else "other"
+        table = pa.table(
+            {
+                "k": pa.array([123], pa.int64()),
+                group: pa.array([{"b": 7}], type=pa.struct([("b", pa.int32())])),
+                "a.b": [True],
+            }
+        )
+        paths = [("k", "INT64", 1), (group + ".b", "INT32", 2), ("a.b", "BOOLEAN", 1)]
+    elif kind == "sql-case-struct":
+        names = ["x", "X", "X_1"]
+        table = pa.table(
+            [
+                pa.StructArray.from_arrays([pa.array([v])], names=["b"])
+                for v in (1, 17, 99)
+            ],
+            names=names,
+        )
+        paths = [(name + ".b", "INT64", 2) for name in names]
+    elif kind.startswith("sql-case"):
+        names = [
+            "x",
+            "y" if kind.removesuffix("-wide") == "sql-case-control" else "X",
+            "X_1",
+        ]
+        table = pa.table([[1], [17], [99]], names=names)
+        paths = [(name, "INT64", 1) for name in names]
+    else:
+        names = {
+            "sql-twins": ["a", "a.b"],
+            "sql-twins-wide": ["a", "a.b"],
+            "sql-twins-reversed": ["a.b", "a"],
+            "sql-literal": ["a.b"],
+        }[kind]
+        field_type = pa.struct([("b", pa.int32())])
+        table = pa.table(
+            {
+                name: pa.array([{"b": 7 if name == "a" else 99}], type=field_type)
+                for name in names
+            }
+        )
+        paths = [(name + ".b", "INT32", 2) for name in names]
+    if kind.endswith("-wide"):
+        table = table.append_column(
+            "wide", pa.array([Decimal("9" * 39)], type=pa.decimal256(39, 0))
+        )
+        paths.append(("wide", "FIXED_LEN_BYTE_ARRAY", 1))
+
+    # Min/max on the single scalar row would let DuckDB remove the filter-only read.
+    pq.write_table(
+        table,
+        path,
+        compression="NONE",
+        use_dictionary=False,
+        write_statistics=kind != "sql-scalar",
+    )
+    file = pq.ParquetFile(path)
+    assert file.metadata.num_row_groups == file.metadata.num_rows == 1
+    assert file.schema.to_arrow_schema() == table.schema
+    leaves = [file.schema.column(i) for i in range(len(file.schema))]
+    assert [(c.path, c.physical_type, c.max_definition_level) for c in leaves] == paths
+    if kind == "sql-scalar":
+        assert all(
+            file.metadata.row_group(0).column(i).statistics is None
+            for i in range(len(leaves))
+        )
+    if kind.endswith("-wide"):
+        assert (leaves[-1].converted_type, leaves[-1].precision, leaves[-1].scale) == (
+            "DECIMAL",
+            39,
+            0,
+        )
+    assert file.read().equals(table)
+
+
 def main(kind, path):
+    if kind.startswith("sql-"):
+        return write_sql_projection(kind, path)
     ids = pa.array([17, 31], type=pa.int64())
     other = pa.array([701, 903], type=pa.int64())
     if kind in ("pandas", "plain", "range", "mapped"):

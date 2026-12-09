@@ -99,6 +99,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -1602,6 +1603,19 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       verdict_reason::parquet_encrypted,
       "Encrypted Parquet column metadata is not GPU-decodable: " + file_path);
   }
+  // A plain Parquet scan without a declaration or a field-ID mapping looks the statistics of
+  // its data columns up by name and, with a reader projection, names them to the reader: the
+  // names DuckDB bound, or the file's own for a pin. Refuse a file in which a name can select
+  // another field.
+  bool const reads_names = !_info->validate_declared_schema && !mapping &&
+                           _source_kind == parquet_source_kind::PLAIN_PARQUET;
+  auto require_read_names = [&](std::span<std::string const> names) {
+    auto const named = check_parquet_read_names(metadata, names);
+    if (named.approved) return;
+    if (_info->profiles->counters) _info->profiles->counters->record(named.reason);
+    throw unsupported_physical_input(
+      _info->contract_id, file_path, named.reason, named.text + ": " + file_path);
+  };
   if (_info->validate_declared_schema) {
     auto const declared = check_declared_parquet_schema(
       metadata, _info->names, _info->bound_types, resolved_metadata->original_logical_annotations);
@@ -1611,6 +1625,9 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
         _info->contract_id, file_path, declared.reason, declared.text + ": " + file_path);
     }
     schema_validation |= declared.validation;
+  } else if (reads_names) {
+    auto const names = _plan->data_column_names();
+    require_read_names(names);
   }
   if (_source_kind == parquet_source_kind::PLAIN_PARQUET && _plan->has_user_virtual_columns()) {
     int64_t rows = 0;
@@ -1651,6 +1668,10 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   auto const file_carrier_width  = name_result.file_carrier_width;
   bool const carrier_unavailable = !mapping && name_result.carrier_unavailable;
   auto file_options              = _reader_options;
+  // The carrier is one of the file's own names and is selected by name.
+  if (reads_names && file_carrier) {
+    require_read_names(std::span<std::string const>(&*file_carrier, 1));
+  }
   if (carrier_unavailable || metadata_only) {
     file_options = _natural_reader_options;
   } else if (file_carrier && _reader_options->get_column_names() !=

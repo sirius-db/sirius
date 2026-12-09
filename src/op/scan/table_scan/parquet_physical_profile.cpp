@@ -24,6 +24,7 @@
 #include <cudf/io/parquet_io_utils.hpp>
 
 #include <cucascade/cudf/datasource.hpp>
+#include <duckdb/common/case_insensitive_map.hpp>
 
 #include <algorithm>
 #include <exception>
@@ -691,6 +692,40 @@ physical_profile_result check_declared_parquet_schema(
   }
   result.approved   = true;
   result.validation = check_bit(later_check::schema_per_file);
+  return result;
+}
+
+physical_profile_result check_parquet_read_names(cudf::io::parquet::FileMetaData const& metadata,
+                                                 std::span<std::string const> names)
+{
+  physical_profile_result result;
+  auto refuse = [&](std::string text) {
+    result.reason = verdict_reason::parquet_type_unqualified;
+    result.text   = std::move(text);
+    return result;
+  };
+  if (names.empty()) {
+    result.approved = true;
+    return result;
+  }
+  // DuckDB's Parquet reader compares the names of the root fields without regard to case and
+  // renames each one that repeats an earlier name. It renames no root where no two are equal
+  // that way.
+  duckdb::case_insensitive_set_t roots;
+  for (auto const index : io::parquet_helpers::root_children(metadata)) {
+    auto const& name = metadata.schema[index].name;
+    if (!roots.insert(name).second)
+      return refuse("Parquet file has several columns named '" + name +
+                    "' when case is not compared");
+  }
+  std::unordered_set<std::string_view> dotted;
+  for (auto const& name : names)
+    if (name.find('.') != std::string::npos) dotted.insert(name);
+  auto const nested = io::parquet_helpers::nested_field_paths_among(metadata, dotted);
+  if (!nested.empty())
+    return refuse("Parquet column '" + std::string(*nested.begin()) +
+                  "' has the name of a nested field's path");
+  result.approved = true;
   return result;
 }
 

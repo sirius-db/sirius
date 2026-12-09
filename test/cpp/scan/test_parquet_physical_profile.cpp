@@ -31,6 +31,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -276,6 +277,38 @@ TEST_CASE("Parquet wide dotted roots are unambiguous unless a nested path matche
   CHECK_FALSE(refused.approved);
   CHECK(refused.reason == verdict_reason::parquet_type_unqualified);
   CHECK_FALSE(refused.validation.test(static_cast<unsigned>(later_check::schema_per_file)));
+}
+
+TEST_CASE("Parquet read-name checks distinguish ambiguous paths from near misses",
+          "[scan][parquet][profile][parquet_name_guard]")
+{
+  auto check = [](auto const& meta, std::vector<std::string> names, bool approved) {
+    CAPTURE(names);
+    auto result = check_parquet_read_names(meta, names);
+    CHECK(result.approved == approved);
+    CHECK(result.reason ==
+          (approved ? verdict_reason::none : verdict_reason::parquet_type_unqualified));
+  };
+  auto repeated =
+    one_group_footer({{"x", pq::Type::INT64}, {"X", pq::Type::INT64}, {"k", pq::Type::INT64}});
+  check(repeated, {}, true);
+  check(repeated, {"x"}, false);
+  check(repeated, {"k"}, false);
+
+  auto nested      = one_group_footer({{"b", pq::Type::INT64}}, "a");
+  auto add_literal = [&](std::string name) {
+    auto leaf = nested.schema.back();
+    leaf.name = std::move(name);
+    nested.schema.push_back(std::move(leaf));
+    ++nested.schema.front().num_children;
+  };
+  add_literal("a.b");
+  check(nested, {"a.b"}, false);
+  std::rotate(nested.schema.begin() + 1, nested.schema.end() - 1, nested.schema.end());
+  check(nested, {"a.b"}, false);
+  nested.schema[1].name = "A.b";
+  add_literal("a.bc");
+  check(nested, {"A.b", "a.bc"}, true);
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,

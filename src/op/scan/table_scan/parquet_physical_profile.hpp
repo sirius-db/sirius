@@ -65,6 +65,18 @@ physical_profile_result check_declared_parquet_schema(
   std::span<duckdb::LogicalType const> declared_types,
   std::span<uint8_t const> original_logical_annotations = {});
 
+// Refuses a file in which one of @p names, the names a scan reads the file's columns by, can
+// select a field other than the one bound to it:
+// - the file has root fields whose names are equal without regard to case. DuckDB's Parquet
+//   reader renames the later ones, so a name it bound need not be the name of its field and
+//   may be the name of another;
+// - a name is also the dotted path of a nested field, which is how the cuDF reader names
+//   nested fields, whichever of the two fields comes first.
+// It does not check that a name exists, has a type, or is at a position. Approves when there
+// is no name. Reads the schema tree only.
+physical_profile_result check_parquet_read_names(cudf::io::parquet::FileMetaData const&,
+                                                 std::span<std::string const> names);
+
 struct iceberg_table_schema {
   struct field {
     std::string name;
