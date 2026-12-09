@@ -263,7 +263,8 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
                                                              std::move(channels[0]),
                                                              std::move(channels[1]),
                                                              std::move(channels[2]),
-                                                             std::move(channels[3]));
+                                                             std::move(channels[3]),
+                                                             stream);
     }
     case OpId::Lz4:
       return make_simple_payload<lz4_compressed_representation, leaf_meta::lz4>(

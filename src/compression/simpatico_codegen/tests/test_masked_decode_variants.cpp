@@ -45,6 +45,7 @@
 #include "codegen/selection/selection.hpp"
 #include "decode_session_test_access.hpp"
 #include "gpu_encode.hpp"
+#include "operators/onpair_representation.hpp"
 #include "test_utils.hpp"
 
 #include <rmm/cuda_stream.hpp>
@@ -1714,6 +1715,30 @@ bool run_str_split_onpair_selected()
                     error.c_str());
       }
     }
+
+    // str_split widens chars past 2 GiB to UINT32 and the selected decode's destination
+    // offsets are INT32, so OnPair chars of a widened type must take the full route.
+    std::vector<std::uint8_t> chars;
+    for (auto const& value : values)
+      chars.insert(chars.end(), value.begin(), value.end());
+    chars.resize((chars.size() + 3) / 4 * 4, 0);
+    rmm::device_buffer device_chars(chars.data(), chars.size(), stream, mr);
+    auto widened = simpatico::onpair_compressed_representation::encode(
+      static_cast<std::uint8_t const*>(device_chars.data()),
+      chars.size(),
+      cudf::data_type{cudf::type_id::UINT32},
+      static_cast<cudf::size_type>(chars.size() / 4),
+      simpatico::onpair_encoder_config{},
+      stream,
+      mr);
+    auto& plan      = *in_memory.columns[0].plan_tree;
+    auto const leaf = std::find_if(
+      plan.nodes.begin(), plan.nodes.end(), [&](auto const& node) { return node.op == op; });
+    REQUIRE_MSG(leaf != plan.nodes.end() && leaf->rep, "%s chars leaf missing", op.c_str());
+    leaf->rep = std::move(widened);
+    REQUIRE_MSG(simpatico::probe_column(plan).compact_route == sirius::codegen::decode_route::full,
+                "widened %s chars took the str_split selected route",
+                op.c_str());
   }
   std::printf("PASS: str_split onpair selected decode\n");
   return true;

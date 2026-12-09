@@ -13,6 +13,7 @@
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
 #include "codegen/plan/validity.hpp"
+#include "decode_session_test_access.hpp"
 #include "operators/onpair_representation.hpp"
 #include "test_utils.hpp"
 
@@ -30,6 +31,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -1255,21 +1257,32 @@ void test_onpair_corrupt_metadata()
       channels.emplace_back(bd.name, static_cast<std::size_t>(bd.size_bytes));
   }
   expect(channels.size() == 4, "onpair leaf found");
-  auto column = [&](cudf::type_id id, std::size_t bytes) {
-    auto const width = static_cast<std::size_t>(cudf::size_of(cudf::data_type{id}));
-    return cudf::make_fixed_width_column(cudf::data_type{id},
-                                         static_cast<cudf::size_type>(bytes / width),
-                                         cudf::mask_state::UNALLOCATED,
-                                         stream,
-                                         mr);
+  auto const& nodes = ct.columns[0].plan_tree->nodes;
+  auto const leaf   = std::find_if(
+    nodes.begin(), nodes.end(), [](auto const& node) { return node.op == "onpair_strings"; });
+  expect(leaf != nodes.end() && leaf->rep, "onpair representation found");
+  auto const stored = leaf->rep->named_channels(stream);
+  // A copy of stored channel i, resized to @p bytes.
+  auto column = [&](std::size_t i, std::size_t bytes) {
+    auto const type  = stored[i].view.type();
+    auto const width = static_cast<std::size_t>(cudf::size_of(type));
+    auto out         = cudf::make_fixed_width_column(
+      type, static_cast<cudf::size_type>(bytes / width), cudf::mask_state::UNALLOCATED, stream, mr);
+    cuda_check(cudaMemsetAsync(out->mutable_view().head<void>(), 0, bytes, stream.get()));
+    cuda_check(cudaMemcpyAsync(out->mutable_view().head<void>(),
+                               stored[i].view.head<void>(),
+                               std::min(bytes, channels[i].second),
+                               cudaMemcpyDeviceToDevice,
+                               stream.get()));
+    return out;
   };
   auto rebuild = [&](simpatico::leaf_meta::onpair const& meta, std::size_t sidecar_bytes) {
-    return simpatico::onpair_compressed_representation::from_channels(
-      meta,
-      column(cudf::type_id::UINT32, channels[0].second),
-      column(cudf::type_id::UINT32, sidecar_bytes),
-      column(cudf::type_id::UINT8, channels[2].second),
-      column(cudf::type_id::UINT8, channels[3].second));
+    return simpatico::onpair_compressed_representation::from_channels(meta,
+                                                                      column(0, channels[0].second),
+                                                                      column(1, sidecar_bytes),
+                                                                      column(2, channels[2].second),
+                                                                      column(3, channels[3].second),
+                                                                      stream);
   };
   expect(rebuild(good, channels[1].second) != nullptr, "the stored metadata rebuilds");
   auto with = [&](auto change) {
@@ -1291,6 +1304,8 @@ void test_onpair_corrupt_metadata()
        m.uncompressed_size = 3;
      })},
     {"more codes than stored", with([](auto& m) { m.n_tokens += 100000; })},
+    {"stored size below the decoded size", with([](auto& m) { m.uncompressed_size = 8; })},
+    {"stored size above the decoded size", with([](auto& m) { m.uncompressed_size += 16; })},
   };
   for (auto const& [what, meta] : bad) {
     expect(throws<std::invalid_argument>([&] { rebuild(meta, channels[1].second); }),
@@ -1368,10 +1383,15 @@ void test_onpair_strings_padded_chars()
     cuda_check(
       cudaMemcpyAsync(got.data(), out.data(), got.size(), cudaMemcpyDeviceToHost, stream.get()));
 
-    auto hits = rep->equal_any(offsets_view, {"x", "carefully final deposits 7"}, stream, mr);
+    std::array const streams{stream};
+    simpatico::decode_session session{streams, mr};
+    auto hits = rep->equal_any(offsets_view,
+                               {"x", "carefully final deposits 7"},
+                               simpatico::decode_session_test_access::frame(session));
     std::vector<std::uint8_t> h(values.size());
     cuda_check(cudaMemcpyAsync(
       h.data(), hits->view().data<std::uint8_t>(), h.size(), cudaMemcpyDeviceToHost, stream.get()));
+    session.finish();
     stream.sync();
     expect(got == padded, ("padded chars decode exactly, pad " + std::to_string(pad)).c_str());
     for (std::size_t i = 0; i < values.size(); ++i) {

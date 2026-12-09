@@ -108,13 +108,15 @@ struct onpair_compressed_representation : standalone_compressed_representation {
   std::vector<compressible_output> named_channels(::cuda::stream_ref) const override;
   leaf_meta_v describe_meta() const override;
 
-  /// Rebuilds a representation from its stored channels (in named_channels() order).
+  /// Rebuilds a representation from its stored channels (in named_channels() order), checking
+  /// the sidecar's total against the stored size, read on @p stream.
   static std::unique_ptr<onpair_compressed_representation> from_channels(
     leaf_meta::onpair const& meta,
     std::unique_ptr<cudf::column> codes,
     std::unique_ptr<cudf::column> sidecar,
     std::unique_ptr<cudf::column> dict,
-    std::unique_ptr<cudf::column> lens);
+    std::unique_ptr<cudf::column> lens,
+    ::cuda::stream_ref stream);
 
   /// Decodes only the byte ranges [src[i], src[i] + dst[i + 1] - dst[i]) of the
   /// uncompressed bytes, to out + dst[i]: the n ranges ascend and do not overlap, and only
@@ -130,8 +132,7 @@ struct onpair_compressed_representation : standalone_compressed_representation {
   /// string_aligned encoding.
   std::unique_ptr<cudf::column> equal_any(cudf::column_view offsets,
                                           std::vector<std::string> const& literals,
-                                          ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr) const;
+                                          decode_frame& frame) const;
 
   /// The dictionary's tokens, host side, indexed by code.
   std::vector<std::string> tokens(::cuda::stream_ref stream) const;

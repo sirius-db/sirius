@@ -760,7 +760,7 @@ std::unique_ptr<cudf::column> DecodeWalk::answer_from_codes(NodeId nid)
     if (channel == node.channels.end() || !channel->second) return nullptr;
     offsets = std::move(terminal_entry(value, *channel->second));
   }
-  return chars->equal_any(offsets->view(), pred->equals_any, frame.stream(), frame.mr());
+  return chars->equal_any(offsets->view(), pred->equals_any, frame);
 }
 
 // Split a bitjoin node's packed leaf back into its input field values, keyed in
@@ -1489,11 +1489,13 @@ std::optional<str_split_shape> locate_str_split_shape(PlanTree const& tree)
                                      [&](auto const& e) { return e.channel == name; });
       if (edge != node.children.end()) {
         // An OnPair leaf decodes just the batches the byte ranges reach into, its sidecar
-        // being indexed by decoded byte.
+        // being indexed by decoded byte. Widened (over 2 GiB) chars stay on the full route:
+        // the selected decode's destination offsets are INT32.
         if (edge->child >= tree.nodes.size()) { return std::nullopt; }
         PlanNode const& child = tree.nodes[edge->child];
         auto const* rep       = child.rep.get();
-        if (!child.children.empty() || rep == nullptr || rep->kind() != OpId::OnPair) {
+        if (!child.children.empty() || rep == nullptr || rep->kind() != OpId::OnPair ||
+            rep->decoded_type().id() != cudf::type_id::UINT8) {
           return std::nullopt;
         }
         chars_ok        = true;

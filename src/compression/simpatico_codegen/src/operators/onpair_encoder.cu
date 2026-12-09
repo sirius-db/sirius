@@ -85,10 +85,12 @@ constexpr std::uint32_t kMaxSharedSlots = 16384;
 
 __host__ __device__ inline std::uint32_t slot_fingerprint(std::uint32_t hash) { return hash >> 20; }
 
-/// Loads the 16 bytes at @p p (zero past @p avail) with aligned 8-byte loads only, so no
-/// load touches a word that holds no requested byte.
+/// Loads the 16 bytes at @p p (zero past @p avail) with aligned 8-byte loads, so no load
+/// touches a word that holds no requested byte; the word holding @p data_last, the
+/// buffer's last byte, is read a byte at a time when the buffer ends inside it.
 __device__ inline void load_window(std::uint8_t const* p,
                                    std::uint32_t avail,
+                                   std::uintptr_t data_last,
                                    std::uint64_t& lo,
                                    std::uint64_t& hi)
 {
@@ -98,7 +100,12 @@ __device__ inline void load_window(std::uint8_t const* p,
   auto const last  = addr + min(avail, kMaxToken) - 1;
   auto word        = [&](int k) -> std::uint64_t {
     auto const w = reinterpret_cast<std::uintptr_t>(base + k);
-    return w <= last ? __ldg(base + k) : 0;
+    if (w > last) return 0;
+    if (w + 7 <= data_last) return __ldg(base + k);
+    std::uint64_t v = 0;
+    for (std::uintptr_t b = w; b <= data_last; ++b)
+      v |= std::uint64_t{__ldg(reinterpret_cast<std::uint8_t const*>(b))} << ((b - w) * 8);
+    return v;
   };
   std::uint64_t const w0 = word(0), w1 = word(1), w2 = shift ? word(2) : 0;
   lo = shift ? (w0 >> shift) | (w1 << (64 - shift)) : w0;
@@ -147,10 +154,11 @@ __device__ inline std::uint32_t longest_match(parse_table const& t,
   return (1u << 16) | t.byte_id[first];
 }
 
-/// Greedily parses the bytes [pos, end) of @p chars, appending the codes to out[n..cap)
-/// when Write; returns n plus the number of codes.
+/// Greedily parses the bytes [pos, end) of the @p n_chars bytes at @p chars, appending the
+/// codes to out[n..cap) when Write; returns n plus the number of codes.
 template <bool Write>
 __device__ inline std::uint32_t parse_range(std::uint8_t const* chars,
+                                            std::uint64_t n_chars,
                                             std::uint64_t pos,
                                             std::uint64_t end,
                                             parse_table const& table,
@@ -159,10 +167,11 @@ __device__ inline std::uint32_t parse_range(std::uint8_t const* chars,
                                             std::uint32_t cap,
                                             std::uint16_t* out)
 {
+  auto const data_last = reinterpret_cast<std::uintptr_t>(chars) + n_chars - 1;
   while (pos < end) {
     auto const avail = static_cast<std::uint32_t>(min(end - pos, std::uint64_t{kMaxToken}));
     std::uint64_t lo, hi;
-    load_window(chars + pos, avail, lo, hi);
+    load_window(chars + pos, avail, data_last, lo, hi);
     std::uint32_t const m = longest_match(table, fps, lo, hi, avail);
     if constexpr (Write) {
       if (n < cap) out[n] = static_cast<std::uint16_t>(m & 0xffff);
@@ -217,6 +226,7 @@ __global__ void __launch_bounds__(kParseThreads) parse_segments(std::uint8_t con
   if (offsets == nullptr) {
     std::uint64_t const begin = seg * segment_bytes;
     n                         = parse_range<true>(chars,
+                          n_chars,
                           begin,
                           std::min<std::uint64_t>(begin + segment_bytes, n_chars),
                           table,
@@ -227,6 +237,7 @@ __global__ void __launch_bounds__(kParseThreads) parse_segments(std::uint8_t con
   } else {
     for (std::uint64_t r = seg_first[seg]; r < seg_first[seg + 1]; ++r)
       n = parse_range<true>(chars,
+                            n_chars,
                             static_cast<std::uint64_t>(offsets[r]),
                             static_cast<std::uint64_t>(offsets[r + 1]),
                             table,
@@ -313,8 +324,15 @@ __global__ void __launch_bounds__(kParseThreads) probe_segments(std::uint8_t con
   std::uint32_t n         = 0;
   if (seg < n_probe) {
     std::uint64_t const begin = seg * stride;
-    n                         = parse_range<false>(
-      chars, begin, std::min<std::uint64_t>(begin + probe_len, n_chars), table, fps, 0, 0, nullptr);
+    n                         = parse_range<false>(chars,
+                           n_chars,
+                           begin,
+                           std::min<std::uint64_t>(begin + probe_len, n_chars),
+                           table,
+                           fps,
+                           0,
+                           0,
+                           nullptr);
   }
   for (int o = 16; o > 0; o >>= 1)
     n += __shfl_down_sync(0xffffffffu, n, o);

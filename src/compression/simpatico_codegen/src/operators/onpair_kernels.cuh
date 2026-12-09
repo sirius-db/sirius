@@ -220,11 +220,13 @@ __device__ __forceinline__ std::uint32_t decode_batch(dictionary_planes<W> const
 }
 
 /// Fixed input: one warp per batch of 32*K codes; `sidecar[b]` is batch b's output offset.
+/// Stores stop at `out_bytes`, whatever the sidecar says.
 template <int K, int W, int H>
 __global__ void __launch_bounds__(kThreads, 4)
   decode_fixed_input(dictionary_planes<W> p,
                      std::uint32_t const* __restrict__ sidecar,
                      std::uint8_t* __restrict__ out,
+                     std::uint64_t out_bytes,
                      std::uint64_t n_codes,
                      std::uint64_t num_batches)
 {
@@ -241,8 +243,10 @@ __global__ void __launch_bounds__(kThreads, 4)
   std::uint32_t const cursor = __ldg(sidecar + batch);
   std::uint32_t const shift  = cursor & 15u;
   std::uint8_t* scratch      = s_scratch[warp] + shift;
-  std::uint32_t const total =
+  std::uint32_t const decoded =
     decode_batch<K, W, H>(p, batch, n_codes, lane, scratch, s_queue[warp]);
+  std::uint64_t const room  = cursor < out_bytes ? out_bytes - cursor : 0u;
+  std::uint32_t const total = decoded < room ? decoded : static_cast<std::uint32_t>(room);
 
   std::uint8_t* dst        = out + cursor;
   std::uint32_t const head = min((16u - shift) & 15u, total);

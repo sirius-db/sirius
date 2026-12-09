@@ -6,6 +6,7 @@
 #include "decode/decode_session.hpp"
 #include "onpair_kernels.cuh"
 #include "onpair_representation.hpp"
+#include "util/host_observation.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
@@ -18,10 +19,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -84,8 +87,8 @@ void launch_fastpair(onpair_compressed_representation const& rep,
   }
   auto const blocks =
     static_cast<unsigned>((num_batches + dd::kWarpsPerBlock - 1) / dd::kWarpsPerBlock);
-  dd::decode_fixed_input<kOnPairK, W, kHoist>
-    <<<blocks, dd::kThreads, 0, stream>>>(planes, sidecar, out, rep.n_tokens, num_batches);
+  dd::decode_fixed_input<kOnPairK, W, kHoist><<<blocks, dd::kThreads, 0, stream>>>(
+    planes, sidecar, out, rep.uncompressed_bytes, rep.n_tokens, num_batches);
 }
 
 std::atomic<std::uint64_t> decode_launches{0};
@@ -198,11 +201,10 @@ std::vector<std::string> onpair_compressed_representation::tokens(::cuda::stream
 }
 
 std::unique_ptr<cudf::column> onpair_compressed_representation::equal_any(
-  cudf::column_view offsets,
-  std::vector<std::string> const& literals,
-  ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  cudf::column_view offsets, std::vector<std::string> const& literals, decode_frame& frame) const
 {
+  auto const stream = frame.stream();
+  auto const mr     = frame.mr();
   if (!string_aligned) {
     throw std::invalid_argument("onpair: equality on codes needs a string-aligned encoding");
   }
@@ -263,13 +265,22 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::equal_any(
     check_cuda(cudaMemsetAsync(out, 0, n_rows, stream.get()), "fill");
     return result;
   }
-  rmm::device_buffer d_bytes(
-    lit_bytes.data(), lit_bytes.size() * sizeof(std::uint32_t), stream, mr);
-  rmm::device_buffer d_first(
-    lit_first.data(), lit_first.size() * sizeof(std::uint32_t), stream, mr);
   if (lit_codes.empty()) { lit_codes.push_back(0); }  // only empty literals
-  rmm::device_buffer d_codes(
-    lit_codes.data(), lit_codes.size() * sizeof(std::uint16_t), stream, mr);
+  // The copies may read their sources after this returns, so stage them in frame storage.
+  auto const upload = [&](auto const& values) {
+    using T          = typename std::decay_t<decltype(values)>::value_type;
+    auto const host  = frame.host_array<T>(values.size());
+    auto const bytes = values.size() * sizeof(T);
+    std::memcpy(host.data(), values.data(), bytes);
+    rmm::device_buffer device(bytes, stream, mr);
+    check_cuda(
+      cudaMemcpyAsync(device.data(), host.data(), bytes, cudaMemcpyHostToDevice, stream.get()),
+      "upload literals");
+    return device;
+  };
+  auto const d_bytes = upload(lit_bytes);
+  auto const d_first = upload(lit_first);
+  auto const d_codes = upload(lit_codes);
   dd::code_literals const list{static_cast<std::uint32_t const*>(d_bytes.data()),
                                static_cast<std::uint32_t const*>(d_first.data()),
                                static_cast<std::uint16_t const*>(d_codes.data()),
@@ -334,7 +345,8 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
   std::unique_ptr<cudf::column> codes,
   std::unique_ptr<cudf::column> sidecar,
   std::unique_ptr<cudf::column> dict,
-  std::unique_ptr<cudf::column> lens)
+  std::unique_ptr<cudf::column> lens,
+  ::cuda::stream_ref stream)
 {
   if ((meta.w != 8 && meta.w != 16) || meta.code_bits == 0 || meta.code_bits > 16) {
     throw std::invalid_argument("onpair: unsupported stored configuration");
@@ -362,6 +374,14 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
         batches * kOnPairBatchCodes * meta.code_bits / 32 + 1 ||
       static_cast<std::uint64_t>(sidecar->size()) != batches + 1) {
     throw std::invalid_argument("onpair: stored channels do not match the leaf metadata");
+  }
+  // The decoder writes as many bytes as the codes decode to, the sidecar's last entry, into an
+  // output of the stored size.
+  std::uint32_t decoded_bytes = 0;
+  read_device_bytes_completed(
+    &decoded_bytes, sidecar->view().head<std::uint32_t>() + batches, sizeof(decoded_bytes), stream);
+  if (decoded_bytes != meta.uncompressed_size) {
+    throw std::invalid_argument("onpair: stored size does not match the decoded size");
   }
   auto rep = std::make_unique<onpair_compressed_representation>(
     type, static_cast<cudf::size_type>(meta.uncompressed_size / cudf::size_of(type)));
