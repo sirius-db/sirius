@@ -10,7 +10,7 @@ Sirius is a _GPU-native SQL engine_ under the [Apache-2.0 license](./LICENSE). G
 ## Becoming a Maintainer
 
 1. A maintainer opens a nomination issue with a short rationale and links to representative work (reviews and design input, not only authored PRs).
-2. A nomination is approved after seven calendar days with support from at least two maintainers other than the nominator, and no unresolved objections. Support and objections are recorded as comments on the issue.
+2. A nomination is approved after seven calendar days with support from at least two maintainers other than the nominator, and no unresolved objections. Maintainers can show support by commenting on the nomination issue or adding a :thumbsup: reaction to the issue itself. Objections must be posted as comments on the nomination issue.
 3. On approval, a pull request adds the person to [MAINTAINERS.md](./MAINTAINERS.md) and access is granted.
 
 Signals we look for: sustained contribution, sound judgment in review and design discussion, and reliability.
