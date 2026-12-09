@@ -52,6 +52,7 @@ CHECKPOINT;
 
 # ---- case: checked division - safe numeric column pairs stay on the GPU
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok
@@ -144,6 +145,7 @@ RESET expression_evaluator_strategy;
 
 # ---- case: checked division - zero divisors use DuckDB error semantics
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok
@@ -300,6 +302,7 @@ RESET expression_evaluator_strategy;
 # The C++ case runs with fallback on and reads the counters. Here fallback stays off, except in the
 # two fallback blocks, so that a result without an error is a GPU result.
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok
@@ -422,6 +425,7 @@ RESET expression_evaluator_strategy;
 # on the GPU for a column divisor and for a constant one. The loop variable is a pair, as in the C++
 # loop: a type, and the row id of div_min that holds this type's minimum.
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok
@@ -552,6 +556,7 @@ RESET expression_evaluator_strategy;
 # Under a CASE that excludes it, % is retried on the other row and stays on the GPU. The loop variable
 # is a pair, as in the C++ loop: a type, and the group of div_mixed that holds this type's minimum.
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok

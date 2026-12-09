@@ -289,6 +289,7 @@ INSERT INTO far VALUES (0, '2024-03-10 01:02:03'), (1, '2300-01-01 00:00:00'), (
 statement ok
 CHECKPOINT;
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok
@@ -429,6 +430,7 @@ INSERT INTO far VALUES (0, '2024-03-10 01:02:03'), (1, '2300-01-01 00:00:00'), (
 statement ok
 CHECKPOINT;
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok
@@ -567,6 +569,7 @@ INSERT INTO far VALUES (0, '2024-03-10 01:02:03'), (1, '2300-01-01 00:00:00'), (
 statement ok
 CHECKPOINT;
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok
@@ -692,6 +695,7 @@ INSERT INTO timestamps VALUES (10, NULL);
 statement ok
 CHECKPOINT;
 
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
 foreach strategy materialize ast_interpret ast_jit
 
 statement ok

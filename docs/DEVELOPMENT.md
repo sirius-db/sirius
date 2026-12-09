@@ -150,8 +150,11 @@ Every file follows one pattern (`test/sql/gpu/cte.test` is a short example):
   reduction order (`round(avg(v), 6)`), and keep a check of result column types in C++
   (`test/cpp/integration/test_gpu_result_types.cpp`).
 - A file that runs once for each expression evaluator strategy names the strategies in its
-  `foreach strategy` line. The C++ tests take them from `each_expression_evaluator_strategy()`:
-  when a strategy is added, add it to those lines (`grep -l "foreach strategy" test/sql/gpu`).
+  `foreach strategy` line. A line that lists every strategy stands for the C++
+  `each_expression_evaluator_strategy()`: when a strategy is added, add it to those lines
+  (`grep -n "foreach strategy.*nvrtc_jit" test/sql/gpu`). The lines with three strategies in
+  `division.test` and `timestamp_extraction.test` keep the list that their C++ cases name; do
+  not add a strategy there.
 - `sirius_execution_stats()` returns the execution counters (rebinds, executions, fallbacks,
   mismatches) as one row. It exists only with `SIRIUS_ENABLE_TEST_OPTIONS=1`, which the runner
   script sets. Read it into a table (`CREATE TEMP TABLE s AS SELECT * FROM sirius_execution_stats()`)
