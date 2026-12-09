@@ -1225,9 +1225,16 @@ TEST_CASE("full-key framed window exchange covers unpartitioned and partitioned 
   CHECK(window->partition_columns().size() == (partitioned ? 1U : 0U));
 
   REQUIRE(window->children.size() == 1);
-  auto* merge = window->children[0].get();
+  auto* index_op = window->children[0].get();
+  REQUIRE(index_op->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  CHECK(index_op->is_sink());
+  CHECK(window->input_barrier_for(*index_op) == MemoryBarrierType::FULL);
+
+  REQUIRE(index_op->children.size() == 1);
+  auto* merge = index_op->children[0].get();
   REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
-  CHECK(window->input_barrier_for(*merge) == MemoryBarrierType::FULL);
+  CHECK_FALSE(merge->is_sink());
+  CHECK(merge->is_source());
 
   auto* partition = merge->children[0].get();
   REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
@@ -1250,6 +1257,11 @@ TEST_CASE("full-key framed window exchange covers unpartitioned and partitioned 
   auto* port = window->get_port("default");
   REQUIRE(port != nullptr);
   CHECK(port->type == MemoryBarrierType::FULL);
+  REQUIRE(port->src_pipeline != nullptr);
+  // MERGE_SORT and WINDOW_INDEX fuse into a single pipeline with MERGE_SORT at source and
+  // WINDOW_INDEX at sink.
+  CHECK(port->src_pipeline->get_source().get() == merge);
+  CHECK(port->src_pipeline->get_sink().get() == index_op);
   auto const hint = window->get_next_task_hint();
   REQUIRE(hint.has_value());
   CHECK(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);

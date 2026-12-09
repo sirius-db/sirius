@@ -1992,7 +1992,9 @@ void insert_gpu_pipeline_operators_recursive(
           window.order(),
           slot->estimated_cardinality,
           sirius::planner::sort_exchange_options::from(op_params,
-                                                       sirius::op::split_equal_keys::yes));
+                                                       sirius::op::split_equal_keys::yes),
+          window.range_index(),
+          window.restore_key_types());
       } else {
         slot->children[0] = build_window_exchange(std::move(slot->children[0]),
                                                   keys,

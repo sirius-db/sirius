@@ -136,7 +136,12 @@ sirius_physical_window::sirius_physical_window(duckdb::vector<logical_type> outp
     _prepared_types(std::move(prepared_types)),
     _input_width(input_width),
     _partition_columns(plan.group_columns),
-    _mode(framed_mode{std::move(plan), cut_mode})
+    _mode(framed_mode{
+      std::move(plan),
+      cut_mode,
+      cut_mode == framed_cut_mode::full_key ? std::make_shared<window_range_index>() : nullptr,
+      std::nullopt,
+      false})
 {
   auto const& framed    = std::get<framed_mode>(_mode).plan;
   auto const valid_slot = [&](cudf::size_type slot) {
@@ -177,6 +182,34 @@ window_order const& sirius_physical_window::order() const
   return unordered;
 }
 
+std::shared_ptr<window_range_index> sirius_physical_window::range_index() const
+{
+  if (auto const* framed = std::get_if<framed_mode>(&_mode)) { return framed->range_index; }
+  return nullptr;
+}
+
+std::vector<std::optional<cudf::data_type>> sirius_physical_window::restore_key_types() const
+{
+  auto const* framed = std::get_if<framed_mode>(&_mode);
+  if (!framed) { return {}; }
+  auto const logical_cols  = logical_type_columns(framed->plan);
+  auto const needs_logical = [&](cudf::size_type slot) -> std::optional<cudf::data_type> {
+    if (std::find(logical_cols.begin(), logical_cols.end(), slot) == logical_cols.end()) {
+      return std::nullopt;
+    }
+    return require_cudf_type(_prepared_types[static_cast<std::size_t>(slot)]);
+  };
+  std::vector<std::optional<cudf::data_type>> out;
+  out.reserve(_partition_columns.size() + framed->plan.order.columns.size());
+  for (auto const slot : _partition_columns) {
+    out.push_back(needs_logical(slot));
+  }
+  for (auto const slot : framed->plan.order.columns) {
+    out.push_back(needs_logical(slot));
+  }
+  return out;
+}
+
 MemoryBarrierType sirius_physical_window::input_barrier_for(
   sirius_physical_operator const& producer) const
 {
@@ -198,6 +231,18 @@ std::unique_ptr<operator_data> sirius_physical_window::get_next_task_input_data(
   if (port->type == MemoryBarrierType::FULL && port->src_pipeline &&
       !port->src_pipeline->is_pipeline_finished()) {
     return nullptr;
+  }
+  if (auto* framed = std::get_if<framed_mode>(&_mode);
+      framed && framed->cut_mode == framed_cut_mode::full_key) {
+    if (!framed->claims) {
+      framed->range_index->finalize();
+      framed->claims.emplace(
+        framed->range_index->descriptors(), framed->plan, framed->allow_detached_rows);
+    }
+    auto claimed = framed->claims->claim_next(*port->repo);
+    if (!claimed) { return nullptr; }
+    return std::make_unique<window_cursor_task_data>(
+      claimed->primary_index, std::move(claimed->primary_batch), std::move(claimed->neighbours));
   }
   // CONCAT preserves bucket indices in its ordinary publication. The base acquisition only
   // pops repository partition 0. Drain all buckets here, including gaps, one assembled batch

@@ -103,6 +103,7 @@ struct framed_window_plan : window_aggregate_plan {
     std::variant<empty_frame, rows_frame, peer_range_frame, offset_range_frame>;
 
   struct frame {
+    window_frame definition;
     frame_strategy strategy;
     /// Indices into `requests` of the requests over this frame.
     std::vector<std::size_t> requests;

@@ -32,6 +32,7 @@
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_index.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 
@@ -762,11 +763,16 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   std::vector<duckdb::idx_t> const& partition_slots,
   op::window_order const& order,
   std::size_t estimated_cardinality,
-  sort_exchange_options options)
+  sort_exchange_options options,
+  std::shared_ptr<op::window_range_index> range_index,
+  std::vector<std::optional<cudf::data_type>> restore_keys)
 {
   if (!child) { throw std::invalid_argument("Window exchange requires a prepared child"); }
   if (options.split_equal_keys == op::split_equal_keys::no && partition_slots.empty()) {
     throw std::invalid_argument("Sorted window exchange requires a PARTITION BY");
+  }
+  if (options.split_equal_keys == op::split_equal_keys::no && range_index != nullptr) {
+    throw std::invalid_argument("Partition-cut window sort exchange does not use a range index");
   }
   if (partition_slots.empty() && order.columns.empty()) {
     throw std::invalid_argument("Sorted window exchange requires at least one sort key");
@@ -785,10 +791,13 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
                                                                slot);
   };
   duckdb::vector<duckdb::BoundOrderByNode> orders;
+  std::vector<cudf::size_type> group_cols;
+  group_cols.reserve(partition_slots.size());
   // Any fixed order of the partition keys makes equal keys adjacent.
   for (auto const slot : partition_slots) {
     orders.emplace_back(
       duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_FIRST, reference(slot));
+    group_cols.push_back(static_cast<cudf::size_type>(slot));
   }
   for (std::size_t i = 0; i < order.columns.size(); ++i) {
     if (order.columns[i] < 0) {
@@ -811,7 +820,16 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
     throw std::invalid_argument(
       "Full-key window sort exchange cannot cut on a shorter boundary prefix");
   }
-  return build_sort_exchange(std::move(local_sort), options);
+  auto merge = build_sort_exchange(std::move(local_sort), options);
+  if (!range_index) { return merge; }
+  auto index_op = duckdb::make_uniq<op::sirius_physical_window_index>(
+    types,
+    estimated_cardinality,
+    op::window_key_spec{std::move(group_cols), order},
+    std::move(restore_keys),
+    std::move(range_index));
+  index_op->children.push_back(std::move(merge));
+  return index_op;
 }
 
 namespace {

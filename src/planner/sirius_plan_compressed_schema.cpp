@@ -482,6 +482,7 @@ void propagate_compressed_schema(duckdb::unique_ptr<sirius::op::sirius_physical_
            slot->type != sirius::op::SiriusPhysicalOperatorType::SORT_PARTITION &&
            slot->type != sirius::op::SiriusPhysicalOperatorType::SORT_SAMPLE &&
            slot->type != sirius::op::SiriusPhysicalOperatorType::SORT_KEY_SAMPLE &&
+           slot->type != sirius::op::SiriusPhysicalOperatorType::WINDOW_INDEX &&
            slot->type != sirius::op::SiriusPhysicalOperatorType::GPU_SCAN);
 
   // Joins, aggregates, ordering, and all other operators retain their existing native-type

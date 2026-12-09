@@ -204,6 +204,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   std::vector<duckdb::idx_t> const& partition_slots,
   op::window_order const& order,
   std::size_t estimated_cardinality,
-  sort_exchange_options options);
+  sort_exchange_options options,
+  std::shared_ptr<op::window_range_index> range_index      = nullptr,
+  std::vector<std::optional<cudf::data_type>> restore_keys = {});
 
 }  // namespace sirius::planner

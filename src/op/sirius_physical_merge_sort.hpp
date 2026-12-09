@@ -56,8 +56,9 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   bool is_source() const override { return true; }
 
  public:
-  // Sink interface
-  bool is_sink() const override { return true; }
+  // Sink interface: under a WINDOW_INDEX it runs inside that operator's pipeline; otherwise it ends
+  // its own.
+  bool is_sink() const override { return !feeds_window_index(); }
 
  public:
   std::unique_ptr<operator_data> get_next_task_input_data() override;
@@ -74,6 +75,12 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   }
 
  private:
+  [[nodiscard]] bool feeds_window_index() const noexcept
+  {
+    auto const* parent = get_parent_op();
+    return parent != nullptr && parent->type == SiriusPhysicalOperatorType::WINDOW_INDEX;
+  }
+
   //! Final projection to apply after merge (empty = no extra projection)
   duckdb::vector<std::size_t> _final_projections;
   //! Guards concurrent calls to get_next_task_input_data().

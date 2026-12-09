@@ -19,14 +19,64 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/window/cumulative.hpp"
 #include "op/window/framed.hpp"
+#include "op/window/range_index.hpp"
 #include "op/window/ranking.hpp"
 #include "op/window/whole_partition.hpp"
 
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace sirius::op {
+
+/**
+ * @brief Task input for one primary cursor of a full-key framed window.
+ *
+ * `pipelineable_operator_data` holds only `{primary_batch}`, so task locality routes to the
+ * primary's home GPU and `prepare_for_processing` only prepares the primary batch. Claimed
+ * neighbour batches stay idle until `execute` rehydrates them one at a time.
+ */
+class window_cursor_task_data final : public pipelineable_operator_data {
+ public:
+  window_cursor_task_data(
+    std::size_t primary_index,
+    std::shared_ptr<cucascade::data_batch> primary_batch,
+    std::vector<std::pair<std::size_t, std::shared_ptr<cucascade::data_batch>>> neighbours)
+    : pipelineable_operator_data(
+        std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(primary_batch)}),
+      _primary_index(primary_index),
+      _neighbours(std::move(neighbours))
+  {
+  }
+
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
+
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
+  {
+    if (batches.size() != 1) {
+      throw std::invalid_argument("window_cursor_task_data expects one primary batch");
+    }
+    auto replacement = std::make_unique<window_cursor_task_data>(
+      _primary_index, std::move(batches.front()), _neighbours);
+    replacement->adopt_row_identity(*this);
+    return replacement;
+  }
+
+  [[nodiscard]] std::size_t primary_index() const noexcept { return _primary_index; }
+  [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<cucascade::data_batch>>> const&
+  neighbours() const noexcept
+  {
+    return _neighbours;
+  }
+
+ private:
+  std::size_t _primary_index;
+  std::vector<std::pair<std::size_t, std::shared_ptr<cucascade::data_batch>>> _neighbours;
+};
 
 /// The input a window needs, and so the exchange the planner puts under it.
 enum class window_exchange : std::uint8_t {
@@ -139,7 +189,15 @@ class sirius_physical_window : public sirius_physical_operator {
   /// The window ORDER BY. Empty for a window of aggregates over the whole partition.
   [[nodiscard]] window_order const& order() const;
 
-  /// A sorted window takes merged ranges as soon as they are published.
+  /// The host range index populated by `WINDOW_INDEX` for a full-key sorted window, or nullptr.
+  [[nodiscard]] std::shared_ptr<window_range_index> range_index() const;
+
+  /// Logical target types for full-key columns that must be widened when indexed (e.g. a RANGE
+  /// offset's order key), aligned with `(partition_columns ++ order.columns)`.
+  [[nodiscard]] std::vector<std::optional<cudf::data_type>> restore_key_types() const;
+
+  /// A partition-cut sorted window takes merged ranges as soon as they are published; a full-key
+  /// sorted window waits for the complete range index across a FULL barrier.
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
@@ -157,6 +215,9 @@ class sirius_physical_window : public sirius_physical_operator {
   struct framed_mode {
     framed_window_plan plan;
     framed_cut_mode cut_mode;
+    std::shared_ptr<window_range_index> range_index;
+    std::optional<window_repository_claims> claims;
+    bool allow_detached_rows = false;
   };
 
   /// Cold-start estimate of the memory a task needs for a bucket.

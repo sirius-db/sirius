@@ -187,7 +187,7 @@ class plan_builder {
     auto found = std::find(_frames.begin(), _frames.end(), frame);
     if (found != _frames.end()) { return plan.frames[found - _frames.begin()].requests; }
     _frames.push_back(frame);
-    plan.frames.push_back({frame_strategy(frame, _order, _input_types), {}});
+    plan.frames.push_back({frame, frame_strategy(frame, _order, _input_types), {}});
     return plan.frames.back().requests;
   }
 
