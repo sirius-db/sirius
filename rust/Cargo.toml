@@ -29,6 +29,8 @@ sirius-plan-builder = { path = "crates/sirius-plan-builder" }
 
 # Every Quent crate resolves from one revision. `quent-open` and the hosted browser
 # viewer select compatible builds from this revision, so bump all crates together.
+# quent-query-engine-browser depends on wasm-bindgen, so a quent update that
+# bumps wasm-binden will also need to update wasm-bindgen-cli in pixi.toml.
 nvtx-injection = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
 nvtx-server = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
 quent-analyzer = { git = "https://github.com/rapidsai/quent.git", rev = "d964294ec429306e66a53a519eaf5f304b4618b7" }
