@@ -210,6 +210,39 @@ struct correlated_mark_build {
   std::mutex groups_mutex;
 };
 
+/// Task input of an INNER or LEFT hash join over the probe rows [probe_begin, probe_end) of its
+/// probe batch. A probe batch whose matches exceed one range is joined in several
+/// such tasks; see sirius_physical_hash_join::next_probe_range_task.
+class hash_join_probe_range_data : public partitioned_operator_data {
+ public:
+  hash_join_probe_range_data(std::vector<std::shared_ptr<::cucascade::data_batch>> data_batches,
+                             std::size_t partition_idx,
+                             partition_placement const& placement,
+                             cudf::size_type probe_begin,
+                             cudf::size_type probe_end)
+    : partitioned_operator_data(std::move(data_batches), partition_idx, placement),
+      probe_begin(probe_begin),
+      probe_end(probe_end)
+  {
+  }
+
+  hash_join_probe_range_data(std::vector<std::shared_ptr<::cucascade::data_batch>> data_batches,
+                             cudf::size_type probe_begin,
+                             cudf::size_type probe_end)
+    : partitioned_operator_data(std::move(data_batches)),
+      probe_begin(probe_begin),
+      probe_end(probe_end)
+  {
+  }
+
+  //! Keeps the probe range; see `pipelineable_operator_data::with_batches_preserving_rows`.
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const override;
+
+  cudf::size_type probe_begin;
+  cudf::size_type probe_end;
+};
+
 class sirius_physical_hash_join : public sirius_physical_partition_consumer_operator {
  public:
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
@@ -403,8 +436,23 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
   /// A kept-build join holds each partition's build in its slot after the ports drain, so the
-  /// operator stays nonempty until every slot has issued its emit task.
+  /// operator stays nonempty until every slot has issued its emit task. Pending probe ranges also
+  /// keep it nonempty.
   [[nodiscard]] bool all_ports_empty() override;
+
+  /// The task for the next probe range that an earlier task of this join left to later tasks, or
+  /// null when none is pending.
+  ///
+  /// An INNER or LEFT task whose probe batch has more matches than fit in a range joins only its
+  /// first range of probe rows and leaves the rest of the batch to one task per range, so no task
+  /// holds more than about one range's join indices and output. A range holds the larger of
+  /// `hash_partition_bytes` and min_probe_range_bytes of output, so a small partition size does
+  /// not split a join into many tasks that each cost more to schedule than to run.
+  std::unique_ptr<operator_data> next_probe_range_task();
+
+  static constexpr uint64_t default_min_probe_range_bytes = uint64_t{256} << 20;
+  /// Lowers the range floor so that tests can split small joins; restore the default afterwards.
+  static void set_min_probe_range_bytes_for_testing(uint64_t bytes);
 
   /// STANDARD / MIXED_JOIN only. Re-poll both input ports for newly-arrived batch IDs and each
   /// side's per-partition completion, extend `_cross`, enforce the non-INNER whole-side invariant
@@ -673,6 +721,19 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// Kept-build: issue the emit task for the first slot whose probe stream is complete. Must be
   /// called with op_state_mutex held.
   std::unique_ptr<operator_data> next_kept_build_emit_task();
+
+  /// The probe ranges of one probe batch that are still to be issued as tasks.
+  struct pending_probe_ranges {
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
+    std::optional<std::size_t> partition;
+    cudf::size_type next_begin = 0;
+    std::vector<cudf::size_type> ends;  ///< Exclusive end rows of the remaining ranges.
+  };
+  /// Guarded by _pending_probe_ranges_mutex, which is taken last and never held while waiting on a
+  /// batch lock: execute() adds to it while holding its input batch locks.
+  std::vector<pending_probe_ranges> _pending_probe_ranges;
+  std::mutex _pending_probe_ranges_mutex;
+  [[nodiscard]] bool has_pending_probe_ranges();
 };
 
 }  // namespace op

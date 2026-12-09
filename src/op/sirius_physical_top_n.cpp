@@ -29,10 +29,14 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/binaryop.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/stream_compaction.hpp>
 
 #include <rmm/resource_ref.hpp>
 
@@ -229,6 +233,120 @@ std::unique_ptr<cudf::table> compute_top_n_table(
   return kept;
 }
 
+//! The columns of @p orders' keys, which must be bound references into a table of
+//! @p num_columns columns.
+std::vector<cudf::size_type> order_key_columns(
+  duckdb::vector<duckdb::BoundOrderByNode> const& orders, cudf::size_type num_columns)
+{
+  if (orders.empty()) { throw internal_exception("TopN requires at least one ordering key"); }
+  std::vector<cudf::size_type> columns;
+  columns.reserve(orders.size());
+  for (auto const& ord : orders) {
+    if (ord.expression->GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
+      throw not_implemented_exception("TopN only supports bound reference expressions");
+    }
+    auto const idx = static_cast<cudf::size_type>(
+      ord.expression->Cast<duckdb::BoundReferenceExpression>().Index());
+    if (idx < 0 || idx >= num_columns) {
+      throw internal_exception("TopN order index out of range");
+    }
+    columns.push_back(idx);
+  }
+  return columns;
+}
+
+//! The top N rows of several batches. Only the sort keys and each row's batch and row index take
+//! part in the merges; the surviving rows are gathered from their batches once at the end.
+std::unique_ptr<cudf::table> compute_top_n_of_batches(
+  std::vector<cudf::table_view> const& batches,
+  duckdb::vector<duckdb::BoundOrderByNode> const& orders,
+  std::size_t limit,
+  std::size_t offset,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  auto const key_columns = order_key_columns(orders, batches.front().num_columns());
+  auto const num_keys    = static_cast<cudf::size_type>(key_columns.size());
+  // The candidates are the keys, renumbered 0..num_keys-1, then the batch and the row index.
+  duckdb::vector<duckdb::BoundOrderByNode> candidate_orders;
+  for (cudf::size_type k = 0; k < num_keys; ++k) {
+    candidate_orders.emplace_back(orders[k].type,
+                                  orders[k].null_order,
+                                  duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+                                    orders[k].expression->GetReturnType(), duckdb::idx_t(k)));
+  }
+
+  std::unique_ptr<cudf::table> candidates;
+  for (std::size_t b = 0; b < batches.size(); ++b) {
+    auto const& batch = batches[b];
+    if (batch.num_rows() == 0) { continue; }
+    auto const row_index = cudf::sequence(
+      batch.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
+    auto const batch_index = cudf::make_column_from_scalar(
+      cudf::numeric_scalar<cudf::size_type>(static_cast<cudf::size_type>(b), true, stream),
+      batch.num_rows(),
+      stream,
+      mr);
+    std::vector<cudf::column_view> columns;
+    for (auto const idx : key_columns) {
+      columns.push_back(batch.column(idx));
+    }
+    columns.push_back(batch_index->view());
+    columns.push_back(row_index->view());
+    auto batch_top =
+      compute_top_n_table(cudf::table_view(columns), candidate_orders, limit, offset, stream, mr);
+    if (!candidates) {
+      candidates = std::move(batch_top);
+      continue;
+    }
+    auto const combined = cudf::concatenate(
+      std::vector<cudf::table_view>{candidates->view(), batch_top->view()}, stream, mr);
+    batch_top.reset();
+    candidates = compute_top_n_table(combined->view(), candidate_orders, limit, offset, stream, mr);
+  }
+  if (!candidates) { return cudf::empty_like(batches.front()); }
+
+  // Gather each batch's survivors with their output positions, then put them in output order.
+  auto const survivors = candidates->num_rows();
+  auto const positions =
+    cudf::sequence(survivors, cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
+  auto const batch_of = candidates->view().column(num_keys);
+  auto const row_of   = candidates->view().column(num_keys + 1);
+  std::vector<std::unique_ptr<cudf::table>> pieces;
+  std::vector<std::unique_ptr<cudf::table>> piece_positions;
+  for (std::size_t b = 0; b < batches.size(); ++b) {
+    auto const in_batch = cudf::binary_operation(
+      batch_of,
+      cudf::numeric_scalar<cudf::size_type>(static_cast<cudf::size_type>(b), true, stream),
+      cudf::binary_operator::EQUAL,
+      cudf::data_type{cudf::type_id::BOOL8},
+      stream,
+      mr);
+    auto selected = cudf::apply_boolean_mask(
+      cudf::table_view({row_of, positions->view()}), in_batch->view(), stream, mr);
+    if (selected->num_rows() == 0) { continue; }
+    pieces.push_back(cudf::gather(
+      batches[b], selected->view().column(0), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr));
+    piece_positions.push_back(std::move(selected));
+  }
+  if (pieces.size() == 1) { return std::move(pieces.front()); }
+  std::vector<cudf::table_view> piece_views;
+  std::vector<cudf::table_view> position_views;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    piece_views.push_back(pieces[i]->view());
+    position_views.push_back(piece_positions[i]->view().select({1}));
+  }
+  auto const gathered      = cudf::concatenate(piece_views, stream, mr);
+  auto const all_positions = cudf::concatenate(position_views, stream, mr);
+  pieces.clear();
+  return cudf::sort_by_key(gathered->view(),
+                           all_positions->view(),
+                           {cudf::order::ASCENDING},
+                           {cudf::null_order::AFTER},
+                           stream,
+                           mr);
+}
+
 }  // namespace
 
 sirius_physical_top_n::sirius_physical_top_n(
@@ -261,23 +379,27 @@ std::unique_ptr<operator_data> sirius_physical_top_n::execute(const operator_dat
       std::vector<std::shared_ptr<cucascade::data_batch>>{});
   }
 
-  if (input_batches.empty()) {
-    return std::make_unique<pipelineable_operator_data>();
-  } else if (input_batches.size() > 1) {
-    throw internal_exception("TopN expects a single input batch per execution");
-  }
+  if (input_batches.empty()) { return std::make_unique<pipelineable_operator_data>(); }
 
-  auto input_batch = input_batches[0];
-  auto* space      = input_batch.get_memory_space();
+  auto* space = input_batches[0].get_memory_space();
   if (space == nullptr) {
     return std::make_unique<pipelineable_operator_data>(
       std::vector<std::shared_ptr<cucascade::data_batch>>{});
   }
 
-  auto input_table_view =
-    input_batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
-  auto output_table = compute_top_n_table(
-    input_table_view, orders, limit, offset, stream, space->get_default_allocator());
+  // An operator ahead of this one in the pipeline can emit several batches per task (a hash join
+  // gathers a large output in slices).
+  auto const mr = space->get_default_allocator();
+  std::vector<cudf::table_view> batch_views;
+  batch_views.reserve(input_batches.size());
+  for (auto const& batch : input_batches) {
+    batch_views.push_back(
+      batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view());
+  }
+  auto output_table =
+    batch_views.size() == 1
+      ? compute_top_n_table(batch_views.front(), orders, limit, offset, stream, mr)
+      : compute_top_n_of_batches(batch_views, orders, limit, offset, stream, mr);
   publish_top_n_boundary(output_table->view(),
                          orders,
                          limit,
