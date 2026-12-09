@@ -157,6 +157,10 @@ constexpr bool DEFAULT_ENABLE_SUBQUERY_KEY_CARRY = true;
 /// Answer a correlated `EXISTS` from a scalar aggregate subquery over the same rows.
 constexpr bool DEFAULT_ENABLE_EXISTS_FROM_AGGREGATE = true;
 
+/// Compute an uncorrelated scalar aggregate subquery from the rows the outer query already reads
+/// from the same table, instead of scanning that table a second time.
+constexpr bool DEFAULT_ENABLE_SCALAR_SUBQUERY_SCAN_SHARING = true;
+
 /// 0 = auto: a share of GPU tier capacity, mirroring max_sort_partition_bytes. The
 /// histogram is 2 * key_range * slot_bytes, so it tracks the key domain rather than
 /// any fixed size, and a constant admits it at one data size and rejects it at the next.
@@ -442,6 +446,11 @@ struct operator_params {
   /// Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also
   /// reads, and keep the outer rows that have a group. See `answer_exists_from_aggregate`.
   bool enable_exists_from_aggregate = config::DEFAULT_ENABLE_EXISTS_FROM_AGGREGATE;
+
+  /// Compute an uncorrelated scalar aggregate subquery over one table from the outer query's rows
+  /// of that table when every outer filter on the table is also a subquery filter: the outer rows
+  /// are materialized once and the aggregate applies the remaining subquery filters to them.
+  bool enable_scalar_subquery_scan_sharing = config::DEFAULT_ENABLE_SCALAR_SUBQUERY_SCAN_SHARING;
 
   /// Engine-owned histogram budget; 0 = derive from GPU tier capacity. A key range that
   /// does not fit declines the fusion, leaving the ordinary join + aggregate.

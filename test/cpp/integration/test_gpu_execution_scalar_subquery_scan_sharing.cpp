@@ -1,0 +1,328 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <catch.hpp>
+#include <duckdb.hpp>
+#include <utils/gpu_execution_fixture.hpp>
+#include <utils/parquet_fixture_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
+#include <utils/transparent_execution_test_utils.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+/**
+ * @brief Country codes both sides of every query select, as TPC-H q22 does
+ */
+constexpr char const* country = "substring(phone, 1, 2) IN ('13', '31', '23', '29', '30', '18')";
+
+/**
+ * @brief A condition no row meets that column statistics cannot rule out
+ *
+ * DuckDB therefore still plans the scan rather than an empty result.
+ */
+constexpr char const* nobody = "phone = '20-none'";
+
+/**
+ * @brief Uncorrelated scalar aggregate subqueries over the table the outer query scans, which
+ * Sirius computes from the outer query's scan
+ *
+ * Every column the aggregates read holds NULL values. Customers whose key is a multiple of 3 have
+ * orders and the highest balances, so an average taken after the `NOT EXISTS` over `orders` would
+ * be lower than the one taken before it.
+ */
+class ScanSharingFixture : public sirius::test::GpuExecutionFixture {
+ public:
+  ScanSharingFixture()
+  {
+    enable_guard.emplace(*con, "enable_scalar_subquery_scan_sharing", true);
+    run_ok(
+      "CREATE TABLE cust (k BIGINT, phone VARCHAR, bal DECIMAL(15, 2), qty INTEGER, big BIGINT, "
+      "x DOUBLE, d DATE);");
+    run_ok(
+      "INSERT INTO cust SELECT range, (10 + range % 25) || '-555-' || range, "
+      "CASE WHEN range % 11 = 0 THEN NULL WHEN range % 3 = 0 THEN 50 + ((range * 37) % 5000) / 100 "
+      "ELSE ((range * 37) % 10000) / 100 - 40 END, "
+      "CASE WHEN range % 13 = 0 THEN NULL ELSE (range * 7) % 500 END, "
+      "CASE WHEN range % 17 = 0 THEN NULL ELSE range * 1000003 END, "
+      "CASE WHEN range % 19 = 0 THEN NULL ELSE ((range * 29) % 1000) / 8 END, "
+      "CASE WHEN range % 23 = 0 THEN NULL ELSE DATE '2020-01-01' + ((range * 3) % 400)::INTEGER "
+      "END "
+      "FROM range(3000);");
+    // Several orders per customer with orders, and orders of customers that do not exist.
+    run_ok("CREATE TABLE ord (o_custkey BIGINT);");
+    run_ok("INSERT INTO ord SELECT (range % 1000) * 3 FROM range(2500);");
+    run_ok("INSERT INTO ord SELECT 100000 + range FROM range(50);");
+    run_ok("CHECKPOINT;");
+  }
+
+  /**
+   * @brief Require the GPU result of @p query to equal the CPU result with the rewrite on and off,
+   * and require the rewrite to fire with it on only when @p shared
+   *
+   * @param query  SQL query to run
+   * @param shared Whether the rewrite applies to @p query
+   * @param approx Result columns of type DOUBLE, compared with a tolerance
+   */
+  void compare_shared_and_not(std::string const& query,
+                              bool shared                         = true,
+                              std::set<std::size_t> const& approx = {})
+  {
+    INFO(query);
+    auto const before = shares();
+    compare(query, approx);
+    auto const after = shares();
+    CHECK((after > before) == shared);
+    sirius::test::scoped_sirius_setting off{*con, "enable_scalar_subquery_scan_sharing", false};
+    compare(query, approx);
+    CHECK(shares() == after);
+  }
+
+  /**
+   * @brief Run @p query on DuckDB's CPU execution
+   *
+   * @param query SQL query to run
+   * @return The rows of the result, sorted
+   */
+  std::vector<std::vector<std::string>> cpu_rows(std::string const& query)
+  {
+    INFO(query);
+    run_ok("SET gpu_execution = false;");
+    auto result = con->Query(query);
+    run_ok("SET gpu_execution = true;");
+    REQUIRE_FALSE(result->HasError());
+    return collect_rows(*result);
+  }
+
+  std::uint64_t shares()
+  {
+    return sirius::test::get_transparent_execution_stats(*con).scalar_subquery_scan_shares;
+  }
+
+  std::optional<sirius::test::scoped_sirius_setting> enable_guard;
+
+ private:
+  void compare(std::string const& query, std::set<std::size_t> const& approx)
+  {
+    if (approx.empty()) {
+      compare_gpu_vs_cpu(query);
+    } else {
+      compare_gpu_vs_cpu_approx(query, approx);
+    }
+  }
+};
+
+/**
+ * @brief The shape of TPC-H q22 over @p customers and @p orders
+ *
+ * @param customers Table or view of customers
+ * @param orders    Table or view of orders
+ * @param subquery  Added conditions of the subquery
+ * @return The SQL text of the query
+ */
+std::string q22_shape(std::string const& customers,
+                      std::string const& orders,
+                      std::string const& subquery = "bal > 0.00")
+{
+  return "SELECT cntry, count(*) AS n, sum(bal) AS total FROM (SELECT substring(phone, 1, 2) AS "
+         "cntry, bal FROM " +
+         customers + " WHERE " + country + " AND bal > (SELECT avg(bal) FROM " + customers +
+         " WHERE " + subquery + " AND " + country + ") AND NOT EXISTS (SELECT * FROM " + orders +
+         " WHERE o_custkey = k)) AS s GROUP BY cntry";
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing averages before the anti-join, in the shape of q22",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  auto const query = q22_shape("cust", "ord");
+  // The data tells the two orders apart: averaging only the customers without orders, those whose
+  // key is not a multiple of 3, gives another answer.
+  REQUIRE_FALSE(cpu_rows(query).empty());
+  CHECK(cpu_rows(query) != cpu_rows(q22_shape("cust", "ord", "bal > 0.00 AND k % 3 <> 0")));
+  compare_shared_and_not(query);
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing over Parquet, in the shape of q22",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  sirius::test::scratch_dir files{"scan_sharing_parquet"};
+  for (char const* table : {"cust", "ord"}) {
+    auto const file = files.file_literal(std::string{table} + ".parquet");
+    run_ok("COPY " + std::string{table} + " TO " + file + " (FORMAT PARQUET);");
+    run_ok("CREATE VIEW pq_" + std::string{table} + " AS SELECT * FROM read_parquet(" + file +
+           ");");
+  }
+  compare_shared_and_not(q22_shape("pq_cust", "pq_ord"));
+  compare_shared_and_not("SELECT k, (SELECT sum(bal) FROM pq_cust WHERE " + std::string{country} +
+                         " AND qty > 100) AS s FROM pq_cust WHERE " + country);
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing computes each aggregate kind with its own type",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  struct kind {
+    std::string aggregate;
+    bool inexact;  ///< Whether the aggregate is a DOUBLE whose low bits depend on summation order
+  };
+  auto const [aggregate, inexact] =
+    GENERATE(values<kind>({{"avg(bal)", true},
+                           {"sum(bal)", false},
+                           {"min(bal)", false},
+                           {"max(bal)", false},
+                           {"count(bal)", false},
+                           {"count(*)", false},
+                           {"avg(qty)", true},
+                           {"sum(qty)", false},
+                           {"sum(big)", false},
+                           {"max(big)", false},
+                           {"avg(x)", true},
+                           {"sum(x)", true},
+                           {"min(x)", false},
+                           {"min(d)", false},
+                           {"max(d)", false},
+                           {"max(bal) - min(bal) + count(*)", false}}));
+  CAPTURE(aggregate);
+  // The value itself, so that its type and scale are compared, under an added condition, none,
+  // one no row meets, and one only NULL values meet.
+  for (char const* added : {"qty > 100", "", nobody, "bal IS NULL"}) {
+    CAPTURE(added);
+    std::string subquery = "SELECT " + aggregate + " FROM cust WHERE " + country;
+    if (*added != '\0') { subquery += std::string{" AND "} + added; }
+    compare_shared_and_not("SELECT k, (" + subquery + ") AS a FROM cust WHERE " + country,
+                           true,
+                           inexact ? std::set<std::size_t>{1} : std::set<std::size_t>{});
+  }
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing compares the outer rows to each aggregate kind",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  auto const [column, aggregate] = GENERATE(table<std::string, std::string>({{"bal", "avg(bal)"},
+                                                                             {"bal", "sum(bal)"},
+                                                                             {"bal", "max(bal)"},
+                                                                             {"qty", "count(bal)"},
+                                                                             {"qty", "count(*)"},
+                                                                             {"qty", "avg(qty)"},
+                                                                             {"x", "avg(x)"},
+                                                                             {"d", "min(d)"}}));
+  for (char const* added : {"bal > 0", nobody, "bal IS NULL"}) {
+    auto const query = "SELECT k, " + column + " FROM cust WHERE " + country + " AND " + column +
+                       " > (SELECT " + aggregate + " FROM cust WHERE " + added + " AND " + country +
+                       ")";
+    compare_shared_and_not(query);
+  }
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing with no outer rows",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  for (char const* aggregate : {"avg(bal)", "count(*)", "sum(qty)"}) {
+    CAPTURE(aggregate);
+    compare_shared_and_not(std::string{"SELECT k, (SELECT "} + aggregate + " FROM cust WHERE " +
+                           nobody + " AND qty > 5) AS a FROM cust WHERE " + nobody);
+    compare_shared_and_not(std::string{"SELECT k, qty FROM cust WHERE "} + nobody +
+                           " AND qty > (SELECT " + aggregate + " FROM cust WHERE " + nobody +
+                           " AND qty > 5)");
+  }
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing without added conditions in the subquery",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  compare_shared_and_not("SELECT k, bal FROM cust WHERE bal > (SELECT avg(bal) FROM cust)");
+  compare_shared_and_not(q22_shape("cust", "ord", "true"));
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing keeps conditions on 0.0 and -0.0 apart",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  run_ok("CREATE TABLE t (k INTEGER, x DOUBLE);");
+  run_ok("INSERT INTO t SELECT range, (range % 7) - 3 FROM range(200000);");
+  run_ok("CHECKPOINT;");
+  auto const by_zero = [](std::string const& zero) { return "x / '" + zero + "'::DOUBLE > 0"; };
+  // The two conditions select different rows, though DuckDB's expression equality calls them equal.
+  REQUIRE(cpu_rows("SELECT count(*) FROM t WHERE " + by_zero("0.0")) !=
+          cpu_rows("SELECT count(*) FROM t WHERE " + by_zero("-0.0")));
+  auto const query = "SELECT count(*) FROM t WHERE " + by_zero("0.0") +
+                     " AND k < (SELECT count(*) FROM t WHERE " + by_zero("-0.0") + ")";
+  CHECK(cpu_rows(query) == std::vector<std::vector<std::string>>{{"65306"}});
+  compare_shared_and_not(query, false);
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing leaves subqueries it cannot share alone",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  auto const query = GENERATE(
+    // The outer rows have a condition the subquery lacks.
+    std::string{"SELECT k, bal FROM cust WHERE qty > 100 AND bal > (SELECT avg(bal) FROM cust "
+                "WHERE bal > 0)"},
+    // DISTINCT, and an aggregate the rewrite does not support.
+    std::string{"SELECT k, bal FROM cust WHERE bal > (SELECT count(DISTINCT qty) FROM cust)"},
+    std::string{"SELECT k, qty FROM cust WHERE qty > (SELECT stddev_samp(qty) FROM cust)"},
+    // Correlated.
+    std::string{"SELECT k, bal FROM cust c WHERE bal > (SELECT avg(bal) FROM cust e "
+                "WHERE e.qty = c.qty)"});
+  compare_shared_and_not(query, false);
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing never evaluates a condition that can throw on rows "
+                 "the subquery excluded",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  // The cast to TINYINT throws on the row whose `keep` is 0, which `keep = 1` excludes first in the
+  // original plan. `compare_gpu_vs_cpu` also fails on a runtime fallback to the CPU.
+  run_ok("CREATE TABLE p (k INTEGER, keep INTEGER, d DECIMAL(9, 2));");
+  run_ok("INSERT INTO p VALUES (1, 1, 2.00), (2, 0, 200.00);");
+  run_ok("CHECKPOINT;");
+  std::string const subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND CAST(d AS TINYINT) > k)";
+  // Two added conditions: the rewrite declines.
+  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p", false);
+  // One added condition, since the outer rows meet `keep = 1` too: the rewrite still declines.
+  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p WHERE keep = 1", false);
+  // The OR is one added condition, with an AND that guards the cast in the original WHERE.
+  compare_shared_and_not(
+    "SELECT k, (SELECT sum(k) FROM p WHERE (keep = 1 AND CAST(d AS TINYINT) > k) OR k > 100) "
+    "FROM p ORDER BY k",
+    false);
+  // Two added conditions, neither of which can throw: the rewrite shares.
+  std::string const safe_subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND d < 100)";
+  compare_shared_and_not("SELECT k, " + safe_subquery + " AS s FROM p");
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing falls back to the unshared plan when it fails",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  sirius::test::scoped_sirius_setting fail{
+    *con, "sirius_test_inject_scalar_subquery_scan_sharing_failure", true};
+  compare_shared_and_not(q22_shape("cust", "ord"), false);
+}

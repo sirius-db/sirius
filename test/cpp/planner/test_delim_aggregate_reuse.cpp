@@ -18,19 +18,14 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/planner_rewrite_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 #include "utils/table_filter_test_utils.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
-#include <duckdb/execution/column_binding_resolver.hpp>
-#include <duckdb/main/config.hpp>
-#include <duckdb/main/settings.hpp>
-#include <duckdb/optimizer/optimizer.hpp>
-#include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
-#include <duckdb/planner/planner.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -39,7 +34,6 @@
 #include <vector>
 
 using namespace duckdb;
-using T = sirius::op::SiriusPhysicalOperatorType;
 
 namespace {
 
@@ -51,54 +45,20 @@ std::size_t with_resolved_plan(
   Connection& con, std::string const& query, bool rewrite, Prepare&& prepare, Consume&& consume)
 {
   std::size_t rewrites = 0;
-  auto& context        = *con.context;
-
-  auto original_disabled = DBConfig::GetConfig(context).options.disabled_optimizers;
-  auto& disabled         = DBConfig::GetConfig(context).options.disabled_optimizers;
-  disabled.insert(OptimizerType::IN_CLAUSE);
-  disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
-
-  con.Query("BEGIN TRANSACTION");
-  try {
-    Parser parser(context);
-    parser.ParseQuery(query);
-    REQUIRE(!parser.statements.empty());
-
-    Planner planner(context);
-    planner.CreatePlan(std::move(parser.statements[0]));
-    REQUIRE(planner.plan);
-    auto plan = std::move(planner.plan);
-    Optimizer optimizer(*planner.binder, context);
-    plan = optimizer.Optimize(std::move(plan));
-    prepare(*plan);
-    if (rewrite) {
-      rewrites =
-        sirius::planner::reuse_delim_rows_for_subquery_aggregates(context, *planner.binder, plan);
-    }
-    plan->ResolveOperatorTypes();
-    duckdb::ColumnBindingResolver verifier(true);
-    verifier.VisitOperator(*plan);
-    ColumnBindingResolver resolver;
-    resolver.VisitOperator(*plan);
-    consume(context, plan);
-  } catch (...) {
-    con.Query("ROLLBACK");
-    DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
-    throw;
-  }
-  con.Query("COMMIT");
-  DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
+  sirius::test::with_rewritten_plan(
+    con,
+    query,
+    [&](ClientContext& context, Binder& binder, unique_ptr<LogicalOperator>& plan) {
+      prepare(*plan);
+      if (rewrite) {
+        rewrites = sirius::planner::reuse_delim_rows_for_subquery_aggregates(context, binder, plan);
+      }
+    },
+    [&](ClientContext& context, unique_ptr<LogicalOperator>& plan) {
+      sirius::test::resolve_bindings(*plan);
+      consume(context, plan);
+    });
   return rewrites;
-}
-
-std::size_t count(sirius::op::sirius_physical_operator* root, T type)
-{
-  if (!root) { return 0; }
-  std::size_t found = root->type == type ? 1 : 0;
-  for (auto& child : root->children) {
-    found += count(child.get(), type);
-  }
-  return found;
 }
 
 struct delim_reuse_fixture {
@@ -169,7 +129,8 @@ struct delim_reuse_fixture {
           sirius::planner::sirius_physical_plan_generator gen(context);
           auto physical = gen.create_plan(std::move(plan));
           REQUIRE(physical);
-          (rewrite ? rewritten : original) = count(physical.get(), T::GPU_SCAN);
+          (rewrite ? rewritten : original) = sirius::test::count_operators(
+            physical.get(), sirius::op::SiriusPhysicalOperatorType::GPU_SCAN);
         });
     }
     return {rewritten, original};
@@ -309,6 +270,25 @@ TEST_CASE_METHOD(delim_reuse_fixture,
                           "s_suppkey = ps_suppkey AND s_nationkey = n_nationkey AND "
                           "n_regionkey = r_regionkey AND r_name = 'ASIA'")) == 0);
   CHECK(rewrites(q2_shape("partsupp, supplier", "s_suppkey = ps_suppkey")) == 0);
+}
+
+TEST_CASE_METHOD(
+  delim_reuse_fixture,
+  "delim reuse leaves subqueries whose conditions differ in an ambiguous constant alone",
+  "[delim_reuse][plan]")
+{
+  auto const by_zero = [](std::string const& zero) {
+    return "l_discount / '" + zero + "'::DOUBLE > 0";
+  };
+  // Control: the same condition on both sides.
+  CHECK(rewrites(q17_shape("AND " + by_zero("0.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_zero("0.0"))) == 1);
+  // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
+  // infinities of opposite sign.
+  CHECK(rewrites(q17_shape("AND " + by_zero("0.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_zero("-0.0"))) == 0);
 }
 
 TEST_CASE_METHOD(delim_reuse_fixture,

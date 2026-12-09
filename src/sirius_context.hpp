@@ -457,6 +457,8 @@ class SiriusContext : public ClientContextState {
     uint64_t exists_minmax_rewrites = 0;
     // Aggregates pushed below a join that only adds group-by payload, in captured plans.
     uint64_t partial_aggregate_pushdowns = 0;
+    // Scalar aggregate subqueries computed from the outer query's scan, in captured plans.
+    uint64_t scalar_subquery_scan_shares = 0;
     // Pairs of equal joins computed once as a materialized CTE, in captured plans.
     uint64_t equal_join_shares = 0;
     // One count per declined planning attempt, including when gpu_execution is off.
@@ -1005,6 +1007,8 @@ class SiriusContext : public ClientContextState {
   /// \brief Record @p count aggregates pushed below a join that only adds group-by payload.
   void record_partial_aggregate_pushdowns(uint64_t count) noexcept;
 
+  /// \brief Record @p count scalar aggregate subqueries computed from the outer query's scan.
+  void record_scalar_subquery_scan_shares(uint64_t count) noexcept;
   /// \brief Record @p count pairs of equal joins computed once, as a materialized CTE.
   void record_equal_join_shares(uint64_t count) noexcept;
 
@@ -1154,6 +1158,7 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> transparent_fallback_replan_count_{0};
   std::atomic<uint64_t> exists_minmax_rewrite_count_{0};
   std::atomic<uint64_t> partial_aggregate_pushdown_count_{0};
+  std::atomic<uint64_t> scalar_subquery_scan_share_count_{0};
   std::atomic<uint64_t> equal_join_share_count_{0};
   std::atomic<uint64_t> transparent_provider_internal_skip_count_{0};
   std::atomic<uint64_t> transparent_hidden_catalog_skip_count_{0};
