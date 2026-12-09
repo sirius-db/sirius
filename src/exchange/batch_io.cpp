@@ -68,21 +68,20 @@ void add_block_copies(
   }
 }
 
-using gpu_buffer  = incoming_batch::gpu_buffer;
-using mask_buffer = incoming_batch::mask_buffer;
+using gpu_buffer = incoming_batch::gpu_buffer;
 
-mask_buffer make_mask(std::size_t bytes,
-                      ::cuda::stream_ref stream,
-                      rmm::device_async_resource_ref mr)
+bitmask_buffer make_mask(std::size_t bytes,
+                         ::cuda::stream_ref stream,
+                         rmm::device_async_resource_ref mr)
 {
 #if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12)
-  return mask_buffer{
-    stream,
-    mr,
-    (bytes / sizeof(mask_buffer::value_type)) + (bytes % sizeof(mask_buffer::value_type) != 0),
-    ::cuda::no_init};
+  return bitmask_buffer{stream,
+                        mr,
+                        (bytes / sizeof(bitmask_buffer::value_type)) +
+                          (bytes % sizeof(bitmask_buffer::value_type) != 0),
+                        ::cuda::no_init};
 #else
-  return mask_buffer{bytes, stream, mr};
+  return bitmask_buffer{bytes, stream, mr};
 #endif
 }
 
@@ -101,10 +100,10 @@ std::unique_ptr<cudf::column> rebuild(column_metadata const& c,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
-  auto const id    = static_cast<cudf::type_id>(c.type_id);
-  auto const rows  = static_cast<cudf::size_type>(c.num_rows);
-  mask_buffer mask = c.has_null_mask && c.null_mask_size > 0 ? std::move(*((next++)->mask))
-                                                             : make_mask(0, stream, mr);
+  auto const id       = static_cast<cudf::type_id>(c.type_id);
+  auto const rows     = static_cast<cudf::size_type>(c.num_rows);
+  bitmask_buffer mask = c.has_null_mask && c.null_mask_size > 0 ? std::move(*((next++)->mask))
+                                                                : make_mask(0, stream, mr);
   rmm::device_buffer data =
     c.has_data && c.data_size > 0 ? std::move(*((next++)->data)) : rmm::device_buffer{};
   if (id == cudf::type_id::STRING) {
@@ -242,8 +241,8 @@ std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
           auto const& b = out->_buffers[i];
           gpu_buffer buffer;
           if (masks[i]) {
-            buffer.mask =
-              std::make_unique<mask_buffer>(make_mask(b.size, stream, gpu.get_default_allocator()));
+            buffer.mask = std::make_unique<bitmask_buffer>(
+              make_mask(b.size, stream, gpu.get_default_allocator()));
           } else {
             buffer.data =
               std::make_unique<rmm::device_buffer>(b.size, stream, gpu.get_default_allocator());
