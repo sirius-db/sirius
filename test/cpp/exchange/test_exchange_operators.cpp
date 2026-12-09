@@ -18,6 +18,7 @@
 // hash, range, broadcast and gather routing, ordered gather, early arrivals, and failure.
 
 #include "catch.hpp"
+#include "creator/task_creator.hpp"
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/exchange_test_utils.hpp"
@@ -46,6 +47,7 @@
 #include <cucascade/data/data_repository.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -557,6 +559,89 @@ TEST_CASE("an exchange source hints READY with data, waits while open, ends when
   sink.finalize_operator();
   CHECK(source.all_ports_empty());
   CHECK_FALSE(source.get_next_task_hint().has_value());
+}
+
+TEST_CASE("an exchange source held by a gate keeps what arrives until the gate opens",
+          "[exchange][operators]")
+{
+  struct counting_creator final : sirius::creator::task_creator {
+    using task_creator::task_creator;
+    void schedule(sirius::op::sirius_physical_operator*) override { ++wakes; }
+    std::atomic<int> wakes{0};
+  };
+  auto const query  = sirius::make_query_id(5);
+  auto const stream = sirius::exchange::make_stream_id(5, 1);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(query);
+  counting_creator creator(lifecycle, {}, *env().mgr);
+  cucascade::shared_data_repository repo;
+  bool open = false;
+  workers c(1);
+  sirius_physical_exchange_source source(
+    key_value_types(), 0, c.all[0].service, stream, {0}, false);
+  sirius_physical_exchange_sink sink(
+    key_value_types(), 0, c.all[0].service, stream, exchange_spec{.routing = mode::broadcast});
+  source.hold_until([&open] { return open; });
+  source.set_query_lifecycle(lifecycle);
+  auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr});
+  pipeline->set_query_id(query);
+  pipeline->set_task_creator(&creator);
+  sirius::pipeline::sirius_pipeline_build_state build;
+  build.set_pipeline_source(*pipeline, source);
+  source.set_pipeline(pipeline);
+  source.add_port("default",
+                  std::make_unique<sirius::op::sirius_physical_operator::port>(
+                    sirius::op::MemoryBarrierType::PIPELINE, &repo, nullptr, nullptr));
+  // The first arrival still wakes the creator to bind the spillable repository.
+  sink_batch(sink, key_value_batch(0, 0));
+  REQUIRE(creator.wakes.exchange(0) == 1);
+  REQUIRE(source.get_next_task_hint().has_value());
+  CHECK(repo.total_size() == 1);
+
+  sink_batch(sink, key_value_batch(0, 1));
+  CHECK(repo.total_size() == 2);
+  CHECK(creator.wakes.load() == 0);
+  CHECK(source.get_next_task_input_data() == nullptr);
+
+  SECTION("the last end wakes the source even while both batches are held")
+  {
+    sink.finalize_operator();
+    CHECK(creator.wakes.load() == 1);
+    CHECK_FALSE(source.get_next_task_hint().has_value());
+    CHECK_FALSE(source.all_ports_empty());
+    open      = true;
+    auto hint = source.get_next_task_hint();
+    REQUIRE(hint.has_value());
+    CHECK(hint->hint == sirius::op::TaskCreationHint::READY);
+    REQUIRE(source.get_next_task_input_data() != nullptr);
+    REQUIRE(source.get_next_task_input_data() != nullptr);
+    CHECK(source.all_ports_empty());
+  }
+
+  SECTION("after the gate opens the source drains held batches and later arrivals wake it")
+  {
+    open      = true;
+    auto hint = source.get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == sirius::op::TaskCreationHint::READY);
+    REQUIRE(source.get_next_task_input_data() != nullptr);
+    REQUIRE(source.get_next_task_input_data() != nullptr);
+    sink_batch(sink, key_value_batch(0, 2));
+    CHECK(creator.wakes.load() == 1);
+    REQUIRE(source.get_next_task_input_data() != nullptr);
+  }
+
+  SECTION("an error wakes the gated source immediately")
+  {
+    c.all[0].service->abort(sirius::exchange::query_of(stream), "injected failure");
+    CHECK(creator.wakes.load() == 1);
+    auto hint = source.get_next_task_hint();
+    REQUIRE(hint.has_value());
+    CHECK(hint->hint == sirius::op::TaskCreationHint::READY);
+    CHECK_THROWS_WITH(source.get_next_task_input_data(),
+                      Catch::Matchers::ContainsSubstring("injected failure"));
+  }
 }
 
 TEST_CASE("a stream that brings nothing hands on one empty batch, unless nothing is sent to it",

@@ -77,6 +77,13 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 
+  // In a sort across workers the range exchange's source holds every batch until this worker has
+  // its boundaries. One passed through before that would put all its rows in the first range.
+  if (_sample_op && _sample_op->cross_worker_boundaries() != nullptr &&
+      !_sample_op->boundaries_computed() && !input_batches.empty()) {
+    throw internal_exception("Sort partition: a batch arrived before the sort boundaries");
+  }
+
   // If no sample operator or only 1 partition, pass through
   if (!_sample_op || !_sample_op->boundaries_computed() || _sample_op->get_num_partitions() <= 1) {
     SIRIUS_LOG_DEBUG("Sort partition: passthrough ({} batches, {} partitions)",

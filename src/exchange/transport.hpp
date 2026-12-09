@@ -136,6 +136,10 @@ class transport {
     /// Called on the engine thread, once per batch, when a batch of this many bytes finds no room
     /// on either tier. Must not block. Unset: the batch waits for room to appear.
     std::function<void(std::size_t bytes)> request_room;
+    /// Called on the engine thread about every tick_interval, whatever the traffic, with the
+    /// current time. Must not block; a throw fails the transport. Unset: no ticks.
+    std::function<void(std::chrono::steady_clock::time_point now)> on_tick;
+    std::chrono::milliseconds tick_interval{100};
   };
 
   /**
