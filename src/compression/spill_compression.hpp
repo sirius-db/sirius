@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "query_id.hpp"
+
 #include <cudf/column/column_view.hpp>
 
 #include <cuda/stream>
@@ -23,6 +25,7 @@
 #include <cucascade/data/representation_converter.hpp>
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -60,7 +63,46 @@ struct spill_compression_settings {
   /// means the batch spills uncompressed. 0 skips the check
   /// (compression.spill_encode_reserve_fraction).
   double encode_reserve_fraction{1.5};
+  /// Encode the strings of a batch with a known source (spill_source) with an OnPair
+  /// dictionary trained per column in the background; until one is ready, and for
+  /// one-byte and low-cardinality strings, the column takes its default plan
+  /// (compression.spill_onpair_strings).
+  bool onpair_strings{true};
 };
+
+/// The query-graph edge a spilled batch came from: the repository holding it, within
+/// its query. Keys the per-column state the spill path keeps across batches.
+struct spill_source {
+  query_id_t query{};
+  void const* repository{nullptr};
+};
+
+/// The source of the batch the calling thread is spilling, if any.
+[[nodiscard]] std::optional<spill_source> current_spill_source() noexcept;
+
+/// Makes @p source the calling thread's current_spill_source() for its lifetime. The
+/// converter signature has no room for it, and a convert runs on the calling thread.
+class scoped_spill_source {
+ public:
+  explicit scoped_spill_source(std::optional<spill_source> source) noexcept;
+  ~scoped_spill_source();
+  scoped_spill_source(scoped_spill_source const&)            = delete;
+  scoped_spill_source& operator=(scoped_spill_source const&) = delete;
+
+ private:
+  std::optional<spill_source> _previous;
+};
+
+/// Drop the per-column state kept for the batches @p query spilled, and their OnPair
+/// dictionaries, including any still training.
+void erase_spill_query_state(query_id_t query);
+
+namespace detail {
+/// Block until no OnPair dictionary is training.
+void wait_for_spill_onpair_training();
+/// OnPair dictionaries trained for spilled columns and still held.
+[[nodiscard]] std::size_t spill_onpair_dictionaries();
+}  // namespace detail
 
 /// Install the process-wide settings. The converters run on downgrade threads with no
 /// client context, so they read these rather than a session setting.

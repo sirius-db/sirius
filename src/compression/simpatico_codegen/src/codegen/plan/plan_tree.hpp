@@ -82,6 +82,9 @@ struct op_attrs {
   // A Dictionary from `(keys=<token>)`: its STRING encoder starts from the keys cached under the
   // token and caches the keys it encodes with. Encode-only, like bitpack_gcd.
   std::optional<std::uint64_t> dictionary_keys;
+  // An OnPair from `(dict=<token>)`: its encoder uses the dictionary cached under the token
+  // as is. Encode-only, like bitpack_gcd.
+  std::optional<std::uint64_t> onpair_dictionary;
 };
 
 struct PlanNode {

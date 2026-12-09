@@ -53,6 +53,9 @@ std::string bitextract_canonical_name(std::string const& compressor)
 {
   if (compressor == kBitpackGcdName) return "bitpack";
   if (parse_dictionary_name(compressor)) return "dictionary";
+  if (auto const onpair = parse_onpair_name(compressor)) {
+    return std::string(onpair->strings ? kOnPairStringsName : "onpair");
+  }
   auto suffix = strip_bitextract_prefix(compressor);
   if (!suffix) return compressor;
   if (*suffix == "f32" || *suffix == "f64") return compressor;

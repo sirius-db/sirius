@@ -650,6 +650,7 @@ std::size_t SiriusContext::release_query_state(sirius::query_id_t query_id, bool
   // data_repository* into this query's manager.
   {
     auto leaked = data_repository_registry_.erase(query_id);
+    sirius::compression::erase_spill_query_state(query_id);
     if (auto completion = window_completion(query_id); completion && completion->has_error()) {
       for (auto const& info : leaked) {
         discarded_speculative_work_.fetch_add(info.count, std::memory_order_relaxed);
