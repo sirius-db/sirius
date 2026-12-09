@@ -296,27 +296,33 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
                                         _spec.null_precedence,
                                         stream,
                                         space->get_default_allocator());
+  // With a fraction, also where the rows equal to each boundary end. Both searches are read
+  // back after one wait for the stream.
+  std::unique_ptr<cudf::column> ends;
+  if (splits_equal_keys(fractions)) {
+    ends = cudf::upper_bound(keys,
+                             boundaries->view(),
+                             _spec.column_order,
+                             _spec.null_precedence,
+                             stream,
+                             space->get_default_allocator());
+  }
   std::vector<cudf::size_type> split(workers - 1);
+  std::vector<cudf::size_type> past(ends ? workers - 1 : 0);
   CUDF_CUDA_TRY(cudaMemcpyAsync(split.data(),
                                 starts->view().data<cudf::size_type>(),
                                 split.size() * sizeof(cudf::size_type),
                                 cudaMemcpyDeviceToHost,
                                 stream.get()));
-  CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
-  if (splits_equal_keys(fractions)) {
-    auto const ends = cudf::upper_bound(keys,
-                                        boundaries->view(),
-                                        _spec.column_order,
-                                        _spec.null_precedence,
-                                        stream,
-                                        space->get_default_allocator());
-    std::vector<cudf::size_type> past(workers - 1);
+  if (ends) {
     CUDF_CUDA_TRY(cudaMemcpyAsync(past.data(),
                                   ends->view().data<cudf::size_type>(),
                                   past.size() * sizeof(cudf::size_type),
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
-    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  }
+  CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  if (ends) {
     cut_within_equal_keys(split, past, fractions, batch_cut_offset(batch.get_batch_id()));
   }
   std::vector<cudf::size_type> bounds{0};
