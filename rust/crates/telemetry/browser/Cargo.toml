@@ -10,6 +10,7 @@ generate = [
     "sirius-telemetry-store/filesystem",
     "dep:clap",
     "dep:quent-browser-bundle-build",
+    "dep:tempfile",
 ]
 
 [lib]
@@ -28,6 +29,7 @@ quent-events = { workspace = true }
 quent-query-engine-browser = { workspace = true, features = ["wasm"] }
 sirius-telemetry-analyzer = { path = "../analyzer", default-features = false }
 sirius-telemetry-store = { path = "../store", default-features = false }
+tempfile = { version = "3", optional = true }
 uuid = "1"
 # Must match the `wasm-bindgen` selected by Cargo.lock: the export macro names
 # `wasm_bindgen_futures` in this crate.
@@ -42,6 +44,5 @@ quent-io = { workspace = true, features = ["ndjson"] }
 quent-query-engine-analyzer = { workspace = true }
 sirius-telemetry-instrumentation = { package = "instrumentation-model", path = "../model" }
 sirius-telemetry-store = { path = "../store" }
-tempfile = "3"
 uuid = { version = "1", features = ["v7"] }
 zip = { version = "9", default-features = false }

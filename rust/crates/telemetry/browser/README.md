@@ -12,18 +12,21 @@ of Sirius events. This crate gives Quent's shared `load_browser_service` its mod
 name, schema digest, and a way to recognize the engine event. The loader rejects a
 bundle unless:
 
-- `model_name` is `sirius`;
+- `format_version` is supported and `model_name` is `sirius`;
 - `schema_digest` equals the digest of this build's
   [`model.yaml`](../model.yaml) (`sha256:<hex>`, exported by
   `sirius-telemetry-store` as `SCHEMA_DIGEST`);
+- `quent_revision` exactly matches this analyzer's Quent revision;
 - `codec` is `postcard`;
-- the events contain exactly one engine, and its ID equals the metadata's
-  `engine_id`.
+- the events contain an engine initialization whose ID equals the metadata's
+  `engine_id`, and all worker initializations refer to that same engine.
 
-Hosts select the analyzer from `(model_name, schema_digest, format_version)`.
-Changing `model.yaml` changes the digest, so bundles written by older schemas
-need the analyzer revision that was built from them. The archival Quent ZIP is
-a separate artifact from the bundle.
+Hosts should select the analyzer by
+`(model_name, schema_digest, format_version, quent_revision)`. A bundle only
+loads with an analyzer build that matches that key: changing `model.yaml`
+changes the digest, and even a schema-preserving Quent upgrade changes the key.
+Keep the Quent ZIP as the durable trace artifact; the `.quent-browser` file is
+a derived artifact for the matching analyzer build.
 
 The hosted bundle will include information like query and session labels,
 operator names, and metadata from the `model.qmi` (git remote and branch).
@@ -41,9 +44,9 @@ This runs `cargo run --release -p sirius-telemetry-browser --features generate
 --bin sirius-quent-browser-bundle -- <input> --output <output>` in the `browser`
 pixi environment.
 
-It prints the model name, schema digest, format version, engine ID, and the
-number of contexts and events. Every context directory under the input is
-included. `analyzer_revision` in the bundle metadata is the Sirius commit
+It prints the model name, schema digest, format version, Quent revision, engine
+ID, and the number of contexts and events. Every context directory under the
+input is included. `analyzer_revision` in the bundle metadata is the Sirius commit
 this binary was built from, or `unknown+<crate version>` if the build had no
 Git checkout to read it from.
 

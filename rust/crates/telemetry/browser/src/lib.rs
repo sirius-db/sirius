@@ -9,7 +9,7 @@ pub mod generate;
 use quent_events::Event;
 use quent_query_engine_browser::{BrowserError, BrowserService, BundleIdentity};
 use sirius_telemetry_analyzer::SiriusUiAnalyzer;
-use sirius_telemetry_store::{EngineEvent, SCHEMA_DIGEST, SiriusEvent};
+use sirius_telemetry_store::{EngineEvent, SCHEMA_DIGEST, SiriusEvent, WorkerEvent};
 use uuid::Uuid;
 
 /// Browser-bundle model name shared by the producer and this analyzer.
@@ -18,13 +18,22 @@ pub const MODEL_NAME: &str = "sirius";
 /// The model and schema this analyzer build can decode.
 const IDENTITY: BundleIdentity<'static> = BundleIdentity::new(MODEL_NAME, SCHEMA_DIGEST);
 
-fn quent_revision() -> String {
+/// Quent build identifier recorded in bundles and required by this analyzer.
+pub fn quent_revision() -> String {
     let build = quent_events::build_info::quent();
     build.commit.unwrap_or(build.version)
 }
 
 pub(crate) fn engine_id(event: &Event<SiriusEvent>) -> Option<Uuid> {
-    matches!(event.data, SiriusEvent::Engine(EngineEvent::Init { .. })).then_some(event.id)
+    match &event.data {
+        SiriusEvent::Engine(EngineEvent::Init { .. }) => Some(event.id),
+        // As in the native viewer's context inventory, a worker can identify
+        // its engine even if the context does not contain the engine's init.
+        SiriusEvent::Worker(WorkerEvent::Init {
+            parent_engine_id, ..
+        }) => Some(parent_engine_id.target),
+        _ => None,
+    }
 }
 
 fn load_browser_service(bytes: &[u8]) -> Result<BrowserService<SiriusUiAnalyzer>, BrowserError> {
@@ -44,6 +53,7 @@ quent_query_engine_browser::export_wasm_browser_server!(SiriusUiAnalyzer, load_b
 #[cfg(test)]
 mod tests {
     use quent_browser_bundle::{Capabilities, FORMAT_VERSION, Metadata, POSTCARD_CODEC};
+    use quent_events::EntityRef;
 
     use super::*;
 
@@ -87,6 +97,18 @@ mod tests {
             id,
             1,
             SiriusEvent::Engine(EngineEvent::Init { label: None }),
+        )
+    }
+
+    fn worker_init(engine: Uuid) -> Event<SiriusEvent> {
+        Event::new(
+            Uuid::now_v7(),
+            2,
+            SiriusEvent::Worker(WorkerEvent::Init {
+                parent_engine_id: EntityRef::new(engine, ()),
+                process_id: "42".into(),
+                tag: "worker".into(),
+            }),
         )
     }
 
@@ -150,5 +172,34 @@ mod tests {
             &postcard::to_allocvec(events.as_slice()).unwrap(),
         );
         load_browser_service(&bytes).expect("analyzer accepts a matching bundle");
+    }
+
+    #[test]
+    fn rejects_a_bundle_with_a_worker_from_another_engine() {
+        let engine = Uuid::now_v7();
+        let events = [engine_init(engine), worker_init(Uuid::now_v7())];
+        let bytes = bundle(
+            MODEL_NAME,
+            SCHEMA_DIGEST,
+            engine,
+            &postcard::to_allocvec(events.as_slice()).unwrap(),
+        );
+        let error = load_browser_service(&bytes).err().unwrap();
+        assert_eq!(error.code(), "invalid-bundle");
+        assert!(error.to_string().contains("found 2"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_bundle_without_an_engine_init() {
+        let engine = Uuid::now_v7();
+        let events = [worker_init(engine)];
+        let bytes = bundle(
+            MODEL_NAME,
+            SCHEMA_DIGEST,
+            engine,
+            &postcard::to_allocvec(events.as_slice()).unwrap(),
+        );
+        let error = load_browser_service(&bytes).err().unwrap();
+        assert!(error.to_string().contains("has no events"), "{error}");
     }
 }

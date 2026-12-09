@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use sirius_telemetry_browser::{MODEL_NAME, generate::generate_bundle};
+use sirius_telemetry_browser::{MODEL_NAME, generate::generate_bundle, quent_revision};
 
 /// Convert a Sirius telemetry directory or Quent ZIP into a browser bundle.
 ///
 /// The input must contain exactly one Sirius engine. Upload the result with a
-/// `quent-browser` role; the printed model name, schema digest, and format version
-/// select the analyzer that opens it.
+/// `quent-browser` role; the printed model name, schema digest, format version,
+/// and Quent revision identify a compatible analyzer.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -42,6 +42,7 @@ fn main() -> ExitCode {
             println!("model_name: {MODEL_NAME}");
             println!("schema_digest: {}", summary.schema_digest);
             println!("format_version: {}", summary.format_version);
+            println!("quent_revision: {}", quent_revision());
             println!("engine_id: {}", summary.engine_id);
             println!("contexts: {}", summary.context_count);
             println!("events: {}", summary.event_count);

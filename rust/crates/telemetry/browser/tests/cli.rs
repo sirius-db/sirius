@@ -5,6 +5,46 @@
 
 use std::{fs, path::Path, process::Command};
 
+use quent_io::{
+    ExporterOptions,
+    filesystem::{Format, exporter::Options},
+};
+use sirius_telemetry_instrumentation as instrumentation;
+
+#[test]
+fn prints_the_quent_revision_from_the_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("telemetry");
+    let output = dir.path().join("trace.quent-browser");
+    {
+        let context = instrumentation::Context::<instrumentation::Sirius>::try_new(
+            ExporterOptions::FileSystem(Options::new(Format::Ndjson, input.clone())),
+        )
+        .unwrap();
+        context
+            .observer::<instrumentation::Engine>()
+            .handle()
+            .init(Some("Sirius".into()))
+            .unwrap();
+    }
+
+    let result = Command::new(env!("CARGO_BIN_EXE_sirius-quent-browser-bundle"))
+        .arg(input)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = fs::read(output).unwrap();
+    let bundle = quent_browser_bundle::decode(&bytes).unwrap();
+    let expected = format!("quent_revision: {}", bundle.metadata.quent_revision);
+    assert!(String::from_utf8_lossy(&result.stdout).lines().any(|line| line == expected));
+}
+
 fn assert_rejects_same_path(dir: &Path, output: &Path) {
     let result = Command::new(env!("CARGO_BIN_EXE_sirius-quent-browser-bundle"))
         .current_dir(dir)
