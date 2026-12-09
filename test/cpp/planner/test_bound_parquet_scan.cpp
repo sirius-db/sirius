@@ -273,7 +273,7 @@ struct bound_scan_fixture {
         }
         if (!result.error) { REQUIRE(sink->drained()); }
       }
-      window.finish();
+      std::move(window).finish();
     } catch (...) {
       con->Rollback();
       throw;
