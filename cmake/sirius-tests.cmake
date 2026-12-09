@@ -1,5 +1,9 @@
 find_package(Catch2 3 REQUIRED CONFIG)
 
+if(CMAKE_GENERATOR STREQUAL "Ninja")
+  add_subdirectory(test/cmake/duckdb_free)
+endif()
+
 # BFD scans archives in link order, exposing missing plan-builder linker roots.
 add_executable(c_substrait_consumer EXCLUDE_FROM_ALL
                test/cmake/installed_consumer/substrait.c)

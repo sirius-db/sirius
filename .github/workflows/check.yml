@@ -206,6 +206,10 @@ jobs:
         with:
           version: v0.20.1
 
+      - name: Test DuckDB header detection
+        if: matrix.build.arch == 'x64' && matrix.build.compiler == 'gcc' && matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
+        run: cmake -P test/cmake/duckdb_free/test.cmake
+
       - run: |
           set -o pipefail
           ${{ case(matrix.build.cudf-channel == 'nightly', 'pixi run --locked -e nightly-runner nightly-run', '') }} make ${{ case(matrix.build.compiler == 'gcc', matrix.build.build-type, format('clang-{0}', matrix.build.build-type)) }} -j$(nproc) 2>&1 | tee /tmp/build.log
@@ -249,6 +253,10 @@ jobs:
           else
             [[ -z "$explicit" ]]
           fi
+
+      - name: Check engine header dependencies for DuckDB
+        if: matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
+        run: cmake --build build/${{ case(matrix.build.compiler == 'gcc', matrix.build.build-type, format('clang-{0}', matrix.build.build-type)) }} --target check-duckdb-free
 
       - name: Test public plan construction without GPU dependencies
         if: >-
