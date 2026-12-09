@@ -1174,7 +1174,7 @@ TEST_CASE("a worker with no sample sizes its boundary task for the one boundary 
       *env().gpu,
       std::vector<cudf::order>{cudf::order::ASCENDING},
       std::vector<cudf::null_order>{cudf::null_order::BEFORE},
-      [](std::shared_ptr<cudf::table const>) {}));
+      [](std::shared_ptr<cudf::table const>, std::vector<double>) {}));
   }
   // Worker 0 has no input and keeps one partition; worker 1's summary is the whole sample.
   auto const keys      = keys_table(0, 1, 1'000);
@@ -1208,7 +1208,7 @@ TEST_CASE("a boundary task that fails after copying a summary from host retries 
     *env().gpu,
     std::vector<cudf::order>{cudf::order::ASCENDING},
     std::vector<cudf::null_order>{cudf::null_order::BEFORE},
-    [&](std::shared_ptr<cudf::table const> made) {
+    [&](std::shared_ptr<cudf::table const> made, std::vector<double>) {
       // Runs once the task has read the copied summary on its stream.
       if (!std::exchange(failed_once, true)) {
         throw rmm::out_of_memory("injected after the copy from host");
@@ -1743,7 +1743,9 @@ TEST_CASE("a distributed sort cuts a key with many rows across workers and their
   CAPTURE(split_equal_keys);
   worker_t const world = 2;
   workers c(world);
-  constexpr int rows           = 10'000;
+  // A worker's input is 60,000 rows, 480,000 bytes: it measures that and asks for eight ranges of
+  // 64 KiB.
+  constexpr int rows           = 30'000;
   constexpr std::int64_t heavy = 1'000'000;
   // One key holds half of all rows. Worker 0 has distinct keys below it and half of its rows;
   // worker 1 the other half and distinct keys above it.
@@ -1768,8 +1770,10 @@ TEST_CASE("a distributed sort cuts a key with many rows across workers and their
   spec.column_order    = {cudf::order::ASCENDING};
   spec.null_precedence = {cudf::null_order::BEFORE};
 
-  // The sinks before the samples, whose hooks hand them the exchange's boundaries.
+  // The sinks and the input repositories before the samples, whose hooks hand the sinks the
+  // exchange's boundaries and whose ports read the repositories.
   std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks(world);
+  std::vector<cucascade::shared_data_repository> repos(world);
   std::vector<std::unique_ptr<sirius_physical_sort_sample>> samples(world);
   on_every_worker(world, [&](worker_t r) {
     sinks[r] = std::make_unique<sirius::op::sirius_physical_exchange_sink>(
@@ -1778,7 +1782,7 @@ TEST_CASE("a distributed sort cuts a key with many rows across workers and their
                                                     : sirius::op::split_equal_keys::no);
     sirius::planner::install_sort_boundaries(
       *samples[r], *sinks[r], c.all[r].service, 36, *env().gpu);
-    hand_over(*samples[r], inputs[r]);
+    hand_over(*samples[r], repos[r], inputs[r]);
     make_boundaries(*samples[r]);
     pipelineable_operator_data data{inputs[r]};
     auto out    = samples[r]->execute(data, utils::default_stream());
@@ -1829,10 +1833,10 @@ TEST_CASE("a distributed sort cuts a key with many rows across workers and their
   }
 
   // The heavy key is cut between the workers: each receives half of all rows, to the row. That
-  // holds for this fixture: a worker's 20,000 key rows are 160,000 bytes of the 1 MiB sample
-  // target, so its summary is 156 of the 1,024 summary rows, 78 of them the heavy key. The global
-  // sample of 312 rows has the heavy key on rows 78 to 233 and the exchange's boundary on row 156:
-  // the fraction is 78 / 156 = 1/2, and half of a batch's 10,000 heavy rows is a whole number
+  // holds for this fixture: a worker's 60,000 key rows are 480,000 bytes of the 1 MiB sample
+  // target, so its summary is 468 of the 1,024 summary rows, 234 of them the heavy key. The global
+  // sample of 936 rows has the heavy key on rows 234 to 701 and the exchange's boundary on row 468:
+  // the fraction is 234 / 468 = 1/2, and half of a batch's 30,000 heavy rows is a whole number
   // whatever the batch's rounding offset. A fixture with another summary size has another
   // fraction: expect the rows that fraction gives, and allow one row per batch for the rounding.
   CHECK(received[0] == static_cast<std::size_t>(2 * rows));
@@ -1902,8 +1906,10 @@ TEST_CASE("a distributed sort cuts a key that spans both exchange boundaries of 
   spec.column_order    = {cudf::order::ASCENDING};
   spec.null_precedence = {cudf::null_order::BEFORE};
 
-  // The sinks before the samples, whose hooks hand them the exchange's boundaries.
+  // The sinks and the input repositories before the samples, whose hooks hand the sinks the
+  // exchange's boundaries and whose ports read the repositories.
   std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks(world);
+  std::vector<cucascade::shared_data_repository> repos(world);
   std::vector<std::unique_ptr<sirius_physical_sort_sample>> samples(world);
   on_every_worker(world, [&](worker_t r) {
     sinks[r] = std::make_unique<sirius::op::sirius_physical_exchange_sink>(
@@ -1911,7 +1917,7 @@ TEST_CASE("a distributed sort cuts a key that spans both exchange boundaries of 
     samples[r] = make_local_sample(sirius::op::split_equal_keys::yes);
     sirius::planner::install_sort_boundaries(
       *samples[r], *sinks[r], c.all[r].service, 38, *env().gpu);
-    hand_over(*samples[r], inputs[r]);
+    hand_over(*samples[r], repos[r], inputs[r]);
     make_boundaries(*samples[r]);
     pipelineable_operator_data data{inputs[r]};
     auto out    = samples[r]->execute(data, utils::default_stream());
@@ -2112,9 +2118,10 @@ TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from 
   }
   // Workers 0 to 2 take part through their hooks alone. Worker 3 has a SORT_SAMPLE, so that a
   // SORT_PARTITION can cut what it receives, and its hook asks for two partitions.
+  cucascade::shared_data_repository repo;
   auto last = make_local_sample(sirius::op::split_equal_keys::yes);
   last->set_cross_worker_boundaries(std::make_shared<asking_for_parts>(hooks[3], 2));
-  hand_over(*last, {});
+  hand_over(*last, repo, {});
 
   // Worker 0 shares all five rows of its sample, which is as large as its target.
   {
