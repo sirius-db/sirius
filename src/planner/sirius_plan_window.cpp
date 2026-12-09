@@ -18,8 +18,13 @@
 
 #include "cudf/cudf_utils.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
@@ -33,6 +38,7 @@
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_window.hpp"
 #include "op/sirius_physical_window_index.hpp"
+#include "op/window/aggregate_types.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 
@@ -318,7 +324,329 @@ op::window_frame translate_frame(duckdb::BoundWindowExpression const& expression
         return op::frame_row_offset{*rows, boundary == WindowBoundary::EXPR_PRECEDING_ROWS};
       }
       case WindowBoundary::EXPR_PRECEDING_RANGE:
-      case WindowBoundary::EXPR_FOLLOWING_RANGE: decline("RANGE frame offsets");
+      case WindowBoundary::EXPR_FOLLOWING_RANGE: {
+        set_unit(op::frame_unit::range);
+        if (expression.OrderBy().size() != 1) {
+          decline("RANGE offset frame requires a single ORDER BY expression");
+        }
+        auto const& order_node     = expression.OrderBy()[0];
+        auto const& order_col_type = order_node.expression->GetReturnType();
+        bool const preceding       = (boundary == WindowBoundary::EXPR_PRECEDING_RANGE);
+
+        auto const is_signed_int = [](duckdb::LogicalType const& t) {
+          using duckdb::LogicalTypeId;
+          switch (t.id()) {
+            case LogicalTypeId::TINYINT:
+            case LogicalTypeId::SMALLINT:
+            case LogicalTypeId::INTEGER:
+            case LogicalTypeId::BIGINT:
+            case LogicalTypeId::HUGEINT: return true;
+            default: return false;
+          }
+        };
+        auto const int_rank = [](duckdb::LogicalTypeId id) -> int {
+          using duckdb::LogicalTypeId;
+          switch (id) {
+            case LogicalTypeId::TINYINT: return 1;
+            case LogicalTypeId::SMALLINT: return 2;
+            case LogicalTypeId::INTEGER: return 3;
+            case LogicalTypeId::BIGINT: return 4;
+            case LogicalTypeId::HUGEINT: return 5;
+            default: return 0;
+          }
+        };
+        auto const timestamp_ticks_per_day = [](duckdb::LogicalTypeId id) -> __int128_t {
+          using duckdb::LogicalTypeId;
+          switch (id) {
+            case LogicalTypeId::DATE: return 1;
+            case LogicalTypeId::TIMESTAMP_SEC: return 86'400;
+            case LogicalTypeId::TIMESTAMP_MS: return 86'400'000LL;
+            case LogicalTypeId::TIMESTAMP: return 86'400'000'000LL;
+            case LogicalTypeId::TIMESTAMP_NS: return __int128_t{86'400} * 1'000'000'000LL;
+            default: return 0;
+          }
+        };
+        auto const checked_mul = [](__int128_t a, __int128_t b) -> std::optional<__int128_t> {
+          if (a == 0 || b == 0) { return __int128_t{0}; }
+          if (a > std::numeric_limits<__int128_t>::max() / b) { return std::nullopt; }
+          return a * b;
+        };
+        auto const check_lossless_cast = [&](duckdb::WindowRangeCast const& c) {
+          if (c.try_cast) { decline("TRY_CAST in RANGE boundary"); }
+          if (c.source_type == c.target_type) { return; }
+          if (is_signed_int(c.source_type) && is_signed_int(c.target_type) &&
+              int_rank(c.source_type.id()) <= int_rank(c.target_type.id())) {
+            return;
+          }
+          if (c.source_type.id() == duckdb::LogicalTypeId::DECIMAL &&
+              c.target_type.id() == duckdb::LogicalTypeId::DECIMAL) {
+            auto const sw = duckdb::DecimalType::GetWidth(c.source_type);
+            auto const ss = duckdb::DecimalType::GetScale(c.source_type);
+            auto const tw = duckdb::DecimalType::GetWidth(c.target_type);
+            auto const ts = duckdb::DecimalType::GetScale(c.target_type);
+            if (ts >= ss && (tw - ts) >= (sw - ss)) { return; }
+          }
+          if (is_signed_int(c.source_type) &&
+              c.target_type.id() == duckdb::LogicalTypeId::DECIMAL) {
+            return;
+          }
+          auto const st = timestamp_ticks_per_day(c.source_type.id());
+          auto const tt = timestamp_ticks_per_day(c.target_type.id());
+          if (st > 0 && tt >= st && tt % st == 0) { return; }
+          decline("unsupported RANGE boundary coercion");
+        };
+
+        for (auto const& c : expression.SQLRangeOrderCasts()) {
+          check_lossless_cast(c);
+        }
+        auto const original_order =
+          duckdb::WindowRangeCast::Match(*order_node.expression, expression.SQLRangeOrderCasts());
+        if (!original_order || (expression.SQLRangeOrderType().IsComplete() &&
+                                !original_order->GetReturnType().EqualsIncludingCollation(
+                                  expression.SQLRangeOrderType()))) {
+          decline("unrecognized RANGE order expression");
+        }
+
+        auto const& origin =
+          is_start ? expression.SQLRangeStartBoundary() : expression.SQLRangeEndBoundary();
+        auto const& retained = is_start ? expression.SQLRangeStart() : expression.SQLRangeEnd();
+        if (!origin || !offset) { decline("missing RANGE boundary metadata"); }
+        if (origin->boundary != boundary || origin->direction != order_node.type) {
+          decline("RANGE boundary direction mismatch");
+        }
+        char const* expected_fn =
+          (preceding == (order_node.type == duckdb::OrderType::ASCENDING)) ? "-" : "+";
+        if (origin->function_name.Name() != expected_fn) {
+          decline("unexpected RANGE boundary operator");
+        }
+        for (auto const& c : origin->order_casts) {
+          check_lossless_cast(c);
+        }
+        for (auto const& c : origin->result_casts) {
+          check_lossless_cast(c);
+        }
+
+        auto const max_delta_for = [](cudf::data_type key) -> std::optional<__int128_t> {
+          using cudf::type_id;
+          switch (key.id()) {
+            case type_id::INT8: return std::numeric_limits<std::int8_t>::max();
+            case type_id::INT16: return std::numeric_limits<std::int16_t>::max();
+            case type_id::INT32:
+            case type_id::DECIMAL32:
+            case type_id::TIMESTAMP_DAYS: return std::numeric_limits<std::int32_t>::max();
+            case type_id::INT64:
+            case type_id::DECIMAL64:
+            case type_id::TIMESTAMP_SECONDS:
+            case type_id::TIMESTAMP_MILLISECONDS:
+            case type_id::TIMESTAMP_MICROSECONDS:
+            case type_id::TIMESTAMP_NANOSECONDS: return std::numeric_limits<std::int64_t>::max();
+            case type_id::DECIMAL128: return std::numeric_limits<__int128_t>::max();
+            default: return std::nullopt;
+          }
+        };
+        if (!is_supported_order_key(order_col_type)) { decline("unsupported RANGE order key"); }
+        auto const cudf_key = sirius::get_cudf_type(sirius::from_duckdb(order_col_type));
+        if (!cudf_key) { decline("unsupported RANGE order key"); }
+        auto const max_delta = max_delta_for(*cudf_key);
+        if (!max_delta) { decline("unsupported RANGE order key"); }
+
+        // DuckDB's arithmetic simplifier rewrites `order +/- 0` to `order`. Recognize that case
+        // when the retained parsed literal is a non-null numeric zero.
+        auto const is_zero_literal = [&](auto&& self,
+                                         duckdb::ParsedExpression const& parsed) -> bool {
+          if (parsed.GetExpressionClass() == duckdb::ExpressionClass::CONSTANT) {
+            auto const v = parsed.Cast<duckdb::ConstantExpression>().GetLiteral().ToValue();
+            return !v.IsNull() && v.type().IsNumeric() && v == duckdb::Value::Numeric(v.type(), 0);
+          }
+          if (parsed.GetExpressionClass() == duckdb::ExpressionClass::CAST) {
+            auto const& cast = parsed.Cast<duckdb::CastExpression>();
+            return !cast.IsTryCast() && self(self, cast.Child());
+          }
+          return false;
+        };
+        if (retained && is_zero_literal(is_zero_literal, *retained) &&
+            duckdb::Expression::Equals(*offset, *order_node.expression)) {
+          return op::frame_range_offset{0, preceding};
+        }
+
+        // Unwrap outer lossless casts (including StatisticsPropagator re-widenings after
+        // stats-based decimal/integer narrowing) down to the binder's +/- call.
+        std::vector<duckdb::WindowRangeCast> outer_casts;
+        duckdb::optional_ptr<duckdb::Expression const> cur = offset;
+        while (duckdb::BoundCastExpression::IsCast(*cur)) {
+          auto const& cast = cur->Cast<duckdb::BoundFunctionExpression>();
+          if (!duckdb::BoundCastExpression::HasValidBindData(cast)) {
+            decline("invalid RANGE boundary cast");
+          }
+          duckdb::WindowRangeCast wc{duckdb::BoundCastExpression::SourceType(cast),
+                                     cast.GetReturnType(),
+                                     duckdb::BoundCastExpression::IsTryCast(cast),
+                                     duckdb::BoundCastExpression::IsDefaultCast(cast)};
+          check_lossless_cast(wc);
+          outer_casts.push_back(std::move(wc));
+          cur = &duckdb::BoundCastExpression::Child(cast);
+        }
+        if (cur->GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION) {
+          decline("unrecognized RANGE boundary expression");
+        }
+        auto const& call = cur->Cast<duckdb::BoundFunctionExpression>();
+        auto const& def  = call.Function().GetDefinition();
+        if (!def || call.Function().HasBindExpressionCallback() ||
+            def->GetQualifiedName() != origin->function_name || call.GetChildren().size() != 2) {
+          decline("unrecognized RANGE boundary expression");
+        }
+
+        // Unwrap casts on the order operand inside `call` (allowing StatisticsPropagator's
+        // non-decreasing-scale decimal/integer narrowings around the verified `original_order`).
+        duckdb::optional_ptr<duckdb::Expression const> lhs_cur = call.GetChildren()[0].get();
+        while (!duckdb::Expression::Equals(*lhs_cur, *original_order)) {
+          if (!duckdb::BoundCastExpression::IsCast(*lhs_cur)) {
+            decline("unrecognized RANGE boundary order operand");
+          }
+          auto const& cast = lhs_cur->Cast<duckdb::BoundFunctionExpression>();
+          if (!duckdb::BoundCastExpression::HasValidBindData(cast) ||
+              duckdb::BoundCastExpression::IsTryCast(cast)) {
+            decline("invalid RANGE boundary order cast");
+          }
+          auto const& st = duckdb::BoundCastExpression::SourceType(cast);
+          auto const& tt = cast.GetReturnType();
+          bool const stats_safe =
+            (is_signed_int(st) && is_signed_int(tt)) ||
+            (st.id() == duckdb::LogicalTypeId::DECIMAL &&
+             tt.id() == duckdb::LogicalTypeId::DECIMAL &&
+             duckdb::DecimalType::GetScale(tt) >= duckdb::DecimalType::GetScale(st));
+          if (!stats_safe) {
+            check_lossless_cast({st, tt, false, duckdb::BoundCastExpression::IsDefaultCast(cast)});
+          }
+          lhs_cur = &duckdb::BoundCastExpression::Child(cast);
+        }
+
+        auto const* matched = call.GetChildren()[1].get();
+        if (matched->GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) {
+          decline("non-constant frame offset");
+        }
+        auto const& val = matched->Cast<duckdb::BoundConstantExpression>().GetValue();
+        if (val.IsNull()) { decline("NULL RANGE frame offset"); }
+
+        auto const read_signed_int = [&](duckdb::Value const& v) -> __int128_t {
+          using duckdb::LogicalTypeId;
+          switch (v.type().id()) {
+            case LogicalTypeId::TINYINT: return duckdb::TinyIntValue::Get(v);
+            case LogicalTypeId::SMALLINT: return duckdb::SmallIntValue::Get(v);
+            case LogicalTypeId::INTEGER: return duckdb::IntegerValue::Get(v);
+            case LogicalTypeId::BIGINT: return duckdb::BigIntValue::Get(v);
+            case LogicalTypeId::HUGEINT: {
+              auto const h = duckdb::HugeIntValue::Get(v);
+              return (static_cast<__int128_t>(h.upper) << 64) | static_cast<__int128_t>(h.lower);
+            }
+            default: decline("unsupported RANGE integer offset");
+          }
+        };
+
+        // 1. Decode `val` in the unit of `call.GetReturnType()`.
+        auto const& call_return_type = call.GetReturnType();
+        __int128_t delta             = 0;
+        using duckdb::LogicalTypeId;
+        switch (call_return_type.id()) {
+          case LogicalTypeId::TINYINT:
+          case LogicalTypeId::SMALLINT:
+          case LogicalTypeId::INTEGER:
+          case LogicalTypeId::BIGINT:
+          case LogicalTypeId::HUGEINT:
+            if (!is_signed_int(val.type())) { decline("RANGE integer offset mismatch"); }
+            delta = read_signed_int(val);
+            if (delta < 0) { decline("negative frame offset"); }
+            break;
+          case LogicalTypeId::DECIMAL: {
+            if (val.type().id() != LogicalTypeId::DECIMAL) {
+              decline("RANGE decimal offset mismatch");
+            }
+            switch (val.type().InternalType()) {
+              case duckdb::PhysicalType::INT16: delta = duckdb::SmallIntValue::Get(val); break;
+              case duckdb::PhysicalType::INT32: delta = duckdb::IntegerValue::Get(val); break;
+              case duckdb::PhysicalType::INT64: delta = duckdb::BigIntValue::Get(val); break;
+              case duckdb::PhysicalType::INT128: {
+                auto const h = duckdb::HugeIntValue::Get(val);
+                delta = (static_cast<__int128_t>(h.upper) << 64) | static_cast<__int128_t>(h.lower);
+                break;
+              }
+              default: decline("unsupported DECIMAL physical type");
+            }
+            if (delta < 0) { decline("negative frame offset"); }
+            auto const off_scale = duckdb::DecimalType::GetScale(val.type());
+            auto const ret_scale = duckdb::DecimalType::GetScale(call_return_type);
+            if (off_scale > ret_scale) { decline("RANGE decimal offset scale mismatch"); }
+            auto const scaled = checked_mul(delta, op::int128_pow10(ret_scale - off_scale));
+            if (!scaled) { decline("RANGE decimal offset overflow"); }
+            delta = *scaled;
+            break;
+          }
+          case LogicalTypeId::DATE:
+            if (val.type() != duckdb::LogicalType::INTEGER) {
+              decline("RANGE date offset mismatch");
+            }
+            delta = duckdb::IntegerValue::Get(val);
+            if (delta < 0) { decline("negative frame offset"); }
+            break;
+          case LogicalTypeId::TIMESTAMP_SEC:
+          case LogicalTypeId::TIMESTAMP_MS:
+          case LogicalTypeId::TIMESTAMP:
+          case LogicalTypeId::TIMESTAMP_NS: {
+            if (val.type().id() != LogicalTypeId::INTERVAL) {
+              decline("RANGE timestamp offset must be an INTERVAL");
+            }
+            auto const iv = duckdb::IntervalValue::Get(val);
+            if (iv.months != 0) { decline("calendar month INTERVAL in RANGE offset"); }
+            __int128_t const total_us =
+              __int128_t{iv.days} * 86'400'000'000LL + __int128_t{iv.micros};
+            if (total_us < 0) { decline("negative frame offset"); }
+            switch (call_return_type.id()) {
+              case LogicalTypeId::TIMESTAMP_SEC:
+                if (total_us % 1'000'000LL != 0) {
+                  decline("RANGE interval finer than TIMESTAMP_S");
+                }
+                delta = total_us / 1'000'000LL;
+                break;
+              case LogicalTypeId::TIMESTAMP_MS:
+                if (total_us % 1'000LL != 0) { decline("RANGE interval finer than TIMESTAMP_MS"); }
+                delta = total_us / 1'000LL;
+                break;
+              case LogicalTypeId::TIMESTAMP: delta = total_us; break;
+              case LogicalTypeId::TIMESTAMP_NS: {
+                auto const ns = checked_mul(total_us, 1'000LL);
+                if (!ns) { decline("RANGE nanosecond offset overflow"); }
+                delta = *ns;
+                break;
+              }
+              default: break;
+            }
+            break;
+          }
+          default: decline("unsupported RANGE arithmetic return type");
+        }
+
+        // 2. Widen `delta` from `call.GetReturnType()` to `order_col_type` along `outer_casts`.
+        for (auto it = outer_casts.rbegin(); it != outer_casts.rend(); ++it) {
+          auto const& c = *it;
+          if (c.source_type == c.target_type) { continue; }
+          if (c.source_type.id() == LogicalTypeId::DECIMAL &&
+              c.target_type.id() == LogicalTypeId::DECIMAL) {
+            auto const ss = duckdb::DecimalType::GetScale(c.source_type);
+            auto const ts = duckdb::DecimalType::GetScale(c.target_type);
+            auto const w  = checked_mul(delta, op::int128_pow10(ts - ss));
+            if (!w) { decline("RANGE decimal offset overflow"); }
+            delta = *w;
+          } else if (auto const st = timestamp_ticks_per_day(c.source_type.id()); st > 0) {
+            auto const tt = timestamp_ticks_per_day(c.target_type.id());
+            auto const w  = checked_mul(delta, tt / st);
+            if (!w) { decline("RANGE timestamp offset overflow"); }
+            delta = *w;
+          }
+        }
+
+        if (delta > *max_delta) { decline("RANGE frame offset exceeds key type range"); }
+        return op::frame_range_offset{delta, preceding};
+      }
       case WindowBoundary::CURRENT_ROW_GROUPS:
       case WindowBoundary::EXPR_PRECEDING_GROUPS:
       case WindowBoundary::EXPR_FOLLOWING_GROUPS: decline("GROUPS frames");
@@ -644,14 +972,9 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
     plan.aggregate_plan = plan_aggregate_evaluation(plan);
   }
   if (!plan.framed.empty()) {
-    plan.framed_plan                = plan_framed_evaluation(plan);
-    bool const supports_cross_batch = std::ranges::none_of(
-      plan.framed_plan->frames, [](op::framed_window_plan::frame const& frame) {
-        return std::holds_alternative<op::framed_window_plan::offset_range_frame>(frame.strategy);
-      });
-    plan.cut_mode = (allow_full_key_cuts && supports_cross_batch)
-                      ? op::framed_cut_mode::full_key
-                      : op::framed_cut_mode::partition_keys;
+    plan.framed_plan = plan_framed_evaluation(plan);
+    plan.cut_mode =
+      allow_full_key_cuts ? op::framed_cut_mode::full_key : op::framed_cut_mode::partition_keys;
   }
   return plan;
 }

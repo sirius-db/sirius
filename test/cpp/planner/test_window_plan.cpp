@@ -937,10 +937,20 @@ TEST_CASE("framed window planning rejects unsupported frames", "[planner][window
   auto const expression =
     GENERATE("sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN v PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN -1 PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN v PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN -1 PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY q::UBIGINT RANGE BETWEEN 1 PRECEDING AND "
+             "CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY wide RANGE BETWEEN 0.125 PRECEDING AND CURRENT "
+             "ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' RANGE BETWEEN INTERVAL "
+             "'1 month' PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP_NS '2020-01-01' RANGE BETWEEN "
+             "INTERVAL '500000 days' PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW "
              "EXCLUDE CURRENT ROW)",
-             "sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(DISTINCT v) OVER (PARTITION BY p ORDER BY q)",
              // A frame sum of DECIMAL128 values can wrap its accumulator undetected.
@@ -1292,4 +1302,93 @@ TEST_CASE("window sort exchange validates full-key and prefix-cut invariants",
   auto unpartitioned = sirius::planner::build_window_sort_exchange(
     child(), {}, order, 4, sirius::planner::sort_exchange_options{split_equal_keys::yes});
   REQUIRE(unpartitioned->type == SiriusPhysicalOperatorType::MERGE_SORT);
+}
+
+TEST_CASE("framed window planning translates constant RANGE offsets across types and scales",
+          "[planner][window_plan]")
+{
+  using namespace sirius::op;
+  window_fixture fixture;
+  REQUIRE_FALSE(
+    fixture.con.Query("CREATE TABLE wt(dt DATE, ts TIMESTAMP, ts_ns TIMESTAMP_NS, v INTEGER)")
+      ->HasError());
+
+  struct expected_case {
+    std::string sql;
+    __int128_t start_delta;
+    bool start_preceding;
+    __int128_t end_delta;
+    bool end_preceding;
+  };
+  std::vector<expected_case> const cases{
+    // Integer ASC/DESC and zero offsets (exercising DuckDB's +/- 0 simplification).
+    {"SELECT sum(v) OVER (ORDER BY q RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING) FROM w",
+     3,
+     true,
+     2,
+     false},
+    {"SELECT sum(v) OVER (ORDER BY q DESC NULLS FIRST RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING) "
+     "FROM w",
+     0,
+     true,
+     0,
+     false},
+    // Reversed bounds.
+    {"SELECT sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN 1 PRECEDING AND 4 PRECEDING) "
+     "FROM w",
+     1,
+     true,
+     4,
+     true},
+    // Decimal with mixed endpoint scales (`d` is DECIMAL(18,2), `0.5` is scale 1, `0.125` is
+    // scale 3 -> common key scale is 3, so `0.5` scales to 500 and `0.125` to 125).
+    {"SELECT sum(v) OVER (ORDER BY d RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING) FROM w",
+     500,
+     true,
+     125,
+     false},
+    // DATE with integer days, and DATE mixed with INTERVAL (widened to TIMESTAMP microseconds).
+    {"SELECT sum(v) OVER (ORDER BY dt RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM wt",
+     2,
+     true,
+     1,
+     false},
+    {"SELECT sum(v) OVER (ORDER BY dt RANGE BETWEEN 2 PRECEDING AND INTERVAL 12 HOUR FOLLOWING) "
+     "FROM wt",
+     __int128_t{2} * 86'400'000'000LL,
+     true,
+     __int128_t{12} * 3'600'000'000LL,
+     false},
+    // TIMESTAMP_NS column with sub-second interval.
+    {"SELECT sum(v) OVER (ORDER BY ts_ns RANGE BETWEEN INTERVAL '250 milliseconds' PRECEDING AND "
+     "INTERVAL '2 seconds' FOLLOWING) FROM wt",
+     250'000'000LL,
+     true,
+     2'000'000'000LL,
+     false},
+  };
+
+  for (auto const& c : cases) {
+    INFO(c.sql);
+    auto logical   = fixture.bind(c.sql, true);
+    auto const out = plan_window(find_window(*logical));
+    CHECK(out.kind == window_kind::framed);
+    CHECK(out.cut_mode == framed_cut_mode::full_key);
+    REQUIRE(out.framed.size() == 1);
+    CHECK(out.framed[0].frame.unit == frame_unit::range);
+    CHECK(out.framed[0].frame.start ==
+          frame_bound{frame_range_offset{c.start_delta, c.start_preceding}});
+    CHECK(out.framed[0].frame.end == frame_bound{frame_range_offset{c.end_delta, c.end_preceding}});
+  }
+
+  // Also verify statistics-narrowed DECIMAL(18,2) RANGE offsets after INSERT populates stats.
+  REQUIRE_FALSE(fixture.con.Query("INSERT INTO w(d,v) VALUES (0.25,10),(1.50,20)")->HasError());
+  auto stats_logical = fixture.bind(
+    "SELECT avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 "
+    "FOLLOWING) FROM w",
+    true);
+  auto const stats_plan = plan_window(find_window(*stats_logical));
+  REQUIRE(stats_plan.framed.size() == 1);
+  CHECK(stats_plan.framed[0].frame.start == frame_bound{frame_range_offset{500, true}});
+  CHECK(stats_plan.framed[0].frame.end == frame_bound{frame_range_offset{125, false}});
 }

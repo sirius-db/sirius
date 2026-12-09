@@ -153,7 +153,7 @@ sirius_physical_window::sirius_physical_window(duckdb::vector<logical_type> outp
       cut_mode,
       cut_mode == framed_cut_mode::full_key ? std::make_shared<window_range_index>() : nullptr,
       std::nullopt,
-      false})
+      cut_mode == framed_cut_mode::full_key})
 {
   auto const& framed    = std::get<framed_mode>(_mode).plan;
   auto const valid_slot = [&](cudf::size_type slot) {

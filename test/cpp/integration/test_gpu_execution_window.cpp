@@ -592,6 +592,45 @@ TEST_CASE_METHOD(
   check_straddle("SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST) FROM w",
                  /*expect_peer_straddle=*/true);
 
+  // Constant-offset RANGE and detached ROWS across tiny sort ranges (integers, decimals including
+  // scale mismatches, dates, timestamps, 0 offsets, reversed bounds, ASC/DESC, NULLS FIRST/LAST,
+  // and sibling frames partially filling gaps).
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 2 "
+    "FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST RANGE BETWEEN 5 PRECEDING AND 2 "
+    "PRECEDING),"
+    "count(*) OVER (PARTITION BY p ORDER BY q ASC NULLS LAST RANGE BETWEEN 0 PRECEDING AND 0 "
+    "FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 4 "
+    "PRECEDING) FROM w");
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 1.50 PRECEDING AND 0.75 FOLLOWING),"
+    "avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING) "
+    "FROM w",
+    {2});
+  run_ok(
+    "CREATE TABLE wt AS SELECT id, p, v, "
+    "CASE WHEN q IS NULL THEN NULL ELSE DATE '2000-01-01' + q END dt, "
+    "CASE WHEN id%9=0 THEN NULL ELSE TIMESTAMP '2020-01-01 00:00:00' + to_seconds(id * 10) END ts "
+    "FROM w");
+  run_ok("CHECKPOINT");
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY dt DESC RANGE BETWEEN INTERVAL 4 DAY PRECEDING AND "
+    "INTERVAL 1 DAY PRECEDING),"
+    "count(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 50 SECOND PRECEDING AND INTERVAL 20 SECOND "
+    "PRECEDING) FROM wt");
+  // Detached ROWS paired with a closer sibling that partially fills the gap.
+  compare_window(
+    "SELECT id,"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 30 PRECEDING),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW),"
+    "sum(v) OVER (ORDER BY id ROWS BETWEEN 30 FOLLOWING AND 40 FOLLOWING) FROM w");
+
   run_ok("RESET max_sort_partition_bytes");
   run_ok("RESET sort_sample_bytes");
 }
@@ -601,7 +640,13 @@ TEST_CASE_METHOD(WindowFixture,
                  "[integration][gpu_execution][window_sql]")
 {
   expect_plan_fallback_matches_cpu(
-    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) "
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW) "
+    "FROM w");
+  expect_plan_fallback_matches_cpu(
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' + to_days(q) RANGE "
+    "BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) FROM w");
+  expect_plan_fallback_matches_cpu(
+    "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) "
     "FROM w");
   expect_plan_fallback_matches_cpu(
     "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT "
@@ -754,7 +799,11 @@ TEST_CASE("SQL windows on two GPUs", "[integration][window_sql][multi_gpu]")
         "w",
         "SELECT id,sum(v) OVER (ORDER BY id),"
         "sum(v) OVER (ORDER BY id ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING),"
-        "count(*) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w"}) {
+        "count(*) OVER (ORDER BY v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w",
+        "SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v RANGE BETWEEN 3 PRECEDING AND 1 "
+        "PRECEDING),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 50 PRECEDING AND 40 PRECEDING),"
+        "sum(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w"}) {
     INFO(sql);
     run_ok("SET gpu_execution=false");
     auto cpu = sirius::test::collect_rows(*run_ok(sql));

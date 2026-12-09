@@ -756,3 +756,211 @@ TEST_CASE(
       Catch::Matchers::ContainsSubstring("one-row cursor exceeds GPU memory capacity"));
   }
 }
+
+TEST_CASE(
+  "offset RANGE and detached windows handle saturated endpoints, non-adjacent batches and "
+  "partial-gap siblings",
+  "[window][window_index][gpu]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto& space  = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto mr      = sirius::test::operator_utils::get_resource_ref(space);
+  auto stream  = space.acquire_stream();
+
+  auto const descending  = GENERATE(false, true);
+  auto const nulls_first = GENERATE(false, true);
+  CAPTURE(descending, nulls_first);
+
+  auto const dir = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+  auto const nulls =
+    (nulls_first != descending) ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+  auto const i32 = cudf::data_type{cudf::type_id::INT32};
+  auto const kv  = [&](std::optional<std::int32_t> v) -> window_key_value {
+    if (!v) { return {i32, std::monostate{}}; }
+    return {i32, static_cast<__int128_t>(*v)};
+  };
+
+  SECTION("saturated endpoints near INT32 limits match uncut evaluation across cuts")
+  {
+    auto const lo = std::numeric_limits<std::int32_t>::min();
+    auto const hi = std::numeric_limits<std::int32_t>::max();
+    std::vector<test_row> rows{
+      {0, 1, std::nullopt},
+      {0, 1, lo},
+      {0, 1, lo + 5},
+      {0, 1, 0},
+      {0, 1, hi - 5},
+      {0, 1, hi},
+    };
+    window_order const order{{1}, {dir}, {nulls}};
+    window_key_spec const spec{{}, order};
+    std::stable_sort(rows.begin(), rows.end(), [&](test_row const& a, test_row const& b) {
+      return compare_window_keys(spec, {kv(a.key)}, {kv(b.key)}) < 0;
+    });
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      rows[i].row_id = static_cast<std::int32_t>(10 + i);
+    }
+
+    std::vector<framed_aggregate> const aggs{
+      {aggregate_id::sum,
+       0,
+       {frame_unit::range, frame_range_offset{20, true}, frame_range_offset{20, false}}},
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_range_offset{100, true}, frame_range_offset{10, true}}},
+    };
+    auto const plan       = plan_framed_window({i32, i32}, {}, order, aggs);
+    auto const uncut      = make_test_table(rows, /*partitioned=*/false, stream, mr);
+    auto const uncut_eval = evaluate_framed_window(plan, uncut->view(), stream, mr);
+
+    std::vector<cudf::size_type> const cuts{0, 2, 4, 6};
+    window_range_index index;
+    std::vector<cudf::table_view> batch_views;
+    std::array<cudf::size_type, 1> const key_cols{1};
+    for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
+      auto v = cudf::slice(uncut->view(), {cuts[b], cuts[b + 1]}, stream).front();
+      batch_views.push_back(v);
+      auto [fk, lk] = extract_endpoint_keys(v, key_cols, 0, v.num_rows(), stream, mr);
+      index.record({b, v.num_rows(), 64, std::move(fk), std::move(lk)});
+    }
+    index.finalize();
+    auto const descs = index.descriptors();
+
+    for (std::size_t p = 0; p < descs.size(); ++p) {
+      auto [segments, cseg] = build_cursor_segments(descs, p);
+      auto const planned    = plan_window_interval(std::move(segments), cseg, plan, true);
+      std::vector<window_resolved_slice> slices;
+      for (auto const b : planned.claimed_batches) {
+        auto bs = resolve_batch_slices_on_device(planned, plan, b, batch_views[b], stream, mr);
+        slices.insert(slices.end(), bs.begin(), bs.end());
+      }
+      auto const resolved =
+        finalize_resolved_window_slices(planned, descs, plan, std::move(slices));
+      std::vector<cudf::table_view> views;
+      for (auto const& s : resolved.slices) {
+        views.push_back(
+          cudf::slice(batch_views[s.batch_index], {s.begin_row, s.end_row}, stream).front());
+      }
+      auto concat = cudf::concatenate(views, stream, mr);
+      auto eval   = evaluate_framed_window(
+        plan, concat->view(), resolved.cursor_offset, resolved.cursor_rows, stream, mr);
+      for (cudf::size_type c = 0; c < uncut_eval->num_columns(); ++c) {
+        auto exp =
+          cudf::slice(uncut_eval->view().column(c), {cuts[p], cuts[p + 1]}, stream).front();
+        CHECK(sirius::test::operator_utils::copy_validity_to_host(eval->view().column(c)) ==
+              sirius::test::operator_utils::copy_validity_to_host(exp));
+        if (c == 0) {
+          auto const av = sirius::test::operator_utils::copy_column_to_host<__int128_t>(
+            eval->view().column(0), stream);
+          auto const ev =
+            sirius::test::operator_utils::copy_column_to_host<__int128_t>(exp, stream);
+          auto const val = sirius::test::operator_utils::copy_validity_to_host(exp);
+          for (std::size_t r = 0; r < val.size(); ++r) {
+            if (val[r]) { CHECK(av[r] == ev[r]); }
+          }
+        } else {
+          CHECK(sirius::test::operator_utils::copy_column_to_host<std::int64_t>(
+                  eval->view().column(1), stream) ==
+                sirius::test::operator_utils::copy_column_to_host<std::int64_t>(exp, stream));
+        }
+      }
+    }
+  }
+
+  SECTION(
+    "detached ROWS skips interior gap batches and shifts coordinates even when a sibling "
+    "partially fills the gap")
+  {
+    // 5 single-group batches of 3 rows each (15 rows total):
+    // batch 0: [0..3), batch 1: [3..6), batch 2: [6..9), batch 3: [9..12), batch 4: [12..15).
+    // For cursor = batch 4 ([12..15), width 3):
+    // - Frame 0: ROWS BETWEEN 10 PRECEDING AND 8 PRECEDING -> needs rows [2..7), touching batch 0
+    //   [2..3) and batch 1 [0..3) andbatch 2 [0..1), completely skipping batch 3 ([9..12))!
+    //   Wait: let's use ROWS BETWEEN 11 PRECEDING AND 9 PRECEDING -> needs rows [1..6), touching
+    //   ONLY batch 0 [1..3) and batch 1 [0..3), skipping BOTH batch 2 AND batch 3 (6 omitted rows)!
+    // - When paired with sibling Frame 1: ROWS BETWEEN 2 PRECEDING AND CURRENT ROW -> retains
+    //   batch 3 [1..3) (2 rows), while batch 2 (3 rows) + batch 3 [0..1) (1 row) = 4 rows stay
+    //   omitted, so detached_row_shifts[0] == 4!
+    std::vector<test_row> rows;
+    for (int i = 0; i < 15; ++i) {
+      rows.push_back({100 + i, 1, descending ? (150 - i * 10) : (i * 10)});
+    }
+    window_order const order{{2}, {dir}, {nulls}};
+    window_frame const detached_f{
+      frame_unit::rows, frame_row_offset{11, true}, frame_row_offset{9, true}};
+    window_frame const partial_sibling{
+      frame_unit::rows, frame_row_offset{2, true}, frame_current_row{}};
+
+    auto uncut = make_test_table(rows, /*partitioned=*/true, stream, mr);
+    std::vector<cudf::size_type> const cuts{0, 3, 6, 9, 12, 15};
+    window_range_index index;
+    std::vector<cudf::table_view> batch_views;
+    std::array<cudf::size_type, 2> const key_cols{1, 2};
+    for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
+      auto v = cudf::slice(uncut->view(), {cuts[b], cuts[b + 1]}, stream).front();
+      batch_views.push_back(v);
+      auto [fk, lk] = extract_endpoint_keys(v, key_cols, 0, v.num_rows(), stream, mr);
+      index.record({b, v.num_rows(), 64, std::move(fk), std::move(lk)});
+    }
+    index.finalize();
+    auto const descs = index.descriptors();
+
+    // Case 1: isolated detached ROWS skips batches 2 and 3 completely (shift H = 6).
+    {
+      auto const plan =
+        plan_framed_window({i32, i32, i32}, {1}, order, {{aggregate_id::sum, 0, detached_f}});
+      auto [segments, cseg] = build_cursor_segments(descs, 4);
+      auto const planned    = plan_window_interval(std::move(segments), cseg, plan, true);
+      CHECK(planned.claimed_batches == std::vector<std::size_t>{0, 1, 4});
+      std::vector<window_resolved_slice> slices;
+      for (auto const b : planned.claimed_batches) {
+        auto bs = resolve_batch_slices_on_device(planned, plan, b, batch_views[b], stream, mr);
+        slices.insert(slices.end(), bs.begin(), bs.end());
+      }
+      auto const resolved =
+        finalize_resolved_window_slices(planned, descs, plan, std::move(slices));
+      REQUIRE(resolved.detached_row_shifts == std::vector<std::int64_t>{6});
+    }
+
+    // Case 2: paired with a sibling that retains the tail of batch 3 -> skips batch 2 + batch 3[0],
+    // so shift H = 4, and GPU evaluation matches uncut output!
+    {
+      auto const plan = plan_framed_window(
+        {i32, i32, i32},
+        {1},
+        order,
+        {{aggregate_id::sum, 0, detached_f}, {aggregate_id::sum, 0, partial_sibling}});
+      auto const uncut_eval = evaluate_framed_window(plan, uncut->view(), stream, mr);
+
+      auto [segments, cseg] = build_cursor_segments(descs, 4);
+      auto const planned    = plan_window_interval(std::move(segments), cseg, plan, true);
+      CHECK(planned.claimed_batches == std::vector<std::size_t>{0, 1, 3, 4});
+
+      std::vector<window_resolved_slice> slices;
+      for (auto const b : planned.claimed_batches) {
+        auto bs = resolve_batch_slices_on_device(planned, plan, b, batch_views[b], stream, mr);
+        slices.insert(slices.end(), bs.begin(), bs.end());
+      }
+      auto const resolved =
+        finalize_resolved_window_slices(planned, descs, plan, std::move(slices));
+      REQUIRE(resolved.detached_row_shifts == std::vector<std::int64_t>{4, 0});
+
+      std::vector<cudf::table_view> views;
+      for (auto const& s : resolved.slices) {
+        views.push_back(
+          cudf::slice(batch_views[s.batch_index], {s.begin_row, s.end_row}, stream).front());
+      }
+      auto concat   = cudf::concatenate(views, stream, mr);
+      auto adjusted = apply_detached_row_shifts(plan, resolved.detached_row_shifts);
+      auto eval     = evaluate_framed_window(
+        adjusted, concat->view(), resolved.cursor_offset, resolved.cursor_rows, stream, mr);
+
+      for (cudf::size_type c = 0; c < 2; ++c) {
+        auto exp = cudf::slice(uncut_eval->view().column(c), {12, 15}, stream).front();
+        CHECK(sirius::test::operator_utils::copy_column_to_host<__int128_t>(eval->view().column(c),
+                                                                            stream) ==
+              sirius::test::operator_utils::copy_column_to_host<__int128_t>(exp, stream));
+      }
+    }
+  }
+}
