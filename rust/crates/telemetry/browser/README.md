@@ -28,9 +28,6 @@ changes the digest, and even a schema-preserving Quent upgrade changes the key.
 Keep the Quent ZIP as the durable trace artifact; the `.quent-browser` file is
 a derived artifact for the matching analyzer build.
 
-The hosted bundle will include information like query and session labels,
-operator names, and metadata from the `model.qmi` (git remote and branch).
-
 ## Generate a bundle
 
 The `generate` feature adds native filesystem loading and the
@@ -63,6 +60,8 @@ The `wasm-bindgen` CLI must match the `wasm-bindgen` crate version in
 pinned in the `browser` feature of `pixi.toml` drifts from it. Update both
 together.
 
+## Hosting Guidance
+
 The generated JavaScript exports Quent's standardized `BrowserServer`, so no
 Sirius-specific Web Worker is needed. Host both generated files on the same
 origin as the Quent UI and select them with the viewer URL:
@@ -70,6 +69,10 @@ origin as the Quent UI and select them with the viewer URL:
 ```text
 ?module=/analyzers/sirius/sirius_telemetry_browser.js&data=https://traces.example/run.quent-browser#/
 ```
+
+The hosted bundle will include information from query and session labels (which
+might include SQL text), worker process IDs, operator names, and metadata from
+the `model.qmi` like git remote URL and branch.
 
 ## Features
 
