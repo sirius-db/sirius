@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "cudf/column_data_buffer.hpp"
 #include "operator/operator_type_traits.hpp"
 #include "scan/test_utils.hpp"
 
@@ -386,7 +387,7 @@ inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::s
                   stream.get());
 
   // Chars buffer
-  rmm::device_buffer chars_buf(total_chars, stream, mr);
+  auto chars_buf = sirius::make_column_data_buffer(total_chars, stream, mr);
   if (total_chars > 0) {
     cudaMemcpyAsync(chars_buf.data(),
                     chars.data(),
@@ -398,7 +399,7 @@ inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::s
   return cudf::make_strings_column(
     strings_count,
     std::move(offsets_col),
-    std::move(chars_buf),
+    sirius::strings_data_buffer(std::move(chars_buf)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
