@@ -49,7 +49,8 @@ class scoped_host_allocation_fault {
  public:
   static constexpr int filter_shell_scope = 1;
   /** @brief Matches every allocation. */
-  static constexpr int every_allocation_scope = 2;
+  static constexpr int every_allocation_scope            = 2;
+  static constexpr int two_consecutive_allocations_scope = 3;
 
   /**
    * @brief Counts allocations in @p scope and fails the @p ordinal-th; zero only counts.
