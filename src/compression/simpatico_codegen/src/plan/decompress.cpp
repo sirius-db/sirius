@@ -1228,7 +1228,7 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
     onpair_chars->copy_ranges(static_cast<std::int64_t const*>(source_offsets.data()),
                               offset_data,
                               static_cast<std::size_t>(survivors),
-                              static_cast<std::uint8_t*>(destination),
+                              reinterpret_cast<std::uint8_t*>(destination),
                               frame.stream());
   } else if (survivors > 0 && total_chars > 0) {
     launch_masked_char_copy(chars.head<void>(),

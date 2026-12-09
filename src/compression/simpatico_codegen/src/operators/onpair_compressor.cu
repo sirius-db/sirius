@@ -51,14 +51,14 @@ void launch_fastpair(onpair_compressed_representation const& rep,
                      onpair_byte_ranges const* ranges)
 {
   std::uint64_t const num_batches = (rep.n_tokens + kOnPairBatchCodes - 1) / kOnPairBatchCodes;
-  auto const* dict                = static_cast<std::uint8_t const*>(rep.dict_buf.data());
+  auto const* dict                = reinterpret_cast<std::uint8_t const*>(rep.dict_buf.data());
   dd::dictionary_planes<W> const planes{
-    static_cast<std::uint32_t const*>(rep.codes_buf.data()),
+    reinterpret_cast<std::uint32_t const*>(rep.codes_buf.data()),
     rep.code_bits,
     reinterpret_cast<typename dd::low_bytes<W>::type const*>(dict),
     reinterpret_cast<uint2 const*>(dict) + rep.dict_size,
-    static_cast<std::uint8_t const*>(rep.lens_nib_buf.data())};
-  auto const* sidecar = static_cast<std::uint32_t const*>(rep.sidecar_buf.data());
+    reinterpret_cast<std::uint8_t const*>(rep.lens_nib_buf.data())};
+  auto const* sidecar = reinterpret_cast<std::uint32_t const*>(rep.sidecar_buf.data());
   if (ranges != nullptr) {
     // Enough ranges per warp to span about kBatchesPerWarp batches at the column's average
     // ranges per batch, so a batch shared by two warps is the exception; sparse ranges get a
@@ -139,10 +139,10 @@ void launch_equal(onpair_compressed_representation const& rep,
     <<<static_cast<unsigned>((warps + dd::kWarpsPerBlock - 1) / dd::kWarpsPerBlock),
        dd::kThreads,
        0,
-       stream>>>(static_cast<std::uint32_t const*>(rep.codes_buf.data()),
+       stream>>>(reinterpret_cast<std::uint32_t const*>(rep.codes_buf.data()),
                  rep.code_bits,
-                 static_cast<std::uint8_t const*>(rep.lens_nib_buf.data()),
-                 static_cast<std::uint32_t const*>(rep.sidecar_buf.data()),
+                 reinterpret_cast<std::uint8_t const*>(rep.lens_nib_buf.data()),
+                 reinterpret_cast<std::uint32_t const*>(rep.sidecar_buf.data()),
                  rep.uncompressed_bytes,
                  rep.n_tokens,
                  num_batches,
@@ -162,8 +162,16 @@ struct onpair_compressed_representation::token_index {
 };
 
 onpair_compressed_representation::onpair_compressed_representation(cudf::data_type type,
-                                                                   cudf::size_type n_rows)
+                                                                   cudf::size_type n_rows,
+                                                                   column_data_buffer dict,
+                                                                   column_data_buffer lens,
+                                                                   column_data_buffer codes,
+                                                                   column_data_buffer sidecar)
   : standalone_compressed_representation(type, n_rows),
+    dict_buf(std::move(dict)),
+    lens_nib_buf(std::move(lens)),
+    codes_buf(std::move(codes)),
+    sidecar_buf(std::move(sidecar)),
     token_index_(std::make_shared<token_index>())
 {
 }
@@ -179,7 +187,7 @@ std::vector<std::string> onpair_compressed_representation::tokens(::cuda::stream
       "copy dictionary");
   } else {
     // Every token's first 8 bytes, then every token's last 8.
-    auto const* split = static_cast<std::uint8_t const*>(dict_buf.data());
+    auto const* split = reinterpret_cast<std::uint8_t const*>(dict_buf.data());
     check_cuda(
       cudaMemcpy2DAsync(bytes.data(), 16, split, 8, 8, dict_size, cudaMemcpyDeviceToHost, s),
       "copy dictionary");
@@ -214,12 +222,13 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::equal_any(
     throw std::invalid_argument("onpair: equality needs INT32 or INT64 row offsets");
   }
   auto const n_rows = static_cast<cudf::size_type>(offsets.size() - 1);
-  auto result       = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::BOOL8},
-                                               n_rows,
-                                               rmm::device_buffer(n_rows, stream, mr),
-                                               rmm::device_buffer{},
-                                               0);
-  auto* out         = result->mutable_view().data<std::uint8_t>();
+  auto result       = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::BOOL8},
+    n_rows,
+    make_column_data_buffer(n_rows, stream, mr),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
+  auto* out = result->mutable_view().data<std::uint8_t>();
   if (n_rows == 0) return result;
   if (n_tokens == 0) {
     // Every row is empty.
@@ -300,17 +309,21 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::decompress(
 {
   auto const stream = frame.stream();
   auto const mr     = frame.mr();
-  rmm::device_buffer out(uncompressed_bytes, stream, mr);
+  auto out          = make_column_data_buffer(uncompressed_bytes, stream, mr);
   if (n_tokens > 0 && uncompressed_bytes > 0) {
-    launch(static_cast<std::uint8_t*>(out.data()), stream.get(), nullptr);
+    launch(reinterpret_cast<std::uint8_t*>(out.data()), stream.get(), nullptr);
   }
   return std::make_unique<cudf::column>(
-    original_type, num_rows, std::move(out), rmm::device_buffer{}, 0);
+    original_type,
+    num_rows,
+    std::move(out),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
 }
 
 namespace {
 
-cudf::column_view buffer_view(cudf::type_id type, rmm::device_buffer const& b)
+cudf::column_view buffer_view(cudf::type_id type, column_data_buffer const& b)
 {
   auto const dt = cudf::data_type{type};
   return cudf::column_view(
@@ -375,6 +388,11 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
       static_cast<std::uint64_t>(sidecar->size()) != batches + 1) {
     throw std::invalid_argument("onpair: stored channels do not match the leaf metadata");
   }
+  auto const dict_alignment = meta.w == 16 ? alignof(uint4) : alignof(uint2);
+  if (dict_bytes != 0 &&
+      reinterpret_cast<std::uintptr_t>(dict->view().head<void>()) % dict_alignment != 0) {
+    throw std::invalid_argument("onpair: stored dictionary is not aligned for vector loads");
+  }
   // The decoder writes as many bytes as the codes decode to, the sidecar's last entry, into an
   // output of the stored size.
   std::uint32_t decoded_bytes = 0;
@@ -384,17 +402,18 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
     throw std::invalid_argument("onpair: stored size does not match the decoded size");
   }
   auto rep = std::make_unique<onpair_compressed_representation>(
-    type, static_cast<cudf::size_type>(meta.uncompressed_size / cudf::size_of(type)));
+    type,
+    static_cast<cudf::size_type>(meta.uncompressed_size / cudf::size_of(type)),
+    std::move(*dict->release().data),
+    std::move(*lens->release().data),
+    std::move(*codes->release().data),
+    std::move(*sidecar->release().data));
   rep->dict_size          = d;
   rep->n_tokens           = meta.n_tokens;
   rep->uncompressed_bytes = meta.uncompressed_size;
   rep->code_bits          = meta.code_bits;
   rep->w                  = meta.w;
   rep->string_aligned     = meta.string_aligned != 0;
-  rep->codes_buf          = std::move(*codes->release().data);
-  rep->sidecar_buf        = std::move(*sidecar->release().data);
-  rep->dict_buf           = std::move(*dict->release().data);
-  rep->lens_nib_buf       = std::move(*lens->release().data);
   return rep;
 }
 

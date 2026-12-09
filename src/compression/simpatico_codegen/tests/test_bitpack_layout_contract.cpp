@@ -7,6 +7,7 @@
 
 #include "api/compressed_table_io.hpp"
 #include "api/simpatico_codegen.hpp"
+#include "codegen/device_buffer.hpp"
 #include "codegen/jit/fused_tree.hpp"
 #include "codegen/plan/leaf_desc.hpp"
 #include "test_utils.hpp"
@@ -15,6 +16,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <rmm/aligned.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda_runtime.h>
@@ -28,6 +31,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -212,8 +216,13 @@ void test_compact_persistence_and_decode()
   expect(packed_ref != payload_refs.end(), "serialized payload omitted packed buffer");
   expect(packed_ref->size_bytes == packed_desc.size_bytes,
          "serialized packed payload disagrees with the persisted column");
-  expect(packed_ref->alloc_bytes == packed_ref->size_bytes,
-         "reconstructed packed allocation disagrees with the serialized payload");
+  auto expected_allocation = packed_ref->size_bytes;
+  if constexpr (!std::is_same_v<simpatico::column_data_buffer, rmm::device_buffer>) {
+    auto const alignment = rmm::CUDA_ALLOCATION_ALIGNMENT;
+    expected_allocation  = (expected_allocation + alignment - 1) / alignment * alignment;
+  }
+  expect(packed_ref->alloc_bytes == expected_allocation,
+         "reconstructed packed allocation includes allocator alignment padding");
   expect(payload_bytes == std::accumulate(payload_refs.begin(),
                                           payload_refs.end(),
                                           std::uint64_t{0},

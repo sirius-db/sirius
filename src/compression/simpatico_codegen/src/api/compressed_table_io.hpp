@@ -90,8 +90,8 @@ struct payload_buffer_ref {
   const void* device_ptr   = nullptr;  ///< source device bytes
   std::uint64_t size_bytes = 0;
   /// Bytes the leaf column occupies once reconstructed (decoded element count times
-  /// element width, plus bitpack gather slop) — always >= size_bytes. A caller that
-  /// places reconstructed leaves in its own contiguous slab must reserve this many
+  /// element width, plus bitpack gather slop and allocator alignment padding) — always
+  /// >= size_bytes. A caller placing reconstructed leaves in its own slab must reserve this many
   /// bytes per leaf, not size_bytes: a decode kernel reads/writes the full column,
   /// so a slice sized only to the compressed bytes would run past its end.
   std::uint64_t alloc_bytes = 0;
