@@ -21,6 +21,9 @@
 #include "operator_test_utils.hpp"
 #include "utils/test_physical_operator.hpp"
 
+#include <cudf/dictionary/encode.hpp>
+#include <cudf/table/table_view.hpp>
+
 #include <rmm/device_uvector.hpp>
 
 #include <cuda_runtime_api.h>
@@ -38,6 +41,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -305,6 +309,67 @@ TEST_CASE("plan_output_slices sizes slices by the rows each output row gathers",
     CHECK(sirius::op::join::plan_output_slices(
             left, &left_map, right, &unmatched_map, 4096, stream) == ends{100});
   }
+  SECTION("a target below every row gives each row its own slice")
+  {
+    auto const slices =
+      sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 1, stream);
+    ends expected(100);
+    std::iota(expected.begin(), expected.end(), 1);
+    CHECK(slices == expected);
+  }
+}
+
+TEST_CASE("plan_output_slices measures each slice from the previous cut",
+          "[hash_join_output_slices]")
+{
+  auto& space = *get_default_gpu_space();
+  // Three 40,000-byte rows at a 65,536-byte target: no two fit together.
+  auto const right_batch =
+    make_string_batch(space, std::vector<std::string>(3, std::string(40'000, 'x')));
+  auto const left_batch = make_numeric_batch<int32_t>(space, {0, 1, 2}, cudf::type_id::INT32);
+  std::vector<cudf::size_type> rows{0, 1, 2};
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
+  auto const left_map  = device_map(rows, left_storage);
+  auto const right_map = device_map(rows, right_storage);
+  CHECK(sirius::op::join::plan_output_slices(sirius::get_cudf_table_view(*left_batch),
+                                             &left_map,
+                                             sirius::get_cudf_table_view(*right_batch),
+                                             &right_map,
+                                             65'536,
+                                             default_stream()) ==
+        std::vector<cudf::size_type>{1, 2, 3});
+}
+
+TEST_CASE("plan_output_slices sizes a dictionary column by its codes and its keys",
+          "[hash_join_output_slices]")
+{
+  auto& space  = *get_default_gpu_space();
+  auto const s = default_stream();
+  // 100 rows over 10 distinct 1,000-character keys: about 10,000 key bytes and 4 bytes per code.
+  std::vector<std::string> values(100);
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    values[i] = std::string(1'000, static_cast<char>('a' + i % 10));
+  }
+  auto const strings    = make_string_batch(space, values);
+  auto const dictionary = cudf::dictionary::encode(
+    sirius::get_cudf_table_view(*strings).column(0), cudf::data_type{cudf::type_id::INT32}, s);
+  cudf::table_view const right({dictionary->view()});
+  auto const left_batch =
+    make_numeric_batch<int32_t>(space, std::vector<int32_t>(100, 7), cudf::type_id::INT32);
+  std::vector<cudf::size_type> rows(100);
+  std::iota(rows.begin(), rows.end(), 0);
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
+  auto const left_map  = device_map(rows, left_storage);
+  auto const right_map = device_map(rows, right_storage);
+  auto const left      = sirius::get_cudf_table_view(*left_batch);
+  using ends           = std::vector<cudf::size_type>;
+
+  // The codes of all 100 rows fit in 1 KiB, so only the keys could split them.
+  CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 1 << 20, s) ==
+        ends{100});
+  // The keys exceed a 400-byte target, leaving half of it: 25 rows of 8 bytes.
+  CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 400, s) ==
+        ends{25, 50, 75, 100});
 }
 
 TEST_CASE("hash join splits an output above hash_partition_bytes into row slices",
@@ -423,6 +488,9 @@ TEST_CASE("BUILD_PROBE join output slices match DuckDB", "[hash_join_output_slic
     // TOP_N and LIMIT run in the join's pipeline, so one task hands them all of its slices.
     mgpu::require_gpu_matches_cpu(
       con, query + " ORDER BY probe.k, probe.v, build_v LIMIT 100", /*force_cpu_reference=*/true);
+    mgpu::require_gpu_matches_cpu(con,
+                                  query + " ORDER BY build_v DESC NULLS FIRST, probe.v LIMIT 50",
+                                  /*force_cpu_reference=*/true);
     mgpu::require_gpu_matches_cpu(con,
                                   "SELECT count(*) FROM (" + query + " LIMIT 1000)",
                                   /*force_cpu_reference=*/true);
