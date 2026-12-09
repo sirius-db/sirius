@@ -301,7 +301,7 @@ TEST_CASE("plan_output_slices sizes slices by the rows each output row gathers",
     CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, nullptr, 4096, stream) ==
           ends{100});
   }
-  SECTION("an unmatched row adds no bytes for its missing side")
+  SECTION("an unmatched row adds only a NULL row for its missing side")
   {
     std::vector<cudf::size_type> unmatched(100, INT_MIN);
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> unmatched_storage;
@@ -370,6 +370,38 @@ TEST_CASE("plan_output_slices sizes a dictionary column by its codes and its key
   // The keys exceed a 400-byte target, leaving half of it: 25 rows of 8 bytes.
   CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 400, s) ==
         ends{25, 50, 75, 100});
+  // The 10,040 key bytes and a row fit in 10,440 bytes, so the rows get the 400 left: 50 rows.
+  CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 10'440, s) ==
+        ends{50, 100});
+}
+
+TEST_CASE("plan_output_slices counts the NULL row an unmatched outer-join row gathers",
+          "[hash_join_output_slices]")
+{
+  auto& space  = *get_default_gpu_space();
+  auto const s = default_stream();
+  auto const left_batch =
+    make_numeric_batch<int32_t>(space, std::vector<int32_t>(2048, 7), cudf::type_id::INT32);
+  auto const right_batch =
+    make_numeric_batch<int64_t>(space, std::vector<int64_t>(3, 1), cudf::type_id::INT64);
+  std::vector<cudf::size_type> left_rows(2048);
+  std::iota(left_rows.begin(), left_rows.end(), 0);
+  std::vector<cudf::size_type> unmatched(2048, INT_MIN);
+  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
+  auto const left_map  = device_map(left_rows, left_storage);
+  auto const right_map = device_map(unmatched, right_storage);
+  // Each row takes 4 left bytes and a NULL BIGINT slot with its validity bit: 13 bytes, so 315 rows
+  // fit in 4,096 bytes.
+  auto const slices =
+    sirius::op::join::plan_output_slices(sirius::get_cudf_table_view(*left_batch),
+                                         &left_map,
+                                         sirius::get_cudf_table_view(*right_batch),
+                                         &right_map,
+                                         4096,
+                                         s);
+  REQUIRE(slices.size() == 7);
+  CHECK(slices.front() == 315);
+  CHECK(slices.back() == 2048);
 }
 
 TEST_CASE("hash join splits an output above hash_partition_bytes into row slices",

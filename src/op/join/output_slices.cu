@@ -17,7 +17,10 @@
 #include "op/join/output_slices.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -42,17 +45,19 @@ namespace sirius::op::join {
 
 namespace {
 
-//! One side's gather map and the bit count of each row of its table.
+//! One side's gather map, the bit count of each row of its table, and the bit count of the
+//! NULL row an index outside the table gathers.
 struct side_bits {
   cudf::size_type const* map      = nullptr;
   cudf::size_type const* row_bits = nullptr;
   cudf::size_type num_rows        = 0;
+  int64_t null_row_bits           = 0;
 
   __device__ int64_t operator()(cudf::size_type i) const
   {
     if (map == nullptr) { return 0; }
     auto const row = map[i];
-    return row >= 0 && row < num_rows ? static_cast<int64_t>(row_bits[row]) : 0;
+    return row >= 0 && row < num_rows ? static_cast<int64_t>(row_bits[row]) : null_row_bits;
   }
 };
 
@@ -84,7 +89,8 @@ int64_t total_bits(cudf::table_view const& table, ::cuda::stream_ref stream)
 //! A side's per-row bit counts and the bytes each slice copies from it whatever its rows.
 struct side_cost {
   std::unique_ptr<cudf::column> row_bits;
-  int64_t slice_bytes = 0;
+  int64_t null_row_bits = 0;
+  int64_t slice_bytes   = 0;
 };
 
 //! Sizes @p table's rows, counting a DICTIONARY32 column by its codes and its keys once per slice.
@@ -93,7 +99,7 @@ side_cost cost_of(cudf::table_view const& table,
                   ::cuda::stream_ref stream)
 {
   side_cost cost;
-  if (map == nullptr || table.num_columns() == 0 || table.num_rows() == 0) { return cost; }
+  if (map == nullptr || table.num_columns() == 0) { return cost; }
   std::vector<cudf::column_view> per_row;
   per_row.reserve(table.num_columns());
   for (auto const& column : table) {
@@ -105,8 +111,14 @@ side_cost cost_of(cudf::table_view const& table,
     per_row.push_back(dictionary.get_indices_annotated());
     cost.slice_bytes += (total_bits(cudf::table_view({dictionary.keys()}), stream) + 7) / 8;
   }
-  cost.row_bits =
-    cudf::row_bit_count(cudf::table_view(per_row), stream, cudf::get_current_device_resource_ref());
+  auto const mr = cudf::get_current_device_resource_ref();
+  cost.row_bits = cudf::row_bit_count(cudf::table_view(per_row), stream, mr);
+  // An unmatched outer-join row still takes fixed-width slots, offsets and validity on this side.
+  auto const outside = cudf::make_column_from_scalar(
+    cudf::numeric_scalar<cudf::size_type>(table.num_rows(), true, stream), 1, stream, mr);
+  auto const null_row = cudf::gather(
+    cudf::table_view(per_row), outside->view(), cudf::out_of_bounds_policy::NULLIFY, stream, mr);
+  cost.null_row_bits = total_bits(null_row->view(), stream);
   return cost;
 }
 
@@ -115,7 +127,8 @@ side_bits side_of(cudf::column_view const* map, side_cost const& cost)
   if (!cost.row_bits) { return {}; }
   return {map->data<cudf::size_type>(),
           cost.row_bits->view().data<cudf::size_type>(),
-          cost.row_bits->size()};
+          cost.row_bits->size(),
+          cost.null_row_bits};
 }
 
 //! Walks the running byte totals from cut to cut: a slice takes rows while they fit in
@@ -167,8 +180,6 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
   auto const right_cost = cost_of(right, right_map, stream);
   auto const target     = static_cast<int64_t>(std::min<std::size_t>(
     std::max<std::size_t>(max_bytes, 1), std::numeric_limits<int64_t>::max()));
-  auto const per_slice  = std::max(target - left_cost.slice_bytes - right_cost.slice_bytes,
-                                  std::max<int64_t>(target / 2, 1));
   auto const policy     = rmm::exec_policy(stream, cudf::get_current_device_resource_ref());
 
   rmm::device_uvector<int64_t> running_bytes(num_rows, stream);
@@ -180,6 +191,13 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
     output_row_bytes{side_of(left_map, left_cost), side_of(right_map, right_cost)},
     thrust::plus<int64_t>{});
   auto const total = running_bytes.back_element(stream);
+  // Every slice copies the dictionary keys. When the keys and an average row fit in the target,
+  // the rows get what the keys leave; otherwise half the target.
+  auto const key_bytes   = left_cost.slice_bytes + right_cost.slice_bytes;
+  auto const average_row = (total + num_rows - 1) / num_rows;
+  auto const per_slice   = key_bytes + average_row <= target
+                             ? std::max<int64_t>(target - key_bytes, 1)
+                             : std::max<int64_t>(target / 2, 1);
   if (total <= per_slice) { return {num_rows}; }
 
   // Two consecutive slices hold more than per_slice bytes, so there are fewer than
