@@ -26,7 +26,9 @@ CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
 # widths, so they are only correct when computed in a wider type.
 # Where the C++ file allows a relative difference of 1e-12 in a column, a comment above the query names the
 # column. Each such column is a SUM of a DECIMAL (an exact DECIMAL) or an AVG over a DECIMAL (one exact sum and
-# one division), so the two engines give the same bits and the label compares every column exactly.
+# one division). DuckDB divides in long double and the GPU in double, so equal bits are not guaranteed for the
+# AVG. With this data the two engines print the same text on a GB200 and on the CI runners, so the label
+# compares every column exactly.
 
 # d32: 20000 rows per group x about 99999.99 is about 2 x 10^11 cents, beyond the 2^31 - 1 cents a DECIMAL(7,2)
 # sum can hold. d64: 20 x about 9 x 10^15 is about 1.8 x 10^19 cents, beyond 2^63 - 1.

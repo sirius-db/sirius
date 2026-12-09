@@ -76,7 +76,8 @@ SELECT k, s * 2 FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 
 # The C++ test compares column d with a relative tolerance of 1e-15. d is an exact integer sum (HUGEINT) and
-# one conversion to DOUBLE, so the two engines give the same bits and the label compares exactly.
+# one conversion to DOUBLE. Equal bits are not guaranteed, but with this data the two engines print the same
+# text on a GB200 and on the CI runners, so the label compares the text exactly.
 query II rowsort arith_3
 SELECT k, s::DOUBLE d FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
@@ -473,7 +474,9 @@ SELECT s > 0 p, MIN(s), MAX(s), SUM(s) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h
 ----
 
 # The C++ test compares this column with a relative tolerance of 1e-12. It is an AVG over integer sums: one
-# exact sum and one division, so the two engines give the same bits and the label compares exactly.
+# exact sum and one division. DuckDB divides in long double and the GPU in double, so equal bits are not
+# guaranteed. With this data the two engines print the same text on a GB200 and on the CI runners, so the
+# label compares the text exactly.
 query I rowsort agg_3
 SELECT AVG(s) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
