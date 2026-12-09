@@ -24,6 +24,6 @@
 | Yu Teng | NVIDIA | ran-yuan-rui |
 | Dhruv Vats | NVIDIA | dhruv9vats |
 | Mike Wendt | NVIDIA | mike-wendt |
-| Ye Yi | NVIDIA | ye-yi-yy |
+| Yi Ye | NVIDIA | ye-yi-yy |
 | Bobbi Yogatama| NVIDIA | bwyogatama |
 | Xiangyao Yu | UW-Madison, NVIDIA | yxymit |
