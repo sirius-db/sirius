@@ -20,6 +20,7 @@
 #include <duckdb.hpp>
 #include <duckdb/main/query_result.hpp>
 #include <sirius/plan/plan.hpp>
+#include <unistd.h>
 #include <utils/sirius_test_env.hpp>
 
 #include <chrono>
@@ -230,6 +231,51 @@ struct engine {
   {
     return spec_of(plan, execution_bindings{}).operators(*con.context);
   }
+};
+
+/// The rows that @p plan, which has no port, returns on @p one.
+duckdb::unique_ptr<duckdb::QueryResult> result_of(engine& one, const sirius::Plan& plan)
+{
+  duckdb::unique_ptr<duckdb::QueryResult> result;
+  one.in_transaction([&] {
+    streaming_fragment fragment(*one.con.context, spec_of(plan, execution_bindings{}));
+    fragment.build();
+    fragment.run();
+    result = fragment.take_result();
+  });
+  REQUIRE_FALSE(result->HasError());
+  return result;
+}
+
+/// The rows of @p result, each as its values' text.
+std::vector<std::vector<std::string>> rows_of(duckdb::QueryResult& result)
+{
+  std::vector<std::vector<std::string>> rows;
+  for (auto& chunk : result.Collection().Chunks()) {
+    for (duckdb::idx_t row = 0; row < chunk.size(); ++row) {
+      auto& values = rows.emplace_back();
+      for (duckdb::idx_t column = 0; column < chunk.ColumnCount(); ++column) {
+        values.push_back(chunk.GetValue(column, row).ToString());
+      }
+    }
+  }
+  return rows;
+}
+
+/// A Parquet file of the rows of a query, written by DuckDB and removed with this object.
+struct parquet_file {
+  std::string path;
+
+  parquet_file(engine& one, const std::string& name, const std::string& select)
+    : path((std::filesystem::temp_directory_path() /
+            ("sirius_prepare_" + std::to_string(::getpid()) + "_" + name + ".parquet"))
+             .string())
+  {
+    one.answer("COPY (" + select + ") TO '" + path + "' (FORMAT parquet)");
+  }
+  parquet_file(const parquet_file&)            = delete;
+  parquet_file& operator=(const parquet_file&) = delete;
+  ~parquet_file() { std::filesystem::remove(path); }
 };
 
 /// Runs @p fragment. Should it still wait for its senders after a minute, aborts its execution on
@@ -548,6 +594,40 @@ TEST_CASE("a scan of one local Parquet file reads the whole file", "[plan][lower
     REQUIRE_FALSE(result->HasError());
     CHECK(counts(*result) == whole);
   });
+}
+
+TEST_CASE("a sum goes to the node above it in the type its plan states", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  parquet_file const numbers(
+    one, "numbers", "SELECT * FROM (VALUES (7::BIGINT, 1::BIGINT), (7, 2)) AS t(k, v)");
+  Field fields[]  = {{"k", DataType::int64, true}, {"v", DataType::int64, true}};
+  auto const scan = PlanNode::scan_parquet(numbers.path, schema_of(fields)).value();
+
+  // The engine adds Int64 values up in 128 bits. The outer sum reads the inner one's result,
+  // which is the Int64 the plan states.
+  Measure of_values[] = {{AggregateFunction::sum, 1, "total"}};
+  Measure of_sums[]   = {{AggregateFunction::sum, 0, "total"}};
+  auto const twice    = scan.aggregate(AggregatePhase::single, {}, of_values)
+                       .value()
+                       .aggregate(AggregatePhase::single, {}, of_sums)
+                       .value();
+  auto result = result_of(one, plan_of(twice));
+  CHECK(result->GetTypes() == duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT});
+  CHECK(rows_of(*result) == std::vector<std::vector<std::string>>{{"3"}});
+
+  // By key as well.
+  std::size_t key[]    = {0};
+  Measure of_grouped[] = {{AggregateFunction::sum, 1, "total"}};
+  auto const by_key    = scan.aggregate(AggregatePhase::single, key, of_values)
+                        .value()
+                        .aggregate(AggregatePhase::single, key, of_grouped)
+                        .value();
+  result = result_of(one, plan_of(by_key));
+  CHECK(result->GetTypes() == duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT,
+                                                                  duckdb::LogicalType::BIGINT});
+  CHECK(rows_of(*result) == std::vector<std::vector<std::string>>{{"7", "3"}});
 }
 
 TEST_CASE("a prepared plan sends through its port to the prepared plan that reads the edge",

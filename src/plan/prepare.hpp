@@ -86,7 +86,8 @@ struct prepared {
 /// - A SINGLE aggregate becomes a HASH_GROUP_BY under a PARTITION on its keys and a
 ///   MERGE_GROUP_BY, as the planner wraps a GROUP BY. Without keys the two halves are an
 ///   UNGROUPED_AGGREGATE and a MERGE_AGGREGATE. With keys and no measure it gives the distinct
-///   keys.
+///   keys. The engine adds Int64 values up in 128 bits, so an aggregate with the sum of an Int64
+///   column is under a PROJECTION that casts that sum to the Int64 the plan states.
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it, and a top-N
 ///   a TOP_N under a MERGE_TOP_N.
 /// - A hash join whose build side is RIGHT becomes a HASH_JOIN whose left input probes and whose

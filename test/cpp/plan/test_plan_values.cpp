@@ -14,10 +14,12 @@
 #include <unistd.h>
 #include <utils/sirius_test_env.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -189,6 +191,73 @@ std::string sql_of(std::optional<bool> value)
 {
   return !value ? "NULL" : *value ? "true" : "false";
 }
+
+// The rows that the measure tests aggregate. Key 1 has a NULL in every measured column, and its
+// Int32 values add up past the largest Int32.
+const char* const measured_rows[] = {"(1, true, 2000000000, 10, 1.5, 'pear', DATE '2024-03-01')",
+                                     "(1, false, 2000000000, 20, 2.5, 'apple', DATE '2023-01-15')",
+                                     "(1, NULL, NULL, NULL, NULL, NULL, NULL)",
+                                     "(2, true, -5, 7, -1.0, 'fig', DATE '2025-12-31')",
+                                     "(2, true, 6, 8, 0.25, 'Zebra', DATE '1969-12-31')",
+                                     "(2, true, 2, 9, 3.75, 'kiwi', DATE '2000-02-29')"};
+
+const sirius::Field measured_fields[] = {{"k", sirius::DataType::int64, true},
+                                         {"b", sirius::DataType::boolean, true},
+                                         {"i", sirius::DataType::int32, true},
+                                         {"l", sirius::DataType::int64, true},
+                                         {"d", sirius::DataType::float64, true},
+                                         {"s", sirius::DataType::string, true},
+                                         {"t", sirius::DataType::date32, true}};
+
+/// The query of the rows of measured_rows[] at @p positions, in the types of measured_fields[].
+std::string measured_select(std::initializer_list<int> positions)
+{
+  std::string values;
+  for (auto const position : positions) {
+    values += (values.empty() ? "" : ", ") + std::string(measured_rows[position]);
+  }
+  return "SELECT k::BIGINT AS k, b::BOOLEAN AS b, i::INTEGER AS i, l::BIGINT AS l, d::DOUBLE AS "
+         "d, s::VARCHAR AS s, t::DATE AS t FROM (VALUES " +
+         values + ") AS r(k, b, i, l, d, s, t)";
+}
+
+/// A measure over a column of measured_rows[], and its value for key 1, for key 2 and over all
+/// the rows. A count of rows reads no column.
+struct measured {
+  sirius::AggregateFunction function;
+  std::size_t column;
+  const char* of_key_1;
+  const char* of_key_2;
+  const char* of_all;
+};
+
+using F = sirius::AggregateFunction;
+// Strings order by their bytes, so 'Zebra' is before 'apple'.
+const measured measures[] = {{F::count_star, 0, "3", "3", "6"},
+                             {F::count, 1, "2", "3", "5"},
+                             {F::count, 2, "2", "3", "5"},
+                             {F::count, 3, "2", "3", "5"},
+                             {F::count, 4, "2", "3", "5"},
+                             {F::count, 5, "2", "3", "5"},
+                             {F::count, 6, "2", "3", "5"},
+                             {F::min, 1, "false", "true", "false"},
+                             {F::min, 2, "2000000000", "-5", "-5"},
+                             {F::min, 3, "10", "7", "7"},
+                             {F::min, 4, "1.5", "-1.0", "-1.0"},
+                             {F::min, 5, "apple", "Zebra", "Zebra"},
+                             {F::min, 6, "2023-01-15", "1969-12-31", "1969-12-31"},
+                             {F::max, 1, "true", "true", "true"},
+                             {F::max, 2, "2000000000", "6", "2000000000"},
+                             {F::max, 3, "20", "9", "20"},
+                             {F::max, 4, "2.5", "3.75", "3.75"},
+                             {F::max, 5, "pear", "kiwi", "pear"},
+                             {F::max, 6, "2024-03-01", "2025-12-31", "2025-12-31"},
+                             {F::sum, 2, "4000000000", "3", "4000000003"},
+                             {F::sum, 3, "30", "24", "54"},
+                             {F::sum, 4, "4.0", "3.0", "7.0"},
+                             {F::avg, 2, "2000000000.0", "1.0", "800000000.6"},
+                             {F::avg, 3, "15.0", "8.0", "10.8"},
+                             {F::avg, 4, "2.0", "1.0", "1.4"}};
 
 }  // namespace
 
@@ -476,4 +545,142 @@ TEST_CASE("a Float64 comparison puts NaN above every other value and -0.0 beside
     // A literal that is not finite is a value like any other.
     CHECK(run(one, second.project(literals).value()) == rows{{"inf", "-inf", "nan"}});
   });
+}
+
+TEST_CASE("a measure gives its value over each input type that the builder accepts",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  parquet_file const whole(one, "measured", measured_select({0, 1, 2, 3, 4, 5}));
+  auto const scan    = scan_of(whole, measured_fields);
+  std::size_t key[]  = {0};
+  SortKey in_order[] = {{0}};
+  for (auto const function : {F::count_star, F::count, F::min, F::max, F::sum, F::avg}) {
+    for (std::size_t column = 1; column < std::size(measured_fields); ++column) {
+      if (function == F::count_star && column > 1) { continue; }
+      INFO("function " << static_cast<int>(function) << " of column "
+                       << measured_fields[column].name);
+      Measure measure[]   = {{function, column, "m"}};
+      auto const expected = std::ranges::find_if(measures, [&](const measured& known) {
+        return known.function == function && (function == F::count_star || known.column == column);
+      });
+      if (!scan.aggregate(AggregatePhase::single, {}, measure)) {
+        // The builder defines no sum and no average of a column that is not a number.
+        CHECK(expected == std::end(measures));
+        continue;
+      }
+      // A measure that the builder accepts has a value here: none is left to the engine untested.
+      REQUIRE(expected != std::end(measures));
+      for (bool const keyed : {true, false}) {
+        INFO((keyed ? "by key" : "without keys"));
+        auto const keys =
+          keyed ? std::span<const std::size_t>(key) : std::span<const std::size_t>();
+        auto const values = keyed ? rows{{"1", expected->of_key_1}, {"2", expected->of_key_2}}
+                                  : rows{{expected->of_all}};
+        auto const sorted = [&](const PlanNode& node) {
+          return keyed ? node.sort(in_order).value() : node;
+        };
+        CHECK(run(one, sorted(scan.aggregate(AggregatePhase::single, keys, measure).value())) ==
+              values);
+      }
+    }
+  }
+}
+
+TEST_CASE("a sum of Int64 values that does not fit in Int64 fails its plan", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  // 4611686018427387904 is 2^62. Three of them are past the largest Int64, 2^63 - 1.
+  const std::string big = "4611686018427387904";
+  parquet_file const wide(one,
+                          "wide",
+                          "SELECT k::BIGINT AS k, v::BIGINT AS v FROM (VALUES (1, " + big +
+                            "), (1, " + big + "), (1, " + big + "), (2, 5)) AS t(k, v)");
+  Field fields[]     = {{"k", DataType::int64, true}, {"v", DataType::int64, true}};
+  std::size_t key[]  = {0};
+  SortKey in_order[] = {{0}};
+  Measure sum[]      = {{F::sum, 1, "total"}};
+  Measure avg[]      = {{F::avg, 1, "mean"}};
+  auto const scan    = scan_of(wide, fields);
+  // Key 1 is 2^62 after it was 2^63.
+  parquet_file const cancelling(one,
+                                "cancelling",
+                                "SELECT k::BIGINT AS k, v::BIGINT AS v FROM (VALUES (1, " + big +
+                                  "), (1, " + big + "), (1, -" + big + "), (2, 5)) AS t(k, v)");
+  auto const fitting = scan_of(cancelling, fields);
+  // The cast that returns a sum as the Int64 its plan states is an expression.
+  under_each_strategy(one, [&] {
+    // The plan fails: it returns neither a wrapped nor a saturated sum. The cast's error is
+    // worded by the strategy that runs it.
+    CHECK_THROWS_WITH(run(one, scan.aggregate(AggregatePhase::single, {}, sum).value()),
+                      ContainsSubstring("out of range") || ContainsSubstring("Overflow"));
+    CHECK_THROWS_WITH(run(one, scan.aggregate(AggregatePhase::single, key, sum).value()),
+                      ContainsSubstring("out of range") || ContainsSubstring("Overflow"));
+    // The average of the same values is a Float64, which holds it.
+    CHECK(run(one, scan.aggregate(AggregatePhase::single, {}, avg).value()) ==
+          rows{{"3.458764513820541e+18"}});
+    CHECK(
+      run(one, scan.aggregate(AggregatePhase::single, key, avg).value().sort(in_order).value()) ==
+      rows{{"1", "4.611686018427388e+18"}, {"2", "5.0"}});
+
+    // Values that add up past Int64 on the way and whose sum fits are added up right.
+    CHECK(run(one, fitting.aggregate(AggregatePhase::single, {}, sum).value()) ==
+          rows{{"4611686018427387909"}});
+    CHECK(run(one,
+              fitting.aggregate(AggregatePhase::single, key, sum).value().sort(in_order).value()) ==
+          rows{{"1", big}, {"2", "5"}});
+  });
+}
+
+TEST_CASE(
+  "an aggregate without keys gives one row over an input of no rows, and one with keys "
+  "gives none",
+  "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  parquet_file const some(
+    one,
+    "some_rows",
+    "SELECT k::BIGINT AS k, l::BIGINT AS l, d::DOUBLE AS d, s::VARCHAR AS s "
+    "FROM (VALUES (1, 10, 1.5, 'pear'), (2, 20, 2.5, 'fig')) AS t(k, l, d, s)");
+  Field fields[]     = {{"k", DataType::int64, true},
+                        {"l", DataType::int64, true},
+                        {"d", DataType::float64, true},
+                        {"s", DataType::string, true}};
+  Measure measures[] = {{F::count_star, 0, "rows"},
+                        {F::count, 1, "values"},
+                        {F::sum, 1, "sum_l"},
+                        {F::sum, 2, "sum_d"},
+                        {F::min, 1, "least"},
+                        {F::max, 2, "most"},
+                        {F::avg, 2, "mean"},
+                        {F::min, 3, "first"}};
+  std::size_t key[]  = {0};
+  auto const scan    = scan_of(some, fields);
+  // A filter that no row passes hands on the batch it read, without its rows.
+  auto const filtered = scan
+                          .filter(scan.column(1)
+                                    .value()
+                                    .compare(Comparison::less, Expression::literal_int64(0).value())
+                                    .value())
+                          .value();
+  // A split owns the row groups that start in its range, and none starts in the last byte of
+  // the file, so this scan reads nothing.
+  ScanSplit last_byte[] = {{some.path, std::filesystem::file_size(some.path) - 1, 1}};
+  auto const unread =
+    PlanNode::scan_parquet_splits("some", last_byte, Schema::create(fields).value()).value();
+  for (auto const* input : {&filtered, &unread}) {
+    INFO((input == &filtered ? "a filter that no row passes" : "a split without a row group"));
+    REQUIRE(run(one, *input).empty());
+    // Both counts are 0 and every other measure is NULL.
+    CHECK(run(one, input->aggregate(AggregatePhase::single, {}, measures).value()) ==
+          rows{{"0", "0", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"}});
+    CHECK(run(one, input->aggregate(AggregatePhase::single, key, measures).value()).empty());
+  }
+  // The same aggregate over the two rows, so the row above is not what any input gives.
+  CHECK(run(one, scan.aggregate(AggregatePhase::single, {}, measures).value()) ==
+        rows{{"2", "2", "30", "4.0", "10", "2.5", "2.0", "fig"}});
 }
