@@ -64,7 +64,9 @@ enum class AggregatePhase : sirius_aggregate_phase { single = SIRIUS_AGGREGATE_S
 ///   less than true, and have the column's type. What they give over a Float64 column that holds
 ///   NaN is not specified yet.
 /// - sum adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an
-///   Int64 column is Int64, and the sum of a Float64 column is Float64.
+///   Int64 column is Int64, and the sum of a Float64 column is Float64. A sum of integers that
+///   does not fit in Int64 fails the query; a selector of the overflow behaviour is a later
+///   addition.
 /// - avg gives the mean of an Int32, Int64 or Float64 column and is Float64.
 /// @code{.cpp}
 /// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
