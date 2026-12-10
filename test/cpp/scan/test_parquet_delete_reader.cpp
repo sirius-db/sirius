@@ -341,6 +341,25 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   REQUIRE(positions.front() == 0);
   REQUIRE(positions.back() == 9999);
 
+  // With an order, this delete file at sequence 2, stored under partition 1, keeps the positions
+  // of a live data file of that partition that is not newer than it.
+  auto const ordered = [&](std::string const& live, uint32_t partition, int64_t newer = 0) {
+    position_delete_order order;
+    order.delete_files      = {2};
+    order.delete_partitions = {1};
+    order.data_files        = {{live, partition}};
+    if (newer) order.newer_data_files.emplace(live, newer);
+    discovery.position_order = std::move(order);
+    return load_delete_payload(*f.connection.context, "test-table", io, discovery);
+  };
+  CHECK(ordered("data.parquet", 1)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK(ordered("data.parquet", 1, 2)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK(ordered("data.parquet", 1, 3)->positional_deletes.empty());
+  CHECK(ordered("data.parquet", 2)->positional_deletes.empty());
+  // No live data file has the name, whatever path it fits by suffix: the positions are dropped.
+  CHECK(ordered("/t/data.parquet", 1)->positional_deletes.empty());
+  discovery.position_order.reset();
+
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {
     std::filesystem::remove(f.path);
     auto escaped = duckdb::StringUtil::Replace(f.path, "'", "''");

@@ -74,4 +74,8 @@ schema_info extract_top_level_scalar_schema(
   cudf::io::parquet::FileMetaData const&,
   std::span<uint8_t const> original_logical_annotations = {});
 
+// Whether a leaf decodes as a signed 64-bit integer: an INT64 whose annotations, if it has
+// any, say so.
+bool is_signed_int64(cudf::io::parquet::SchemaElement const&);
+
 }  // namespace sirius::io::parquet_helpers
