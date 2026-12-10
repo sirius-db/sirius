@@ -258,14 +258,11 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
                                                   stream,
                                                   memory_space.get_default_allocator());
 
-  // Build a column-index list for the original (non-cast) columns.
-  std::vector<cudf::size_type> orig_col_indices;
-  orig_col_indices.reserve(orig_num_cols);
-  for (int i = 0; i < orig_num_cols; i++) {
-    orig_col_indices.push_back(i);
-  }
-
-  // Slice from the reordered table to create separate table partitions.
+  // Only the reordered temporary is consumed. The read-only input stays intact, including
+  // when allocation fails and the executor retries the operator from the original batch.
+  auto reordered_columns = partition_result.first->release();
+  // Appended hash-only cast columns do not belong to the output.
+  reordered_columns.resize(orig_num_cols);
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(num_partitions);
   std::vector<cudf::size_type> slice_indices;
@@ -275,13 +272,24 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
     slice_indices.push_back(i == num_partitions - 1 ? input_table.num_rows()
                                                     : partition_result.second[i + 1]);
   }
-  auto sliced_partition_views = cudf::slice(partition_result.first->view(), slice_indices, stream);
+  std::vector<std::vector<std::unique_ptr<cudf::column>>> output_columns(num_partitions);
+  for (auto& columns : output_columns) {
+    columns.reserve(orig_num_cols);
+  }
+  for (auto& column : reordered_columns) {
+    {
+      auto const slices = cudf::slice(column->view(), slice_indices, stream);
+      for (int i = 0; i < num_partitions; ++i) {
+        output_columns[i].push_back(
+          std::make_unique<cudf::column>(slices[i], stream, memory_space.get_default_allocator()));
+      }
+    }
+    // All copies of this column have been submitted on its allocation stream. Release it
+    // before cloning the next column so completed outputs replace the reordered temporary.
+    column.reset();
+  }
   for (int i = 0; i < num_partitions; ++i) {
-    // Drop any appended cast columns from the output.
-    auto output_partition =
-      std::make_unique<cudf::table>(sliced_partition_views[i].select(orig_col_indices),
-                                    stream,
-                                    memory_space.get_default_allocator());
+    auto output_partition = std::make_unique<cudf::table>(std::move(output_columns[i]));
     output_batches.push_back(
       make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
   }
