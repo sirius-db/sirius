@@ -231,13 +231,6 @@ bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry c
   });
 }
 
-uint64_t reserve_standalone_plan_generation()
-{
-  auto const generation = next_standalone_plan_generation.fetch_add(1, std::memory_order_relaxed);
-  if (generation == 0) { throw std::overflow_error("standalone plan generation space exhausted"); }
-  return generation;
-}
-
 bool is_nested_logical_type(duckdb::LogicalType const& type)
 {
   auto const id = type.id();
@@ -504,6 +497,13 @@ void collect_iceberg_schema(std::vector<duckdb::MultiFileColumnDefinition> const
 }
 
 }  // namespace
+
+uint64_t reserve_standalone_plan_generation()
+{
+  auto const generation = next_standalone_plan_generation.fetch_add(1, std::memory_order_relaxed);
+  if (generation == 0) { throw std::overflow_error("standalone plan generation space exhausted"); }
+  return generation;
+}
 
 //! Make every equality-delete key readable by the scan without changing what it outputs. Keys
 //! the query does not read are appended behind `projected_output_count`, so the plan gives them
@@ -2286,6 +2286,23 @@ duckdb::unique_ptr<op::sirius_physical_operator> assemble_parquet_scan_leaf(
   auto prepared = prepare_scan_source(std::move(info), spec);
   if (prepared.empty_source) { return std::move(prepared.empty_source); }
   return assemble_gpu_scan_leaf(std::move(prepared.ingestible), spec, op_params, mode, sirius_ctx);
+}
+
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_partitioned_join(
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> join,
+  const sirius::operator_params& op_params,
+  duckdb::SiriusContext* compressed_materialization_observer)
+{
+  wrap_join(*join, op_params, compressed_materialization_observer);
+  return join;
+}
+
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_total_sort(
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> order_by,
+  const sirius::operator_params& op_params)
+{
+  wrap_order_by(order_by, op_params);
+  return order_by;
 }
 
 duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
