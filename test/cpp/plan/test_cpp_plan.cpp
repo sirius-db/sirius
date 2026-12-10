@@ -3,7 +3,9 @@
 #include <sirius-c/plan/plan.h>
 #include <sirius/plan/plan.hpp>
 
+#include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -120,6 +122,94 @@ TEST_CASE("C++ calls build a builtin function by name and refuse an unknown name
   REQUIRE_FALSE(too_few.has_value());
   CHECK(too_few.error().code == ErrorCode::invalid_argument);
   CHECK(too_few.error().message.contains("Like"));
+}
+
+TEST_CASE("C++ expressions wrap the C constructors with their types and description", "[cpp_plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"count", DataType::int64, true},
+                    {"width", DataType::float64, false},
+                    {"units", DataType::int32, false},
+                    {"open", DataType::boolean, false},
+                    {"late", DataType::boolean, true}};
+  auto schema    = Schema::create(fields).value();
+  auto scan      = PlanNode::scan_parquet("missing.parquet", schema).value();
+  auto count     = scan.column(0).value();
+  auto width     = scan.column(1).value();
+  auto units     = scan.column(2).value();
+  auto open      = scan.column(3).value();
+  auto late      = scan.column(4).value();
+  auto typed     = [](const std::expected<Expression, Error>& expression) {
+    REQUIRE(expression.has_value());
+    return std::pair{expression->type(), expression->nullable()};
+  };
+
+  auto zero = Expression::literal_int64(0).value();
+  auto one  = Expression::literal_int64(1).value();
+  auto two  = Expression::literal_int64(2).value();
+  auto half = Expression::literal_float64(0.5).value();
+  CHECK(typed(Expression::literal_int32(5)) == std::pair{DataType::int32, false});
+  CHECK(typed(half) == std::pair{DataType::float64, false});
+  CHECK(typed(Expression::literal_float64(std::numeric_limits<double>::quiet_NaN())) ==
+        std::pair{DataType::float64, false});
+  CHECK(typed(Expression::literal_date32(8766)) == std::pair{DataType::date32, false});
+  CHECK(typed(Expression::literal_string("MAIL")) == std::pair{DataType::string, false});
+  auto none = Expression::literal_null(DataType::int64).value();
+  CHECK(typed(none) == std::pair{DataType::int64, true});
+
+  CHECK(typed(count.add(one)) == std::pair{DataType::int64, true});
+  CHECK(typed(count.sub(one)) == std::pair{DataType::int64, true});
+  CHECK(typed(width.mul(half)) == std::pair{DataType::float64, false});
+  CHECK(typed(width.div(half)) == std::pair{DataType::float64, false});
+  CHECK(typed(count.is_null()) == std::pair{DataType::boolean, false});
+  CHECK(typed(count.is_not_null()) == std::pair{DataType::boolean, false});
+  CHECK(typed(late.not_()) == std::pair{DataType::boolean, true});
+  CHECK(typed(units.cast(DataType::float64)) == std::pair{DataType::float64, false});
+  CHECK(typed(width.cast(DataType::int32)) == std::pair{DataType::int32, false});
+  CHECK(typed(open.and_(late)) == std::pair{DataType::boolean, true});
+  CHECK(typed(open.or_(open)) == std::pair{DataType::boolean, false});
+  CHECK(typed(open.case_(one, none)) == std::pair{DataType::int64, true});
+
+  const CaseBranch branches[]  = {{open, two}, {late, one}};
+  auto chosen                  = Expression::case_(branches, zero).value();
+  auto shifted                 = chosen.add(units.cast(DataType::int64).value()).value();
+  auto positive                = shifted.compare(Comparison::greater, zero).value();
+  const Expression conjuncts[] = {positive, open, count.is_not_null().value()};
+  auto all                     = Expression::and_(conjuncts).value();
+  const Expression disjuncts[] = {late, open, positive};
+  CHECK(typed(Expression::or_(disjuncts)) == std::pair{DataType::boolean, true});
+  auto description = Plan::from_root(scan.filter(all).value()).value().describe().value();
+  CHECK(
+    description.starts_with("e4 = $3\n"
+                            "e5 = 2\n"
+                            "e6 = $4\n"
+                            "e7 = 1\n"
+                            "e8 = 0\n"
+                            "e3 = CASE WHEN e4 THEN e5 WHEN e6 THEN e7 ELSE e8 END\n"
+                            "e10 = $2\n"
+                            "e9 = CAST(e10 AS Int64)\n"
+                            "e2 = e3 + e9\n"
+                            "e1 = e2 > e8\n"
+                            "e12 = $0\n"
+                            "e11 = e12 IS NOT NULL\n"
+                            "e0 = e1 AND e4 AND e11\n"
+                            "Filter(e0)\n"));
+
+  auto mixed = count.add(width);
+  REQUIRE_FALSE(mixed.has_value());
+  CHECK(mixed.error().code == ErrorCode::invalid_argument);
+  CHECK(mixed.error().message == "Arithmetic operand types differ");
+  auto alone = Expression::and_(std::span<const Expression>(conjuncts, 1));
+  REQUIRE_FALSE(alone.has_value());
+  CHECK(alone.error().code == ErrorCode::invalid_argument);
+  CHECK(alone.error().message == "Logical operation takes at least 2 operands");
+  auto no_branch = Expression::case_(std::span<const CaseBranch>(), zero);
+  REQUIRE_FALSE(no_branch.has_value());
+  CHECK(no_branch.error().code == ErrorCode::invalid_argument);
+  CHECK(no_branch.error().message == "Case takes at least 1 branch");
+  auto text_cast = count.cast(DataType::string);
+  REQUIRE_FALSE(text_cast.has_value());
+  CHECK(text_cast.error().message == "No cast from Int64 to String");
 }
 
 TEST_CASE("C++ Parquet scans accept S3 locations and reject unsupported URIs", "[cpp_plan]")
