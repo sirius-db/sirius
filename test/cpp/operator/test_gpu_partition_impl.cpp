@@ -21,6 +21,7 @@
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "operator/operator_type_traits.hpp"
+#include "operator/partition_test_utils.hpp"
 #include "scan/test_utils.hpp"
 #include "utils/data_utils.hpp"
 #include "utils/scan_resource_test_utils.hpp"
@@ -241,6 +242,15 @@ TEST_CASE("Hash partition releases reordered columns while retaining shared inpu
     CHECK(reference_peak >= 3 * input_bytes);
     CHECK(column_peak <= 2 * input_bytes + input_bytes / column_count + 65536);
     if (column_count > 1) { CHECK(column_peak < reference_peak); }
+    sirius_physical_partition partitioner(
+      duckdb::vector<logical_type>(column_count, logical_type::make(type_id::BIGINT)),
+      rows,
+      partition_spec{{0}});
+    partitioner.set_fixed_layout(sirius::test::operator_utils::fixed_hash_layout(partitions));
+    auto const reservation = partitioner.no_history_peak_memory_estimate({1, input_bytes});
+    // The reservation excludes the resident input, even when another owner retains it.
+    CHECK(reservation >= column_peak - input_bytes);
+    if (column_count > 1) { CHECK(reservation < 2 * input_bytes); }
     REQUIRE(outputs.size() == partitions);
     for (int i = 0; i < partitions; ++i) {
       std::vector<std::vector<int64_t>> actual;
