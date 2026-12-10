@@ -104,6 +104,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
 

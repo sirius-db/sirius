@@ -125,8 +125,7 @@ void require_valid_selectors(std::span<carried_selector const> selectors,
  * @brief The values of the request that picks each group's carried row, and its identity
  *
  * Keep this value alive until the groupby has consumed the request's borrowed values and
- * `gather_carried_columns` has read `permutation`. Sorting request values preserves the values
- * stored in the column. An ineligible row's value is NULL.
+ * `gather_carried_columns` has read `permutation`. An ineligible row's value is NULL.
  */
 struct carried_selector_request {
   std::unique_ptr<cudf::column> values;       ///< Row positions, or each row's rank under the order
@@ -141,9 +140,8 @@ struct carried_selector_request {
  * result is the lowest input row of each group. With an order its values are each row's rank in
  * `cudf::sorted_order` of the order's keys, so its result is the sorted position of each group's
  * first row in that order. A row whose eligibility column is false or NULL gets a NULL value, which
- * MIN skips, so a group with no eligible row gets a NULL result. Either result survives the caller
- * sorting every request's values together with the keys before the groupby. Subsequent requests do
- * not change its identity.
+ * MIN skips, so a group with no eligible row gets a NULL result. Subsequent requests do not change
+ * its identity.
  *
  * @throw std::runtime_error if the selector's eligibility column is not BOOL8
  *

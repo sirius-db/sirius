@@ -26,8 +26,7 @@
 #include <expression_evaluator/query_caches.hpp>
 
 // cudf
-#include "cudf/ast_compat.hpp"
-
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -82,13 +81,13 @@ class expression_evaluator {
  public:
   static constexpr std::size_t default_min_ast_size = 2;
   /// All-constant IN lists longer than this use a `cudf::contains` lookup under every strategy
-  /// instead of a chain of equality comparisons. Each list entry is a separate input of the cuDF
-  /// JIT kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  /// instead of a chain of equality comparisons, which is faster for long lists and keeps the cuDF
+  /// JIT kernel's input count, and so its compile time, small.
   static constexpr std::size_t max_ast_in_list_size = 16;
   /// Under AST_JIT, a subtree that lowers to more cuDF AST operators than this does not become one
   /// AST: its operands are evaluated separately, each as its own AST when it fits, and combined
   /// with unary/binary kernels. Every operand of an AST is a separate input of the cuDF JIT
-  /// kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  /// kernel, so this bounds the kernel's size and compile time.
   static constexpr std::size_t max_ast_jit_op_count = 128;
 
   /**
