@@ -1644,13 +1644,14 @@ TEST_CASE("C aggregates over a file scan give their keys and measures as columns
         "Expected at least one key or measure");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {3}, {rows}) == "Key column is out of range");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0, 0}, {rows}) == "Duplicate key column");
-  // A sum and a count of values read a number, and an average a Float64.
+  // A sum and an average read a number. A count of values reads any type, and an average of
+  // an Int64 is a Float64.
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_SUM, 0, "s", 1}}) ==
-        "Measure column is not Int64 or Float64");
-  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_COUNT, 0, "c", 1}}) ==
-        "Measure column is not Int64 or Float64");
-  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_AVG, 2, "a", 1}}) ==
-        "Average column is not Float64");
+        "Sum column is not a number");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_AVG, 0, "a", 1}}) ==
+        "Average column is not a number");
+  CHECK(columns_of(aggregate({}, {{SIRIUS_AGGREGATE_COUNT, 0, "c", 1}}).get()) == "c Int64");
+  CHECK(columns_of(aggregate({}, {{SIRIUS_AGGREGATE_AVG, 2, "a", 1}}).get()) == "a Float64?");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_MAX, 3, "m", 1}}) ==
         "Measure column is out of range");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{7, 1, "m", 1}}) ==
@@ -1663,6 +1664,60 @@ TEST_CASE("C aggregates over a file scan give their keys and measures as columns
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0}, {rows, rows}) ==
         "Duplicate output column name");
   CHECK(refusal(nullptr, SIRIUS_AGGREGATE_SINGLE, {0}, {rows}) == "Aggregate input is NULL");
+}
+
+TEST_CASE("C measures state their type over every input type and refuse an undefined pair",
+          "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"b", 1, SIRIUS_TYPE_BOOLEAN, 0},
+                                 {"i", 1, SIRIUS_TYPE_INT32, 0},
+                                 {"l", 1, SIRIUS_TYPE_INT64, 0},
+                                 {"d", 1, SIRIUS_TYPE_FLOAT64, 0},
+                                 {"s", 1, SIRIUS_TYPE_STRING, 0},
+                                 {"t", 1, SIRIUS_TYPE_DATE32, 0}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 6, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw_schema, sirius_schema_release);
+  auto leaf = scan(columns.get());
+  // The type of a measure over the input column, a `?` after a nullable one, or why the
+  // measure is refused.
+  auto measured = [&](sirius_aggregate_function function, size_t column) {
+    const sirius_measure measure = {function, column, "m", 1};
+    sirius_plan_node* out        = nullptr;
+    sirius_error* error          = nullptr;
+    auto status                  = sirius_plan_aggregate(
+      leaf.get(), SIRIUS_AGGREGATE_SINGLE, nullptr, 0, &measure, 1, &out, &error);
+    node_handle node(out, sirius_plan_node_release);
+    if (status == SIRIUS_SUCCESS) { return columns_of(node.get()).substr(2); }
+    CHECK(status == SIRIUS_INVALID_ARGUMENT);
+    REQUIRE(error != nullptr);
+    std::string message(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return message;
+  };
+  // Over a Boolean, an Int32, an Int64, a Float64, a String and a Date32, in that order.
+  auto over_each_type = [&](sirius_aggregate_function function) {
+    std::string text;
+    for (size_t column = 0; column < 6; ++column) {
+      text += (column ? ", " : "") + measured(function, column);
+    }
+    return text;
+  };
+  CHECK(over_each_type(SIRIUS_AGGREGATE_COUNT) == "Int64, Int64, Int64, Int64, Int64, Int64");
+  CHECK(over_each_type(SIRIUS_AGGREGATE_MIN) ==
+        "Boolean?, Int32?, Int64?, Float64?, String?, Date32?");
+  CHECK(over_each_type(SIRIUS_AGGREGATE_MAX) ==
+        "Boolean?, Int32?, Int64?, Float64?, String?, Date32?");
+  CHECK(over_each_type(SIRIUS_AGGREGATE_SUM) ==
+        "Sum column is not a number, Int64?, Int64?, Float64?, Sum column is not a number, "
+        "Sum column is not a number");
+  CHECK(over_each_type(SIRIUS_AGGREGATE_AVG) ==
+        "Average column is not a number, Float64?, Float64?, Float64?, "
+        "Average column is not a number, Average column is not a number");
+  // A count of rows reads no column, so its column is not checked.
+  CHECK(over_each_type(SIRIUS_AGGREGATE_COUNT_STAR) == "Int64, Int64, Int64, Int64, Int64, Int64");
+  CHECK(measured(SIRIUS_AGGREGATE_COUNT_STAR, 6) == "Int64");
+  CHECK(measured(SIRIUS_AGGREGATE_COUNT, 6) == "Measure column is out of range");
 }
 
 TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",

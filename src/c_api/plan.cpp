@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -313,6 +314,27 @@ std::string describer::tree_text(const sirius_plan_node& node,
   auto result = first + node_text(node) + '\n';
   if (auto* input = input_of(node)) { result += tree_text(*input, rest + "└─ ", rest + "   "); }
   return result;
+}
+/// The type of @p function over an input column of type @p input; nullopt where the function
+/// is not defined for that type. A count of rows reads no column.
+std::optional<sirius_data_type> measure_type(sirius_aggregate_function function,
+                                             sirius_data_type input) noexcept
+{
+  bool const number =
+    input == SIRIUS_TYPE_INT32 || input == SIRIUS_TYPE_INT64 || input == SIRIUS_TYPE_FLOAT64;
+  switch (function) {
+    case SIRIUS_AGGREGATE_COUNT_STAR:
+    case SIRIUS_AGGREGATE_COUNT: return SIRIUS_TYPE_INT64;
+    case SIRIUS_AGGREGATE_MIN:
+    case SIRIUS_AGGREGATE_MAX: return input;
+    case SIRIUS_AGGREGATE_SUM:
+      if (!number) { return std::nullopt; }
+      return input == SIRIUS_TYPE_FLOAT64 ? SIRIUS_TYPE_FLOAT64 : SIRIUS_TYPE_INT64;
+    case SIRIUS_AGGREGATE_AVG:
+      if (!number) { return std::nullopt; }
+      return SIRIUS_TYPE_FLOAT64;
+  }
+  return std::nullopt;
 }
 /// The keys of a sort or a top-N over @p input.
 std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
@@ -851,14 +873,11 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
       sirius_data_type type = SIRIUS_TYPE_INT64;
       if (!counts_rows) {
         require(measure.column < columns.size(), "Measure column is out of range");
-        type = columns[measure.column].type;
-        if (measure.function == SIRIUS_AGGREGATE_AVG) {
-          require(type == SIRIUS_TYPE_FLOAT64, "Average column is not Float64");
-        } else {
-          require(type == SIRIUS_TYPE_INT64 || type == SIRIUS_TYPE_FLOAT64,
-                  "Measure column is not Int64 or Float64");
-          if (counts) { type = SIRIUS_TYPE_INT64; }
-        }
+        auto defined = measure_type(measure.function, columns[measure.column].type);
+        require(defined.has_value(),
+                measure.function == SIRIUS_AGGREGATE_SUM ? "Sum column is not a number"
+                                                         : "Average column is not a number");
+        type = *defined;
       }
       auto name = bytes(measure.name, measure.name_size);
       require(is_valid_utf8(name), "Measure name is not UTF-8");

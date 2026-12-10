@@ -325,9 +325,11 @@ TEST_CASE("A C++ aggregate over a file scan states its keys and measures as colu
   Measure like_a_key[]  = {{AggregateFunction::count_star, 0, "flag"}};
   std::size_t twice[]   = {0, 0};
   std::size_t outside[] = {3};
-  refused(scan.aggregate(AggregatePhase::single, keys, of_string),
-          "Measure column is not Int64 or Float64");
-  refused(scan.aggregate(AggregatePhase::single, keys, of_int64), "Average column is not Float64");
+  refused(scan.aggregate(AggregatePhase::single, keys, of_string), "Sum column is not a number");
+  // An average of an Int64 is a Float64.
+  CHECK(
+    scan.aggregate(AggregatePhase::single, keys, of_int64).value().schema().field(1).value().type ==
+    DataType::float64);
   refused(scan.aggregate(AggregatePhase::single, keys, like_a_key), "Duplicate output column name");
   refused(scan.aggregate(AggregatePhase::single, twice, measures), "Duplicate key column");
   refused(scan.aggregate(AggregatePhase::single, outside, measures), "Key column is out of range");

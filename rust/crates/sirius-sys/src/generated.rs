@@ -163,11 +163,18 @@ pub type _bindgen_ty_8 = ::core::ffi::c_uint;
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  name; factories copy it.
 
- COUNT_STAR counts the rows of a group and ignores column, SUM adds the Int64 or Float64 input
- column at column, MIN and MAX give the least and the greatest value of one, COUNT counts the
- values of one that are not NULL, and AVG gives the mean of a Float64 one. A COUNT_STAR and a
- COUNT are Int64 and not nullable; a SUM, a MIN and a MAX have their column's type and are
- nullable; an AVG is Float64 and nullable.*/
+ COUNT_STAR counts the rows of a group and ignores column. It is Int64 and not nullable. Every
+ other function reads the input column at column:
+ - COUNT counts the values that are not NULL, of a column of any type. It is Int64 and not
+   nullable.
+ - MIN and MAX give the least and the greatest value of a column of any type, where false is
+   less than true. They have the column's type and are nullable. What they give over a Float64
+   column that holds NaN is not specified yet.
+ - SUM adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an Int64
+   column is Int64, the sum of a Float64 column is Float64, and both are nullable.
+ - AVG gives the mean of an Int32, Int64 or Float64 column. It is Float64 and nullable.
+
+ A SUM or an AVG of a column of another type is refused.*/
 #[repr(C)]
 pub struct sirius_measure {
     pub function: sirius_aggregate_function,
