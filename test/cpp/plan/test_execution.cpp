@@ -1,8 +1,8 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
 // The plans of TPC-H queries 6 and 1 handed to an execution in the orders a host can get them
-// in, and run as one fragment on the one rank of a loopback exchange; and what an execution
-// refuses. The rows are compared with DuckDB's on the CPU.
+// in, and run as one fragment on the one rank of a loopback exchange; what an execution refuses;
+// and where it ends on the exchange. The rows are compared with DuckDB's on the CPU.
 
 #include "exchange/loopback_workers.hpp"
 #include "plan/execution.hpp"
@@ -24,6 +24,7 @@
 #include <variant>
 #include <vector>
 
+using Catch::Matchers::ContainsSubstring;
 using sirius::plan::execution;
 using sirius::plan::execution_bindings;
 using sirius::test::exchange_utils::loopback_workers;
@@ -32,25 +33,26 @@ namespace {
 
 using namespace sirius::test::tpch_plans;  // NOLINT
 
-/// The one rank of a loopback exchange on the engine of @p con.
-loopback_workers one_rank(duckdb::Connection& con)
+/// The GPU space of the engine of @p con, which the ranks of a loopback exchange share.
+cucascade::memory::memory_space& gpu_of(duckdb::Connection& con)
 {
   auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  return loopback_workers(
-    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  return *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
 }
 
-/// The bindings of rank 0 of @p ranks for execution @p id, which gets every partition of
-/// @p edges.
+/// The bindings of rank @p rank of @p ranks for execution @p id. Rank @p to gets every
+/// partition of @p edges.
 execution_bindings bindings_of(loopback_workers& ranks,
                                std::string id,
-                               const std::vector<std::uint32_t>& edges)
+                               const std::vector<std::uint32_t>& edges,
+                               sirius::exchange::worker_t rank = 0,
+                               sirius::exchange::worker_t to   = 0)
 {
   execution_bindings bindings;
   for (auto edge : edges) {
-    bindings.edge_ranks[edge] = {0};
+    bindings.edge_ranks[edge] = {to};
   }
-  bindings.service      = ranks.all[0].service;
+  bindings.service      = ranks.all[rank].service;
   bindings.execution_id = std::move(id);
   return bindings;
 }
@@ -88,8 +90,8 @@ std::vector<std::vector<duckdb::Value>> run_execution(std::vector<sirius::Plan> 
                                                       const std::vector<std::uint32_t>& edges,
                                                       const std::string& id)
 {
-  auto con            = engine_connection();
-  auto ranks          = one_rank(con);
+  auto con = engine_connection();
+  loopback_workers ranks(1, gpu_of(con));
   auto const bindings = bindings_of(ranks, id, edges);
   auto const query    = query_of(plans, bindings);
 
@@ -139,6 +141,21 @@ std::vector<sirius::Plan> q1_plans()
   return plans;
 }
 
+/// The plans of query 6 on one process: the scan with the partial sum, which @p splits state,
+/// gathered to the final sum that has the result.
+std::vector<sirius::Plan> q6_plans(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  auto const partial = q6_partial(std::move(splits));
+  Port states{1};
+  states.states = q6_states();
+  std::vector<Plan> plans;
+  plans.push_back(sending(partial, Port{1}));
+  plans.push_back(
+    Plan::from_root(q6_final(reading(partial.schema(), states)).output("result").value()).value());
+  return plans;
+}
+
 /// The Int64 column @p column of the file @p path of @p table.
 sirius::PlanNode order_keys(const char* table, const std::string& path, const char* column)
 {
@@ -153,16 +170,8 @@ sirius::PlanNode order_keys(const char* table, const std::string& path, const ch
 TEST_CASE("TPC-H query 6 as an execution given its reader first returns DuckDB's row",
           "[plan][execution]")
 {
-  using namespace sirius;
-  auto const partial = q6_partial({share_of(tpch().lineitem(), 0, 1)});
-  Port states{1};
-  states.states = q6_states();
-  std::vector<Plan> plans;
-  plans.push_back(sending(partial, Port{1}));
-  plans.push_back(
-    Plan::from_root(q6_final(reading(partial.schema(), states)).output("result").value()).value());
-
-  auto const rows = run_execution(std::move(plans), {1, 0}, {1}, "q6 reader first");
+  auto const rows =
+    run_execution(q6_plans({share_of(tpch().lineitem(), 0, 1)}), {1, 0}, {1}, "q6 reader first");
   REQUIRE(rows.size() == 1);
   CHECK(rows[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
 }
@@ -246,5 +255,131 @@ TEST_CASE("an execution refuses a plan after complete() and a run before it", "[
     CHECK_THROWS_AS(run.add(*whole.c_plan()), sirius::invalid_input_exception);
     CHECK_THROWS_AS(run.wait(), sirius::invalid_input_exception);
   }
+  con.Rollback();
+}
+
+TEST_CASE("an execution refuses a sink and a source of one edge that state different contracts",
+          "[plan][execution]")
+{
+  using namespace sirius;
+  auto con = engine_connection();
+  loopback_workers ranks(1, gpu_of(con));
+  auto const partial = q6_partial({share_of(tpch().lineitem(), 0, 1)});
+  // The sink states one sender, and the source waits for two.
+  Port two_senders{1, PartitionScheme::single, std::nullopt, {}, 1, 2};
+  two_senders.states = q6_states();
+  auto const sender  = sending(partial, Port{1});
+  auto const reader =
+    Plan::from_root(q6_final(reading(partial.schema(), two_senders)).output("result").value())
+      .value();
+
+  con.BeginTransaction();
+  {
+    execution run(*con.context, bindings_of(ranks, "two contracts", {1}));
+    run.add(*reader.c_plan());
+    run.add(*sender.c_plan());
+    CHECK_THROWS_WITH((void)run.complete(),
+                      ContainsSubstring("edge 1") && ContainsSubstring("1 senders") &&
+                        ContainsSubstring("source 2"));
+    CHECK_THROWS_AS(run.wait(), sirius::invalid_input_exception);
+  }
+  con.Rollback();
+}
+
+TEST_CASE("an execution does not compare the ends of an edge that another process holds",
+          "[plan][execution]")
+{
+  using namespace sirius;
+  auto con = engine_connection();
+  loopback_workers ranks(2, gpu_of(con));
+  auto const partial = q6_partial({share_of(tpch().lineitem(), 0, 1)});
+  // Rank 0 holds the sink and rank 1 the source, which states another contract: no process
+  // holds both ends, so neither execution can tell.
+  Port two_senders{1, PartitionScheme::single, std::nullopt, {}, 1, 2};
+  two_senders.states = q6_states();
+  auto const sender  = sending(partial, Port{1});
+  auto const reader =
+    Plan::from_root(q6_final(reading(partial.schema(), two_senders)).output("result").value())
+      .value();
+
+  con.BeginTransaction();
+  {
+    execution sends(*con.context, bindings_of(ranks, "two processes", {1}, 0, 1));
+    sends.add(*sender.c_plan());
+    CHECK_FALSE(sends.complete().has_value());
+  }
+  {
+    execution reads(*con.context, bindings_of(ranks, "two processes", {}, 1));
+    reads.add(*reader.c_plan());
+    CHECK_FALSE(reads.complete().has_value());
+  }
+  con.Rollback();
+}
+
+TEST_CASE("an execution ends on the exchange when its run is over", "[plan][execution]")
+{
+  auto con = engine_connection();
+  loopback_workers ranks(1, gpu_of(con));
+  auto& service = *ranks.all[0].service;
+
+  con.BeginTransaction();
+  {
+    auto plans          = q6_plans({share_of(tpch().lineitem(), 0, 1)});
+    auto const bindings = bindings_of(ranks, "ends after its run", {1});
+    auto const query    = query_of(plans, bindings);
+    execution run(*con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    REQUIRE_FALSE(run.complete().has_value());
+    CHECK_FALSE(service.has_retired(query));
+    wait_within_two_minutes(run, service, query);
+    CHECK(service.has_retired(query));
+    // The run is over and the execution has ended: a second wait() runs and ends nothing.
+    CHECK_THROWS_AS(run.wait(), sirius::invalid_input_exception);
+    CHECK(service.has_retired(query));
+    CHECK(rows_of(*run.take_result()).size() == 1);
+  }
+  {
+    // A run that fails ends the execution too: the scan's file is not there.
+    auto plans          = q6_plans({{"/no/such/lineitem.parquet", 0, 100}});
+    auto const bindings = bindings_of(ranks, "ends after a failed run", {1});
+    auto const query    = query_of(plans, bindings);
+    execution run(*con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    REQUIRE_FALSE(run.complete().has_value());
+    CHECK_THROWS(wait_within_two_minutes(run, service, query));
+    CHECK(service.has_retired(query));
+  }
+  con.Rollback();
+}
+
+TEST_CASE("an execution that is destroyed before its run ends on the exchange", "[plan][execution]")
+{
+  auto con = engine_connection();
+  loopback_workers ranks(1, gpu_of(con));
+  auto& service       = *ranks.all[0].service;
+  auto plans          = q6_plans({share_of(tpch().lineitem(), 0, 1)});
+  auto const bindings = bindings_of(ranks, "ends when destroyed", {1});
+  auto const query    = query_of(plans, bindings);
+
+  con.BeginTransaction();
+  {
+    // Held plans are not ports: an execution that never completed has nothing to end.
+    execution open(*con.context, bindings);
+    open.add(*plans[0].c_plan());
+  }
+  CHECK_FALSE(service.has_retired(query));
+  {
+    execution run(*con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    REQUIRE_FALSE(run.complete().has_value());
+    CHECK_FALSE(service.has_retired(query));
+  }
+  CHECK(service.has_retired(query));
   con.Rollback();
 }

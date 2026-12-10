@@ -1,16 +1,58 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "plan/execution.hpp"
 
+#include "c_api/plan_internal.hpp"
 #include "exchange/fragment_edges.hpp"
+#include "plan/port_contract.hpp"
 #include "sirius/exception.hpp"
 
 #include <duckdb/main/query_result.hpp>
 
+#include <cstdint>
 #include <exception>
+#include <map>
+#include <span>
 #include <utility>
 #include <variant>
 
 namespace sirius::plan {
+namespace {
+
+namespace ir = sirius::c_api::plan;
+
+void sources_of(const sirius_plan_node& node, std::vector<const sirius_plan_node*>& sources)
+{
+  if (std::holds_alternative<ir::exchange_source>(node.value)) { sources.push_back(&node); }
+  if (auto* right = sirius_plan_node_right_input(&node)) { sources_of(*right, sources); }
+  if (auto* input = sirius_plan_node_input(&node)) { sources_of(*input, sources); }
+}
+
+/// @throws sirius::invalid_input_exception on a sink and a source of one edge among @p plans
+///         that state different contracts.
+void check_port_contracts(std::span<const sirius_plan* const> plans)
+{
+  std::map<std::uint32_t, const sirius_plan_node*> sinks;
+  std::vector<const sirius_plan_node*> sources;
+  for (const auto* plan : plans) {
+    if (auto sink = std::get_if<ir::exchange_sink>(&plan->root->value)) {
+      sinks.emplace(sink->port.edge_id, plan->root.get());
+    }
+    sources_of(*plan->root, sources);
+  }
+  for (const auto* source : sources) {
+    auto const edge = std::get<ir::exchange_source>(source->value).port.edge_id;
+    auto const sink = sinks.find(edge);
+    if (sink == sinks.end()) { continue; }
+    if (auto const difference = port_difference(*sink->second, *source)) {
+      throw sirius::invalid_input_exception(
+        "execution: the sink and a source of edge {} state different contracts: {}",
+        edge,
+        *difference);
+    }
+  }
+}
+
+}  // namespace
 
 void execution::plan_release::operator()(const sirius_plan* plan) const noexcept
 {
@@ -20,6 +62,20 @@ void execution::plan_release::operator()(const sirius_plan* plan) const noexcept
 execution::execution(duckdb::ClientContext& context, execution_bindings bindings)
   : _context(context), _bindings(std::move(bindings))
 {
+}
+
+execution::~execution()
+{
+  // A fragment that never ran still reads its edges: it lets go of them before they end.
+  _fragment.reset();
+  close_ports();
+}
+
+void execution::close_ports()
+{
+  if (auto const ports = std::exchange(_open_ports, std::nullopt)) {
+    exchange::end_query(*ports->service, ports->query);
+  }
 }
 
 void execution::add(const sirius_plan& plan)
@@ -44,15 +100,17 @@ std::optional<unsupported> execution::complete()
   for (const auto& plan : _plans) {
     plans.push_back(plan.get());
   }
+  check_port_contracts(plans);
   auto result = prepare(plans, _bindings);
   // A spec holds what it needs of the plans.
   _plans.clear();
   if (auto* refused = std::get_if<unsupported>(&result)) { return std::move(*refused); }
   auto spec     = std::move(std::get<prepared>(result).spec);
-  auto edges    = spec.edges;
+  auto ports    = spec.edges;
   auto fragment = std::make_unique<exec::streaming_fragment>(_context, std::move(spec));
+  // The fragment took the ports, so the execution ends on the exchange even if build() fails.
+  _open_ports = std::move(ports);
   fragment->build();
-  _edges    = std::move(edges);
   _fragment = std::move(fragment);
   return std::nullopt;
 }
@@ -68,7 +126,7 @@ void execution::wait()
   } catch (...) {
     failure = std::current_exception();
   }
-  if (_edges) { exchange::end_query(*_edges->service, _edges->query); }
+  close_ports();
   if (failure) { std::rethrow_exception(failure); }
 }
 

@@ -120,7 +120,8 @@ std::string float_text(double value)
   auto const end = std::to_chars(text, text + sizeof text, value).ptr;
   return std::string(text, end);
 }
-/// The name of @p type; nullptr for an unknown id.
+}  // namespace
+namespace sirius::c_api::plan {
 const char* type_name(sirius_data_type type) noexcept
 {
   switch (type) {
@@ -133,6 +134,8 @@ const char* type_name(sirius_data_type type) noexcept
   }
   return nullptr;
 }
+}  // namespace sirius::c_api::plan
+namespace {
 /// The symbol of @p operation; nullptr for an unknown operator.
 const char* binary_symbol(sirius_binary_operator operation) noexcept
 {
