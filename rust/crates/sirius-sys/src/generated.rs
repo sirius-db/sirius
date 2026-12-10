@@ -71,10 +71,10 @@ const _: () = {
 pub type sirius_plan_node_kind = u32;
 pub const SIRIUS_NODE_PARQUET_SCAN: _bindgen_ty_3 = 1;
 pub const SIRIUS_NODE_FILTER: _bindgen_ty_3 = 2;
-pub const SIRIUS_NODE_AGGREGATE: _bindgen_ty_3 = 4;
-pub const SIRIUS_NODE_PROJECT: _bindgen_ty_3 = 8;
-pub const SIRIUS_NODE_SORT: _bindgen_ty_3 = 9;
-pub const SIRIUS_NODE_TOP_N: _bindgen_ty_3 = 11;
+pub const SIRIUS_NODE_AGGREGATE: _bindgen_ty_3 = 3;
+pub const SIRIUS_NODE_PROJECT: _bindgen_ty_3 = 4;
+pub const SIRIUS_NODE_SORT: _bindgen_ty_3 = 5;
+pub const SIRIUS_NODE_TOP_N: _bindgen_ty_3 = 6;
 pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;

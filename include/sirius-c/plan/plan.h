@@ -47,10 +47,10 @@ typedef uint32_t sirius_plan_node_kind;
 enum {
   SIRIUS_NODE_PARQUET_SCAN = 1,
   SIRIUS_NODE_FILTER       = 2,
-  SIRIUS_NODE_AGGREGATE    = 4,
-  SIRIUS_NODE_PROJECT      = 8,
-  SIRIUS_NODE_SORT         = 9,
-  SIRIUS_NODE_TOP_N        = 11
+  SIRIUS_NODE_AGGREGATE    = 3,
+  SIRIUS_NODE_PROJECT      = 4,
+  SIRIUS_NODE_SORT         = 5,
+  SIRIUS_NODE_TOP_N        = 6
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
