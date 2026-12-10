@@ -16,6 +16,8 @@ crates; the existing C++ bridge lives in `sirius-ffi`.
 
 CMake uses Corrosion to build `sirius-engine` as a single Rust static library
 for libsirius. It includes the Quent telemetry bridge and `sirius-substrait`.
+The `sirius-telemetry-browser` crate is not part of the engine; it just exposes
+the Sirius analyzer to a static Quent viewer.
 
 ## Plan construction
 
