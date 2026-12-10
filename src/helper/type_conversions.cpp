@@ -95,7 +95,10 @@ duckdb::LogicalType to_duckdb(const logical_type& t)
         throw duckdb::InvalidInputException(
           "to_duckdb: ARRAY type missing child metadata (use logical_type::make_array)");
       }
-      return LogicalType::ARRAY(to_duckdb(t.array_child()), duckdb::optional_idx(t.array_size()));
+      // Sirius size 0 (any size) is DuckDB's unset size.
+      return LogicalType::ARRAY(
+        to_duckdb(t.array_child()),
+        t.array_size() == 0 ? duckdb::optional_idx() : duckdb::optional_idx(t.array_size()));
     case type_id::STRUCT: return LogicalType::STRUCT({});
     case type_id::LIST:
       throw duckdb::InvalidInputException(

@@ -21,6 +21,9 @@
 #include <expression/ast/node.hpp>  // sirius::ast::node + 11 alternative types
 #include <expression_evaluator/expression_evaluator_strategy.hpp>
 #include <expression_evaluator/like_multiliteral.hpp>
+#include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
+#include <expression_evaluator/nvrtc/supportability.hpp>
+#include <expression_evaluator/query_caches.hpp>
 
 // cudf
 #include "cudf/ast_compat.hpp"
@@ -46,9 +49,19 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace sirius {
+
+/**
+ * @brief The AND of a scan's Filter Set (the filters DuckDB pushed into the scan), or what is left
+ * of it after the scan applied some of the filters, as the predicate of an @c expression_evaluator.
+ * Non-owning.
+ */
+struct filter_set_predicate {
+  sirius::ast::node const* predicate;  ///< The predicate, which must outlive the evaluator.
+};
 
 /**
  * @brief The expression_evaluator is responsible for evaluating Sirius AST expressions on the GPU
@@ -68,6 +81,15 @@ class expression_evaluator {
 
  public:
   static constexpr std::size_t default_min_ast_size = 2;
+  /// All-constant IN lists longer than this use a `cudf::contains` lookup under every strategy
+  /// instead of a chain of equality comparisons. Each list entry is a separate input of the cuDF
+  /// JIT kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  static constexpr std::size_t max_ast_in_list_size = 16;
+  /// Under AST_JIT, a subtree that lowers to more cuDF AST operators than this does not become one
+  /// AST: its operands are evaluated separately, each as its own AST when it fits, and combined
+  /// with unary/binary kernels. Every operand of an AST is a separate input of the cuDF JIT
+  /// kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  static constexpr std::size_t max_ast_jit_op_count = 128;
 
   /**
    * @brief The result of adding an expression to the executor's AST tree.
@@ -236,8 +258,8 @@ class expression_evaluator {
    * (in MATERIALIZE mode). Otherwise, the executor will try to evaluate the expression subtree by
    * adding nodes to the AST tree.
    * @param like_swar_fastpath Whether eligible multi-literal LIKE expressions use the SWAR kernel.
-   * @param like_cache Query-owned immutable LIKE classifications shared across task-local
-   * evaluators. A null value creates an evaluator-local cache.
+   * @param expression_caches Query-owned expression caches shared across task-local evaluators. A
+   * null value creates evaluator-local caches.
    */
   expression_evaluator(
     duckdb::vector<std::unique_ptr<sirius::ast::node>> const& expressions,
@@ -246,7 +268,7 @@ class expression_evaluator {
     expression_query_policy policy              = {},
     std::size_t min_ast_size                    = default_min_ast_size,
     bool like_swar_fastpath                     = false,
-    std::shared_ptr<like_multiliteral_cache const> like_cache = nullptr);
+    std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
    * @brief Construct a expression_evaluator with the given expression (for FILTER operators).
@@ -262,8 +284,8 @@ class expression_evaluator {
    * (in MATERIALIZE mode). Otherwise, the executor will try to evaluate the expression subtree by
    * adding nodes to the AST tree.
    * @param like_swar_fastpath Whether eligible multi-literal LIKE expressions use the SWAR kernel.
-   * @param like_cache Query-owned immutable LIKE classifications shared across task-local
-   * evaluators. A null value creates an evaluator-local cache.
+   * @param expression_caches Query-owned expression caches shared across task-local evaluators. A
+   * null value creates evaluator-local caches.
    */
   expression_evaluator(
     sirius::ast::node const& expression,
@@ -272,7 +294,7 @@ class expression_evaluator {
     expression_query_policy policy              = {},
     std::size_t min_ast_size                    = default_min_ast_size,
     bool like_swar_fastpath                     = false,
-    std::shared_ptr<like_multiliteral_cache const> like_cache = nullptr);
+    std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
    * @brief Non-owning ctor for call sites that hold a raw sirius::ast::node pointer
@@ -281,8 +303,8 @@ class expression_evaluator {
    * The caller retains ownership; the executor only reads from the node tree.
    *
    * @param like_swar_fastpath Whether eligible multi-literal LIKE expressions use the SWAR kernel.
-   * @param like_cache Query-owned immutable LIKE classifications shared across task-local
-   * evaluators. A null value creates an evaluator-local cache.
+   * @param expression_caches Query-owned expression caches shared across task-local evaluators. A
+   * null value creates evaluator-local caches.
    */
   expression_evaluator(
     sirius::ast::node const* expression,
@@ -291,7 +313,35 @@ class expression_evaluator {
     expression_query_policy policy              = {},
     std::size_t min_ast_size                    = default_min_ast_size,
     bool like_swar_fastpath                     = false,
-    std::shared_ptr<like_multiliteral_cache const> like_cache = nullptr);
+    std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
+
+  /**
+   * @brief Construct an expression_evaluator for the predicate of a scan's Filter Set.
+   *
+   * DuckDB runs the filters of a Filter Set separately, cheapest first by a static estimate, after
+   * skipping row groups by zone map, so no order of the AND's operands is DuckDB's. Under
+   * `NVRTC_JIT` a filter therefore raises Overflow Poison only on the rows that no other filter of
+   * the set excludes, in whatever order the filters are written; an AND directly under the
+   * predicate's AND belongs to the set. The other strategies evaluate the predicate like any other.
+   * select(), select_with_survivors() and evaluate() all evaluate the predicate this way, and only
+   * the truth of each row of evaluate()'s column is meaningful.
+   *
+   * A predicate DuckDB evaluates in one FILTER operator takes the other constructors: its operands
+   * run in their written order.
+   *
+   * @param filters The predicate; the caller retains ownership.
+   * @param like_swar_fastpath Whether eligible multi-literal LIKE expressions use the SWAR kernel.
+   * @param expression_caches Query-owned expression caches shared across task-local evaluators. A
+   * null value creates evaluator-local caches.
+   */
+  explicit expression_evaluator(
+    filter_set_predicate filters,
+    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
+    expression_query_policy policy              = {},
+    std::size_t min_ast_size                    = default_min_ast_size,
+    bool like_swar_fastpath                     = false,
+    std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
    * @brief Non-owning ctor for a pre-filtered list of expressions (e.g. the projection operator's
@@ -303,8 +353,8 @@ class expression_evaluator {
    * order.
    *
    * @param like_swar_fastpath Whether eligible multi-literal LIKE expressions use the SWAR kernel.
-   * @param like_cache Query-owned immutable LIKE classifications shared across task-local
-   * evaluators. A null value creates an evaluator-local cache.
+   * @param expression_caches Query-owned expression caches shared across task-local evaluators. A
+   * null value creates evaluator-local caches.
    */
   expression_evaluator(
     std::vector<sirius::ast::node const*> expressions,
@@ -313,7 +363,7 @@ class expression_evaluator {
     expression_query_policy policy              = {},
     std::size_t min_ast_size                    = default_min_ast_size,
     bool like_swar_fastpath                     = false,
-    std::shared_ptr<like_multiliteral_cache const> like_cache = nullptr);
+    std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
    * @brief Executes the current set of expressions against the given input batch and emits a new
@@ -374,7 +424,10 @@ class expression_evaluator {
    * An operand then raises no error for a row that an earlier operand decided. DuckDB keeps the
    * plan's operand order whenever an operand can raise, so this matches DuckDB for a predicate in
    * plan order, such as a FILTER operator's. DuckDB's scans order their filters by cost, so scans
-   * leave it off and evaluate every operand on every row.
+   * leave it off and construct the evaluator from a filter_set_predicate instead.
+   *
+   * This covers the errors an operation throws. The Overflow Poison of an `NVRTC_JIT` kernel
+   * follows the same rows without it, through Poison Scopes.
    */
   void enable_short_circuit() noexcept { _short_circuit = true; }
 
@@ -389,9 +442,18 @@ class expression_evaluator {
    * @param mode AST hint vs. MATERIALIZE hint; honored only where the node kind
    *             supports AST mode. AST breakers (case_expr, coalesce, op_try,
    *             etc.) always materialize regardless of the hint.
+   * @param position `condition` for an expression DuckDB evaluates as a condition: a filter
+   * predicate, a CASE WHEN, or an AND/OR operand of one. Only the truth of each row of the result
+   * is then meaningful. Under NVRTC_JIT an AND or OR in a condition runs a later operand that can
+   * raise only on the rows the earlier operands leave undecided, in one kernel when a kernel can
+   * compute it; anything else is evaluated as a value. `filter_set` for the predicate of a Filter
+   * Set: under NVRTC_JIT an AND keeps the Overflow Poison of an operand only on the rows no other
+   * operand excludes, an OR is a condition, and only the truth of each row of the result is
+   * meaningful.
    */
   evaluate_result evaluate(sirius::ast::node const& expr,
-                           evaluation_mode mode = evaluation_mode::AST);
+                           evaluation_mode mode             = evaluation_mode::AST,
+                           nvrtc::operand_position position = nvrtc::operand_position::value);
 
   /// Number of numeric restoration casts issued by the most recent top-level evaluation.
   /// Exposed so tests can verify repeated references share one cached restoration.
@@ -420,6 +482,13 @@ class expression_evaluator {
     return _like_shared_cache_lookup_count;
   }
 
+  /// Number of Materialization Boundaries evaluated as `NVRTC_JIT` kernel inputs over the
+  /// evaluator lifetime.
+  [[nodiscard]] std::size_t materialization_boundary_count_for_testing() const noexcept
+  {
+    return _materialization_boundary_count;
+  }
+
   /// Number of CASE, COALESCE and predicate AND or OR evaluations that ran row-selectively over the
   /// evaluator lifetime, for tests that tell a selective retry from an eager success.
   [[nodiscard]] std::size_t selective_evaluation_count_for_testing() const noexcept
@@ -439,10 +508,14 @@ class expression_evaluator {
   std::size_t _min_ast_size;  ///< The minimum number of nodes in an AST tree before we switch from
                               ///< MATERIALIZE mode to AST mode
   bool _like_swar_fastpath;   ///< Whether eligible multi-literal LIKE expressions use SWAR
-  std::shared_ptr<like_multiliteral_cache const> _like_cache;
+  std::shared_ptr<expression_query_caches const> _expression_caches;
+  /// How DuckDB evaluates the predicate of select(): `condition` in a FILTER operator, `filter_set`
+  /// for a scan's Filter Set.
+  nvrtc::operand_position _predicate_position{nvrtc::operand_position::condition};
   like_classification_memo _like_classifications;
   std::size_t _like_shared_cache_lookup_count{0};
   std::size_t _ast_jit_evaluation_count{0};
+  std::size_t _materialization_boundary_count{0};
   std::size_t _selective_evaluation_count{0};
   bool _in_eager_conditional{false};  ///< An enclosing conditional's eager pass, which retries
   bool _in_selective_pass{false};     ///< This evaluator runs part of a selective pass
@@ -496,8 +569,107 @@ class expression_evaluator {
   // mask column (the sole column of evaluate()'s output). Shared by both select() overloads.
   std::unique_ptr<cudf::column> compute_mask(cudf::table_view input);
 
-  // evaluate(), evaluating each expression with evaluate_predicate() when @p predicates is set.
-  std::unique_ptr<cudf::table> evaluate_roots(cudf::table_view input, bool predicates);
+  // Evaluates every expression over @p input, as evaluate(input) documents. @p position says how
+  // DuckDB evaluates the expressions: a projection list as values, a filter predicate as a
+  // condition, of which only the truth of each row is meaningful.
+  std::unique_ptr<cudf::table> evaluate_roots(cudf::table_view input,
+                                              nvrtc::operand_position position);
+
+  // Materialize a single evaluate_result into an owned cudf::column matching @p expr's declared
+  // return type.
+  std::unique_ptr<cudf::column> materialize_result_column(sirius::ast::node const& expr,
+                                                          evaluate_result result);
+
+  // Pre-evaluated in-tree Materialization Boundaries and the augmented input table view binding
+  // them to synthetic column indices.
+  struct materialized_boundary_state {
+    std::vector<std::unique_ptr<cudf::column>> boundary_cols;
+    std::vector<cudf::column_view> combined_views;
+    nvrtc::boundary_column_map boundary_map;
+
+    [[nodiscard]] cudf::table_view combined_table() const noexcept
+    {
+      return cudf::table_view{combined_views};
+    }
+  };
+
+  // Evaluates the Materialization Boundaries of an nvrtc::compile_plan into columns appended to the
+  // input in plan order, or returns std::nullopt when a kernel cannot read one of those columns.
+  // Each boundary is evaluated in a Poison Scope of its own, and its Poison Mask goes with its
+  // column.
+  [[nodiscard]] std::optional<materialized_boundary_state> evaluate_materialization_boundaries(
+    std::span<sirius::ast::node const* const> boundaries);
+
+  // The boundary map and this evaluator's LIKE policy, as the NVRTC_JIT sinks take them.
+  [[nodiscard]] nvrtc::sink_options nvrtc_sink_options(
+    nvrtc::boundary_column_map const* boundary_map = nullptr);
+
+  // Runs `run` over the kernel input of `plan`: the input table, with the plan's evaluated
+  // Materialization Boundaries appended when it has any. Returns std::nullopt, without running
+  // `run`, when a kernel cannot read one of those columns.
+  template <typename Run>
+  std::optional<std::invoke_result_t<Run&, cudf::table_view, nvrtc::boundary_column_map const*>>
+  run_compile_plan(nvrtc::compile_plan const& plan, Run&& run);
+
+  // The output of the fused NVRTC_JIT kernel of a projection list: one column per computed root.
+  struct nvrtc_projection {
+    std::vector<std::size_t> roots;  // The positions in the list of the roots the kernel computed.
+    std::unique_ptr<cudf::table> table;  // One column per entry of `roots`, in the same order.
+  };
+
+  // Attempt to evaluate, via a single fused NVRTC_JIT kernel, every expression of `expressions`
+  // that such a kernel can compute, evaluating the Materialization Boundaries of its plan first.
+  // Returns std::nullopt if no fused kernel can compute the projection, including when the
+  // signature exceeds CUDA's parameter budget. Boundary evaluation may already have run.
+  // The kernel translates the expressions for `position`, and its Overflow Poison goes where
+  // deliver_poison() sends it.
+  std::optional<nvrtc_projection> try_evaluate_nvrtc_with_boundaries(
+    std::span<sirius::ast::node const* const> expressions, nvrtc::operand_position position);
+
+  // Poison Scopes: nvrtc/poison_mask.hpp describes the mechanism.
+
+  // The Poison Mask collecting what is reported while one guarded part of an expression is
+  // evaluated, or null where DuckDB evaluates every row.
+  nvrtc::poison_mask* _poison_scope{nullptr};
+
+  // The value of a guarded part of an expression and the rows on which it carries Overflow Poison.
+  // The value is unspecified on those rows.
+  struct guarded_result {
+    evaluate_result value;
+    nvrtc::poison_mask poison;
+  };
+
+  // Evaluates `expr` on the materialize path in a fresh Poison Scope, as evaluate(expr,
+  // MATERIALIZE, position) does. The enclosing scope is current again on every path out.
+  guarded_result evaluate_guarded(
+    sirius::ast::node const& expr,
+    nvrtc::operand_position position = nvrtc::operand_position::value);
+
+  // Hands on Overflow Poison that no guard dropped: merges it into the current Poison Scope, or
+  // raises invalid_input_exception when there is none. Does nothing for an empty mask.
+  void deliver_poison(nvrtc::poison_mask poison);
+
+  // nvrtc::poison_mask::select over an evaluation result: a scalar `selector` stands for every row.
+  [[nodiscard]] nvrtc::poison_mask select_poison(evaluate_result const& selector,
+                                                 nvrtc::row_test test,
+                                                 nvrtc::poison_mask passing,
+                                                 nvrtc::poison_mask failing);
+
+  // Attempt to evaluate a single boolean filter predicate via the NVRTC_JIT FilterSink kernel
+  // (using Sparse-to-Dense Compaction), evaluating the Materialization Boundaries of its plan
+  // first. Returns std::nullopt if no kernel can compute the predicate. Boundary evaluation may
+  // already have run.
+  std::optional<std::unique_ptr<cudf::table>> try_select_nvrtc_with_boundaries(
+    cudf::table_view input,
+    cudf::table_view projected_input,
+    std::unique_ptr<cudf::column>* out_survivors = nullptr);
+
+  // Whether a node whose subtree lowers to @p ast_op_count cuDF AST operators is evaluated as part
+  // of an AST: always when an enclosing AST requested it, otherwise when the subtree reaches
+  // _min_ast_size and, under AST_JIT, stays within max_ast_jit_op_count. An enclosing AST's count
+  // includes its operands', so an AST started within the limit stays within it. Callers check the
+  // strategy themselves.
+  [[nodiscard]] bool joins_ast(std::size_t ast_op_count, evaluation_mode mode) const noexcept;
 
   // Execute the AST tree rooted at the given expression reference and return the result as a
   // column.
@@ -688,7 +860,17 @@ class expression_evaluator {
   evaluate_result evaluate(sirius::ast::case_expr const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::cast const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::comparison const& expr, evaluation_mode mode);
-  evaluate_result evaluate(sirius::ast::conjunction const& expr, evaluation_mode mode);
+  // `position` is other than `value` only under NVRTC_JIT; see evaluate(node, mode, position).
+  evaluate_result evaluate(sirius::ast::conjunction const& expr,
+                           evaluation_mode mode,
+                           nvrtc::operand_position position = nvrtc::operand_position::value);
+  // The AND of a Filter Set on the materialize path: every operand over all rows in a Poison Scope
+  // of its own, and the Overflow Poison of the rows that no operand excludes delivered.
+  evaluate_result evaluate_filter_set(sirius::ast::conjunction const& expr);
+  // The Kleene AND or OR of two operands of a conjunction, either of which may be a scalar.
+  evaluate_result combine_operands(evaluate_result output,
+                                   evaluate_result child,
+                                   sirius::ast::conjunction::kind op);
   evaluate_result evaluate(sirius::ast::function_call const& expr, evaluation_mode mode);
   // Runs the function's libcudf kernel, whose result may be narrower than the declared type.
   evaluate_result evaluate_function_kernel(sirius::ast::function_call const& expr);

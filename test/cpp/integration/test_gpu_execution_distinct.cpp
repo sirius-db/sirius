@@ -33,8 +33,8 @@
  * -0.0, or NaN and -NaN, prints as whichever member each engine keeps.
  *
  * Every DISTINCT guard throws during `create_plan`, before any GPU work is scheduled, so the
- * guarded shapes use `expect_plan_fallback_matches_cpu` and assert the plan-time fallback counter
- * rather than the runtime one.
+ * guarded shapes call `expect_result_matches_cpu` with `execution_path::plan_time_fallback`, which
+ * asserts a Plan-time Fallback rather than CPU Replay.
  */
 
 #include <catch.hpp>
@@ -1431,7 +1431,8 @@ TEST_CASE_METHOD(DistinctFixture,
   auto const prior = prior_result->Collection().GetValue(0, 0);
   {
     sirius::test::scoped_sirius_setting collation{*con, "default_collation", "nocase"};
-    expect_plan_fallback_matches_cpu("SELECT DISTINCT s_short FROM dist_t");
+    expect_result_matches_cpu("SELECT DISTINCT s_short FROM dist_t",
+                              sirius::test::execution_path::plan_time_fallback);
   }
   // A failed restore would leak nocase into every later integration case.
   REQUIRE(con->Query("SELECT current_setting('default_collation');")->Collection().GetValue(0, 0) ==

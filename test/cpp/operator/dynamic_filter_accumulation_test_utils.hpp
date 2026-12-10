@@ -29,6 +29,7 @@
 #include "operator/operator_test_utils.hpp"
 #include "utils/pool_peer_access_requirement.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/stream_gate.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -49,7 +50,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -61,20 +61,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-#if defined(__SANITIZE_THREAD__)
-#define SIRIUS_TEST_TSAN 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define SIRIUS_TEST_TSAN 1
-#endif
-#endif
-#ifndef SIRIUS_TEST_TSAN
-#define SIRIUS_TEST_TSAN 0
-#endif
-#if SIRIUS_TEST_TSAN
-#include <sanitizer/tsan_interface.h>
-#endif
 
 namespace sirius::op::detail {
 
@@ -119,101 +105,7 @@ filters_on_column(sirius::op::sirius_dynamic_filter_set const& channel, std::siz
   return out;
 }
 
-/**
- * @brief Tells ThreadSanitizer that everything the calling thread did so far happens before the
- * host callback that receives @p handoff.
- *
- * `cudaLaunchHostFunc` provides that ordering inside the uninstrumented CUDA driver, whose callback
- * thread ThreadSanitizer cannot otherwise relate to the enqueueing thread.
- */
-inline void announce_host_callback_handoff([[maybe_unused]] void* handoff) noexcept
-{
-#if SIRIUS_TEST_TSAN
-  __tsan_release(handoff);
-#endif
-}
-
-/**
- * @brief The host callback's side of `announce_host_callback_handoff`.
- */
-inline void observe_host_callback_handoff([[maybe_unused]] void* handoff) noexcept
-{
-#if SIRIUS_TEST_TSAN
-  __tsan_acquire(handoff);
-#endif
-}
-
-/**
- * @brief Holds a stream at a host callback until `open()` runs, so tests can observe whether later
- * work waited on the host.
- *
- * The gate also opens by itself after `timeout`, so a caller that waits on the gated stream before
- * opening it (for example `cudaStreamDestroy` under compute-sanitizer) fails the test through
- * `timed_out()` instead of hanging.
- */
-class stream_gate {
- public:
-  /**
-   * @brief Enqueues the gate on @p stream.
-   *
-   * Usable on any thread: it reports failure by throwing rather than through a Catch2 assertion.
-   *
-   * @throw std::runtime_error if the host callback cannot be enqueued
-   */
-  static constexpr std::chrono::seconds timeout{10};
-
-  explicit stream_gate(::cuda::stream_ref stream) : _state{std::make_shared<state>()}
-  {
-    auto retained = std::make_unique<std::shared_ptr<state>>(_state);
-    announce_host_callback_handoff(retained.get());
-    if (cudaLaunchHostFunc(stream.get(), &hold, retained.get()) != cudaSuccess) {
-      (void)cudaGetLastError();
-      throw std::runtime_error{"stream_gate: cudaLaunchHostFunc failed"};
-    }
-    (void)retained.release();  // The host callback owns it from here on.
-  }
-  ~stream_gate() { open(); }
-  stream_gate(stream_gate const&)            = delete;
-  stream_gate& operator=(stream_gate const&) = delete;
-
-  void open()
-  {
-    std::scoped_lock lock(_state->mutex);
-    _state->opened = true;
-    _state->changed.notify_all();
-  }
-
-  /**
-   * @brief Whether the gate had to open itself because `open()` did not run within `timeout`.
-   */
-  [[nodiscard]] bool timed_out() const
-  {
-    std::scoped_lock lock(_state->mutex);
-    return _state->timed_out;
-  }
-
- private:
-  struct state {
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool opened    = false;
-    bool timed_out = false;
-  };
-
-  static void CUDART_CB hold(void* argument)
-  {
-    observe_host_callback_handoff(argument);
-    std::unique_ptr<std::shared_ptr<state>> retained{
-      static_cast<std::shared_ptr<state>*>(argument)};
-    auto& gate = **retained;
-    std::unique_lock lock(gate.mutex);
-    if (!gate.changed.wait_for(lock, timeout, [&] { return gate.opened; })) {
-      gate.timed_out = true;
-    }
-  }
-
-  std::shared_ptr<state> _state;
-};
+using sirius::test::stream_gate;
 
 /**
  * @brief Enqueues a host callback that sleeps, standing in for a long-running kernel.

@@ -15,6 +15,7 @@
  */
 
 // sirius
+#include "cudf/column_data_buffer.hpp"
 #include "expression_evaluator/comparison_expression.hpp"
 
 #include <expression/ast/node.hpp>
@@ -210,8 +211,9 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
   }
   offsets.push_back(offset);
 
-  rmm::device_uvector<char> chars_buffer(offset, stream, mr);
-  rmm::device_uvector<cudf::size_type> offsets_buffer(num_offsets, stream, mr);
+  auto chars_buffer   = sirius::make_column_data_buffer(offset, stream, mr);
+  auto offsets_buffer = sirius::make_column_data_buffer(
+    static_cast<std::size_t>(num_offsets) * sizeof(cudf::size_type), stream, mr);
   CUDF_CUDA_TRY(cudaMemcpyAsync(chars_buffer.data(),
                                 chars.data(),
                                 chars.size() * sizeof(char),
@@ -226,7 +228,7 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
   auto offsets_col =
     std::make_unique<cudf::column>(cudf::data_type(cudf::type_id::INT32),
                                    num_offsets,
-                                   std::move(offsets_buffer).release(),
+                                   std::move(offsets_buffer),
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                    0);
   std::vector<std::unique_ptr<cudf::column>> children;
@@ -234,7 +236,7 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
   auto in_strings_col =
     std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::STRING},
                                    num_strings,
-                                   std::move(chars_buffer).release(),
+                                   std::move(chars_buffer),
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                    0,
                                    std::move(children));
@@ -261,8 +263,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::unary_op const& alt,
 
   auto const ast_op_count = alt.cudf_ast_op_count();
 
-  if (_policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+  if (is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)) {
     auto child        = evaluate(*alt.child, evaluation_mode::AST);
     auto build_output = [&](expr_ref const& produced) -> evaluate_result {
       return evaluate_result(compose(produced, {&child}));
@@ -352,15 +353,15 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
   auto const all_constants = std::all_of(alt.values.begin(), alt.values.end(), [](auto const& v) {
     return v && v->template holds<sirius::ast::constant>();
   });
-  // cuDF contains treats NaNs and signed zeros as equal. Keep its constant-list lookup under
-  // MATERIALIZE; the path below also handles NULL list entries and NOT IN. Nonconstant floating
-  // lists still need the NaN-aware comparison chain, including when MATERIALIZE is selected.
-  auto const constant_lookup =
-    _policy.strategy == expression_evaluator_strategy::MATERIALIZE && all_constants;
+  // cuDF contains treats NaNs and signed zeros as equal, as DuckDB does. MATERIALIZE always uses
+  // its constant-list lookup; the AST strategies use it only for long lists, keeping short ones
+  // fused into the enclosing AST. The path below also handles NULL list entries and NOT IN.
+  // Nonconstant floating lists still need the NaN-aware comparison chain under every strategy.
+  auto const constant_lookup = all_constants && (!is_cudf_ast_strategy(_policy.strategy) ||
+                                                 alt.values.size() > max_ast_in_list_size);
   auto const floating = floating_comparison(alt.probe->return_type(), alt.probe->return_type());
-  if ((floating && !constant_lookup) ||
-      (_policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-       (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size))) {
+  if (!constant_lookup &&
+      (floating || (is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)))) {
     D_ASSERT(!alt.values.empty());
 
     // `x IN (a, b)` is `x = a OR x = b` under Kleene logic, so a match stays TRUE when another
@@ -601,7 +602,9 @@ evaluate_result expression_evaluator::evaluate_coalesce_eagerly(sirius::ast::coa
   for (std::size_t child_idx = 1; child_idx < alt.children.size(); ++child_idx) {
     // Short-circuit if the null_count is zero
     if (!current_result.get_column_view().has_nulls()) { break; }
-    auto replacement = evaluate(*alt.children[child_idx], evaluation_mode::MATERIALIZE);
+    auto [replacement, poison] = evaluate_guarded(*alt.children[child_idx]);
+    // DuckDB evaluates this child only on the rows whose earlier children are all NULL.
+    deliver_poison(select_poison(current_result, nvrtc::row_test::is_null, std::move(poison), {}));
     if (replacement.is_scalar()) {
       current_result = evaluate_result(cudf::replace_nulls(
         current_result.get_column_view(), replacement.get_scalar(), _stream, _mr));

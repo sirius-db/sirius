@@ -57,8 +57,8 @@ duckdb::vector<duckdb::ColumnIndex> make_ids(std::vector<duckdb::idx_t> const& s
 }
 
 // Pinned side: the cache descriptor. can_serve_with_columns consults the identity
-// (file set / catalog.schema.table) + column_ids; `names` is gather-only and left
-// empty here.
+// (file set / catalog.schema.table) + column_ids, and for Parquet the columns' names, which
+// the tests that do not vary them leave empty on both sides.
 cache_entry_info parquet_cache(std::vector<std::string> files,
                                std::vector<duckdb::idx_t> storage_indices)
 {
@@ -134,6 +134,39 @@ TEST_CASE("cache_entry_info: parquet exact match hits with identity projection (
   fill(scan, {"b.parquet", "a.parquet"}, {0, 1});
 
   REQUIRE(pinned.can_serve_with_columns(scan) == std::vector<std::size_t>{0, 1});
+}
+
+TEST_CASE("cache_entry_info: parquet request misses where a position holds another column",
+          "[scan][can_serve]")
+{
+  // The pin was made when the file held (k, payload). A file replaced since may hold other
+  // columns at those positions, and a pin serves a position only under the name it was pinned.
+  auto pinned  = parquet_cache({"a.parquet"}, {0, 1});
+  pinned.names = {"k", "payload"};
+  parquet_ingestible_table_info scan;
+  fill(scan, {"a.parquet"}, {1, 0});
+
+  SECTION("the same names hit")
+  {
+    scan.names = {"k", "payload"};
+    REQUIRE(pinned.can_serve_with_columns(scan) == std::vector<std::size_t>{1, 0});
+  }
+  SECTION("columns that changed places miss")
+  {
+    scan.names = {"payload", "k"};
+    REQUIRE(pinned.can_serve_with_columns(scan).empty());
+  }
+  SECTION("a requested column that was renamed misses")
+  {
+    scan.names = {"k", "amount"};
+    REQUIRE(pinned.can_serve_with_columns(scan).empty());
+  }
+  SECTION("a renamed column the scan does not read does not matter")
+  {
+    fill(scan, {"a.parquet"}, {0});
+    scan.names = {"k", "amount"};
+    REQUIRE(pinned.can_serve_with_columns(scan) == std::vector<std::size_t>{0});
+  }
 }
 
 TEST_CASE("cache_entry_info: parquet superset request misses (a column was not pinned)",
@@ -374,6 +407,15 @@ TEST_CASE("cache_entry_info: column_projection_for misses on sentinel columns", 
     duckdb::vector<duckdb::ColumnIndex> ids;
     ids.emplace_back(duckdb::ColumnIndex(std::string("nested_field")));
     REQUIRE(cache.column_projection_for(ids).empty());
+  }
+
+  SECTION("field-identifier request misses a Parquet pin's name match too")
+  {
+    auto pinned  = parquet_cache({"a.parquet"}, {0, 1});
+    pinned.names = {"k", "payload"};
+    duckdb::vector<duckdb::ColumnIndex> ids;
+    ids.emplace_back(duckdb::ColumnIndex(std::string("nested_field")));
+    REQUIRE(pinned.column_projection_for(ids, {"k", "payload"}).empty());
   }
 
   SECTION("missing column misses") { REQUIRE(cache.column_projection_for(make_ids({5})).empty()); }

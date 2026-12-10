@@ -30,7 +30,7 @@
 // (forward-then-close; provider throw -> close(exception) -> consumer
 // rethrows; pre-stopped token -> close without draining) and
 // validate_pinned_entry_for_serving (malformed entries throw so
-// try_match_cached_entry falls back to the disk read; well-formed and
+// try_match_cached_entry moves on to the next entry; well-formed and
 // zero-chunk entries pass). The file also gates the pinned-entry storage-metadata helpers — the
 // pinned_column_narrowed_in_all_chunks marker fold and the pinned_column_narrow_carrier carrier
 // derivation that composes it for the plan-time residency gate. Both are pure folds over the
@@ -379,7 +379,7 @@ struct stub_ingestible final : sirius::op::scan::gpu_ingestible {
     const cucascade::memory::memory_space& /*mem_space*/,
     ::cuda::stream_ref /*stream*/,
     bool /*like_swar_fastpath*/,
-    std::shared_ptr<const sirius::like_multiliteral_cache> /*like_cache*/,
+    std::shared_ptr<const sirius::expression_query_caches> /*expression_caches*/,
     sirius::expression_query_policy /*policy*/,
     sirius::op::scan::scan_execution_context /*execution*/) override
   {
@@ -390,7 +390,7 @@ struct stub_ingestible final : sirius::op::scan::gpu_ingestible {
     const cucascade::memory::memory_space& /*mem_space*/,
     ::cuda::stream_ref /*stream*/,
     bool /*like_swar_fastpath*/,
-    std::shared_ptr<const sirius::like_multiliteral_cache> /*like_cache*/,
+    std::shared_ptr<const sirius::expression_query_caches> /*expression_caches*/,
     std::unique_ptr<cudf::column>* /*survivors*/,
     std::span<std::size_t const> /*elided*/,
     sirius::expression_query_policy /*policy*/) override

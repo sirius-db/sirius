@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "codegen/jit/nvrtc_compiler.hpp"
 #include "config.hpp"
 #include "log/spdlog_owning_sink.hpp"
 #include "util/segfault_backtrace.hpp"
@@ -25,12 +26,14 @@
 
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <vector>
 
 using namespace duckdb;
 
@@ -122,6 +125,67 @@ struct shared_env_listener : Catch::EventListenerBase {
 
 CATCH_REGISTER_LISTENER(shared_env_listener)
 
+/**
+ * @brief The test cases during which NVRTC rejected a kernel although they do not expect it.
+ *
+ * Catch2 runs the test cases of a process one after another on one thread, which is the only one
+ * that reads or writes this.
+ */
+std::vector<std::string>& unexpected_compile_failures()
+{
+  static std::vector<std::string> names;
+  return names;
+}
+
+/**
+ * @brief Catch2 listener that records every test case during which a kernel failed to compile,
+ *        unless the test case is tagged `[compile_failure]`.
+ *
+ * A kernel that fails to compile is a code generator bug, but a test can pass in spite of it: a
+ * SQL test that expects CPU Replay gets DuckDB's answer whether the kernel overflowed or did not
+ * compile. The listener reads `codegen::jit::CompileStats::failed_compiles`, which counts the
+ * expression kernels and the decode kernels alike, so no fixture has to check for it, and `main`
+ * fails the run when a test case was recorded.
+ */
+struct compile_failure_listener : Catch::EventListenerBase {
+  using EventListenerBase::EventListenerBase;
+
+  void testCaseStarting(Catch::TestCaseInfo const&) override
+  {
+    _failed_before = codegen::jit::compile_stats().failed_compiles;
+  }
+
+  void testCaseEnded(Catch::TestCaseStats const& stats) override
+  {
+    if (codegen::jit::compile_stats().failed_compiles == _failed_before) { return; }
+    auto const& info    = *stats.testInfo;
+    bool const expected = std::ranges::any_of(
+      info.tags, [](auto const& tag) { return tag.original == "compile_failure"; });
+    if (!expected) { unexpected_compile_failures().push_back(info.name); }
+  }
+
+ private:
+  std::uint64_t _failed_before{0};
+};
+
+CATCH_REGISTER_LISTENER(compile_failure_listener)
+
+/**
+ * @brief Returns the exit code of a run whose Catch2 session returned @p session_result: a failure
+ *        when a test case was recorded in `unexpected_compile_failures`, which it lists on stderr.
+ */
+int exit_code_after_compile_failures(int session_result)
+{
+  auto const& names = unexpected_compile_failures();
+  if (names.empty()) { return session_result; }
+  std::cerr << "\nNVRTC rejected a kernel during " << names.size()
+            << " test case(s) not tagged [compile_failure]:\n";
+  for (auto const& name : names) {
+    std::cerr << "  " << name << '\n';
+  }
+  return session_result != 0 ? session_result : EXIT_FAILURE;
+}
+
 int main(int argc, char* argv[])
 {
   // Keep test-only DuckDB options out of normal Sirius builds and sessions. This process opts in
@@ -150,7 +214,7 @@ int main(int argc, char* argv[])
   if (preload_child && std::string(preload_child) == "1") {
     Catch::Session session;
     session.applyCommandLine(argc, argv);
-    return session.run();
+    return exit_code_after_compile_failures(session.run());
   }
 
   // Create shared test environments. Both start PAUSED and are only activated
@@ -201,7 +265,7 @@ int main(int argc, char* argv[])
 
   Catch::Session session;
   session.applyCommandLine(argc, argv);
-  int result = session.run();
+  int result = exit_code_after_compile_failures(session.run());
 
   sirius::test::shutdown_s3_test_env();
 

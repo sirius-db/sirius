@@ -29,6 +29,7 @@
  */
 
 #include "cudf/ast_compat.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "operator/dynamic_filter_accumulation_test_utils.hpp"
 
 #include <cudf/aggregation.hpp>
@@ -303,7 +304,7 @@ TEST_CASE("Bloom filter has no false negatives across probe carriers", "[dynamic
 TEST_CASE("Bloom filters of the same capacity merge into one holding both key sets",
           "[dynamic_filter][probe]")
 {
-  // Distributed execution: each rank builds from its share of the keys, and every rank ORs all.
+  // Distributed execution: each worker builds from its share of the keys, and every worker ORs all.
   ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto const mr                   = cudf::get_current_device_resource_ref();
   std::vector<std::int64_t> mine(1000);
@@ -344,7 +345,7 @@ TEST_CASE("Bloom filters of the same capacity merge into one holding both key se
 TEST_CASE("Bloom filters of one requested capacity line up whatever their local key counts",
           "[dynamic_filter][probe]")
 {
-  // One rank's share of the build can be far smaller than another's.
+  // One worker's share of the build can be far smaller than another's.
   ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto const mr                   = cudf::get_current_device_resource_ref();
   constexpr std::size_t capacity  = 4096;
@@ -2001,8 +2002,8 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::optional<std::string
     offsets[i + 1] = static_cast<cudf::size_type>(chars.size());
   }
   auto offsets_col = make_values(offsets, cudf::data_type{cudf::type_id::INT32}, stream);
-  rmm::device_buffer chars_buf{chars.data(), chars.size(), stream, mr};
-  auto null_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto chars_buf   = sirius::copy_column_data_buffer(chars.data(), chars.size(), stream, mr);
+  auto null_mask   = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   if (null_count > 0) {
     null_mask = cudf::create_null_mask(n, cudf::mask_state::ALL_VALID, stream, mr);
     for (std::size_t i = 0; i < values.size(); ++i) {
@@ -2016,8 +2017,11 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::optional<std::string
     }
   }
   stream.sync();
-  return cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), null_count, std::move(null_mask));
+  return cudf::make_strings_column(n,
+                                   std::move(offsets_col),
+                                   sirius::strings_data_buffer(std::move(chars_buf)),
+                                   null_count,
+                                   std::move(null_mask));
 }
 
 // Same, from plain strings (a distinct name keeps brace-list calls unambiguous).

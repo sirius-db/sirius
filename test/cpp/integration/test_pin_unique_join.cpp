@@ -43,10 +43,12 @@
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -85,6 +87,18 @@ void generate_parquet(fs::path const& unique_dim, fs::path const& dup_dim, fs::p
                 "COPY (SELECT range AS f_id, range % " + std::to_string(dim_rows + 100) +
                   " AS f_k, range % 7 AS v FROM range(" + std::to_string(fact_rows) + ")) TO " +
                   sirius::test::sql_literal(fact.string()) + " (FORMAT PARQUET);");
+}
+
+/// Writes the unique dimension anew as @p columns of range(dim_rows), in place of the file a pin
+/// was made from.
+void write_dim(fs::path const& file, std::string const& columns)
+{
+  sirius::test::scoped_sirius_disable disable_sirius;
+  duckdb::DuckDB gen_db(nullptr);
+  duckdb::Connection gen(gen_db);
+  run_generator(gen,
+                "COPY (SELECT " + columns + " FROM range(" + std::to_string(dim_rows) + ")) TO " +
+                  sirius::test::sql_literal(file.string()) + " (FORMAT PARQUET);");
 }
 
 std::string join_query(fs::path const& fact, fs::path const& dim)
@@ -835,6 +849,140 @@ TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan
   }
 
   con.Query("CALL unpin_table('pin_unique_join_key_only');");
+}
+
+TEST_CASE("a scan one pin cannot serve is served from another pin of the same file",
+          "[integration][pin_unique_join]")
+{
+  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
+    sirius::test::g_shared_env->pause();
+  }
+  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
+    sirius::test::g_integration_env->pause();
+  }
+  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
+    sirius::test::g_integration_env_2gpu->pause();
+  }
+
+  sirius::test::scratch_dir scratch{"pin_unique_join_two_pins"};
+  auto const& tmp       = scratch.path();
+  auto const unique_dim = tmp / "unique_dim.parquet";
+  auto const dup_dim    = tmp / "dup_dim.parquet";
+  auto const fact       = tmp / "fact.parquet";
+  generate_parquet(unique_dim, dup_dim, fact);
+
+  auto const yaml_path = tmp / "pin_unique_join_two_pins.yaml";
+  write_config(yaml_path);
+  sirius::test::shared_test_env local_env(yaml_path);
+  auto con = local_env.make_connection();
+  set_option(con, "SET enable_duckdb_fallback = false;");
+
+  // Two pins of the dimension, each able to serve its scan, so the planner uses their proof.
+  std::string const first  = "pin_unique_join_two_pins_a";
+  std::string const second = "pin_unique_join_two_pins_b";
+  pin(con, unique_dim, first);
+  pin(con, unique_dim, second);
+  auto const sql = join_query(fact, unique_dim);
+  REQUIRE(join_proven_unique(con, sql));
+
+  // The file gets other payloads once it is pinned, so the answer tells a scan served from a
+  // pin from one that read the file.
+  auto const pinned_answer = cpu_answer(sql);
+  write_dim(unique_dim, "range AS k, range * 5 AS payload");
+  auto const file_answer = cpu_answer(sql);
+  REQUIRE(pinned_answer != file_answer);
+
+  auto ctx = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  auto& scans = ctx->get_scan_manager();
+
+  // The pins are tried in no fixed order, so the test fails pins by their turn, not their name.
+  std::size_t failures = 0;
+  SECTION("no pin fails") {}
+  SECTION("the first pin tried fails") { failures = 1; }
+  SECTION("both pins fail, and the scan reads the file") { failures = 2; }
+
+  std::vector<std::string> tried;
+  scans.probe_pin_serving_for_testing([&](std::string_view name) {
+    tried.emplace_back(name);
+    if (tried.size() <= failures) { throw std::runtime_error("made to fail by the test"); }
+  });
+  auto const answer = gpu_answer(con, sql);
+  scans.probe_pin_serving_for_testing({});
+
+  // A sound pin ends the search; a failed one hands the scan to the other.
+  REQUIRE(tried.size() == std::min<std::size_t>(failures + 1, 2));
+  if (tried.size() == 2) { CHECK(tried[0] != tried[1]); }
+  CHECK(answer == (failures == 2 ? file_answer : pinned_answer));
+
+  con.Query("CALL unpin_table('" + first + "');");
+  con.Query("CALL unpin_table('" + second + "');");
+}
+
+TEST_CASE("a pin does not serve a scan of a file whose columns have since changed places",
+          "[integration][pin_unique_join]")
+{
+  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
+    sirius::test::g_shared_env->pause();
+  }
+  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
+    sirius::test::g_integration_env->pause();
+  }
+  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
+    sirius::test::g_integration_env_2gpu->pause();
+  }
+
+  sirius::test::scratch_dir scratch{"pin_unique_join_reordered"};
+  auto const& tmp       = scratch.path();
+  auto const unique_dim = tmp / "unique_dim.parquet";
+  auto const dup_dim    = tmp / "dup_dim.parquet";
+  auto const fact       = tmp / "fact.parquet";
+  generate_parquet(unique_dim, dup_dim, fact);
+
+  auto const yaml_path = tmp / "pin_unique_join_reordered.yaml";
+  write_config(yaml_path);
+  sirius::test::shared_test_env local_env(yaml_path);
+  auto con = local_env.make_connection();
+  set_option(con, "SET enable_duckdb_fallback = false;");
+
+  // The older pin holds (k, payload). The file then holds (payload, k), with other payloads: a
+  // scan of it asks for positions at which the older pin holds the other column.
+  std::string const older = "pin_unique_join_reordered_older";
+  std::string const newer = "pin_unique_join_reordered_newer";
+  pin(con, unique_dim, older);
+  write_dim(unique_dim, "range * 5 AS payload, range AS k");
+  auto const sql         = join_query(fact, unique_dim);
+  auto const file_answer = cpu_answer(sql);
+
+  auto ctx = sirius::test::get_registered_sirius_context(con);
+  REQUIRE(ctx);
+  auto& scans = ctx->get_scan_manager();
+  std::vector<std::string> tried;
+
+  SECTION("with the older pin alone, the scan reads the file")
+  {
+    scans.probe_pin_serving_for_testing([&](std::string_view name) { tried.emplace_back(name); });
+    auto const answer = gpu_answer(con, sql);
+    scans.probe_pin_serving_for_testing({});
+    CHECK(tried.empty());
+    CHECK(answer == file_answer);
+  }
+
+  SECTION("when a newer pin fails, the scan does not turn to the older one")
+  {
+    pin(con, unique_dim, newer);
+    scans.probe_pin_serving_for_testing([&](std::string_view name) {
+      tried.emplace_back(name);
+      throw std::runtime_error("made to fail by the test");
+    });
+    auto const answer = gpu_answer(con, sql);
+    scans.probe_pin_serving_for_testing({});
+    CHECK(tried == std::vector<std::string>{newer});
+    CHECK(answer == file_answer);
+    con.Query("CALL unpin_table('" + newer + "');");
+  }
+
+  con.Query("CALL unpin_table('" + older + "');");
 }
 
 TEST_CASE("a Hive partition column is not proven unique by a same-named file column",

@@ -16,6 +16,8 @@
 
 #include "op/aggregate/group_key_labels.hpp"
 
+#include "cudf/column_data_buffer.hpp"
+
 #include <cudf/column/column_factories.hpp>
 #include <cudf/join/distinct_hash_join.hpp>
 #include <cudf/null_mask.hpp>
@@ -66,12 +68,28 @@ group_key_labels make_group_key_labels(cudf::table_view const& keys,
   cudf::distinct_hash_join label_lookup(
     sorted_unique_keys->view(), cudf::null_equality::EQUAL, 0.5, stream);
   auto label_indices = label_lookup.left_join(keys, stream, mr);
-  auto labels =
-    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
-                                   keys.num_rows(),
-                                   label_indices->release(),
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                   0);
+  auto labels        = [&]<typename Indices>(Indices& indices) {
+    if constexpr (std::is_same_v<column_data_buffer, rmm::device_buffer>) {
+      return std::make_unique<cudf::column>(
+        cudf::data_type{cudf::type_id::INT32},
+        keys.num_rows(),
+        indices.release(),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+        0);
+    } else {
+      // distinct_hash_join still returns RMM storage, which cuDF columns no longer adopt.
+      return std::make_unique<cudf::column>(
+        cudf::data_type{cudf::type_id::INT32},
+        keys.num_rows(),
+        copy_column_data_buffer(indices.data(),
+                                static_cast<std::size_t>(keys.num_rows()) * sizeof(cudf::size_type),
+                                stream,
+                                mr),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+        0);
+    }
+  }(*label_indices);
+  label_indices.reset();
 
   auto min_label        = cudf::reduce(labels->view(),
                                 *cudf::make_min_aggregation<cudf::reduce_aggregation>(),

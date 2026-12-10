@@ -5718,7 +5718,7 @@ TEST_CASE_METHOD(
         CHECK(observed.provider->outstanding() == 0);
       },
       window.query_id());
-    window.finish();
+    std::move(window).finish();
   }
   CHECK(state->get_scan_manager().num_active_queries() == 0);
   CHECK(observed.provider->seen->allocated_bytes == 0);

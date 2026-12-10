@@ -63,10 +63,13 @@ jobs:
       - name: Test the DuckDB revision check
         run: cmake -P test/cmake/duckdb_revision/test.cmake
 
+      - name: Test Rust notices with vendored sources
+        run: cmake -P test/cmake/rust_third_party/test.cmake
+
       - name: Test thread sweep harness
         run: |
           set -o pipefail
-          bash test/tpch_performance/test_sweep_threads.sh 2>&1 | tee /tmp/harness.log
+          bash test/performance/test_sweep_threads.sh 2>&1 | tee /tmp/harness.log
 
       - name: Surface thread sweep harness errors
         if: failure()
@@ -201,7 +204,11 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
-          version: v0.20.1
+          version: v0.21.0
+
+      - name: Test DuckDB header detection
+        if: matrix.build.arch == 'x64' && matrix.build.compiler == 'gcc' && matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
+        run: cmake -P test/cmake/duckdb_free/test.cmake
 
       - run: |
           set -o pipefail
@@ -235,16 +242,21 @@ jobs:
           [[ "$declared" == "$engine" ]]
 
           # DUCKDB_EXPLICIT_VERSION must name the declared tag everywhere, or nowhere for a SHA.
-          files=(sirius-duckdb/Makefile cmake/sirius-duckdb-provider.cmake .github/workflows/test.yml .github/workflows/distribution.yml)
+          files=(sirius-duckdb/Makefile gateway/Makefile cmake/sirius-duckdb-provider.cmake .github/workflows/test.yml .github/workflows/distribution.yml)
           explicit=$(grep -h 'DUCKDB_EXPLICIT_VERSION' "${files[@]}" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.-]*' | sort -u || true)
           if [[ -n "$tag" ]]; then
             [[ "$explicit" == "$tag" ]]
             for f in "${files[@]}"; do grep 'DUCKDB_EXPLICIT_VERSION' "$f" | grep -qF "$tag"; done
             grep -qF "$engine" sirius-duckdb/Makefile
+            grep -qF "$engine" gateway/Makefile
             grep -qF "$engine" cmake/sirius-duckdb-provider.cmake
           else
             [[ -z "$explicit" ]]
           fi
+
+      - name: Check engine header dependencies for DuckDB
+        if: matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
+        run: cmake --build build/${{ case(matrix.build.compiler == 'gcc', matrix.build.build-type, format('clang-{0}', matrix.build.build-type)) }} --target check-duckdb-free
 
       - name: Test public plan construction without GPU dependencies
         if: >-
@@ -253,6 +265,14 @@ jobs:
         run: |
           pixi run --locked cmake --build build/${{ matrix.build.build-type }} --target sirius_plan_unittest
           pixi run --locked build/${{ matrix.build.build-type }}/test/cpp/sirius_plan_unittest
+
+      - name: Test the object-store C++ wrappers against a recording C interface
+        if: >-
+          matrix.build.compiler == 'gcc' && matrix.build.build-type == 'release'
+          && matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
+        run: |
+          pixi run --locked cmake --build build/${{ matrix.build.build-type }} --target sirius_object_store_cpp_abi_unittest
+          pixi run --locked build/${{ matrix.build.build-type }}/test/cpp/sirius_object_store_cpp_abi_unittest
 
       # Compile all Rust bindings against the library on one representative entry.
       # The public configuration tests do not initialize GPUs, but sirius-ffi
@@ -264,10 +284,23 @@ jobs:
           && matrix.build.cudf-channel == 'stable'
         run: |
           set -euo pipefail
-          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --check
-          pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --all-targets -- -D warnings
+          # Corrosion builds the engine alone. Keep the public importer out of its bindings.
+          engine_features=$(pixi run --locked cargo tree --locked --manifest-path rust/Cargo.toml -p sirius-engine -i sirius-sys -e normal --depth 0 --format '{f}')
+          if [[ ",$engine_features," == *,substrait-import,* ]]; then
+            echo "The embedded Rust engine depends on the public Substrait importer" >&2
+            exit 1
+          fi
+          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --package sirius-engine --check
+          pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --all-targets -- -D warnings
+          SIRIUS_BUILDING_ENGINE=1 pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius-engine --all-targets -- -D warnings
           RUSTFLAGS="--cfg miri" pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --test miri -- -D warnings
-          pixi run --locked cargo test --locked --no-run --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi
+          pixi run --locked cargo test --locked --no-run --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
+          pixi run --locked cmake --build build/release --target sirius_rust_plan_test_library
+          export SIRIUS_BUILD_DIR="$PWD/build/release/test/rust-plan"
+          export LD_LIBRARY_PATH="$SIRIUS_BUILD_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          pixi run --locked cargo test --locked --manifest-path rust/Cargo.toml -p sirius --test plan
+          pixi run --locked cargo test --locked --manifest-path rust/Cargo.toml -p sirius-plan-builder -p sirius-substrait
+          pixi run --locked cargo run --locked --manifest-path rust/Cargo.toml -p sirius --example plan
 
       - name: Build (vcpkg)
         if: matrix.build.environment == 'vcpkg'
@@ -290,7 +323,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$PWD/sirius-duckdb/vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_INSTALLED_DIR="$PWD/build/static-install" -DVCPKG_MANIFEST_INSTALL=OFF
           pixi run --locked -e vcpkg cmake --build build/static-consumer
-          for consumer in consumer c_consumer c_configuration_consumer c_object_store_consumer cpp_configuration_consumer; do
+          for consumer in consumer c_consumer c_configuration_consumer c_substrait_consumer c_object_store_consumer cpp_configuration_consumer cpp_object_store_consumer; do
             readelf -d "build/static-consumer/$consumer" > "build/static-consumer/$consumer.dynamic.txt"
             while read -r library; do
               case "$library" in

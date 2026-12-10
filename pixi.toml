@@ -31,7 +31,7 @@ cxx-compiler = "*"
 git = "*"
 make = "*"
 ninja = "*"
-sccache = "=0.20.1" # Version must match sccache version installed by mozilla-actions/sccache-action in GH workflows
+sccache = "=0.21.0" # Version must match sccache version installed by mozilla-actions/sccache-action in GH workflows
 unzip = "*"
 clang = "22.*"
 wget = "*"
@@ -103,7 +103,7 @@ cmd = "cmake --preset clang-debug -B build/clang-tidy -U GIT_EXECUTABLE -DSIRIUS
 [tasks._clang-tidy-prepare]
 depends-on = ["_clang-tidy-configure"]
 cmd = """
-cmake --build build/clang-tidy --target cargo-build_telemetry_bridge simpatico_embedded_headers \
+cmake --build build/clang-tidy --target cargo-build_sirius_engine simpatico_embedded_headers \
   simpatico_codegen/tests/cache/fixtures/project/codegen/jit/embedded_headers.h \
   simpatico_codegen/tests/cache/fixtures/cccl/codegen/jit/embedded_headers.h
 """
@@ -120,6 +120,54 @@ run-clang-tidy -p build/clang-tidy -warnings-as-errors='-*' \
 [tasks.duckdb]
 description = "Start the local DuckDB shell with Sirius loaded."
 cmd = '''sirius-duckdb/build/release/duckdb -unsigned -cmd "LOAD 'sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension';"'''
+
+# Distributed Sirius: docs/super-sirius/distributed-gateway.md.
+[tasks.build-distributed]
+description = "Build Sirius and the gateway, without the unit tests."
+cmd = """
+make TEST_BUILD_TARGET= -C "$PIXI_PROJECT_ROOT" &&
+make -C "$PIXI_PROJECT_ROOT/gateway" release
+"""
+
+[tasks.build-distributed-tests]
+description = "Build Sirius, the gateway and the unit tests of distributed execution."
+cmd = """
+make TEST_BUILD_TARGET=sirius_distributed_unittest -C "$PIXI_PROJECT_ROOT" &&
+make -C "$PIXI_PROJECT_ROOT/gateway" release
+"""
+
+[tasks.test-gateway]
+description = "Run the gateway's SQL tests on CPU workers; needs the gateway build."
+cmd = 'cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/*"'
+
+[tasks.test-scripts]
+description = "Run the unit tests of the launch scripts."
+cmd = 'python -m unittest discover -s "$PIXI_PROJECT_ROOT/test/scripts" -p "test_*.py" -v'
+
+[tasks.test-distributed]
+description = "Run the unit tests of distributed execution, the gateway's SQL tests and the script tests."
+cmd = '"$PIXI_PROJECT_ROOT/build/release/test/cpp/sirius_distributed_unittest" --order decl "[topology_config],[config],[exchange],[planner]"'
+depends-on = ["test-gateway", "test-scripts"]
+
+[tasks.test-distributed-sql]
+description = "Run the SQL tests of distributed execution on two GPU workers; needs build-distributed and one GPU."
+cmd = """
+bash -c '. "$PIXI_PROJECT_ROOT/scripts/launcher_env.sh";
+export SIRIUS_TEST_GPU=1 SIRIUS_CONFIG_FILE="${SIRIUS_CONFIG_FILE:-$PIXI_PROJECT_ROOT/test/cpp/integration/integration.yaml}";
+cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/sql/distributed/*"'
+"""
+
+[tasks.sirius-gateway]
+description = "Start the distributed gateway (scripts/sirius_gateway.sh; --help for options)."
+cmd = '"$PIXI_PROJECT_ROOT/scripts/sirius_gateway.sh"'
+
+[tasks.sirius-node]
+description = "Start one worker per GPU on this host and register them with the gateway (scripts/sirius_node.sh)."
+cmd = '"$PIXI_PROJECT_ROOT/scripts/sirius_node.sh"'
+
+[tasks.sirius-client]
+description = "Open a DuckDB shell connected to the gateway (scripts/sirius_client.sh)."
+cmd = '"$PIXI_PROJECT_ROOT/scripts/sirius_client.sh"'
 
 [tasks.clion-env]
 description = "Generate the Pixi environment file used by CLion."

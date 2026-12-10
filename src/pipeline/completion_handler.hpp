@@ -289,6 +289,8 @@ class completion_handler {
     std::lock_guard lock(failure_mutex_);
     return failure_reason_;
   }
+  /// Window interruption source. Set before publication and shared with execution and scan workers.
+  std::function<bool()> interrupted;
   std::shared_ptr<op::scan::test_injections const> injections;
   std::atomic<uint64_t> injected_oom_attempts{0};
   std::atomic<uint64_t> injected_launch_attempts{0};

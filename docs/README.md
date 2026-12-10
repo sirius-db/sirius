@@ -1,9 +1,10 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="logo/sirius_dark_full.svg">
-    <source media="(prefers-color-scheme: light)" srcset="logo/sirius_light_full.svg">
+  <a href="logo/sirius_dark_full.svg#gh-dark-mode-only">
+    <img src="logo/sirius_dark_full.svg" alt="Sirius" width="500"/>
+  </a>
+  <a href="logo/sirius_light_full.svg#gh-light-mode-only">
     <img src="logo/sirius_light_full.svg" alt="Sirius" width="500"/>
-  </picture>
+  </a>
   <br/>
   <a href="https://join.slack.com/t/sirius-db/shared_invite/zt-33tuwt1sk-aa2dk0EU_dNjklSjIGW3vg">
     <img src="https://img.shields.io/badge/Slack-Join%20Us-blue?logo=slack" alt="Slack"/>
@@ -109,6 +110,15 @@ SET GLOBAL gpu_execution = false;
 
 Execution is out-of-core with tiered memory management (GPU/host/disk), automatic data partitioning, and spilling, and works with both **Parquet** and **DuckDB-native** storage. See [`gpu_execution`](gpu_execution.md) for build, configuration, and testing details.
 
+### Which mode do I need?
+
+| You have | Run | Notes |
+|---|---|---|
+| One machine with one or more GPUs | `pixi run duckdb` | Sirius uses every visible GPU in one process (`topology.num_gpus: all` is the default) |
+| Several machines with GPUs | The distributed gateway: see the [distributed quick start](super-sirius/distributed-quickstart.md) | One SQL endpoint; each statement runs on one process per GPU across the machines. The gateway forwards statements and plans nothing |
+
+Through the gateway, a query that Sirius cannot run fails; it does not fall back to the CPU.
+
 ## Python API
 
 Use Sirius through DuckDB's Python API: load the extension, execute SQL, and fetch results.
@@ -159,10 +169,10 @@ pixi run python example.py
 ```
 
 For an example using TPC-H data from Parquet files or a DuckDB database, see the
-[Python benchmark script](../test/tpch_performance/performance_test.py).
+[Python benchmark script](../test/performance/performance_test.py).
 The same runner supports `--benchmark scale_bench` for named workloads over
 existing local Parquet datasets. See the
-[scale_bench guide](../test/tpch_performance/README.md#scale_bench) for examples,
+[scale_bench guide](../test/performance/README.md#scale_bench) for examples,
 the prepared table-C path and cleanup, result formats, and validation limits.
 
 The Python benchmark and power/throughput runners require a Python DuckDB client
@@ -349,18 +359,32 @@ Sirius is under active development. Notable current limitations include:
 
 For a full list of current limitations and ongoing work, please refer to our [GitHub issues page](https://github.com/sirius-db/sirius/issues). Unsupported types and operators fall back to DuckDB CPU execution when fallback is enabled.
 
+## Third-Party Licenses
+
+Each Sirius extension binary embeds the license and notice texts of the third-party software it
+bundles (DuckDB, RAPIDS libraries, NVIDIA CUDA libraries, Rust crates, and others). List them with:
+
+```sql
+SELECT component, version, license, homepage FROM sirius_licenses();
+```
+
+The `license_text` column holds the full texts. GitHub releases also include them as
+`THIRD_PARTY_NOTICES-<platform>-cuda<version>.txt` next to each binary. The `sirius` loader lists its
+own (DuckDB's) notices only when no CUDA backend is loaded, since a loaded backend's list covers them.
+
 ## Contributors and Partners
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="logo/combined-logos.png">
-    <source media="(prefers-color-scheme: light)" srcset="logo/combined-logos-light-transparent.png">
+  <a href="logo/combined-logos.png#gh-dark-mode-only">
+    <img src="logo/combined-logos.png" alt="Contributors and partners: NVIDIA, University of Wisconsin-Madison, DuckDB, and VAST Data" width="700"/>
+  </a>
+  <a href="logo/combined-logos-light-transparent.png#gh-light-mode-only">
     <img src="logo/combined-logos-light-transparent.png" alt="Contributors and partners: NVIDIA, University of Wisconsin-Madison, DuckDB, and VAST Data" width="700"/>
-  </picture>
+  </a>
 </p>
 
 ## Future Roadmap
-Sirius is still under major development and we are working on adding more features to Sirius, such as multi-node, more operators, data types, accelerating more engines, and many more.
+Sirius is still under major development and we are working on adding more features to Sirius, such as more operators, data types, accelerating more engines, and many more.
 
 Sirius always welcomes new contributors! If you are interested, check our [website](https://www.sirius-db.com/), reach out to our [email](mailto:siriusdb@cs.wisc.edu), or join our [slack channel](https://join.slack.com/t/sirius-db/shared_invite/zt-33tuwt1sk-aa2dk0EU_dNjklSjIGW3vg).
 

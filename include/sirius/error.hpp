@@ -35,7 +35,7 @@ enum class ErrorCode {
   invalid_configuration,
   /// An allocation failed. The diagnostic may be empty.
   allocation_failure,
-  /// A supplied argument cannot be represented by the C interface.
+  /// A supplied argument is invalid for this operation.
   invalid_argument,
   /// An unexpected implementation failure or unknown status was reported.
   internal_error,
@@ -62,7 +62,7 @@ struct Error {
   /// Category for programmatic error handling.
   ErrorCode code;
   /// Human-readable diagnostic, including file or setting context when available.
-  /// May be empty when diagnostic storage is unavailable.
+  /// May be empty when diagnostic storage is unavailable; code still reports the failure.
   /// Its wording is not a stable interface and should not be parsed.
   std::string message;
 
@@ -84,14 +84,18 @@ struct Error {
     try {
       return {code,
               std::string(sirius_error_message(diagnostic), sirius_error_message_size(diagnostic))};
-    } catch (const std::bad_alloc&) {
-      return {ErrorCode::allocation_failure, {}};
     } catch (...) {
-      return {ErrorCode::internal_error, {}};
+      return {code, {}};
     }
   }
   friend class ContextConfigBuilder;
+  friend class Schema;
+  friend class Expression;
+  friend class PlanNode;
+  friend class Plan;
   friend class Context;
+  friend class ObjectStoreConfigBuilder;
+  friend class ObjectStoreRegistry;
 };
 
 }  // namespace sirius
