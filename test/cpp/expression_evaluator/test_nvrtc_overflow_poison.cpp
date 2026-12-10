@@ -51,6 +51,8 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/stream_compaction.hpp>
 
+#include <cuda/stream>
+
 // standard library
 #include <algorithm>
 #include <array>
