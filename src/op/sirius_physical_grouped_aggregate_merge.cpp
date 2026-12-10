@@ -21,6 +21,7 @@
 #include "op/aggregate/average.hpp"
 #include "op/aggregate/stddev.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
+#include "op/sirius_physical_partition.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "telemetry/nvtx.hpp"
@@ -268,15 +269,23 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     });
   };
 
+  // One batch holds one aggregate's partials, whose keys are distinct: nothing to merge. Not so
+  // behind a PARTITION that hashed several input batches into one output, where the partials of
+  // each input meet in one batch.
+  auto const* partition =
+    children.empty() ? nullptr : dynamic_cast<sirius_physical_partition const*>(children[0].get());
+  bool const distinct_keys =
+    input_batches.size() == 1 && !(partition != nullptr && partition->groups_input_batches());
+
   // Fast path: single batch with no post-processing needed
-  if (input_batches.size() == 1 && partials_are_output() &&
+  if (distinct_keys && partials_are_output() &&
       !has_int64_hugeint(get_cudf_table_view(input_batches[0]))) {
     return std::make_unique<pipelineable_operator_data>(input.get_data_batches());
   }
 
-  // Merge multiple batches, or use single batch directly if only one
+  // Merge the batches, or use a single batch of distinct keys directly
   std::shared_ptr<::cucascade::data_batch> merged;
-  if (input_batches.size() == 1) {
+  if (distinct_keys) {
     const auto clone_batch_id = sirius::get_next_batch_id();
     merged                    = input_batches[0].clone(
       clone_batch_id,

@@ -36,6 +36,7 @@
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "utils/test_physical_operator.hpp"
 
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
@@ -535,6 +536,23 @@ TEST_CASE("an unordered gather delivers every row to its target", "[exchange][op
   std::sort(got.begin(), got.end());
   CHECK(got == all_keys(2, 3));
   CHECK(drain(*sources[0]).empty());
+}
+
+TEST_CASE("an exchange sink sends a partial aggregate's output while its producer still runs",
+          "[exchange][operators]")
+{
+  using sirius::op::MemoryBarrierType;
+  using sirius::op::SiriusPhysicalOperatorType;
+  workers c(1);
+  sirius_physical_exchange_sink sink(
+    key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::broadcast});
+  sirius::op::test_physical_operator partial{
+    SiriusPhysicalOperatorType::HASH_GROUP_BY, key_value_types(), 0};
+  sirius::op::test_physical_operator projection{
+    SiriusPhysicalOperatorType::PROJECTION, key_value_types(), 0};
+  // PARTIAL: tasks start on the batches that have arrived. FULL would hold all of them first.
+  CHECK(sink.input_barrier_for(partial) == MemoryBarrierType::PARTIAL);
+  CHECK(sink.input_barrier_for(projection) == MemoryBarrierType::FULL);
 }
 
 TEST_CASE("an exchange source hints READY with data, waits while open, ends when done",
