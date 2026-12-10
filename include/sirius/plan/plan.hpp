@@ -1276,6 +1276,13 @@ class Plan {
     return Plan(result);
   }
 
+  /// Borrow the C handle this object owns, valid while it lives, for code that takes a
+  /// plan through the C ABI.
+  /// @code{.cpp}
+  /// const sirius_plan* handle = plan->c_plan();
+  /// @endcode
+  [[nodiscard]] const sirius_plan* c_plan() const noexcept { return handle_; }
+
   /// Share ownership of the root operator.
   /// @code{.cpp}
   /// auto root = plan->root();

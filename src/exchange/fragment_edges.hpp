@@ -60,10 +60,11 @@ void validate_fragment_edges(exec::fragment_spec const& spec);
 [[nodiscard]] duckdb::unique_ptr<op::sirius_physical_operator> make_fragment_sink(
   exec::fragment_spec const& spec, duckdb::unique_ptr<op::sirius_physical_operator> subtree);
 
-/// A fragment with an exchange output has run: waits (up to a minute) until the exchange holds
-/// none of the batches the query sent, as a distributed query's retirement does before its window
-/// closes. Nothing to do for another fragment.
-void settle_fragment_sends(exec::fragment_spec const& spec);
+/// A fragment with an exchange output has run, or one whose body holds exchange sinks of its own
+/// (@p sinks_in_body, the plans of one process as one fragment): waits (up to a minute) until the
+/// exchange holds none of the batches the query sent, as a distributed query's retirement does
+/// before its window closes. Nothing to do for another fragment.
+void settle_fragment_sends(exec::fragment_spec const& spec, bool sinks_in_body = false);
 
 /// @p spec's fragment failed with @p error: fails the query of its exchange edges on every worker,
 /// so no fragment of it waits for this one. Nothing to do for a fragment without edges.

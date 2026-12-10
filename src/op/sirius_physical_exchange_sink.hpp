@@ -131,6 +131,9 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   /// of the stream must look like.
   [[nodiscard]] std::unique_ptr<cudf::table> empty_like_input() const;
 
+  /// The stream this sink sends on.
+  [[nodiscard]] exchange::stream_id stream() const noexcept { return _stream; }
+
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const input_stats& stats) const override;
 
