@@ -272,7 +272,11 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
                                                     stream,
                                                     *space,
                                                     batch_telemetry(),
-                                                    _spec.hash_seed);
+                                                    _spec.hash_seed,
+                                                    /*preserve_input_order=*/false,
+                                                    _spec.normalize_key_casts
+                                                      ? partition_key_cast::normalize
+                                                      : partition_key_cast::restore_prepared);
     for (std::size_t r = 0; r < parts.size(); ++r) {
       slices[r] = std::move(parts[r]);
     }

@@ -621,6 +621,62 @@ TEST_CASE("an exchange source given a sender count ends after that many workers 
                   sirius::invalid_input_exception);
 }
 
+TEST_CASE("a hash exchange that normalizes its key casts routes a value alike from any key type",
+          "[exchange][operators]")
+{
+  workers c(3);
+  exchange_spec spec;
+  spec.key_columns         = {0};
+  spec.key_cast_types      = {cudf::data_type{cudf::type_id::FLOAT64}};
+  spec.normalize_key_casts = true;
+  spec.targets             = {1, 2};
+
+  // Each target's keys, sorted, once worker 0 has sent @p values as one batch on @p stream.
+  auto const routed = [&](stream_id stream,
+                          duckdb::LogicalType const& logical,
+                          cudf::data_type type,
+                          std::vector<std::int64_t> const& values) {
+    auto const types = sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{logical});
+    std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
+    for (auto const r : spec.targets) {
+      sources.push_back(sirius_physical_exchange_source::with_sender_count(
+        types, 0, c.all[r].service, stream, 1, false));
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(type, values));
+    sirius_physical_exchange_sink sink(types, 0, c.all[0].service, stream, spec);
+    sink_batch(sink, gpu_batch(std::make_unique<cudf::table>(std::move(columns))));
+    sink.finalize_operator();
+    std::vector<std::vector<std::int64_t>> keys;
+    for (auto const& source : sources) {
+      keys.push_back(flat(drain(*source)));
+      std::sort(keys.back().begin(), keys.back().end());
+    }
+    return keys;
+  };
+
+  // cuDF hashes a key's bytes: the amounts route alike as DECIMAL(15,2) and as BIGINT only because
+  // both are hashed as FLOAT64.
+  std::vector<std::int64_t> amounts(rows_per_batch);
+  std::iota(amounts.begin(), amounts.end(), 0);
+  auto cents = amounts;
+  for (auto& v : cents) {
+    v *= 100;
+  }
+  auto const as_decimal = routed(
+    17, duckdb::LogicalType::DECIMAL(15, 2), cudf::data_type{cudf::type_id::DECIMAL64, -2}, cents);
+  auto const as_bigint =
+    routed(18, duckdb::LogicalType::BIGINT, cudf::data_type{cudf::type_id::INT64}, amounts);
+  for (std::size_t part = 0; part < spec.targets.size(); ++part) {
+    auto whole = as_decimal[part];
+    for (auto& v : whole) {
+      v /= 100;
+    }
+    CHECK(!whole.empty());
+    CHECK(whole == as_bigint[part]);
+  }
+}
+
 TEST_CASE("an exchange source hints READY with data, waits while open, ends when done",
           "[exchange][operators]")
 {

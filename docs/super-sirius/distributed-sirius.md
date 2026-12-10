@@ -236,7 +236,7 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 
 | Mode | Routes | Notes |
 |---|---|---|
-| `hash` | by a hash of the key columns | PARTITION's key casts; its own seed, so PARTITION's split of each worker's share stays even. With `null_keys_to_every_worker`, a row with a NULL in a key column goes to every worker |
+| `hash` | by a hash of the key columns | PARTITION's key casts, or with `normalize_key_casts` the hash types every sender of the exchange shares; its own seed, so PARTITION's split of each worker's share stays even. With `null_keys_to_every_worker`, a row with a NULL in a key column goes to every worker |
 | `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
 | `broadcast` | every row to every worker | |
 | `gather` | every row to one worker | With `ordered`, each batch travels under the position of the task output it came from |
