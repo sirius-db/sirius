@@ -197,9 +197,10 @@ allow list that includes an RDMA transport and excludes TCP also selects direct 
 profiles and deny lists use host-staged lanes outside the NVLink fabric. A lane uses the
 UCX transports available to it, which can include RDMA of the host copy.
 
-Before starting the exchange, Sirius tests a small GPU write to each direct RDMA peer.
-An error or timeout stops startup. Use `UCX_PROTO_INFO=y` or adapter counters to verify
-the protocol used by workload transfers.
+Before starting the exchange, Sirius warms up each direct remote NIXL route with a small
+GPU write, then times a full frame and logs GB/s for that peer. This also runs with
+`sirius_exchange_host_staging = 'never'`. An error or timeout stops startup. Use
+`UCX_PROTO_INFO=y` or adapter counters to verify the protocol used by workload transfers.
 
 On two GB200 nodes with four workers each and the NVLink fabric disabled, direct RDMA moved
 64.8 GB/s per worker and host-staged lanes moved 33.0 GB/s per worker in the all-to-all test.
