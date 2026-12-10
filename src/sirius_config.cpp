@@ -558,6 +558,13 @@ try {
   uring.slices_per_pass    = sm.uring.slices_per_pass.get();
   uring.range_batch_slices = sm.uring.range_batch_slices.get();
 
+  auto& gds                   = sm_cfg.gds;
+  gds.num_threads             = sm.gds.num_threads.get();
+  gds.task_size               = sm.gds.task_size.get().count();
+  gds.require                 = sm.gds.require.get();
+  gds.read_timeout            = sm.gds.read_timeout.get();
+  gds.slow_read_ms_per_mib    = sm.gds.slow_read_ms_per_mib.get();
+  gds.max_gb_per_s            = sm.gds.max_gb_per_s.get();
   auto const& f               = sm.cufile;
   auto& cufile                = sm_cfg.cufile;
   cufile.lanes                = f.lanes.get();

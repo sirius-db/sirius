@@ -108,6 +108,8 @@ set(SIRIUS_LINK_LIBRARIES
     OpenSSL::Crypto
     absl::any_invocable
     ${SIRIUS_PLAN_BUILDER_LIBRARIES}
+    # kvikIO: the GPUDirect Storage scan backend (src/io/gds).
+    kvikio::kvikio
     # NVML: the NIXL fabric checks peer access between GPUs other processes own.
     CUDA::nvml)
 if(SIRIUS_ENABLE_MELD_UNITS)

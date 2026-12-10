@@ -215,3 +215,6 @@ if(VCPKG_BUILD)
 endif()
 
 add_subdirectory(rust)
+
+# The GPUDirect Storage scan backend (src/io/gds) reads with kvikio::FileHandle.
+find_package(kvikio REQUIRED CONFIG)

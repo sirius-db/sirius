@@ -20,6 +20,7 @@
 #include "creator/config.hpp"
 #include "exec/config.hpp"
 #include "exec/thread_defaults.hpp"
+#include "io/gds/gds_config.hpp"
 #include "scan_manager/preparation_options.hpp"
 
 #include <cucascade/io/config.hpp>
@@ -134,6 +135,9 @@ enum class cufile_bulk_read_mode {
 enum class io_backend {
   /// cuCascade's native IO stack: uring for local paths, REST for @c s3:// URLs.
   native,
+  /// GPUDirect Storage: local files read into GPU memory with cuFile
+  /// (@c sirius::io::gds::gds_ioctx).
+  gds,
   /// cuFile for local files, REST for @c s3:// URLs.
   cufile,
 };
@@ -145,6 +149,7 @@ inline bool string_to_enum(std::string_view sv, io_backend& out)
   static const std::unordered_map<std::string_view, io_backend> map = {
     {"native", io_backend::native},
     {"sirius", io_backend::native},  // deprecated alias
+    {"gds", io_backend::gds},
     {"cufile", io_backend::cufile},
   };
   auto it = map.find(sv);
@@ -160,6 +165,7 @@ inline bool enum_to_string(io_backend b, std::string& s)
 {
   switch (b) {
     case io_backend::native: s = "native"; return true;
+    case io_backend::gds: s = "gds"; return true;
     case io_backend::cufile: s = "cufile"; return true;
   }
   return false;
@@ -334,6 +340,8 @@ struct scan_manager_config {
   /// @c min_segment_bytes / @c max_segment_bytes.
   cucascade::io::rest::config rest{};
 
+  /// GPUDirect Storage backend settings (backend=gds).
+  sirius::io::gds::gds_config gds{};
   /// Local cuFile read tunables. cuFile cannot use fs_cache, so cache-driven
   /// readahead is disabled independently of cache.mode for these reads.
   cucascade::io::cufile::config cufile{};
@@ -373,6 +381,10 @@ struct scan_manager_config {
     cucascade::io::io_config out{};
     switch (backend) {
       case io_backend::native: out.backend = cucascade::io::io_backend::native; break;
+      // cuCascade has no backend of its own for gds. Its registry stays native, so
+      // local paths resolve to the uring type, which gds_ioctx reports, and s3://
+      // paths to REST.
+      case io_backend::gds: out.backend = cucascade::io::io_backend::native; break;
       case io_backend::cufile: out.backend = cucascade::io::io_backend::cufile; break;
     }
     out.uring_n_reactors = uring_n_reactors;
