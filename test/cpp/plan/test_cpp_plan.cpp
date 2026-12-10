@@ -347,7 +347,8 @@ TEST_CASE("A C++ sort and a top-N over a file scan keep the schema and state the
   using namespace sirius;
   Field fields[] = {{"id", DataType::int64, true}, {"price", DataType::float64, false}};
   auto scan = PlanNode::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
-  SortKey order[] = {{1, true}, {0, false, true}};
+  SortKey order[] = {{1, SortDirection::descending},
+                     {0, SortDirection::ascending, NullOrder::first}};
   auto sorted     = scan.sort(order).value();
   CHECK(sorted.kind() == PlanNodeKind::sort);
   CHECK(sorted.input().value().kind() == PlanNodeKind::parquet_scan);
@@ -367,7 +368,7 @@ TEST_CASE("A C++ sort and a top-N over a file scan keep the schema and state the
     CHECK(node.error().code == ErrorCode::invalid_argument);
     CHECK(node.error().message == message);
   };
-  SortKey twice[]   = {{0}, {0, true}};
+  SortKey twice[]   = {{0}, {0, SortDirection::descending}};
   SortKey outside[] = {{2}};
   refused(scan.sort({}), "Expected at least one sort key");
   refused(scan.sort(twice), "Duplicate sort key column");

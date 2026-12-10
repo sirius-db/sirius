@@ -1729,7 +1729,8 @@ TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",
 {
   auto fields                  = schema();
   auto leaf                    = scan(fields.get());
-  const sirius_sort_key keys[] = {{1, 1, 1}, {0, 0, 0}};
+  const sirius_sort_key keys[] = {{1, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_FIRST},
+                                  {0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
   sirius_plan_node* out        = nullptr;
   REQUIRE(sirius_plan_sort(leaf.get(), keys, 2, &out, nullptr) == SIRIUS_SUCCESS);
   node_handle sorted(out, sirius_plan_node_release);
@@ -1760,18 +1761,17 @@ TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",
     sirius_error_destroy(error);
     return message;
   };
-  const sirius_sort_key twice[]     = {{0, 0, 0}, {0, 1, 0}};
-  const sirius_sort_key outside[]   = {{2, 0, 0}};
-  const sirius_sort_key direction[] = {{0, 2, 0}};
-  const sirius_sort_key placement[] = {{0, 0, 2}};
+  const sirius_sort_key twice[]     = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST},
+                                       {0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_LAST}};
+  const sirius_sort_key outside[]   = {{2, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
+  const sirius_sort_key direction[] = {{0, 2, SIRIUS_NULLS_LAST}};
+  const sirius_sort_key placement[] = {{0, SIRIUS_SORT_ASCENDING, 2}};
   CHECK(refusal(leaf.get(), keys, 0) == "Expected at least one sort key");
   CHECK(refusal(leaf.get(), nullptr, 2) == "Expected at least one sort key");
   CHECK(refusal(leaf.get(), twice, 2) == "Duplicate sort key column");
   CHECK(refusal(leaf.get(), outside, 1) == "Sort key column is out of range");
-  CHECK(refusal(leaf.get(), direction, 1) ==
-        "Sort key direction and NULL placement must be 0 or 1");
-  CHECK(refusal(leaf.get(), placement, 1) ==
-        "Sort key direction and NULL placement must be 0 or 1");
+  CHECK(refusal(leaf.get(), direction, 1) == "Unknown sort direction");
+  CHECK(refusal(leaf.get(), placement, 1) == "Unknown NULL order");
   CHECK(refusal(nullptr, keys, 2) == "Sort input is NULL");
   CHECK(sirius_plan_sort(leaf.get(), keys, 2, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
@@ -1781,7 +1781,8 @@ TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
 {
   auto fields                  = schema();
   auto leaf                    = scan(fields.get());
-  const sirius_sort_key keys[] = {{0, 1, 0}, {1, 0, 1}};
+  const sirius_sort_key keys[] = {{0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_LAST},
+                                  {1, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_FIRST}};
   sirius_plan_node* out        = nullptr;
   REQUIRE(sirius_plan_top_n(leaf.get(), 100, keys, 2, &out, nullptr) == SIRIUS_SUCCESS);
   node_handle first(out, sirius_plan_node_release);
@@ -1793,11 +1794,12 @@ TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
         "└─ ParquetScan(path=\"missing.parquet\")\n"
         "Output: \"id\": Int64?, \"active\": Boolean\n");
 
-  // No row to keep, no key, a key twice, a key outside the schema, a direction that is not 0
-  // or 1, and no input.
-  const sirius_sort_key twice[]   = {{0, 0, 0}, {0, 1, 0}};
-  const sirius_sort_key outside[] = {{2, 0, 0}};
-  const sirius_sort_key unknown[] = {{0, 2, 0}};
+  // No row to keep, no key, a key twice, a key outside the schema, an unknown direction, and
+  // no input.
+  const sirius_sort_key twice[]   = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST},
+                                     {0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_LAST}};
+  const sirius_sort_key outside[] = {{2, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
+  const sirius_sort_key unknown[] = {{0, 2, SIRIUS_NULLS_LAST}};
   CHECK(sirius_plan_top_n(leaf.get(), 0, keys, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
   CHECK(out == nullptr);
   CHECK(sirius_plan_top_n(leaf.get(), 100, keys, 0, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);

@@ -201,13 +201,23 @@ const _: () = {
         "Offset of field: sirius_measure::name_size",
     ][::core::mem::offset_of!(sirius_measure, name_size) - 24usize];
 };
+/// Fixed-width selector of the direction of a sort key: least value first, or greatest.
+pub type sirius_sort_direction = u32;
+pub const SIRIUS_SORT_ASCENDING: _bindgen_ty_9 = 0;
+pub const SIRIUS_SORT_DESCENDING: _bindgen_ty_9 = 1;
+pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+/// Fixed-width selector of where the NULLs of a sort key go: after every value, or before.
+pub type sirius_null_order = u32;
+pub const SIRIUS_NULLS_LAST: _bindgen_ty_10 = 0;
+pub const SIRIUS_NULLS_FIRST: _bindgen_ty_10 = 1;
+pub type _bindgen_ty_10 = ::core::ffi::c_uint;
 /** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
- its NULLs go. descending and nulls_first are exactly 0 or 1.*/
+ its NULLs go.*/
 #[repr(C)]
 pub struct sirius_sort_key {
     pub column: usize,
-    pub descending: u32,
-    pub nulls_first: u32,
+    pub direction: sirius_sort_direction,
+    pub nulls: sirius_null_order,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -219,11 +229,11 @@ const _: () = {
         "Offset of field: sirius_sort_key::column",
     ][::core::mem::offset_of!(sirius_sort_key, column) - 0usize];
     [
-        "Offset of field: sirius_sort_key::descending",
-    ][::core::mem::offset_of!(sirius_sort_key, descending) - 8usize];
+        "Offset of field: sirius_sort_key::direction",
+    ][::core::mem::offset_of!(sirius_sort_key, direction) - 8usize];
     [
-        "Offset of field: sirius_sort_key::nulls_first",
-    ][::core::mem::offset_of!(sirius_sort_key, nulls_first) - 12usize];
+        "Offset of field: sirius_sort_key::nulls",
+    ][::core::mem::offset_of!(sirius_sort_key, nulls) - 12usize];
 };
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
@@ -704,7 +714,8 @@ unsafe extern "C" {
     /** Order the rows of the input by the keys, the first key most significant. The node keeps
  its input's schema. key_count is at least 1, and a column is a key at most once.
  ```c
- sirius_sort_key keys[] = {{0, 0, 0}, {1, 0, 0}};
+ sirius_sort_key keys[] = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST},
+                           {1, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_FIRST}};
  sirius_plan_node *sorted = NULL;
  sirius_status status = sirius_plan_sort(merged, keys, 2, &sorted, NULL);
  ```*/
@@ -719,7 +730,8 @@ unsafe extern "C" {
  significant. The node keeps its input's schema. key_count and limit are at least 1, and a
  column is a key at most once.
  ```c
- sirius_sort_key keys[] = {{0, 1, 0}, {1, 0, 0}};
+ sirius_sort_key keys[] = {{0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_LAST},
+                           {1, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
  sirius_plan_node *first = NULL;
  sirius_status status = sirius_plan_top_n(merged, 100, keys, 2, &first, NULL);
  ```*/

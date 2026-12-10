@@ -76,15 +76,31 @@ struct Measure {
   std::size_t column{};                                       ///< Zero-based input column.
   std::string name;                                           ///< Output column name.
 };
+/// Direction of a SortKey. Values may be copied between threads.
+/// @code{.cpp}
+/// auto direction = sirius::SortDirection::descending;
+/// @endcode
+enum class SortDirection : sirius_sort_direction {
+  ascending  = SIRIUS_SORT_ASCENDING,  ///< Least value first.
+  descending = SIRIUS_SORT_DESCENDING  ///< Greatest value first.
+};
+/// Where the NULLs of a SortKey go. Values may be copied between threads.
+/// @code{.cpp}
+/// auto nulls = sirius::NullOrder::first;
+/// @endcode
+enum class NullOrder : sirius_null_order {
+  last  = SIRIUS_NULLS_LAST,  ///< NULLs after every value.
+  first = SIRIUS_NULLS_FIRST  ///< NULLs before every value.
+};
 /// One key of PlanNode::sort() or PlanNode::top_n(): an input column, its direction, and where
 /// its NULLs go.
 /// @code{.cpp}
-/// sirius::SortKey key{0};
+/// sirius::SortKey key{0, sirius::SortDirection::descending};
 /// @endcode
 struct SortKey {
-  std::size_t column{};     ///< Zero-based input column.
-  bool descending{false};   ///< Largest first.
-  bool nulls_first{false};  ///< NULLs before every value.
+  std::size_t column{};                               ///< Zero-based input column.
+  SortDirection direction{SortDirection::ascending};  ///< Least or greatest value first.
+  NullOrder nulls{NullOrder::last};                   ///< NULLs after or before every value.
 };
 
 struct CaseBranch;
@@ -706,7 +722,9 @@ class PlanNode {
       std::vector<sirius_sort_key> descriptors;
       descriptors.reserve(keys.size());
       for (const auto& key : keys)
-        descriptors.push_back({key.column, key.descending, key.nulls_first});
+        descriptors.push_back({key.column,
+                               static_cast<sirius_sort_direction>(key.direction),
+                               static_cast<sirius_null_order>(key.nulls)});
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
       const auto status =
@@ -724,7 +742,7 @@ class PlanNode {
   /// significant. The result keeps this node's schema. No key, a key column out of range, a
   /// repeated key column or a limit of 0 returns ErrorCode::invalid_argument.
   /// @code{.cpp}
-  /// sirius::SortKey keys[] = {{0, true}, {1}};
+  /// sirius::SortKey keys[] = {{0, sirius::SortDirection::descending}, {1}};
   /// auto first = merged->top_n(100, keys);
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> top_n(std::uint64_t limit,
@@ -734,7 +752,9 @@ class PlanNode {
       std::vector<sirius_sort_key> descriptors;
       descriptors.reserve(keys.size());
       for (const auto& key : keys)
-        descriptors.push_back({key.column, key.descending, key.nulls_first});
+        descriptors.push_back({key.column,
+                               static_cast<sirius_sort_direction>(key.direction),
+                               static_cast<sirius_null_order>(key.nulls)});
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
       const auto status        = sirius_plan_top_n(

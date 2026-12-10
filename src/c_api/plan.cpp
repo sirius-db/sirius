@@ -349,9 +349,14 @@ std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
   for (size_t i = 0; i < key_count; ++i) {
     require(keys[i].column < input.schema->fields.size(), "Sort key column is out of range");
     require(columns.insert(keys[i].column).second, "Duplicate sort key column");
-    require(keys[i].descending <= 1 && keys[i].nulls_first <= 1,
-            "Sort key direction and NULL placement must be 0 or 1");
-    result.push_back({keys[i].column, keys[i].descending != 0, keys[i].nulls_first != 0});
+    require(
+      keys[i].direction == SIRIUS_SORT_ASCENDING || keys[i].direction == SIRIUS_SORT_DESCENDING,
+      "Unknown sort direction");
+    require(keys[i].nulls == SIRIUS_NULLS_LAST || keys[i].nulls == SIRIUS_NULLS_FIRST,
+            "Unknown NULL order");
+    result.push_back({keys[i].column,
+                      keys[i].direction == SIRIUS_SORT_DESCENDING,
+                      keys[i].nulls == SIRIUS_NULLS_FIRST});
   }
   return result;
 }

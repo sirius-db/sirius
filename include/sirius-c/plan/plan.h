@@ -444,17 +444,24 @@ SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                                                   size_t measure_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of the direction of a sort key: least value first, or greatest. */
+typedef uint32_t sirius_sort_direction;
+enum { SIRIUS_SORT_ASCENDING = 0, SIRIUS_SORT_DESCENDING = 1 };
+/** Fixed-width selector of where the NULLs of a sort key go: after every value, or before. */
+typedef uint32_t sirius_null_order;
+enum { SIRIUS_NULLS_LAST = 0, SIRIUS_NULLS_FIRST = 1 };
 /** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
- * its NULLs go. descending and nulls_first are exactly 0 or 1. */
+ * its NULLs go. */
 typedef struct sirius_sort_key {
   size_t column;
-  uint32_t descending;
-  uint32_t nulls_first;
+  sirius_sort_direction direction;
+  sirius_null_order nulls;
 } sirius_sort_key;
 /** Order the rows of the input by the keys, the first key most significant. The node keeps
  * its input's schema. key_count is at least 1, and a column is a key at most once.
  * @code{.c}
- * sirius_sort_key keys[] = {{0, 0, 0}, {1, 0, 0}};
+ * sirius_sort_key keys[] = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST},
+ *                           {1, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_FIRST}};
  * sirius_plan_node *sorted = NULL;
  * sirius_status status = sirius_plan_sort(merged, keys, 2, &sorted, NULL);
  * @endcode
@@ -468,7 +475,8 @@ SIRIUS_EXPORT sirius_status sirius_plan_sort(const sirius_plan_node* input,
  * significant. The node keeps its input's schema. key_count and limit are at least 1, and a
  * column is a key at most once.
  * @code{.c}
- * sirius_sort_key keys[] = {{0, 1, 0}, {1, 0, 0}};
+ * sirius_sort_key keys[] = {{0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_LAST},
+ *                           {1, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
  * sirius_plan_node *first = NULL;
  * sirius_status status = sirius_plan_top_n(merged, 100, keys, 2, &first, NULL);
  * @endcode
