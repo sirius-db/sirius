@@ -55,6 +55,7 @@ fn root_plan(read: ReadRel) -> Vec<u8> {
                 }),
                 names: column_names(),
             })),
+            ..Default::default()
         }],
         ..Default::default()
     }
@@ -369,6 +370,29 @@ fn fragment_moves_to_another_thread() {
     .join()
     .expect("fragment thread");
     assert_eq!(moved_rows, expected);
+}
+
+#[test]
+fn fragment_drops_its_engine_on_another_thread() {
+    let _guard = gpu_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, expected) = parquet_fixture(dir.path(), "t.parquet", 0..3);
+    let ctx = SiriusContext::new().expect("bring up sirius context");
+    let mut fragment = built_scan_into_stream(&ctx, &plan, 1);
+    drop(ctx);
+
+    let count = std::thread::spawn(move || {
+        fragment.run().expect("run");
+        let count = fragment.output_row_count(1).expect("output_row_count");
+        drop(fragment);
+        count
+    })
+    .join()
+    .expect("fragment thread");
+    assert_eq!(count, expected.len() as u64);
+
+    let next = SiriusContext::new().expect("a new context after the fragment thread exits");
+    assert_eq!(run_result_fragment(&next, &plan), expected);
 }
 
 /// A fragment keeps its engine alive after the context is dropped, and the engine goes away

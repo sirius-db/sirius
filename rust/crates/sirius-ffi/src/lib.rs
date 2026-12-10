@@ -427,6 +427,7 @@ impl Drop for Fragment {
 
 /// Error of an execution through [`SiriusContext`] or [`Fragment`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SiriusError {
     /// A C++ exception reported by the engine.
     Engine(Exception),
