@@ -162,8 +162,9 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
    * The table handles one key column and aggregates that decompose into COUNT, SUM, MIN and MAX;
    * every other aggregate keeps the cuDF path and this returns false. Call it at plan time,
    * before any task runs, and bind the returned state's end-of-input flush to this operator's
-   * consumer (`sirius_physical_partition::set_pending_state_source`): the rows a table still
-   * holds when the input ends are published by the consumer's tasks, not by this operator's.
+   * consumer (`sirius_physical_partition::set_pending_state_source`; in a distributed plan the
+   * EXCHANGE_SINK placed between the two takes it): the rows a table still holds when the input
+   * ends are published by the consumer's tasks, not by this operator's.
    *
    * @param options Memory share and flush sizing
    * @param why_not If not null, receives the reason for a false return
