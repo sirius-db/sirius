@@ -288,6 +288,11 @@ run_outcome worker_calls::send(std::vector<worker>& workers,
     shared->each[i].statements = statements[i];
   }
   threads.reserve(workers.size());
+  {
+    // A cancel that came between the statement's sends: no call of this one starts.
+    std::lock_guard lock{running_mutex_};
+    if (cancelled_) { shared->cancel = true; }
+  }
   try {
     for (std::size_t i = 0; i < workers.size(); ++i) {
       threads.emplace_back([shared, i] { shared->run(i); });

@@ -1021,11 +1021,57 @@ SELECT phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE
 ----
 cancelled	cancelled	1	true
 
+# It also counts while the workers are given the description: here each worker takes 2.5 s to
+# take it, and the read is not sent.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''a quick plan'') AS description';
+
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'SELECT {query}, {description} FROM (SELECT sleep_ms(2500) AS slept) WHERE slept IS NULL';
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT s + 950 FROM seven');
+----
+timed out after 1 s; the statement was not sent to the workers
+
+query TTII
+SELECT phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 950 FROM seven';
+----
+cancelled	cancelled	1	false
+
+# The calls that got no answer in time end on their own.
+statement ok
+SELECT sleep_ms(3000);
+
 statement ok
 SET sirius_gateway_statement_timeout = 3600;
 
 statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'INSERT INTO plans VALUES ({query}, {description})';
+
+statement ok
 SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''plan by '' || (SELECT port FROM quack_server_list()) || '' for query '' || getvariable(''sirius_query_id'') || '' of '' || {sql}) AS description';
+
+# A worker keeps a description for a query's number. Without a setting that carries the number to
+# the workers no plan is shared, and worker 0 is not asked for one.
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = '';
+
+query I
+FROM sirius_gateway_run('SELECT s + 960 FROM seven');
+----
+967
+
+query II
+SELECT attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 960 FROM seven';
+----
+1	false
+
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
 
 # A description that one worker does not take, here worker 1, is one that no worker may follow:
 # the read takes a new number, for which no worker has a description, and runs as without one.

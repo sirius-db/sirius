@@ -116,6 +116,7 @@ FROM sirius_gateway_test_worker_setup('10.0.0.1:27000,10.0.0.2:27001', 1);
 8	SET sirius_exchange_peers = '10.0.0.1:27000,10.0.0.2:27001'
 9	SET sirius_exchange_worker = 1
 10	SET threads = 2
+11	SET gpu_execution = true
 
 statement ok
 RESET GLOBAL sirius_gateway_worker_init;

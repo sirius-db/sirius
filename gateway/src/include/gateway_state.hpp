@@ -91,6 +91,8 @@ struct control_session {
   std::condition_variable returned;
   bool calling = false;
   bool silent  = false;
+  /// Counts the calls that took the session: a call that got no answer marks only itself silent.
+  uint64_t calls = 0;
   /// The running call's alone.
   std::shared_ptr<duckdb::Connection> connection;
 };

@@ -362,6 +362,9 @@ std::vector<std::string> worker_setup_sql(start_options const& options,
     sql.push_back("SET sirius_exchange_worker = " + std::to_string(index));
   }
   if (!options.worker_init.empty()) { sql.push_back(options.worker_init); }
+  // The gateway turns GPU execution off and on again around a describe and a catalog read, so
+  // the setting is its own: on, whatever the init statement left.
+  if (!options.sirius_extension.empty()) { sql.push_back("SET gpu_execution = true"); }
   return sql;
 }
 
@@ -591,6 +594,8 @@ void gateway_state::start(ClientContext& context, start_options options, bool re
     std::lock_guard lock{state_mutex_};
     auto_start_ = false;
     if (replay_saved) {
+      // The catalog copy starts from the init statement: another one is another log.
+      if (options.worker_init != options_.worker_init) { ++log_generation_; }
       options_             = options;
       saved_log_discarded_ = false;  // an earlier fresh start that failed left the file there
     }
@@ -625,7 +630,11 @@ void gateway_state::restart(ClientContext& context)
     // No start yet (registered workers, before the first statement): take the settings, as
     // auto_start_locked does. read_settings always sets log_dir.
     std::lock_guard lock{state_mutex_};
-    if (options_.log_dir.empty()) { read_settings(context, options_); }
+    if (options_.log_dir.empty()) {
+      auto const init = options_.worker_init;
+      read_settings(context, options_);
+      if (options_.worker_init != init) { ++log_generation_; }
+    }
   }
   recover_locked(context);
 }
@@ -796,7 +805,10 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     std::lock_guard lock{state_mutex_};
     state_ = cluster_state::starting;
     reason_.clear();
+    // With the generation: a bind between the two would start the copy from the old init
+    // statement under the new generation, and would not be made again.
     if (discard_log || options.worker_init != options_.worker_init) { ++log_generation_; }
+    options_ = options;
     health_.clear();
     lost_.clear();
     if (discard_log) {
@@ -809,7 +821,6 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     {
       std::lock_guard lock{state_mutex_};
       workers_ = std::move(plan.workers);
-      options_ = options;
       for (auto& r : workers_) {
         if (!r.registered) { spawn_worker(options_, plan.token, r); }
       }
@@ -1420,12 +1431,22 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
     duckdb::StringUtil::Replace(q.settings.use_plan_sql, "{query}", std::to_string(q.number)),
     "{description}",
     "from_hex('" + hex + "')");
+  // The statement's timeout counts for these calls too.
+  auto const timeout = std::chrono::seconds(q.settings.timeout_s);
+  auto patience      = std::chrono::milliseconds{10s};
+  if (q.settings.timeout_s != 0) {
+    // Rounded up: a call that got no answer in that time ends at or after the timeout.
+    patience = std::clamp(
+      std::chrono::ceil<std::chrono::milliseconds>(timeout - (steady_clock::now() - q.started)),
+      std::chrono::milliseconds{1},
+      patience);
+  }
   // Each call's answer is why the worker did not take the description; empty if it did.
   std::vector<std::future<std::string>> calls;
   for (uint32_t i = 0; i < workers_.size(); ++i) {
-    calls.push_back(std::async(std::launch::async, [this, i, &sql] {
+    calls.push_back(std::async(std::launch::async, [this, i, &sql, patience] {
       std::string why;
-      auto const answer = control_call(i, sql, 10s, why);
+      auto const answer = control_call(i, sql, patience, why);
       return answer && answer->HasError() ? answer->GetError() : why;
     }));
   }
@@ -1440,6 +1461,16 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
                    static_cast<unsigned long long>(q.number),
                    why.c_str());
     }
+  }
+  // The client left, or the timeout passed, while the workers were given the description: the
+  // read is not sent.
+  if (watch.closed()) {
+    return {failure::cancelled, io("interrupted; the statement was not sent to the workers")};
+  }
+  if (q.settings.timeout_s != 0 && steady_clock::now() - q.started >= timeout) {
+    return {failure::cancelled,
+            io("timed out after " + std::to_string(q.settings.timeout_s) +
+               " s; the statement was not sent to the workers")};
   }
   std::lock_guard lock{state_mutex_};
   // The monitor lost a worker while the workers were given the description. Its cancel found no
@@ -1601,16 +1632,16 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   }
   q.settings        = run_settings_of(context);
   q.settings.on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(q.sql);
-  // A worker without Sirius has no sirius_worker_cancel.
+  // A worker without Sirius has no sirius_worker_cancel, and one that is not sent the query's
+  // number has no statement that the cancel could name.
+  bool const numbered = !options_.sirius_extension.empty() && !q.settings.number_setting.empty();
   if (q.settings.cancel_sql == "auto") {
-    q.settings.cancel_sql =
-      options_.sirius_extension.empty() ? "" : "CALL sirius_worker_cancel({query})";
+    q.settings.cancel_sql = numbered ? "CALL sirius_worker_cancel({query})" : "";
   }
-  // Nor has it a plan to describe.
+  // Nor has it a plan to describe, or a number to keep one for.
   if (q.settings.describe_sql == "auto") {
-    q.settings.describe_sql = options_.sirius_extension.empty()
-                                ? ""
-                                : "SELECT description FROM sirius_worker_describe({sql})";
+    q.settings.describe_sql =
+      numbered ? "SELECT description FROM sirius_worker_describe({sql})" : "";
   }
   ++q.attempts;
   struct on_workers {
@@ -1634,7 +1665,7 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   // others' decisions to compare them with its own.
   bool const shares = q.coordinated && !changes && is_select(q.sql) && !reads_only_catalog(q.sql) &&
                       workers_.size() > 1 && !q.settings.describe_sql.empty() &&
-                      !q.settings.use_plan_sql.empty();
+                      !q.settings.use_plan_sql.empty() && !q.settings.number_setting.empty();
   q.shared_plan = false;
   q.started     = steady_clock::now();
   run_outcome ran;
@@ -1685,6 +1716,7 @@ std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(
   }
   auto const deadline = steady_clock::now() + patience;
   auto const in_time  = "no answer within " + std::to_string(patience.count()) + " ms";
+  uint64_t mine       = 0;
   // The session's one call at a time. After a call that got no answer, none starts until that
   // one returns: a worker that stays silent keeps one thread, and its callers do not wait.
   {
@@ -1696,6 +1728,7 @@ std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(
       return nullptr;
     }
     session->calling = true;
+    mine             = ++session->calls;
   }
   auto const release = [session] {
     {
@@ -1740,9 +1773,14 @@ std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(
     why = answer->error;
     return std::move(answer->result);
   }
-  std::lock_guard lock{session->mutex};
-  session->silent = session->calling;
-  why             = in_time;
+  {
+    // The call may have returned since, and another may have the session: that one is not silent.
+    std::lock_guard lock{session->mutex};
+    if (session->calling && session->calls == mine) { session->silent = true; }
+  }
+  // The callers that wait for this call give up now.
+  session->returned.notify_all();
+  why = in_time;
   return nullptr;
 }
 
@@ -1887,8 +1925,14 @@ std::shared_ptr<worker_result> gateway_state::read_catalog(ClientContext& contex
     if (state_ != cluster_state::ready || workers_.empty() || replaying_) { return nullptr; }
     stops = stops_;
   }
+  // Within the statement's timeout, and no longer once the client left.
+  auto const timeout  = run_settings_of(context).timeout_s;
+  auto const patience = timeout != 0
+                          ? std::min<std::chrono::milliseconds>(10s, std::chrono::seconds(timeout))
+                          : std::chrono::milliseconds{10s};
   std::string why;
-  auto read = control_call(0, sql, 10s, why, &worker::reads);
+  auto read = control_call(0, sql, patience, why, &worker::reads);
+  if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
   // An error is left to the turn's way, which reports it as the workers give it.
   if (!read || read->HasError()) { return nullptr; }
   {
