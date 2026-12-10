@@ -1864,6 +1864,81 @@ TEST_CASE("sort sizing counts the planner once and rounds the worker share up",
   CHECK(mean_sort_input(estimates) == input_size{max, max});
 }
 
+TEST_CASE("five workers that share a query-wide planner estimate of ten ranges keep two each",
+          "[exchange][collectives]")
+{
+  // The regression of #2792. The plan estimates 1,000 rows over every worker. Each worker has
+  // read one batch of 100 rows when it sizes its ranges, its input has not ended, and a range
+  // holds one batch. One process alone keeps ten ranges. Five workers that each kept ten would
+  // cut their share of the rows into ranges a fifth of the size asked for.
+  worker_t const world          = 5;
+  constexpr int rows            = 100;
+  constexpr std::size_t planned = 1'000;
+  workers c(world);
+
+  std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> inputs(world);
+  for (worker_t r = 0; r < world; ++r) {
+    // Worker r reads keys r, r + 5, ...: together the workers hold 0 to 499 once each, so every
+    // worker receives 100 rows.
+    inputs[r].push_back(keys_batch(r, world, rows));
+  }
+  std::size_t batch_bytes = 0;
+  {
+    auto const read_only = inputs[0].front()->to_read_only();
+    batch_bytes          = read_only.get_data()->get_size_in_bytes();
+  }
+  REQUIRE(batch_bytes > 0);
+
+  std::vector<cucascade::shared_data_repository> repos(world);
+  std::vector<std::unique_ptr<sirius_physical_sort_sample>> samples;
+  for (worker_t r = 0; r < world; ++r) {
+    duckdb::vector<duckdb::BoundOrderByNode> orders;
+    orders.emplace_back(duckdb::OrderType::ASCENDING,
+                        duckdb::OrderByNullType::NULLS_FIRST,
+                        duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+                          duckdb::LogicalType::BIGINT, duckdb::idx_t{0}));
+    samples.push_back(
+      std::make_unique<sirius_physical_sort_sample>(key_types(),
+                                                    std::move(orders),
+                                                    planned,
+                                                    sirius::op::split_equal_keys::yes,
+                                                    /*sort_sample_bytes=*/batch_bytes,
+                                                    /*max_partition_bytes=*/batch_bytes));
+    samples[r]->set_cross_worker_boundaries(
+      std::make_shared<sirius::op::sample_all_gather_boundaries>(
+        c.all[r].service,
+        50,
+        *env().gpu,
+        std::vector<cudf::order>{cudf::order::ASCENDING},
+        std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+        [](auto, auto) {}));
+    // The input has not ended, so the batch read so far is scaled to the plan's rows.
+    sirius::test::sort_range::keep_key_rows(*samples[r], inputs[r], utils::default_stream());
+    repos[r].add_data_batch(inputs[r].front());
+    samples[r]->add_port("input",
+                         std::make_unique<sirius::op::sirius_physical_operator::port>(
+                           sirius::op::MemoryBarrierType::PIPELINE,
+                           &repos[r],
+                           std::make_shared<sirius::test::sort_range::mock_pipeline>(false),
+                           nullptr));
+  }
+  on_every_worker(world, [&](worker_t r) { make_boundaries(*samples[r]); });
+
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    auto const stats = samples[r]->get_range_sample_stats();
+    // Each worker's own sizing is the plan's: ten ranges of one batch.
+    CHECK(stats.est_source == "planner");
+    CHECK(stats.estimated_total_bytes == 10 * batch_bytes);
+    CHECK(stats.target_range_bytes == batch_bytes);
+    // It keeps two: its fifth of the plan's rows.
+    REQUIRE(samples[r]->get_num_partitions() == 2);
+    // Its range of the 500 sample rows is 100 r to 100 r + 99, cut in the middle.
+    CHECK(keys_of(samples[r]->get_partition_boundaries()) ==
+          std::vector<std::int64_t>{100 * std::int64_t{r} + 50});
+  }
+}
+
 TEST_CASE("an empty sort sender partitions its received half of a boundary key",
           "[exchange][collectives]")
 {
