@@ -4356,8 +4356,8 @@ TEST_CASE("list_transform only evaluates elements in the input slice",
   CHECK(copy_column_to_host<int32_t>(lists.parent().child(1)) == expected);
 }
 
-// TPC-DS q8 filters on a 400-entry string IN list. Lowered to a comparison chain, every entry is a
-// separate input of the cuDF JIT kernel, which cuDF releases before 26.12 failed to compile.
+// TPC-DS q8 filters on a 400-entry string IN list. Lowered to a comparison chain, every entry would
+// be a separate input of the cuDF JIT kernel.
 TEMPLATE_TEST_CASE("Long constant IN lists preserve membership semantics under every strategy",
                    "[expression_evaluator][in_list][constant_in][null_logic][large_in_list]",
                    int32_t,
@@ -4436,8 +4436,7 @@ TEMPLATE_TEST_CASE("Long constant IN lists preserve membership semantics under e
 }
 
 // Short IN lists stay fused into the enclosing AST, so an OR of many of them, or one long list
-// with a nonconstant entry, lowers to more inputs than cuDF releases before 26.12 compiled into
-// one JIT kernel.
+// with a nonconstant entry, lowers to more inputs than one JIT kernel should take.
 TEST_CASE("AST_JIT splits expressions with too many operators for one kernel",
           "[expression_evaluator][in_list][large_in_list]")
 {

@@ -1118,9 +1118,9 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
 TEST_CASE("Grouped aggregate carries columns beside an M2 state",
           "[operator][merge_grouped_agg][distinct]")
 {
-  // The keys interleave, and 24 rows give each key 8, so each group's sorted start index 0, 8 or
-  // 16 holds keys 0, 2 and 1 as input rows: a sorted index read as an input row gathers another
-  // group's row.
+  // The keys interleave, and 24 rows give each key 8, so if a key sort were reintroduced, each
+  // group's sorted start index 0, 8 or 16 would hold keys 0, 2 and 1 as input rows: a sorted
+  // index read as an input row would gather another group's row.
   auto* mem_space                                       = get_shared_mem_space();
   std::vector<int> const group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> const aggregates = {cudf::aggregation::Kind::M2};
