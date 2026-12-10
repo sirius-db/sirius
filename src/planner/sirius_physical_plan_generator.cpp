@@ -41,6 +41,7 @@
 #include "expression/ast/utils.hpp"
 #include "expression/function_id.hpp"
 #include "helper/type_conversions.hpp"
+#include "io/path_utils.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "log/logging.hpp"
 #include "memory/runtime_stream_pool.hpp"
@@ -156,28 +157,65 @@ std::vector<std::string> resolve_parquet_scan_file_paths(
   return {};
 }
 
+bool is_iceberg_row_lineage_column(duckdb::column_t id, duckdb::TableColumn const& column)
+{
+  // The extension gives `_row_id` the row-id column id and the other an id of its own.
+  return column.type == duckdb::LogicalType::BIGINT &&
+         column.name.GetIdentifierName() ==
+           (id == duckdb::COLUMN_IDENTIFIER_ROW_ID ? "_row_id" : "_last_updated_sequence_number");
+}
+
+op::scan::bound_row_lineage bound_file_row_lineage(duckdb::FunctionData const* bind_data)
+{
+  using lineage     = std::optional<op::scan::file_row_lineage>;
+  auto const* bound = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data);
+  if (bound == nullptr || !bound->file_list)
+    throw std::invalid_argument("the scan has no bound file list");
+  op::scan::bound_row_lineage by_path;
+  for (auto const& file : bound->file_list->GetAllFiles()) {
+    auto const fail = [&](char const* what) {
+      throw std::invalid_argument("data file '" + file.path + "' " + what);
+    };
+    // Absent or NULL reads as "not set"; anything but a non-negative integer proves nothing.
+    auto const number = [&](char const* key) -> std::optional<int64_t> {
+      auto const found = file.extended_info->options.find(key);
+      if (found == file.extended_info->options.end() || found->second.IsNull()) return std::nullopt;
+      auto const value = found->second.type().IsIntegral()
+                           ? found->second.DefaultTryCastAs(duckdb::LogicalType::BIGINT)
+                           : std::nullopt;
+      if (!value || value->GetValue<int64_t>() < 0)
+        fail("has a row-lineage property that is not a non-negative integer");
+      return value->GetValue<int64_t>();
+    };
+    if (!file.extended_info) fail("has no Iceberg file properties");
+    // 0 is the extension's mode for a committed file: a stored value, else an inherited one.
+    if (number("row_lineage_mode") != 0) fail("does not read committed row lineage");
+    lineage entry;
+    if (auto const first_row_id = number("first_row_id")) {
+      auto const sequence_number = number("sequence_number");
+      if (!sequence_number) fail("has a first row id and no data sequence number");
+      entry = op::scan::file_row_lineage{*first_row_id, *sequence_number};
+    }
+    if (auto const [seen, inserted] = by_path.emplace(file.path, entry);
+        !inserted && seen->second != entry)
+      fail("is listed with two row lineages");
+  }
+  return by_path;
+}
+
 namespace {
 std::atomic<uint64_t> next_standalone_plan_generation{1};
 
-std::string_view bare_path(std::string_view path)
-{
-  return path.starts_with("file://") ? path.substr(7) : path;
-}
-
+// @p selected_paths without a `file:` scheme: stripped by the caller once, which
+// names_data_file() would otherwise do for every descriptor and path.
 bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry const& descriptor,
-                                      std::vector<std::string> const& selected_paths)
+                                      std::vector<std::string> const& selected_paths,
+                                      std::unordered_set<std::string> const& exact_data_files)
 {
-  auto const target = bare_path(descriptor.referenced_data_file);
-  for (auto const& selected : selected_paths) {
-    auto const path = bare_path(selected);
-    if (target == path) return true;
-    auto const longer  = target.size() >= path.size() ? target : path;
-    auto const shorter = target.size() >= path.size() ? path : target;
-    if (!shorter.empty() && longer.ends_with(shorter) && longer.size() > shorter.size() &&
-        longer[longer.size() - shorter.size() - 1] == '/')
-      return true;
-  }
-  return false;
+  auto const target = sirius::io::strip_file_scheme(descriptor.referenced_data_file);
+  return std::ranges::any_of(selected_paths, [&](auto const& selected) {
+    return sirius::op::scan::names_data_file(target, selected, exact_data_files);
+  });
 }
 
 uint64_t reserve_standalone_plan_generation()
@@ -288,6 +326,12 @@ void populate_parquet_schema(sirius::op::scan::parquet_ingestible_table_info& ou
       kind = sirius::op::scan::scan_plan::parquet_virtual_column_kind::FILE_INDEX;
     } else if (column_id == duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
       kind = sirius::op::scan::scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
+    } else if (scan_op.function.GetName() == "iceberg_scan" &&
+               is_iceberg_row_lineage_column(column_id, column)) {
+      kind =
+        column_id == duckdb::COLUMN_IDENTIFIER_ROW_ID
+          ? sirius::op::scan::scan_plan::parquet_virtual_column_kind::ROW_ID
+          : sirius::op::scan::scan_plan::parquet_virtual_column_kind::LAST_UPDATED_SEQUENCE_NUMBER;
     }
     info->virtual_columns.push_back(sirius::op::scan::bound_virtual_column{
       column_id, column.name.GetIdentifierName(), sirius::from_duckdb(column.type), kind});
@@ -473,6 +517,23 @@ void widen_scan_for_equality_keys(sirius::op::scan::parquet_ingestible_table_inf
 
 namespace {
 
+//! Runs @p read, which reads a scan's position deletes. One whose data files cannot be decided
+//! declines the scan under its own reason.
+template <typename Read>
+auto reading_position_deletes(duckdb::SiriusContext& sirius_ctx,
+                              sirius::op::scan::scan_contract_id contract,
+                              Read const& read)
+{
+  using namespace sirius::op::scan;
+  try {
+    return read();
+  } catch (position_order_error const& error) {
+    sirius_ctx.record_semantic_decline(verdict_reason::iceberg_position_order);
+    throw scan_verdict_declined(std::string("iceberg_scan declines the GPU path: ") + error.what(),
+                                {{contract, verdict_reason::iceberg_position_order}});
+  }
+}
+
 //! Load a scan's delete payload. Equality-delete tables are built here, at plan time, once for
 //! each GPU the query can be admitted to: on its device, from its memory space, on one of its
 //! streams. A scan's batches land on any of those GPUs.
@@ -559,6 +620,31 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
   if (scan_op.prepared_iceberg_info) return std::move(scan_op.prepared_iceberg_info);
   auto info = std::make_unique<sirius::op::scan::iceberg_ingestible_table_info>();
   populate_parquet_table_info(*info, scan_op, op_params, context);
+  bool const reads_row_lineage =
+    std::any_of(info->column_ids.begin(), info->column_ids.end(), [&](auto const& id) {
+      return id.HasPrimaryIndex() &&
+             std::any_of(
+               info->virtual_columns.begin(), info->virtual_columns.end(), [&](auto const& v) {
+                 return v.column_id == id.GetPrimaryIndex() && v.kind &&
+                        sirius::op::scan::scan_plan::is_row_lineage(*v.kind);
+               });
+    });
+  if (reads_row_lineage) {
+    // The plan gate read the lineage of every bound file; this scan takes its own files'.
+    if (!scan_op.row_lineage) {
+      throw duckdb::InternalException(
+        "iceberg_scan reached lowering without the row lineage it reads");
+    }
+    auto const lineage = std::move(*scan_op.row_lineage);
+    scan_op.row_lineage.reset();
+    info->resolved_file_lineage.reserve(info->resolved_file_paths.size());
+    for (auto const& path : info->resolved_file_paths) {
+      auto const found = lineage.find(path);
+      if (found == lineage.end())
+        throw std::invalid_argument("data file '" + path + "' is not in the bound file list");
+      info->resolved_file_lineage.push_back(found->second);
+    }
+  }
   if (iceberg_table_schema_has_field_ids(scan_op.bind_data.get())) {
     auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(scan_op.bind_data.get());
     D_ASSERT(bind != nullptr);
@@ -634,8 +720,10 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
   if (info->field_mapping_requirements)
     info->files_without_partition_values =
       sirius::op::scan::iceberg_files_without_partition_values(context, inventory);
-  auto discovery =
-    sirius::op::scan::discover_from_manifests(context, info->table_path, std::move(inventory));
+  auto discovery = reading_position_deletes(*sirius_ctx, scan_op.contract_id, [&] {
+    return sirius::op::scan::discover_from_manifests(
+      context, info->table_path, std::move(inventory));
+  });
   // Deletion vectors and equality-delete files are opened by path after this. Install the
   // credential this statement resolves for them now, as for the data files. A caller that
   // takes the discovery prunes the vectors to the files it scans first and installs theirs
@@ -650,10 +738,13 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
       plan_s3_config(*info, file.file_path, context, *sirius_ctx);
     }
   }
-  if (supplied_discovery)
+  if (supplied_discovery) {
     *supplied_discovery = std::move(discovery);
-  else
-    info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *info, discovery);
+  } else {
+    info->delete_data = reading_position_deletes(*sirius_ctx, scan_op.contract_id, [&] {
+      return load_scan_delete_payload(context, *sirius_ctx, *info, discovery);
+    });
+  }
   auto const delete_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - delete_started)
                                 .count();
@@ -738,9 +829,15 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     // descriptors that belong to the final file list so unsupported sidecars cannot reject or
     // later get opened by an otherwise valid plan.
     auto& descriptors = c.discovery->deletion_vector_entries;
-    std::erase_if(descriptors, [&](auto const& dv) {
-      return !descriptor_targets_selected_file(dv, c.info->resolved_file_paths);
-    });
+    if (!descriptors.empty()) {
+      std::vector<std::string> selected;
+      selected.reserve(c.info->resolved_file_paths.size());
+      for (auto const& path : c.info->resolved_file_paths)
+        selected.push_back(sirius::io::strip_file_scheme(path));
+      std::erase_if(descriptors, [&](auto const& dv) {
+        return !descriptor_targets_selected_file(dv, selected, c.discovery->exact_data_files);
+      });
+    }
     uint64_t total = 0;
     for (auto const& dv : descriptors) {
       // Only the vectors that survived the pruning are opened, so only they get a credential.
@@ -927,7 +1024,9 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     if (!c.info->deferred) {
       duckdb::SiriusContext::InternalQueryGuard guard(context);
       auto started        = std::chrono::steady_clock::now();
-      c.info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
+      c.info->delete_data = reading_position_deletes(*sirius_ctx, c.scan->contract_id, [&] {
+        return load_scan_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
+      });
       auto us             = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - started)
                   .count();
@@ -2403,6 +2502,11 @@ bool merge_downstream_is_streaming_dead_end(const sirius::op::sirius_physical_op
 void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
   duckdb::ClientContext& context, sirius::op::sirius_physical_operator& op)
 {
+  mark_fusable_merge_pipelines(op, merge_fusion_enabled(context));
+}
+
+bool sirius_physical_plan_generator::merge_fusion_enabled(duckdb::ClientContext& context)
+{
   // Merge fusion is the engine-owned production policy. Unit tests can expose a guarded setting
   // to exercise the unfused reference path without making that implementation detail a user knob.
   duckdb::Value setting;
@@ -2410,7 +2514,7 @@ void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
   if (context.TryGetCurrentSetting("fuse_merge_pipelines", setting) && !setting.IsNull()) {
     fusion_enabled = setting.GetValue<bool>();
   }
-  mark_fusable_merge_pipelines(op, fusion_enabled);
+  return fusion_enabled;
 }
 
 void sirius_physical_plan_generator::mark_fusable_merge_pipelines(

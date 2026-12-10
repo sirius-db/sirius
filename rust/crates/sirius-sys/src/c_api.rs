@@ -87,11 +87,12 @@ pub use generated::{
     sirius_expression_column, sirius_expression_compare, sirius_expression_literal_boolean,
     sirius_expression_literal_int64, sirius_expression_nullable, sirius_expression_release,
     sirius_expression_retain, sirius_expression_type, sirius_field, sirius_plan_describe,
-    sirius_plan_filter, sirius_plan_from_root, sirius_plan_node_get_kind, sirius_plan_node_input,
-    sirius_plan_node_kind, sirius_plan_node_release, sirius_plan_node_retain,
-    sirius_plan_node_schema, sirius_plan_release, sirius_plan_retain, sirius_plan_root,
-    sirius_plan_scan_parquet, sirius_schema_create, sirius_schema_field, sirius_schema_field_count,
-    sirius_schema_release, sirius_schema_retain, sirius_status,
+    sirius_plan_filter, sirius_plan_from_root, sirius_plan_from_substrait,
+    sirius_plan_node_get_kind, sirius_plan_node_input, sirius_plan_node_kind,
+    sirius_plan_node_release, sirius_plan_node_retain, sirius_plan_node_schema,
+    sirius_plan_release, sirius_plan_retain, sirius_plan_root, sirius_plan_scan_parquet,
+    sirius_schema_create, sirius_schema_field, sirius_schema_field_count, sirius_schema_release,
+    sirius_schema_retain, sirius_status,
 };
 
 /// Return the linked library's C ABI revision.

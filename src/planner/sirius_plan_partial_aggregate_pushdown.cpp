@@ -16,7 +16,6 @@
 
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 
-#include "duckdb/common/enums/function_errors.hpp"
 #include "duckdb/common/enums/tuple_data_layout_enums.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -219,30 +218,6 @@ char const* combining_aggregate(std::string const& name)
   if (name == "min") { return "min"; }
   if (name == "max") { return "max"; }
   return nullptr;
-}
-
-/// Why the results of a SUM over @p argument are not added up, or null when they are. The sum of
-/// sums of integers of up to 64 bits, or of DECIMALs of up to 18 digits, is the same total in the
-/// same type, and the GPU never refuses it. It can refuse a 128-bit sum, and below the join one
-/// huge value on a key that matches nothing would then send to the CPU a query it answers today.
-///
-/// A floating-point sum depends on the order of addition, which the GPU does not fix. Adding per
-/// key first is one more order only while each group above takes its rows from a single key:
-/// were several keys to share a group, each could overflow alone where their sum would not.
-char const* sum_blocker(LogicalType const& argument)
-{
-  switch (argument.id()) {
-    case duckdb::LogicalTypeId::DECIMAL:
-      return argument.InternalType() == duckdb::PhysicalType::INT128 ? "sum:decimal128" : nullptr;
-    case duckdb::LogicalTypeId::TINYINT:
-    case duckdb::LogicalTypeId::SMALLINT:
-    case duckdb::LogicalTypeId::INTEGER:
-    case duckdb::LogicalTypeId::BIGINT:
-    case duckdb::LogicalTypeId::FLOAT:
-    case duckdb::LogicalTypeId::DOUBLE: return nullptr;
-    case duckdb::LogicalTypeId::HUGEINT: return "sum:hugeint";
-    default: return "sum:other";
-  }
 }
 
 bool is_arithmetic(duckdb::BoundFunctionExpression const& function)
@@ -711,8 +686,12 @@ void analyze(duckdb::ClientContext& context,
     if (unary) {
       // AVG adds up its argument too, so it reports what stands in the way of that sum.
       if (name == "avg" || (combine && std::string_view{combine} == "sum")) {
-        if (auto const* blocker = sum_blocker(argument->GetReturnType())) { why.add(blocker); }
-        sums_floats = sums_floats || argument->GetReturnType().IsFloating();
+        auto const& arg_type = argument->GetReturnType();
+        if (auto const* blocker = sum_blocker(arg_type, sum_grouping::SINGLE_KEY_PER_GROUP)) {
+          why.add(blocker);
+        } else if (sum_blocker(arg_type, sum_grouping::MULTIPLE_KEYS_PER_GROUP) != nullptr) {
+          sums_floats = true;
+        }
       }
       if (combine && argument_columns.size() == columns_before) { why.add("argument:constant"); }
     }

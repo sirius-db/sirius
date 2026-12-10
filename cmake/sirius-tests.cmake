@@ -1,5 +1,22 @@
 find_package(Catch2 3 REQUIRED CONFIG)
 
+if(CMAKE_GENERATOR STREQUAL "Ninja")
+  add_subdirectory(test/cmake/duckdb_free)
+endif()
+
+# BFD scans archives in link order, exposing missing plan-builder linker roots.
+add_executable(c_substrait_consumer EXCLUDE_FROM_ALL
+               test/cmake/installed_consumer/substrait.c)
+target_include_directories(c_substrait_consumer PRIVATE test/cpp/plan)
+target_link_libraries(c_substrait_consumer PRIVATE sirius_core)
+set_target_properties(
+  c_substrait_consumer
+  PROPERTIES C_STANDARD 99
+             C_STANDARD_REQUIRED ON
+             C_EXTENSIONS OFF
+             LINKER_LANGUAGE CXX
+             LINKER_TYPE BFD)
+
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Export DuckDB's host API for third-party extensions such as Iceberg.
@@ -28,12 +45,18 @@ add_library(
   sirius_public_api_test OBJECT
   test/cpp/config/test_context_config.cpp
   test/cpp/config/test_public_context.cpp
-  test/cpp/object_store_scope/test_cpp_object_store.cpp)
+  test/cpp/object_store_scope/test_cpp_object_store.cpp
+  test/cpp/plan/test_cpp_substrait.cpp
+  test/cpp/plan/substrait.c)
 target_compile_features(sirius_public_api_test PRIVATE cxx_std_23)
 target_compile_definitions(sirius_public_api_test
                            PRIVATE CCCL_IGNORE_DEPRECATED_STREAM_REF_HEADER)
-set_target_properties(sirius_public_api_test PROPERTIES CXX_SCAN_FOR_MODULES
-                                                        OFF)
+set_target_properties(
+  sirius_public_api_test
+  PROPERTIES CXX_SCAN_FOR_MODULES OFF
+             C_STANDARD 99
+             C_STANDARD_REQUIRED ON
+             C_EXTENSIONS OFF)
 target_include_directories(
   sirius_public_api_test BEFORE
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp

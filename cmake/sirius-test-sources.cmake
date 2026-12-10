@@ -138,6 +138,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_round_floating_point.cpp
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
+    test/cpp/helper/test_column_data_buffer.cpp
     test/cpp/helper/test_cudf_utils.cpp
     test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
@@ -166,6 +167,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
+    test/cpp/integration/test_gpu_execution_subquery_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
     test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp
@@ -300,6 +302,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_cross_schedule.cpp
     test/cpp/operator/test_cross_join_slicing.cpp
     test/cpp/operator/test_join_gather_map.cpp
+    test/cpp/operator/test_hash_join_output_slices.cpp
     test/cpp/operator/window/test_cumulative.cpp
     test/cpp/operator/window/test_framed.cpp
     test/cpp/operator/window/test_ranking.cpp
@@ -365,6 +368,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_distributed_scan_refusals.cpp
     test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
+    test/cpp/planner/test_subquery_aggregate_reuse.cpp
     test/cpp/planner/test_gpu_admission.cpp
     test/cpp/planner/test_distinct_hash_join_detection.cpp
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
@@ -385,6 +389,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_dynamic_filter_target_discovery.cpp
     test/cpp/planner/test_join_expression_key.cpp
     test/cpp/planner/test_plan_aggregate_filter.cpp
+    test/cpp/planner/test_plan_snapshot.cpp
     test/cpp/planner/test_plan_tree_shape.cpp
     test/cpp/planner/test_projection_fold.cpp
     test/cpp/planner/test_set_operation_lowering.cpp

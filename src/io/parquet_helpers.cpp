@@ -411,6 +411,15 @@ schema_info extract_schema(cudf::io::parquet::FileMetaData const& meta,
   return out;
 }
 
+bool is_signed_int64(pq::SchemaElement const& element)
+{
+  if (element.type != pq::Type::INT64) return false;
+  if (element.converted_type && *element.converted_type != pq::ConvertedType::INT_64) return false;
+  auto const& logical = element.logical_type;
+  return !logical || (logical->type == pq::LogicalType::INTEGER && logical->int_type &&
+                      logical->int_type->bitWidth == 64 && logical->int_type->isSigned);
+}
+
 std::vector<std::size_t> root_children(pq::FileMetaData const& meta)
 {
   if (meta.schema.empty()) { throw std::runtime_error("[parquet_helpers] empty parquet schema"); }

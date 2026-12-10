@@ -15,6 +15,7 @@
  */
 
 // test
+#include "cudf/column_data_buffer.hpp"
 #include "cudf/parquet_metadata_compat.hpp"
 
 #include <catch.hpp>
@@ -291,7 +292,8 @@ fs::path write_multi_row_group_parquet(fs::path const& dir,
   auto stream     = cudf::get_default_stream();
   std::vector<std::int64_t> host(rows);
   std::iota(host.begin(), host.end(), 0);
-  rmm::device_buffer data(host.data(), rows * sizeof(std::int64_t), stream);
+  auto data = sirius::copy_column_data_buffer(
+    host.data(), rows * sizeof(std::int64_t), stream, cudf::get_current_device_resource_ref());
   auto column =
     std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
                                    static_cast<cudf::size_type>(rows),

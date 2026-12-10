@@ -12,6 +12,10 @@ publish = false
 name = "sirius_sys"
 
 [features]
+default = ["substrait-import"]
+# Owning import wrapper for consumers of the complete library.
+substrait-import = []
+
 # Link a bundled `libsirius.a` instead of `libsirius.so`; the C++ runtime is
 # linked separately. Point SIRIUS_BUILD_DIR at the build tree with that archive.
 static = []

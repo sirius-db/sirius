@@ -33,6 +33,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/log_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/scoped_temp_directory.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -528,6 +529,57 @@ TEST_CASE_METHOD(RuntimeFallbackFixture,
   REQUIRE(ok->RowCount() == 100);
   auto after = sirius::test::get_transparent_execution_stats(*con);
   sirius::test::require_transparent_execution_delta(before, after, 0, 1, 0, 0);
+}
+
+TEST_CASE_METHOD(RuntimeFallbackFixture,
+                 "transparent fallback handles a replan with an unresolved parameter",
+                 "[transparent][fallback][integration]")
+{
+  sirius::test::scoped_temp_directory directory;
+  auto const csv_path = directory.directory + "/parameterized.csv";
+  {
+    std::ofstream csv(csv_path);
+    csv << "i\n1\n2\n";
+  }
+  auto const run = [&](bool csv) {
+    return csv ? con->Query("SELECT sum(i) FROM read_csv(?)", duckdb::Value(csv_path))
+               : con->Query("SELECT sum(range) FROM range(?)", 5);
+  };
+  for (bool const csv : {true, false}) {
+    CAPTURE(csv);
+    std::optional<sirius::test::disabled_optimizers_guard> optimizer_guard;
+    if (!csv) { optimizer_guard.emplace(*con, "extension"); }
+
+    auto set = con->Query("SET enable_duckdb_fallback = false;");
+    REQUIRE_FALSE(set->HasError());
+    auto declined = run(csv);
+    REQUIRE(declined);
+    REQUIRE(declined->HasError());
+    CHECK(declined->GetErrorType() == duckdb::ExceptionType::EXECUTOR);
+    CHECK(declined->GetError().find(
+            "GPU plan generation failed: replan produced no logical plan") != std::string::npos);
+
+    set = con->Query("SET enable_duckdb_fallback = true;");
+    REQUIRE_FALSE(set->HasError());
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    sirius::test::scoped_recording_log_sink logs("info");
+    auto result = run(csv);
+    REQUIRE(result);
+    INFO((result->HasError() ? result->GetError() : std::string()));
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == 1);
+    CHECK(result->Collection().GetValue(0, 0).GetValue<int64_t>() == (csv ? 3 : 10));
+    auto const after = sirius::test::get_transparent_execution_stats(*con);
+    CHECK(after.fallbacks == before.fallbacks + 1);
+    size_t replan_fallback_logs = 0;
+    for (auto const& record : logs.records()) {
+      if (record.message.starts_with("Transparent execution fallback (replan failed): ")) {
+        CHECK(record.message.find("replan produced no logical plan") != std::string::npos);
+        ++replan_fallback_logs;
+      }
+    }
+    CHECK(replan_fallback_logs == 1);
+  }
 }
 
 // The enable_duckdb_fallback setting defaults to true and is overridable per session.

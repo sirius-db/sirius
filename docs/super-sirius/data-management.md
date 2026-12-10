@@ -87,7 +87,7 @@ Operators that reorder rows or combine unrelated sequences explicitly discard it
 
 Each in-flight query owns its own `shared_data_repository_manager`. The `sirius::data::data_repository_manager_registry` (held by `SiriusContext`) maps `query_id_t` → `shared_ptr<shared_data_repository_manager>`; managers are held by `shared_ptr` because a downgrade worker may still be sweeping a manager when its query ends. The registry exposes `get_all()` (a snapshot) for downgrade candidate selection, and the downgrade executor takes the registry — not a single manager — so it can sweep every active query.
 
-`query_id_t` is a strongly-typed id minted once per `SiriusContext::StandaloneQueryScope`. It drives repository ownership and cleanup scope, scheduling priority (`query_priority_bits`), and log correlation. Operator ids are assigned per plan by `pipeline::assign_operator_ids`, which combined with the per-query manager makes `(operator_id, port_id)` collisions across concurrent queries impossible.
+`query_id_t` is a strongly-typed id minted when the shared execution window opens for a native or DuckDB caller. It drives repository ownership and cleanup scope, scheduling priority (`query_priority_bits`), and log correlation. Operator ids are assigned per plan by `pipeline::assign_operator_ids`, which combined with the per-query manager makes `(operator_id, port_id)` collisions across concurrent queries impossible.
 
 ## Port System
 
