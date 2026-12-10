@@ -503,6 +503,9 @@ bool explains_only(std::string const& sql);
 /// the statement's CTEs. Quack sends such reads on every client's ATTACH. @p touches is set when
 /// one of those functions is read, which `SELECT 1` does not.
 bool reads_only_catalog(std::string const& sql, bool* touches = nullptr);
+/// Whether @p sql is one SELECT that calls sirius_worker_info() and no other function, and reads
+/// nothing else: a read that changes nothing, which the gateway's copy cannot bind.
+bool reads_only_worker_info(std::string const& sql);
 /// Whether @p sql carries credentials (CREATE SECRET, a secret-like setting, an ATTACH token),
 /// which the gateway neither saves nor shows.
 bool holds_credentials(std::string const& sql);

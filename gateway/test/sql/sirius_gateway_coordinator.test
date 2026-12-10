@@ -173,7 +173,7 @@ FROM sirius_gateway_run('SELECT k FROM t');
 7
 
 query T
-SELECT phase FROM sirius_gateway_queries() WHERE sql = 'SELECT k FROM t' AND unbound LIKE '%Table with name t does not exist%';
+SELECT phase FROM sirius_gateway_queries() WHERE sql = 'SELECT k FROM t' AND unbound LIKE '%the gateway keeps no tables, and t is one%';
 ----
 done
 
@@ -437,6 +437,32 @@ query I
 FROM sirius_gateway_run('SELECT CASE WHEN nextval(''ticket'') = 4 THEN 4 ELSE error(''the sequence of this worker did not move'') END');
 ----
 4
+
+# So does a catalog read that the gateway cannot bind: the copy cannot tell what it changes. Here
+# the sequence is in a database that only the workers attached.
+statement ok
+FROM sirius_gateway_run('ATTACH '':memory:'' AS side');
+
+statement ok
+FROM sirius_gateway_run('CREATE SEQUENCE side.main.ticket');
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT nextval(''side.main.ticket'') FROM duckdb_tables() WHERE table_name = ''t''');
+----
+1
+
+query ITI
+SELECT query = getvariable('before') + 1, phase, unbound IS NOT NULL FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT nextval(''side.main.ticket'') FROM duckdb_tables()%';
+----
+true	done	true
+
+query I
+FROM sirius_gateway_run('SELECT CASE WHEN nextval(''side.main.ticket'') = 2 THEN 2 ELSE error(''the sequence of this worker did not move'') END');
+----
+2
 
 # Catalog reads and refused statements from several clients, while reads run that the gateway
 # passes on. Each client gets its own answer, and only the reads take a query number.

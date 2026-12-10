@@ -1,7 +1,6 @@
 #include "coordinator.hpp"
 
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 
 #include <algorithm>
@@ -132,10 +131,12 @@ class coordinator::accepted final : public statement, private chunk_sink {
       bool const behind = shown_.behind_a_change();
       refusal_          = bind();
       // A catalog read needs no turn: worker 0 answers it beside the statement that runs. Not
-      // one that the bind shows to change state, such as a nextval(): every worker runs that.
-      bool touches = false;
-      if ((!q_.planned || q_.planned->read_only) && reads_only_catalog(q_.sql, &touches) &&
-          touches) {
+      // one that the bind shows to change state, such as a nextval(): every worker runs that. Nor
+      // one that did not bind, since the copy cannot tell what it changes, but for a plain read
+      // of sirius_worker_info(), which the copy does not have.
+      bool touches        = false;
+      bool const harmless = q_.planned ? q_.planned->read_only : reads_only_worker_info(q_.sql);
+      if (harmless && reads_only_catalog(q_.sql, &touches) && touches) {
         if ((whole = owner_.gateway_.read_catalog(context, q_.sql))) {
           finish(failure::none);
           return;
@@ -193,6 +194,30 @@ class coordinator::accepted final : public statement, private chunk_sink {
           columns,
           types_.size());
       }
+      // The client was told the copy's names and types, and worker 0's must be those. The copy
+      // can lack a table or a variable of the workers; a type that it then only guessed is not
+      // one to cast to, since a cast can round or cut. Quack numbers a name that repeats, so the
+      // planned names are numbered the same way.
+      duckdb::vector<std::string> planned(names_.begin(), names_.end());
+      duckdb::QueryResult::DeduplicateColumns(planned);
+      for (duckdb::idx_t column = 0; column < types_.size(); ++column) {
+        auto const& sent = rows_->GetTypes()[column];
+        auto const& name = rows_->ColumnName(column).GetIdentifierName();
+        if (duckdb::StringUtil::CIEquals(name, planned[column]) && sent == types_[column]) {
+          continue;
+        }
+        auto const got = name + " " + sent.ToString();
+        finish(failure::statement_error);
+        throw duckdb::IOException(
+          "query %d: worker 0 returned column %d as %s where the gateway planned %s %s: the "
+          "gateway's copy of the catalog is not the workers'. A cast of the column in the "
+          "statement gives it one type on both",
+          q_.number,
+          column + 1,
+          got,
+          names_[column],
+          types_[column].ToString());
+      }
       // The run's own cancel ladder has ended: from here the monitor watches the result too.
       std::lock_guard lock{owner_.reading_mutex_};
       owner_.reading_ = this;
@@ -226,13 +251,7 @@ class coordinator::accepted final : public statement, private chunk_sink {
         close_apart(std::move(rows));
         if (state == duckdb::QueryResultState::READY) {
           if (chunk->size() == 0) { continue; }
-          try {
-            emit(context, *chunk, out);
-          } catch (...) {
-            // A value that does not cast to the type the client was told: no worker is lost.
-            finish(failure::statement_error);
-            throw;
-          }
+          out.Move(*chunk);
           return;
         }
         if (state == duckdb::QueryResultState::FINISHED) {
@@ -344,20 +363,6 @@ class coordinator::accepted final : public statement, private chunk_sink {
       }
       shown_.move(phase::queued);
     }
-  }
-
-  /// Moves @p chunk into @p out, cast to the types the client was told if worker 0 sent others:
-  /// the gateway plans without the workers' own settings and variables.
-  void emit(duckdb::ClientContext& context, duckdb::DataChunk& chunk, duckdb::DataChunk& out)
-  {
-    if (chunk.GetTypes() == types_) {
-      out.Move(chunk);
-      return;
-    }
-    for (duckdb::idx_t column = 0; column < types_.size(); ++column) {
-      duckdb::VectorOperations::Cast(context, chunk.data[column], out.data[column], chunk.size());
-    }
-    out.SetChildCardinality(chunk.size());
   }
 
   /// The statement's end, by its own thread; a second end changes nothing.

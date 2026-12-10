@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,8 @@ struct bind_result {
 /// The gateway's own copy of what a statement needs to bind: the views, macros, types, sequences,
 /// schemas, variables and search path of the workers, in a DuckDB instance of its own. It is made
 /// from the DDL log, and from the workers' init SQL before it. Tables are not kept, and no file is
-/// read: a statement over either does not bind here.
+/// read: a statement over either does not bind here. Nor does one that names a table of the log:
+/// on the workers that table can stand in front of a view of its name.
 class shadow_catalog {
  public:
   /// Applies what @p log has that the copy has not; starts over if the log's generation is new, or
@@ -48,12 +50,17 @@ class shadow_catalog {
   void start_over(std::string const& worker_init);
   /// Runs the statements of @p sql that define, change or drop something the copy keeps.
   void apply(std::string const& sql);
+  /// The first identifier of @p sql that is the name of a table the log created, if any.
+  std::optional<std::string> names_a_table(std::string const& sql) const;
 
   std::unique_ptr<duckdb::DuckDB> db_;
   std::unique_ptr<duckdb::Connection> session_;
   log_position at_;
   /// The workers' init SQL that the copy was started with.
   std::string init_;
+  /// The unqualified names, in lower case, of the tables that the applied statements created. A
+  /// dropped table keeps its name here: a statement that names it is then only not bound.
+  std::set<std::string> tables_;
   bool started_ = false;
 };
 

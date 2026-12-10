@@ -81,6 +81,81 @@ SELECT s, typeof(s) FROM sirius_gateway_run('SELECT getvariable(''scale'') AS s'
 ----
 2.5	DOUBLE
 
+# Inside an expression the copy gives the unknown value a type: it plans this column as an
+# INTEGER, and the workers return a DOUBLE. The read is over a view, so its rows are passed on,
+# and a cast to the planned type would round 3.5 to 4: the read fails. A cast in the statement
+# gives the column one type on both sides.
+statement error
+FROM sirius_gateway_run('SELECT getvariable(''scale'') + 1 AS s FROM v');
+----
+worker 0 returned column 1 as s DOUBLE where the gateway planned s INTEGER
+
+query TT
+SELECT phase, failure FROM sirius_gateway_queries() WHERE sql = 'SELECT getvariable(''scale'') + 1 AS s FROM v';
+----
+failed	statement_error
+
+query RT
+SELECT s, typeof(s) FROM sirius_gateway_run('SELECT (getvariable(''scale'') + 1)::DOUBLE AS s FROM v');
+----
+3.5	DOUBLE
+
+# A name that repeats in a result is numbered by the workers' sessions (x, x_1): the names that
+# the gateway planned are compared in that form.
+query II
+FROM sirius_gateway_run('SELECT x, x FROM v');
+----
+42	42
+
+# On the workers a table can stand in front of a view of its name. The copy keeps no tables, so
+# it would bind such a name to the view: a statement that names a table of the DDL log is the
+# workers' to bind.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW shadowed AS SELECT 1 AS a');
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW over_shadowed AS SELECT * FROM shadowed');
+
+statement ok
+FROM sirius_gateway_run('CREATE TEMP TABLE shadowed AS SELECT ''x'' AS b');
+
+query T
+FROM sirius_gateway_run('SELECT b FROM shadowed');
+----
+x
+
+query T
+FROM sirius_gateway_run('SELECT * FROM shadowed');
+----
+x
+
+query TI
+SELECT DISTINCT phase, unbound LIKE '%keeps no tables, and shadowed is one%' FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT % FROM shadowed';
+----
+done	true
+
+# A view that reads that name is the workers' to bind too: the copy dropped its view of the name.
+query T
+FROM sirius_gateway_run('SELECT * FROM over_shadowed');
+----
+x
+
+# A variable takes its value in the copy as on the workers, under the order settings a client
+# set: here the last name, not the first.
+statement ok
+FROM sirius_gateway_run('SET default_order = ''DESC''');
+
+statement ok
+FROM sirius_gateway_run('SET VARIABLE last_name = (SELECT name FROM (VALUES (''a''), (''b'')) names(name) ORDER BY name LIMIT 1)');
+
+query I
+FROM sirius_gateway_run('SELECT struct_extract({''b'': 1}, getvariable(''last_name''))');
+----
+1
+
+statement ok
+FROM sirius_gateway_run('RESET default_order');
+
 # The copy reads no file: the workers bind a statement that names one, and its errors are theirs.
 statement ok
 COPY (SELECT 1 AS a) TO '{TEST_DIR}/sirius_gateway_catalog_copy/one.csv';

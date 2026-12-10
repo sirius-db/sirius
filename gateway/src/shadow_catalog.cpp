@@ -2,6 +2,7 @@
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -47,6 +48,7 @@ void shadow_catalog::start_over(std::string const& worker_init)
   session_ = std::make_unique<duckdb::Connection>(*db_);
   init_    = worker_init;
   started_ = true;
+  tables_.clear();
   // The workers' sessions run it before the log's statements.
   if (!worker_init.empty()) { apply(worker_init); }
 }
@@ -74,9 +76,19 @@ void shadow_catalog::apply(std::string const& sql)
   duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
   try {
     parser.ParseQuery(sql);
-  } catch (std::exception&) {
+  } catch (std::exception& e) {
+    // Every entry parsed when it was routed, so another error is not the statement's: the copy
+    // starts over, and binds nothing until it has.
+    if (duckdb::ErrorData(e).Type() != duckdb::ExceptionType::PARSER) { started_ = false; }
     return;
   }
+  auto const drop = [&](duckdb::CatalogType type, duckdb::QualifiedName name) {
+    auto statement                = duckdb::make_uniq<duckdb::DropStatement>();
+    statement->info->type         = type;
+    statement->info->if_not_found = duckdb::OnEntryNotFound::RETURN_NULL;
+    statement->info->SetQualifiedName(std::move(name));
+    session_->Query(std::move(statement));
+  };
   for (auto& parsed : parser.statements) {
     // An EXPLAIN ANALYZE runs its inner statement on the workers. Any other EXPLAIN runs nothing.
     auto statement = std::move(parsed);
@@ -94,7 +106,18 @@ void shadow_catalog::apply(std::string const& sql)
     switch (statement->type) {
       case duckdb::StatementType::CREATE_STATEMENT: {
         auto& info = *statement->Cast<duckdb::CreateStatement>().info;
-        if (!kept(info.type)) { continue; }
+        if (!kept(info.type)) {
+          // On the workers a table can stand in front of a view of its name: a temporary one,
+          // or one in a schema earlier in the search path. What names it is theirs to bind.
+          if (info.type == duckdb::CatalogType::TABLE_ENTRY) {
+            tables_.insert(
+              duckdb::StringUtil::Lower(info.GetQualifiedName().Name().GetIdentifierName()));
+            // The copy's view of that name is no longer what the name means, also for the views
+            // that read it.
+            drop(duckdb::CatalogType::VIEW_ENTRY, info.GetQualifiedName());
+          }
+          continue;
+        }
         if (info.type != duckdb::CatalogType::SCHEMA_ENTRY) {
           replaced = info.type;
           name     = info.GetQualifiedName();
@@ -106,6 +129,13 @@ void shadow_catalog::apply(std::string const& sql)
         break;
       case duckdb::StatementType::ALTER_STATEMENT: {
         auto const& info = *statement->Cast<duckdb::AlterStatement>().info;
+        if (info.type == duckdb::AlterType::ALTER_TABLE) {
+          auto const& table = info.Cast<duckdb::AlterTableInfo>();
+          if (table.alter_table_type == duckdb::AlterTableType::RENAME_TABLE) {
+            tables_.insert(duckdb::StringUtil::Lower(
+              table.Cast<duckdb::RenameTableInfo>().new_table_name.GetIdentifierName()));
+          }
+        }
         if (info.type != duckdb::AlterType::ALTER_VIEW) { continue; }
         replaced = duckdb::CatalogType::VIEW_ENTRY;
         name     = info.GetQualifiedName();
@@ -114,15 +144,18 @@ void shadow_catalog::apply(std::string const& sql)
       case duckdb::StatementType::SET_STATEMENT: {
         // Only the variables and the settings that a bind reads: another setting may open a
         // file on this host, or change what the copy itself runs with.
-        static constexpr std::array<char const*, 9> bind_settings{"schema",
-                                                                  "search_path",
-                                                                  "default_collation",
-                                                                  "integer_division",
-                                                                  "lambda_syntax",
-                                                                  "max_expression_depth",
-                                                                  "old_implicit_casting",
-                                                                  "order_by_non_integer_literal",
-                                                                  "pivot_limit"};
+        static constexpr std::array<char const*, 12> bind_settings{"schema",
+                                                                   "search_path",
+                                                                   "default_collation",
+                                                                   "default_null_order",
+                                                                   "default_order",
+                                                                   "integer_division",
+                                                                   "lambda_syntax",
+                                                                   "max_expression_depth",
+                                                                   "null_order",
+                                                                   "old_implicit_casting",
+                                                                   "order_by_non_integer_literal",
+                                                                   "pivot_limit"};
         auto const& set    = statement->Cast<duckdb::SetStatement>();
         auto const& option = set.name.GetIdentifierName();
         if (set.scope != duckdb::SetScope::VARIABLE &&
@@ -136,16 +169,39 @@ void shadow_catalog::apply(std::string const& sql)
       }
       default: continue;
     }
-    auto const done = session_->Query(std::move(statement));
-    if (done->HasError() && reset) { session_->Query(std::move(reset)); }
-    if (done->HasError() && replaced != duckdb::CatalogType::INVALID) {
-      auto drop                = duckdb::make_uniq<duckdb::DropStatement>();
-      drop->info->type         = replaced;
-      drop->info->if_not_found = duckdb::OnEntryNotFound::RETURN_NULL;
-      drop->info->SetQualifiedName(std::move(name));
-      session_->Query(std::move(drop));
+    // A definition or a value that names a table of the log is the workers' to make: here the
+    // name could mean a view.
+    bool failed = false;
+    try {
+      failed = names_a_table(statement->ToString()).has_value();
+    } catch (std::exception&) {  // a statement that cannot be written back
     }
+    failed = failed || session_->Query(std::move(statement))->HasError();
+    if (failed && reset) { session_->Query(std::move(reset)); }
+    if (failed && replaced != duckdb::CatalogType::INVALID) { drop(replaced, std::move(name)); }
   }
+}
+
+std::optional<std::string> shadow_catalog::names_a_table(std::string const& sql) const
+{
+  if (tables_.empty()) { return std::nullopt; }
+  auto const tokens = duckdb::Parser::Tokenize(sql);
+  for (duckdb::idx_t i = 0; i < tokens.size(); ++i) {
+    // A name can be a keyword that is not reserved, such as `data` or `year`.
+    if (tokens[i].type != duckdb::SimplifiedTokenType::SIMPLIFIED_TOKEN_IDENTIFIER &&
+        tokens[i].type != duckdb::SimplifiedTokenType::SIMPLIFIED_TOKEN_KEYWORD) {
+      continue;
+    }
+    auto const end = i + 1 < tokens.size() ? tokens[i + 1].start : sql.size();
+    auto name      = sql.substr(tokens[i].start, end - tokens[i].start);
+    duckdb::StringUtil::Trim(name);
+    if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
+      name = name.substr(1, name.size() - 2);
+    }
+    name = duckdb::StringUtil::Lower(name);
+    if (tables_.count(name) != 0) { return name; }
+  }
+  return std::nullopt;
 }
 
 bind_result shadow_catalog::bind(std::string const& sql)
@@ -154,6 +210,10 @@ bind_result shadow_catalog::bind(std::string const& sql)
   try {
     if (!started_) {
       throw duckdb::IOException("the gateway's copy of the catalog is starting over");
+    }
+    if (auto const table = names_a_table(sql)) {
+      throw duckdb::CatalogException("the gateway keeps no tables, and %s is one on the workers",
+                                     *table);
     }
     auto statements = session_->ExtractStatements(sql);
     if (statements.size() != 1) {

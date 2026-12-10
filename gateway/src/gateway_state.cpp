@@ -407,6 +407,25 @@ bool reads_only_catalog(std::string const& sql, bool* touches)
   return true;
 }
 
+bool reads_only_worker_info(std::string const& sql)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+    if (parser.statements.size() != 1 ||
+        parser.statements[0]->type != duckdb::StatementType::SELECT_STATEMENT) {
+      return false;
+    }
+    auto const facts = facts_of(*parser.statements[0]);
+    return !facts.reads_table && !facts.writes && !facts.functions.empty() &&
+           std::all_of(facts.functions.begin(), facts.functions.end(), [](auto const& name) {
+             return name == "sirius_worker_info";
+           });
+  } catch (std::exception&) {
+    return false;
+  }
+}
+
 bool changes_state(std::string const& sql)
 {
   duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
