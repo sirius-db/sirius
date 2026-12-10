@@ -32,11 +32,9 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -212,7 +210,7 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   //   - Within a branch, source ranks the head (closest to the scan) lowest; sink reverses it.
   //   - A pipeline shared by several branches (a join/merge endpoint) takes the MIN priority of
   //     the branches that reach it, so it runs as soon as its earliest-needed branch wants it.
-  //   - SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1 reverses the final ranking: pipelines closer to the
+  //   - task_creator_config::downstream_first reverses the final ranking: pipelines closer to the
   //     query's result run first, so data already produced is consumed (and its memory freed)
   //     before more is scanned. A shared endpoint then takes the MAX instead of the MIN.
   std::unordered_map<const pipeline::sirius_pipeline*, exec::queue_priority> priorities;
@@ -234,10 +232,7 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
 
   // Downstream-first reverses the final ranking, so a shared endpoint must then rank after every
   // branch that feeds it (the max), or it would land behind its own probe-side scan.
-  static const bool downstream_first = [] {
-    auto const* env = std::getenv("SIRIUS_PRIORITY_DOWNSTREAM_FIRST");
-    return env != nullptr && std::string_view{env} == "1";
-  }();
+  const bool downstream_first    = _config.downstream_first;
   const std::size_t num_branches = branches.size();
   for (std::size_t b = 0; b < num_branches; ++b) {
     const auto& chain               = branches[b];
