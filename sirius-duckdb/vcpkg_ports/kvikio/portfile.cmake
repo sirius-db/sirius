@@ -8,7 +8,7 @@ vcpkg_from_github(
   REF
   v${VERSION}
   SHA512
-  0
+  71920d31f8636cb753552e9fe530c6735842597b532f3bcae6c5ff50b07d25bede18e368bef06be2a383a4a5aa028d156c6fcd523a85f09e9859b500118fe36d
   HEAD_REF
   main)
 
@@ -22,7 +22,7 @@ vcpkg_from_github(
   REF
   v26.12.00
   SHA512
-  0
+  b06a47011fd146e265f692671f91719befea8f7841dd1b2be6cb24bc16cf9cd32ca84a8fa32132fd9f646c435ab183e1b6d71ce07240b5a1b562cbe71a3500d2
   HEAD_REF
   main)
 
@@ -66,10 +66,6 @@ CUfileError_t cuFileReadAsync(...);
 CUfileError_t cuFileWriteAsync(...);
 CUfileError_t cuFileStreamRegister(...);
 CUfileError_t cuFileStreamDeregister(...);")
-
-# KvikIO only uses long-standing libcurl APIs; accept the vcpkg baseline's curl.
-vcpkg_replace_string("${SOURCE_PATH}/cpp/cmake/thirdparty/get_libcurl.cmake"
-                     "CURL 8.23.0" "CURL 8.21.0")
 
 vcpkg_cmake_configure(
   SOURCE_PATH

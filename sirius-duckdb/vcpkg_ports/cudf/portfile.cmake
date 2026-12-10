@@ -8,7 +8,7 @@ vcpkg_from_github(
   REF
   v${VERSION}
   SHA512
-  0
+  fc022478a271ba4ad551775283872b1ec2a422b86e093c50eb1cf719ceaeb511d721efc2a83711a890235c7fd49f91722f05dd8b74191d3381b88f681ff16f94
   HEAD_REF
   main)
 
@@ -20,7 +20,7 @@ vcpkg_from_github(
   REF
   v26.12.00
   SHA512
-  0
+  b06a47011fd146e265f692671f91719befea8f7841dd1b2be6cb24bc16cf9cd32ca84a8fa32132fd9f646c435ab183e1b6d71ce07240b5a1b562cbe71a3500d2
   HEAD_REF
   main)
 
@@ -45,7 +45,7 @@ vcpkg_from_github(
   HEAD_REF
   main)
 
-set(RTCX_REF 4895b97ed96dce0df7c55b6943ac62fee4c8582e)
+set(RTCX_REF d3e85e2801f72893de8f789674aa3eacf1f55878)
 vcpkg_from_github(
   OUT_SOURCE_PATH
   RTCX_PATH
@@ -54,7 +54,7 @@ vcpkg_from_github(
   REF
   ${RTCX_REF}
   SHA512
-  7e0b2a301a4e4cd80493d0fd0bbb9204c879c6e9d11ff5b5f89fd1ab6bec5b90255dbf36dc806ac459ded3f3bc15d5fc574039d3d07f3cc47e98943ad20d46a8
+  7132f4f7d27b36da897f38a99bbd2f41f36c8961a18d77a73c0ad6848ecf8f5f74e2123aae66a836658dd2a3eb426606d3c3020b0016ca18eee3757562746c9a
   HEAD_REF
   main)
 
@@ -108,19 +108,11 @@ vcpkg_from_github(
   REPO
   NVIDIA/cuCollections
   REF
-  8ed532dc0ba3ba664d1d41027269908ddcde04c8
+  9f69f1f17c1c45a2dc4038c29a26dc42dee9847f
   SHA512
-  dade9af000bb490b053288312ab60e24ac1e1ba07bd4bfdde84beca98d19e20538d5b3dde285bc5feb7c8d208791aff018b8428d2b3e493721c352b6b83f127b
+  9c9e86fadc918f624f117d04f290e477358d75b6dafb4ed2feb3821d46c23c2c81332c363862600b2f22f338c8092c66797bde901b2959e32220ed950442104d
   HEAD_REF
   dev)
-
-# cuco's bootstrap otherwise downloads RAPIDS.cmake from a moving branch.
-vcpkg_replace_string("${CUCO_PATH}/CMakeLists.txt" "file(DOWNLOAD"
-                     "file(COPY_FILE")
-vcpkg_replace_string(
-  "${CUCO_PATH}/CMakeLists.txt"
-  "https://raw.githubusercontent.com/rapidsai/rapids-cmake/\${rapids-cmake-branch}/RAPIDS.cmake"
-  "\"${RAPIDS_CMAKE_PATH}/RAPIDS.cmake\"")
 
 # Patch get_zstd.cmake to remove forced download - we provide zstd source via
 # CPM variable
@@ -215,12 +207,19 @@ vcpkg_cmake_config_fixup(PACKAGE_NAME cudf CONFIG_PATH lib/cmake/cudf
                          DO_NOT_DELETE_PARENT_CONFIG_PATH)
 vcpkg_cmake_config_fixup(PACKAGE_NAME rtcx CONFIG_PATH lib/cmake/rtcx)
 
-# RTCX links zstd through its exported target, so load that target for every
-# RTCX consumer rather than relying on cuDF having been found first.
+# RTCX links zstd as a build-local interface when the build provides it, so the
+# exported rtcx::hash drops that link, and its dependency file does not find the
+# nvtx3 that rtcx::rtcx links. Restore both for consumers that don't find cuDF
+# first.
 vcpkg_replace_string(
   "${CURRENT_PACKAGES_DIR}/share/rtcx/rtcx-dependencies.cmake"
   "include(CMakeFindDependencyMacro)"
-  "include(CMakeFindDependencyMacro)\nfind_dependency(zstd CONFIG)")
+  "include(CMakeFindDependencyMacro)\nfind_dependency(zstd CONFIG)\nfind_dependency(nvtx3 CONFIG)"
+)
+vcpkg_replace_string(
+  "${CURRENT_PACKAGES_DIR}/share/rtcx/rtcx-targets.cmake"
+  [[INTERFACE_LINK_LIBRARIES "\$<LINK_ONLY:>;\$<LINK_ONLY:>"]]
+  [[INTERFACE_LINK_LIBRARIES "\$<LINK_ONLY:zstd::libzstd>"]])
 
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/include")
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/share")

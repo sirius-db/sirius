@@ -8,7 +8,7 @@ vcpkg_from_github(
   REF
   v${VERSION}
   SHA512
-  0
+  19efd57998e53630babc84e478a3ab545f69032c01875adafd6423ecaff50b01564b86a4138b67b6b835404ab048388b00d9dd920667aff151af57db693f4588
   HEAD_REF
   main
   PATCHES
@@ -22,7 +22,7 @@ vcpkg_from_github(
   REF
   v26.12.00
   SHA512
-  0
+  b06a47011fd146e265f692671f91719befea8f7841dd1b2be6cb24bc16cf9cd32ca84a8fa32132fd9f646c435ab183e1b6d71ce07240b5a1b562cbe71a3500d2
   HEAD_REF
   main)
 

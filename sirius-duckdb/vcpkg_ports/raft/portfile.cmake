@@ -13,7 +13,7 @@ vcpkg_from_github(
   REF
   v26.12.00
   SHA512
-  0
+  f83d4a19779f5993b6e1baa52fa472466048e098f89c07b18ecc1b51852789457ae904dfe051411f8ecd7463459f9e07e3e492bb88ef7ccf3d576b447a308875
   PATCHES
   static-cuda-math.patch
   HEAD_REF
@@ -29,7 +29,7 @@ vcpkg_from_github(
   REF
   v26.12.00
   SHA512
-  0
+  b06a47011fd146e265f692671f91719befea8f7841dd1b2be6cb24bc16cf9cd32ca84a8fa32132fd9f646c435ab183e1b6d71ce07240b5a1b562cbe71a3500d2
   HEAD_REF
   main)
 
