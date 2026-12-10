@@ -235,7 +235,7 @@ std::optional<project_sink_result> evaluate_project_sink(
     options.fuse_multiply_add);
 
   struct output_column_staging {
-    mask_buffer null_mask;
+    bitmask_buffer null_mask;
     std::unique_ptr<cudf::column> col;
     void* data_ptr{nullptr};
     std::uint32_t* mask_ptr{nullptr};
@@ -267,7 +267,7 @@ std::optional<project_sink_result> evaluate_project_sink(
       "cudaMemsetAsync(status_and_null_counts)");
   }
 
-  std::optional<mask_buffer> poison_bits;
+  std::optional<bitmask_buffer> poison_bits;
   std::uint32_t* poison_ptr = nullptr;
   if (reports_poison) {
     // Uninitialized: the kernel writes every word that holds a row.

@@ -85,6 +85,7 @@
 
 #include "codegen/jit/kernel_cache.hpp"
 #include "codegen/jit/nvrtc_compiler.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "expression_evaluator/ast_test_support.hpp"
 
 #include <cudf/column/column.hpp>
@@ -152,8 +153,6 @@ using sirius::type_id;
 using strategy_t = sirius::expression_evaluator_strategy;
 
 namespace {
-
-using mask_buffer = typename decltype(cudf::column::contents::null_mask)::element_type;
 
 //===----------------------------------------------------------------------===//
 // Environment helpers
@@ -309,10 +308,10 @@ struct bench_input {
   std::vector<std::size_t> column_bytes;
 };
 
-mask_buffer upload_mask(std::vector<bool> const& valids,
-                        ::cuda::stream_ref stream,
-                        rmm::device_async_resource_ref mr,
-                        cudf::size_type& null_count)
+auto upload_mask(std::vector<bool> const& valids,
+                 ::cuda::stream_ref stream,
+                 rmm::device_async_resource_ref mr,
+                 cudf::size_type& null_count)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
   // cuDF requires null masks padded to a 64-byte multiple, not just to whole words.
@@ -327,10 +326,8 @@ mask_buffer upload_mask(std::vector<bool> const& valids,
     }
   }
   auto mask = cudf::create_null_mask(n, cudf::mask_state::UNINITIALIZED, stream, mr);
-  if (bytes != 0) {
-    CUDF_CUDA_TRY(
-      cudaMemcpyAsync(mask.data(), host.data(), bytes, cudaMemcpyHostToDevice, stream.get()));
-  }
+  CUDF_CUDA_TRY(
+    cudaMemcpyAsync(mask.data(), host.data(), bytes, cudaMemcpyHostToDevice, stream.get()));
   // Pageable sources may be read asynchronously (HMM/ATS); the local buffer must outlive the copy.
   stream.sync();
   return mask;
@@ -344,8 +341,8 @@ std::unique_ptr<cudf::column> upload_fixed(cudf::data_type type,
                                            rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(values.size());
-  rmm::device_buffer data(values.data(), sizeof(T) * values.size(), stream, mr);
-  auto mask                  = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto data = sirius::copy_column_data_buffer(values.data(), sizeof(T) * values.size(), stream, mr);
+  auto mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   cudf::size_type null_count = 0;
   if (valids != nullptr) { mask = upload_mask(*valids, stream, mr, null_count); }
   return std::make_unique<cudf::column>(type, n, std::move(data), std::move(mask), null_count);
@@ -375,13 +372,13 @@ std::unique_ptr<cudf::column> upload_strings(std::vector<std::string> const& str
                   offsets.size() * sizeof(cudf::size_type),
                   cudaMemcpyHostToDevice,
                   stream.get());
-  rmm::device_buffer chars_buf(chars.data(), chars.size(), stream, mr);
+  auto chars_buf = sirius::copy_column_data_buffer(chars.data(), chars.size(), stream, mr);
   // Pageable sources may be read asynchronously (HMM/ATS); the local buffers must outlive the copy.
   stream.sync();
   return cudf::make_strings_column(
     n,
     std::move(offsets_col),
-    std::move(chars_buf),
+    sirius::strings_data_buffer(std::move(chars_buf)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
@@ -416,12 +413,12 @@ std::unique_ptr<cudf::column> upload_host_column(host_column const& host,
   auto mask                  = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   cudf::size_type null_count = 0;
   if (!host.valids.empty()) { mask = upload_mask(host.valids, stream, mr, null_count); }
-  rmm::device_buffer data(host.data.data(), host.data.size(), stream, mr);
+  auto data = sirius::copy_column_data_buffer(host.data.data(), host.data.size(), stream, mr);
   if (host.type.id() != cudf::type_id::STRING) {
     return std::make_unique<cudf::column>(
       host.type, rows, std::move(data), std::move(mask), null_count);
   }
-  rmm::device_buffer offsets(
+  auto offsets = sirius::copy_column_data_buffer(
     host.offsets.data(), host.offsets.size() * sizeof(cudf::size_type), stream, mr);
   auto offsets_col = std::make_unique<cudf::column>(
     cudf::data_type{cudf::type_id::INT32},
@@ -429,8 +426,11 @@ std::unique_ptr<cudf::column> upload_host_column(host_column const& host,
     std::move(offsets),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
     0);
-  return cudf::make_strings_column(
-    rows, std::move(offsets_col), std::move(data), null_count, std::move(mask));
+  return cudf::make_strings_column(rows,
+                                   std::move(offsets_col),
+                                   sirius::strings_data_buffer(std::move(data)),
+                                   null_count,
+                                   std::move(mask));
 }
 
 std::mt19937_64 column_rng(std::uint32_t column)
@@ -2418,7 +2418,7 @@ measurement run_case(bench_case const& bc,
       return std::make_unique<sirius::expression_evaluator>(
         expressions,
         mr,
-        ::cuda::stream_ref{stream.get()},
+        stream,
         sirius::expression_query_policy{.strategy                    = strategy,
                                         .nvrtc_jit_fuse_multiply_add = config.fuse_multiply_add},
         sirius::expression_evaluator::default_min_ast_size,

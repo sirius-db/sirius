@@ -85,8 +85,7 @@ struct site_fixture {
 };
 
 /** Returns the device bitmask of @p bits, padded as cuDF pads a null mask. */
-[[nodiscard]] sirius::nvrtc::mask_buffer make_bitmask(std::vector<bool> const& bits,
-                                                      device_fixture& gpu)
+[[nodiscard]] auto make_bitmask(std::vector<bool> const& bits, device_fixture& gpu)
 {
   auto const rows = static_cast<cudf::size_type>(bits.size());
   std::vector<cudf::bitmask_type> host(

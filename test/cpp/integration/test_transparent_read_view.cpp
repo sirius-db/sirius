@@ -16,6 +16,7 @@
 #include <duckdb/optimizer/optimizer_extension.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/log_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -192,7 +193,16 @@ TEST_CASE_METHOD(ReadViewFixture,
   query_ok(connection, "SET sirius_test_inject_read_view_mismatch = 'finalize'");
   auto const before = sirius::test::get_transparent_execution_stats(connection);
 
+  sirius::test::scoped_recording_log_sink logs("info");
   CHECK(scalar(connection, "SELECT sum(i) FROM read_view_a") == "45");
+  size_t mismatch_logs = 0;
+  for (auto const& record : logs.records()) {
+    if (record.message.starts_with("Transparent execution read-view comparison failed")) {
+      ++mismatch_logs;
+    }
+    CHECK_FALSE(record.message.starts_with("Transparent execution fallback"));
+  }
+  CHECK(mismatch_logs == 1);
 
   auto const after = sirius::test::get_transparent_execution_stats(connection);
   CHECK(after.read_view_mismatches == before.read_view_mismatches + 1);

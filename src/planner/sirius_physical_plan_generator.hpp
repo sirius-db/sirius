@@ -47,6 +47,7 @@ class ClientContext;
 class Expression;
 class FunctionData;
 class LogicalType;
+struct TableColumn;
 class Value;
 class LogicalOperator;
 class LogicalAggregate;
@@ -102,6 +103,16 @@ struct scan_contract_provenance {
   // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
   bool host_export_available = true;
 };
+
+/// True when virtual column @p id of an `iceberg_scan` is a row-lineage column of a V3 table:
+/// `_row_id`, bound to the row-id column id, or `_last_updated_sequence_number`.
+[[nodiscard]] bool is_iceberg_row_lineage_column(duckdb::column_t id,
+                                                 duckdb::TableColumn const& column);
+
+/// Row lineage of every file of the scan's bound file list, read off what the Iceberg extension
+/// attached to it. Throws std::invalid_argument naming what a file's entry does not prove.
+[[nodiscard]] op::scan::bound_row_lineage bound_file_row_lineage(
+  duckdb::FunctionData const* bind_data);
 
 /// Resolved parquet file set identifying a parquet-family scan
 /// ("parquet_scan" / "read_parquet" / "sirius_read_parquet"), derived exactly
@@ -355,11 +366,10 @@ class sirius_physical_plan_generator {
   static void mark_fusable_merge_pipelines(duckdb::ClientContext& context,
                                            sirius::op::sirius_physical_operator& op);
 
- private:
+  static bool merge_fusion_enabled(duckdb::ClientContext& context);
   static void mark_fusable_merge_pipelines(sirius::op::sirius_physical_operator& op,
                                            bool fusion_enabled);
 
- public:
   //! Walk the plan tree and insert the GPU pipeline operators (PARTITION, CONCAT, sort chain,
   //! merge operators, scan companions, GPU_VALUES) so the tree carries the full execution
   //! structure before the pipeline converter runs. Public so wrap-contract tests can drive the

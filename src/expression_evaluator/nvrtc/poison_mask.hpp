@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "cudf/bitmask_buffer.hpp"
+
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
@@ -55,8 +57,6 @@
 
 namespace sirius::nvrtc {
 
-using mask_buffer = typename decltype(cudf::column::contents::null_mask)::element_type;
-
 /** @brief Which rows of a selector column `poison_mask::select` takes from its `passing` mask. */
 enum class row_test : std::uint8_t {
   is_true,  ///< The rows whose BOOL8 selector value is valid and true.
@@ -91,7 +91,7 @@ class poison_mask {
    * @param sites The overflow sites of the kernel, which borrow nodes of the evaluated expression
    * trees.
    */
-  poison_mask(mask_buffer bits, cudf::size_type num_rows, std::vector<overflow_site> sites);
+  poison_mask(bitmask_buffer bits, cudf::size_type num_rows, std::vector<overflow_site> sites);
 
   /** @brief Returns whether no row is poisoned. */
   [[nodiscard]] bool empty() const noexcept { return _bits == nullptr; }
@@ -158,9 +158,9 @@ class poison_mask {
     rmm::device_async_resource_ref mr) const;
 
  private:
-  std::unique_ptr<mask_buffer> _bits;  ///< Null exactly when no row is poisoned.
-  cudf::size_type _num_rows{0};        ///< The rows `_bits` covers.
-  std::vector<overflow_site> _sites;   ///< In the order they were reported, without repeats.
+  std::unique_ptr<bitmask_buffer> _bits;  ///< Null exactly when no row is poisoned.
+  cudf::size_type _num_rows{0};           ///< The rows `_bits` covers.
+  std::vector<overflow_site> _sites;      ///< In the order they were reported, without repeats.
 };
 
 }  // namespace sirius::nvrtc

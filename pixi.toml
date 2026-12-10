@@ -31,7 +31,7 @@ cxx-compiler = "*"
 git = "*"
 make = "*"
 ninja = "*"
-sccache = "=0.20.1" # Version must match sccache version installed by mozilla-actions/sccache-action in GH workflows
+sccache = "=0.21.0" # Version must match sccache version installed by mozilla-actions/sccache-action in GH workflows
 unzip = "*"
 clang = "22.*"
 wget = "*"

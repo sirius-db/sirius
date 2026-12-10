@@ -54,9 +54,8 @@ namespace sirius::planner {
  * only, or different ones on the two sides, are removed. The projection rebuilds the removed
  * region's output columns in their order, so nothing above it changes.
  *
- * Call after `convert_mark_joins` and before `duckdb::ColumnBindingResolver`.
- * `sirius_optimizer_hook` runs both last, after `push_partial_aggregates_below_joins`, so that its
- * conversion is the one `sirius_physical_plan_generator::create_plan` would make. New table indexes
+ * Call after `convert_mark_joins` and before `duckdb::ColumnBindingResolver`. The optimizer hook
+ * runs sharing after subquery aggregate reuse and partial aggregate pushdown. New table indexes
  * are allocated from @p binder, strictly above every index already bound in @p plan (including any
  * pre-optimizer CTE reads recorded in `delim_cte_proofs`) and leaving @p binder strictly past them
  * for subsequent passes. If it throws, discard the plan.

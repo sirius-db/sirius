@@ -22,6 +22,7 @@
 
 // test
 #include "ast_test_support.hpp"
+#include "cudf/column_data_buffer.hpp"
 
 #include <catch.hpp>
 #include <utils/cudf_column_builders.hpp>
@@ -128,7 +129,7 @@ TEST_CASE(
         cudf::cast(contents.children[0]->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
       return cudf::make_strings_column(rows,
                                        std::move(offsets),
-                                       std::move(*contents.data),
+                                       sirius::strings_data_buffer(std::move(*contents.data)),
                                        null_count,
                                        std::move(*contents.null_mask));
     };
