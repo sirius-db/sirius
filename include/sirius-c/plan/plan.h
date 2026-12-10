@@ -21,10 +21,10 @@ extern "C" {
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
  * A plan is a Parquet scan of a local file or of an S3 object, and filters over it. Expressions
- * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests, a
- * cast to Float64 and calls of the builtin functions `like`, `year` and `substring`. Each node
- * retains its input. Nodes are never fused or reordered. Node chains and expression trees are
- * limited to 256 levels to bound traversal and destruction stack use.
+ * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests,
+ * casts and calls of the builtin functions `like`, `year` and `substring`. Each node retains
+ * its input. Nodes are never fused or reordered. Node chains and expression trees are limited
+ * to 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -172,43 +172,47 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_null(sirius_data_type type
 /** Fixed-width selector of a logical connective. */
 typedef uint32_t sirius_logical;
 enum { SIRIUS_LOGICAL_AND = 0, SIRIUS_LOGICAL_OR = 1 };
-/** Combine two Boolean expressions of compatible scopes with SQL three-valued AND or OR. The
- * result is Boolean, nullable if either operand is nullable.
+/** Combine two or more Boolean expressions of compatible scopes with SQL three-valued AND or
+ * OR. operands holds operand_count expressions, at least 2. The result is Boolean, nullable if
+ * any operand is nullable. Its depth is one more than that of its deepest operand, whatever
+ * their number, so a long conjunction needs no balancing. operands, each operand and
+ * out_expression must not be NULL.
  * @code{.c}
- * sirius_expression *both = NULL;
- * sirius_status status = sirius_expression_logical(first, SIRIUS_LOGICAL_AND, second, &both,
- *                                                  NULL);
+ * const sirius_expression *operands[] = {first, second, third};
+ * sirius_expression *all = NULL;
+ * sirius_status status = sirius_expression_logical(SIRIUS_LOGICAL_AND, operands, 3, &all, NULL);
  * @endcode
  */
-SIRIUS_EXPORT sirius_status sirius_expression_logical(const sirius_expression* left,
-                                                      sirius_logical operation,
-                                                      const sirius_expression* right,
+SIRIUS_EXPORT sirius_status sirius_expression_logical(sirius_logical operation,
+                                                      const sirius_expression* const* operands,
+                                                      size_t operand_count,
                                                       sirius_expression** out_expression,
                                                       sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** Fixed-width selector of an arithmetic operation. */
-typedef uint32_t sirius_arithmetic;
+/** Fixed-width selector of a binary operator. */
+typedef uint32_t sirius_binary_operator;
 enum {
-  SIRIUS_ARITHMETIC_ADD      = 0,
-  SIRIUS_ARITHMETIC_SUBTRACT = 1,
-  SIRIUS_ARITHMETIC_MULTIPLY = 2,
-  SIRIUS_ARITHMETIC_DIVIDE   = 3
+  SIRIUS_BINARY_ADD      = 0,
+  SIRIUS_BINARY_SUBTRACT = 1,
+  SIRIUS_BINARY_MULTIPLY = 2,
+  SIRIUS_BINARY_DIVIDE   = 3
 };
-/** Add, subtract, multiply or divide two expressions of one type, Int64 or Float64, and of
- * compatible scopes. Operands are not coerced. The result has the operands' type and is nullable
- * if either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
- * infinity or NaN, as IEEE 754 defines, not NULL.
+/** Apply a binary operator to two expressions of one type and of compatible scopes. Operands
+ * are not coerced; sirius_expression_cast() converts one. The operators add, subtract, multiply
+ * and divide Int64 or Float64 operands. The result has the operands' type and is nullable if
+ * either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
+ * infinity or NaN, as IEEE 754 defines, not NULL. left, right and out_expression must not be
+ * NULL.
  * @code{.c}
  * sirius_expression *revenue = NULL;
- * sirius_status status = sirius_expression_arithmetic(price, SIRIUS_ARITHMETIC_MULTIPLY,
- *                                                     discount, &revenue, NULL);
+ * sirius_status status =
+ *   sirius_expression_binary(price, SIRIUS_BINARY_MULTIPLY, discount, &revenue, NULL);
  * @endcode
  */
-SIRIUS_EXPORT sirius_status sirius_expression_arithmetic(const sirius_expression* left,
-                                                         sirius_arithmetic operation,
-                                                         const sirius_expression* right,
-                                                         sirius_expression** out_expression,
-                                                         sirius_error** out_error)
-  SIRIUS_C_NOEXCEPT;
+SIRIUS_EXPORT sirius_status sirius_expression_binary(const sirius_expression* left,
+                                                     sirius_binary_operator operation,
+                                                     const sirius_expression* right,
+                                                     sirius_expression** out_expression,
+                                                     sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Compare two expressions with identical types and compatible scopes. An unscoped
  * expression is compatible with either scope; otherwise both must reference the same input node.
  * Int64, Int32, Float64, Date32 and String support all comparisons, strings by byte order; Boolean
@@ -238,16 +242,26 @@ SIRIUS_EXPORT sirius_status sirius_plan_filter(const sirius_plan_node* input,
                                                const sirius_expression* predicate,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** Choose between two expressions of one type and of compatible scopes: then where the Boolean
- * condition is true, otherwise where it is false or NULL. The result has that type and is
- * nullable if either choice is.
+/** One branch of a sirius_expression_case(): value where the Boolean condition is true. Both
+ * are borrowed for the call. */
+typedef struct sirius_case_branch {
+  const sirius_expression* condition;
+  const sirius_expression* value;
+} sirius_case_branch;
+/** Choose between expressions of one type and of compatible scopes: the value of the first of
+ * the branch_count branches, at least 1, whose condition is true, and otherwise where no
+ * condition is true. A condition that is false or NULL does not choose its branch. The result
+ * has the type of the values and is nullable if a value or otherwise is. Its depth is one more
+ * than that of the deepest of the conditions, the values and otherwise, whatever the number of
+ * branches. branches, each condition and value, otherwise and out_expression must not be NULL.
  * @code{.c}
- * sirius_expression *urgent = NULL;
- * sirius_status status = sirius_expression_case(is_urgent, one, zero, &urgent, NULL);
+ * const sirius_case_branch branches[] = {{is_urgent, two}, {is_high, one}};
+ * sirius_expression *priority = NULL;
+ * sirius_status status = sirius_expression_case(branches, 2, zero, &priority, NULL);
  * @endcode
  */
-SIRIUS_EXPORT sirius_status sirius_expression_case(const sirius_expression* condition,
-                                                   const sirius_expression* then,
+SIRIUS_EXPORT sirius_status sirius_expression_case(const sirius_case_branch* branches,
+                                                   size_t branch_count,
                                                    const sirius_expression* otherwise,
                                                    sirius_expression** out_expression,
                                                    sirius_error** out_error) SIRIUS_C_NOEXCEPT;
@@ -283,9 +297,19 @@ SIRIUS_EXPORT sirius_status sirius_expression_is_null(const sirius_expression* i
 SIRIUS_EXPORT sirius_status sirius_expression_not(const sirius_expression* input,
                                                   sirius_expression** out_expression,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** The value of an Int32 or Int64 expression as a Float64. type, the type of the result, is
- * SIRIUS_TYPE_FLOAT64; an input of any other type and any other type are refused. The result
- * has the nullability and the scope of input. input and out_expression must not be NULL.
+/** Convert an expression to another type. No operation converts an operand by itself, so every
+ * conversion in a plan is a cast. type is the type of the result. The casts are:
+ *
+ * - Int32 to Int64 and Int32 to Float64, which are exact.
+ * - Int64 to Float64. A value that no Float64 holds, beyond 2^53 in magnitude, becomes the
+ *   nearest Float64.
+ * - Float64 to Int32 and Float64 to Int64. The value is rounded to the nearest integer, a half
+ *   to the even one. These are the casts that can fail at run time: the result for NaN, an
+ *   infinity or a rounded value outside the type of the result is not specified yet.
+ *
+ * Any other pair of types, also a cast to the type of input, is refused. The result has the
+ * nullability and the scope of input, and is NULL where input is. input and out_expression must
+ * not be NULL.
  * @code{.c}
  * sirius_expression *available = NULL;
  * sirius_status status =

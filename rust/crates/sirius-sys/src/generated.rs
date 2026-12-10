@@ -86,13 +86,35 @@ pub type sirius_logical = u32;
 pub const SIRIUS_LOGICAL_AND: _bindgen_ty_5 = 0;
 pub const SIRIUS_LOGICAL_OR: _bindgen_ty_5 = 1;
 pub type _bindgen_ty_5 = ::core::ffi::c_uint;
-/// Fixed-width selector of an arithmetic operation.
-pub type sirius_arithmetic = u32;
-pub const SIRIUS_ARITHMETIC_ADD: _bindgen_ty_6 = 0;
-pub const SIRIUS_ARITHMETIC_SUBTRACT: _bindgen_ty_6 = 1;
-pub const SIRIUS_ARITHMETIC_MULTIPLY: _bindgen_ty_6 = 2;
-pub const SIRIUS_ARITHMETIC_DIVIDE: _bindgen_ty_6 = 3;
+/// Fixed-width selector of a binary operator.
+pub type sirius_binary_operator = u32;
+pub const SIRIUS_BINARY_ADD: _bindgen_ty_6 = 0;
+pub const SIRIUS_BINARY_SUBTRACT: _bindgen_ty_6 = 1;
+pub const SIRIUS_BINARY_MULTIPLY: _bindgen_ty_6 = 2;
+pub const SIRIUS_BINARY_DIVIDE: _bindgen_ty_6 = 3;
 pub type _bindgen_ty_6 = ::core::ffi::c_uint;
+/** One branch of a sirius_expression_case(): value where the Boolean condition is true. Both
+ are borrowed for the call.*/
+#[repr(C)]
+pub struct sirius_case_branch {
+    pub condition: *const sirius_expression,
+    pub value: *const sirius_expression,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of sirius_case_branch",
+    ][::core::mem::size_of::<sirius_case_branch>() - 16usize];
+    [
+        "Alignment of sirius_case_branch",
+    ][::core::mem::align_of::<sirius_case_branch>() - 8usize];
+    [
+        "Offset of field: sirius_case_branch::condition",
+    ][::core::mem::offset_of!(sirius_case_branch, condition) - 0usize];
+    [
+        "Offset of field: sirius_case_branch::value",
+    ][::core::mem::offset_of!(sirius_case_branch, value) - 8usize];
+};
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
     /** Acquire another owning reference without allocating. A null handle is allowed.
@@ -354,32 +376,37 @@ unsafe extern "C" {
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Combine two Boolean expressions of compatible scopes with SQL three-valued AND or OR. The
- result is Boolean, nullable if either operand is nullable.
+    /** Combine two or more Boolean expressions of compatible scopes with SQL three-valued AND or
+ OR. operands holds operand_count expressions, at least 2. The result is Boolean, nullable if
+ any operand is nullable. Its depth is one more than that of its deepest operand, whatever
+ their number, so a long conjunction needs no balancing. operands, each operand and
+ out_expression must not be NULL.
  ```c
- sirius_expression *both = NULL;
- sirius_status status = sirius_expression_logical(first, SIRIUS_LOGICAL_AND, second, &both,
-                                                  NULL);
+ const sirius_expression *operands[] = {first, second, third};
+ sirius_expression *all = NULL;
+ sirius_status status = sirius_expression_logical(SIRIUS_LOGICAL_AND, operands, 3, &all, NULL);
  ```*/
     pub fn sirius_expression_logical(
-        left: *const sirius_expression,
         operation: sirius_logical,
-        right: *const sirius_expression,
+        operands: *const *const sirius_expression,
+        operand_count: usize,
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Add, subtract, multiply or divide two expressions of one type, Int64 or Float64, and of
- compatible scopes. Operands are not coerced. The result has the operands' type and is nullable
- if either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
- infinity or NaN, as IEEE 754 defines, not NULL.
+    /** Apply a binary operator to two expressions of one type and of compatible scopes. Operands
+ are not coerced; sirius_expression_cast() converts one. The operators add, subtract, multiply
+ and divide Int64 or Float64 operands. The result has the operands' type and is nullable if
+ either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
+ infinity or NaN, as IEEE 754 defines, not NULL. left, right and out_expression must not be
+ NULL.
  ```c
  sirius_expression *revenue = NULL;
- sirius_status status = sirius_expression_arithmetic(price, SIRIUS_ARITHMETIC_MULTIPLY,
-                                                     discount, &revenue, NULL);
+ sirius_status status =
+   sirius_expression_binary(price, SIRIUS_BINARY_MULTIPLY, discount, &revenue, NULL);
  ```*/
-    pub fn sirius_expression_arithmetic(
+    pub fn sirius_expression_binary(
         left: *const sirius_expression,
-        operation: sirius_arithmetic,
+        operation: sirius_binary_operator,
         right: *const sirius_expression,
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
@@ -415,16 +442,20 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Choose between two expressions of one type and of compatible scopes: then where the Boolean
- condition is true, otherwise where it is false or NULL. The result has that type and is
- nullable if either choice is.
+    /** Choose between expressions of one type and of compatible scopes: the value of the first of
+ the branch_count branches, at least 1, whose condition is true, and otherwise where no
+ condition is true. A condition that is false or NULL does not choose its branch. The result
+ has the type of the values and is nullable if a value or otherwise is. Its depth is one more
+ than that of the deepest of the conditions, the values and otherwise, whatever the number of
+ branches. branches, each condition and value, otherwise and out_expression must not be NULL.
  ```c
- sirius_expression *urgent = NULL;
- sirius_status status = sirius_expression_case(is_urgent, one, zero, &urgent, NULL);
+ const sirius_case_branch branches[] = {{is_urgent, two}, {is_high, one}};
+ sirius_expression *priority = NULL;
+ sirius_status status = sirius_expression_case(branches, 2, zero, &priority, NULL);
  ```*/
     pub fn sirius_expression_case(
-        condition: *const sirius_expression,
-        then: *const sirius_expression,
+        branches: *const sirius_case_branch,
+        branch_count: usize,
         otherwise: *const sirius_expression,
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
@@ -463,9 +494,19 @@ unsafe extern "C" {
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** The value of an Int32 or Int64 expression as a Float64. type, the type of the result, is
- SIRIUS_TYPE_FLOAT64; an input of any other type and any other type are refused. The result
- has the nullability and the scope of input. input and out_expression must not be NULL.
+    /** Convert an expression to another type. No operation converts an operand by itself, so every
+ conversion in a plan is a cast. type is the type of the result. The casts are:
+
+ - Int32 to Int64 and Int32 to Float64, which are exact.
+ - Int64 to Float64. A value that no Float64 holds, beyond 2^53 in magnitude, becomes the
+   nearest Float64.
+ - Float64 to Int32 and Float64 to Int64. The value is rounded to the nearest integer, a half
+   to the even one. These are the casts that can fail at run time: the result for NaN, an
+   infinity or a rounded value outside the type of the result is not specified yet.
+
+ Any other pair of types, also a cast to the type of input, is refused. The result has the
+ nullability and the scope of input, and is NULL where input is. input and out_expression must
+ not be NULL.
  ```c
  sirius_expression *available = NULL;
  sirius_status status =

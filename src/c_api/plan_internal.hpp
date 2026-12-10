@@ -45,18 +45,20 @@ struct date {
   int32_t days;
 };
 struct logical {
-  owner<sirius_expression> left;
-  owner<sirius_expression> right;
+  std::vector<owner<sirius_expression>> operands;
   sirius_logical operation;
 };
-struct arithmetic {
+struct binary {
   owner<sirius_expression> left;
   owner<sirius_expression> right;
-  sirius_arithmetic operation;
+  sirius_binary_operator operation;
+};
+struct case_branch {
+  owner<sirius_expression> condition;
+  owner<sirius_expression> value;
 };
 struct choice {
-  owner<sirius_expression> condition;
-  owner<sirius_expression> then;
+  std::vector<case_branch> branches;
   owner<sirius_expression> otherwise;
 };
 struct like {
@@ -124,7 +126,7 @@ struct sirius_expression {
                                   sirius::c_api::plan::date,
                                   std::string,
                                   sirius::c_api::plan::logical,
-                                  sirius::c_api::plan::arithmetic,
+                                  sirius::c_api::plan::binary,
                                   sirius::c_api::plan::choice,
                                   sirius::c_api::plan::like,
                                   sirius::c_api::plan::is_not_null,

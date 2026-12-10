@@ -35,6 +35,7 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   filter       = SIRIUS_NODE_FILTER
 };
 
+struct CaseBranch;
 /** @brief A typed expression retaining its input scope and children.
  * @par Errors
  * Construction returns ErrorCode::allocation_failure if allocation fails and
@@ -176,7 +177,20 @@ class Expression {
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> and_(const Expression& right) const noexcept
   {
-    return logical(SIRIUS_LOGICAL_AND, right);
+    const Expression operands[] = {*this, right};
+    return logical(SIRIUS_LOGICAL_AND, operands);
+  }
+
+  /// SQL three-valued AND of two or more Boolean expressions of compatible scopes. The result
+  /// is one level deeper than its deepest operand, whatever their number.
+  /// @code{.cpp}
+  /// const sirius::Expression operands[] = {*first, *second, *third};
+  /// auto all = sirius::Expression::and_(operands);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> and_(
+    std::span<const Expression> operands) noexcept
+  {
+    return logical(SIRIUS_LOGICAL_AND, operands);
   }
 
   /// SQL three-valued OR of this Boolean expression and another of a compatible scope.
@@ -185,7 +199,20 @@ class Expression {
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> or_(const Expression& right) const noexcept
   {
-    return logical(SIRIUS_LOGICAL_OR, right);
+    const Expression operands[] = {*this, right};
+    return logical(SIRIUS_LOGICAL_OR, operands);
+  }
+
+  /// SQL three-valued OR of two or more Boolean expressions of compatible scopes. The result
+  /// is one level deeper than its deepest operand, whatever their number.
+  /// @code{.cpp}
+  /// const sirius::Expression operands[] = {*first, *second, *third};
+  /// auto any = sirius::Expression::or_(operands);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> or_(
+    std::span<const Expression> operands) noexcept
+  {
+    return logical(SIRIUS_LOGICAL_OR, operands);
   }
 
   /// This Boolean expression's choice between two expressions of one type: @p then where it
@@ -196,13 +223,24 @@ class Expression {
   [[nodiscard]] std::expected<Expression, Error> case_(const Expression& then,
                                                        const Expression& otherwise) const noexcept
   {
+    const sirius_case_branch branch{handle_, then.handle_};
     sirius_expression* result = nullptr;
     sirius_error* diagnostic  = nullptr;
-    const auto status =
-      sirius_expression_case(handle_, then.handle_, otherwise.handle_, &result, &diagnostic);
+    const auto status = sirius_expression_case(&branch, 1, otherwise.handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Expression(result);
   }
+
+  /// The choice between expressions of one type: the value of the first of one or more
+  /// @p branches whose condition is true, and @p otherwise where no condition is true. The
+  /// result is one level deeper than the deepest of the conditions, the values and
+  /// @p otherwise, whatever the number of branches.
+  /// @code{.cpp}
+  /// const sirius::CaseBranch branches[] = {{*is_urgent, *two}, {*is_high, *one}};
+  /// auto priority = sirius::Expression::case_(branches, *zero);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> case_(std::span<const CaseBranch> branches,
+                                                              const Expression& otherwise) noexcept;
 
   /// The sum of this expression and another of the same type, Int64 or Float64. Operands are
   /// not coerced; other types return ErrorCode::invalid_argument.
@@ -211,7 +249,7 @@ class Expression {
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> add(const Expression& right) const noexcept
   {
-    return arithmetic(SIRIUS_ARITHMETIC_ADD, right);
+    return binary(SIRIUS_BINARY_ADD, right);
   }
 
   /// This expression minus another of the same type, Int64 or Float64.
@@ -220,7 +258,7 @@ class Expression {
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> sub(const Expression& right) const noexcept
   {
-    return arithmetic(SIRIUS_ARITHMETIC_SUBTRACT, right);
+    return binary(SIRIUS_BINARY_SUBTRACT, right);
   }
 
   /// The product of this expression and another of the same type, Int64 or Float64.
@@ -229,7 +267,7 @@ class Expression {
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> mul(const Expression& right) const noexcept
   {
-    return arithmetic(SIRIUS_ARITHMETIC_MULTIPLY, right);
+    return binary(SIRIUS_BINARY_MULTIPLY, right);
   }
 
   /// This Float64 expression divided by another. Int64 operands return
@@ -239,7 +277,7 @@ class Expression {
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> div(const Expression& right) const noexcept
   {
-    return arithmetic(SIRIUS_ARITHMETIC_DIVIDE, right);
+    return binary(SIRIUS_BINARY_DIVIDE, right);
   }
 
   /// Whether this expression, of any type, is not NULL: a Boolean that is never NULL.
@@ -282,8 +320,11 @@ class Expression {
     return Expression(result);
   }
 
-  /// The value of this Int32 or Int64 expression as a Float64, nullable as this expression is.
-  /// Any other input type or @p type returns ErrorCode::invalid_argument.
+  /// This expression converted to @p type, nullable as this expression is. An Int32 converts
+  /// to Int64 or Float64 and an Int64 to Float64, to the nearest one where no Float64 holds the
+  /// value. A Float64 converts to Int32 or Int64, rounded to the nearest integer, a half to the
+  /// even one; the result for NaN, an infinity or a value outside @p type is not specified yet.
+  /// Any other pair of types returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// auto available = availqty->cast(sirius::DataType::float64);
   /// @endcode
@@ -365,22 +406,32 @@ class Expression {
   [[nodiscard]] bool nullable() const noexcept { return sirius_expression_nullable(handle_) != 0; }
 
  private:
-  [[nodiscard]] std::expected<Expression, Error> logical(sirius_logical op,
-                                                         const Expression& right) const noexcept
+  [[nodiscard]] static std::expected<Expression, Error> logical(
+    sirius_logical op, std::span<const Expression> operands) noexcept
   {
-    sirius_expression* result = nullptr;
-    sirius_error* diagnostic  = nullptr;
-    const auto status = sirius_expression_logical(handle_, op, right.handle_, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return Expression(result);
+    try {
+      std::vector<const sirius_expression*> handles;
+      handles.reserve(operands.size());
+      for (const auto& operand : operands)
+        handles.push_back(operand.handle_);
+      sirius_expression* result = nullptr;
+      sirius_error* diagnostic  = nullptr;
+      const auto status =
+        sirius_expression_logical(op, handles.data(), handles.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return Expression(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
   }
-  [[nodiscard]] std::expected<Expression, Error> arithmetic(sirius_arithmetic op,
-                                                            const Expression& right) const noexcept
+  [[nodiscard]] std::expected<Expression, Error> binary(sirius_binary_operator op,
+                                                        const Expression& right) const noexcept
   {
     sirius_expression* result = nullptr;
     sirius_error* diagnostic  = nullptr;
-    const auto status =
-      sirius_expression_arithmetic(handle_, op, right.handle_, &result, &diagnostic);
+    const auto status = sirius_expression_binary(handle_, op, right.handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Expression(result);
   }
@@ -388,6 +439,34 @@ class Expression {
   sirius_expression* handle_;
   friend class PlanNode;
 };
+/// One branch of Expression::case_(): @p value where the Boolean @p condition is true.
+/// @code{.cpp}
+/// sirius::CaseBranch urgent{*is_urgent, *two};
+/// @endcode
+struct CaseBranch {
+  Expression condition;
+  Expression value;
+};
+inline std::expected<Expression, Error> Expression::case_(std::span<const CaseBranch> branches,
+                                                          const Expression& otherwise) noexcept
+{
+  try {
+    std::vector<sirius_case_branch> handles;
+    handles.reserve(branches.size());
+    for (const auto& branch : branches)
+      handles.push_back({branch.condition.handle_, branch.value.handle_});
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_case(
+      handles.data(), handles.size(), otherwise.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+  } catch (const std::length_error&) {
+    return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+  }
+}
 /** @brief An immutable physical operator retaining its schema, input, and predicate.
  * @par Errors
  * Construction returns ErrorCode::allocation_failure if allocation fails and
