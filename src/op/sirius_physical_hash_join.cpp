@@ -3166,8 +3166,12 @@ std::unique_ptr<cudf::table> sirius_physical_hash_join::build_count_table(
 {
   fill_unmatched_counts(counts, _build_counts->unmatched_fill, stream);
   auto const rows = static_cast<cudf::size_type>(counts.size());
-  auto values     = std::make_unique<cudf::column>(
-    cudf::data_type{cudf::type_id::INT64}, rows, counts.release(), rmm::device_buffer{}, 0);
+  auto values =
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
+                                   rows,
+                                   counts.release(),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
+                                   0);
   // Equal build keys, NULLs among them, make one group: P build rows each carry the key's count.
   cudf::groupby::groupby grouped(cudf::table_view({build_view.column(_build_counts->build_key)}),
                                  cudf::null_policy::INCLUDE);
