@@ -1,0 +1,222 @@
+{
+  "attempt": {
+    "query_hi": 117739199433703109,
+    "query_lo": -6374302318376360694,
+    "epoch": 1
+  },
+  "producer": {
+    "fe_build": "8a8e18642450fba09149c8a3f149abefa043c2b7",
+    "iceberg_identity_column_optimize": false,
+    "incremental_scan_ranges": false,
+    "catalog_kind": "iceberg"
+  },
+  "members": [
+    {
+      "instance": [
+        117739199433703109,
+        -6374302318376360693
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "root",
+      "sends_to": null,
+      "exchange_id": null,
+      "required_services": [
+        "brpc"
+      ]
+    }
+  ],
+  "scans": [
+    {
+      "node_id": 0,
+      "instance": [
+        117739199433703109,
+        -6374302318376360693
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 7126270503378544383,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/metadata/00003-4ea21b75-2aa6-48f3-b4d1-ac3d83d9cc6f.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+              "size": 2223224
+            }
+          ],
+          "sidecars": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-31-9830f69e-515a-40cc-8e66-44dcc400fd7c-00001-deletes.parquet",
+              "size": 1593
+            }
+          ],
+          "delete_kinds": [
+            "position"
+          ],
+          "edges": [
+            {
+              "data_file": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+              "sidecar": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-31-9830f69e-515a-40cc-8e66-44dcc400fd7c-00001-deletes.parquet",
+              "sidecar_size": 1593,
+              "target_key": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet"
+            }
+          ],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "big_int",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "varchar",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 4,
+          "length": 80461
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 80465,
+          "length": 67061
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 147526,
+          "length": 87161
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 234687,
+          "length": 70277
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 304964,
+          "length": 88769
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 393733,
+          "length": 71081
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 464814,
+          "length": 89037
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 553851,
+          "length": 71349
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 625200,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 714505,
+          "length": 71348
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 785853,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 875158,
+          "length": 71349
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 946507,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1035812,
+          "length": 71349
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1107161,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1196466,
+          "length": 71348
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1267814,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1357119,
+          "length": 71348
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1428467,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1517772,
+          "length": 71349
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1589121,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1678426,
+          "length": 71349
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1749775,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1839080,
+          "length": 71349
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1910429,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 1999734,
+          "length": 71349
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 2071083,
+          "length": 89305
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d2/data/00000-28-d4ae140b-8225-474c-ad8a-cdb112acbc5f-0-00001.parquet",
+          "offset": 2160388,
+          "length": 62836
+        }
+      ]
+    }
+  ]
+}

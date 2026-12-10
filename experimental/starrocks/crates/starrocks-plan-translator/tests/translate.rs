@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use starrocks_plan_translator::{
-    ExchangeInput, ExtensionRegistry, PlanTranslator, TranslateError, TranslatedPlan, URN_BOOLEAN,
-    URN_COMPARISON, translate_fragment,
+    CnReason, ExchangeInput, ExtensionRegistry, LakeClassKind, LakeOutcome, PlanTranslator,
+    ReasonCode, TranslateError, TranslatedPlan, URN_BOOLEAN, URN_COMPARISON, translate_fragment,
 };
 use starrocks_thrift::data_sinks::{TDataSink, TDataSinkType, TDataStreamSink};
 use starrocks_thrift::descriptors::{
@@ -2635,20 +2635,25 @@ fn integer_literals_match_narrow_widths() {
     }
 }
 
-/// Verifies an HDFS scan node produces the same named-table read as a file scan.
+/// A table's name is not evidence for a lake assignment.
 #[test]
-fn hdfs_scan_produces_named_table() {
-    let translated = translate_fragment(&params(
+fn hdfs_scan_without_receipt_refuses_instead_of_reading_the_table_name() {
+    let result = translate_fragment(&params(
         Some(TPlan::new(vec![hdfs_scan_node(0, 0)])),
         Some(base_desc()),
         None,
-    ))
-    .unwrap();
-    assert_eq!(translated.output_names, vec!["id", "name"]);
-    assert_eq!(
-        read_named_table_names(&translated.plan),
-        vec!["tpch", "users"]
-    );
+    ));
+    assert!(matches!(
+        result,
+        Err(TranslateError::Lake {
+            outcome: LakeOutcome {
+                class: LakeClassKind::Unsupported,
+                reason: ReasonCode::Cn(CnReason::MISSING_EVIDENCE),
+                phase: 2
+            },
+            ..
+        })
+    ));
 }
 
 /// Verifies a project emits its expressions starting after the input columns.

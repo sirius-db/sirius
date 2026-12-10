@@ -1,0 +1,102 @@
+{
+  "attempt": {
+    "query_hi": 117739121843467444,
+    "query_lo": -7181911164541467294,
+    "epoch": 1
+  },
+  "producer": {
+    "fe_build": "8a8e18642450fba09149c8a3f149abefa043c2b7",
+    "iceberg_identity_column_optimize": false,
+    "incremental_scan_ranges": false,
+    "catalog_kind": "iceberg"
+  },
+  "members": [
+    {
+      "instance": [
+        117739121843467444,
+        -7181911164541467293
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "root",
+      "sends_to": null,
+      "exchange_id": null,
+      "required_services": [
+        "brpc"
+      ]
+    }
+  ],
+  "scans": [
+    {
+      "node_id": 0,
+      "instance": [
+        117739121843467444,
+        -7181911164541467293
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 6879787987942317598,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/metadata/00003-3afaa832-4dcb-4b4b-b0fe-e5c912349b78.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-38-a3549317-e024-44a2-a122-b63868ad2b12-0-00001.parquet",
+              "size": 684
+            },
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-37-019fb233-a160-44be-bee5-729bd96bce9f-0-00001.parquet",
+              "size": 663
+            }
+          ],
+          "sidecars": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-41-b3fef54e-33a9-441a-9a33-cb6b0729b953-00001-deletes.parquet",
+              "size": 1399
+            }
+          ],
+          "delete_kinds": [
+            "position"
+          ],
+          "edges": [
+            {
+              "data_file": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-37-019fb233-a160-44be-bee5-729bd96bce9f-0-00001.parquet",
+              "sidecar": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-41-b3fef54e-33a9-441a-9a33-cb6b0729b953-00001-deletes.parquet",
+              "sidecar_size": 1399,
+              "target_key": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-37-019fb233-a160-44be-bee5-729bd96bce9f-0-00001.parquet"
+            },
+            {
+              "data_file": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-38-a3549317-e024-44a2-a122-b63868ad2b12-0-00001.parquet",
+              "sidecar": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-41-b3fef54e-33a9-441a-9a33-cb6b0729b953-00001-deletes.parquet",
+              "sidecar_size": 1399,
+              "target_key": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-38-a3549317-e024-44a2-a122-b63868ad2b12-0-00001.parquet"
+            }
+          ],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "big_int",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "varchar",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-38-a3549317-e024-44a2-a122-b63868ad2b12-0-00001.parquet",
+          "offset": 0,
+          "length": 684
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d3/data/00000-37-019fb233-a160-44be-bee5-729bd96bce9f-0-00001.parquet",
+          "offset": 0,
+          "length": 663
+        }
+      ]
+    }
+  ]
+}

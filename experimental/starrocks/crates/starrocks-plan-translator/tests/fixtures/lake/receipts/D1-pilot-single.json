@@ -1,0 +1,92 @@
+{
+  "attempt": {
+    "query_hi": 117739121549344320,
+    "query_lo": -8790320141873785729,
+    "epoch": 1
+  },
+  "producer": {
+    "fe_build": "8a8e18642450fba09149c8a3f149abefa043c2b7",
+    "iceberg_identity_column_optimize": false,
+    "incremental_scan_ranges": false,
+    "catalog_kind": "iceberg"
+  },
+  "members": [
+    {
+      "instance": [
+        117739121549344320,
+        -8790320141873785728
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "root",
+      "sends_to": null,
+      "exchange_id": null,
+      "required_services": [
+        "brpc"
+      ]
+    }
+  ],
+  "scans": [
+    {
+      "node_id": 0,
+      "instance": [
+        117739121549344320,
+        -8790320141873785728
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 509538506138092690,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d1/metadata/00002-a5895f02-cf9c-4bad-a4f2-94cfe6b3a42b.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d1/data/00000-21-46ae8d10-b9e1-4d13-841c-3204605d8eae-0-00001.parquet",
+              "size": 869
+            }
+          ],
+          "sidecars": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d1/data/00000-23-e7f62749-3a18-4d95-a62c-19baba03bd23-00001-deletes.parquet",
+              "size": 1477
+            }
+          ],
+          "delete_kinds": [
+            "position"
+          ],
+          "edges": [
+            {
+              "data_file": "s3://fixture-bucket-1/warehouse/pilot/stage2_d1/data/00000-21-46ae8d10-b9e1-4d13-841c-3204605d8eae-0-00001.parquet",
+              "sidecar": "s3://fixture-bucket-1/warehouse/pilot/stage2_d1/data/00000-23-e7f62749-3a18-4d95-a62c-19baba03bd23-00001-deletes.parquet",
+              "sidecar_size": 1477,
+              "target_key": "s3://fixture-bucket-1/warehouse/pilot/stage2_d1/data/00000-21-46ae8d10-b9e1-4d13-841c-3204605d8eae-0-00001.parquet"
+            }
+          ],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "big_int",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "boolean",
+              "source": "physical"
+            },
+            {
+              "field_id": 3,
+              "ty": "varchar",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_d1/data/00000-21-46ae8d10-b9e1-4d13-841c-3204605d8eae-0-00001.parquet",
+          "offset": 0,
+          "length": 869
+        }
+      ]
+    }
+  ]
+}

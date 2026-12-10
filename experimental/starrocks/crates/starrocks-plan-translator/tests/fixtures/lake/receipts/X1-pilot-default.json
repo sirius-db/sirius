@@ -1,0 +1,238 @@
+{
+  "attempt": {
+    "query_hi": 117739122062687934,
+    "query_lo": -5855823506256364337,
+    "epoch": 1
+  },
+  "producer": {
+    "fe_build": "8a8e18642450fba09149c8a3f149abefa043c2b7",
+    "iceberg_identity_column_optimize": false,
+    "incremental_scan_ranges": false,
+    "catalog_kind": "iceberg"
+  },
+  "members": [
+    {
+      "instance": [
+        117739122062687934,
+        -5855823506256364336
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "root",
+      "sends_to": null,
+      "exchange_id": null,
+      "required_services": [
+        "brpc"
+      ]
+    },
+    {
+      "instance": [
+        117739122062687934,
+        -5855823506256364335
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "sender",
+      "sends_to": [
+        117739122062687934,
+        -5855823506256364336
+      ],
+      "exchange_id": 9,
+      "required_services": [
+        "brpc"
+      ]
+    },
+    {
+      "instance": [
+        117739122062687934,
+        -5855823506256364332
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "sender",
+      "sends_to": [
+        117739122062687934,
+        -5855823506256364335
+      ],
+      "exchange_id": 2,
+      "required_services": [
+        "brpc"
+      ]
+    },
+    {
+      "instance": [
+        117739122062687934,
+        -5855823506256364334
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "sender",
+      "sends_to": [
+        117739122062687934,
+        -5855823506256364335
+      ],
+      "exchange_id": 8,
+      "required_services": [
+        "brpc"
+      ]
+    },
+    {
+      "instance": [
+        117739122062687934,
+        -5855823506256364333
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "sender",
+      "sends_to": [
+        117739122062687934,
+        -5855823506256364334
+      ],
+      "exchange_id": 5,
+      "required_services": [
+        "brpc"
+      ]
+    }
+  ],
+  "scans": [
+    {
+      "node_id": 1,
+      "instance": [
+        117739122062687934,
+        -5855823506256364332
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 1473074702748799856,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/metadata/00002-869de0cc-df1e-4123-a54e-10b189de0e6f.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/00000-57-6f2b84ac-f838-449c-8c1a-c82bb2daf7ec-0-00001.parquet",
+              "size": 626
+            }
+          ],
+          "sidecars": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/eq-ed619941-903e-4bf8-a7e3-184c88cdccef.parquet",
+              "size": 455
+            }
+          ],
+          "delete_kinds": [
+            "equality"
+          ],
+          "edges": [],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "integer",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "varchar",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": []
+    },
+    {
+      "node_id": 3,
+      "instance": [
+        117739122062687934,
+        -5855823506256364334
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 1473074702748799856,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/metadata/00002-869de0cc-df1e-4123-a54e-10b189de0e6f.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/00000-57-6f2b84ac-f838-449c-8c1a-c82bb2daf7ec-0-00001.parquet",
+              "size": 626
+            }
+          ],
+          "sidecars": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/eq-ed619941-903e-4bf8-a7e3-184c88cdccef.parquet",
+              "size": 455
+            }
+          ],
+          "delete_kinds": [
+            "equality"
+          ],
+          "edges": [],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "integer",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "varchar",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/00000-57-6f2b84ac-f838-449c-8c1a-c82bb2daf7ec-0-00001.parquet",
+          "offset": 4,
+          "length": 622
+        }
+      ]
+    },
+    {
+      "node_id": 4,
+      "instance": [
+        117739122062687934,
+        -5855823506256364333
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 1473074702748799856,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/metadata/00002-869de0cc-df1e-4123-a54e-10b189de0e6f.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/00000-57-6f2b84ac-f838-449c-8c1a-c82bb2daf7ec-0-00001.parquet",
+              "size": 626
+            }
+          ],
+          "sidecars": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/eq-ed619941-903e-4bf8-a7e3-184c88cdccef.parquet",
+              "size": 455
+            }
+          ],
+          "delete_kinds": [
+            "equality"
+          ],
+          "edges": [],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "integer",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "varchar",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_x1/data/eq-ed619941-903e-4bf8-a7e3-184c88cdccef.parquet",
+          "offset": 0,
+          "length": 455
+        }
+      ]
+    }
+  ]
+}

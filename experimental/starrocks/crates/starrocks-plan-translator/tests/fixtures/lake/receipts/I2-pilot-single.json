@@ -1,0 +1,78 @@
+{
+  "attempt": {
+    "query_hi": 117739120818943960,
+    "query_lo": -4717043737780088474,
+    "epoch": 1
+  },
+  "producer": {
+    "fe_build": "8a8e18642450fba09149c8a3f149abefa043c2b7",
+    "iceberg_identity_column_optimize": false,
+    "incremental_scan_ranges": false,
+    "catalog_kind": "iceberg"
+  },
+  "members": [
+    {
+      "instance": [
+        117739120818943960,
+        -4717043737780088473
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "root",
+      "sends_to": null,
+      "exchange_id": null,
+      "required_services": [
+        "brpc"
+      ]
+    }
+  ],
+  "scans": [
+    {
+      "node_id": 0,
+      "instance": [
+        117739120818943960,
+        -4717043737780088473
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 8395634221845395894,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i2/metadata/00002-08a562ba-7cb5-4533-92e6-9991601d5888.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i2/data/00000-0-dd2cb520-b42d-4073-9fd4-2d6dbb577bd0-0-00001.parquet",
+              "size": 869
+            }
+          ],
+          "sidecars": [],
+          "delete_kinds": [],
+          "edges": [],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "big_int",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "boolean",
+              "source": "physical"
+            },
+            {
+              "field_id": 3,
+              "ty": "varchar",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i2/data/00000-0-dd2cb520-b42d-4073-9fd4-2d6dbb577bd0-0-00001.parquet",
+          "offset": 4,
+          "length": 865
+        }
+      ]
+    }
+  ]
+}

@@ -80,6 +80,7 @@ fn translated(lake: bool) -> TranslatedPlan {
         stream_inputs: vec![],
         lake_scans: scans,
         store_properties: vec![],
+        raw_ranges: vec![],
     }
 }
 fn params() -> TExecPlanFragmentParams {

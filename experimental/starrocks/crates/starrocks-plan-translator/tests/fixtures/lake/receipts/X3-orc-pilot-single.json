@@ -1,0 +1,60 @@
+{
+  "attempt": {
+    "query_hi": 117739120579146762,
+    "query_lo": -9170304733339568630,
+    "epoch": 1
+  },
+  "producer": {
+    "fe_build": "8a8e18642450fba09149c8a3f149abefa043c2b7",
+    "iceberg_identity_column_optimize": false,
+    "incremental_scan_ranges": false,
+    "catalog_kind": "file_table"
+  },
+  "members": [
+    {
+      "instance": [
+        117739120579146762,
+        -9170304733339568629
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "root",
+      "sends_to": null,
+      "exchange_id": null,
+      "required_services": [
+        "brpc"
+      ]
+    }
+  ],
+  "scans": [
+    {
+      "node_id": 0,
+      "instance": [
+        117739120579146762,
+        -9170304733339568629
+      ],
+      "complete_once": true,
+      "source": {
+        "plain_files": {
+          "immutable": true,
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/plain/stage2/x3.orc",
+              "size": 323
+            }
+          ],
+          "exact_names": [
+            "id",
+            "payload"
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/plain/stage2/x3.orc",
+          "offset": 0,
+          "length": 323
+        }
+      ]
+    }
+  ]
+}

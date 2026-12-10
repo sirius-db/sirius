@@ -1,0 +1,92 @@
+{
+  "attempt": {
+    "query_hi": 117739121113266597,
+    "query_lo": -6746873584456820648,
+    "epoch": 1
+  },
+  "producer": {
+    "fe_build": "8a8e18642450fba09149c8a3f149abefa043c2b7",
+    "iceberg_identity_column_optimize": false,
+    "incremental_scan_ranges": false,
+    "catalog_kind": "iceberg"
+  },
+  "members": [
+    {
+      "instance": [
+        117739121113266597,
+        -6746873584456820647
+      ],
+      "address": "192.0.2.81:8060",
+      "role": "root",
+      "sends_to": null,
+      "exchange_id": null,
+      "required_services": [
+        "brpc"
+      ]
+    }
+  ],
+  "scans": [
+    {
+      "node_id": 0,
+      "instance": [
+        117739121113266597,
+        -6746873584456820647
+      ],
+      "complete_once": true,
+      "source": {
+        "iceberg": {
+          "immutable": true,
+          "snapshot_id": 6492662148833696853,
+          "metadata_location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i4/metadata/00003-979b2b6a-2503-4a62-9b20-04a54b64f226.metadata.json",
+          "inventory": [
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i4/data/00000-11-5ce5d2c0-6b24-43de-a5d0-142c0e6e10a7-0-00001.parquet",
+              "size": 1052
+            },
+            {
+              "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i4/data/00000-10-09c5c7d4-d0e7-4b1c-a152-5b9e9f4ff808-0-00001.parquet",
+              "size": 869
+            }
+          ],
+          "sidecars": [],
+          "delete_kinds": [],
+          "edges": [],
+          "fields": [
+            {
+              "field_id": 1,
+              "ty": "big_int",
+              "source": "physical"
+            },
+            {
+              "field_id": 2,
+              "ty": "boolean",
+              "source": "physical"
+            },
+            {
+              "field_id": 3,
+              "ty": "varchar",
+              "source": "physical"
+            },
+            {
+              "field_id": 4,
+              "ty": "integer",
+              "source": "physical"
+            }
+          ]
+        }
+      },
+      "ranges": [
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i4/data/00000-11-5ce5d2c0-6b24-43de-a5d0-142c0e6e10a7-0-00001.parquet",
+          "offset": 4,
+          "length": 1048
+        },
+        {
+          "location": "s3://fixture-bucket-1/warehouse/pilot/stage2_i4/data/00000-10-09c5c7d4-d0e7-4b1c-a152-5b9e9f4ff808-0-00001.parquet",
+          "offset": 4,
+          "length": 865
+        }
+      ]
+    }
+  ]
+}

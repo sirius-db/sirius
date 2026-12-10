@@ -108,6 +108,7 @@ fn translation(path: &str, lake: bool) -> TranslatedPlan {
         stream_inputs: vec![],
         lake_scans: vec![],
         store_properties: vec![],
+        raw_ranges: vec![],
     };
     if lake {
         t.lake_scans.push(LakeScanDecl {
