@@ -16,6 +16,9 @@
 
 #include "data/batch_ordering.hpp"
 
+#include "op/aggregate/aggregate_op_util.hpp"
+
+#include <cudf/copying.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
@@ -233,6 +236,19 @@ bool ordering_groups(batch_ordering const& ordering, std::span<cudf::size_type c
     if (!contains(held, g) && !contains(ordering.determined, g)) { return false; }
   }
   return true;
+}
+
+std::optional<key_bounds> ascending_bounds(cudf::column_view const& column,
+                                           ::cuda::stream_ref stream)
+{
+  if (column.size() == 0 || column.has_nulls() || !cudf::is_fixed_width(column.type()) ||
+      cudf::is_floating_point(column.type()) || !op::keys_ascending(column, stream)) {
+    return std::nullopt;
+  }
+  auto const first = cudf::get_element(column, 0, stream);
+  auto const last  = cudf::get_element(column, column.size() - 1, stream);
+  return key_bounds{cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *first, stream),
+                    cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *last, stream)};
 }
 
 bool ordering_holds(cudf::table_view const& table,

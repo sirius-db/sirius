@@ -1258,6 +1258,19 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
     }
     if (keep) { _selected_file_indices.push_back(i); }
   }
+  if (!bind.claim_order.empty()) {
+    if (bind.claim_order.size() != _file_paths.size()) {
+      throw sirius::internal_exception("parquet scan claims {} files in order but lists {}",
+                                       bind.claim_order.size(),
+                                       _file_paths.size());
+    }
+    std::vector<std::size_t> position(_file_paths.size());
+    for (std::size_t i = 0; i < bind.claim_order.size(); ++i) {
+      position.at(bind.claim_order[i]) = i;
+    }
+    std::ranges::sort(_selected_file_indices, {}, [&](std::size_t f) { return position[f]; });
+    _coalesces_in_claim_order = true;
+  }
   // The bound output schema is sufficient for an empty source. Never reintroduce
   // a pruned file just to obtain its footer; SQL lowering supplies a typed empty
   // GPU_VALUES input so downstream aggregates and joins retain their semantics.

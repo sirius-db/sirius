@@ -23,6 +23,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <set>
 #include <system_error>
 
 namespace sirius::scan_manager {
@@ -74,7 +75,7 @@ struct preparation_coordinator::state : std::enable_shared_from_this<state> {
   };
   struct slot {
     enum class phase { free, running, complete } status = phase::free;
-    size_t source_id = 0, cursor = 0;
+    size_t source_id = 0, cursor = 0, claim = 0;
     std::optional<size_t> next_free;
     std::unique_ptr<op::scan::scan_info> input;
     std::shared_ptr<preparation_unit> unit;
@@ -249,6 +250,10 @@ struct preparation_coordinator::state : std::enable_shared_from_this<state> {
     size_t work_bytes = 0, output_bytes = 0, window_bytes = 0;
     // Result slot currently being drained; retained across incremental advances.
     std::optional<size_t> active_result;
+    // Claim numbers of this source's reserved slots. A source coalescing in claim order advances
+    // only the slot holding the first.
+    size_t next_claim = 0;
+    std::set<size_t> open_claims;
     // Reader handoff/lifetime state for adapters requiring their owning thread.
     provider_execution provider;
     native_execution native;
@@ -382,6 +387,8 @@ struct preparation_coordinator::state : std::enable_shared_from_this<state> {
     s.source_id = source_id;
     s.cursor    = 0;
     s.status    = slot::phase::running;
+    s.claim     = sources[source_id].next_claim++;
+    sources[source_id].open_claims.insert(s.claim);
     ++jobs;
     ++sources[source_id].outstanding;
     if (sources[source_id].on_query_owner() || sources[source_id].on_native_reader()) ++reader_jobs;
@@ -408,6 +415,7 @@ struct preparation_coordinator::state : std::enable_shared_from_this<state> {
       --results;
     auto& source = sources[s.source_id];
     --source.outstanding;
+    source.open_claims.erase(s.claim);
     if (source.active_result == index) source.active_result.reset();
     retired_slot retired;
     retired.input = std::move(s.input);
@@ -1358,6 +1366,7 @@ bool preparation_coordinator::state::advance_result(lock_type& lock)
     if (!can_emit(slot.source_id)) continue;
     auto& source = sources[slot.source_id];
     if (source.active_result && *source.active_result != index) continue;
+    if (source.hooks.in_claim_order && *source.open_claims.begin() != slot.claim) continue;
     if (slot.unit) {
       auto record = slot.unit->record();
       if (record.state == unit_state::failed) {

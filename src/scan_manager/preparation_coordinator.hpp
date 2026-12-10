@@ -64,6 +64,8 @@ class preparation_coordinator {
     // native_reader: initialize lazily on the leased executor. Work and close share its
     // thread. Only detached, independently releasable storage may cross to materialization.
     execution_domain execution = execution_domain::metadata_worker;
+    // Hand prepared inputs to the coalescer in claim order instead of as they complete.
+    bool in_claim_order = false;
   };
   enum class lifecycle { constructed, armed, running, quiescent };
   struct statistics {

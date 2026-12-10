@@ -135,4 +135,33 @@ std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
   std::size_t world,
   key_range_sources const& sources);
 
+/**
+ * @brief A Parquet scan's output column that a join or grouping uses and whose row groups do not
+ * overlap on it, so the scan's batches are likely sorted on it.
+ *
+ * Row group statistics prove ranges, not order: the scan checks each batch and stamps the ones
+ * sorted on the column with their ordering (data/batch_ordering.hpp).
+ */
+struct scan_key_order {
+  std::size_t output_column = 0;
+  /// Bounds on the column over every row group the scan reads.
+  std::int64_t min = 0;
+  std::int64_t max = 0;
+  /// The scan's files that hold a non-NULL key, by their smallest key. The scan claims files in
+  /// this order and coalesces them into batches in claim order, so a batch of several files is
+  /// sorted too.
+  std::vector<std::string> files;
+};
+
+/**
+ * @brief Sets `key_order` on each Parquet scan of @p root that has a key column, as
+ * plan_key_range_splits finds them, whose row groups are ascending on it. A scan split by key range
+ * gets its split's column, bounded by the row groups of its share; otherwise the key of the most
+ * rows. Call after plan_key_range_splits.
+ *
+ * @return The number of scans given a key order.
+ */
+std::size_t plan_scan_key_orders(op::sirius_physical_operator& root,
+                                 key_range_sources const& sources);
+
 }  // namespace sirius::planner

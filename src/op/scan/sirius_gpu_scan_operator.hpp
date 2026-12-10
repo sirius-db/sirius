@@ -42,7 +42,8 @@ class table;
 }  // namespace cudf
 namespace sirius::planner {
 struct key_range_split;
-}
+struct scan_key_order;
+}  // namespace sirius::planner
 
 namespace sirius::scan_manager {
 class split_connector;
@@ -176,6 +177,11 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   /// served (enable_batch_ordering); null when it does not map onto the output columns.
   [[nodiscard]] data::batch_ordering_ptr output_ordering(scan_operator_input const& input) const;
 
+  /// The order of @p output on `key_order`'s column when the batch is sorted on it, with its exact
+  /// bounds (enable_batch_ordering); null otherwise. Synchronizes @p stream.
+  [[nodiscard]] data::batch_ordering_ptr checked_key_ordering(cudf::table_view const& output,
+                                                              ::cuda::stream_ref stream) const;
+
   // -----------------------------
   // Source interface
   // -----------------------------
@@ -257,6 +263,9 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   [[nodiscard]] bound_table_scan const& scan_contract() const;
   /// Distributed: the key-range split this scan reads its share of (planner/key_range_split.hpp).
   std::shared_ptr<sirius::planner::key_range_split const> key_range;
+  /// Parquet: the key column each batch is checked ascending on and, when it is, stamped with
+  /// (enable_batch_ordering; planner/key_range_split.hpp).
+  std::shared_ptr<sirius::planner::scan_key_order const> key_order;
 
   [[nodiscard]] scan_contract_id contract_id() const noexcept { return _contract_id; }
   [[nodiscard]] std::shared_ptr<transparent::read_view_registry> const& read_views() const noexcept

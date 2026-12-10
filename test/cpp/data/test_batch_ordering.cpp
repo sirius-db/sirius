@@ -169,6 +169,47 @@ TEST_CASE("cuDF's sorted group-by needs only equal keys next to each other", "[b
   CHECK(host_of<int64_t>(results[0].results[0]->view()) == std::vector<int64_t>{3, 7, 5});
 }
 
+TEST_CASE("ascending_bounds gives an ascending integer column's first and last value",
+          "[batch_ordering]")
+{
+  using sirius::data::ascending_bounds;
+  SECTION("ascending, with ties")
+  {
+    auto const c = column_of<int64_t>({-5, -5, 0, 7, 7, 9});
+    CHECK(ascending_bounds(c->view(), stream()) == key_bounds{-5, 9});
+  }
+  SECTION("a narrow type")
+  {
+    auto const c = column_of<int32_t>({1, 2, 3}, cudf::type_id::INT32);
+    CHECK(ascending_bounds(c->view(), stream()) == key_bounds{1, 3});
+  }
+  SECTION("a date counts days")
+  {
+    auto const c = column_of<int32_t>({10, 11, 400}, cudf::type_id::TIMESTAMP_DAYS);
+    CHECK(ascending_bounds(c->view(), stream()) == key_bounds{10, 400});
+  }
+  SECTION("not ascending")
+  {
+    auto const c = column_of<int64_t>({1, 3, 2});
+    CHECK_FALSE(ascending_bounds(c->view(), stream()));
+  }
+  SECTION("a NULL")
+  {
+    auto const c = column_of<int64_t>({1, 2, 3}, cudf::type_id::INT64, 1);
+    CHECK_FALSE(ascending_bounds(c->view(), stream()));
+  }
+  SECTION("floating point")
+  {
+    auto const c = column_of<double>({1.0, 2.0}, cudf::type_id::FLOAT64);
+    CHECK_FALSE(ascending_bounds(c->view(), stream()));
+  }
+  SECTION("no rows")
+  {
+    auto const c = column_of<int64_t>({});
+    CHECK_FALSE(ascending_bounds(c->view(), stream()));
+  }
+}
+
 TEST_CASE("remap_ordering keeps the key prefix the output still holds", "[batch_ordering]")
 {
   auto in        = ordering({2, 0}, key_bounds{1, 5}, key_bounds{0, 9}, true);

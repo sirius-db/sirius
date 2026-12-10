@@ -45,6 +45,8 @@ class parquet_scan_core {
 
   /// Bind-time file predicates eliminated every file; no physical input is consumed.
   [[nodiscard]] bool source_selection_empty() const noexcept { return _source_selection_empty; }
+  /// Whether files must reach the coalescer in the order they are claimed (`claim_order`).
+  [[nodiscard]] bool coalesces_in_claim_order() const noexcept { return _coalesces_in_claim_order; }
 
   metadata_scan_task_t next_split_provider(io::ioctx_resolver resolve);
 
@@ -198,7 +200,8 @@ class parquet_scan_core {
 
   std::vector<std::string> _file_paths;
   std::vector<std::size_t> _selected_file_indices;
-  bool _source_selection_empty = false;
+  bool _source_selection_empty   = false;
+  bool _coalesces_in_claim_order = false;
 
   // Per-file metadata-scan cursor. next_split_provider hands out one file index
   // per claim; the coalescer downstream batches files and chunks row groups.

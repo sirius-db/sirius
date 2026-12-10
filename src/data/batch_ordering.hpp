@@ -97,6 +97,11 @@ std::shared_ptr<cucascade::data_batch> const& attach_ordering(
 [[nodiscard]] bool ordering_groups(batch_ordering const& ordering,
                                    std::span<cudf::size_type const> group);
 
+/// The bounds of @p column, its first and last value, when it is a null-free, fixed-width,
+/// non-floating-point column in ascending order; nullopt otherwise. Synchronizes @p stream.
+[[nodiscard]] std::optional<key_bounds> ascending_bounds(cudf::column_view const& column,
+                                                         ::cuda::stream_ref stream);
+
 /// Whether every claim of @p ordering holds for @p table. Synchronizes @p stream.
 [[nodiscard]] bool ordering_holds(cudf::table_view const& table,
                                   batch_ordering const& ordering,

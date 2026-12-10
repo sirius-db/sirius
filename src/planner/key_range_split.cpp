@@ -32,7 +32,9 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numeric>
+#include <optional>
 
 namespace sirius::planner {
 
@@ -432,6 +434,80 @@ std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
     }
   }
   return out;
+}
+
+std::size_t plan_scan_key_orders(op::sirius_physical_operator& root,
+                                 key_range_sources const& sources)
+{
+  key_classes keys;
+  collect(root, keys);
+  struct candidate {
+    member m;
+    std::size_t key_class;
+  };
+  std::vector<candidate> candidates;
+  std::map<std::size_t, std::int64_t> class_rows;
+  for (std::size_t i = 0; i < keys.columns.size(); ++i) {
+    auto m = describe(keys.columns[i], sources);
+    if (!m) { continue; }
+    auto const c  = keys.find(i);
+    class_rows[c] = std::max(class_rows[c], m->rows);
+    if (m->clustered) { candidates.push_back({std::move(*m), c}); }
+  }
+  // A split scan's batches are sorted on its split's key; otherwise prefer the key of most rows.
+  auto const rank = [&](candidate const& c) {
+    auto const* split   = c.m.column.scan->key_range.get();
+    bool const on_split = split != nullptr && split->output_column == c.m.column.column;
+    return std::pair{on_split, class_rows.at(c.key_class)};
+  };
+  std::stable_sort(candidates.begin(), candidates.end(), [&](auto const& a, auto const& b) {
+    return rank(a) > rank(b);
+  });
+
+  std::size_t planned = 0;
+  for (auto const& c : candidates) {
+    auto const* m = &c.m;
+    auto& scan    = *m->column.scan;
+    if (scan.key_order) { continue; }
+    auto const* split = scan.key_range.get();
+    if (split != nullptr && split->output_column != m->column.column) { continue; }
+    std::optional<std::int64_t> lo, hi;
+    std::vector<std::pair<std::int64_t, std::size_t>> file_mins;
+    for (std::size_t f = 0; f < m->row_groups.size(); ++f) {
+      std::optional<std::int64_t> file_min;
+      for (auto const& g : m->row_groups[f]) {
+        if (g.min > g.max) { continue; }  // NULL keys only
+        if (split != nullptr) {
+          auto const read = std::ranges::any_of(split->share, [&](auto const& file) {
+            return file.first == f && std::ranges::any_of(file.second, [&](auto const& range) {
+                     return range.first == static_cast<std::uint64_t>(g.start_offset);
+                   });
+          });
+          if (!read) { continue; }
+        }
+        lo       = lo ? std::min(*lo, g.min) : g.min;
+        hi       = hi ? std::max(*hi, g.max) : g.max;
+        file_min = file_min ? std::min(*file_min, g.min) : g.min;
+      }
+      if (file_min) { file_mins.emplace_back(*file_min, f); }
+    }
+    if (!lo) { continue; }
+    std::ranges::stable_sort(file_mins, {}, &std::pair<std::int64_t, std::size_t>::first);
+    std::vector<std::string> files;
+    files.reserve(file_mins.size());
+    for (auto const& [file_min, f] : file_mins) {
+      files.push_back(m->files[f]);
+    }
+    scan.key_order = std::make_shared<scan_key_order>(scan_key_order{
+      .output_column = m->column.column, .min = *lo, .max = *hi, .files = std::move(files)});
+    SIRIUS_LOG_INFO("scan of {}: batches checked for ascending {} in [{}, {}]",
+                    m->files.front(),
+                    m->name,
+                    *lo,
+                    *hi);
+    ++planned;
+  }
+  return planned;
 }
 
 }  // namespace sirius::planner

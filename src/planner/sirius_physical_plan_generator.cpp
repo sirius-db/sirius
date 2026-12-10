@@ -113,7 +113,9 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -359,6 +361,25 @@ std::vector<std::optional<std::uint64_t>> listed_file_bytes(duckdb::FunctionData
   return bytes;
 }
 
+//! @p info's files in @p order's key order; the files it does not rank, in listed order, last.
+std::vector<std::size_t> key_claim_order(
+  sirius::op::scan::parquet_ingestible_table_info const& info,
+  sirius::planner::scan_key_order const& order)
+{
+  std::unordered_map<std::string_view, std::size_t> rank;
+  for (std::size_t i = 0; i < order.files.size(); ++i) {
+    rank.emplace(order.files[i], i);
+  }
+  std::vector<std::size_t> claim(info.resolved_file_paths.size());
+  std::iota(claim.begin(), claim.end(), std::size_t{0});
+  auto const rank_of = [&](std::size_t file) {
+    auto const it = rank.find(info.resolved_file_paths[file]);
+    return it == rank.end() ? order.files.size() : it->second;
+  };
+  std::ranges::stable_sort(claim, {}, rank_of);
+  return claim;
+}
+
 void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info& out,
                                  sirius::op::sirius_physical_table_scan& scan_op,
                                  const sirius::operator_params& op_params,
@@ -396,6 +417,7 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
                                   : std::vector<std::optional<std::uint64_t>>{};
       assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
     }
+    if (scan_op.key_order) { info->claim_order = key_claim_order(*info, *scan_op.key_order); }
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
@@ -1057,6 +1079,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
   // admission will size: the hint costs a cardinality callback and a statistics callback per
   // string column.
   gpu_scan->key_range = scan.key_range;
+  gpu_scan->key_order = scan.key_order;
   if (sirius::planner::admission_estimate_needed(context)) {
     gpu_scan->set_admission_hint(sirius::planner::derive_scan_admission_hint(
       context, scan, op_params.avg_variable_column_bytes));
@@ -2449,6 +2472,10 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       op_params.exchange_worker,
       op_params.exchange_peers.size(),
       planner::parquet_key_range_sources(sirius_ctx->get_scan_manager()));
+  }
+  if (op_params.enable_batch_ordering && sirius_ctx) {
+    planner::plan_scan_key_orders(
+      *plan, planner::parquet_key_range_sources(sirius_ctx->get_scan_manager()));
   }
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);

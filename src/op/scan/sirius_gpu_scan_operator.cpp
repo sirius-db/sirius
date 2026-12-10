@@ -32,6 +32,7 @@
 #include <op/scan/sirius_gpu_scan_operator_data.hpp>
 #include <op/sirius_physical_operator.hpp>
 #include <pipeline/data_size_estimator.hpp>
+#include <planner/key_range_split.hpp>
 #include <scan_manager/split_connector.hpp>
 #include <sirius/exception.hpp>
 #include <sirius_context.hpp>
@@ -912,6 +913,28 @@ data::batch_ordering_ptr sirius_gpu_scan_operator::output_ordering(
   return data::remap_ordering(*input.ordering, source);
 }
 
+data::batch_ordering_ptr sirius_gpu_scan_operator::checked_key_ordering(
+  cudf::table_view const& output, ::cuda::stream_ref stream) const
+{
+  if (!key_order || !operator_options().enable_batch_ordering) { return nullptr; }
+  auto const column = static_cast<cudf::size_type>(key_order->output_column);
+  if (column >= output.num_columns() ||
+      std::ranges::find(deferred_output().output_positions, key_order->output_column) !=
+        deferred_output().output_positions.end()) {
+    return nullptr;
+  }
+  auto const bounds = data::ascending_bounds(output.column(column), stream);
+  if (!bounds) { return nullptr; }
+  auto ordering    = std::make_shared<data::batch_ordering>();
+  ordering->keys   = {column};
+  ordering->bounds = bounds;
+  data::key_bounds const stream_bounds{key_order->min, key_order->max};
+  if (stream_bounds.min <= bounds->min && bounds->max <= stream_bounds.max) {
+    ordering->stream_bounds = stream_bounds;
+  }
+  return ordering;
+}
+
 //===----------------------------------------------------------------------===//
 // execute()
 //===----------------------------------------------------------------------===//
@@ -967,6 +990,7 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
   auto const emitted_bytes = output_table->alloc_size();
   auto* const mem_space    = scan_input->gpu_memory_space;
   auto ordering            = output_ordering(*scan_input);
+  if (!ordering) { ordering = checked_key_ordering(output_table->view(), stream); }
   if (ordering && operator_options().batch_ordering_verify) {
     data::verify_ordering(output_table->view(), *ordering, "scan output", stream);
   }
