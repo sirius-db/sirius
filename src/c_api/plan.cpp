@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <set>
@@ -82,11 +84,12 @@ bool is_valid_utf8(std::string_view text)
   }
   return true;
 }
-std::string quoted(std::string_view value) { return "\"" + absl::CHexEscape(value) + "\""; }
-/// @p days since 1970-01-01 as `YYYY-MM-DD`, in the proleptic Gregorian calendar.
+std::string quote(std::string_view value) { return "\"" + absl::CHexEscape(value) + "\""; }
+/// @p days since 1970-01-01 as `YYYY-MM-DD`, in the proleptic Gregorian calendar. A year
+/// before 0000 has a sign before its digits.
 std::string date_text(int32_t days)
 {
-  // <chrono> would bring std::quoted into the overload set of quoted() above.
+  // Not std::chrono::year_month_day: its year has 16 bits, and a Date32 reaches the year 5881580.
   int64_t const z      = int64_t{days} + 719468;
   int64_t const era    = (z >= 0 ? z : z - 146096) / 146097;
   auto const doe       = static_cast<unsigned>(z - era * 146097);
@@ -97,8 +100,23 @@ std::string date_text(int32_t days)
   unsigned const month = mp < 10 ? mp + 3 : mp - 9;
   auto const year      = static_cast<int64_t>(yoe) + era * 400 + (month <= 2 ? 1 : 0);
   char text[32];
-  std::snprintf(text, sizeof text, "%04lld-%02u-%02u", static_cast<long long>(year), month, day);
+  std::snprintf(text,
+                sizeof text,
+                "%s%04lld-%02u-%02u",
+                year < 0 ? "-" : "",
+                static_cast<long long>(year < 0 ? -year : year),
+                month,
+                day);
   return text;
+}
+/// @p value in the shortest form that reads back as the same double.
+std::string float_text(double value)
+{
+  // A comparison takes every NaN for one value; to_chars would print the sign bit of each.
+  if (std::isnan(value)) { return "nan"; }
+  char text[32];
+  auto const end = std::to_chars(text, text + sizeof text, value).ptr;
+  return std::string(text, end);
 }
 /// The name of @p type; nullptr for an unknown id.
 const char* type_name(sirius_data_type type) noexcept
@@ -147,19 +165,19 @@ std::string describer::label_of(const sirius_expression& expression)
   if (auto literal = std::get_if<int64_t>(&expression.value)) {
     value = std::to_string(*literal);
   } else if (auto literal = std::get_if<int32_t>(&expression.value)) {
-    value = std::to_string(*literal);
+    value = "int32 " + std::to_string(*literal);
   } else if (auto literal = std::get_if<bool>(&expression.value)) {
     value = *literal ? "true" : "false";
   } else if (auto reference = std::get_if<column>(&expression.value)) {
     value = "$" + std::to_string(reference->index);
   } else if (auto literal = std::get_if<double>(&expression.value)) {
-    value = absl::StrCat(*literal);
+    value = "float64 " + float_text(*literal);
   } else if (auto literal = std::get_if<date>(&expression.value)) {
     value = "date32 '" + date_text(literal->days) + "'";
   } else if (auto literal = std::get_if<std::string>(&expression.value)) {
-    value = quoted(*literal);
+    value = quote(*literal);
   } else if (std::holds_alternative<null_literal>(expression.value)) {
-    value = "NULL";
+    value = std::string("NULL ") + type_name(expression.type);
   } else if (auto joined = std::get_if<logical>(&expression.value)) {
     auto const* connective = joined->operation == SIRIUS_LOGICAL_AND ? " AND " : " OR ";
     for (const auto& operand : joined->operands) {
@@ -178,7 +196,7 @@ std::string describer::label_of(const sirius_expression& expression)
     auto right = label_of(*operation->right);
     value      = left + " " + binary_symbol(operation->operation) + " " + right;
   } else if (auto matched = std::get_if<like>(&expression.value)) {
-    value = label_of(*matched->input) + " LIKE " + quoted(matched->pattern);
+    value = label_of(*matched->input) + " LIKE " + quote(matched->pattern);
   } else if (auto tested = std::get_if<is_not_null>(&expression.value)) {
     value = label_of(*tested->input) + " IS NOT NULL";
   } else if (auto tested = std::get_if<is_null>(&expression.value)) {
@@ -214,7 +232,7 @@ std::string describer::text(const sirius_plan_node& root)
         std::string& out;
         void operator()(local_file const& file) const
         {
-          out += "ParquetScan(path=" + quoted(file.path) + ")\n";
+          out += "ParquetScan(path=" + quote(file.path) + ")\n";
         }
         void operator()(s3_object const&) const
         {
@@ -236,7 +254,7 @@ std::string describer::text(const sirius_plan_node& root)
   for (size_t i = 0; i < root.schema->fields.size(); ++i) {
     const auto& field = root.schema->fields[i];
     if (i) { result += ", "; }
-    result += quoted(field.name) + ": " + type_name(field.type) + (field.nullable ? "?" : "");
+    result += quote(field.name) + ": " + type_name(field.type) + (field.nullable ? "?" : "");
   }
   return definitions_ + result + '\n';
 }
@@ -620,7 +638,7 @@ sirius_status sirius_expression_call(const char* name,
     require(name != nullptr, "Function name is NULL");
     std::string_view const function(name, name_size);
     auto const found = std::ranges::find(builtins, function, &builtin::name);
-    if (found == builtins.end()) { throw plan_input_error("Unknown function " + quoted(function)); }
+    if (found == builtins.end()) { throw plan_input_error("Unknown function " + quote(function)); }
     require(argument_count == found->argument_count, found->count_refusal);
     require(arguments != nullptr, "Function arguments are NULL");
     call_arguments const operands(arguments, argument_count);
