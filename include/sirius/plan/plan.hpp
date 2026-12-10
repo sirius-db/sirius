@@ -670,7 +670,9 @@ class PlanNode {
   /// Measure states. Any phase but AggregatePhase::single, a key or measure column out of
   /// range, a repeated key, a sum or an avg of a column that is not Int32, Int64 or Float64, a
   /// repeated output name, or neither a key nor a measure returns ErrorCode::invalid_argument.
-  /// With keys and no measure, the aggregate gives the distinct keys.
+  /// With keys and no measure, the aggregate gives the distinct keys. Without keys the output
+  /// is exactly one row, also over an input of no rows: there a count_star and a count are 0
+  /// and every other measure is NULL. With keys, an input of no rows gives no rows.
   /// @code{.cpp}
   /// std::size_t keys[] = {0};
   /// sirius::Measure measures[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};

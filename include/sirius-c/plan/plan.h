@@ -426,8 +426,10 @@ typedef struct sirius_measure {
  * column positions. The output schema is the key columns in the given order, as the input
  * declares them, followed by one column per measure. At least one key or measure is required,
  * and output names must be unique. With keys and no measure, the aggregate gives the distinct
- * keys: the output schema is the keys. input and out_node must not be NULL; keys may be NULL
- * when key_count is zero, and measures when measure_count is zero.
+ * keys: the output schema is the keys. Without keys the output is exactly one row, also over an
+ * input of no rows: there a COUNT_STAR and a COUNT are 0 and every other measure is NULL. With
+ * keys, an input of no rows gives no rows. input and out_node must not be NULL; keys may be
+ * NULL when key_count is zero, and measures when measure_count is zero.
  * @code{.c}
  * size_t key = 0;
  * sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
