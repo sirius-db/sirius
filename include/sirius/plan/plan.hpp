@@ -6,6 +6,7 @@
 #include <sirius-c/plan/plan.h>
 #include <sirius/schema.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -32,7 +33,61 @@ enum class Comparison : sirius_comparison {
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
   parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
-  filter       = SIRIUS_NODE_FILTER
+  filter       = SIRIUS_NODE_FILTER,
+  aggregate    = SIRIUS_NODE_AGGREGATE,
+  project      = SIRIUS_NODE_PROJECT,
+  sort         = SIRIUS_NODE_SORT,
+  top_n        = SIRIUS_NODE_TOP_N
+};
+/// Aggregate function of a Measure. Values may be copied between threads.
+/// @code{.cpp}
+/// auto function = sirius::AggregateFunction::count_star;
+/// @endcode
+enum class AggregateFunction : sirius_aggregate_function {
+  count_star = SIRIUS_AGGREGATE_COUNT_STAR,
+  sum        = SIRIUS_AGGREGATE_SUM,
+  avg        = SIRIUS_AGGREGATE_AVG,  ///< Its partial state is two columns: a sum and a count.
+  min        = SIRIUS_AGGREGATE_MIN,
+  max        = SIRIUS_AGGREGATE_MAX,
+  count      = SIRIUS_AGGREGATE_COUNT  ///< Of the values of a column that are not NULL.
+};
+/// The half of a two-phase aggregation that PlanNode::aggregate() computes: partial states per
+/// worker, or the final merge of every worker's states. Or the whole of it: single computes
+/// final values from raw rows in one stage, where all rows of a group are on one worker.
+/// @code{.cpp}
+/// auto phase = sirius::AggregatePhase::partial;
+/// @endcode
+enum class AggregatePhase : sirius_aggregate_phase {
+  partial = SIRIUS_AGGREGATE_PARTIAL,
+  final   = SIRIUS_AGGREGATE_FINAL,
+  single  = SIRIUS_AGGREGATE_SINGLE
+};
+/// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
+/// Int64 or Float64 input column, min and max give the least and the greatest value of one,
+/// count counts the values of one that are not NULL, and avg reads a Float64 one. In the final
+/// phase, the column is the input column that holds the measure's partial state. A count_star
+/// and a count are Int64, and a sum, a min and a max have their column's type. An avg is
+/// Float64: its partial phase gives two columns, the sum under the measure's name and an Int64
+/// count under `<name>.count`, and its final phase reads the sum at `column` and the count
+/// after it. In the single phase a measure reads its input as in the partial phase and gives
+/// its final value: an avg is one column.
+/// @code{.cpp}
+/// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
+/// @endcode
+struct Measure {
+  AggregateFunction function{AggregateFunction::count_star};  ///< What to compute.
+  std::size_t column{};                                       ///< Zero-based input column.
+  std::string name;                                           ///< Output column name.
+};
+/// One key of PlanNode::sort() or PlanNode::top_n(): an input column, its direction, and where
+/// its NULLs go.
+/// @code{.cpp}
+/// sirius::SortKey key{0};
+/// @endcode
+struct SortKey {
+  std::size_t column{};     ///< Zero-based input column.
+  bool descending{false};   ///< Largest first.
+  bool nulls_first{false};  ///< NULLs before every value.
 };
 
 struct CaseBranch;
@@ -469,6 +524,14 @@ inline std::expected<Expression, Error> Expression::case_(std::span<const CaseBr
     return std::unexpected(Error{ErrorCode::invalid_argument, {}});
   }
 }
+/// One output column of PlanNode::project(): its name and the expression that computes it.
+/// @code{.cpp}
+/// sirius::NamedExpression column{"area", *area};
+/// @endcode
+struct NamedExpression {
+  std::string name;       ///< Output column name.
+  Expression expression;  ///< Computed over the projected node's columns.
+};
 /** @brief An immutable physical operator retaining its schema, input, and predicate.
  * @par Errors
  * Construction returns ErrorCode::allocation_failure if allocation fails and
@@ -561,6 +624,135 @@ class PlanNode {
     return PlanNode(result);
   }
 
+  /// Compute one output column per expression, in the given order, for each row of this
+  /// node. Column references must belong to this exact node. No column, a repeated name, or
+  /// an expression of another node returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::NamedExpression columns[] = {{"area", *area}};
+  /// auto projected = filtered->project(columns);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> project(
+    std::span<const NamedExpression> columns) const noexcept
+  {
+    try {
+      std::vector<sirius_named_expression> descriptors;
+      descriptors.reserve(columns.size());
+      for (const auto& column : columns)
+        descriptors.push_back({column.expression.handle_, column.name.data(), column.name.size()});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status =
+        sirius_plan_project(handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
+  }
+
+  /// Compute one phase of a grouped aggregation over this node. The output is the key
+  /// columns in the given order followed by one column per measure, of the type Measure
+  /// states (two for a partial avg: its Float64 sum, then its Int64 count), so a partial
+  /// aggregate's output is the state a final aggregate reads. A key or measure column out
+  /// of range, a repeated key, a measure column that is not Int64 or Float64 (an avg reads
+  /// Float64, and a final count Int64), a repeated output name, or neither a key nor a
+  /// measure returns ErrorCode::invalid_argument. With keys and no measure, every phase
+  /// gives the distinct keys.
+  /// @code{.cpp}
+  /// std::size_t keys[] = {0};
+  /// sirius::Measure measures[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
+  /// auto partial = scan->aggregate(sirius::AggregatePhase::partial, keys, measures);
+  /// if (!partial) return std::unexpected(partial.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> aggregate(
+    AggregatePhase phase,
+    std::span<const std::size_t> keys,
+    std::span<const Measure> measures) const noexcept
+  {
+    try {
+      std::vector<sirius_measure> descriptors;
+      descriptors.reserve(measures.size());
+      for (const auto& measure : measures)
+        descriptors.push_back({static_cast<sirius_aggregate_function>(measure.function),
+                               measure.column,
+                               measure.name.data(),
+                               measure.name.size()});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status        = sirius_plan_aggregate(handle_,
+                                                static_cast<sirius_aggregate_phase>(phase),
+                                                keys.data(),
+                                                keys.size(),
+                                                descriptors.data(),
+                                                descriptors.size(),
+                                                &result,
+                                                &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
+  }
+
+  /// Order this node's rows by the keys, the first key most significant. The result keeps
+  /// this node's schema. No key, a key column out of range or a repeated key column returns
+  /// ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::SortKey keys[] = {{0}, {1}};
+  /// auto sorted = merged->sort(keys);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> sort(std::span<const SortKey> keys) const noexcept
+  {
+    try {
+      std::vector<sirius_sort_key> descriptors;
+      descriptors.reserve(keys.size());
+      for (const auto& key : keys)
+        descriptors.push_back({key.column, key.descending, key.nulls_first});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status =
+        sirius_plan_sort(handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
+  }
+
+  /// Keep the first `limit` of this node's rows in the order of the keys, the first key most
+  /// significant. The result keeps this node's schema. No key, a key column out of range, a
+  /// repeated key column or a limit of 0 returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::SortKey keys[] = {{0, true}, {1}};
+  /// auto first = merged->top_n(100, keys);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> top_n(std::uint64_t limit,
+                                                     std::span<const SortKey> keys) const noexcept
+  {
+    try {
+      std::vector<sirius_sort_key> descriptors;
+      descriptors.reserve(keys.size());
+      for (const auto& key : keys)
+        descriptors.push_back({key.column, key.descending, key.nulls_first});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status        = sirius_plan_top_n(
+        handle_, limit, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
+  }
+
   /// Return the operator kind.
   /// @code{.cpp}
   /// auto kind = scan->kind();
@@ -579,7 +771,8 @@ class PlanNode {
     sirius_schema_retain(borrowed);
     return Schema(borrowed);
   }
-  /// Share ownership of the input node, or return an empty optional for a scan.
+  /// Share ownership of the input node, or return an empty optional for a scan. A filter, a
+  /// project node, an aggregate, a sort and a top-N have one.
   /// @code{.cpp}
   /// auto input = filtered->input();
   /// @endcode
