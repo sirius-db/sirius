@@ -8,17 +8,23 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/** Primitive type identifier. SIRIUS_TYPE_STRING is variable-length UTF-8. SIRIUS_TYPE_DATE32
- * is a calendar date, as days since 1970-01-01. SIRIUS_TYPE_INT32 is a signed 32-bit integer.
- * Unknown identifiers are rejected by construction. */
+/** Primitive type identifier. The values are the ids that Apache Arrow's `arrow::Type` gives the
+ * same types, so they are not contiguous, and a type that is added later takes Arrow's id.
+ * SIRIUS_TYPE_STRING is variable-length UTF-8. SIRIUS_TYPE_INT32 is a signed 32-bit integer.
+ * SIRIUS_TYPE_DATE32 is a calendar date, as days since 1970-01-01. It is the only temporal type
+ * so far: plans filter on dates and group by their year, and a date needs no parameter. A
+ * timestamp needs a unit and a time zone and a decimal a precision and a scale, which an
+ * identifier alone cannot carry, so those types wait for a parametric type descriptor.
+ * Unknown identifiers are rejected by construction. Zero is not a type: the inspection of a
+ * NULL handle returns it. */
 typedef uint32_t sirius_data_type;
 enum {
   SIRIUS_TYPE_BOOLEAN = 1,
-  SIRIUS_TYPE_INT64   = 2,
-  SIRIUS_TYPE_STRING  = 3,
-  SIRIUS_TYPE_FLOAT64 = 4,
-  SIRIUS_TYPE_DATE32  = 5,
-  SIRIUS_TYPE_INT32   = 6
+  SIRIUS_TYPE_INT32   = 7,
+  SIRIUS_TYPE_INT64   = 9,
+  SIRIUS_TYPE_FLOAT64 = 12,
+  SIRIUS_TYPE_STRING  = 13,
+  SIRIUS_TYPE_DATE32  = 16
 };
 /** Borrowed field descriptor. Names are nonempty UTF-8 without NUL and must be unique
  * within a schema by byte equality (case-sensitive). nullable is exactly 0 or 1. Factories copy
