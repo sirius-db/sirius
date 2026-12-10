@@ -15,7 +15,8 @@
  */
 
 // Which projection expressions transparent/push_narrowing_expressions.hpp moves below an inner
-// join, on DuckDB's optimized plans with Sirius's optimizer settings.
+// join, on DuckDB's optimized plans with Sirius's optimizer settings, and that DuckDB's CPU engine
+// returns the original rows from the rewritten plan.
 
 #include "transparent/push_narrowing_expressions.hpp"
 
@@ -23,7 +24,9 @@
 #include <duckdb.hpp>  // IWYU pragma: keep
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/main/config.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
+#include <duckdb/optimizer/optimizer_extension.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 #include <duckdb/planner/planner.hpp>
@@ -37,11 +40,27 @@
 
 namespace {
 
+/// Whether the fixture's optimizer extension rewrites the next plans DuckDB optimizes.
+struct pushdown_request : duckdb::OptimizerExtensionInfo {
+  bool enabled      = false;
+  std::size_t moved = 0;
+};
+
+void push_down(duckdb::OptimizerExtensionInput& input,
+               duckdb::unique_ptr<duckdb::LogicalOperator>& plan)
+{
+  auto& request = static_cast<pushdown_request&>(*input.info);
+  if (request.enabled) {
+    request.moved += sirius::transparent::push_narrowing_expressions(*plan, input.optimizer.binder);
+  }
+}
+
 /// lineitem and orders as Parquet files read through views, as Sirius plans TPC-H.
 struct pushdown_fixture {
   duckdb::DuckDB db{nullptr};
   duckdb::Connection con{db};
   std::filesystem::path dir;
+  duckdb::shared_ptr<pushdown_request> request = duckdb::make_shared_ptr<pushdown_request>();
 
   void run(std::string const& sql)
   {
@@ -81,6 +100,28 @@ struct pushdown_fixture {
     parquet_table("orders",
                   "SELECT i::BIGINT AS o_orderkey, DATE '1995-01-01' + (i % 300)::INTEGER AS "
                   "o_orderdate, (i * 3.25)::DECIMAL(15, 2) AS o_totalprice FROM range(500) t(i)");
+
+    duckdb::OptimizerExtension extension;
+    extension.optimize_function = push_down;
+    extension.optimizer_info    = request;
+    duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*db.instance),
+                                         std::move(extension));
+  }
+
+  /// Checks that the rewrite moves @p moved expressions in DuckDB's optimized plan for @p sql, and
+  /// that DuckDB then returns the rows of the original plan.
+  void expect_same_rows(std::size_t moved, std::string const& sql)
+  {
+    INFO(sql);
+    auto original = con.Query(sql);
+    REQUIRE_FALSE(original->HasError());
+    request->moved   = 0;
+    request->enabled = true;
+    auto rewritten   = con.Query(sql);
+    request->enabled = false;
+    REQUIRE_FALSE(rewritten->HasError());
+    CHECK(request->moved == moved);
+    CHECK(rewritten->ToString() == original->ToString());
   }
 
   ~pushdown_fixture()
@@ -175,4 +216,20 @@ TEST_CASE_METHOD(
     (void)rewritten(sql, moved);
     CHECK(moved == 0);
   }
+}
+
+TEST_CASE_METHOD(pushdown_fixture,
+                 "an expression computed below the inner join gives the rows it gave above it",
+                 "[planner][push_narrowing_expressions]")
+{
+  // The orders of 1995 only: the join drops the line items of the other orders.
+  auto const yearly = [](std::string const& amount) {
+    return "select extract(year from o_orderdate) as o_year, sum(amount), min(amount), count(*) "
+           "from (select o_orderdate, " +
+           amount +
+           " as amount from lineitem join orders on o_orderkey = l_orderkey where o_orderdate < "
+           "date '1995-07-01') group by o_year order by o_year";
+  };
+  expect_same_rows(1, yearly(q9_amount));
+  expect_same_rows(1, yearly(q9_amount_double));
 }
