@@ -614,7 +614,7 @@ void dynamic_filter_publication_session::decline_accumulation() noexcept
     sirius::log::log_noexcept([] {
       SIRIUS_LOG_INFO(
         "[dynamic_filter_publication_session] accumulated Bloom declined: "
-        "a task input is not exactly one certified batch.");
+        "a task input's batches cannot each be contributed as one certified batch.");
     });
   }
   operation.settle();

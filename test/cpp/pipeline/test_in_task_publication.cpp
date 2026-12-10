@@ -229,7 +229,9 @@ struct harness {
   std::unique_ptr<sirius::creator::task_creator> creator;
   std::uint64_t next_task_id = 1;
 
-  explicit harness(std::size_t devices = 1, bool per_stream = false)
+  explicit harness(std::size_t devices              = 1,
+                   bool per_stream                  = false,
+                   std::uint64_t concat_batch_bytes = 0)
     : memory{{.devices             = devices,
               .per_stream_tracking = per_stream,
               .gpu_resource_factory =
@@ -260,9 +262,9 @@ struct harness {
     receiver->operator_id  = 3;
     partition->set_fixed_layout(sirius::test::operator_utils::fixed_hash_layout(2));
 
-    // concat_batch_bytes 0 keeps one batch per task: these tests schedule each contribution alone.
+    // concat_batch_bytes 0 keeps one batch per task: most tests schedule each contribution alone.
     auto params                = std::make_shared<sirius::operator_params>();
-    params->concat_batch_bytes = 0;
+    params->concat_batch_bytes = concat_batch_bytes;
     pipeline                   = std::make_shared<pl::sirius_pipeline>(
       pl::pipeline_build_context{nullptr, 1, std::move(params)});
     pipeline->set_pipeline_id(7);
@@ -299,6 +301,17 @@ struct harness {
     }
   }
 
+  auto next_task(std::shared_ptr<retry_record> record = std::make_shared<retry_record>())
+  {
+    auto data = partition->get_next_task_input_data();
+    REQUIRE(data);
+    return std::make_unique<observed_task>(
+      next_task_id++,
+      std::make_unique<pl::gpu_pipeline_task_local_state>(std::move(data)),
+      global,
+      std::move(record));
+  }
+
   auto tasks(std::vector<acc::batch_ptr> const& batches,
              std::shared_ptr<retry_record> record = std::make_shared<retry_record>())
   {
@@ -307,13 +320,7 @@ struct harness {
     }
     std::vector<std::unique_ptr<observed_task>> result;
     for (std::size_t i = 0; i < batches.size(); ++i) {
-      auto data = partition->get_next_task_input_data();
-      REQUIRE(data);
-      result.push_back(std::make_unique<observed_task>(
-        next_task_id++,
-        std::make_unique<pl::gpu_pipeline_task_local_state>(std::move(data)),
-        global,
-        record));
+      result.push_back(next_task(record));
     }
     REQUIRE(memory.stats.snapshot().accumulations_started == 1);
     return result;
@@ -517,6 +524,43 @@ TEST_CASE("the elected PARTITION task publishes before its first repository depo
   REQUIRE(full_union_at_deposit);
   REQUIRE(test.memory.stats.snapshot().accumulation_completed_contributions == 2);
   REQUIRE(test.memory.stats.snapshot().accumulation_publications_finished == 1);
+  test.memory.require_members({first, second});
+}
+
+TEST_CASE("a PARTITION task over several build batches contributes each once and publishes",
+          "[pipeline][dynamic_filter][in_task_publication]")
+{
+  harness test{1, false, sirius::config::DEFAULT_CONCAT_BATCH_BYTES};
+  auto const first  = test.memory.make_batch(0, 0, 2000);
+  auto const second = test.memory.make_batch(0, 5000, 2000);
+  test.partition->push_data_batch("default", first);
+  test.partition->push_data_batch("default", second);
+  auto task = test.next_task();
+  std::atomic<std::size_t> task_batches{0};
+  test.partition->before_execute = [&](op::operator_data const& input, ::cuda::stream_ref) {
+    task_batches.store(
+      dynamic_cast<op::pipelineable_operator_data const&>(input).get_data_batches().size());
+  };
+  std::vector<std::pair<bool, std::size_t>> snapshots;
+  test.output.before_deposit = [&] {
+    auto snapshot = test.memory.channel->snapshot();
+    snapshots.emplace_back(snapshot.terminal(), snapshot.entries().size());
+  };
+  test.start();
+  absl::Cleanup stop = [&] { test.scheduler->stop(); };
+  test.schedule(std::move(task));
+  test.wait_completed(1);
+  sirius::test::retire_scheduler_query(
+    test.lifecycle, *test.scheduler, test.pipeline->get_query_id(), true, test.creator.get());
+  REQUIRE(task_batches.load() == 2);
+  // One output batch per partition, each deposited after the publication.
+  REQUIRE(snapshots.size() == 2);
+  REQUIRE((snapshots[0] == std::pair<bool, std::size_t>{true, 2}));
+  REQUIRE((snapshots[1] == std::pair<bool, std::size_t>{true, 2}));
+  auto const counters = test.memory.stats.snapshot();
+  REQUIRE(counters.accumulation_completed_contributions == 2);
+  REQUIRE(counters.accumulation_duplicate_contributions == 0);
+  REQUIRE(counters.accumulation_publications_finished == 1);
   test.memory.require_members({first, second});
 }
 
