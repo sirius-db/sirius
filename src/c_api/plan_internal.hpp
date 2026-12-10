@@ -202,6 +202,8 @@ struct runtime_filter_source {
 inline constexpr size_t max_depth = 256;
 // Each occurrence of a shared operand needs its own node in the execution AST.
 inline constexpr size_t max_expanded_nodes = 100'000;
+/// The name of @p type; nullptr for an unknown id.
+const char* type_name(sirius_data_type type) noexcept;
 /// The states of a node, in the order of their columns, and the number of key columns before
 /// its state columns.
 struct node_states {
