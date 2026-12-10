@@ -17,6 +17,7 @@
 #include "exec/streaming_fragment.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "exchange/fragment_edges.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -69,17 +70,7 @@ void normalize_key_cast_types(op::partition_spec& spec,
                               const duckdb::vector<sirius::logical_type>& output_types)
 {
   if (!spec.key_cast_types.empty()) { return; }
-  spec.key_cast_types.reserve(spec.key_columns.size());
-  for (int key : spec.key_columns) {
-    // The sink checks key ranges too, but is constructed after this; a bad key would index
-    // output_types first.
-    if (key < 0 || static_cast<std::size_t>(key) >= output_types.size()) {
-      throw sirius::invalid_input_exception("streaming_fragment: partition key column " +
-                                            std::to_string(key) + " is out of range for a " +
-                                            std::to_string(output_types.size()) + "-column output");
-    }
-    spec.key_cast_types.push_back(derive_key_cast_type(output_types[key]));
-  }
+  spec.key_cast_types = hash_key_cast_types(spec.key_columns, output_types);
 }
 
 duckdb::shared_ptr<duckdb::PreparedStatementData> synthesize_prepared(
@@ -96,6 +87,24 @@ duckdb::shared_ptr<duckdb::PreparedStatementData> synthesize_prepared(
 }
 
 }  // namespace
+
+std::vector<cudf::data_type> hash_key_cast_types(
+  const std::vector<int>& key_columns, const duckdb::vector<sirius::logical_type>& output_types)
+{
+  std::vector<cudf::data_type> cast_types;
+  cast_types.reserve(key_columns.size());
+  for (int key : key_columns) {
+    // The sink checks key ranges too, but is constructed after this; a bad key would index
+    // output_types first.
+    if (key < 0 || static_cast<std::size_t>(key) >= output_types.size()) {
+      throw sirius::invalid_input_exception("streaming_fragment: partition key column " +
+                                            std::to_string(key) + " is out of range for a " +
+                                            std::to_string(output_types.size()) + "-column output");
+    }
+    cast_types.push_back(derive_key_cast_type(output_types[key]));
+  }
+  return cast_types;
+}
 
 namespace {
 
@@ -117,6 +126,7 @@ streaming_fragment::streaming_fragment(duckdb::ClientContext& context, fragment_
   if (!_spec.plan_source) {
     throw sirius::invalid_input_exception("streaming_fragment: a plan source is required");
   }
+  exchange::validate_fragment_edges(_spec);
   if (_spec.partitioning.has_value() && _spec.outputs.size() < 2) {
     throw sirius::invalid_input_exception(
       "streaming_fragment: a partition spec needs at least two output streams; this fragment has " +
@@ -161,7 +171,7 @@ void streaming_fragment::poison_outputs(std::exception_ptr cause) noexcept
 void streaming_fragment::register_sources()
 {
   auto catalog = catalog_for(_context);
-  for (const auto& [id, _] : _spec.inputs) {
+  for (const auto& [id, input] : _spec.inputs) {
     auto* built = catalog->get(id).built;
     if (built == nullptr) {
       // Declared but unread would hang. Fail here.
@@ -169,7 +179,9 @@ void streaming_fragment::register_sources()
                                             std::to_string(id) +
                                             " was declared but the plan does not read it");
     }
-    _session.add_source(id, *built);
+    // Nothing in this process feeds an exchange source, so the session has no part in it.
+    if (input.exchange) { continue; }
+    _session.add_source(id, built->Cast<op::sirius_physical_streaming_source>());
   }
 }
 
@@ -198,6 +210,13 @@ duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_stream
   sink->children.push_back(std::move(subtree));
   _session.add_sink(_spec.outputs, *sink);
   return sink;
+}
+
+duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_exchange_sink(
+  duckdb::unique_ptr<op::sirius_physical_operator> subtree)
+{
+  _sink_types = subtree->types;
+  return exchange::make_fragment_sink(_spec, std::move(subtree));
 }
 
 duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_result_collector(
@@ -255,7 +274,8 @@ void streaming_fragment::build()
                                             std::make_shared<cucascade::shared_data_repository>(),
                                             input.expected_senders,
                                             nullptr,
-                                            input.estimated_rows});
+                                            input.estimated_rows,
+                                            exchange::bind_fragment_input(_spec, input)});
     }
 
     auto bound = _spec.plan_source(_context);
@@ -276,8 +296,10 @@ void streaming_fragment::build()
       subtree = generator.create_plan(std::move(bound.plan));
     }
 
-    _plan_root = is_result() ? make_result_collector(std::move(subtree), std::move(bound.prepared))
-                             : make_streaming_sink(std::move(subtree));
+    _plan_root = _spec.exchange_output ? make_exchange_sink(std::move(subtree))
+                 : is_result()
+                   ? make_result_collector(std::move(subtree), std::move(bound.prepared))
+                   : make_streaming_sink(std::move(subtree));
     register_sources();
   } catch (...) {
     // The session keeps partial registrations, so the fragment is single-shot.
@@ -329,11 +351,13 @@ void streaming_fragment::run()
       std::make_unique<sirius::sirius_engine>(_context, window->query_id(), kFragmentQueryLabel);
     _engine->initialize(std::move(_plan_root));
     _engine->execute();
+    exchange::settle_fragment_sends(_spec);
     if (is_result()) { _result = _engine->get_result(); }
     std::move(*window).finish();
   } catch (...) {
     // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
     poison_outputs(std::current_exception());
+    exchange::abort_fragment_query(_spec, std::current_exception());
     _result.reset();
     _phase = phase::run_failed;
     window.reset();
@@ -342,6 +366,8 @@ void streaming_fragment::run()
   if (_result && _result->HasError()) {
     _phase      = phase::run_failed;
     auto failed = std::move(_result);
+    exchange::abort_fragment_query(
+      _spec, std::make_exception_ptr(sirius::internal_exception(failed->GetError())));
     failed->ThrowError();
   }
   _phase = phase::ran;

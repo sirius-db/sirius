@@ -303,6 +303,15 @@ A position names one batch: two batches at one position, a position sent twice, 
 mixes batches with and without positions fails the query rather than guess an order. Output
 without positions (no `MERGE_SORT` below the gather) is numbered in send order, as before.
 
+### Host-planned fragments
+
+A host that plans each worker's part of a query itself, such as a StarRocks compute node
+running the frontend's fragments, runs that part as streaming fragments. Each of the host's
+fragments names the exchange an input arrives through and the exchange its output goes to, and
+every fragment of a query carries the host's number for it, which numbers the streams. No
+fragment's end retires the query: the host ends it on each worker, or aborts it (see
+[Exchange edges](streaming-fragments.md#exchange-edges)).
+
 ### Collectives (`src/exchange/all_gather.*`)
 
 An all-gather sends one small table from every worker to every worker. Its tables are queued
@@ -619,6 +628,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
+| `[exchange][fragment_edges]` | A host's fragments: spec errors of their exchange edges |
 | `[exchange][plan_ends]` | A plan with an `EXCHANGE_SINK` at its root, read by a plan whose only source is an `EXCHANGE_SOURCE` without a child |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |
@@ -639,6 +649,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `src/exchange/fabric.*`, `nixl_fabric.*` | Rings; the NIXL fabric and its start-up |
 | `src/exchange/exchange_service.*`, `exchange_runtime.*`, `all_gather.*` | A process's exchange; collectives |
 | `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, abort and retire. `SiriusContext` creates it at the first distributed use; a process that runs none has none |
+| `src/exchange/fragment_edges.*` | A host-planned fragment's exchange inputs and output; ending and aborting its query |
 | `src/op/sirius_physical_exchange_{sink,source}.*` | The operators |
 | `src/op/cross_worker_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every worker's sample |
 | `src/planner/distributed_plan.*` | The plan rewrite and plan-shape check; each worker's share of a table's files, and the scans no worker can split |
