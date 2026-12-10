@@ -67,9 +67,12 @@ void validate_fragment_edges(exec::fragment_spec const& spec);
 void settle_fragment_sends(exec::fragment_spec const& spec, bool sinks_in_body = false);
 
 /// @p spec's fragment failed with @p error: fails the query of its exchange edges on every worker,
-/// so no fragment of it waits for this one. Nothing to do for a fragment without edges.
+/// so no fragment of it waits for this one. With @p here_only, for a fragment its host stopped
+/// at a normal end of the query, it fails on this worker alone: the host of each peer ends the
+/// query there. Nothing to do for a fragment without edges.
 void abort_fragment_query(exec::fragment_spec const& spec,
-                          std::exception_ptr const& error) noexcept;
+                          std::exception_ptr const& error,
+                          bool here_only = false) noexcept;
 
 /// The host has finished with @p query on this worker, whether it succeeded or was aborted: waits
 /// (up to a minute) until the exchange holds none of the batches it sent, then forgets it, so
