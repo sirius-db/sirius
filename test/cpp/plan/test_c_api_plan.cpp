@@ -263,6 +263,29 @@ std::string type_text(sirius_data_type type)
   }
   return "type " + std::to_string(type);
 }
+schema_handle schema_of(std::initializer_list<sirius_field> fields)
+{
+  sirius_schema* out = nullptr;
+  REQUIRE(sirius_schema_create(fields.begin(), fields.size(), &out, nullptr) == SIRIUS_SUCCESS);
+  return {out, sirius_schema_release};
+}
+// A scan of one split of a local file, under the display name `table`.
+node_handle split_scan(std::string_view table, const sirius_schema* schema)
+{
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  sirius_plan_node* out         = nullptr;
+  REQUIRE(sirius_plan_scan_parquet_splits(
+            table.data(), table.size(), &split, 1, schema, &out, nullptr) == SIRIUS_SUCCESS);
+  return {out, sirius_plan_node_release};
+}
+// The message of a diagnostic, which it destroys.
+std::string message_of(sirius_error* error)
+{
+  REQUIRE(error != nullptr);
+  std::string message(sirius_error_message(error), sirius_error_message_size(error));
+  sirius_error_destroy(error);
+  return message;
+}
 
 // The output columns of a node, as `name Type?`.
 std::string columns_of(const sirius_plan_node* node)
@@ -1980,6 +2003,644 @@ TEST_CASE("C nested-loop joins over file scans pair their inputs", "[public_plan
   CHECK(sirius_plan_nested_loop_join(
           orders.get(), lines.get(), SIRIUS_JOIN_BUILD_RIGHT, nullptr, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C split scans check their splits and print the scan line", "[public_plan][plan]")
+{
+  auto strings               = schema_of({{"RainToday", 9, SIRIUS_TYPE_STRING, 1}});
+  char first[]               = "part-0.parquet";
+  sirius_scan_split splits[] = {{first, sizeof(first) - 1, 0, 100},
+                                {first, sizeof(first) - 1, 100, 50},
+                                {"part-1.parquet", 14, 4096, 1}};
+  auto scan_of               = [&](const sirius_scan_split* items, size_t count) {
+    sirius_plan_node* out = nullptr;
+    auto status =
+      sirius_plan_scan_parquet_splits("FILES", 5, items, count, strings.get(), &out, nullptr);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  auto [status, node] = scan_of(splits, 3);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(node.get()) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  CHECK(sirius_plan_node_input(node.get()) == nullptr);
+  CHECK(sirius_plan_node_schema(node.get()) == strings.get());
+  CHECK(std::string(sirius_plan_describe(plan(node.get()).get())) ==
+        "Scan FILES [RainToday]  shards=explicit_splits\n"
+        "Output: \"RainToday\": String?\n");
+
+  // Strings compare with each other, and with nothing else.
+  auto reference         = column(node.get(), 0);
+  auto equal             = compare(reference.get(), text("Yes").get());
+  sirius_expression* out = nullptr;
+  CHECK(sirius_expression_type(equal.get()) == SIRIUS_TYPE_BOOLEAN);
+  CHECK(sirius_expression_compare(
+          reference.get(), SIRIUS_COMPARISON_EQUAL, literal(1).get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+
+  // No split, a range without a byte or past the last offset, two ranges of one file that
+  // share a byte, a file that is not local, and no table name.
+  CHECK(scan_of(splits, 0).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(scan_of(nullptr, 1).first == SIRIUS_INVALID_ARGUMENT);
+  sirius_scan_split empty[]       = {{"a.parquet", 9, 0, 0}};
+  sirius_scan_split overflowing[] = {{"a.parquet", 9, UINT64_MAX, 1}};
+  sirius_scan_split overlapping[] = {{"a.parquet", 9, 0, 10}, {"a.parquet", 9, 9, 10}};
+  sirius_scan_split remote[]      = {{"s3://bucket/a.parquet", 21, 0, 10}};
+  CHECK(scan_of(empty, 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(scan_of(overflowing, 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(scan_of(overlapping, 2).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(scan_of(remote, 1).first == SIRIUS_INVALID_ARGUMENT);
+  sirius_plan_node* unnamed = nullptr;
+  CHECK(sirius_plan_scan_parquet_splits("", 0, splits, 3, strings.get(), &unnamed, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_scan_parquet_splits("FILES", 5, splits, 3, nullptr, &unnamed, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(unnamed == nullptr);
+}
+
+TEST_CASE(
+  "C count measures count the values of a projected column, and a NULL literal states "
+  "its type",
+  "[public_plan][plan]")
+{
+  auto columns = schema_of({{"order", 5, SIRIUS_TYPE_INT64, 1},
+                            {"supplier", 8, SIRIUS_TYPE_INT64, 0},
+                            {"price", 5, SIRIUS_TYPE_FLOAT64, 1},
+                            {"late", 4, SIRIUS_TYPE_BOOLEAN, 0},
+                            {"name", 4, SIRIUS_TYPE_STRING, 1}});
+  auto leaf    = split_scan("lines", columns.get());
+
+  // A NULL has no scope and is nullable, and so is the CASE that chooses it.
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_literal_null(SIRIUS_TYPE_INT64, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle none(raw, sirius_expression_release);
+  CHECK(sirius_expression_type(none.get()) == SIRIUS_TYPE_INT64);
+  CHECK(sirius_expression_nullable(none.get()) == 1);
+  auto supplier                      = column(leaf.get(), 1);
+  auto late                          = column(leaf.get(), 3);
+  const sirius_case_branch when_late = {late.get(), supplier.get()};
+  REQUIRE(sirius_expression_case(&when_late, 1, none.get(), &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle late_supplier(raw, sirius_expression_release);
+  CHECK(sirius_expression_type(late_supplier.get()) == SIRIUS_TYPE_INT64);
+  CHECK(sirius_expression_nullable(supplier.get()) == 0);
+  CHECK(sirius_expression_nullable(late_supplier.get()) == 1);
+  auto order                              = column(leaf.get(), 0);
+  auto price                              = column(leaf.get(), 2);
+  const sirius_named_expression outputs[] = {{order.get(), "order", 5},
+                                             {late_supplier.get(), "late_supplier", 13},
+                                             {price.get(), "price", 5}};
+  sirius_plan_node* out                   = nullptr;
+  REQUIRE(sirius_plan_project(leaf.get(), outputs, 3, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle projected(out, sirius_plan_node_release);
+
+  // A count is an Int64 that is never NULL, whatever it counts.
+  const size_t key                = 0;
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_COUNT, 1, "late_lines", 10},
+                                     {SIRIUS_AGGREGATE_COUNT, 2, "prices", 6}};
+  REQUIRE(sirius_plan_aggregate(
+            projected.get(), SIRIUS_AGGREGATE_SINGLE, &key, 1, measures, 2, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle counted(out, sirius_plan_node_release);
+  CHECK(columns_of(counted.get()) == "order Int64?, late_lines Int64, prices Int64");
+  CHECK(std::string(sirius_plan_describe(plan(counted.get()).get())) ==
+        "e0 = $0\n"
+        "e2 = $3\n"
+        "e3 = $1\n"
+        "e4 = NULL Int64\n"
+        "e1 = CASE WHEN e2 THEN e3 ELSE e4 END\n"
+        "e5 = $2\n"
+        "Aggregate single keys=[order] measures=[late_lines := count(late_supplier), "
+        "prices := count(price)]\n"
+        "└─ Project [order := e0, late_supplier := e1, price := e5]\n"
+        "   └─ Scan lines [order, supplier, price, late, name]  shards=explicit_splits\n"
+        "Output: \"order\": Int64?, \"late_lines\": Int64, \"prices\": Int64\n");
+
+  // A count takes a column of any type, and none that the input has not.
+  const sirius_measure of_name = {SIRIUS_AGGREGATE_COUNT, 4, "names", 5};
+  REQUIRE(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_SINGLE, nullptr, 0, &of_name, 1, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle named(out, sirius_plan_node_release);
+  CHECK(columns_of(named.get()) == "names Int64");
+  auto refusal = [&](size_t counted_column) {
+    const sirius_measure measure = {SIRIUS_AGGREGATE_COUNT, counted_column, "m", 1};
+    sirius_error* error          = nullptr;
+    CHECK(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_SINGLE, nullptr, 0, &measure, 1, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    return message_of(error);
+  };
+  CHECK(refusal(5) == "Measure column is out of range");
+
+  // A NULL has one of the types a column has.
+  for (sirius_data_type type : {0U, 2U, 8U, 17U, UINT32_MAX}) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_expression_literal_null(type, &raw, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(raw == nullptr);
+    CHECK(message_of(error) == "Unsupported literal type");
+  }
+  CHECK(sirius_expression_literal_null(SIRIUS_TYPE_STRING, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  // A CASE does not coerce a NULL of another type.
+  REQUIRE(sirius_expression_literal_null(SIRIUS_TYPE_FLOAT64, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle no_price(raw, sirius_expression_release);
+  CHECK(sirius_expression_case(&when_late, 1, no_price.get(), &raw, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key and a measure",
+          "[public_plan][plan]")
+{
+  auto columns = schema_of({{"flag", 4, SIRIUS_TYPE_STRING, 1},
+                            {"price", 5, SIRIUS_TYPE_FLOAT64, 1},
+                            {"priority", 8, SIRIUS_TYPE_INT32, 1}});
+  CHECK(std::string(sirius_plan_describe(plan(scan(columns.get()).get()).get())) ==
+        "ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"flag\": String?, \"price\": Float64?, \"priority\": Int32?\n");
+  const sirius_field unknown = {"x", 1, 8, 1};
+  sirius_schema* raw_schema  = nullptr;
+  CHECK(sirius_schema_create(&unknown, 1, &raw_schema, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  auto leaf = split_scan("orders", columns.get());
+
+  // An average is its one final column.
+  const size_t keys[]             = {0, 2};
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_AVG, 1, "avg_price", 9},
+                                     {SIRIUS_AGGREGATE_COUNT_STAR, 99, "rows", 4},
+                                     {SIRIUS_AGGREGATE_SUM, 1, "total", 5}};
+  sirius_plan_node* out           = nullptr;
+  REQUIRE(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_SINGLE, keys, 2, measures, 3, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle single(out, sirius_plan_node_release);
+  CHECK(columns_of(single.get()) ==
+        "flag String?, priority Int32?, avg_price Float64?, rows Int64, total Float64?");
+  CHECK(std::string(sirius_plan_describe(plan(single.get()).get())) ==
+        "Aggregate single keys=[flag, priority] measures=[avg_price := avg(price), "
+        "rows := count(*), total := sum(price)]\n"
+        "└─ Scan orders [flag, price, priority]  shards=explicit_splits\n"
+        "Output: \"flag\": String?, \"priority\": Int32?, \"avg_price\": Float64?, "
+        "\"rows\": Int64, \"total\": Float64?\n");
+
+  // The sum of an Int32 is an Int64, its minimum and its maximum are Int32, and its average is
+  // a Float64.
+  const sirius_measure of_priority[] = {{SIRIUS_AGGREGATE_SUM, 2, "sum", 3},
+                                        {SIRIUS_AGGREGATE_MIN, 2, "min", 3},
+                                        {SIRIUS_AGGREGATE_MAX, 2, "max", 3},
+                                        {SIRIUS_AGGREGATE_AVG, 2, "avg", 3}};
+  REQUIRE(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_SINGLE, nullptr, 0, of_priority, 4, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle measured(out, sirius_plan_node_release);
+  CHECK(columns_of(measured.get()) == "sum Int64?, min Int32?, max Int32?, avg Float64?");
+
+  // No sum or average of a String, and no phase that is not stated.
+  auto refusal = [&](sirius_aggregate_phase phase, sirius_measure measure) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_aggregate(leaf.get(), phase, nullptr, 0, &measure, 1, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    return message_of(error);
+  };
+  CHECK(refusal(SIRIUS_AGGREGATE_SINGLE, {SIRIUS_AGGREGATE_SUM, 0, "m", 1}) ==
+        "Sum column is not a number");
+  CHECK(refusal(SIRIUS_AGGREGATE_SINGLE, {SIRIUS_AGGREGATE_AVG, 0, "a", 1}) ==
+        "Average column is not a number");
+  CHECK(refusal(0, measures[1]) == "Unknown aggregate phase");
+
+  // An Int32 compares with an Int32, and takes no arithmetic.
+  auto seven = int32(-7);
+  CHECK(sirius_expression_type(seven.get()) == SIRIUS_TYPE_INT32);
+  CHECK(sirius_expression_nullable(seven.get()) == 0);
+  auto priority = column(leaf.get(), 2);
+  CHECK(std::string(sirius_plan_describe(
+          plan(filter(leaf.get(), compare(priority.get(), seven.get()).get()).get()).get())) ==
+        "e1 = $2\n"
+        "e2 = int32 -7\n"
+        "e0 = e1 = e2\n"
+        "Filter(e0)\n"
+        "└─ Scan orders [flag, price, priority]  shards=explicit_splits\n"
+        "Output: \"flag\": String?, \"price\": Float64?, \"priority\": Int32?\n");
+  sirius_expression* raw = nullptr;
+  CHECK(sirius_expression_compare(
+          priority.get(), SIRIUS_COMPARISON_EQUAL, literal(-7).get(), &raw, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_binary(priority.get(), SIRIUS_BINARY_ADD, seven.get(), &raw, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(raw == nullptr);
+  CHECK(sirius_expression_literal_int32(0, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C hash joins over split scans print their type and keep the columns it states",
+          "[public_plan][plan]")
+{
+  auto orders = split_scan("orders",
+                           schema_of({{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
+                                      {"o_orderpriority", 15, SIRIUS_TYPE_STRING, 1}})
+                             .get());
+  auto lines  = split_scan(
+    "lineitem",
+    schema_of({{"l_orderkey", 10, SIRIUS_TYPE_INT64, 1}, {"l_shipmode", 10, SIRIUS_TYPE_STRING, 1}})
+      .get());
+  auto counts = split_scan(
+    "line_counts",
+    schema_of({{"l_orderkey", 10, SIRIUS_TYPE_INT64, 0}, {"lines", 5, SIRIUS_TYPE_INT64, 0}})
+      .get());
+  const size_t key = 0;
+  auto join        = [&](const sirius_plan_node* left,
+                  const sirius_plan_node* right,
+                  sirius_join_type type,
+                  sirius_error** error = nullptr) {
+    sirius_plan_node* out = nullptr;
+    auto status =
+      sirius_plan_hash_join(left, right, type, SIRIUS_JOIN_BUILD_RIGHT, &key, &key, 1, &out, error);
+    CHECK((status == SIRIUS_SUCCESS) == (out != nullptr));
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  auto described = [](const node_handle& node) {
+    return std::string(sirius_plan_describe(plan(node.get()).get()));
+  };
+  const std::string order_lines =
+    "├─ Scan orders [o_orderkey, o_orderpriority]  "
+    "shards=explicit_splits\n"
+    "└─ Scan lineitem [l_orderkey, l_shipmode]  "
+    "shards=explicit_splits\n";
+  const std::string order_counts =
+    "├─ Scan orders [o_orderkey, o_orderpriority]  "
+    "shards=explicit_splits\n"
+    "└─ Scan line_counts [l_orderkey, lines]  "
+    "shards=explicit_splits\n";
+
+  auto inner = join(orders.get(), lines.get(), SIRIUS_JOIN_INNER).second;
+  REQUIRE(inner != nullptr);
+  CHECK(columns_of(inner.get()) ==
+        "o_orderkey Int64?, o_orderpriority String?, l_orderkey Int64?, l_shipmode String?");
+  CHECK(described(inner) == "HashJoin inner [o_orderkey] = [l_orderkey] build=right\n" +
+                              order_lines +
+                              "Output: \"o_orderkey\": Int64?, \"o_orderpriority\": String?, "
+                              "\"l_orderkey\": Int64?, \"l_shipmode\": String?\n");
+
+  // The orders that have a line: left's columns, as left declares them, so right's names may
+  // be left's.
+  auto semi = join(orders.get(), lines.get(), SIRIUS_JOIN_LEFT_SEMI).second;
+  REQUIRE(semi != nullptr);
+  CHECK(sirius_plan_node_get_kind(semi.get()) == SIRIUS_NODE_HASH_JOIN);
+  CHECK(sirius_plan_node_input(semi.get()) == orders.get());
+  CHECK(sirius_plan_node_right_input(semi.get()) == lines.get());
+  CHECK(columns_of(semi.get()) == "o_orderkey Int64?, o_orderpriority String?");
+  CHECK(described(semi) == "HashJoin left_semi [o_orderkey] = [l_orderkey] build=right\n" +
+                             order_lines +
+                             "Output: \"o_orderkey\": Int64?, \"o_orderpriority\": String?\n");
+  CHECK(join(orders.get(), orders.get(), SIRIUS_JOIN_INNER).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(join(orders.get(), orders.get(), SIRIUS_JOIN_LEFT_SEMI).first == SIRIUS_SUCCESS);
+
+  // Every order, with the count of its lines or a NULL: right's columns are nullable in the
+  // output, whatever right declares.
+  auto outer = join(orders.get(), counts.get(), SIRIUS_JOIN_LEFT).second;
+  REQUIRE(outer != nullptr);
+  CHECK(columns_of(outer.get()) ==
+        "o_orderkey Int64?, o_orderpriority String?, l_orderkey Int64?, lines Int64?");
+  CHECK(columns_of(counts.get()) == "l_orderkey Int64, lines Int64");
+  CHECK(described(outer) == "HashJoin left [o_orderkey] = [l_orderkey] build=right\n" +
+                              order_counts +
+                              "Output: \"o_orderkey\": Int64?, \"o_orderpriority\": String?, "
+                              "\"l_orderkey\": Int64?, \"lines\": Int64?\n");
+  CHECK(join(orders.get(), orders.get(), SIRIUS_JOIN_LEFT).first == SIRIUS_INVALID_ARGUMENT);
+
+  // The line counts of the orders there are, and of the orders there are not: right's columns,
+  // as right declares them, so left's names may be right's.
+  for (const auto& [type, name] : {std::pair{SIRIUS_JOIN_RIGHT_SEMI, "right_semi"},
+                                   std::pair{SIRIUS_JOIN_RIGHT_ANTI, "right_anti"}}) {
+    auto right = join(orders.get(), counts.get(), type).second;
+    REQUIRE(right != nullptr);
+    CHECK(sirius_plan_node_input(right.get()) == orders.get());
+    CHECK(sirius_plan_node_right_input(right.get()) == counts.get());
+    CHECK(columns_of(right.get()) == "l_orderkey Int64, lines Int64");
+    CHECK(described(right) == std::string("HashJoin ") + name +
+                                " [o_orderkey] = [l_orderkey] build=right\n" + order_counts +
+                                "Output: \"l_orderkey\": Int64, \"lines\": Int64\n");
+    CHECK(join(orders.get(), orders.get(), type).first == SIRIUS_SUCCESS);
+  }
+
+  // The orders whose key is NOT IN the lines': left's columns, as left declares them.
+  auto anti = join(orders.get(), lines.get(), SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI).second;
+  REQUIRE(anti != nullptr);
+  CHECK(sirius_plan_node_input(anti.get()) == orders.get());
+  CHECK(sirius_plan_node_right_input(anti.get()) == lines.get());
+  CHECK(columns_of(anti.get()) == "o_orderkey Int64?, o_orderpriority String?");
+  CHECK(described(anti) ==
+        "HashJoin null_aware_left_anti [o_orderkey] = [l_orderkey] build=right\n" + order_lines +
+          "Output: \"o_orderkey\": Int64?, \"o_orderpriority\": String?\n");
+  CHECK(join(orders.get(), orders.get(), SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI).first == SIRIUS_SUCCESS);
+  // It has one key: NOT IN over a row of keys is not stated.
+  {
+    const size_t both[]   = {0, 1};
+    sirius_plan_node* out = nullptr;
+    sirius_error* error   = nullptr;
+    CHECK(sirius_plan_hash_join(orders.get(),
+                                lines.get(),
+                                SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI,
+                                SIRIUS_JOIN_BUILD_RIGHT,
+                                both,
+                                both,
+                                2,
+                                &out,
+                                &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    CHECK(message_of(error) == "A null-aware left anti join has one key");
+  }
+
+  // Every order, with the count of its lines or a NULL, where the counts are the left input:
+  // left's columns are nullable in the output, whatever left declares, and right's stay as
+  // right declares them.
+  auto right_join = join(counts.get(), orders.get(), SIRIUS_JOIN_RIGHT).second;
+  REQUIRE(right_join != nullptr);
+  CHECK(sirius_plan_node_input(right_join.get()) == counts.get());
+  CHECK(sirius_plan_node_right_input(right_join.get()) == orders.get());
+  CHECK(columns_of(right_join.get()) ==
+        "l_orderkey Int64?, lines Int64?, o_orderkey Int64?, o_orderpriority String?");
+  CHECK(described(right_join) ==
+        "HashJoin right [l_orderkey] = [o_orderkey] build=right\n"
+        "├─ Scan line_counts [l_orderkey, lines]  shards=explicit_splits\n"
+        "└─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "Output: \"l_orderkey\": Int64?, \"lines\": Int64?, \"o_orderkey\": Int64?, "
+        "\"o_orderpriority\": String?\n");
+  CHECK(columns_of(join(orders.get(), counts.get(), SIRIUS_JOIN_RIGHT).second.get()) ==
+        "o_orderkey Int64?, o_orderpriority String?, l_orderkey Int64, lines Int64");
+  CHECK(join(orders.get(), orders.get(), SIRIUS_JOIN_RIGHT).first == SIRIUS_INVALID_ARGUMENT);
+
+  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_RIGHT + 1u}) {
+    sirius_error* error = nullptr;
+    CHECK(join(orders.get(), lines.get(), unknown, &error).first == SIRIUS_INVALID_ARGUMENT);
+    CHECK(message_of(error) == "Unknown join type");
+  }
+}
+
+TEST_CASE(
+  "C nested-loop joins over split scans pair their inputs, and a filter over one is its "
+  "condition",
+  "[public_plan][plan]")
+{
+  auto sums = split_scan(
+    "sums",
+    schema_of({{"ps_partkey", 10, SIRIUS_TYPE_INT64, 1}, {"value", 5, SIRIUS_TYPE_FLOAT64, 1}})
+      .get());
+  auto total = split_scan("total", schema_of({{"total", 5, SIRIUS_TYPE_FLOAT64, 0}}).get());
+
+  // Every pair of a sum and the total: left's columns, then right's, as each input declares
+  // them.
+  sirius_plan_node* out = nullptr;
+  REQUIRE(sirius_plan_nested_loop_join(
+            sums.get(), total.get(), SIRIUS_JOIN_BUILD_RIGHT, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle pairs(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(pairs.get()) == SIRIUS_NODE_NESTED_LOOP_JOIN);
+  CHECK(sirius_plan_node_input(pairs.get()) == sums.get());
+  CHECK(sirius_plan_node_right_input(pairs.get()) == total.get());
+  CHECK(columns_of(pairs.get()) == "ps_partkey Int64?, value Float64?, total Float64");
+  CHECK(std::string(sirius_plan_describe(plan(pairs.get()).get())) ==
+        "NestedLoopJoin inner build=right\n"
+        "├─ Scan sums [ps_partkey, value]  shards=explicit_splits\n"
+        "└─ Scan total [total]  shards=explicit_splits\n"
+        "Output: \"ps_partkey\": Int64?, \"value\": Float64?, \"total\": Float64\n");
+
+  // The sums above the total: the join's condition is a filter over it, whose predicate reads
+  // a column of each input.
+  auto value                   = column(pairs.get(), 1);
+  auto limit                   = column(pairs.get(), 2);
+  sirius_expression* raw_above = nullptr;
+  REQUIRE(sirius_expression_compare(
+            value.get(), SIRIUS_COMPARISON_GREATER, limit.get(), &raw_above, nullptr) ==
+          SIRIUS_SUCCESS);
+  expression_handle above(raw_above, sirius_expression_release);
+  auto kept = filter(pairs.get(), above.get());
+  CHECK(sirius_plan_node_schema(kept.get()) == sirius_plan_node_schema(pairs.get()));
+  CHECK(std::string(sirius_plan_describe(plan(kept.get()).get())) ==
+        "e1 = $1\n"
+        "e2 = $2\n"
+        "e0 = e1 > e2\n"
+        "Filter(e0)\n"
+        "└─ NestedLoopJoin inner build=right\n"
+        "   ├─ Scan sums [ps_partkey, value]  shards=explicit_splits\n"
+        "   └─ Scan total [total]  shards=explicit_splits\n"
+        "Output: \"ps_partkey\": Int64?, \"value\": Float64?, \"total\": Float64\n");
+  // A column of one input is not a column of the pairs.
+  auto of_left  = column(sums.get(), 1);
+  auto of_right = column(total.get(), 0);
+  CHECK(sirius_expression_compare(
+          of_left.get(), SIRIUS_COMPARISON_GREATER, of_right.get(), &raw_above, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+
+  // A terminal as either input.
+  REQUIRE(sirius_plan_output(total.get(), "result", 6, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle result(out, sirius_plan_node_release);
+  for (auto [left, right] :
+       {std::pair{sums.get(), result.get()}, std::pair{result.get(), sums.get()}}) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_nested_loop_join(left, right, SIRIUS_JOIN_BUILD_RIGHT, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    CHECK(message_of(error) == "A terminal node cannot be an input");
+  }
+}
+
+TEST_CASE("C exchange sinks and sources state the contract of their edge", "[public_plan][plan]")
+{
+  sirius_plan_node* out = nullptr;
+  // Reads the node a factory wrote to `out`; a call's status is its only argument, so the
+  // factory has returned by then.
+  auto owned = [&out](sirius_status status) {
+    REQUIRE(status == SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto described = [](const node_handle& node) {
+    return std::string(sirius_plan_describe(plan(node.get()).get()));
+  };
+  auto weather     = schema_of({{"RainToday", 9, SIRIUS_TYPE_STRING, 1}});
+  auto leaf        = split_scan("weather", weather.get());
+  const size_t key = 0;
+
+  // The rows of the scan, sent by four sinks to the two partitions their key hashes to.
+  const sirius_port hashed = {1, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 2, 4};
+  auto sent                = owned(sirius_plan_exchange_sink(leaf.get(), &hashed, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(sent.get()) == SIRIUS_NODE_EXCHANGE_SINK);
+  CHECK(sirius_plan_node_input(sent.get()) == leaf.get());
+  CHECK(sirius_plan_node_schema(sent.get()) == weather.get());
+  auto sending = plan(sent.get());
+  CHECK(sirius_plan_root(sending.get()) == sent.get());
+  CHECK(std::string(sirius_plan_describe(sending.get())) ==
+        "ExchangeSink edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4\n"
+        "└─ Scan weather [RainToday]  shards=explicit_splits\n"
+        "Output: \"RainToday\": String?\n");
+
+  // The second of those partitions, counted, and sent by two sinks to one partition.
+  auto arrived = owned(sirius_plan_exchange_source(weather.get(), &hashed, 1, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(arrived.get()) == SIRIUS_NODE_EXCHANGE_SOURCE);
+  CHECK(sirius_plan_node_input(arrived.get()) == nullptr);
+  CHECK(sirius_plan_node_schema(arrived.get()) == weather.get());
+  const sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+  auto counted               = owned(sirius_plan_aggregate(
+    arrived.get(), SIRIUS_AGGREGATE_SINGLE, &key, 1, &count, 1, &out, nullptr));
+  const sirius_port single   = {2, SIRIUS_PARTITION_SINGLE, 0, nullptr, 0, 1, 2};
+  auto merged = owned(sirius_plan_exchange_sink(counted.get(), &single, &out, nullptr));
+  CHECK(sirius_plan_node_schema(merged.get()) == sirius_plan_node_schema(counted.get()));
+  CHECK(described(merged) ==
+        "ExchangeSink edge=2 single partitions=1 senders=2\n"
+        "└─ Aggregate single keys=[RainToday] measures=[cnt := count(*)]\n"
+        "   └─ ExchangeSource edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4 "
+        "partition=1\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64\n");
+
+  // That partition, given as the result.
+  auto* counts  = sirius_plan_node_schema(counted.get());
+  auto gathered = owned(sirius_plan_exchange_source(counts, &single, 0, &out, nullptr));
+  auto result   = owned(sirius_plan_output(gathered.get(), "result", 6, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(result.get()) == SIRIUS_NODE_OUTPUT);
+  CHECK(sirius_plan_node_input(result.get()) == gathered.get());
+  CHECK(sirius_plan_node_schema(result.get()) == counts);
+  CHECK(described(result) ==
+        "Output \"result\"\n"
+        "└─ ExchangeSource edge=2 single partitions=1 senders=2 partition=0\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64\n");
+
+  // A broadcast gives each of its partitions every row, and the keys of a hash are printed in
+  // their order.
+  const sirius_port broadcast = {7, SIRIUS_PARTITION_BROADCAST, 0, nullptr, 0, 3, 1};
+  auto copies = owned(sirius_plan_exchange_source(counts, &broadcast, 2, &out, nullptr));
+  CHECK(described(copies) ==
+        "ExchangeSource edge=7 broadcast partitions=3 senders=1 partition=2\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64\n");
+  const size_t both[]       = {1, 0};
+  const sirius_port by_both = {8, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, both, 2, 4, 4};
+  auto spread = owned(sirius_plan_exchange_source(counts, &by_both, 3, &out, nullptr));
+  CHECK(described(spread) ==
+        "ExchangeSource edge=8 hash=murmur3 keys=[cnt, RainToday] partitions=4 senders=4 "
+        "partition=3\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64\n");
+  // A port copies its keys.
+  size_t moving              = 0;
+  const sirius_port borrowed = {9, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &moving, 1, 2, 1};
+  auto copied = owned(sirius_plan_exchange_sink(counted.get(), &borrowed, &out, nullptr));
+  moving      = 1;
+  CHECK(described(copied).starts_with(
+    "ExchangeSink edge=9 hash=murmur3 keys=[RainToday] partitions=2 senders=1\n"));
+
+  // The plan keeps its nodes after every other reference is gone.
+  sent.reset();
+  leaf.reset();
+  weather.reset();
+  auto* retained_sink = sirius_plan_root(sending.get());
+  CHECK(sirius_plan_node_get_kind(retained_sink) == SIRIUS_NODE_EXCHANGE_SINK);
+  auto* retained_scan = sirius_plan_node_input(retained_sink);
+  CHECK(sirius_plan_node_get_kind(retained_scan) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  CHECK(columns_of(retained_scan) == "RainToday String?");
+
+  // A sink and a source refuse the same ports: a scheme that is none of the three, a hash
+  // without a function, with an unknown one, without a key, or on a column that does not cross
+  // the edge or crosses it twice, a key or a function of another scheme, no partition, a single
+  // scheme of two, and no sender.
+  const size_t outside                                = 2;
+  const size_t twice[]                                = {0, 0};
+  const auto hash                                     = SIRIUS_PARTITION_HASH;
+  const auto murmur3                                  = SIRIUS_HASH_MURMUR3;
+  const std::pair<sirius_port, const char*> refused[] = {
+    {{3, 0, 0, nullptr, 0, 1, 1}, "Unknown partition scheme"},
+    {{3, SIRIUS_PARTITION_BROADCAST + 1, 0, nullptr, 0, 1, 1}, "Unknown partition scheme"},
+    {{3, hash, 0, &key, 1, 2, 1}, "A hash port states its hash function"},
+    {{3, hash, murmur3 + 1, &key, 1, 2, 1}, "Unknown hash function"},
+    {{3, hash, murmur3, nullptr, 1, 2, 1}, "A hash port needs a key"},
+    {{3, hash, murmur3, &key, 0, 2, 1}, "A hash port needs a key"},
+    {{3, hash, murmur3, &outside, 1, 2, 1}, "Key column is out of range"},
+    {{3, hash, murmur3, twice, 2, 2, 1}, "Duplicate key column"},
+    {{3, SIRIUS_PARTITION_SINGLE, 0, &key, 1, 1, 1}, "Only a hash port takes keys"},
+    {{3, SIRIUS_PARTITION_BROADCAST, 0, &key, 1, 2, 1}, "Only a hash port takes keys"},
+    {{3, SIRIUS_PARTITION_SINGLE, murmur3, nullptr, 0, 1, 1},
+     "Only a hash port takes a hash function"},
+    {{3, SIRIUS_PARTITION_BROADCAST, murmur3, nullptr, 0, 2, 1},
+     "Only a hash port takes a hash function"},
+    {{3, hash, murmur3, &key, 1, 0, 1}, "A port has at least one partition"},
+    {{3, SIRIUS_PARTITION_BROADCAST, 0, nullptr, 0, 0, 1}, "A port has at least one partition"},
+    {{3, SIRIUS_PARTITION_SINGLE, 0, nullptr, 0, 2, 1}, "A single port has one partition"},
+    {{3, hash, murmur3, &key, 1, 2, 0}, "A port has at least one sender"},
+    {{3, SIRIUS_PARTITION_SINGLE, 0, nullptr, 0, 1, 0}, "A port has at least one sender"}};
+  for (const auto& [port, message] : refused) {
+    CAPTURE(message);
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_exchange_sink(counted.get(), &port, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    CHECK(message_of(error) == message);
+    CHECK(sirius_plan_exchange_source(counts, &port, 0, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    CHECK(message_of(error) == message);
+  }
+  // A source receives one of the partitions of its edge.
+  sirius_error* error = nullptr;
+  CHECK(sirius_plan_exchange_source(counts, &by_both, 4, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Partition is out of range");
+  CHECK(sirius_plan_exchange_source(counts, &single, 1, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Partition is out of range");
+
+  CHECK(sirius_plan_exchange_sink(nullptr, &single, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Sink input or port is NULL");
+  CHECK(sirius_plan_exchange_sink(counted.get(), nullptr, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Sink input or port is NULL");
+  CHECK(sirius_plan_exchange_sink(counted.get(), &single, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_exchange_source(nullptr, &single, 0, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Source schema or port is NULL");
+  CHECK(sirius_plan_exchange_source(counts, nullptr, 0, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Source schema or port is NULL");
+  CHECK(sirius_plan_exchange_source(counts, &single, 0, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_output(nullptr, "result", 6, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Output input is NULL");
+  CHECK(sirius_plan_output(gathered.get(), "", 0, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_output(gathered.get(), "\xff", 1, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Output name is not UTF-8");
+  CHECK(sirius_plan_output(gathered.get(), "result", 6, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+}
+
+TEST_CASE("C terminals are the input of no node", "[public_plan][plan]")
+{
+  auto fields              = schema();
+  auto leaf                = scan(fields.get());
+  const sirius_port single = {1, SIRIUS_PARTITION_SINGLE, 0, nullptr, 0, 1, 1};
+  sirius_plan_node* out    = nullptr;
+  REQUIRE(sirius_plan_exchange_sink(leaf.get(), &single, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle sink(out, sirius_plan_node_release);
+  REQUIRE(sirius_plan_output(leaf.get(), "result", 6, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle result(out, sirius_plan_node_release);
+  // An expression of a terminal's columns can be made, but no node reads it.
+  auto yes                               = truth();
+  const size_t key                       = 0;
+  const sirius_sort_key order            = {0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST};
+  const sirius_measure count             = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+  const sirius_named_expression column[] = {{yes.get(), "yes", 3}};
+  const auto build                       = SIRIUS_JOIN_BUILD_RIGHT;
+  for (const auto* terminal : {sink.get(), result.get()}) {
+    sirius_error* error                                    = nullptr;
+    const std::pair<const char*, sirius_status> refusals[] = {
+      {"filter", sirius_plan_filter(terminal, yes.get(), &out, nullptr)},
+      {"project", sirius_plan_project(terminal, column, 1, &out, nullptr)},
+      {"aggregate",
+       sirius_plan_aggregate(terminal, SIRIUS_AGGREGATE_SINGLE, &key, 1, &count, 1, &out, nullptr)},
+      {"sort", sirius_plan_sort(terminal, &order, 1, &out, nullptr)},
+      {"top-N", sirius_plan_top_n(terminal, 10, &order, 1, &out, nullptr)},
+      {"left of a hash join",
+       sirius_plan_hash_join(
+         terminal, leaf.get(), SIRIUS_JOIN_LEFT_SEMI, build, &key, &key, 1, &out, nullptr)},
+      {"right of a hash join",
+       sirius_plan_hash_join(
+         leaf.get(), terminal, SIRIUS_JOIN_LEFT_SEMI, build, &key, &key, 1, &out, nullptr)},
+      {"exchange sink", sirius_plan_exchange_sink(terminal, &single, &out, nullptr)},
+      {"output", sirius_plan_output(terminal, "again", 5, &out, &error)}};
+    for (const auto& [factory, status] : refusals) {
+      CAPTURE(factory);
+      CHECK(status == SIRIUS_INVALID_ARGUMENT);
+    }
+    CHECK(out == nullptr);
+    CHECK(message_of(error) == "A terminal node cannot be an input");
+  }
 }
 
 TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
