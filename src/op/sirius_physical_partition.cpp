@@ -499,7 +499,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   auto const routing = layout();
   // A task that hashes one batch into n partitions leaves n batches, so many small inputs leave
   // n times as many smaller ones: an exchange cuts every batch of its producer into one piece per
-  // rank before they arrive here. The inputs of one task are instead taken up to
+  // worker before they arrive here. The inputs of one task are instead taken up to
   // concat_batch_bytes, and their rows of one partition leave as one batch.
   // A group's bytes bound the characters of every output column: under what one cuDF strings
   // column holds, no concatenation of a group's rows can pass it.

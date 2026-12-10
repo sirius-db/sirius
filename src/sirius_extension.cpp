@@ -4013,7 +4013,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   add_sirius_option(config,
                     option_visibility::internal,
                     "concat_batch_bytes",
-                    "override the internally derived CONCAT batch target",
+                    "override the derived CONCAT batch target and hash PARTITION input group",
                     LogicalType::UBIGINT,
                     Value::UBIGINT(operator_defaults.concat_batch_bytes),
                     SetConcatBatchBytes);
