@@ -474,6 +474,9 @@ class meld_unit::plan_lease {
       if (!unit._parsed.empty()) {
         _copy = std::move(unit._parsed.back());
         unit._parsed.pop_back();
+      } else {
+        unit._parsed.reserve(unit._copies + 1);
+        ++unit._copies;
       }
     }
     if (!_copy) {
@@ -499,6 +502,7 @@ class meld_unit::plan_lease {
     // The clone is of the copy's context, which the next run of the copy may be using.
     _run.module = nullptr;
     std::scoped_lock held(_unit._parsed_mutex);
+    // Room was already reserved, so this will not throw.
     _unit._parsed.push_back(std::move(_copy));
   }
 
@@ -580,7 +584,10 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
                                                        std::chrono::steady_clock::now() - started));
   copy->parsed      = std::move(*parsed);
   copy->parsed.text = unit->_plan;
+  // Only insertions after a reserve() are guaranteed not to reallocate within the capacity.
+  unit->_parsed.reserve(1);
   unit->_parsed.push_back(std::move(copy));
+  unit->_copies = 1;
   return unit;
 }
 

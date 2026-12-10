@@ -28,6 +28,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
@@ -37,6 +38,7 @@
 #include <api/simpatico_codegen.hpp>
 
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +46,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -257,6 +260,52 @@ TEST_CASE("meld_unit parses its plan once for every batch it runs over", "[meld_
     CHECK(scalar_at<double>(answer->view().column(0)) == 0.5 * 2.0 + 1.25 * 4.0);
   }
   CHECK(sirius::meld::meld_unit::plans_parsed() - before == 1);
+}
+
+TEST_CASE("meld_unit keeps the copies of its plan runs at the same time parsed", "[meld_unit]")
+{
+  constexpr std::size_t runs = 8;
+  auto const before          = sirius::meld::meld_unit::plans_parsed();
+  auto unit                  = checked(filtered_sum_plan);
+  auto x                     = doubles({0.5, 1.25, 8.0});
+  auto y                     = doubles({2.0, 4.0, 1.0});
+  cudf::table_view batch({x->view(), y->view()});
+  auto const expected = 0.5 * 2.0 + 1.25 * 4.0;
+
+  // Rounds of runs started together, so that runs take copies while others hold theirs, and later
+  // rounds find the copies earlier ones handed back.
+  for (int round = 0; round < 3; ++round) {
+    std::barrier start(static_cast<std::ptrdiff_t>(runs));
+    std::array<double, runs> answers{};
+    std::vector<std::thread> threads;
+    for (std::size_t run = 0; run < runs; ++run) {
+      // Catch's assertions are not to be made off the test's thread.
+      threads.emplace_back([&, run] {
+        rmm::cuda_stream stream;
+        start.arrive_and_wait();
+        auto answer = unit->run(batch, stream.view(), cudf::get_current_device_resource_ref());
+        stream.synchronize();
+        cudaMemcpy(&answers[run],
+                   answer->view().column(0).data<double>(),
+                   sizeof(double),
+                   cudaMemcpyDeviceToHost);
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    for (auto const answer : answers) {
+      CHECK(answer == expected);
+    }
+  }
+  auto const parsed = sirius::meld::meld_unit::plans_parsed() - before;
+  CHECK(parsed >= 1);
+  CHECK(parsed <= runs);
+
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  CHECK(scalar_at<double>(answer->view().column(0)) == expected);
+  CHECK(sirius::meld::meld_unit::plans_parsed() - before == parsed);
 }
 
 TEST_CASE("meld_unit takes a grouped answer Meld leaves on the GPU", "[meld_unit]")

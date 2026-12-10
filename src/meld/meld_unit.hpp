@@ -158,6 +158,9 @@ class meld_unit {
   /// to take one rather than parse the plan anew. A copy is one run's at a time.
   mutable std::mutex _parsed_mutex;
   mutable std::vector<std::unique_ptr<parsed_copy>> _parsed;
+  /// The copies there are, kept or taken. `_parsed` holds room for all of them, so that a run
+  /// hands its copy back without allocating.
+  mutable std::size_t _copies = 0;
 };
 
 }  // namespace sirius::meld
