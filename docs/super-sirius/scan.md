@@ -13,6 +13,8 @@ The GPU scan path is a single unified source operator, `sirius_gpu_scan_operator
 
 The pipeline converter rewrites a DuckDB table scan into a `GPU_SCAN` source: it lowers the bind data into the appropriate `ingestible_table_info`, calls the free `make_ingestible(...)` factory to build the `gpu_ingestible`, constructs the operator carrying it, and inserts it at `operators[0]` of the pipeline. When a dynamic-filter channel is wired to the scan, a `DYNAMIC_FILTER` operator sits directly above it (see [Dynamic Filters](dynamic-filters.md)). No separate metadata pipeline is created.
 
+A caller without a DuckDB binding builds the same Parquet source from an owned description: `planner::make_bound_parquet_scan` takes the files, their byte ranges, the declared columns and the output order, and returns the `GPU_SCAN` leaf. See [Bound Parquet scan](#bound-parquet-scan).
+
 Before a query runs, `sirius_scan_manager::prepare_for_query` walks the plan's `GPU_SCAN` operators. For each it either (a) matches a pinned-table cache entry and serves the scan from cached batches, or (b) builds a `split_provider` over the operator's ingestible. Scan workers prepare metadata while `preparation_coordinator` coalesces ready inputs, balances each batch onto a GPU, and publishes splits to each operator's `split_connector`.
 
 Data reaches the GPU through cuCascade's IO layer (`cucascade::io::ioctx` / `cucascade::io::datasource`, with the pinned-memory `fs_cache` under `cache.mode: cucs`) — see [IO Layer (cuCascade io)](#io-layer-cucascade-io). The scan path consumes that layer: each split carries prefetch hints, and the read for a split goes through the `ioctx` its backend resolves to. The target device travels with the request.
@@ -101,7 +103,7 @@ Both paths pass `preparation_stop_token` to the task so it can distinguish norma
 
 Two polymorphic carriers separate per-table from per-split state (`gpu_ingestible_types.hpp`):
 
-- **`ingestible_table_info`** — built once by the pipeline converter from the DuckDB binding, parked on the operator. Exposes `column_names()` and `file_paths()` (used for pinned-cache matching). Implementations: `parquet_ingestible_table_info`, `duckdb_native_ingestible_table_info`.
+- **`ingestible_table_info`** — built once by the pipeline converter from the DuckDB binding, or by `make_bound_parquet_scan` from its description, and parked on the operator. Exposes `column_names()` and `file_paths()` (used for pinned-cache matching). Implementations: `parquet_ingestible_table_info`, `duckdb_native_ingestible_table_info`.
 - **`scan_info`** — one per emitted split. Carries the per-split read description and optional prefetch `fadvise_entries()` (acted on only when the bound datasource's context has an `fs_cache`; `fadvise` does nothing otherwise), projected-column estimate, and decoded column-buffer estimate. Implementations: `parquet_split_info` (the data-batch split), `parquet_file_scan_info` (the per-file metadata unit), `duckdb_native_scan_info`.
 
 ### `filtered_table` / `filter_state`
@@ -152,6 +154,40 @@ The source-pruning helper evaluates these shapes on the bound `filename` (VARCHA
 Expression comparisons require the column reference on the left and the constant on the right; `BETWEEN` is handled only when lowered to supported comparisons. Only a definite false or SQL NULL result eliminates a file. Unsupported shapes, including `LIKE`, `NOT IN`, casts, and collation expressions, return unknown and conservatively retain files unless another conjunct rules them out. DuckDB may prune filename predicates earlier when selecting the bound file list, independently of this helper. Virtual predicates remain in the residual, and `file_row_number` is not used for source pruning.
 
 Plain Parquet virtual-only queries with no physical value dependency or potential dynamic filter can synthesize rows from footer counts without a data read. See [scan_plan](#scan_plan) for column layout and carrier selection.
+
+### Column names of a plain Parquet scan
+
+A plain Parquet scan without a declared schema or a field-ID mapping looks the statistics of its data columns up by name and, when it has a reader projection, names the columns to the reader. Without a reader projection, cuDF reads in file order; an explicit projection uses its column names, even if it includes every data column. A scan DuckDB bound uses the names DuckDB gave the columns; a pinned table keeps the file's own names. Two shapes of a file make a name select another field. A scan that reads a data column of such a file refuses the file with `parquet_type_unqualified` before its reader uses a statistic of the file or decodes a row; a statement is then replayed on the CPU where that is allowed, and a pin of decoded rows fails. A scan of virtual columns alone that makes its rows from the footer's counts reads no data column and is not refused.
+
+- **Root names that are equal when case is not compared.** DuckDB renames the later ones — `X` after `x` becomes `X_1` — and the file can hold another root of that name.
+- **A name the scan reads that is also the dotted path of a nested field**, such as `a.b` beside a struct `a` with a child `b`. The cuDF reader names nested fields by such paths and takes the first field whose path equals the name.
+
+A pin with `tier='parquet'` keeps a file's bytes, not decoded rows, and is not checked; a scan that reads those bytes is. A scan whose `schema` argument identifies its columns by name is not taken by the GPU path: the argument maps each column onto the file's column of that name, and the scan would read the files by the names the schema gives.
+
+These checks are about names, not about positions or field IDs. Without a reader projection cuDF decodes the columns in the file's order, and such a read is still refused for a file of one of the two shapes above. What is not checked is that the file holds the scan's columns in that order, nor, for a `schema` argument that identifies columns by field ID, that a name the scan reads belongs to the column with that ID.
+
+A bound Parquet scan declares the file's own names, and its declaration is checked instead.
+
+### Bound Parquet scan
+
+`planner::make_bound_parquet_scan` (`src/planner/bound_parquet_scan.hpp`) builds a `parquet_gpu_ingestible` scan from a `bound_parquet_scan` instead of a DuckDB table scan. It needs no `ClientContext`.
+
+| Part of the description | Meaning |
+|---|---|
+| `files` | Absolute local paths, each named once: all byte ranges of a file go into its one entry. A range `(start, length)` covers the bytes `[start, start + length)`; its length is positive, its end does not overflow, and the ranges of a file do not overlap. A file without ranges is read whole. A row group belongs to the range that contains its start offset. |
+| `columns` | The declared read schema: at least one column, each with a type and a non-empty top-level name that no other column has. BOOLEAN, the eight integer types, FLOAT, DOUBLE and VARCHAR are accepted. |
+| `output` | At least one position in `columns`, in output order; no position twice. |
+
+The caller supplies the plan's read-view registry, a scan node id that is unique in it, and the scan's provenance; `standalone_scan_contract_provenance()` gives the provenance of a plan built outside an execution window.
+
+- **Construction opens no file.** It validates the description, registers the scan's contract with a `supported` verdict and returns the leaf. A malformed description throws `sirius::invalid_input_exception`; a type or path outside the supported set throws `sirius::not_implemented_exception`. In both cases the registry is unchanged. A description without files returns a typed empty source and registers nothing.
+- **The declaration is checked at open.** Before a file contributes a split, every declared column must be exactly one top-level field of that name whose decoded type, logical annotation included, equals the declared type. This holds for columns that are not output, for a file without row groups, and for byte ranges that select no row group. A file that contradicts the declaration fails the scan with `parquet_type_unqualified`; a compatible file without selected rows reads as typed empty. The declared type must also be stored as the Parquet format stores it — its physical type, with that type's annotation or none — so a field of the Null logical type, or an `INT64` field annotated as a date, satisfies no declared type. A declared name that is also the dotted path of a nested field (a column `a.b` beside a struct `a` with a field `b`) is refused, whichever of the two comes first in the file.
+- **Columns are always resolved by name.** The scan never takes the file's own column order, so extra and reordered file columns do not change its output. Pandas metadata in the file does not add its index columns to the read.
+- **No rows come from a pinned table.** A pin is matched by file set and column names; it knows neither the scan's byte ranges nor a declared type.
+
+A byte range must lie inside its file: one that ends past the end of the file fails the scan when the file is opened. For a malformed column name, output entry, file path, or byte range, validation reports the entry's position without printing the file path.
+
+The contract rules of a bound scan are in [Scan Contracts](scan-contracts-design.md#verdict-at-planning).
 
 ### DuckDB-native ingestible
 
