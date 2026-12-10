@@ -403,7 +403,7 @@ void inline_shared_sort_keys(duckdb::LogicalAggregate& op)
 }
 
 // Whether the eligibility FILTER may test @p input for NULL: it evaluates the input a second time,
-// and the GPU cannot test a nested value for NULL.
+// and cuDF's AST, which evaluates the mask, cannot test a nested value for NULL.
 bool can_test_for_null(duckdb::Expression const& input)
 {
   return can_share_expression(input) && !input.GetReturnType().IsNested();
@@ -533,8 +533,9 @@ duckdb::unique_ptr<duckdb::Expression> bind_first(duckdb::ClientContext& context
 // Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
 // (its NULL checks [AND p]), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any
 // other any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND
-// p]). Other expressions, an exported state, an unordered any_value over a nested v, and f over an
-// input the FILTER would test for NULL that is volatile or nested, are left alone.
+// p]). Other expressions, an exported state, an unordered any_value over a nested v, and f or any
+// other any_value over an input the FILTER would test for NULL that is volatile or nested, are left
+// alone.
 void decode_row_selector(duckdb::ClientContext& context,
                          duckdb::unique_ptr<duckdb::Expression>& expression)
 {

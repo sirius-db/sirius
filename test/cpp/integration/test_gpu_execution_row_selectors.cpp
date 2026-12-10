@@ -338,7 +338,7 @@ TEST_CASE_METHOD(RowSelectorFixture,
     expect_plan_fallback_matches_cpu("SELECT k, w, any_value({'v': v}) FROM sel GROUP BY k, w");
   }
 
-  // The eligibility mask would test the STRUCT for NULL, which the GPU cannot do.
+  // The eligibility mask would test the STRUCT for NULL, which cuDF's AST cannot do.
   SECTION("a NULL-skipping selector over a STRUCT")
   {
     auto const* query = GENERATE("SELECT k, arg_max({'a': v}, t) FROM sel GROUP BY k",

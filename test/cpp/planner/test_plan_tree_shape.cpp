@@ -3106,7 +3106,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     require_rejected(query, "Unsupported expression in aggregate");
   }
 
-  // The eligibility mask would test the STRUCT for NULL, which the GPU cannot do.
+  // The eligibility mask would test the STRUCT for NULL, which cuDF's AST cannot do.
   SECTION("a NULL-skipping selector over a nested value is not decoded")
   {
     auto const* query = GENERATE(
