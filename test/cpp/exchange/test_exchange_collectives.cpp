@@ -531,6 +531,31 @@ TEST_CASE("a worker that accumulates and one that publishes a whole build size t
   }
 }
 
+TEST_CASE("a whole-build Bloom folds onto a smaller accumulated one",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // Worker 0 accumulates 2000 rows (4000 keys over 2 workers: 8 KiB). Worker 1 publishes a whole
+  // build of 6000 rows (12000 keys: 32 KiB) and folds it onto 8 KiB.
+  workers c(2);
+  accumulating_join accumulated(c.all[0].service, 1024, std::uint64_t{64} << 20);
+  whole_build_join whole(c.all[1].service, 1024, std::uint64_t{64} << 20);
+  on_every_worker(2, [&](worker_t r) {
+    if (r == 0) {
+      accumulated.build({keys_batch(0, 2, 2000)});
+    } else {
+      static_cast<void>(whole.publish(keys_table(1, 2, 6000)->view()));
+    }
+  });
+  std::vector<std::int64_t> all_keys = sequence(0, 2, 2000);
+  auto const odd                     = sequence(1, 2, 6000);
+  all_keys.insert(all_keys.end(), odd.begin(), odd.end());
+  for (auto const* bloom : {accumulated.bloom(), published_bloom(*whole.channel)}) {
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    CHECK(members(*bloom, all_keys) == all_keys.size());
+  }
+}
+
 TEST_CASE("a worker whose accumulation ends without a filter does not hold up the others",
           "[exchange][collectives][dynamic_filter]")
 {
