@@ -135,6 +135,28 @@ op::scan::certification_result supported_parquet(op::scan::bound_table_scan cons
   return result;
 }
 
+// DuckDB's own Parquet functions. A schema given to the function that identifies its columns
+// by name maps each of them onto the file's column of that name, which need not be the name the
+// schema gives the column. The scan would read the files by the schema's own names, so it does
+// not take such a read.
+op::scan::certification_result supported_duckdb_parquet(op::scan::bound_table_scan const& contract,
+                                                        op::sirius_physical_table_scan const& scan,
+                                                        duckdb::ClientContext& context,
+                                                        scan_contract_provenance& provenance)
+{
+  if (auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(scan.bind_data.get());
+      bind && !bind->reader_bind.schema.empty() &&
+      bind->reader_bind.mapping == duckdb::MultiFileColumnMappingMode::BY_NAME) {
+    op::scan::certification_result result;
+    result.verdict = op::scan::eligibility_verdict::unsupported;
+    result.reason  = op::scan::verdict_reason::interface_unavailable;
+    result.reason_text =
+      "a Parquet scan with a schema that maps columns by name is not read on the GPU";
+    return result;
+  }
+  return supported_parquet(contract, scan, context, provenance);
+}
+
 op::scan::certification_result supported_iceberg(op::scan::bound_table_scan const& contract,
                                                  op::sirius_physical_table_scan const& scan,
                                                  duckdb::ClientContext& context,
@@ -314,7 +336,7 @@ connector make_parquet_scan_connector()
           .selector_outside_bind_data = false,
           .decline_reason             = nullptr,
           .provider                   = std::nullopt,
-          .certify                    = supported_parquet};
+          .certify                    = supported_duckdb_parquet};
 }
 
 connector make_read_parquet_connector()
@@ -330,7 +352,7 @@ connector make_read_parquet_connector()
           .selector_outside_bind_data = false,
           .decline_reason             = nullptr,
           .provider                   = std::nullopt,
-          .certify                    = supported_parquet};
+          .certify                    = supported_duckdb_parquet};
 }
 
 connector make_sirius_read_parquet_connector()

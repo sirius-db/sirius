@@ -143,13 +143,16 @@ mapping_outcome map_file(mapping_request const& request, physical_check_counters
     projection.bound_types  = result.compiled->read_types();
     projection.natural_read = projection.names.empty();
   } else if (result.file_carrier) {
-    auto schema = sirius::io::parquet_helpers::extract_schema(
-      metadata, true, request.footer->original_logical_annotations);
-    auto found = std::find(schema.names.begin(), schema.names.end(), *result.file_carrier);
-    if (found == schema.names.end())
+    // Only the carrier is decoded, so only its root needs a type.
+    auto const roots = sirius::io::parquet_helpers::root_children(metadata);
+    auto const found = std::find_if(roots.begin(), roots.end(), [&](auto index) {
+      return metadata.schema[index].name == *result.file_carrier;
+    });
+    if (found == roots.end())
       throw std::invalid_argument("Parquet carrier missing from physical schema");
     projection.names       = {*result.file_carrier};
-    projection.bound_types = {schema.types[std::distance(schema.names.begin(), found)]};
+    projection.bound_types = {sirius::io::parquet_helpers::root_child_decoded_type(
+      metadata, *found, request.footer->original_logical_annotations)};
   } else {
     projection.natural_read = !request.layout.is_projected() || result.carrier_unavailable;
     for (auto const& column : request.layout.data_columns) {
