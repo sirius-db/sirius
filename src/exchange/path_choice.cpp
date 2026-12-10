@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 
 namespace sirius::exchange {
 
@@ -67,6 +68,10 @@ bool ucx_tls_uses_rdma(std::string_view tls) noexcept
   constexpr std::string_view whitespace = " \t\r\n";
   tls.remove_prefix(std::min(tls.find_first_not_of(whitespace), tls.size()));
   if (tls.starts_with('^')) { return false; }
+  if (auto const last = tls.find_last_not_of(whitespace);
+      last != std::string_view::npos && tls.substr(0, last + 1) == "all") {
+    return true;
+  }
   constexpr std::array<std::string_view, 11> rdma_transports{
     "srd", "ib", "rc", "rc_v", "rc_x", "rc_verbs", "rc_mlx5", "rc_gda", "dc", "dc_x", "dc_mlx5"};
   bool rdma = false;
@@ -83,6 +88,12 @@ bool ucx_tls_uses_rdma(std::string_view tls) noexcept
     tls.remove_prefix(comma + 1);
   }
   return rdma;
+}
+
+bool configured_ucx_rdma() noexcept
+{
+  auto const* tls = std::getenv("UCX_TLS");
+  return ucx_tls_uses_rdma(tls != nullptr ? tls : "all");
 }
 
 path choose_path(endpoint const& me,

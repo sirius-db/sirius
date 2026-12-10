@@ -181,18 +181,20 @@ GB/s across the link each way), and 33 to 38 GB/s per worker with the lanes on t
 (`SIRIUS_UCX_RAILS=1`), where UCX carries them over RDMA.
 
 **Direct RDMA between hosts.** With `sirius_exchange_host_staging = 'auto'`, Sirius uses the
-NVLink fabric where it reaches the peer, direct NIXL writes when the cluster uses an explicit
-RDMA UCX profile, and otherwise host-staged lanes. The local policy uses NVML to choose
-CUDA IPC or pinned shared memory. Set the same transport profile on every worker.
+NVLink fabric where it reaches the peer. Outside that fabric, writes between hosts use direct
+NIXL or host-staged lanes according to the UCX profile. The local policy uses NVML to choose
+CUDA IPC or pinned shared memory. Set the same transport profile on every worker. With
+`auto` staging, workers reject mismatched routing preferences in their exchange hellos.
 
 - EFA uses `UCX_TLS=srd,sm,self,cuda_copy,cuda_ipc`. See the [AWS EFA runbook](distributed-experiments-aws.md).
 - InfiniBand uses `UCX_TLS=rc,sm,self,cuda_copy,cuda_ipc`. On GPU rail NICs,
   `SIRIUS_UCX_RAILS=1` sets this profile and selects the devices.
 - TCP uses `UCX_TLS=cuda_copy,cuda_ipc,tcp,self`, the launcher default.
 
-Select the intended devices with `UCX_NET_DEVICES`. An explicit allow list that includes an
-RDMA transport and excludes TCP selects direct writes. A TCP profile, an unset value,
-`all`, and deny lists use host-staged lanes outside the NVLink fabric. A lane uses the
+Select the intended devices with `UCX_NET_DEVICES`. An unset `UCX_TLS` uses UCX's default
+of `all`. Both forms select direct NIXL writes and let UCX choose the transport. An explicit
+allow list that includes an RDMA transport and excludes TCP also selects direct writes. TCP
+profiles and deny lists use host-staged lanes outside the NVLink fabric. A lane uses the
 UCX transports available to it, which can include RDMA of the host copy.
 
 Before starting the exchange, Sirius tests a small GPU write to each direct RDMA peer.

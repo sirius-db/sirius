@@ -41,7 +41,6 @@
 #include <atomic>
 #include <bit>
 #include <charconv>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -83,7 +82,7 @@ constexpr std::chrono::seconds lane_give_up{10};
 // bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror and decides host
 // staging) | u32 receive ring in fabric memory | u32 NVLink clique id | 16-byte NVLink cluster UUID
 // (all zero: no NVLink domain) | the host's boot id, NUL-padded (tells workers on other hosts
-// apart)
+// apart) | u64 RDMA preference for auto staging
 struct hello {
   worker_t worker;
   std::uint32_t device;
@@ -96,6 +95,7 @@ struct hello {
   std::uint32_t clique_id;
   std::uint8_t cluster_uuid[16];
   char boot_id[40];
+  std::uint64_t rdma;
 };
 
 struct lane_header {
@@ -640,7 +640,7 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
     throw sirius::invalid_input_exception(
       "exchange NIXL: {} TCP lanes of {} send slots each", cfg.lanes, cfg.slots_per_lane);
   }
-  if (auto const* tls = std::getenv("UCX_TLS")) { _rdma = ucx_tls_uses_rdma(tls); }
+  _rdma                   = configured_ucx_rdma();
   _host.use_shared_memory = cfg.use_shared_memory;
   RMM_CUDA_TRY(cudaGetDevice(&_device));
   _peers.resize(cfg.peers.size());
@@ -750,7 +750,8 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
              _peers[_worker].fabric_ring ? 1u : 0u,
              _peers[_worker].domain.clique_id,
              {},
-             {}};
+             {},
+             _rdma ? 1u : 0u};
   std::memcpy(mine.pci_bus_id, bus_id, sizeof(mine.pci_bus_id));
   std::memcpy(mine.cluster_uuid, _peers[_worker].domain.cluster_uuid.data(), 16);
   std::strncpy(mine.boot_id, _peers[_worker].boot_id.c_str(), sizeof(mine.boot_id) - 1);
@@ -1130,6 +1131,13 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
         from,
         _recv.bytes(),
         _recv.frame_bytes());
+    }
+    if (_staging == host_staging::automatic && _rdma != (h.rdma != 0)) {
+      throw sirius::invalid_input_exception(
+        "exchange: workers {} and {} have different UCX_TLS profiles for auto host staging. "
+        "Use one profile on every worker",
+        _worker,
+        from);
     }
     p.recv_base  = h.base;
     p.recv_bytes = h.bytes;

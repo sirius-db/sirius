@@ -45,8 +45,11 @@ enum class path { nixl, nvlink_fabric, shared_memory, tcp_lanes };
 
 [[nodiscard]] char const* describe(path p) noexcept;
 
-/// Whether the cluster-wide UCX_TLS explicitly enables RDMA without TCP.
+/// Prefer direct NIXL for "all" or an explicit RDMA allow list without TCP.
 [[nodiscard]] bool ucx_tls_uses_rdma(std::string_view tls) noexcept;
+
+/// This worker's direct NIXL preference from UCX_TLS, defaulting to "all".
+[[nodiscard]] bool configured_ucx_rdma() noexcept;
 
 /// What a worker tells its peers about itself in its hello, as far as the path depends on it.
 struct endpoint {

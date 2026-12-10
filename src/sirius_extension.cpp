@@ -4122,10 +4122,10 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     option_visibility::distributed,
     "sirius_exchange_host_staging",
     "Distributed execution: auto uses the NVLink fabric where reachable, direct NIXL to other "
-    "hosts with an RDMA UCX_TLS profile, and staged lanes to other hosts otherwise. Same-host "
-    "staging depends on GPU topology. always stages writes to every peer. never uses direct "
-    "writes over the NVLink fabric or NIXL. Set the same policy on every worker before "
-    "sirius_exchange_worker, which connects.",
+    "hosts with UCX_TLS unset, all, or an explicit RDMA profile, and staged lanes to other hosts "
+    "otherwise. Same-host staging depends on GPU topology. 'always' stages writes to every peer. "
+    "'never' uses direct writes over the NVLink fabric or NIXL. Set the same policy on every "
+    "worker before sirius_exchange_worker, which connects.",
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);

@@ -21,12 +21,14 @@
 #include "exchange/fabric.hpp"
 #include "exchange/path_choice.hpp"
 #include "sirius/exception.hpp"
+#include "util/env_guard.hpp"
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -92,6 +94,20 @@ TEST_CASE("off the NVLink fabric, the path is what it was", "[exchange][path]")
     path::nixl);
 }
 
+TEST_CASE("unset and explicit all UCX_TLS both prefer direct writes", "[exchange][path]")
+{
+  SECTION("unset")
+  {
+    sirius::util::env_guard const tls{"UCX_TLS", std::nullopt};
+    CHECK(configured_ucx_rdma());
+  }
+  SECTION("all")
+  {
+    sirius::util::env_guard const tls{"UCX_TLS", "all"};
+    CHECK(configured_ucx_rdma());
+  }
+}
+
 TEST_CASE("an explicit RDMA UCX profile selects direct writes between hosts", "[exchange][path]")
 {
   for (auto const tls : {"srd,sm,self,cuda_copy,cuda_ipc",
@@ -102,7 +118,6 @@ TEST_CASE("an explicit RDMA UCX profile selects direct writes between hosts", "[
     CHECK(ucx_tls_uses_rdma(tls));
   }
   for (auto const tls : {"",
-                         "all",
                          "cuda_copy,cuda_ipc,tcp,self",
                          "rc, tcp,cuda",
                          "tcp,srd",
