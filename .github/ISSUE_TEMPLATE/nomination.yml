@@ -11,7 +11,7 @@ body:
   - type: markdown
     attributes:
       value: |
-          --
+          ---
           ### Nominee information
           Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.MD` or `MAINTAINERS.md` (depending on role)
 
