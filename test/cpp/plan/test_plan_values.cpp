@@ -4,8 +4,11 @@
 // Parquet files: what the plan API states about an expression or a measure is what the engine
 // computes.
 
+#include "exchange/exchange_service.hpp"
+#include "exchange/loopback_workers.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "plan/prepare.hpp"
+#include "sirius_context.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -15,9 +18,11 @@
 #include <utils/sirius_test_env.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -34,6 +39,7 @@ using sirius::plan::execution_bindings;
 using sirius::plan::prepare;
 using sirius::plan::prepared;
 using sirius::plan::unsupported;
+using sirius::test::exchange_utils::loopback_workers;
 
 namespace {
 
@@ -258,6 +264,69 @@ const measured measures[] = {{F::count_star, 0, "3", "3", "6"},
                              {F::avg, 2, "2000000000.0", "1.0", "800000000.6"},
                              {F::avg, 3, "15.0", "8.0", "10.8"},
                              {F::avg, 4, "2.0", "1.0", "1.4"}};
+
+/// The port of edge 3 with two senders: hashed on the first column, or a single partition.
+sirius::Port two_senders(bool keyed)
+{
+  return keyed ? sirius::Port{3,
+                              sirius::PartitionScheme::hash,
+                              sirius::HashFunction::murmur3,
+                              {0},
+                              1,
+                              2}
+               : sirius::Port{3, sirius::PartitionScheme::single, std::nullopt, {}, 1, 2};
+}
+
+/// The rows of the plan of @p reader on the last of three loopback ranks, where it reads edge 3
+/// after the first two ranks ran the plans of @p first and @p second, which send on it.
+/// @throws what the run of a fragment throws.
+rows merged(engine& one,
+            const sirius::PlanNode& first,
+            const sirius::PlanNode& second,
+            const sirius::PlanNode& reader,
+            const std::string& id)
+{
+  auto const context =
+    one.con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    3, *context->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  auto const spec_of = [&](const sirius::PlanNode& root, sirius::exchange::worker_t rank) {
+    auto const plan          = sirius::Plan::from_root(root).value();
+    const sirius_plan* one[] = {plan.c_plan()};
+    auto result = prepare(one, execution_bindings{{{3, {2}}}, ranks.all[rank].service, id});
+    if (auto const* refused = std::get_if<unsupported>(&result)) {
+      FAIL(refused->node << ": " << refused->reason);
+    }
+    return std::move(std::get<prepared>(result).spec);
+  };
+  duckdb::unique_ptr<duckdb::QueryResult> result;
+  one.con.BeginTransaction();
+  try {
+    auto read_spec   = spec_of(reader, 2);
+    auto const query = read_spec.edges->query;
+    streaming_fragment merging(*one.con.context, std::move(read_spec));
+    merging.build();
+    for (auto const* sender : {&first, &second}) {
+      streaming_fragment sending(*one.con.context, spec_of(*sender, sender == &first ? 0 : 1));
+      sending.build();
+      sending.run();
+    }
+    // A lost row or end fails the test after a minute instead of hanging it.
+    auto run = std::async(std::launch::async, [&] { merging.run(); });
+    if (run.wait_for(std::chrono::minutes{1}) != std::future_status::ready) {
+      ranks.all[2].service->abort(query, "the test's fragment waited a minute for its senders");
+    }
+    run.get();
+    result = merging.take_result();
+  } catch (...) {
+    one.con.Rollback();
+    throw;
+  }
+  one.con.Rollback();
+  REQUIRE_FALSE(result->HasError());
+  CHECK(result->GetTypes() == types_of(reader.schema()));
+  return rows_of(*result);
+}
 
 }  // namespace
 
@@ -553,7 +622,12 @@ TEST_CASE("a measure gives its value over each input type that the builder accep
   using namespace sirius;
   engine one;
   parquet_file const whole(one, "measured", measured_select({0, 1, 2, 3, 4, 5}));
-  auto const scan    = scan_of(whole, measured_fields);
+  auto const scan = scan_of(whole, measured_fields);
+  // The first file holds two values of each key, so its sum of the Int32 column is past Int32,
+  // and the second the NULLs of key 1 and one value of key 2: a final aggregate that counted
+  // the states of a key, or averaged them, would give other values.
+  parquet_file const part_a(one, "measured_a", measured_select({0, 1, 3, 4}));
+  parquet_file const part_b(one, "measured_b", measured_select({2, 5}));
   std::size_t key[]  = {0};
   SortKey in_order[] = {{0}};
   for (auto const function : {F::count_star, F::count, F::min, F::max, F::sum, F::avg}) {
@@ -583,6 +657,29 @@ TEST_CASE("a measure gives its value over each input type that the builder accep
         };
         CHECK(run(one, sorted(scan.aggregate(AggregatePhase::single, keys, measure).value())) ==
               values);
+
+        // The same measure as a partial aggregate on two ranks and a final one on a third.
+        auto const partial = [&](const parquet_file& part) {
+          return scan_of(part, measured_fields)
+            .aggregate(AggregatePhase::partial, keys, measure)
+            .value();
+        };
+        auto const sent  = two_senders(keyed);
+        auto read        = sent;
+        read.states      = {function == F::count_star
+                              ? AggregateState{function}
+                              : AggregateState{function, measured_fields[column].type}};
+        Measure merge[]  = {{function, keys.size(), "m"}};
+        auto const final = PlanNode::exchange_source(partial(part_a).schema(), read, 0)
+                             .value()
+                             .aggregate(AggregatePhase::final, keys, merge)
+                             .value();
+        CHECK(merged(one,
+                     partial(part_a).exchange_sink(sent).value(),
+                     partial(part_b).exchange_sink(sent).value(),
+                     sorted(final),
+                     "measure " + std::to_string(static_cast<int>(function)) + " " +
+                       std::to_string(column) + (keyed ? " by key" : "")) == values);
       }
     }
   }
@@ -632,6 +729,33 @@ TEST_CASE("a sum of Int64 values that does not fit in Int64 fails its plan", "[p
               fitting.aggregate(AggregatePhase::single, key, sum).value().sort(in_order).value()) ==
           rows{{"1", big}, {"2", "5"}});
   });
+
+  // Across two phases too: the partial sum of key 1 on the first rank passes Int64 on the way
+  // to 2^62, and the final sum of the two ranks is 7.
+  parquet_file const rest(one,
+                          "cancelling_rest",
+                          "SELECT k::BIGINT AS k, v::BIGINT AS v FROM (VALUES (1, -" + big +
+                            "), (1, 7), (2, 6)) AS t(k, v)");
+  for (bool const keyed : {true, false}) {
+    auto const keys    = keyed ? std::span<const std::size_t>(key) : std::span<const std::size_t>();
+    auto const partial = [&](const parquet_file& part) {
+      return scan_of(part, fields).aggregate(AggregatePhase::partial, keys, sum).value();
+    };
+    auto const sent  = two_senders(keyed);
+    auto read        = sent;
+    read.states      = {{F::sum, DataType::int64}};
+    Measure merge[]  = {{F::sum, keys.size(), "total"}};
+    auto const final = PlanNode::exchange_source(partial(cancelling).schema(), read, 0)
+                         .value()
+                         .aggregate(AggregatePhase::final, keys, merge)
+                         .value();
+    CHECK(merged(one,
+                 partial(cancelling).exchange_sink(sent).value(),
+                 partial(rest).exchange_sink(sent).value(),
+                 keyed ? final.sort(in_order).value() : final,
+                 keyed ? "cancelling by key" : "cancelling") ==
+          (keyed ? rows{{"1", "7"}, {"2", "11"}} : rows{{"18"}}));
+  }
 }
 
 TEST_CASE(

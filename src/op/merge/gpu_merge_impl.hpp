@@ -68,7 +68,10 @@ class gpu_merge_impl {
     const telemetry::batch_telemetry_info& telemetry_info = {});
 
   /**
-   * @brief Perform ungrouped merge aggregate on multiple data batches.
+   * @brief Perform ungrouped merge aggregate on one or more data batches. The rows of all
+   * batches are reduced to one row, also those of a lone batch.
+   *
+   * @throw std::runtime_error if `input` is empty
    *
    * @param input The input batches to be merged.
    * @param aggregates The aggregate functions, should have the same size as num input columns.
@@ -92,11 +95,12 @@ class gpu_merge_impl {
     const std::vector<std::optional<cudf::size_type>>& first_row_counts = {});
 
   /**
-   * @brief Perform grouped merge aggregate on multiple data batches.
-   * For each batch, the first `num_group_cols` are the group columns, followed by aggregate columns
-   * corresponding to `aggregates`, followed by `num_carried` carried columns.
+   * @brief Perform grouped merge aggregate on one or more data batches. The rows of all batches
+   * are reduced to one row per group, also those of a lone batch that holds a group more than
+   * once. For each batch, the first `num_group_cols` are the group columns, followed by aggregate
+   * columns corresponding to `aggregates`, followed by `num_carried` carried columns.
    *
-   * @throw std::runtime_error if `input` has fewer than two batches, its width is not
+   * @throw std::runtime_error if `input` is empty, its width is not
    * `num_group_cols + aggregates.size() + num_carried`, or a position of `carried_order` is not
    * below `num_carried`
    *
