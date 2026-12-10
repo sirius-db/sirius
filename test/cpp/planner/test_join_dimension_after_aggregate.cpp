@@ -87,6 +87,7 @@ void rewrite(duckdb::OptimizerExtensionInput& input,
 ///
 /// TPC-H Q9's tables: nations 3 and 4 share one name; supplier 9 has no nation and supplier 10 one
 /// that is not in the table. Every supplier supplies every part, and every second part is green.
+/// `nation_twice` is nation with key 1 again under its name and key 2 again under OTHER.
 ///
 /// Readings of meters at sites, in batches: the lookup table `sites` has a VARCHAR key, and sites
 /// S0 and S1 share one label and zone; meter 38 has no site and meter 39 one that is not in the
@@ -137,6 +138,8 @@ struct late_join_fixture {
     parquet_table("nation",
                   "SELECT i::BIGINT AS n_nationkey, CASE WHEN i >= 3 THEN 'SHARED' ELSE 'N' || i "
                   "END AS n_name, (i % 2)::BIGINT AS n_regionkey FROM range(5) t(i)");
+    parquet_table("nation_twice",
+                  "FROM nation UNION ALL SELECT 1, 'N1', 1 UNION ALL SELECT 2, 'OTHER', 0");
     parquet_table("part",
                   "SELECT i::BIGINT AS p_partkey, CASE WHEN i % 2 = 0 THEN 'dark green' ELSE "
                   "'pale red' END AS p_name FROM range(37) t(i)");
@@ -250,6 +253,14 @@ TEST_CASE_METHOD(late_join_fixture,
                  "batch = batch_id join meters on meter = meter_id join sites on site = code "
                  "group by label, zone order by label, zone",
                  5);
+  }
+  SECTION("a lookup table with repeated keys")
+  {
+    // The rows of key 1 count twice under N1, and the rows of key 2 under N2 and OTHER.
+    expect_moved(1,
+                 by_nation_and_year("sum(amount), min(l_quantity), max(amount)",
+                                    "join nation_twice on s_nationkey = n_nationkey"),
+                 names_and_years + 2);
   }
   SECTION("an aggregate estimated at the bound")
   {
