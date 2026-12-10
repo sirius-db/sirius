@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "data/batch_properties.hpp"
+
 #include <cudf/io/parquet_schema.hpp>
 
 #include <cstddef>
@@ -140,7 +142,7 @@ std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
  * overlap on it, so the scan's batches are likely sorted on it.
  *
  * Row group statistics prove ranges, not order: the scan checks each batch and stamps the ones
- * sorted on the column with their ordering (data/batch_ordering.hpp).
+ * sorted on the column with their ordering (data/batch_properties.hpp).
  */
 struct scan_key_order {
   std::size_t output_column = 0;
@@ -163,5 +165,23 @@ struct scan_key_order {
  */
 std::size_t plan_scan_key_orders(op::sirius_physical_operator& root,
                                  key_range_sources const& sources);
+
+/// Bounds on a Parquet scan's output columns over every row group it reads, from their statistics.
+struct scan_column_bounds {
+  /// By output column; nullopt when unknown. A DECIMAL column's bounds are on its unscaled values.
+  std::vector<std::optional<data::value_bounds>> columns;
+  /// By output column: the cuDF scale of a DECIMAL column, which its bounds hold at only.
+  std::vector<std::optional<std::int32_t>> scales;
+};
+
+/**
+ * @brief Sets `column_bounds` on each Parquet scan of @p root with a signed integer, DATE or
+ * DECIMAL output column whose row groups all have exact statistics. A scan split by key range is
+ * bounded by the row groups of its share. Call after plan_key_range_splits.
+ *
+ * @return The number of scans given column bounds.
+ */
+std::size_t plan_scan_column_bounds(op::sirius_physical_operator& root,
+                                    key_range_sources const& sources);
 
 }  // namespace sirius::planner

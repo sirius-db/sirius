@@ -18,7 +18,7 @@
 
 // sirius
 #include <compression/compressed_scan.hpp>
-#include <data/batch_ordering.hpp>
+#include <data/batch_properties.hpp>
 #include <late_mat/column_origin.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
 #include <op/scan/gpu_ingestible.hpp>
@@ -439,7 +439,7 @@ class scan_operator_input : public op::operator_data {
   std::shared_ptr<late_mat::scan_batch_origin const> origin;
   /// The pin-time order of this split's rows, in served-column positions. Stamped by
   /// drain_cached_provider; null when unknown.
-  std::shared_ptr<data::batch_ordering const> ordering;
+  std::shared_ptr<data::batch_properties const> ordering;
   /// A fresh owned conversion result that still needs carrier casts. The wrapper retains the
   /// complete source until every replacement column has been built successfully, then the scan
   /// commits by moving unchanged columns and installing the replacements.

@@ -17,6 +17,7 @@
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 
 #include "cudf/cudf_utils.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "expression/aggregate_id.hpp"
@@ -466,6 +467,19 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
     // and the one-row result is widened. A wide integer SUM or AVG needs no such gate: it is
     // reduced in 128 bits in one pass (wide_integer_sum), so its one-row partial is an exact
     // DECIMAL128 and the merge cannot overflow either.
+    // A SUM input's plan-time magnitude bound, or else the batch's bound on the column.
+    auto const properties = operator_options().enable_batch_properties
+                              ? data::properties_of(batch)
+                              : data::batch_properties_ptr{};
+    if (properties && operator_options().batch_properties_verify) {
+      data::verify_properties(view, *properties, "ungrouped aggregate input", stream);
+    }
+    auto const max_abs_of = [&](std::size_t k, int column) -> std::optional<std::uint64_t> {
+      if (k < aggregate_input_max_abs.size() && aggregate_input_max_abs[k]) {
+        return aggregate_input_max_abs[k];
+      }
+      return properties ? properties->max_abs_of(column) : std::nullopt;
+    };
     std::unordered_set<int> widened_decimal_inputs;
     {
       std::vector<sum_candidate> candidates;
@@ -476,9 +490,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
         if (spec.kind != aggregate_kind::SUM && spec.kind != aggregate_kind::AVG) { continue; }
         auto const col_type = view.column(static_cast<cudf::size_type>(spec.input_idx)).type();
         if (!widened_decimal_sum_type(col_type)) { continue; }
-        candidates.push_back(
-          {spec.input_idx,
-           k < aggregate_input_max_abs.size() ? aggregate_input_max_abs[k] : std::nullopt});
+        candidates.push_back({spec.input_idx, max_abs_of(k, spec.input_idx)});
       }
       if (!candidates.empty()) {
         widened_decimal_inputs =
@@ -497,9 +509,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
         if (spec.kind != aggregate_kind::SUM && spec.kind != aggregate_kind::AVG) { continue; }
         auto const col_type = view.column(static_cast<cudf::size_type>(spec.input_idx)).type();
         if (!narrowed_decimal_sum_type(col_type)) { continue; }
-        candidates.push_back(
-          {spec.input_idx,
-           k < aggregate_input_max_abs.size() ? aggregate_input_max_abs[k] : std::nullopt});
+        candidates.push_back({spec.input_idx, max_abs_of(k, spec.input_idx)});
       }
       if (!candidates.empty()) {
         narrowed_decimal_inputs =

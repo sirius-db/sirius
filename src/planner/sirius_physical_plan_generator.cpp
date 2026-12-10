@@ -1078,8 +1078,9 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
   // take the unfiltered row count and any known column widths from them now. Only for a query
   // admission will size: the hint costs a cardinality callback and a statistics callback per
   // string column.
-  gpu_scan->key_range = scan.key_range;
-  gpu_scan->key_order = scan.key_order;
+  gpu_scan->key_range     = scan.key_range;
+  gpu_scan->key_order     = scan.key_order;
+  gpu_scan->column_bounds = scan.column_bounds;
   if (sirius::planner::admission_estimate_needed(context)) {
     gpu_scan->set_admission_hint(sirius::planner::derive_scan_admission_hint(
       context, scan, op_params.avg_variable_column_bytes));
@@ -2473,9 +2474,10 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       op_params.exchange_peers.size(),
       planner::parquet_key_range_sources(sirius_ctx->get_scan_manager()));
   }
-  if (op_params.enable_batch_ordering && sirius_ctx) {
-    planner::plan_scan_key_orders(
-      *plan, planner::parquet_key_range_sources(sirius_ctx->get_scan_manager()));
+  if (op_params.enable_batch_properties && sirius_ctx) {
+    auto const sources = planner::parquet_key_range_sources(sirius_ctx->get_scan_manager());
+    planner::plan_scan_key_orders(*plan, sources);
+    planner::plan_scan_column_bounds(*plan, sources);
   }
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);

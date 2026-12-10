@@ -157,7 +157,7 @@ struct pin_materialization_options {
   /// (see @c late_mat::exact_uniqueness_byte_cap).
   std::uint64_t unique_exact_max_bytes = 0;
   /// Check each fixed-width, non-floating-point column of every chunk for ascending order and
-  /// record the result in @c pinned_column_storage_meta::ascending (enable_batch_ordering).
+  /// record the result in @c pinned_column_storage_meta::ascending (enable_batch_properties).
   bool check_sorted_columns = false;
 };
 

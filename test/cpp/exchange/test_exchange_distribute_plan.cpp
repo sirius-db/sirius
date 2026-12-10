@@ -122,7 +122,8 @@ class physical_planner : public sirius::planner::sirius_physical_plan_generator 
 /// columns k and v, as Parquet files behind views of one Sirius database. And, for key-range
 /// splits, in row groups of 20,000 rows: `ka`, k ascending 0 to 199,999; `kt`, k ascending over the
 /// same keys, three rows each, so a key's rows can straddle row groups; `kn`, as `ka` with every
-/// tenth k NULL; and `ku`, 100,000 of `ka`'s keys in no order.
+/// tenth k NULL; `ku`, 100,000 of `ka`'s keys in no order; and `kd`, 1,000 rows of an integer, two
+/// decimals, a date and a double.
 struct tables {
   sirius::test::scratch_dir scratch{"distribute_plan"};
   std::unique_ptr<sirius::test::shared_test_env> env;
@@ -148,7 +149,10 @@ struct tables {
              {"kn",
               "SELECT CASE WHEN range % 10 = 0 THEN NULL ELSE range END AS k, range % 7 AS v "
               "FROM range(200000)"},
-             {"ku", "SELECT (range * 7919) % 200000 AS k, range % 7 AS v FROM range(100000)"}}) {
+             {"ku", "SELECT (range * 7919) % 200000 AS k, range % 7 AS v FROM range(100000)"},
+             {"kd",
+              "SELECT range AS k, (range - 100)::DECIMAL(15, 2) AS d, range::DECIMAL(38, 3) AS w, "
+              "DATE '1970-01-01' + range::INTEGER AS t, range::DOUBLE AS f FROM range(1000)"}}) {
         auto r = gen.Query("COPY (" + select + ") TO " + path(name) +
                            " (FORMAT PARQUET, ROW_GROUP_SIZE 20000)");
         REQUIRE_FALSE(r->HasError());
@@ -165,7 +169,7 @@ struct tables {
     }
     env      = std::make_unique<sirius::test::shared_test_env>(config);
     auto con = env->make_connection();
-    for (auto const* name : {"big", "big2", "huge", "small", "ka", "kt", "kn", "ku"}) {
+    for (auto const* name : {"big", "big2", "huge", "small", "ka", "kt", "kn", "ku", "kd"}) {
       REQUIRE_FALSE(con
                       .Query(std::string{"CREATE VIEW "} + name +
                              " AS SELECT * FROM read_parquet(" + path(name) + ")")
@@ -793,10 +797,73 @@ key_order_list key_orders_of(fixture& f,
   return out;
 }
 
+/// Each scan's column bounds in @p sql's plan.
+std::vector<std::shared_ptr<sirius::planner::scan_column_bounds const>> column_bounds_of(
+  fixture& f, std::string const& sql)
+{
+  std::vector<std::shared_ptr<sirius::planner::scan_column_bounds const>> out;
+  auto ctx = f.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  f.lowered(sql, [&](sirius_physical_operator& root) {
+    auto const sources = sirius::planner::parquet_key_range_sources(ctx->get_scan_manager());
+    sirius::planner::plan_scan_column_bounds(root, sources);
+    auto const visit = [&](auto const& self, sirius_physical_operator& node) -> void {
+      if (node.type == T::TABLE_SCAN) {
+        out.push_back(node.Cast<sirius::op::sirius_physical_table_scan>().column_bounds);
+      }
+      for (auto& child : node.children) {
+        self(self, *child);
+      }
+    };
+    visit(visit, root);
+  });
+  return out;
+}
+
 }  // namespace
 
+TEST_CASE("Parquet scans bound their integer, decimal and date columns by the footers",
+          "[exchange][planner][batch_properties]")
+{
+  fixture f;
+  using sirius::data::value_bounds;
+
+  SECTION("each kind of column, decimals unscaled")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k, d, w, t, f FROM kd");
+    REQUIRE(bounds.size() == 1);
+    REQUIRE(bounds.front());
+    auto const& b = *bounds.front();
+    REQUIRE(b.columns.size() == 5);
+    CHECK(b.columns[0] == value_bounds{0, 999});
+    CHECK(b.columns[1] == value_bounds{-10'000, 89'900});
+    CHECK(b.scales[1] == -2);
+    CHECK(b.columns[2] == value_bounds{0, 999'000});
+    CHECK(b.scales[2] == -3);
+    CHECK(b.columns[3] == value_bounds{0, 999});
+    CHECK_FALSE(b.scales[3]);
+    CHECK_FALSE(b.columns[4]);
+  }
+
+  SECTION("a scan of several files, over all of them")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k, v FROM kf");
+    REQUIRE(bounds.size() == 1);
+    REQUIRE(bounds.front());
+    CHECK(bounds.front()->columns.at(0) == value_bounds{0, 109'999});
+    CHECK(bounds.front()->columns.at(1) == value_bounds{0, 6});
+  }
+
+  SECTION("a column with NULLs, by its values")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k FROM kn");
+    REQUIRE(bounds.size() == 1);
+    REQUIRE(bounds.front());
+    CHECK(bounds.front()->columns.at(0) == value_bounds{1, 199'999});
+  }
+}
+
 TEST_CASE("Parquet scans are checked for order on clustered join and group keys",
-          "[exchange][planner][batch_ordering]")
+          "[exchange][planner][batch_properties]")
 {
   fixture f;
 

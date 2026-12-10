@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
 #include <cudf/cudf_utils.hpp>
@@ -76,10 +76,10 @@ class gpu_partition_impl {
     const telemetry::batch_telemetry_info& telemetry_info = {},
     uint32_t seed                                         = cudf::DEFAULT_HASH_SEED,
     bool preserve_input_order                             = false,
-    data::batch_ordering_policy ordering_policy           = {});
+    data::batch_properties_policy ordering_policy         = {});
 
   /// The @p num_partitions - 1 boundaries that split @p stream_bounds into equally wide ranges.
-  static std::vector<__int128_t> range_boundaries(data::key_bounds stream_bounds,
+  static std::vector<__int128_t> range_boundaries(data::value_bounds stream_bounds,
                                                   int num_partitions);
 
   /**
@@ -87,12 +87,12 @@ class gpu_partition_impl {
    * in `[boundaries[p - 1], boundaries[p])` to partition p. Rows keep their input order within a
    * partition.
    *
-   * A batch whose ordering (data::batch_ordering) leads with the key is sliced without reordering,
-   * and each slice carries the ordering with its bounds narrowed to its range.
+   * A batch whose ordering (data::batch_properties) leads with the key is sliced without
+   * reordering, and each slice carries the ordering with its bounds narrowed to its range.
    *
    * @param key_idx The key: fixed-width and not floating-point, and null-free when the batch is
    *        sorted on it.
-   * @param boundaries Ascending, as integers the key type stores (see data::key_bounds).
+   * @param boundaries Ascending, as integers the key type stores (see data::value_bounds).
    * @param nulls_first NULL keys go to partition 0, rather than to the last.
    */
   static std::vector<std::shared_ptr<cucascade::data_batch>> range_partition(
@@ -102,7 +102,7 @@ class gpu_partition_impl {
     ::cuda::stream_ref stream,
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info = {},
-    data::batch_ordering_policy ordering_policy           = {},
+    data::batch_properties_policy ordering_policy         = {},
     bool nulls_first                                      = false);
 
   /// Overload without cast types (all keys hashed as-is). Kept for backward compatibility.

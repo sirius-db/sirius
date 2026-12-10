@@ -32,7 +32,7 @@
 #include "cudf/types.hpp"
 #include "cudf/unary.hpp"
 #include "cudf/utilities/memory_resource.hpp"
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "expression/ast/node.hpp"
@@ -2220,6 +2220,55 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
 std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator_data& input_data,
                                                                   ::cuda::stream_ref stream)
 {
+  auto output = execute_join(input_data, stream);
+  using duckdb::JoinType;
+  // Joins whose output starts with the probe's columns.
+  bool const probe_first = join_type == JoinType::INNER || join_type == JoinType::LEFT ||
+                           join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
+                           join_type == JoinType::MARK || join_type == JoinType::SINGLE;
+  if (!operator_options().enable_batch_properties || !probe_first) { return output; }
+  auto const& input_batches =
+    dynamic_cast<const pipelineable_operator_data&>(input_data).get_read_only_batches();
+  if (input_batches.empty()) { return output; }
+  return with_probe_bounds(std::move(output), input_batches[0], stream);
+}
+
+std::unique_ptr<operator_data> sirius_physical_hash_join::with_probe_bounds(
+  std::unique_ptr<operator_data> output,
+  cucascade::read_only_data_batch const& probe,
+  ::cuda::stream_ref stream) const
+{
+  auto const input = data::properties_of(probe);
+  auto* batches    = dynamic_cast<pipelineable_operator_data*>(output.get());
+  if (!input || batches == nullptr) { return output; }
+  auto const probe_view = get_cudf_table_view(probe);
+  for (auto const& batch : batches->get_data_batches()) {
+    if (!batch || data::properties_of(*batch)) { continue; }
+    auto const view = get_cudf_table_view(batch->to_read_only());
+    auto bounds     = std::make_shared<data::batch_properties>();
+    for (std::size_t j = 0; j < lhs_output_columns.col_idxs.size(); ++j) {
+      auto const in = lhs_output_columns.col_idxs[j];
+      auto const b  = input->bounds_of(in);
+      if (!b || static_cast<cudf::size_type>(j) >= view.num_columns() ||
+          in >= probe_view.num_columns() ||
+          view.column(static_cast<cudf::size_type>(j)).type() != probe_view.column(in).type()) {
+        continue;
+      }
+      bounds->column_bounds.resize(lhs_output_columns.col_idxs.size());
+      bounds->column_bounds[j] = b;
+    }
+    if (bounds->empty()) { continue; }
+    if (operator_options().batch_properties_verify) {
+      data::verify_properties(view, *bounds, "hash join output", stream);
+    }
+    data::attach_properties(batch, std::move(bounds));
+  }
+  return output;
+}
+
+std::unique_ptr<operator_data> sirius_physical_hash_join::execute_join(
+  const operator_data& input_data, ::cuda::stream_ref stream)
+{
   nvtx_scoped_range nvtx_range{"sirius_physical_hash_join::execute"};
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
@@ -2801,27 +2850,28 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::with_probe_ordering(
   cucascade::read_only_data_batch const& probe,
   ::cuda::stream_ref stream) const
 {
-  if (!operator_options().enable_batch_ordering) { return output; }
-  auto const input = data::ordering_of(probe);
+  if (!operator_options().enable_batch_properties) { return output; }
+  auto const input = data::properties_of(probe);
   if (!input) { return output; }
   auto const num_lhs = lhs_output_columns.col_idxs.size();
   std::vector<cudf::size_type> source(lhs_output_columns.col_idxs);
   source.resize(num_lhs + rhs_output_columns.col_idxs.size(), -1);
-  auto remapped = data::remap_ordering(*input, source);
+  auto remapped = data::remap_properties(*input, source);
   if (!remapped) { return output; }
-  auto ordering = std::make_shared<data::batch_ordering>(*remapped);
-  if (left_key_col_indices.size() == 1 && left_key_col_indices.front() == input->keys.front()) {
+  auto ordering = std::make_shared<data::batch_properties>(*remapped);
+  if (ordering->ordered() && left_key_col_indices.size() == 1 &&
+      left_key_col_indices.front() == input->keys.front()) {
     for (std::size_t j = num_lhs; j < source.size(); ++j) {
       ordering->determined.push_back(static_cast<cudf::size_type>(j));
     }
   }
   auto const& batches = static_cast<pipelineable_operator_data&>(*output).get_data_batches();
   for (auto const& batch : batches) {
-    if (operator_options().batch_ordering_verify) {
-      data::verify_ordering(
+    if (operator_options().batch_properties_verify) {
+      data::verify_properties(
         get_cudf_table_view(batch->to_read_only()), *ordering, "distinct hash join output", stream);
     }
-    data::attach_ordering(batch, ordering);
+    data::attach_properties(batch, ordering);
   }
   return output;
 }

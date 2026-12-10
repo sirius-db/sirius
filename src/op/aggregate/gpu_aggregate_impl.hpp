@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "op/aggregate/carried_columns.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -128,7 +128,7 @@ class gpu_aggregate_impl {
     bool split_wide_integer_sums                                             = false,
     cudf::size_type* num_groups                                              = nullptr,
     bool enable_low_cardinality_groupby                                      = true,
-    data::batch_ordering_policy ordering_policy                              = {});
+    data::batch_properties_policy ordering_policy                            = {});
 
   /**
    * @brief Perform local grouped aggregate over several grouping sets on the input data batch.

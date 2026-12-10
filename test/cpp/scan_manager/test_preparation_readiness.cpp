@@ -4565,7 +4565,7 @@ TEST_CASE("cached worker wrapping cannot publish success before startup reports 
 }
 
 TEST_CASE("A source coalescing in claim order hands its inputs over in claim order",
-          "[scan_preparation][coordinator][batch_ordering]")
+          "[scan_preparation][coordinator][batch_properties]")
 {
   bool const in_claim_order = GENERATE(false, true);
   fixture f(3, 4);

@@ -582,11 +582,21 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   std::vector<cudf::size_type> right_key_col_indices;
 
   /// @p output, a distinct hash join's output for @p probe, with the probe's ordering
-  /// (enable_batch_ordering): it keeps the probe's rows in order, and with unique build keys each
+  /// (enable_batch_properties): it keeps the probe's rows in order, and with unique build keys each
   /// build column is a function of the join key.
   std::unique_ptr<operator_data> with_probe_ordering(std::unique_ptr<operator_data> output,
                                                      cucascade::read_only_data_batch const& probe,
                                                      ::cuda::stream_ref stream) const;
+
+  /// execute() but for the probe's column bounds, which with_probe_bounds adds.
+  std::unique_ptr<operator_data> execute_join(const operator_data& input_data,
+                                              ::cuda::stream_ref stream);
+
+  /// @p output with the bounds of the probe's columns on each output batch that has no properties
+  /// (enable_batch_properties): an output column holds the probe column's values or NULL.
+  std::unique_ptr<operator_data> with_probe_bounds(std::unique_ptr<operator_data> output,
+                                                   cucascade::read_only_data_batch const& probe,
+                                                   ::cuda::stream_ref stream) const;
 
   /// Null-matching flag for the equi-keys passed to cuDF joins, cached at
   /// construction (conditions and join_type are fixed thereafter). cuDF applies one

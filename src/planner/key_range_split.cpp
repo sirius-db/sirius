@@ -510,4 +510,218 @@ std::size_t plan_scan_key_orders(op::sirius_physical_operator& root,
   return planned;
 }
 
+namespace {
+
+namespace pq = cudf::io::parquet;
+
+/// The file column and DuckDB type output column @p column of @p scan reads, for a column of the
+/// file itself.
+std::optional<std::pair<std::string, sirius::logical_type>> scan_file_column(
+  op::sirius_physical_table_scan const& scan, std::size_t column)
+{
+  auto const slot = scan.projection_ids.empty() ? column : scan.projection_ids.at(column);
+  if (slot >= scan.column_ids.size()) { return std::nullopt; }
+  auto const& id = scan.column_ids[slot];
+  if (id.IsVirtualColumn() || !id.HasPrimaryIndex() || id.HasChildren()) { return std::nullopt; }
+  auto const primary = id.GetPrimaryIndex();
+  if (primary >= scan.names.size() || primary >= scan.returned_types.size()) {
+    return std::nullopt;
+  }
+  return std::pair{scan.names[primary], scan.returned_types[primary]};
+}
+
+/// The index past the subtree of schema element @p i.
+std::size_t past_subtree(std::vector<pq::SchemaElement> const& schema, std::size_t i)
+{
+  auto const children = i < schema.size() ? schema[i].num_children : 0;
+  ++i;
+  for (std::int32_t c = 0; c < children; ++c) {
+    i = past_subtree(schema, i);
+  }
+  return i;
+}
+
+/// The schema element of top-level leaf column @p name.
+pq::SchemaElement const* top_level_leaf(pq::FileMetaData const& metadata, std::string const& name)
+{
+  auto const& schema = metadata.schema;
+  if (schema.empty()) { return nullptr; }
+  std::size_t i = 1;
+  for (std::int32_t c = 0; c < schema[0].num_children && i < schema.size(); ++c) {
+    if (schema[i].name == name) { return schema[i].num_children == 0 ? &schema[i] : nullptr; }
+    i = past_subtree(schema, i);
+  }
+  return nullptr;
+}
+
+/// Whether file column @p e holds the values a scan reads as @p type, stored as the integer its
+/// cuDF column holds: a signed integer, a DATE, or a DECIMAL at @p type's scale.
+bool integer_compatible(pq::SchemaElement const& e, sirius::logical_type const& type)
+{
+  auto const converted = e.converted_type.value_or(pq::ConvertedType::UNKNOWN);
+  auto const logical   = e.logical_type ? e.logical_type->type : pq::LogicalType::UNDEFINED;
+  switch (type.id()) {
+    case type_id::TINYINT:
+    case type_id::SMALLINT:
+    case type_id::INTEGER:
+    case type_id::BIGINT: {
+      if (e.type != pq::Type::INT32 && e.type != pq::Type::INT64) { return false; }
+      if (e.logical_type) {
+        return logical == pq::LogicalType::INTEGER && e.logical_type->is_signed();
+      }
+      return converted == pq::ConvertedType::UNKNOWN || converted == pq::ConvertedType::INT_8 ||
+             converted == pq::ConvertedType::INT_16 || converted == pq::ConvertedType::INT_32 ||
+             converted == pq::ConvertedType::INT_64;
+    }
+    case type_id::DATE:
+      return e.type == pq::Type::INT32 &&
+             (logical == pq::LogicalType::DATE || converted == pq::ConvertedType::DATE);
+    case type_id::DECIMAL: {
+      auto const scale = logical == pq::LogicalType::DECIMAL       ? e.logical_type->scale()
+                         : converted == pq::ConvertedType::DECIMAL ? e.decimal_scale
+                                                                   : -1;
+      return scale == static_cast<std::int32_t>(type.decimal_scale()) &&
+             (e.type == pq::Type::INT32 || e.type == pq::Type::INT64 ||
+              e.type == pq::Type::FIXED_LEN_BYTE_ARRAY || e.type == pq::Type::BYTE_ARRAY);
+    }
+    default: return false;
+  }
+}
+
+/// A statistic of physical type @p type as an integer: little-endian INT32 and INT64, big-endian
+/// two's complement byte arrays of up to 16 bytes.
+std::optional<__int128_t> decode_integer(std::optional<std::vector<std::uint8_t>> const& bytes,
+                                         pq::Type type)
+{
+  if (!bytes) { return std::nullopt; }
+  if (type == pq::Type::INT32 || type == pq::Type::INT64) {
+    auto const v = decode(bytes, type);
+    if (!v) { return std::nullopt; }
+    return *v;
+  }
+  if ((type != pq::Type::FIXED_LEN_BYTE_ARRAY && type != pq::Type::BYTE_ARRAY) || bytes->empty() ||
+      bytes->size() > 16) {
+    return std::nullopt;
+  }
+  __uint128_t v = (*bytes)[0] & 0x80 ? ~__uint128_t{0} : 0;
+  for (auto const b : *bytes) {
+    v = (v << 8) | b;
+  }
+  return static_cast<__int128_t>(v);
+}
+
+/// Bounds on file column @p e over the row groups of @p metadata that @p reads picks; nullopt
+/// when one lacks exact statistics.
+template <typename Reads>
+std::optional<std::optional<data::value_bounds>> row_group_bounds(pq::FileMetaData const& metadata,
+                                                                  pq::SchemaElement const& e,
+                                                                  Reads const& reads)
+{
+  std::optional<data::value_bounds> out;
+  for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
+    auto const& rg = metadata.row_groups[i];
+    if (!reads(op::scan::detail::row_group_start_offset(metadata, i))) { continue; }
+    auto const* chunk = [&]() -> pq::ColumnChunk const* {
+      for (auto const& c : rg.columns) {
+        if (c.meta_data.path_in_schema.size() == 1 && c.meta_data.path_in_schema[0] == e.name) {
+          return &c;
+        }
+      }
+      return nullptr;
+    }();
+    if (chunk == nullptr) { return std::nullopt; }
+    auto const& stats = chunk->meta_data.statistics;
+    if (stats.is_min_value_exact == false || stats.is_max_value_exact == false) {
+      return std::nullopt;
+    }
+    if (stats.null_count && *stats.null_count == rg.num_rows) { continue; }
+    auto lo = decode_integer(stats.min_value, e.type);
+    auto hi = decode_integer(stats.max_value, e.type);
+    // The deprecated min and max order signed, as these physical types compare.
+    if (e.type == pq::Type::INT32 || e.type == pq::Type::INT64) {
+      if (!lo) { lo = decode_integer(stats.min, e.type); }
+      if (!hi) { hi = decode_integer(stats.max, e.type); }
+    }
+    if (!lo || !hi || *lo > *hi) { return std::nullopt; }
+    data::value_bounds const b{*lo, *hi};
+    out = out ? data::hull(*out, b) : b;
+  }
+  return out;
+}
+
+}  // namespace
+
+std::size_t plan_scan_column_bounds(op::sirius_physical_operator& root,
+                                    key_range_sources const& sources)
+{
+  std::size_t planned = 0;
+  auto const visit    = [&](auto const& self, op::sirius_physical_operator& node) -> void {
+    for (auto& child : node.children) {
+      if (child) { self(self, *child); }
+    }
+    if (node.type != T::TABLE_SCAN) { return; }
+    auto& scan = node.Cast<op::sirius_physical_table_scan>();
+    if (scan.column_bounds) { return; }
+    auto const files = sources.files(scan);
+    if (files.empty()) { return; }
+    std::vector<std::shared_ptr<pq::FileMetaData const>> footers;
+    for (auto const& file : files) {
+      footers.push_back(sources.footer(file));
+      if (!footers.back()) { return; }
+    }
+    auto const* split = scan.key_range.get();
+    auto const num_columns =
+      scan.projection_ids.empty() ? scan.column_ids.size() : scan.projection_ids.size();
+    auto bounds = std::make_shared<scan_column_bounds>();
+    bounds->columns.resize(num_columns);
+    bounds->scales.resize(num_columns);
+    bool any = false;
+    for (std::size_t column = 0; column < num_columns; ++column) {
+      auto const file_column = scan_file_column(scan, column);
+      if (!file_column) { continue; }
+      auto const& [name, type] = *file_column;
+      std::optional<data::value_bounds> hull_bounds;
+      bool known = true;
+      for (std::size_t f = 0; f < footers.size() && known; ++f) {
+        auto const* e = top_level_leaf(*footers[f], name);
+        if (e == nullptr || !integer_compatible(*e, type)) {
+          known = false;
+          break;
+        }
+        auto const reads = [&](std::int64_t start_offset) {
+          return split == nullptr || std::ranges::any_of(split->share, [&](auto const& file) {
+                   return file.first == f && std::ranges::any_of(file.second, [&](auto const& r) {
+                            return r.first == static_cast<std::uint64_t>(start_offset);
+                          });
+                 });
+        };
+        auto const b = row_group_bounds(*footers[f], *e, reads);
+        if (!b) {
+          known = false;
+        } else if (*b) {
+          hull_bounds = hull_bounds ? data::hull(*hull_bounds, **b) : **b;
+        }
+      }
+      if (!known || !hull_bounds) { continue; }
+      bounds->columns[column] = hull_bounds;
+      if (type.is_decimal()) {
+        bounds->scales[column] = -static_cast<std::int32_t>(type.decimal_scale());
+      }
+      any = true;
+    }
+    if (!any) { return; }
+    std::string bounded;
+    for (std::size_t column = 0; column < num_columns; ++column) {
+      if (!bounds->columns[column]) { continue; }
+      if (!bounded.empty()) { bounded += ", "; }
+      bounded += scan_file_column(scan, column)->first;
+    }
+    SIRIUS_LOG_INFO("scan of {}: columns bounded by the footers: {}", files.front(), bounded);
+    scan.column_bounds = std::move(bounds);
+    ++planned;
+  };
+  visit(visit, root);
+  return planned;
+}
+
 }  // namespace sirius::planner

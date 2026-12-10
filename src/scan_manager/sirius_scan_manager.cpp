@@ -18,7 +18,7 @@
 
 #include "compression/decompression_pushdown_policy.hpp"
 #include "cudf/cudf_utils.hpp"
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exec/thread_pool.hpp"
 #include "exec/thread_util.hpp"
@@ -224,20 +224,41 @@ std::optional<__int128_t> zone_map_integer(duckdb::Value const& v)
     case duckdb::LogicalTypeId::UINTEGER: return v.GetValue<int64_t>();
     case duckdb::LogicalTypeId::UBIGINT: return v.GetValue<uint64_t>();
     case duckdb::LogicalTypeId::DATE: return v.GetValue<duckdb::date_t>().days;
+    case duckdb::LogicalTypeId::DECIMAL:
+      // The unscaled value, as a cuDF fixed-point column stores it.
+      switch (v.type().InternalType()) {
+        case duckdb::PhysicalType::INT16: return v.GetValueUnsafe<int16_t>();
+        case duckdb::PhysicalType::INT32: return v.GetValueUnsafe<int32_t>();
+        case duckdb::PhysicalType::INT64: return v.GetValueUnsafe<int64_t>();
+        case duckdb::PhysicalType::INT128: {
+          auto const h = v.GetValueUnsafe<duckdb::hugeint_t>();
+          return (static_cast<__int128_t>(h.upper) << 64) | static_cast<__int128_t>(h.lower);
+        }
+        default: return std::nullopt;
+      }
     default: return std::nullopt;
   }
 }
 
-std::optional<data::key_bounds> zone_map_bounds(pinned_entry const& entry,
-                                                std::size_t pos,
-                                                std::size_t chunk)
+/// The zone-map bounds of column @p pos in chunk @p chunk, served as @p served when known.
+std::optional<data::value_bounds> zone_map_bounds(pinned_entry const& entry,
+                                                  std::size_t pos,
+                                                  std::size_t chunk,
+                                                  std::optional<cudf::data_type> served = {})
 {
   auto const* stats = entry.zone_maps.cell(pos, chunk);
   if (stats == nullptr || !duckdb::NumericStats::HasMinMax(*stats)) { return std::nullopt; }
-  auto const lo = zone_map_integer(duckdb::NumericStats::Min(*stats));
+  auto const min = duckdb::NumericStats::Min(*stats);
+  // A decimal's bounds hold for its unscaled values at its own scale only.
+  if (served && min.type().id() == duckdb::LogicalTypeId::DECIMAL &&
+      (!cudf::is_fixed_point(*served) ||
+       served->scale() != -static_cast<int32_t>(duckdb::DecimalType::GetScale(min.type())))) {
+    return std::nullopt;
+  }
+  auto const lo = zone_map_integer(min);
   auto const hi = zone_map_integer(duckdb::NumericStats::Max(*stats));
   if (!lo || !hi) { return std::nullopt; }
-  return data::key_bounds{*lo, *hi};
+  return data::value_bounds{*lo, *hi};
 }
 
 }  // namespace
@@ -298,32 +319,43 @@ struct cached_databatch_provider : public databatch_provider {
         });
       if (!ascending) { continue; }
       _ordered_slot = static_cast<cudf::size_type>(sel);
-      std::optional<data::key_bounds> stream;
+      std::optional<data::value_bounds> stream;
       for (std::size_t c = 0; c < matrix.size(); ++c) {
         auto const b = zone_map_bounds(_entry, pos, c);
         if (!b) {
           stream.reset();
           break;
         }
-        stream = stream
-                   ? data::key_bounds{std::min(stream->min, b->min), std::max(stream->max, b->max)}
-                   : *b;
+        stream =
+          stream ? data::value_bounds{std::min(stream->min, b->min), std::max(stream->max, b->max)}
+                 : *b;
       }
       _ordered_stream_bounds = stream;
       return;
     }
   }
 
-  /// The ordering of chunk @p index as served, in served-slot positions; null when none is known.
-  [[nodiscard]] data::batch_ordering_ptr ordering_for(std::size_t index) const
+  /// The properties of chunk @p index as served, in served-slot positions: its ordering and each
+  /// column's zone-map bounds. Null when none is known. Insert-delta rows come from outside the
+  /// pinned chunks, so a scan carrying them claims nothing.
+  [[nodiscard]] data::batch_properties_ptr properties_for(std::size_t index) const
   {
-    if (_ordered_slot < 0) { return nullptr; }
-    auto ordering  = std::make_shared<data::batch_ordering>();
-    ordering->keys = {_ordered_slot};
-    ordering->bounds =
-      zone_map_bounds(_entry, _column_indices[static_cast<std::size_t>(_ordered_slot)], index);
-    ordering->stream_bounds = _ordered_stream_bounds;
-    return ordering;
+    if (!_delta_splits.empty()) { return nullptr; }
+    auto properties = std::make_shared<data::batch_properties>();
+    if (_ordered_slot >= 0) {
+      properties->keys = {_ordered_slot};
+      properties->bounds =
+        zone_map_bounds(_entry, _column_indices[static_cast<std::size_t>(_ordered_slot)], index);
+      properties->stream_bounds = _ordered_stream_bounds;
+    }
+    properties->column_bounds.resize(_column_indices.size());
+    for (std::size_t sel = 0; sel < _column_indices.size(); ++sel) {
+      auto const target = target_for(sel);
+      if (target && !data::bounds_apply(*target)) { continue; }
+      properties->column_bounds[sel] = zone_map_bounds(_entry, _column_indices[sel], index, target);
+    }
+    if (properties->empty()) { return nullptr; }
+    return properties;
   }
 
   /// Precompute what every served batch's origin annotation shares: the column
@@ -424,14 +456,14 @@ struct cached_databatch_provider : public databatch_provider {
     databatch_provider::batch out{std::move(data), std::move(mask), converts, dest_bytes};
     out.origin          = origin_for(index);
     out.decode_attached = std::move(decode_attached);
-    out.ordering        = ordering_for(index);
+    out.ordering        = properties_for(index);
     return out;
   }
 
  private:
   /// The served slot of the column every chunk holds in ascending order, or -1.
   cudf::size_type _ordered_slot{-1};
-  std::optional<data::key_bounds> _ordered_stream_bounds;
+  std::optional<data::value_bounds> _ordered_stream_bounds;
   /// Shared by every batch this provider serves — the content is identical, and
   /// output column j is (*_origin_columns)[j]. Null when the scan is not
   /// stamped, which is what every consumer checks.

@@ -16,7 +16,7 @@
 
 #include "op/aggregate/gpu_aggregate_impl.hpp"
 
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
@@ -417,7 +417,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   // lineitem grouped by l_orderkey from a table pinned in key order, let cuDF use its sorted-keys
   // path. That replaces hashing and global atomics with run detection and segmented reductions.
   // The order is verified per batch, so unsorted batches keep the hash path.
-  // A batch whose ordering (enable_batch_ordering) puts equal keys next to each other needs no
+  // A batch whose ordering (enable_batch_properties) puts equal keys next to each other needs no
   // check: cuDF's sorted path finds groups by comparing neighbouring rows for equality, which
   // dictionary codes and labels preserve.
   bool keys_sorted = false;
@@ -1010,20 +1010,53 @@ std::unique_ptr<cudf::table> expand_grouping_sets(
   return cudf::concatenate(set_views, stream, mr);
 }
 
-/// The ordering of a sorted-path group-by's output (`[keys..., aggregates..., carried...]`),
-/// whose groups come out in input order. With @p keys_grouped the input's ordering carries over to
-/// the key columns; otherwise the single key was checked ascending, which says nothing of bounds.
-data::batch_ordering_ptr grouped_output_ordering(data::batch_ordering const* input,
-                                                 bool keys_grouped,
-                                                 std::vector<cudf::size_type> const& group,
-                                                 cudf::table const& output)
+/// @p plan, each SUM input's plan-time magnitude bound, with the bounds of @p input's columns
+/// where the plan has none.
+std::vector<std::optional<std::uint64_t>> with_batch_max_abs(
+  std::vector<std::optional<std::uint64_t>> const& plan,
+  std::vector<int> const& aggregate_idx,
+  data::batch_properties_ptr const& input)
 {
+  if (!input) { return plan; }
+  std::vector<std::optional<std::uint64_t>> out(plan);
+  out.resize(aggregate_idx.size());
+  for (std::size_t i = 0; i < aggregate_idx.size(); ++i) {
+    if (!out[i]) { out[i] = input->max_abs_of(aggregate_idx[i]); }
+  }
+  return out;
+}
+
+/// The properties of a group-by's output (`[keys..., aggregates..., carried...]`): each key
+/// column's values are the input key's. A sorted-path output (@p sorted_output) has its groups in
+/// input order: with @p keys_grouped the input's ordering carries over to the key columns;
+/// otherwise the single key was checked ascending.
+data::batch_properties_ptr grouped_output_properties(data::batch_properties const* input,
+                                                     cudf::table_view const& input_view,
+                                                     bool sorted_output,
+                                                     bool keys_grouped,
+                                                     std::vector<cudf::size_type> const& group,
+                                                     cudf::table const& output)
+{
+  std::vector<cudf::size_type> source(static_cast<std::size_t>(output.num_columns()), -1);
+  std::copy(group.begin(), group.end(), source.begin());
+  data::batch_properties_ptr key_bounds;
+  if (input != nullptr) {
+    if (auto const bounds = data::unordered(*input)) {
+      auto bounds_source = source;
+      for (std::size_t k = 0; k < group.size(); ++k) {
+        if (output.get_column(static_cast<cudf::size_type>(k)).type() !=
+            input_view.column(group[k]).type()) {
+          bounds_source[k] = -1;
+        }
+      }
+      key_bounds = data::remap_properties(*bounds, bounds_source);
+    }
+  }
+  if (!sorted_output) { return key_bounds; }
   if (keys_grouped && input != nullptr) {
-    std::vector<cudf::size_type> source(static_cast<std::size_t>(output.num_columns()), -1);
-    std::copy(group.begin(), group.end(), source.begin());
-    auto remapped = data::remap_ordering(*input, source);
-    if (!remapped) { return nullptr; }
-    auto out = std::make_shared<data::batch_ordering>(*remapped);
+    auto remapped = data::remap_properties(*input, source);
+    if (!remapped || !remapped->ordered()) { return key_bounds; }
+    auto out = std::make_shared<data::batch_properties>(*remapped);
     // One row per group; the leading key alone identifies a group when every other key is a
     // function of it.
     auto const leading  = out->keys.front();
@@ -1035,12 +1068,13 @@ data::batch_ordering_ptr grouped_output_ordering(data::batch_ordering const* inp
     }
     return out;
   }
-  if (group.size() != 1 || output.num_columns() < 1) { return nullptr; }
+  if (group.size() != 1 || output.num_columns() < 1) { return key_bounds; }
   auto const key = output.get_column(0).view();
   if (key.has_nulls() || !cudf::is_fixed_width(key.type()) || cudf::is_floating_point(key.type())) {
-    return nullptr;
+    return key_bounds;
   }
-  auto out            = std::make_shared<data::batch_ordering>();
+  auto out            = key_bounds ? std::make_shared<data::batch_properties>(*key_bounds)
+                                   : std::make_shared<data::batch_properties>();
   out->keys           = {0};
   out->leading_unique = true;
   return out;
@@ -1064,15 +1098,18 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
   bool split_wide_integer_sums,
   cudf::size_type* num_groups,
   bool enable_low_cardinality_groupby,
-  data::batch_ordering_policy ordering_policy)
+  data::batch_properties_policy ordering_policy)
 {
   auto const input_view = get_cudf_table_view(input);
   std::vector<cudf::size_type> const group(group_idx.begin(), group_idx.end());
-  auto const input_ordering = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
-  bool const keys_grouped   = input_ordering && data::ordering_groups(*input_ordering, group);
-  if (keys_grouped && ordering_policy.verify) {
-    data::verify_ordering(input_view, *input_ordering, "grouped aggregate input", stream);
+  auto const input_properties = ordering_policy.enabled ? data::properties_of(input) : nullptr;
+  auto const input_ordering =
+    input_properties && input_properties->ordered() ? input_properties : nullptr;
+  bool const keys_grouped = input_ordering && data::ordering_groups(*input_ordering, group);
+  if (input_properties && ordering_policy.verify) {
+    data::verify_properties(input_view, *input_properties, "grouped aggregate input", stream);
   }
+  auto const max_abs = with_batch_max_abs(aggregate_input_max_abs, aggregate_idx, input_properties);
   bool sorted_output = false;
   auto output_table  = grouped_aggregate_table(input_view,
                                               group_idx,
@@ -1083,7 +1120,7 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
                                               carried_order,
                                               stream,
                                               memory_space,
-                                              aggregate_input_max_abs,
+                                              max_abs,
                                               aggregate_is_wide_integer_sum,
                                               split_wide_integer_sums,
                                               enable_low_cardinality_groupby,
@@ -1108,15 +1145,16 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
     output_table = std::make_unique<cudf::table>(std::move(columns));
   }
   auto output_ordering =
-    ordering_policy.enabled && sorted_output
-      ? grouped_output_ordering(input_ordering.get(), keys_grouped, group, *output_table)
+    ordering_policy.enabled
+      ? grouped_output_properties(
+          input_properties.get(), input_view, sorted_output, keys_grouped, group, *output_table)
       : nullptr;
   if (output_ordering && ordering_policy.verify) {
-    data::verify_ordering(
+    data::verify_properties(
       output_table->view(), *output_ordering, "grouped aggregate output", stream);
   }
   auto batch = make_data_batch(std::move(output_table), memory_space, stream, telemetry_info);
-  data::attach_ordering(batch, std::move(output_ordering));
+  data::attach_properties(batch, std::move(output_ordering));
   return batch;
 }
 

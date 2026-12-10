@@ -17,7 +17,7 @@
 #include "op/partition/gpu_partition_impl.hpp"
 
 #include "cudf/hugeint_carrier.hpp"
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "op/aggregate/aggregate_op_util.hpp"
@@ -193,15 +193,15 @@ std::unique_ptr<cudf::column> integer_column(cudf::data_type type,
 /// The ordering of partition @p p's slice of a batch ordered by @p input, whose leading key the
 /// range partition routed: keys below `boundaries[0]` go to partition 0, and keys in
 /// `[boundaries[p - 1], boundaries[p])` to partition p.
-data::batch_ordering_ptr range_slice_ordering(data::batch_ordering const& input,
-                                              std::vector<__int128_t> const& boundaries,
-                                              std::size_t p)
+data::batch_properties_ptr range_slice_ordering(data::batch_properties const& input,
+                                                std::vector<__int128_t> const& boundaries,
+                                                std::size_t p)
 {
-  auto out      = std::make_shared<data::batch_ordering>(input);
+  auto out      = std::make_shared<data::batch_properties>(input);
   auto const lo = p == 0 ? std::optional<__int128_t>{} : std::optional{boundaries[p - 1]};
   auto const hi =
     p == boundaries.size() ? std::optional<__int128_t>{} : std::optional{boundaries[p] - 1};
-  auto const clip = [&](std::optional<data::key_bounds>& b) {
+  auto const clip = [&](std::optional<data::value_bounds>& b) {
     if (!b) { return; }
     if (lo) { b->min = std::max(b->min, *lo); }
     if (hi) { b->max = std::min(b->max, *hi); }
@@ -222,13 +222,15 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   const telemetry::batch_telemetry_info& telemetry_info,
   uint32_t seed,
   bool preserve_input_order,
-  data::batch_ordering_policy ordering_policy)
+  data::batch_properties_policy ordering_policy)
 {
   // Sanity check.
   if (num_partitions < 2) {
     throw std::runtime_error("`num_partitions` in `hash_partition()` should be at least 2");
   }
-  auto const input_ordering = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
+  auto const input_ordering   = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
+  auto const input_properties = ordering_policy.enabled ? data::properties_of(input) : nullptr;
+  auto const input_bounds     = input_properties ? data::unordered(*input_properties) : nullptr;
 
   std::vector<std::unique_ptr<cudf::column>> decoded_keys;
   auto input_table = decode_carrier_keys(get_cudf_table_view(input),
@@ -287,7 +289,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   bool const proven_sorted = input_ordering != nullptr;
   if (preserve_input_order && proven_sorted) {
     if (ordering_policy.verify) {
-      data::verify_ordering(get_cudf_table_view(input), *input_ordering, "partition input", stream);
+      data::verify_properties(
+        get_cudf_table_view(input), *input_ordering, "partition input", stream);
     }
     keep_input_order = true;
   } else if (preserve_input_order && effective_key_idx.size() == 1) {
@@ -343,15 +346,15 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
     output_batches.push_back(
       make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
     // A stable partition keeps every row order, and a slice's keys stay within the batch's bounds.
-    if (keep_input_order && proven_sorted) {
-      data::attach_ordering(output_batches.back(), input_ordering);
-    }
+    // Any partition's values stay within the input's column bounds.
+    data::attach_properties(output_batches.back(),
+                            keep_input_order && proven_sorted ? input_ordering : input_bounds);
   }
 
   return output_batches;
 }
 
-std::vector<__int128_t> gpu_partition_impl::range_boundaries(data::key_bounds stream_bounds,
+std::vector<__int128_t> gpu_partition_impl::range_boundaries(data::value_bounds stream_bounds,
                                                              int num_partitions)
 {
   std::vector<__int128_t> boundaries;
@@ -369,7 +372,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
-  data::batch_ordering_policy ordering_policy,
+  data::batch_properties_policy ordering_policy,
   bool nulls_first)
 {
   auto const num_partitions = static_cast<int>(boundaries.size()) + 1;
@@ -401,7 +404,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
                                         stream,
                                         telemetry_info));
         if (ordering_policy.enabled) {
-          data::attach_ordering(parts.back(), data::ordering_of(input));
+          data::attach_properties(parts.back(), data::properties_of(input));
         }
       } else {
         parts = range_partition(input,
@@ -420,11 +423,13 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
       return parts;
     }
   }
-  auto const bounds_col = integer_column(key.type(), boundaries, stream, temp_mr);
-  auto const ordering   = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
-  bool const sorted     = ordering && ordering->keys.front() == key_idx;
+  auto const bounds_col       = integer_column(key.type(), boundaries, stream, temp_mr);
+  auto const ordering         = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
+  bool const sorted           = ordering && ordering->keys.front() == key_idx;
+  auto const input_properties = ordering_policy.enabled ? data::properties_of(input) : nullptr;
+  auto const input_bounds     = input_properties ? data::unordered(*input_properties) : nullptr;
   if (sorted && ordering_policy.verify) {
-    data::verify_ordering(input_table, *ordering, "range partition input", stream);
+    data::verify_properties(input_table, *ordering, "range partition input", stream);
   }
 
   // A batch sorted on the key is already in partition order: each partition starts at its lower
@@ -490,12 +495,11 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
       std::move(table), num_partitions, input.get_data()->get_size_in_bytes(), stream, mr);
     output_batches.push_back(
       make_data_batch(std::move(table), memory_space, stream, telemetry_info));
-    if (ordering) {
-      // A sorted batch's slice keeps its order; any other slice keeps only what it is routed by.
-      data::batch_ordering_ptr slice_ordering =
-        sorted ? range_slice_ordering(*ordering, boundaries, static_cast<std::size_t>(p)) : nullptr;
-      data::attach_ordering(output_batches.back(), std::move(slice_ordering));
-    }
+    // A sorted batch's slice keeps its order; any other slice keeps only its column bounds.
+    data::attach_properties(
+      output_batches.back(),
+      sorted ? range_slice_ordering(*ordering, boundaries, static_cast<std::size_t>(p))
+             : input_bounds);
   }
   return output_batches;
 }

@@ -16,7 +16,7 @@
 
 #include "op/sirius_physical_filter.hpp"
 
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "expression_evaluator/expression_evaluator.hpp"
 #include "sirius_config.hpp"
@@ -93,23 +93,24 @@ std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_da
         }
       },
       output_columns);
-    // Selecting rows keeps their order; only the kept columns' positions change.
-    data::batch_ordering_ptr ordering;
-    if (operator_options().enable_batch_ordering) {
-      if (auto const input_ordering = data::ordering_of(batch)) {
+    // Selecting rows keeps their order and their values' bounds; only the kept columns' positions
+    // change.
+    data::batch_properties_ptr ordering;
+    if (operator_options().enable_batch_properties) {
+      if (auto const input_ordering = data::properties_of(batch)) {
         if (auto const* indices = std::get_if<std::vector<cudf::size_type>>(&output_columns)) {
-          ordering = data::remap_ordering(*input_ordering, *indices);
+          ordering = data::remap_properties(*input_ordering, *indices);
         } else {
           ordering = input_ordering;
         }
       }
     }
-    if (ordering && operator_options().batch_ordering_verify) {
-      data::verify_ordering(filtered_table->view(), *ordering, "filter output", stream);
+    if (ordering && operator_options().batch_properties_verify) {
+      data::verify_properties(filtered_table->view(), *ordering, "filter output", stream);
     }
     output_batches.push_back(sirius::make_data_batch(
       std::move(filtered_table), *batch.get_memory_space(), stream, batch_telemetry()));
-    data::attach_ordering(output_batches.back(), std::move(ordering));
+    data::attach_properties(output_batches.back(), std::move(ordering));
   }
   return std::make_unique<pipelineable_operator_data>(output_batches, input.get_position());
 }

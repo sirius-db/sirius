@@ -17,7 +17,7 @@
 #include "op/sirius_physical_partition.hpp"
 
 #include "cudf/cudf_utils.hpp"
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
@@ -222,9 +222,9 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   if (_input_observer) {
     publication_id = _input_observer->before_transform(input, input_batch_ro, stream);
   }
-  data::batch_ordering_policy const ordering_policy{
-    .enabled = operator_options().enable_batch_ordering,
-    .verify  = operator_options().batch_ordering_verify};
+  data::batch_properties_policy const ordering_policy{
+    .enabled = operator_options().enable_batch_properties,
+    .verify  = operator_options().batch_properties_verify};
   if (auto const& boundaries = range_routing(input_batch_ro, count); boundaries) {
     partitioned_results = gpu_partition_impl::range_partition(input_batch_ro,
                                                               _spec.key_columns.front(),
@@ -262,7 +262,7 @@ std::optional<std::vector<__int128_t>> const& sirius_physical_partition::range_r
   _range_decided = true;
   // Only a partition feeding a merge of partials (preserve_input_order) may route by range: a
   // join's two sides must hash alike. The first batch's stream bounds cover every batch.
-  if (!operator_options().enable_batch_ordering || !_spec.preserve_input_order ||
+  if (!operator_options().enable_batch_properties || !_spec.preserve_input_order ||
       _spec.mode != partition_mode::hash || _spec.key_columns.size() != 1 ||
       std::ranges::any_of(_spec.key_cast_types,
                           [](cudf::data_type t) { return t.id() != cudf::type_id::EMPTY; })) {

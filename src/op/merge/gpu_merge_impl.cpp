@@ -17,7 +17,7 @@
 #include "op/merge/gpu_merge_impl.hpp"
 
 #include "cudf/cudf_utils.hpp"
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
@@ -421,7 +421,7 @@ std::shared_ptr<cucascade::data_batch> boundary_merge(
   int num_carried,
   const carried_row_order& carried_order,
   const std::vector<bool>& is_wide_integer_sum,
-  data::batch_ordering_policy policy,
+  data::batch_properties_policy policy,
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info)
@@ -430,19 +430,20 @@ std::shared_ptr<cucascade::data_batch> boundary_merge(
   if (num_group_cols < 1 || views.empty()) { return nullptr; }
   auto const key_type = views[0].column(0).type();
   if (!cudf::is_fixed_width(key_type) || cudf::is_floating_point(key_type)) { return nullptr; }
-  std::optional<data::key_bounds> stream_bounds;
+  std::optional<data::value_bounds> stream_bounds;
   bool all_stream_bounds = true;
   std::vector<std::size_t> nonempty;
   for (std::size_t i = 0; i < input.size(); ++i) {
     auto const ordering = data::ordering_of(input[i]);
     if (!ordering || ordering->keys.front() != 0 || !ordering->leading_unique) { return nullptr; }
     if (!cudf::have_same_types(views[i], views[0])) { return nullptr; }
-    if (policy.verify) { data::verify_ordering(views[i], *ordering, "merge input", stream); }
+    if (policy.verify) { data::verify_properties(views[i], *ordering, "merge input", stream); }
     if (ordering->stream_bounds) {
       stream_bounds =
-        stream_bounds ? data::key_bounds{std::min(stream_bounds->min, ordering->stream_bounds->min),
-                                         std::max(stream_bounds->max, ordering->stream_bounds->max)}
-                      : *ordering->stream_bounds;
+        stream_bounds
+          ? data::value_bounds{std::min(stream_bounds->min, ordering->stream_bounds->min),
+                               std::max(stream_bounds->max, ordering->stream_bounds->max)}
+          : *ordering->stream_bounds;
     } else {
       all_stream_bounds = false;
     }
@@ -553,14 +554,14 @@ std::shared_ptr<cucascade::data_batch> boundary_merge(
     nvtx_scoped_range concat_range{"sirius::merge::concatenate_partials"};
     return pieces.empty() ? cudf::empty_like(views[0]) : cudf::concatenate(pieces, stream, mr);
   }();
-  auto ordering            = std::make_shared<data::batch_ordering>();
+  auto ordering            = std::make_shared<data::batch_properties>();
   ordering->keys           = {0};
   ordering->leading_unique = true;
-  ordering->bounds         = data::key_bounds{spans.front().first, spans.back().last};
+  ordering->bounds         = data::value_bounds{spans.front().first, spans.back().last};
   if (all_stream_bounds) { ordering->stream_bounds = stream_bounds; }
-  if (policy.verify) { data::verify_ordering(output->view(), *ordering, "merge output", stream); }
+  if (policy.verify) { data::verify_properties(output->view(), *ordering, "merge output", stream); }
   auto batch = make_data_batch(std::move(output), memory_space, stream, telemetry_info);
-  data::attach_ordering(batch, std::move(ordering));
+  data::attach_properties(batch, std::move(ordering));
   return batch;
 }
 
@@ -732,7 +733,7 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
   const std::vector<bool>& is_wide_integer_sum,
-  data::batch_ordering_policy ordering_policy)
+  data::batch_properties_policy ordering_policy)
 {
   // Sanity check.
   if (input.size() < 2) {
@@ -771,15 +772,15 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
                                           stream,
                                           mr,
                                           &sorted_output);
-  data::batch_ordering_ptr ordering;
+  data::batch_properties_ptr ordering;
   if (ordering_policy.enabled && sorted_output) {
-    auto sorted            = std::make_shared<data::batch_ordering>();
+    auto sorted            = std::make_shared<data::batch_properties>();
     sorted->keys           = {0};
     sorted->leading_unique = true;
     ordering               = std::move(sorted);
   }
   auto batch = make_data_batch(std::move(output_table), memory_space, stream, telemetry_info);
-  data::attach_ordering(batch, std::move(ordering));
+  data::attach_properties(batch, std::move(ordering));
   return batch;
 }
 

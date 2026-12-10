@@ -15,7 +15,7 @@
  */
 
 #include "catch.hpp"
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "op/aggregate/gpu_aggregate_impl.hpp"
@@ -54,8 +54,8 @@
 
 namespace {
 
-using sirius::data::batch_ordering;
-using sirius::data::key_bounds;
+using sirius::data::batch_properties;
+using sirius::data::value_bounds;
 
 struct env_t {
   std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> mgr;
@@ -120,19 +120,19 @@ std::unique_ptr<cudf::table> table_of(std::vector<std::vector<int64_t>> const& c
 }
 
 std::shared_ptr<cucascade::data_batch> batch_of(std::vector<std::vector<int64_t>> const& columns,
-                                                sirius::data::batch_ordering_ptr ordering = {})
+                                                sirius::data::batch_properties_ptr ordering = {})
 {
   auto batch = sirius::make_data_batch(table_of(columns), *env().gpu, stream(), {});
-  sirius::data::attach_ordering(batch, std::move(ordering));
+  sirius::data::attach_properties(batch, std::move(ordering));
   return batch;
 }
 
-std::shared_ptr<batch_ordering> ordering(std::vector<cudf::size_type> keys,
-                                         std::optional<key_bounds> bounds        = std::nullopt,
-                                         std::optional<key_bounds> stream_bounds = std::nullopt,
-                                         bool unique                             = false)
+std::shared_ptr<batch_properties> ordering(std::vector<cudf::size_type> keys,
+                                           std::optional<value_bounds> bounds        = std::nullopt,
+                                           std::optional<value_bounds> stream_bounds = std::nullopt,
+                                           bool unique                               = false)
 {
-  auto o            = std::make_shared<batch_ordering>();
+  auto o            = std::make_shared<batch_properties>();
   o->keys           = std::move(keys);
   o->bounds         = bounds;
   o->stream_bounds  = stream_bounds;
@@ -153,7 +153,7 @@ std::map<int64_t, int64_t> sums_by_key(cudf::table_view const& table)
 
 }  // namespace
 
-TEST_CASE("cuDF's sorted group-by needs only equal keys next to each other", "[batch_ordering]")
+TEST_CASE("cuDF's sorted group-by needs only equal keys next to each other", "[batch_properties]")
 {
   // Groups out of key order on both key columns: the local aggregate relies on this when the
   // ordering groups its keys without sorting all of them.
@@ -170,23 +170,23 @@ TEST_CASE("cuDF's sorted group-by needs only equal keys next to each other", "[b
 }
 
 TEST_CASE("ascending_bounds gives an ascending integer column's first and last value",
-          "[batch_ordering]")
+          "[batch_properties]")
 {
   using sirius::data::ascending_bounds;
   SECTION("ascending, with ties")
   {
     auto const c = column_of<int64_t>({-5, -5, 0, 7, 7, 9});
-    CHECK(ascending_bounds(c->view(), stream()) == key_bounds{-5, 9});
+    CHECK(ascending_bounds(c->view(), stream()) == value_bounds{-5, 9});
   }
   SECTION("a narrow type")
   {
     auto const c = column_of<int32_t>({1, 2, 3}, cudf::type_id::INT32);
-    CHECK(ascending_bounds(c->view(), stream()) == key_bounds{1, 3});
+    CHECK(ascending_bounds(c->view(), stream()) == value_bounds{1, 3});
   }
   SECTION("a date counts days")
   {
     auto const c = column_of<int32_t>({10, 11, 400}, cudf::type_id::TIMESTAMP_DAYS);
-    CHECK(ascending_bounds(c->view(), stream()) == key_bounds{10, 400});
+    CHECK(ascending_bounds(c->view(), stream()) == value_bounds{10, 400});
   }
   SECTION("not ascending")
   {
@@ -210,34 +210,34 @@ TEST_CASE("ascending_bounds gives an ascending integer column's first and last v
   }
 }
 
-TEST_CASE("remap_ordering keeps the key prefix the output still holds", "[batch_ordering]")
+TEST_CASE("remap_properties keeps the key prefix the output still holds", "[batch_properties]")
 {
-  auto in        = ordering({2, 0}, key_bounds{1, 5}, key_bounds{0, 9}, true);
+  auto in        = ordering({2, 0}, value_bounds{1, 5}, value_bounds{0, 9}, true);
   in->determined = {3};
 
   // A projection that reorders, drops column 1 and computes a new column.
   std::vector<cudf::size_type> const source{0, 2, -1, 3};
-  auto out = sirius::data::remap_ordering(*in, source);
+  auto out = sirius::data::remap_properties(*in, source);
   REQUIRE(out);
   CHECK(out->keys == std::vector<cudf::size_type>{1, 0});
   CHECK(out->determined == std::vector<cudf::size_type>{3});
   CHECK(out->leading_unique);
-  CHECK(out->bounds == key_bounds{1, 5});
-  CHECK(out->stream_bounds == key_bounds{0, 9});
+  CHECK(out->bounds == value_bounds{1, 5});
+  CHECK(out->stream_bounds == value_bounds{0, 9});
 
   // Dropping the second key keeps the leading one.
   std::vector<cudf::size_type> const keep_leading{2, 3};
-  out = sirius::data::remap_ordering(*in, keep_leading);
+  out = sirius::data::remap_properties(*in, keep_leading);
   REQUIRE(out);
   CHECK(out->keys == std::vector<cudf::size_type>{0});
   CHECK(out->determined == std::vector<cudf::size_type>{1});
 
   // Dropping the leading key loses the ordering.
   std::vector<cudf::size_type> const drop_leading{0, 1, 3};
-  CHECK_FALSE(sirius::data::remap_ordering(*in, drop_leading));
+  CHECK_FALSE(sirius::data::remap_properties(*in, drop_leading));
 }
 
-TEST_CASE("ordering_groups needs a key prefix or determined columns", "[batch_ordering]")
+TEST_CASE("ordering_groups needs a key prefix or determined columns", "[batch_properties]")
 {
   auto o        = ordering({0, 1, 2});
   o->determined = {4};
@@ -254,45 +254,46 @@ TEST_CASE("ordering_groups needs a key prefix or determined columns", "[batch_or
   CHECK_FALSE(groups({0, 3}));  // neither a key nor determined
 }
 
-TEST_CASE("verify_ordering fails loudly on every wrong claim", "[batch_ordering]")
+TEST_CASE("verify_properties fails loudly on every wrong claim", "[batch_properties]")
 {
   auto const good = table_of({{1, 2, 2, 5}, {7, 8, 8, 9}});
-  auto ok         = ordering({0}, key_bounds{1, 5}, key_bounds{0, 10});
+  auto ok         = ordering({0}, value_bounds{1, 5}, value_bounds{0, 10});
   ok->determined  = {1};
-  CHECK(sirius::data::ordering_holds(good->view(), *ok, stream()));
-  CHECK_NOTHROW(sirius::data::verify_ordering(good->view(), *ok, "test", stream()));
+  CHECK(sirius::data::properties_hold(good->view(), *ok, stream()));
+  CHECK_NOTHROW(sirius::data::verify_properties(good->view(), *ok, "test", stream()));
 
   auto const unsorted = table_of({{1, 3, 2}});
-  CHECK_FALSE(sirius::data::ordering_holds(unsorted->view(), *ordering({0}), stream()));
-  CHECK_THROWS_AS(sirius::data::verify_ordering(unsorted->view(), *ordering({0}), "test", stream()),
-                  std::logic_error);
+  CHECK_FALSE(sirius::data::properties_hold(unsorted->view(), *ordering({0}), stream()));
+  CHECK_THROWS_AS(
+    sirius::data::verify_properties(unsorted->view(), *ordering({0}), "test", stream()),
+    std::logic_error);
 
   CHECK_FALSE(
-    sirius::data::ordering_holds(good->view(), *ordering({0}, key_bounds{2, 5}), stream()));
-  CHECK_FALSE(sirius::data::ordering_holds(
-    good->view(), *ordering({0}, std::nullopt, key_bounds{0, 4}), stream()));
-  CHECK_FALSE(sirius::data::ordering_holds(
+    sirius::data::properties_hold(good->view(), *ordering({0}, value_bounds{2, 5}), stream()));
+  CHECK_FALSE(sirius::data::properties_hold(
+    good->view(), *ordering({0}, std::nullopt, value_bounds{0, 4}), stream()));
+  CHECK_FALSE(sirius::data::properties_hold(
     good->view(), *ordering({0}, std::nullopt, std::nullopt, true), stream()));
 
   auto const varies      = table_of({{1, 2, 2}, {7, 8, 9}});
   auto determined        = ordering({0});
   determined->determined = {1};
-  CHECK_FALSE(sirius::data::ordering_holds(varies->view(), *determined, stream()));
+  CHECK_FALSE(sirius::data::properties_hold(varies->view(), *determined, stream()));
 
   std::vector<std::unique_ptr<cudf::column>> with_null;
   with_null.push_back(column_of<int64_t>({1, 2, 3}, cudf::type_id::INT64, 2));
   cudf::table const nullable(std::move(with_null));
-  CHECK_FALSE(sirius::data::ordering_holds(nullable.view(), *ordering({0}), stream()));
+  CHECK_FALSE(sirius::data::properties_hold(nullable.view(), *ordering({0}), stream()));
 
   // A multi-column order compares later keys only within equal earlier keys.
   auto const lexicographic = table_of({{1, 1, 2}, {5, 6, 0}});
-  CHECK(sirius::data::ordering_holds(lexicographic->view(), *ordering({0, 1}), stream()));
-  CHECK_FALSE(sirius::data::ordering_holds(lexicographic->view(), *ordering({1}), stream()));
+  CHECK(sirius::data::properties_hold(lexicographic->view(), *ordering({0, 1}), stream()));
+  CHECK_FALSE(sirius::data::properties_hold(lexicographic->view(), *ordering({1}), stream()));
 }
 
-TEST_CASE("an ordering survives clones and an in-place spill and restore", "[batch_ordering]")
+TEST_CASE("an ordering survives clones and an in-place spill and restore", "[batch_properties]")
 {
-  auto const o = ordering({0}, key_bounds{1, 3});
+  auto const o = ordering({0}, value_bounds{1, 3});
   auto batch   = batch_of({{1, 2, 3}, {4, 5, 6}}, o);
   REQUIRE(sirius::data::ordering_of(*batch) == o);
 
@@ -319,10 +320,10 @@ TEST_CASE("an ordering survives clones and an in-place spill and restore", "[bat
 }
 
 TEST_CASE("the local grouped aggregate skips its check for an ordered batch and stamps its output",
-          "[batch_ordering]")
+          "[batch_properties]")
 {
   auto const in = batch_of({{1, 1, 2, 3, 3, 3}, {1, 2, 3, 4, 5, 6}},
-                           ordering({0}, key_bounds{1, 3}, key_bounds{0, 10}));
+                           ordering({0}, value_bounds{1, 3}, value_bounds{0, 10}));
   auto const ro = in->to_read_only();
   auto out =
     sirius::op::gpu_aggregate_impl::local_grouped_aggregate(ro,
@@ -347,8 +348,8 @@ TEST_CASE("the local grouped aggregate skips its check for an ordered batch and 
   REQUIRE(stamped);
   CHECK(stamped->keys == std::vector<cudf::size_type>{0});
   CHECK(stamped->leading_unique);
-  CHECK(stamped->bounds == key_bounds{1, 3});
-  CHECK(stamped->stream_bounds == key_bounds{0, 10});
+  CHECK(stamped->bounds == value_bounds{1, 3});
+  CHECK(stamped->stream_bounds == value_bounds{0, 10});
 
   // Off, nothing is read or stamped.
   auto plain = sirius::op::gpu_aggregate_impl::local_grouped_aggregate(
@@ -378,11 +379,11 @@ TEST_CASE("the local grouped aggregate skips its check for an ordered batch and 
     std::logic_error);
 }
 
-TEST_CASE("the merge regroups only the keys where partials meet", "[batch_ordering]")
+TEST_CASE("the merge regroups only the keys where partials meet", "[batch_properties]")
 {
   auto partial = [](std::vector<int64_t> keys, std::vector<int64_t> sums) {
-    auto const b = key_bounds{keys.front(), keys.back()};
-    return batch_of({keys, sums}, ordering({0}, b, key_bounds{0, 100}, true));
+    auto const b = value_bounds{keys.front(), keys.back()};
+    return batch_of({keys, sums}, ordering({0}, b, value_bounds{0, 100}, true));
   };
   // Out of key order, with a one-row partial between two that share its key.
   std::vector<std::shared_ptr<cucascade::data_batch>> batches{partial({4, 6}, {7, 8}),
@@ -413,8 +414,8 @@ TEST_CASE("the merge regroups only the keys where partials meet", "[batch_orderi
   auto const stamped = sirius::data::ordering_of(*merged);
   REQUIRE(stamped);
   CHECK(stamped->leading_unique);
-  CHECK(stamped->bounds == key_bounds{1, 9});
-  CHECK(stamped->stream_bounds == key_bounds{0, 100});
+  CHECK(stamped->bounds == value_bounds{1, 9});
+  CHECK(stamped->stream_bounds == value_bounds{0, 100});
 
   auto plain = sirius::op::gpu_merge_impl::merge_grouped_aggregate(
     input, 1, {cudf::aggregation::Kind::SUM}, 0, {}, stream(), *env().gpu);
@@ -442,19 +443,20 @@ TEST_CASE("the merge regroups only the keys where partials meet", "[batch_orderi
         std::map<int64_t, int64_t>{{1, 1}, {3, 1}, {4, 1}, {5, 1}});
 }
 
-TEST_CASE("a range partition routes sorted and unsorted batches alike", "[batch_ordering]")
+TEST_CASE("a range partition routes sorted and unsorted batches alike", "[batch_properties]")
 {
   std::vector<int64_t> keys(100);
   std::iota(keys.begin(), keys.end(), 0);
-  auto const boundaries = sirius::op::gpu_partition_impl::range_boundaries(key_bounds{0, 99}, 4);
+  auto const boundaries = sirius::op::gpu_partition_impl::range_boundaries(value_bounds{0, 99}, 4);
   CHECK(boundaries == std::vector<__int128_t>{25, 50, 75});
 
-  auto const sorted = batch_of({keys, keys}, ordering({0}, key_bounds{0, 99}, key_bounds{0, 99}));
-  auto shuffled     = keys;
+  auto const sorted =
+    batch_of({keys, keys}, ordering({0}, value_bounds{0, 99}, value_bounds{0, 99}));
+  auto shuffled = keys;
   std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937{7});
   auto const unsorted = batch_of({shuffled, shuffled});
 
-  sirius::data::batch_ordering_policy const policy{.enabled = true, .verify = true};
+  sirius::data::batch_properties_policy const policy{.enabled = true, .verify = true};
   auto const by_sorted = sirius::op::gpu_partition_impl::range_partition(
     sorted->to_read_only(), 0, boundaries, stream(), *env().gpu, {}, policy);
   auto const by_unsorted = sirius::op::gpu_partition_impl::range_partition(
@@ -471,7 +473,7 @@ TEST_CASE("a range partition routes sorted and unsorted batches alike", "[batch_
     auto const stamped = sirius::data::ordering_of(*by_sorted[p]);
     REQUIRE(stamped);
     auto const range =
-      key_bounds{static_cast<__int128_t>(25 * p), static_cast<__int128_t>(25 * p + 24)};
+      value_bounds{static_cast<__int128_t>(25 * p), static_cast<__int128_t>(25 * p + 24)};
     CHECK(stamped->bounds == range);
     CHECK(stamped->stream_bounds == range);
     CHECK_FALSE(sirius::data::ordering_of(*by_unsorted[p]));
@@ -479,7 +481,7 @@ TEST_CASE("a range partition routes sorted and unsorted batches alike", "[batch_
 }
 
 TEST_CASE("a key-range exchange's partition sends NULL keys to the first worker",
-          "[batch_ordering]")
+          "[batch_properties]")
 {
   // Keys 30, NULL, 10, 20, 40 against boundaries 20 and 40: a key equal to a boundary goes up.
   std::vector<std::unique_ptr<cudf::column>> columns;
@@ -501,7 +503,7 @@ TEST_CASE("a key-range exchange's partition sends NULL keys to the first worker"
 }
 
 TEST_CASE("a range partition of narrow keys routes by boundaries outside their type",
-          "[batch_ordering]")
+          "[batch_properties]")
 {
   // INT32 keys INT32_MIN, 5, INT32_MAX: a boundary below INT32_MIN holds them all, one above
   // INT32_MAX none, and casting either to 32 bits would wrap it.
@@ -529,11 +531,11 @@ TEST_CASE("a range partition of narrow keys routes by boundaries outside their t
         std::vector<std::vector<int64_t>>{{0, 1, 2}, {}, {}});
 }
 
-TEST_CASE("a hash partition keeps a proven order without checking it", "[batch_ordering]")
+TEST_CASE("a hash partition keeps a proven order without checking it", "[batch_properties]")
 {
   std::vector<int64_t> keys(1000);
   std::iota(keys.begin(), keys.end(), 0);
-  auto const o     = ordering({0}, key_bounds{0, 999});
+  auto const o     = ordering({0}, value_bounds{0, 999});
   auto const batch = batch_of({keys, keys}, o);
   auto const parts =
     sirius::op::gpu_partition_impl::hash_partition(batch->to_read_only(),
@@ -549,11 +551,11 @@ TEST_CASE("a hash partition keeps a proven order without checking it", "[batch_o
   for (auto const& part : parts) {
     auto const stamped = sirius::data::ordering_of(*part);
     REQUIRE(stamped == o);
-    CHECK(sirius::data::ordering_holds(sirius::get_cudf_table_view(*part), *stamped, stream()));
+    CHECK(sirius::data::properties_hold(sirius::get_cudf_table_view(*part), *stamped, stream()));
   }
 }
 
-TEST_CASE("cuDF's distinct hash join keeps the probe order", "[batch_ordering][hash_join]")
+TEST_CASE("cuDF's distinct hash join keeps the probe order", "[batch_properties][hash_join]")
 {
   // The rule "a distinct hash join keeps the probe's ordering" rests on these two properties of
   // cudf::distinct_hash_join, for the inner and the left join.
@@ -591,4 +593,173 @@ TEST_CASE("cuDF's distinct hash join keeps the probe order", "[batch_ordering][h
       CHECK((b[i] < 0 || b[i] >= build_rows));
     }
   }
+}
+
+namespace {
+
+std::shared_ptr<batch_properties> bounded(std::vector<std::optional<value_bounds>> columns)
+{
+  auto p           = std::make_shared<batch_properties>();
+  p->column_bounds = std::move(columns);
+  return p;
+}
+
+}  // namespace
+
+TEST_CASE("column bounds follow the columns that pass through", "[batch_properties]")
+{
+  auto in           = ordering({0}, value_bounds{1, 5});
+  in->column_bounds = {value_bounds{1, 5}, value_bounds{-3, 7}, std::nullopt};
+
+  // Dropping the leading key keeps the other columns' bounds without an order.
+  std::vector<cudf::size_type> const drop_leading{1, -1, 2};
+  auto out = sirius::data::remap_properties(*in, drop_leading);
+  REQUIRE(out);
+  CHECK_FALSE(out->ordered());
+  CHECK_FALSE(out->bounds);
+  CHECK(out->bounds_of(0) == value_bounds{-3, 7});
+  CHECK_FALSE(out->bounds_of(1));
+  CHECK_FALSE(out->bounds_of(2));
+
+  auto const plain = sirius::data::unordered(*in);
+  REQUIRE(plain);
+  CHECK_FALSE(plain->ordered());
+  CHECK(plain->column_bounds == in->column_bounds);
+  CHECK_FALSE(sirius::data::unordered(*ordering({0}, value_bounds{1, 5})));
+
+  // Nothing left is no properties at all.
+  std::vector<cudf::size_type> const computed{-1, 2};
+  CHECK_FALSE(sirius::data::remap_properties(*in, computed));
+
+  auto batch = batch_of({{1}}, bounded({std::nullopt}));
+  CHECK_FALSE(sirius::data::properties_of(*batch));
+}
+
+TEST_CASE("max_abs_of bounds a column's magnitude when it fits 64 bits", "[batch_properties]")
+{
+  auto const p = bounded({value_bounds{-9, 4},
+                          value_bounds{2, 3},
+                          value_bounds{0, __int128_t{1} << 64},
+                          value_bounds{std::numeric_limits<int64_t>::min(), 0}});
+  CHECK(p->max_abs_of(0) == 9);
+  CHECK(p->max_abs_of(1) == 3);
+  CHECK_FALSE(p->max_abs_of(2));
+  CHECK(p->max_abs_of(3) == std::uint64_t{1} << 63);
+  CHECK_FALSE(p->max_abs_of(4));
+}
+
+TEST_CASE("verify_properties checks column bounds on the non-NULL values", "[batch_properties]")
+{
+  auto const t = table_of({{1, 5, 3}, {-2, 0, 2}});
+  CHECK(sirius::data::properties_hold(
+    t->view(), *bounded({value_bounds{1, 5}, value_bounds{-2, 2}}), stream()));
+  CHECK(sirius::data::properties_hold(t->view(), *bounded({value_bounds{0, 10}}), stream()));
+  CHECK_FALSE(sirius::data::properties_hold(t->view(), *bounded({value_bounds{2, 5}}), stream()));
+  CHECK_FALSE(sirius::data::properties_hold(
+    t->view(), *bounded({std::nullopt, value_bounds{-1, 2}}), stream()));
+  CHECK_THROWS_AS(
+    sirius::data::verify_properties(t->view(), *bounded({value_bounds{1, 4}}), "test", stream()),
+    std::logic_error);
+  CHECK_FALSE(sirius::data::properties_hold(
+    t->view(), *bounded({std::nullopt, std::nullopt, value_bounds{0, 1}}), stream()));
+
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(column_of<int64_t>({1, 100, 3}, cudf::type_id::INT64, 1));
+  columns.push_back(column_of<double>({1.0, 2.0, 3.0}, cudf::type_id::FLOAT64));
+  cudf::table const mixed(std::move(columns));
+  CHECK(sirius::data::properties_hold(mixed.view(), *bounded({value_bounds{1, 3}}), stream()));
+  CHECK_FALSE(sirius::data::properties_hold(
+    mixed.view(), *bounded({std::nullopt, value_bounds{1, 3}}), stream()));
+}
+
+TEST_CASE("a hash partition carries an unordered batch's column bounds", "[batch_properties]")
+{
+  std::vector<int64_t> keys(1000);
+  std::iota(keys.begin(), keys.end(), 0);
+  std::shuffle(keys.begin(), keys.end(), std::mt19937{3});
+  auto const p     = bounded({value_bounds{0, 999}, value_bounds{-5, 1005}});
+  auto const batch = batch_of({keys, keys}, p);
+  auto const parts =
+    sirius::op::gpu_partition_impl::hash_partition(batch->to_read_only(),
+                                                   {0},
+                                                   {},
+                                                   4,
+                                                   stream(),
+                                                   *env().gpu,
+                                                   {},
+                                                   cudf::DEFAULT_HASH_SEED,
+                                                   false,
+                                                   {.enabled = true, .verify = true});
+  for (auto const& part : parts) {
+    auto const stamped = sirius::data::properties_of(*part);
+    REQUIRE(stamped);
+    CHECK_FALSE(stamped->ordered());
+    CHECK(stamped->column_bounds == p->column_bounds);
+  }
+}
+
+TEST_CASE("a grouped aggregate carries its keys' bounds and narrows a SUM by the batch's bounds",
+          "[batch_properties]")
+{
+  // DECIMAL128 values the batch bounds to 64 bits, so the SUM may run over DECIMAL64.
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(column_of<int64_t>({2, 1, 2, 3}));
+  columns.push_back(column_of<__int128_t>({10, -20, 30, 40}, cudf::type_id::DECIMAL128));
+  auto const in = sirius::make_data_batch(
+    std::make_unique<cudf::table>(std::move(columns)), *env().gpu, stream(), {});
+  sirius::data::attach_properties(in, bounded({value_bounds{1, 3}, value_bounds{-20, 40}}));
+  auto const ro = in->to_read_only();
+  auto out =
+    sirius::op::gpu_aggregate_impl::local_grouped_aggregate(ro,
+                                                            {0},
+                                                            {cudf::aggregation::Kind::SUM},
+                                                            {1},
+                                                            {{}},
+                                                            {},
+                                                            {},
+                                                            stream(),
+                                                            *env().gpu,
+                                                            {},
+                                                            {},
+                                                            {},
+                                                            false,
+                                                            nullptr,
+                                                            true,
+                                                            {.enabled = true, .verify = true});
+  auto const view = sirius::get_cudf_table_view(*out);
+  REQUIRE(view.num_rows() == 3);
+  CHECK(view.column(1).type().id() == cudf::type_id::DECIMAL128);
+  auto const keys = host_of<int64_t>(view.column(0));
+  auto const sums = host_of<__int128_t>(view.column(1));
+  std::map<int64_t, __int128_t> by_key;
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    by_key[keys[i]] = sums[i];
+  }
+  CHECK(by_key == std::map<int64_t, __int128_t>{{1, -20}, {2, 40}, {3, 40}});
+  auto const stamped = sirius::data::properties_of(*out);
+  REQUIRE(stamped);
+  CHECK(stamped->bounds_of(0) == value_bounds{1, 3});
+  CHECK_FALSE(stamped->bounds_of(1));
+
+  // A bound the batch breaks fails the query under verify.
+  sirius::data::attach_properties(in, bounded({std::nullopt, value_bounds{-20, 39}}));
+  auto const wrong = in->to_read_only();
+  CHECK_THROWS_AS(
+    sirius::op::gpu_aggregate_impl::local_grouped_aggregate(wrong,
+                                                            {0},
+                                                            {cudf::aggregation::Kind::SUM},
+                                                            {1},
+                                                            {{}},
+                                                            {},
+                                                            {},
+                                                            stream(),
+                                                            *env().gpu,
+                                                            {},
+                                                            {},
+                                                            {},
+                                                            false,
+                                                            nullptr,
+                                                            true,
+                                                            {.enabled = true, .verify = true}),
+    std::logic_error);
 }

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "data/batch_ordering.hpp"
+#include "data/batch_properties.hpp"
 
 #include "op/aggregate/aggregate_op_util.hpp"
 
@@ -28,6 +28,7 @@
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -71,7 +72,7 @@ struct scalar_integer_fn {
     } else if constexpr (std::is_integral_v<T>) {
       return static_cast<__int128_t>(static_cast<cudf::numeric_scalar<T> const&>(s).value(stream));
     } else {
-      throw std::logic_error("batch_ordering: leading key must be fixed-width and not floating");
+      throw std::logic_error("batch_properties: leading key must be fixed-width and not floating");
     }
   }
 };
@@ -91,11 +92,56 @@ bool contains(std::vector<cudf::size_type> const& v, cudf::size_type x)
   return std::find(v.begin(), v.end(), x) != v.end();
 }
 
+std::string bounds_string(value_bounds const& b)
+{
+  return "[" + int128_to_string(b.min) + ", " + int128_to_string(b.max) + "]";
+}
+
+/// The smallest and largest non-NULL value of @p column; nullopt when it has none.
+std::optional<value_bounds> measured_bounds(cudf::column_view const& column,
+                                            ::cuda::stream_ref stream)
+{
+  if (column.size() == column.null_count()) { return std::nullopt; }
+  auto const [lo, hi] = cudf::minmax(column, stream);
+  return value_bounds{cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *lo, stream),
+                      cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *hi, stream)};
+}
+
+std::string check_column_bounds(cudf::table_view const& table,
+                                batch_properties const& properties,
+                                ::cuda::stream_ref stream)
+{
+  for (std::size_t c = 0; c < properties.column_bounds.size(); ++c) {
+    auto const& b = properties.column_bounds[c];
+    if (!b) { continue; }
+    if (c >= static_cast<std::size_t>(table.num_columns())) {
+      return "bounded column out of range";
+    }
+    auto const column = table.column(static_cast<cudf::size_type>(c));
+    if (!bounds_apply(column.type())) {
+      return "column " + std::to_string(c) + " is not of a type bounds apply to";
+    }
+    if (b->min > b->max) { return "column " + std::to_string(c) + " has empty bounds"; }
+    auto const measured = measured_bounds(column, stream);
+    if (measured && (measured->min < b->min || measured->max > b->max)) {
+      return "column " + std::to_string(c) + " values " + bounds_string(*measured) +
+             " outside bounds " + bounds_string(*b);
+    }
+  }
+  return {};
+}
+
 std::string check_ordering(cudf::table_view const& table,
-                           batch_ordering const& ordering,
+                           batch_properties const& ordering,
                            ::cuda::stream_ref stream)
 {
-  if (ordering.keys.empty()) { return "no keys"; }
+  if (ordering.keys.empty()) {
+    if (ordering.leading_unique || ordering.bounds || ordering.stream_bounds ||
+        !ordering.determined.empty()) {
+      return "order fields set without keys";
+    }
+    return {};
+  }
   for (auto k : ordering.keys) {
     if (k < 0 || k >= table.num_columns()) { return "key column out of range"; }
   }
@@ -131,14 +177,10 @@ std::string check_ordering(cudf::table_view const& table,
     }
   }
   if (ordering.bounds || ordering.stream_bounds) {
-    auto const [lo, hi] = cudf::minmax(leading, stream);
-    auto const min      = cudf::type_dispatcher(leading.type(), scalar_integer_fn{}, *lo, stream);
-    auto const max      = cudf::type_dispatcher(leading.type(), scalar_integer_fn{}, *hi, stream);
+    auto const measured = measured_bounds(leading, stream);
     for (auto const& b : {ordering.bounds, ordering.stream_bounds}) {
-      if (b && (min < b->min || max > b->max)) {
-        return "leading key [" + int128_to_string(min) + ", " + int128_to_string(max) +
-               "] outside bounds [" + int128_to_string(b->min) + ", " + int128_to_string(b->max) +
-               "]";
+      if (b && measured && (measured->min < b->min || measured->max > b->max)) {
+        return "leading key " + bounds_string(*measured) + " outside bounds " + bounds_string(*b);
       }
     }
   }
@@ -147,7 +189,39 @@ std::string check_ordering(cudf::table_view const& table,
 
 }  // namespace
 
-std::string batch_ordering::to_string() const
+bool bounds_apply(cudf::data_type type)
+{
+  return cudf::is_fixed_width(type) && !cudf::is_floating_point(type) &&
+         type.id() != cudf::type_id::BOOL8;
+}
+
+std::optional<value_bounds> batch_properties::bounds_of(cudf::size_type column) const
+{
+  if (column < 0 || static_cast<std::size_t>(column) >= column_bounds.size()) {
+    return std::nullopt;
+  }
+  return column_bounds[static_cast<std::size_t>(column)];
+}
+
+std::optional<std::uint64_t> batch_properties::max_abs_of(cudf::size_type column) const
+{
+  auto const b = bounds_of(column);
+  if (!b) { return std::nullopt; }
+  auto const magnitude = [](__int128_t v) {
+    return v < 0 ? -static_cast<__uint128_t>(v) : static_cast<__uint128_t>(v);
+  };
+  auto const m = std::max(magnitude(b->min), magnitude(b->max));
+  if (m > std::numeric_limits<std::uint64_t>::max()) { return std::nullopt; }
+  return static_cast<std::uint64_t>(m);
+}
+
+bool batch_properties::empty() const
+{
+  return keys.empty() &&
+         std::ranges::none_of(column_bounds, [](auto const& b) { return b.has_value(); });
+}
+
+std::string batch_properties::to_string() const
 {
   std::ostringstream os;
   os << "keys=[";
@@ -171,28 +245,48 @@ std::string batch_ordering::to_string() const
     }
     os << "]";
   }
+  bool first = true;
+  for (std::size_t c = 0; c < column_bounds.size(); ++c) {
+    if (!column_bounds[c]) { continue; }
+    os << (first ? " columns={" : ", ") << c << ":" << bounds_string(*column_bounds[c]);
+    first = false;
+  }
+  if (!first) { os << "}"; }
   return os.str();
 }
 
-batch_ordering_ptr ordering_of(cucascade::data_batch const& batch)
+batch_properties_ptr properties_of(cucascade::data_batch const& batch)
 {
-  return std::dynamic_pointer_cast<const batch_ordering>(batch.get_properties());
+  return std::dynamic_pointer_cast<const batch_properties>(batch.get_properties());
 }
 
-batch_ordering_ptr ordering_of(cucascade::read_only_data_batch const& batch)
+batch_properties_ptr properties_of(cucascade::read_only_data_batch const& batch)
 {
-  return std::dynamic_pointer_cast<const batch_ordering>(batch.get_properties());
+  return std::dynamic_pointer_cast<const batch_properties>(batch.get_properties());
 }
 
-std::shared_ptr<cucascade::data_batch> const& attach_ordering(
-  std::shared_ptr<cucascade::data_batch> const& batch, batch_ordering_ptr ordering)
+batch_properties_ptr ordering_of(cucascade::data_batch const& batch)
 {
-  if (batch) { batch->set_properties(std::move(ordering)); }
+  auto properties = properties_of(batch);
+  return properties && properties->ordered() ? properties : nullptr;
+}
+
+batch_properties_ptr ordering_of(cucascade::read_only_data_batch const& batch)
+{
+  auto properties = properties_of(batch);
+  return properties && properties->ordered() ? properties : nullptr;
+}
+
+std::shared_ptr<cucascade::data_batch> const& attach_properties(
+  std::shared_ptr<cucascade::data_batch> const& batch, batch_properties_ptr properties)
+{
+  if (properties && properties->empty()) { properties.reset(); }
+  if (batch) { batch->set_properties(std::move(properties)); }
   return batch;
 }
 
-batch_ordering_ptr remap_ordering(batch_ordering const& input,
-                                  std::span<cudf::size_type const> source)
+batch_properties_ptr remap_properties(batch_properties const& input,
+                                      std::span<cudf::size_type const> source)
 {
   auto output_of = [&](cudf::size_type in) -> cudf::size_type {
     for (std::size_t j = 0; j < source.size(); ++j) {
@@ -200,24 +294,38 @@ batch_ordering_ptr remap_ordering(batch_ordering const& input,
     }
     return -1;
   };
-  auto out = std::make_shared<batch_ordering>();
+  auto out = std::make_shared<batch_properties>();
   for (auto k : input.keys) {
     auto const j = output_of(k);
     if (j < 0) { break; }
     out->keys.push_back(j);
   }
-  if (out->keys.empty()) { return nullptr; }
-  out->leading_unique = input.leading_unique;
-  out->bounds         = input.bounds;
-  out->stream_bounds  = input.stream_bounds;
-  for (auto d : input.determined) {
-    auto const j = output_of(d);
-    if (j >= 0) { out->determined.push_back(j); }
+  if (out->ordered()) {
+    out->leading_unique = input.leading_unique;
+    out->bounds         = input.bounds;
+    out->stream_bounds  = input.stream_bounds;
+    for (auto d : input.determined) {
+      auto const j = output_of(d);
+      if (j >= 0) { out->determined.push_back(j); }
+    }
   }
-  return out;
+  for (std::size_t j = 0; j < source.size(); ++j) {
+    auto const b = source[j] < 0 ? std::nullopt : input.bounds_of(source[j]);
+    if (!b) { continue; }
+    out->column_bounds.resize(source.size());
+    out->column_bounds[j] = b;
+  }
+  return out->empty() ? nullptr : out;
 }
 
-bool ordering_groups(batch_ordering const& ordering, std::span<cudf::size_type const> group)
+batch_properties_ptr unordered(batch_properties const& input)
+{
+  auto out           = std::make_shared<batch_properties>();
+  out->column_bounds = input.column_bounds;
+  return out->empty() ? nullptr : out;
+}
+
+bool ordering_groups(batch_properties const& ordering, std::span<cudf::size_type const> group)
 {
   if (ordering.keys.empty() || group.empty()) { return false; }
   auto in_group = [&](cudf::size_type c) {
@@ -238,8 +346,8 @@ bool ordering_groups(batch_ordering const& ordering, std::span<cudf::size_type c
   return true;
 }
 
-std::optional<key_bounds> ascending_bounds(cudf::column_view const& column,
-                                           ::cuda::stream_ref stream)
+std::optional<value_bounds> ascending_bounds(cudf::column_view const& column,
+                                             ::cuda::stream_ref stream)
 {
   if (column.size() == 0 || column.has_nulls() || !cudf::is_fixed_width(column.type()) ||
       cudf::is_floating_point(column.type()) || !op::keys_ascending(column, stream)) {
@@ -247,26 +355,28 @@ std::optional<key_bounds> ascending_bounds(cudf::column_view const& column,
   }
   auto const first = cudf::get_element(column, 0, stream);
   auto const last  = cudf::get_element(column, column.size() - 1, stream);
-  return key_bounds{cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *first, stream),
-                    cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *last, stream)};
+  return value_bounds{cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *first, stream),
+                      cudf::type_dispatcher(column.type(), scalar_integer_fn{}, *last, stream)};
 }
 
-bool ordering_holds(cudf::table_view const& table,
-                    batch_ordering const& ordering,
-                    ::cuda::stream_ref stream)
-{
-  return check_ordering(table, ordering, stream).empty();
-}
-
-void verify_ordering(cudf::table_view const& table,
-                     batch_ordering const& ordering,
-                     char const* where,
+bool properties_hold(cudf::table_view const& table,
+                     batch_properties const& properties,
                      ::cuda::stream_ref stream)
 {
-  auto const why = check_ordering(table, ordering, stream);
+  return check_ordering(table, properties, stream).empty() &&
+         check_column_bounds(table, properties, stream).empty();
+}
+
+void verify_properties(cudf::table_view const& table,
+                       batch_properties const& properties,
+                       char const* where,
+                       ::cuda::stream_ref stream)
+{
+  auto why = check_ordering(table, properties, stream);
+  if (why.empty()) { why = check_column_bounds(table, properties, stream); }
   if (!why.empty()) {
-    throw std::logic_error(std::string("batch_ordering_verify: ") + where + ": " + why + " (" +
-                           ordering.to_string() + ")");
+    throw std::logic_error(std::string("batch_properties_verify: ") + where + ": " + why + " (" +
+                           properties.to_string() + ")");
   }
 }
 
