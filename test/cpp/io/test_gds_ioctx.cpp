@@ -20,6 +20,9 @@
 #include "scan_manager/config.hpp"
 #include "utils/log_test_utils.hpp"
 
+#include <kvikio/cufile/driver.hpp>
+#include <kvikio/shim/cufile.hpp>
+
 #include <rmm/device_buffer.hpp>
 
 #include <cuda_runtime.h>
@@ -137,6 +140,38 @@ TEST_CASE("gds_ioctx reads an unaligned range spanning several pieces", "[gds_io
   auto const counters = ctx.counters();
   CHECK(counters.device_bytes == size);
   CHECK(counters.device_reads == 4);  // 3 full pieces and the remainder
+}
+
+// The other cases run kvikIO in compat mode; this one runs the backend as `backend: gds` does.
+TEST_CASE("gds_ioctx reads through cuFile where the driver is present", "[gds_ioctx]")
+{
+  kvikio::DriverProperties props;
+  try {
+    kvikio::cuFileAPI::instance().driver_open();
+    if (!props.is_gds_available()) { SKIP("cuFile does not report GDS available"); }
+  } catch (std::exception const& e) {
+    SKIP("no cuFile driver: " << e.what());
+  }
+  gds_config config;
+  config.num_threads = 2;
+  config.task_size   = k_mib;
+  if (props.get_nvfs_allow_compat_mode()) {
+    CHECK_THROWS_WITH(gds_ioctx{config},
+                      Catch::Matchers::ContainsSubstring("allow_compat_mode is true"));
+    config.require = false;
+  }
+  gds_ioctx ctx(config);
+
+  pattern_file file(3 * k_mib + 333);
+  auto const obj           = ctx.open_io_object(file.path.string());
+  std::size_t const offset = 511;
+  std::size_t const size   = 2 * k_mib + 999;
+  rmm::device_buffer dst(size, default_stream());
+  REQUIRE(read_device(ctx, *obj, offset, size, dst) == size);
+  auto const got = to_host(dst, size);
+  CHECK(std::equal(got.begin(), got.end(), file.bytes.begin() + offset));
+  CHECK(ctx.counters().device_reads == 3);
+  if (auto const cufile = ctx.cufile()) { CHECK(cufile->total_reads >= 3); }
 }
 
 TEST_CASE("gds_ioctx clamps reads at the end of the file", "[gds_ioctx]")
