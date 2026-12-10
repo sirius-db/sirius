@@ -6,6 +6,11 @@ project(simpatico_codegen LANGUAGES C CXX CUDA)
 # namespace/feature definitions. Use the same targets in every build layout.
 if(NOT TARGET cudf::cudf)
   find_package(cudf REQUIRED CONFIG)
+  if(cudf_VERSION VERSION_LESS 26.12)
+    message(
+      FATAL_ERROR
+        "Simpatico requires cuDF 26.12 or newer, found ${cudf_VERSION}")
+  endif()
 endif()
 find_package(CUDAToolkit REQUIRED)
 if(NOT TARGET nvcomp::nvcomp)
