@@ -126,9 +126,9 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_ungrouped_aggregate
   const std::vector<std::optional<cudf::size_type>>& first_row_counts)
 {
   // Sanity check.
-  if (input.size() < 2) {
+  if (input.empty()) {
     throw std::runtime_error(
-      "`input` in `merge_ungrouped_aggregate()` should at least contain two data batches");
+      "`input` in `merge_ungrouped_aggregate()` should at least contain one data batch");
   }
   if (merge_nth_index.size() != aggregates.size()) {
     throw std::runtime_error(
@@ -260,9 +260,9 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
   const std::vector<bool>& is_wide_integer_sum)
 {
   // Sanity check.
-  if (input.size() < 2) {
+  if (input.empty()) {
     throw std::runtime_error(
-      "`input` in `merge_grouped_aggregate()` should at least contain two data batches");
+      "`input` in `merge_grouped_aggregate()` should at least contain one data batch");
   }
 
   auto mr = memory_space.get_default_allocator();

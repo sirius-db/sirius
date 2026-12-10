@@ -141,6 +141,12 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
   // Sink interface
   bool is_sink() const override { return true; }
 
+  /// Whether a lone input batch is merged as well. A merge over its own local half passes a
+  /// lone batch on, because that half gave each group one row. A batch of states that another
+  /// aggregate computed, such as those of several senders of an exchange, can hold a group more
+  /// than once.
+  void set_merges_lone_batch(bool merges) noexcept { _merges_lone_batch = merges; }
+
   //! Whether this merge joins its downstream pipeline.
   [[nodiscard]] bool fuse_into_parent() const noexcept { return _fuse_into_parent; }
 
@@ -162,7 +168,8 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
   friend class sirius::planner::sirius_physical_plan_generator;
   void set_fuse_into_parent(bool fuse) noexcept { _fuse_into_parent = fuse; }
 
-  bool _fuse_into_parent = false;
+  bool _fuse_into_parent  = false;
+  bool _merges_lone_batch = false;
 };
 
 }  // namespace op

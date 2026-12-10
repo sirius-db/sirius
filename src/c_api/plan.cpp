@@ -442,8 +442,8 @@ sirius_data_type state_type(sirius_aggregate_function function, sirius_data_type
 {
   return *measure_type(function == SIRIUS_AGGREGATE_AVG ? SIRIUS_AGGREGATE_SUM : function, input);
 }
-/// The types of the columns that hold @p states, in order: one per state, and the sum and the
-/// Int64 count of an average.
+}  // namespace
+namespace sirius::c_api::plan {
 std::vector<sirius_data_type> state_column_types(const std::vector<aggregate_state>& states)
 {
   std::vector<sirius_data_type> types;
@@ -453,12 +453,6 @@ std::vector<sirius_data_type> state_column_types(const std::vector<aggregate_sta
   }
   return types;
 }
-struct node_states {
-  std::vector<aggregate_state> states;
-  size_t key_columns;
-};
-/// The states of @p node and the number of key columns before its state columns; none for a
-/// node that has no states.
 std::optional<node_states> states_of(const sirius_plan_node& node)
 {
   if (auto value = std::get_if<aggregate>(&node.value);
@@ -479,6 +473,8 @@ std::optional<node_states> states_of(const sirius_plan_node& node)
   }
   return std::nullopt;
 }
+}  // namespace sirius::c_api::plan
+namespace {
 /// The keys of a sort or a top-N over @p input.
 std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
                                    const sirius_sort_key* keys,

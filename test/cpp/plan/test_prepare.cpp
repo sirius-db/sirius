@@ -462,17 +462,6 @@ TEST_CASE("prepare() returns the node that the engine cannot run, and why", "[pl
   CHECK(refused.node == "ParquetScan");
   CHECK_THAT(refused.reason, ContainsSubstring("S3 object"));
 
-  // Under other nodes too: the first node met from the root is named.
-  Measure count[]    = {{AggregateFunction::count_star, 0, "cnt"}};
-  auto const partial = lines.aggregate(AggregatePhase::partial, key, count).value();
-  refused            = refusal_of(partial.output("result").value());
-  CHECK(refused.node == "Aggregate");
-  CHECK_THAT(refused.reason, ContainsSubstring("PARTIAL"));
-  Measure merged[] = {{AggregateFunction::count_star, 1, "cnt"}};
-  refused          = refusal_of(partial.aggregate(AggregatePhase::final, key, merged).value());
-  CHECK(refused.node == "Aggregate");
-  CHECK_THAT(refused.reason, ContainsSubstring("FINAL"));
-
   refused = refusal_of(lines.runtime_filter_sink(7, 0).value());
   CHECK(refused.node == "RuntimeFilterSink");
   refused = refusal_of(counted(lines.runtime_filter_source(7, 0, FilterWait::never).value()));
@@ -628,6 +617,155 @@ TEST_CASE("a sum goes to the node above it in the type its plan states", "[plan]
   CHECK(result->GetTypes() == duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT,
                                                                   duckdb::LogicalType::BIGINT});
   CHECK(rows_of(*result) == std::vector<std::vector<std::string>>{{"7", "3"}});
+}
+
+TEST_CASE("the states of a partial aggregate cross a port to the final aggregate",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  auto const path = data_path("lineitem");
+  auto const size = static_cast<std::uint64_t>(std::filesystem::file_size(path));
+  auto const half = size / 2;
+  auto const expected =
+    rows_of(*one.answer("SELECT l_returnflag, count(*), min(l_orderkey), max(l_orderkey), "
+                        "count(l_orderkey), sum(l_linenumber)::BIGINT FROM read_parquet('" +
+                        path + "') GROUP BY l_returnflag ORDER BY l_returnflag"));
+  REQUIRE(expected.size() > 1);
+
+  Field fields[]     = {{"l_returnflag", DataType::string, true},
+                        {"l_orderkey", DataType::int64, true},
+                        {"l_linenumber", DataType::int64, true}};
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::count_star, 0, "rows"},
+                        {AggregateFunction::min, 1, "least"},
+                        {AggregateFunction::max, 1, "most"},
+                        {AggregateFunction::count, 1, "keys"},
+                        {AggregateFunction::sum, 2, "lines"}};
+  auto const partial = [&](ScanSplit split) {
+    ScanSplit splits[] = {std::move(split)};
+    return PlanNode::scan_parquet_splits("lineitem", splits, schema_of(fields))
+      .value()
+      .aggregate(AggregatePhase::partial, keys, measures)
+      .value();
+  };
+  // A sink over a partial aggregate sends its states; the source states them, one per measure.
+  Port const port{3, PartitionScheme::hash, HashFunction::murmur3, {0}, 1, 2};
+  auto reading      = port;
+  reading.states    = {{AggregateFunction::count_star},
+                       {AggregateFunction::min, DataType::int64},
+                       {AggregateFunction::max, DataType::int64},
+                       {AggregateFunction::count, DataType::int64},
+                       {AggregateFunction::sum, DataType::int64}};
+  auto const first  = partial({path, 0, half});
+  auto const second = partial({path, half, size - half});
+  // Each measure of the final phase reads the column of its state.
+  Measure merged[]   = {{AggregateFunction::count_star, 1, "rows"},
+                        {AggregateFunction::min, 2, "least"},
+                        {AggregateFunction::max, 3, "most"},
+                        {AggregateFunction::count, 4, "keys"},
+                        {AggregateFunction::sum, 5, "lines"}};
+  SortKey in_order[] = {{0}};
+  auto const reader  = plan_of(PlanNode::exchange_source(first.schema(), reading, 0)
+                                .value()
+                                .aggregate(AggregatePhase::final, keys, merged)
+                                .value()
+                                .sort(in_order)
+                                .value());
+
+  loopback_workers ranks(3, one.gpu());
+  one.in_transaction([&] {
+    auto read_spec   = spec_of(reader, bindings_of(ranks, 2, "phases", {}));
+    auto const query = read_spec.edges->query;
+    streaming_fragment merging(*one.con.context, std::move(read_spec));
+    merging.build();
+    for (sirius::exchange::worker_t rank = 0; rank < 2; ++rank) {
+      auto spec = spec_of(plan_of((rank == 0 ? first : second).exchange_sink(port).value()),
+                          bindings_of(ranks, rank, "phases", {{3, {2}}}));
+      // The sender runs the phase its plan names: the local half alone, and no merge half.
+      spec.operators = [operators = std::move(spec.operators)](duckdb::ClientContext& context) {
+        auto body = operators(context);
+        CHECK(body->type == T::HASH_GROUP_BY);
+        REQUIRE(body->children.size() == 1);
+        CHECK(body->children[0]->type == T::GPU_SCAN);
+        return body;
+      };
+      streaming_fragment sending(*one.con.context, std::move(spec));
+      sending.build();
+      sending.run();
+    }
+    run_within_a_minute(merging, *ranks.all[2].service, query);
+    auto result = merging.take_result();
+    REQUIRE_FALSE(result->HasError());
+    CHECK(rows_of(*result) == expected);
+  });
+}
+
+TEST_CASE("a final aggregate reduces a batch that holds a group more than once",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using rows = std::vector<std::vector<std::string>>;
+  engine one;
+  // The counts that two senders made of one group, as they are when both arrive in one batch.
+  parquet_file const states(
+    one, "states", "SELECT * FROM (VALUES (7::BIGINT, 1::BIGINT), (7, 2)) AS t(k, cnt)");
+  Field key_field[]   = {{"k", DataType::int64, true}};
+  Field count_field[] = {{"cnt", DataType::int64, false}};
+  Field both_fields[] = {key_field[0], count_field[0]};
+  std::size_t key[]   = {0};
+  Measure by_key[]    = {{AggregateFunction::count_star, 1, "cnt"}};
+  Measure in_all[]    = {{AggregateFunction::count_star, 0, "cnt"}};
+  Port const sent{3};
+  Port counted_states   = sent;
+  counted_states.states = {{AggregateFunction::count_star}};
+
+  /// What rank 1 returns for @p reader over the columns @p fields of the file, sent by rank 0.
+  auto const merged = [&](std::span<const Field> fields, const PlanNode& reader, const char* id) {
+    loopback_workers ranks(2, one.gpu());
+    rows result;
+    one.in_transaction([&] {
+      auto read_spec   = spec_of(plan_of(reader), bindings_of(ranks, 1, id, {}));
+      auto const query = read_spec.edges->query;
+      streaming_fragment reading(*one.con.context, std::move(read_spec));
+      reading.build();
+      streaming_fragment sending(
+        *one.con.context,
+        spec_of(plan_of(PlanNode::scan_parquet(states.path, schema_of(fields))
+                          .value()
+                          .exchange_sink(sent)
+                          .value()),
+                bindings_of(ranks, 0, id, {{3, {1}}})));
+      sending.build();
+      sending.run();
+      run_within_a_minute(reading, *ranks.all[1].service, query);
+      auto returned = reading.take_result();
+      REQUIRE_FALSE(returned->HasError());
+      result = rows_of(*returned);
+    });
+    return result;
+  };
+
+  // By key: one row per group.
+  CHECK(merged(both_fields,
+               PlanNode::exchange_source(schema_of(both_fields), counted_states, 0)
+                 .value()
+                 .aggregate(AggregatePhase::final, key, by_key)
+                 .value(),
+               "by key") == rows{{"7", "3"}});
+  // Without keys: one row.
+  CHECK(merged(count_field,
+               PlanNode::exchange_source(schema_of(count_field), counted_states, 0)
+                 .value()
+                 .aggregate(AggregatePhase::final, {}, in_all)
+                 .value(),
+               "in all") == rows{{"3"}});
+  // With keys and no measure the final phase gives the distinct rows of any input.
+  CHECK(rows_of(*result_of(one,
+                           plan_of(PlanNode::scan_parquet(states.path, schema_of(key_field))
+                                     .value()
+                                     .aggregate(AggregatePhase::final, key, {})
+                                     .value()))) == rows{{"7"}});
 }
 
 TEST_CASE("a prepared plan sends through its port to the prepared plan that reads the edge",

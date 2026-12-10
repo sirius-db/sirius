@@ -77,8 +77,15 @@ class sirius_physical_ungrouped_aggregate_merge : public sirius_physical_operato
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
+  /// Whether a lone input batch is merged as well. A merge over its own local half passes a
+  /// lone batch on, because that half gave it one row. A batch of states that another aggregate
+  /// computed, such as those of several senders of an exchange, can hold more than one row.
+  void set_merges_lone_batch(bool merges) noexcept { _merges_lone_batch = merges; }
+
  private:
   [[nodiscard]] std::size_t empty_input_size_estimate() const;
+
+  bool _merges_lone_batch = false;
 
   std::atomic<bool> _task_claimed{false};
   std::atomic<bool> _input_handed_out{false};

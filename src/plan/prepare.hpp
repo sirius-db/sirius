@@ -83,11 +83,13 @@ struct prepared {
 ///   No file is opened before the fragment runs.
 /// - A filter becomes a FILTER and a project node a PROJECTION, each over the engine's own
 ///   expression tree.
-/// - A SINGLE aggregate becomes a HASH_GROUP_BY under a PARTITION on its keys and a
-///   MERGE_GROUP_BY, as the planner wraps a GROUP BY. Without keys the two halves are an
-///   UNGROUPED_AGGREGATE and a MERGE_AGGREGATE. With keys and no measure it gives the distinct
-///   keys. The engine adds Int64 values up in 128 bits, so an aggregate with the sum of an Int64
-///   column is under a PROJECTION that casts that sum to the Int64 the plan states.
+/// - A PARTIAL aggregate becomes a HASH_GROUP_BY, whose output is the states. A FINAL aggregate
+///   becomes a PARTITION on its keys under a MERGE_GROUP_BY of the states it reads, which gives
+///   one row per group whatever batches the states arrive in. A SINGLE aggregate is both, as the
+///   planner wraps a GROUP BY. Without keys the two halves are an UNGROUPED_AGGREGATE and a
+///   MERGE_AGGREGATE. With keys and no measure they give the distinct keys. The engine adds
+///   Int64 values up in 128 bits, so a SINGLE or FINAL aggregate with the sum of an Int64 column
+///   is under a PROJECTION that casts that sum to the Int64 the plan states.
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it, and a top-N
 ///   a TOP_N under a MERGE_TOP_N.
 /// - A hash join whose build side is RIGHT becomes a HASH_JOIN whose left input probes and whose
@@ -111,7 +113,7 @@ struct prepared {
 /// id names the same streams. It is `spec.edges->query` of a fragment that has ports.
 ///
 /// @return The fragment's spec, or the first node of @p plans that the engine cannot run:
-///         a scan of an S3 object, a PARTIAL or FINAL aggregate, a runtime filter node, a join
+///         a scan of an S3 object, a runtime filter node, a join
 ///         whose build side is AUTO or LEFT, an edge id that does not fit a stream id, a sink
 ///         that sends two partitions to one rank, two exchange sources that read one edge, a
 ///         source with more senders than the exchange has ranks, and chains that no edge joins
