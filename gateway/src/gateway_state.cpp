@@ -1339,6 +1339,38 @@ void gateway_state::make_ready(ClientContext& context, bool replay)
   }
 }
 
+verdict gateway_state::await_closed_result()
+{
+  if (workers_.empty() || !workers_[0].channel) { return {}; }
+  // On a thread of its own: the check takes the connection's lock, and a close holds that lock
+  // while it waits for a worker that does not answer.
+  auto const until  = steady_clock::now() + 5s;
+  auto const closed = answer_by(until, [until, channel = workers_[0].channel] {
+    call_answer left;
+    for (;;) {
+      try {
+        channel->context->VerifyNoOpenResult();
+        return left;
+      } catch (duckdb::ResourceInUseException&) {
+      }
+      if (steady_clock::now() > until) {
+        left.error = "open";
+        return left;
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+  });
+  if (closed && closed->error.empty()) { return {}; }
+  std::lock_guard lock{state_mutex_};
+  fail_locked(
+    "worker 0 still holds the result of the statement before, so the gateway restarts "
+    "the workers before the next statement");
+  // As after a cancel that a worker ignores: a spawned worker that does not let go of a result
+  // would hold up the restart as well.
+  if (!workers_.empty() && workers_[0].pid > 0) { kill(workers_[0].pid, SIGKILL); }
+  return {failure::worker_lost, duckdb::ErrorData(duckdb::ExceptionType::IO, reason_)};
+}
+
 verdict gateway_state::share_plan(query& q, chunk_sink& watch)
 {
   auto const restarts = ", so the gateway restarts the workers before the next statement";
@@ -1598,6 +1630,7 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   run_outcome ran;
   {
     on_workers shown{*this, q};
+    if (auto stopped = await_closed_result(); stopped.error) { return stopped; }
     if (shares) {
       if (auto stopped = share_plan(q, out); stopped.error) { return stopped; }
     }

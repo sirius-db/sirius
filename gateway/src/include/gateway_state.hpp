@@ -408,6 +408,11 @@ class gateway_state {
   /// @param watch The client's sink: closed, it cancels the describe.
   /// @return The error, if the describe was cancelled or left the workers unfit: the run ends.
   verdict share_plan(query& q, chunk_sink& watch);
+  /// Before any call of a statement: the result that the statement before passed on is closed on
+  /// a thread of its own, and DuckDB refuses a statement on a connection whose result is open.
+  /// Waits for worker 0's connection to have none.
+  /// @return The error, if the result is still open after 5 s: the workers are then failed.
+  verdict await_closed_result();
   /// Hands @p q to the dispatcher, and fails the cluster if the run left the workers unfit.
   run_outcome dispatch(query& q, chunk_sink& out);
   /// What the workers' outcomes amount to; `why` is none if every worker succeeded. Fails the

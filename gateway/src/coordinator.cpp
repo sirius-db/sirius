@@ -80,8 +80,11 @@ class coordinator::record {
     constexpr std::size_t kept = 32;
     std::lock_guard lock{owner_.mutex_};
     owner_.live_.erase(arrival_);
-    owner_.ended_.push_front(row());
-    if (owner_.ended_.size() > kept) { owner_.ended_.pop_back(); }
+    try {
+      owner_.ended_.push_front(row());
+      if (owner_.ended_.size() > kept) { owner_.ended_.pop_back(); }
+    } catch (std::exception&) {  // no memory for the history: the statement has ended all the same
+    }
   }
 
   /// Whether a statement that arrived before this one, and has not ended, may change what this
@@ -388,8 +391,9 @@ class coordinator::accepted final : public statement, private chunk_sink {
       // A result that was not read to its end is closed, which asks worker 0 to cancel it.
       if (why != failure::none) { unread = std::move(rows_); }
       rows_.reset();
-      shown_.end(why);
+      // The turn first: nothing after it may keep the next statement waiting.
       held = std::move(turn_);
+      shown_.end(why);
     }
     // The close starts before the turn passes on: the next statement must not find worker 0's
     // result still open.
