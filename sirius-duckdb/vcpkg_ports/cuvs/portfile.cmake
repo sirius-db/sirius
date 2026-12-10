@@ -4,17 +4,15 @@ vcpkg_from_github(
   OUT_SOURCE_PATH
   SOURCE_PATH
   REPO
-  rapidsai/cuvs
+  NVIDIA/cuvs
   REF
   v${VERSION}
   SHA512
-  73c98310f8f2723545eba183ef4e40f531e60f62976c0306a281a8dd4da9927262982f687ec5d2ead1bf61eb224b16a991499c32474667b4785d6b2e87f2a124
+  160c3f375f4a47b42cc00f7277761d0c272e67c7fc4a7587be5a7b69f09e67035929990ab8a24c768529a9294518ea79528f1f8744061caf7853f236385a9731
   PATCHES
   # NVCC 13.2 miscompiles kernel pointers with std::optional parameters.
   fix-pq-kernel-optional.patch
   static-cuda-math.patch
-  disable-openmp.patch
-  fix-host-refine-template-arguments.patch
   exclude-sources.patch
   # Unfiltered brute-force search no longer links cuSPARSE.
   split-filtered-brute-force.patch
@@ -27,9 +25,9 @@ vcpkg_from_github(
   REPO
   rapidsai/rapids-cmake
   REF
-  v26.10.00
+  v26.12.00
   SHA512
-  c5c2be8672faae3990713a990b8e0d4e1082307c9dfd5857805bd543243daf0ec2c1fe41bbdb1736d5ea4e4e9fa261de44b2e8b885d812ce822814251d9f65d2
+  b06a47011fd146e265f692671f91719befea8f7841dd1b2be6cb24bc16cf9cd32ca84a8fa32132fd9f646c435ab183e1b6d71ce07240b5a1b562cbe71a3500d2
   HEAD_REF
   main)
 
@@ -54,11 +52,11 @@ vcpkg_from_github(
   OUT_SOURCE_PATH
   RAFT_PATH
   REPO
-  rapidsai/raft
+  NVIDIA/raft
   REF
-  v26.10.00
+  v26.12.00
   SHA512
-  337e03c28fe351bb6108cf0409b661781db6db44b40b957f86e50cdc92b2dd33ed92379ed4d3e1789bc7230b2c7112623312b90d5fdd18562fc06f279384a106
+  f83d4a19779f5993b6e1baa52fa472466048e098f89c07b18ecc1b51852789457ae904dfe051411f8ecd7463459f9e07e3e492bb88ef7ccf3d576b447a308875
   PATCHES
   "${CMAKE_CURRENT_LIST_DIR}/../raft/static-cuda-math.patch"
   HEAD_REF
@@ -87,19 +85,11 @@ vcpkg_from_github(
   REPO
   NVIDIA/cuCollections
   REF
-  8ed532dc0ba3ba664d1d41027269908ddcde04c8
+  9f69f1f17c1c45a2dc4038c29a26dc42dee9847f
   SHA512
-  dade9af000bb490b053288312ab60e24ac1e1ba07bd4bfdde84beca98d19e20538d5b3dde285bc5feb7c8d208791aff018b8428d2b3e493721c352b6b83f127b
+  9c9e86fadc918f624f117d04f290e477358d75b6dafb4ed2feb3821d46c23c2c81332c363862600b2f22f338c8092c66797bde901b2959e32220ed950442104d
   HEAD_REF
   dev)
-
-# cuco's bootstrap otherwise downloads RAPIDS.cmake from a moving branch.
-vcpkg_replace_string("${CUCO_PATH}/CMakeLists.txt" "file(DOWNLOAD"
-                     "file(COPY_FILE")
-vcpkg_replace_string(
-  "${CUCO_PATH}/CMakeLists.txt"
-  "https://raw.githubusercontent.com/rapidsai/rapids-cmake/\${rapids-cmake-branch}/RAPIDS.cmake"
-  "\"${RAPIDS_CMAKE_PATH}/RAPIDS.cmake\"")
 
 # Patch rapids_logger to use vcpkg's spdlog::spdlog target instead of spdlog
 vcpkg_replace_string(
@@ -117,8 +107,8 @@ vcpkg_replace_string("${SOURCE_PATH}/cpp/cmake/modules/ConfigureCUDA.cmake"
 # optional cuTile generation so distribution builds need no cuda.tile package.
 vcpkg_replace_string(
   "${SOURCE_PATH}/cpp/cmake/modules/generate_cutile_kernels.cmake"
-  "  find_package(CUDAToolkit REQUIRED)"
-  "  if(CUVS_DISABLE_CUTILE)\n    message(STATUS \"cuTile kernels disabled for the Sirius vcpkg port\")\n    set(_CUTILE_SETUP_OK FALSE PARENT_SCOPE)\n    return()\n  endif()\n\n  find_package(CUDAToolkit REQUIRED)"
+  "  set_property(GLOBAL PROPERTY CUVS_CUTILE_ENABLED 0)\n"
+  "  set_property(GLOBAL PROPERTY CUVS_CUTILE_ENABLED 0)\n  if(CUVS_DISABLE_CUTILE)\n    message(STATUS \"cuTile kernels disabled for the Sirius vcpkg port\")\n    return()\n  endif()\n"
 )
 
 # Sirius only uses brute-force and IVF-Flat search (src/cuda/vss/). Skip the
@@ -127,16 +117,30 @@ set(CUVS_EXCLUDED_SOURCES
     "^src/cluster/(agglomerative|gmm_|single_linkage|spectral)"
     "^src/core/(bloom_filter|roaring)"
     "^src/distance/(kde|sparse_distance)"
-    "^src/neighbors/(all_neighbors|ball_cover|brute_force_serialize|cagra|composite/|detail/cagra/|dynamic_batching|epsilon_neighborhood|iface/|ivf_pq|ivf_rabitq|ivf_sq|nn_descent|refine/|roaring_bitmap_filter|scann/|sparse_brute_force|tiered_index|vamana)"
+    "^src/neighbors/(all_neighbors|ball_cover|brute_force_serialize|cagra|composite/|detail/cagra/|dynamic_batching|epsilon_neighborhood|iface/|ivf_binary|ivf_pq|ivf_rabitq|ivf_sq|nn_descent|refine/|roaring_bitmap_filter|scann/|sparse_brute_force|tiered_index|vamana)"
     "^src/(preprocessing|stats)/"
     "^generated_kernels/(cagra|ivf_pq|ivf_rabitq|ivf_sq)/")
 list(JOIN CUVS_EXCLUDED_SOURCES "|" CUVS_EXCLUDE_SOURCES_REGEX)
 
+# The opt-in CAGRA top-1 backend needs the excluded CAGRA search sources, and
+# cuVS never selects it on its own.
+vcpkg_replace_string(
+  "${SOURCE_PATH}/cpp/src/distance/fused_distance_nn-inl.cuh"
+  [[      detail::top_1_nn_cagra<DataT, IdxT>(
+        handle, output, x, m, workspace, sqrt, *plan.tuning.cagra.index);
+      return;]]
+  [[      RAFT_FAIL("The CAGRA top-1 backend is not built");]])
+
 # cuVS consumes RTCX, which is installed by the cuDF port and declared as a
-# direct manifest dependency below. Static link forces BUILD_TESTS/
-# BUILD_C_LIBRARY/BUILD_CAGRA_HNSWLIB OFF (so no gtest/hnswlib source is
-# needed). BUILD_MG_ALGOS OFF drops the multi-GPU/NCCL path. Sirius uses GPU
-# brute-force and IVF-Flat; disable CPU OpenMP support.
+# direct manifest dependency below. cuVS pins RTCX 0.1 and cuDF 0.2, whose
+# version file only accepts requests for 0.2.
+vcpkg_replace_string(
+  "${SOURCE_PATH}/cpp/cmake/thirdparty/get_rtcx.cmake"
+  [[set(RTCX_MIN_VERSION_cuvs "0.1")]] [[set(RTCX_MIN_VERSION_cuvs "0.2")]])
+
+# Static link forces BUILD_TESTS/BUILD_C_LIBRARY/BUILD_CAGRA_HNSWLIB OFF (so no
+# gtest/hnswlib source is needed). BUILD_MG_ALGOS OFF drops the multi-GPU/NCCL
+# path. Sirius uses GPU brute-force and IVF-Flat; disable CPU OpenMP support.
 vcpkg_cmake_configure(
   SOURCE_PATH
   "${SOURCE_PATH}/cpp"

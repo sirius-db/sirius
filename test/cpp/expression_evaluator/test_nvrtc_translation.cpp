@@ -27,8 +27,6 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <catch.hpp>
 #include <expression/ast/node.hpp>
 #include <expression/function_id.hpp>
