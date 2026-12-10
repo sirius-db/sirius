@@ -347,7 +347,11 @@ key_range_sources parquet_key_range_sources(scan_manager::sirius_scan_manager& s
             return files;
           },
           .footer =
-            [&scan_manager](std::string const& file) { return scan_manager.parquet_footer(file); }};
+            [&scan_manager](std::string const& file) { return scan_manager.parquet_footer(file); },
+          .pinned =
+            [&scan_manager](std::span<std::string const> files) {
+              return scan_manager.find_pinned_entry_for_parquet_files(files) != nullptr;
+            }};
 }
 
 std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
@@ -447,7 +451,17 @@ std::size_t plan_scan_key_orders(op::sirius_physical_operator& root,
   };
   std::vector<candidate> candidates;
   std::map<std::size_t, std::int64_t> class_rows;
+  // A pinned scan's batches carry the pin's ordering, so reading its files' statistics, a cost of
+  // every query, would buy nothing.
+  std::map<op::sirius_physical_table_scan const*, bool> pinned_scans;
+  auto const pinned = [&](op::sirius_physical_table_scan& scan) {
+    if (!sources.pinned) { return false; }
+    auto [it, fresh] = pinned_scans.try_emplace(&scan, false);
+    if (fresh) { it->second = sources.pinned(sources.files(scan)); }
+    return it->second;
+  };
   for (std::size_t i = 0; i < keys.columns.size(); ++i) {
+    if (pinned(*keys.columns[i].scan)) { continue; }
     auto m = describe(keys.columns[i], sources);
     if (!m) { continue; }
     auto const c  = keys.find(i);

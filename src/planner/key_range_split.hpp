@@ -110,6 +110,9 @@ struct key_range_sources {
   /// A scan's files in the order its lowering lists them; empty for a scan that is not split.
   std::function<std::vector<std::string>(op::sirius_physical_table_scan&)> files;
   std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::string const&)> footer;
+  /// Whether a pinned table serves these files; its scan's batches carry the pin's ordering. Null
+  /// when nothing is pinned.
+  std::function<bool(std::span<std::string const>)> pinned;
 };
 
 /// The local files of a `read_parquet` or `parquet_scan`, and their footers from @p scan_manager.

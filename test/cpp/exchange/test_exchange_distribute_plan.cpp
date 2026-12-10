@@ -783,13 +783,15 @@ void collect_key_orders(sirius_physical_operator& node, key_order_list& out)
 /// Each scan's key order in @p sql's plan, as worker @p worker of @p world plans it.
 key_order_list key_orders_of(fixture& f,
                              std::string const& sql,
-                             worker_t worker = 0,
-                             worker_t world  = 1)
+                             worker_t worker                                          = 0,
+                             worker_t world                                           = 1,
+                             std::function<bool(std::span<std::string const>)> pinned = {})
 {
   key_order_list out;
   auto ctx = f.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   f.lowered(sql, [&](sirius_physical_operator& root) {
-    auto const sources = sirius::planner::parquet_key_range_sources(ctx->get_scan_manager());
+    auto sources = sirius::planner::parquet_key_range_sources(ctx->get_scan_manager());
+    if (pinned) { sources.pinned = std::move(pinned); }
     sirius::planner::plan_key_range_splits(root, worker, world, sources);
     sirius::planner::plan_scan_key_orders(root, sources);
     collect_key_orders(root, out);
@@ -899,6 +901,17 @@ TEST_CASE("Parquet scans are checked for order on clustered join and group keys"
     REQUIRE(orders.front());
     CHECK(orders.front()->min == 1);
     CHECK(orders.front()->max == 199'999);
+  }
+
+  SECTION("not a pinned table, whose batches carry the pin's ordering")
+  {
+    auto const pinned_kt = [](std::span<std::string const> files) {
+      return files.size() == 1 && files.front().ends_with("/kt.parquet");
+    };
+    auto const orders =
+      key_orders_of(f, "SELECT a.v, b.v FROM ka a JOIN kt b ON a.k = b.k", 0, 1, pinned_kt);
+    REQUIRE(orders.size() == 2);
+    CHECK(std::ranges::count_if(orders, [](auto const& o) { return o != nullptr; }) == 1);
   }
 
   SECTION("a scan of several files, which ranks them by key rather than by name")
