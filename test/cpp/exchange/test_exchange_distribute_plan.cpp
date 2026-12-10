@@ -477,6 +477,48 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   CHECK(distributed->children.size() == 1);
 }
 
+TEST_CASE("distribute_plan hands what a grouped aggregate still holds to the exchange sink",
+          "[exchange][planner]")
+{
+  fixture f;
+  /// State no task ever claims: the operator that drains it always has a task ready.
+  struct held_state final : sirius::op::pending_state_source {
+    [[nodiscard]] bool has_unclaimed() const noexcept override { return true; }
+    [[nodiscard]] totals unclaimed_totals() const override { return {}; }
+    [[nodiscard]] std::unique_ptr<sirius::op::operator_data> claim() override { return nullptr; }
+    [[nodiscard]] std::vector<std::shared_ptr<cucascade::data_batch>> emit(
+      const sirius::op::operator_data&,
+      ::cuda::stream_ref,
+      const sirius::telemetry::batch_telemetry_info&) override
+    {
+      return {};
+    }
+  };
+  auto const partition_of = [](plan& p) -> sirius::op::sirius_physical_partition& {
+    auto* merge = find(*p, T::MERGE_GROUP_BY);
+    REQUIRE(merge);
+    return merge->children.at(0)->Cast<sirius::op::sirius_physical_partition>();
+  };
+  ranks c(2, f.gpu());
+  auto plans = plan_on_every_rank(f, "SELECT v, count(*) FROM big GROUP BY v", 2);
+  // As the plan generator binds a table aggregation's state under agg_table_enabled.
+  for (auto& p : plans) {
+    partition_of(p).set_pending_state_source(std::make_shared<held_state>());
+  }
+  REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+  for (auto& p : plans) {
+    auto& partition = partition_of(p);
+    CHECK(partition.take_pending_state_source() == nullptr);
+    REQUIRE(sink_below(partition));
+    auto& sink =
+      partition.children.at(0)->children.at(0)->Cast<sirius::op::sirius_physical_exchange_sink>();
+    // No pipeline is built, so the sink has no port: only held state gives it a task.
+    auto const hint = sink.get_next_task_hint();
+    REQUIRE(hint.has_value());
+    CHECK(hint->hint == sirius::op::TaskCreationHint::READY);
+  }
+}
+
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
