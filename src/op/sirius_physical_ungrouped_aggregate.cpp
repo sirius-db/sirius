@@ -780,7 +780,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
 
   auto layout = build_aggregate_layout(aggregates);
   std::shared_ptr<cucascade::data_batch> merged_batch;
-  if (input_batches.size() == 1) {
+  if (input_batches.size() == 1 && !_merges_lone_batch) {
     merged_batch = input.get_data_batches()[0];  // forward the owned input batch (idle at park)
   } else {
     std::vector<std::optional<cudf::size_type>> first_row_counts(layout.local_types.size());

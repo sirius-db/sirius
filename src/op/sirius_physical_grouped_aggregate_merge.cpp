@@ -268,15 +268,18 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     });
   };
 
+  // A lone batch of this merge's own local half holds each group once and needs no merge.
+  bool const merges = input_batches.size() > 1 || _merges_lone_batch;
+
   // Fast path: single batch with no post-processing needed
-  if (input_batches.size() == 1 && partials_are_output() &&
+  if (!merges && partials_are_output() &&
       !has_int64_hugeint(get_cudf_table_view(input_batches[0]))) {
     return std::make_unique<pipelineable_operator_data>(input.get_data_batches());
   }
 
-  // Merge multiple batches, or use single batch directly if only one
+  // Merge the batches, or use a lone batch directly where it needs no merge
   std::shared_ptr<::cucascade::data_batch> merged;
-  if (input_batches.size() == 1) {
+  if (!merges) {
     const auto clone_batch_id = sirius::get_next_batch_id();
     merged                    = input_batches[0].clone(
       clone_batch_id,

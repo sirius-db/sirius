@@ -120,6 +120,8 @@ class exchange_service {
   /// skipped (a gateway numbers each statement, and not every one runs here), so they never hold
   /// the retired watermark back. Cost does not grow with the range's length.
   void forget_range(distributed_query_id first, distributed_query_id last);
+  /// Whether this worker has retired @p query.
+  [[nodiscard]] bool has_retired(distributed_query_id query);
 
  private:
   struct held {

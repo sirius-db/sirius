@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -199,6 +200,18 @@ struct runtime_filter_source {
   sirius_filter_wait wait;
 };
 inline constexpr size_t max_depth = 256;
+/// The states of a node, in the order of their columns, and the number of key columns before
+/// its state columns.
+struct node_states {
+  std::vector<aggregate_state> states;
+  size_t key_columns;
+};
+/// The states of @p node and the number of key columns before its state columns; none for a
+/// node that has no states.
+std::optional<node_states> states_of(const sirius_plan_node& node);
+/// The types of the columns that hold @p states, in order: one per state, and the sum and the
+/// Int64 count of an average.
+std::vector<sirius_data_type> state_column_types(const std::vector<aggregate_state>& states);
 }  // namespace sirius::c_api::plan
 
 struct sirius_schema {

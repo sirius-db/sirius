@@ -520,7 +520,7 @@ TEST_CASE("Ungrouped merge aggregate with invalid input", "[operator][merge_ungr
   std::vector<cudf::data_type> column_types       = {cudf::data_type{cudf::type_id::INT32}};
   std::vector<cudf::aggregation::Kind> aggregates = {cudf::aggregation::Kind::SUM};
 
-  // Invalid input: less than two input batches
+  // A lone batch is merged as several are.
   auto input = create_batches_with_local_ungrouped_agg_result(
     num_batches, num_base_input_rows, column_types, aggregates, *mem_space);
   std::vector<std::optional<cudf::size_type>> merge_nth_index(aggregates.size(), std::nullopt);
@@ -529,10 +529,16 @@ TEST_CASE("Ungrouped merge aggregate with invalid input", "[operator][merge_ungr
     for (auto& b : input.batches) {
       ro.push_back(b->to_read_only());
     }
-    REQUIRE_THROWS_AS(gpu_merge_impl::merge_ungrouped_aggregate(
-                        ro, aggregates, merge_nth_index, cudf::get_default_stream(), *mem_space),
-                      std::runtime_error);
+    auto const output = gpu_merge_impl::merge_ungrouped_aggregate(
+      ro, aggregates, merge_nth_index, cudf::get_default_stream(), *mem_space);
+    ro.clear();
+    validate_ungrouped_aggregate(input.batches, *output, aggregates);
   }
+
+  // Invalid input: no input batch
+  REQUIRE_THROWS_AS(gpu_merge_impl::merge_ungrouped_aggregate(
+                      {}, aggregates, merge_nth_index, cudf::get_default_stream(), *mem_space),
+                    std::runtime_error);
 
   // Invalid input: mismatch between num columns and num aggregations
   num_batches         = 10;
@@ -807,7 +813,7 @@ TEST_CASE("Grouped merge aggregate with invalid input", "[operator][merge_groupe
   std::vector<cudf::aggregation::Kind> aggregates = {cudf::aggregation::Kind::MIN};
   std::vector<int> aggregate_idx                  = {1};
 
-  // Invalid input: less than two input batches
+  // A lone batch is merged as several are.
   auto input = create_batches_with_local_grouped_agg_result(num_batches,
                                                             num_base_input_rows,
                                                             column_types,
@@ -820,11 +826,17 @@ TEST_CASE("Grouped merge aggregate with invalid input", "[operator][merge_groupe
     for (auto& b : input.batches) {
       ro.push_back(b->to_read_only());
     }
-    REQUIRE_THROWS_AS(
-      gpu_merge_impl::merge_grouped_aggregate(
-        ro, group_idx.size(), aggregates, 0, {}, cudf::get_default_stream(), *mem_space),
-      std::runtime_error);
+    auto const output = gpu_merge_impl::merge_grouped_aggregate(
+      ro, group_idx.size(), aggregates, 0, {}, cudf::get_default_stream(), *mem_space);
+    ro.clear();
+    validate_grouped_aggregate(input.batches, *output, group_idx.size(), aggregates);
   }
+
+  // Invalid input: no input batch
+  REQUIRE_THROWS_AS(
+    gpu_merge_impl::merge_grouped_aggregate(
+      {}, group_idx.size(), aggregates, 0, {}, cudf::get_default_stream(), *mem_space),
+    std::runtime_error);
 
   // Invalid input: mismatch between num columns, num_groups, and num aggregations
   num_batches         = 10;

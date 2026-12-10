@@ -758,12 +758,14 @@ Merges grouped aggregate results from multiple partitions. Drains one partition 
 
 **Row floor on the partition count.** The merge concatenates its partition's input, and a cuDF column holds fewer than 2^31 rows. Its `get_partition_strategy` raises the byte-based count to at least `ceil(rows / 2^30)` partitions (saturating at `INT_MAX`), using the row count that PARTITION reports next to the byte total (`partition_sizing_input::total_rows`, measured from batch metadata or projected at the received row width). This targets at most 2^30 rows per partition on average; hash skew and row-count estimation can still leave an individual partition over cuDF's limit. The floor is a sizing safeguard for configurations with large `hash_partition_bytes` targets. Before it existed, a 122 GB, 3.4 billion-row merge input at a 1 TiB target failed with "Total number of concatenated rows exceeds the column size limit".
 
+**A lone batch.** A task whose partition holds one batch passes it on without a merge where the partial layout is the output: the merge's own local half gave each group one row. A merge that reads the states of another aggregate, as the `FINAL` phase of a [prepared plan](streaming-fragments.md#prepared-plans) does, sets `set_merges_lone_batch(true)` and merges a lone batch as well, since one batch can then hold a group more than once.
+
 **Sorted merge.** With a single fixed-width, non-floating-point group key, the merge orders its input partials by their first key before concatenating and verifies the result with `keys_ascending()`; when it is sorted, the merge uses cuDF's sorted-keys group-by. Otherwise it keeps the hash merge.
 
 ### `sirius_physical_ungrouped_aggregate_merge` — `MERGE_AGGREGATE`
 **File:** `src/op/sirius_physical_ungrouped_aggregate_merge.hpp`
 
-Merges ungrouped aggregate results from multiple partitions.
+Merges ungrouped aggregate results from multiple partitions. A lone batch is passed on as it is, because the local half gave it one row; with `set_merges_lone_batch(true)` it is reduced like several, for a merge that reads the states of another aggregate.
 
 An empty input may contain zero batches or a batch with zero rows. After its producer finishes, the merge schedules exactly one task even if no partial aggregates arrived. With no batches, `input_free_operator_data` captures the task reservation's GPU space and the merge constructs one final row: COUNT variants return zero, and the other supported aggregates return typed NULLs. Normal input still merges all partials in one task. Pending finalization keeps the source non-exhausted until its task descriptor is handed out; ordinary task counters then keep execution and retries in flight. Grouped aggregates do not synthesize a group for empty input.
 
