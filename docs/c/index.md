@@ -199,6 +199,14 @@ construction accepts: object-store prefix matching currently cannot serve a key 
 `sirius_plan_describe()` shows `s3://<redacted>` only for a location accepted as S3; it does
 not print that location's bucket or key.
 
+Beyond the filtered file scan, a plan can hold String fields, Float64, Date32 and Int32 fields, typed
+literals, a NULL of a stated type (sirius_expression_literal_null()),
+AND and OR (sirius_expression_logical()), arithmetic (sirius_expression_arithmetic(), with
+division for Float64 only), a LIKE pattern match (sirius_expression_like()), an IS NOT NULL
+test (sirius_expression_is_not_null()), an IS NULL test (sirius_expression_is_null()), the
+opposite of a Boolean (sirius_expression_not(), which over a LIKE is a NOT LIKE), the year of a Date32 as an Int64
+(sirius_expression_year()), an Int32 or an Int64 as a Float64 (sirius_expression_cast()), the characters of a String from a start for a length (sirius_expression_substring()) and a CASE between two expressions (sirius_expression_case()).
+
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported
 construction operations return SIRIUS_INVALID_ARGUMENT. Plans do not yet have a

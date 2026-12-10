@@ -6,14 +6,21 @@
 #include <absl/strings/ascii.h>
 #include <absl/strings/escaping.h>
 #include <absl/strings/match.h>
+#include <absl/strings/str_cat.h>
 #include <utf8proc.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace sirius::c_api::plan;
@@ -76,6 +83,23 @@ bool is_valid_utf8(std::string_view text)
   return true;
 }
 std::string quoted(std::string_view value) { return "\"" + absl::CHexEscape(value) + "\""; }
+/// @p days since 1970-01-01 as `YYYY-MM-DD`, in the proleptic Gregorian calendar.
+std::string date_text(int32_t days)
+{
+  // <chrono> would bring std::quoted into the overload set of quoted() above.
+  int64_t const z      = int64_t{days} + 719468;
+  int64_t const era    = (z >= 0 ? z : z - 146096) / 146097;
+  auto const doe       = static_cast<unsigned>(z - era * 146097);
+  unsigned const yoe   = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  unsigned const doy   = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned const mp    = (5 * doy + 2) / 153;
+  unsigned const day   = doy - (153 * mp + 2) / 5 + 1;
+  unsigned const month = mp < 10 ? mp + 3 : mp - 9;
+  auto const year      = static_cast<int64_t>(yoe) + era * 400 + (month <= 2 ? 1 : 0);
+  char text[32];
+  std::snprintf(text, sizeof text, "%04lld-%02u-%02u", static_cast<long long>(year), month, day);
+  return text;
+}
 // Print shared expression nodes once; expanding a shared DAG can grow exponentially.
 std::string expression_text(const sirius_expression& expression,
                             std::unordered_map<const sirius_expression*, size_t>& ids,
@@ -87,10 +111,50 @@ std::string expression_text(const sirius_expression& expression,
   std::string value;
   if (auto literal = std::get_if<int64_t>(&expression.value)) {
     value = std::to_string(*literal);
+  } else if (auto literal = std::get_if<int32_t>(&expression.value)) {
+    value = std::to_string(*literal);
   } else if (auto literal = std::get_if<bool>(&expression.value)) {
     value = *literal ? "true" : "false";
   } else if (auto reference = std::get_if<column>(&expression.value)) {
     value = "$" + std::to_string(reference->index);
+  } else if (auto literal = std::get_if<double>(&expression.value)) {
+    value = absl::StrCat(*literal);
+  } else if (auto literal = std::get_if<date>(&expression.value)) {
+    value = "date32 '" + date_text(literal->days) + "'";
+  } else if (auto literal = std::get_if<std::string>(&expression.value)) {
+    value = quoted(*literal);
+  } else if (std::holds_alternative<null_literal>(expression.value)) {
+    value = "NULL";
+  } else if (auto both = std::get_if<logical>(&expression.value)) {
+    auto left  = expression_text(*both->left, ids, definitions);
+    auto right = expression_text(*both->right, ids, definitions);
+    value      = left + (both->operation == SIRIUS_LOGICAL_AND ? " AND " : " OR ") + right;
+  } else if (auto chosen = std::get_if<choice>(&expression.value)) {
+    auto condition = expression_text(*chosen->condition, ids, definitions);
+    auto then      = expression_text(*chosen->then, ids, definitions);
+    auto otherwise = expression_text(*chosen->otherwise, ids, definitions);
+    value          = "CASE WHEN " + condition + " THEN " + then + " ELSE " + otherwise + " END";
+  } else if (auto operation = std::get_if<arithmetic>(&expression.value)) {
+    constexpr std::array symbols{"+", "-", "*", "/"};
+    auto left  = expression_text(*operation->left, ids, definitions);
+    auto right = expression_text(*operation->right, ids, definitions);
+    value      = left + " " + symbols[operation->operation] + " " + right;
+  } else if (auto matched = std::get_if<like>(&expression.value)) {
+    value =
+      expression_text(*matched->input, ids, definitions) + " LIKE " + quoted(matched->pattern);
+  } else if (auto tested = std::get_if<is_not_null>(&expression.value)) {
+    value = expression_text(*tested->input, ids, definitions) + " IS NOT NULL";
+  } else if (auto tested = std::get_if<is_null>(&expression.value)) {
+    value = expression_text(*tested->input, ids, definitions) + " IS NULL";
+  } else if (auto negated = std::get_if<negation>(&expression.value)) {
+    value = "NOT " + expression_text(*negated->input, ids, definitions);
+  } else if (auto extracted = std::get_if<year>(&expression.value)) {
+    value = "year(" + expression_text(*extracted->input, ids, definitions) + ")";
+  } else if (auto converted = std::get_if<cast>(&expression.value)) {
+    value = "CAST(" + expression_text(*converted->input, ids, definitions) + " AS Float64)";
+  } else if (auto sliced = std::get_if<substring>(&expression.value)) {
+    value = "substring(" + expression_text(*sliced->input, ids, definitions) + ", " +
+            std::to_string(sliced->start) + ", " + std::to_string(sliced->length) + ")";
   } else {
     const auto& comparison = std::get<sirius::c_api::plan::comparison>(expression.value);
     constexpr std::array symbols{"=", "!=", "<", "<=", ">", ">="};
@@ -100,6 +164,11 @@ std::string expression_text(const sirius_expression& expression,
   }
   definitions += label + " = " + value + "\n";
   return label;
+}
+const char* type_name(sirius_data_type type)
+{
+  constexpr std::array names{"Boolean", "Int64", "String", "Float64", "Date32", "Int32"};
+  return names[type - 1];
 }
 std::string describe(const sirius_plan_node& root)
 {
@@ -137,8 +206,7 @@ std::string describe(const sirius_plan_node& root)
   for (size_t i = 0; i < root.schema->fields.size(); ++i) {
     const auto& field = root.schema->fields[i];
     if (i) { result += ", "; }
-    result += quoted(field.name) + ": " + (field.type == SIRIUS_TYPE_INT64 ? "Int64" : "Boolean") +
-              (field.nullable ? "?" : "");
+    result += quoted(field.name) + ": " + type_name(field.type) + (field.nullable ? "?" : "");
   }
   return definitions + result + '\n';
 }
@@ -180,7 +248,7 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       auto name = bytes(fields[i].name, fields[i].name_size);
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
-      require(fields[i].type == SIRIUS_TYPE_BOOLEAN || fields[i].type == SIRIUS_TYPE_INT64,
+      require(fields[i].type >= SIRIUS_TYPE_BOOLEAN && fields[i].type <= SIRIUS_TYPE_INT32,
               "Unsupported field type");
       require(fields[i].nullable <= 1, "Nullability must be 0 or 1");
       result.push_back({std::move(name), fields[i].type, fields[i].nullable != 0});
@@ -237,6 +305,14 @@ sirius_status sirius_expression_literal_int64(int64_t value,
     return new sirius_expression(SIRIUS_TYPE_INT64, false, {}, value, 1);
   });
 }
+sirius_status sirius_expression_literal_int32(int32_t value,
+                                              sirius_expression** out_expression,
+                                              sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    return new sirius_expression(SIRIUS_TYPE_INT32, false, {}, value, 1);
+  });
+}
 sirius_status sirius_expression_literal_boolean(uint32_t value,
                                                 sirius_expression** out_expression,
                                                 sirius_error** out_error) noexcept
@@ -244,6 +320,233 @@ sirius_status sirius_expression_literal_boolean(uint32_t value,
   return create(out_expression, out_error, [&] {
     require(value <= 1, "Boolean literal must be 0 or 1");
     return new sirius_expression(SIRIUS_TYPE_BOOLEAN, false, {}, value != 0, 1);
+  });
+}
+sirius_status sirius_expression_literal_float64(double value,
+                                                sirius_expression** out_expression,
+                                                sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(std::isfinite(value), "Float64 literal is not finite");
+    return new sirius_expression(SIRIUS_TYPE_FLOAT64, false, {}, value, 1);
+  });
+}
+sirius_status sirius_expression_literal_date32(int32_t days,
+                                               sirius_expression** out_expression,
+                                               sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    return new sirius_expression(SIRIUS_TYPE_DATE32, false, {}, date{days}, 1);
+  });
+}
+sirius_status sirius_expression_literal_string(const char* text,
+                                               size_t text_size,
+                                               sirius_expression** out_expression,
+                                               sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(text || !text_size, "String literal is NULL");
+    std::string value(text ? text : "", text_size);
+    require(value.find('\0') == std::string::npos, "Embedded NUL is not allowed");
+    require(is_valid_utf8(value), "String literal is not UTF-8");
+    return new sirius_expression(SIRIUS_TYPE_STRING, false, {}, std::move(value), 1);
+  });
+}
+sirius_status sirius_expression_literal_null(sirius_data_type type,
+                                             sirius_expression** out_expression,
+                                             sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(type >= SIRIUS_TYPE_BOOLEAN && type <= SIRIUS_TYPE_INT32, "Unsupported literal type");
+    return new sirius_expression(type, true, {}, null_literal{}, 1);
+  });
+}
+namespace {
+/// The scope and depth of an expression over @p left and @p right.
+std::pair<owner<sirius_plan_node>, size_t> combined(const sirius_expression* left,
+                                                    const sirius_expression* right)
+{
+  require(left && right, "Operand is NULL");
+  require(!left->scope || !right->scope || left->scope.get() == right->scope.get(),
+          "Operands belong to different input scopes");
+  auto depth = 1 + std::max(left->depth, right->depth);
+  require(depth <= max_depth, "Expression depth exceeds 256");
+  return {acquire(left->scope ? left->scope.get() : right->scope.get()), depth};
+}
+}  // namespace
+sirius_status sirius_expression_logical(const sirius_expression* left,
+                                        sirius_logical operation,
+                                        const sirius_expression* right,
+                                        sirius_expression** out_expression,
+                                        sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    auto [scope, depth] = combined(left, right);
+    require(operation <= SIRIUS_LOGICAL_OR, "Unknown logical operation");
+    require(left->type == SIRIUS_TYPE_BOOLEAN && right->type == SIRIUS_TYPE_BOOLEAN,
+            "Logical operand is not Boolean");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 left->nullable || right->nullable,
+                                 std::move(scope),
+                                 logical{acquire(left), acquire(right), operation},
+                                 depth);
+  });
+}
+sirius_status sirius_expression_arithmetic(const sirius_expression* left,
+                                           sirius_arithmetic operation,
+                                           const sirius_expression* right,
+                                           sirius_expression** out_expression,
+                                           sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    auto [scope, depth] = combined(left, right);
+    require(operation <= SIRIUS_ARITHMETIC_DIVIDE, "Unknown arithmetic operation");
+    require(left->type == right->type, "Arithmetic operand types differ");
+    require(left->type == SIRIUS_TYPE_INT64 || left->type == SIRIUS_TYPE_FLOAT64,
+            "Arithmetic operands are not Int64 or Float64");
+    require(operation != SIRIUS_ARITHMETIC_DIVIDE || left->type == SIRIUS_TYPE_FLOAT64,
+            "Division operands are not Float64");
+    return new sirius_expression(left->type,
+                                 left->nullable || right->nullable,
+                                 std::move(scope),
+                                 arithmetic{acquire(left), acquire(right), operation},
+                                 depth);
+  });
+}
+sirius_status sirius_expression_case(const sirius_expression* condition,
+                                     const sirius_expression* then,
+                                     const sirius_expression* otherwise,
+                                     sirius_expression** out_expression,
+                                     sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(condition != nullptr, "Operand is NULL");
+    auto [scope, depth] = combined(then, otherwise);
+    require(condition->type == SIRIUS_TYPE_BOOLEAN, "Case condition is not Boolean");
+    require(then->type == otherwise->type, "Case choices have different types");
+    require(!condition->scope || !scope || condition->scope.get() == scope.get(),
+            "Operands belong to different input scopes");
+    depth = std::max(depth, condition->depth + 1);
+    require(depth <= max_depth, "Expression depth exceeds 256");
+    if (!scope) { scope = acquire(condition->scope.get()); }
+    return new sirius_expression(then->type,
+                                 then->nullable || otherwise->nullable,
+                                 std::move(scope),
+                                 choice{acquire(condition), acquire(then), acquire(otherwise)},
+                                 depth);
+  });
+}
+sirius_status sirius_expression_like(const sirius_expression* input,
+                                     const char* pattern,
+                                     size_t pattern_size,
+                                     sirius_expression** out_expression,
+                                     sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_STRING, "Like input is not String");
+    require(pattern || !pattern_size, "Like pattern is NULL");
+    std::string text(pattern ? pattern : "", pattern_size);
+    require(text.find('\0') == std::string::npos, "Embedded NUL is not allowed");
+    require(is_valid_utf8(text), "Like pattern is not UTF-8");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 like{acquire(input), std::move(text)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_is_not_null(const sirius_expression* input,
+                                            sirius_expression** out_expression,
+                                            sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 false,
+                                 acquire(input->scope.get()),
+                                 is_not_null{acquire(input)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_is_null(const sirius_expression* input,
+                                        sirius_expression** out_expression,
+                                        sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 false,
+                                 acquire(input->scope.get()),
+                                 is_null{acquire(input)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_not(const sirius_expression* input,
+                                    sirius_expression** out_expression,
+                                    sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_BOOLEAN, "Not input is not Boolean");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 negation{acquire(input)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_cast(const sirius_expression* input,
+                                     sirius_data_type type,
+                                     sirius_expression** out_expression,
+                                     sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_INT32 || input->type == SIRIUS_TYPE_INT64,
+            "Cast input is not Int32 or Int64");
+    require(type == SIRIUS_TYPE_FLOAT64, "Cast type is not Float64");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(
+      type, input->nullable, acquire(input->scope.get()), cast{acquire(input)}, input->depth + 1);
+  });
+}
+sirius_status sirius_expression_year(const sirius_expression* input,
+                                     sirius_expression** out_expression,
+                                     sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_DATE32, "Year input is not Date32");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_INT64,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 year{acquire(input)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_substring(const sirius_expression* input,
+                                          int32_t start,
+                                          int32_t length,
+                                          sirius_expression** out_expression,
+                                          sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_STRING, "Substring input is not String");
+    require(start >= 1, "Substring start is less than 1");
+    require(length >= 0, "Substring length is less than 0");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_STRING,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 substring{acquire(input), start, length},
+                                 input->depth + 1);
   });
 }
 sirius_status sirius_expression_compare(const sirius_expression* left,

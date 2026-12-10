@@ -8,9 +8,18 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/** Fixed-width primitive type identifier. Unknown identifiers are rejected by construction. */
+/** Primitive type identifier. SIRIUS_TYPE_STRING is variable-length UTF-8. SIRIUS_TYPE_DATE32
+ * is a calendar date, as days since 1970-01-01. SIRIUS_TYPE_INT32 is a signed 32-bit integer.
+ * Unknown identifiers are rejected by construction. */
 typedef uint32_t sirius_data_type;
-enum { SIRIUS_TYPE_BOOLEAN = 1, SIRIUS_TYPE_INT64 = 2 };
+enum {
+  SIRIUS_TYPE_BOOLEAN = 1,
+  SIRIUS_TYPE_INT64   = 2,
+  SIRIUS_TYPE_STRING  = 3,
+  SIRIUS_TYPE_FLOAT64 = 4,
+  SIRIUS_TYPE_DATE32  = 5,
+  SIRIUS_TYPE_INT32   = 6
+};
 /** Borrowed field descriptor. Names are nonempty UTF-8 without NUL and must be unique
  * within a schema by byte equality (case-sensitive). nullable is exactly 0 or 1. Factories copy
  * names; inspection borrows them.

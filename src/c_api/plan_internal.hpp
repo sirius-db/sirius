@@ -41,6 +41,49 @@ struct comparison {
   owner<sirius_expression> right;
   sirius_comparison operation;
 };
+struct date {
+  int32_t days;
+};
+struct logical {
+  owner<sirius_expression> left;
+  owner<sirius_expression> right;
+  sirius_logical operation;
+};
+struct arithmetic {
+  owner<sirius_expression> left;
+  owner<sirius_expression> right;
+  sirius_arithmetic operation;
+};
+struct choice {
+  owner<sirius_expression> condition;
+  owner<sirius_expression> then;
+  owner<sirius_expression> otherwise;
+};
+struct like {
+  owner<sirius_expression> input;
+  std::string pattern;
+};
+struct is_not_null {
+  owner<sirius_expression> input;
+};
+struct year {
+  owner<sirius_expression> input;
+};
+struct null_literal {};
+struct is_null {
+  owner<sirius_expression> input;
+};
+struct negation {
+  owner<sirius_expression> input;
+};
+struct cast {
+  owner<sirius_expression> input;
+};
+struct substring {
+  owner<sirius_expression> input;
+  int32_t start;
+  int32_t length;
+};
 struct local_file {
   std::string path;
 };
@@ -73,8 +116,25 @@ struct sirius_schema {
   }
 };
 struct sirius_expression {
-  using value_type =
-    std::variant<int64_t, bool, sirius::c_api::plan::column, sirius::c_api::plan::comparison>;
+  using value_type = std::variant<int64_t,
+                                  bool,
+                                  sirius::c_api::plan::column,
+                                  sirius::c_api::plan::comparison,
+                                  double,
+                                  sirius::c_api::plan::date,
+                                  std::string,
+                                  sirius::c_api::plan::logical,
+                                  sirius::c_api::plan::arithmetic,
+                                  sirius::c_api::plan::choice,
+                                  sirius::c_api::plan::like,
+                                  sirius::c_api::plan::is_not_null,
+                                  sirius::c_api::plan::year,
+                                  int32_t,
+                                  sirius::c_api::plan::null_literal,
+                                  sirius::c_api::plan::is_null,
+                                  sirius::c_api::plan::negation,
+                                  sirius::c_api::plan::cast,
+                                  sirius::c_api::plan::substring>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;

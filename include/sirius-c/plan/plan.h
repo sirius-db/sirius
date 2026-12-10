@@ -20,10 +20,11 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * The initial subset supports one Parquet scan of a local file or an S3 object followed by
- * filters. Each node retains its input. Nodes are never fused or reordered. Operator-specific
- * properties and additional operators can be introduced separately. Node chains and expression
- * trees are limited to 256 levels to bound traversal and destruction stack use.
+ * A plan is a Parquet scan of a local file or of an S3 object, and filters over it. Expressions
+ * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, LIKE, NULL
+ * tests, a cast to Float64, the year of a date and substrings. Each node retains its input.
+ * Nodes are never fused or reordered. Node chains and expression trees are limited to 256 levels
+ * to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -108,6 +109,14 @@ SIRIUS_EXPORT sirius_status sirius_expression_column(const sirius_plan_node* inp
  */
 SIRIUS_EXPORT sirius_status sirius_expression_literal_int64(
   int64_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Int32 literal with no input scope. out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *zero = NULL;
+ * sirius_status status = sirius_expression_literal_int32(0, &zero, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_int32(
+  int32_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Create a non-null Boolean literal with no input scope. value is exactly 0 or 1;
  * out_expression must not be NULL.
  * @code{.c}
@@ -117,9 +126,93 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_int64(
  */
 SIRIUS_EXPORT sirius_status sirius_expression_literal_boolean(
   uint32_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Float64 literal with no input scope. value is finite; out_expression must
+ * not be NULL.
+ * @code{.c}
+ * sirius_expression *rate = NULL;
+ * sirius_status status = sirius_expression_literal_float64(0.05, &rate, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_float64(
+  double value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Date32 literal with no input scope: days since 1970-01-01. out_expression
+ * must not be NULL.
+ * @code{.c}
+ * sirius_expression *day = NULL;
+ * sirius_status status = sirius_expression_literal_date32(8766, &day, NULL);  // 1994-01-01
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_date32(
+  int32_t days, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null String literal with no input scope. text is UTF-8 of text_size bytes
+ * without NUL, and may be empty with text_size 0; out_expression must not be NULL. The literal
+ * owns a copy.
+ * @code{.c}
+ * sirius_expression *mode = NULL;
+ * sirius_status status = sirius_expression_literal_string("MAIL", 4, &mode, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_string(const char* text,
+                                                             size_t text_size,
+                                                             sirius_expression** out_expression,
+                                                             sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Create a NULL literal of a stated type with no input scope, as the choice of a
+ * sirius_expression_case() that gives no value. The result is nullable. out_expression must
+ * not be NULL.
+ * @code{.c}
+ * sirius_expression *none = NULL;
+ * sirius_status status = sirius_expression_literal_null(SIRIUS_TYPE_INT64, &none, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_null(sirius_data_type type,
+                                                           sirius_expression** out_expression,
+                                                           sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of a logical connective. */
+typedef uint32_t sirius_logical;
+enum { SIRIUS_LOGICAL_AND = 0, SIRIUS_LOGICAL_OR = 1 };
+/** Combine two Boolean expressions of compatible scopes with SQL three-valued AND or OR. The
+ * result is Boolean, nullable if either operand is nullable.
+ * @code{.c}
+ * sirius_expression *both = NULL;
+ * sirius_status status = sirius_expression_logical(first, SIRIUS_LOGICAL_AND, second, &both,
+ *                                                  NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_logical(const sirius_expression* left,
+                                                      sirius_logical operation,
+                                                      const sirius_expression* right,
+                                                      sirius_expression** out_expression,
+                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of an arithmetic operation. */
+typedef uint32_t sirius_arithmetic;
+enum {
+  SIRIUS_ARITHMETIC_ADD      = 0,
+  SIRIUS_ARITHMETIC_SUBTRACT = 1,
+  SIRIUS_ARITHMETIC_MULTIPLY = 2,
+  SIRIUS_ARITHMETIC_DIVIDE   = 3
+};
+/** Add, subtract, multiply or divide two expressions of one type, Int64 or Float64, and of
+ * compatible scopes. Operands are not coerced. The result has the operands' type and is nullable
+ * if either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
+ * infinity or NaN, as IEEE 754 defines, not NULL.
+ * @code{.c}
+ * sirius_expression *revenue = NULL;
+ * sirius_status status = sirius_expression_arithmetic(price, SIRIUS_ARITHMETIC_MULTIPLY,
+ *                                                     discount, &revenue, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_arithmetic(const sirius_expression* left,
+                                                         sirius_arithmetic operation,
+                                                         const sirius_expression* right,
+                                                         sirius_expression** out_expression,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Compare two expressions with identical types and compatible scopes. An unscoped
  * expression is compatible with either scope; otherwise both must reference the same input node.
- * Int64 supports all comparisons; Boolean supports equality and inequality. The result is
+ * Int64, Int32, Float64, Date32 and String support all comparisons, strings by byte order; Boolean
+ * supports equality and inequality. The result is
  * Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
  * left, right, and out_expression must not be NULL.
  * @code{.c}
@@ -145,6 +238,105 @@ SIRIUS_EXPORT sirius_status sirius_plan_filter(const sirius_plan_node* input,
                                                const sirius_expression* predicate,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Choose between two expressions of one type and of compatible scopes: then where the Boolean
+ * condition is true, otherwise where it is false or NULL. The result has that type and is
+ * nullable if either choice is.
+ * @code{.c}
+ * sirius_expression *urgent = NULL;
+ * sirius_status status = sirius_expression_case(is_urgent, one, zero, &urgent, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_case(const sirius_expression* condition,
+                                                   const sirius_expression* then,
+                                                   const sirius_expression* otherwise,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Match a String expression against a pattern: `%` matches any run of characters, also an
+ * empty one, `_` matches one character, and any other character matches itself. There is no
+ * escape character. pattern is UTF-8 of pattern_size bytes without NUL, and may be empty with
+ * pattern_size 0; the expression owns a copy. The result is Boolean, with the nullability and
+ * the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *promo = NULL;
+ * sirius_status status = sirius_expression_like(type, "PROMO%", 6, &promo, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_like(const sirius_expression* input,
+                                                   const char* pattern,
+                                                   size_t pattern_size,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Test that an expression of any type is not NULL. The result is Boolean and never NULL, with
+ * the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *present = NULL;
+ * sirius_status status = sirius_expression_is_not_null(key, &present, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_is_not_null(const sirius_expression* input,
+                                                          sirius_expression** out_expression,
+                                                          sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Test that an expression of any type is NULL. The result is Boolean and never NULL, with the
+ * scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *missing = NULL;
+ * sirius_status status = sirius_expression_is_null(count, &missing, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_is_null(const sirius_expression* input,
+                                                      sirius_expression** out_expression,
+                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** The opposite of a Boolean expression: true where input is false, false where it is true, and
+ * NULL where it is NULL. The result is Boolean, with the nullability and the scope of input. A
+ * NOT LIKE is the opposite of a sirius_expression_like(). input and out_expression must not be
+ * NULL.
+ * @code{.c}
+ * sirius_expression *plain = NULL;
+ * sirius_status status = sirius_expression_not(special, &plain, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_not(const sirius_expression* input,
+                                                  sirius_expression** out_expression,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** The value of an Int32 or Int64 expression as a Float64. type, the type of the result, is
+ * SIRIUS_TYPE_FLOAT64; an input of any other type and any other type are refused. The result
+ * has the nullability and the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *available = NULL;
+ * sirius_status status =
+ *   sirius_expression_cast(availqty, SIRIUS_TYPE_FLOAT64, &available, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_cast(const sirius_expression* input,
+                                                   sirius_data_type type,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** The calendar year of a Date32 expression, as 1995 for 1995-03-15. The result is Int64, with
+ * the nullability and the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *order_year = NULL;
+ * sirius_status status = sirius_expression_year(order_date, &order_year, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_year(const sirius_expression* input,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** length characters of a String expression from character start, where the first character is
+ * 1: fewer where the string ends before, and an empty string where it ends before start. start
+ * is at least 1 and length at least 0; any other is refused, as is an input that is not a
+ * String. The result is String, with the nullability and the scope of input. input and
+ * out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *country_code = NULL;
+ * sirius_status status = sirius_expression_substring(phone, 1, 2, &country_code, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_substring(const sirius_expression* input,
+                                                        int32_t start,
+                                                        int32_t length,
+                                                        sirius_expression** out_expression,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);
