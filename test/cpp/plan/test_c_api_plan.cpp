@@ -1546,7 +1546,8 @@ TEST_CASE("C project nodes over a file scan name their columns and keep to their
         "e3 = $1\n"
         "e4 = true\n"
         "Project [next := e0, active := e3, yes := e4]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n");
+        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"next\": Int64?, \"active\": Boolean, \"yes\": Boolean\n");
   // What is above the project reads the project's columns.
   auto renamed                          = column(projected.get(), 0);
   const sirius_named_expression again[] = {{renamed.get(), "id", 2}};
@@ -1617,8 +1618,11 @@ TEST_CASE("C aggregates over a file scan give their keys and measures as columns
   CHECK(columns_of(grouped.get()) ==
         "flag String?, avg Float64?, rows Int64, sold Int64, most Int64?");
   CHECK(std::string(sirius_plan_describe(plan(grouped.get()).get())) ==
-        "Aggregate single keys=[flag] measures=[avg(price), count(*), count(units), max(units)]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n");
+        "Aggregate single keys=[flag] measures=[avg := avg(price), rows := count(*), "
+        "sold := count(units), most := max(units)]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"flag\": String?, \"avg\": Float64?, \"rows\": Int64, \"sold\": Int64, \"most\": "
+        "Int64?\n");
   // Measures without a key are one row, and keys without a measure are the distinct keys.
   CHECK(columns_of(aggregate({}, {rows}).get()) == "rows Int64");
   CHECK(columns_of(aggregate({2, 0}, {}).get()) == "units Int64?, flag String?");
@@ -1734,7 +1738,8 @@ TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",
   CHECK(sirius_plan_node_schema(sorted.get()) == fields.get());
   CHECK(std::string(sirius_plan_describe(plan(sorted.get()).get())) ==
         "Sort [active desc nulls first, id asc]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n");
+        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"active\": Boolean\n");
   // A sort is an input as any other: a filter over it reads its columns.
   auto kept = filter(sorted.get(), compare(column(sorted.get(), 0).get(), literal(10).get()).get());
   CHECK(std::string(sirius_plan_describe(plan(kept.get()).get())) ==
@@ -1743,7 +1748,8 @@ TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",
         "e0 = e1 = e2\n"
         "Filter(e0)\n"
         "└─ Sort [active desc nulls first, id asc]\n"
-        "   └─ ParquetScan(path=\"missing.parquet\")\n");
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"active\": Boolean\n");
 
   auto refusal = [&](const sirius_plan_node* input, const sirius_sort_key* items, size_t count) {
     sirius_error* error = nullptr;
@@ -1784,7 +1790,8 @@ TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
   CHECK(sirius_plan_node_schema(first.get()) == fields.get());
   CHECK(std::string(sirius_plan_describe(plan(first.get()).get())) ==
         "TopN 100 [id desc, active asc nulls first]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n");
+        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"active\": Boolean\n");
 
   // No row to keep, no key, a key twice, a key outside the schema, a direction that is not 0
   // or 1, and no input.

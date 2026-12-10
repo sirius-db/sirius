@@ -274,7 +274,8 @@ TEST_CASE("A C++ project node over a file scan names the columns its expressions
         "e1 = e2 + e2\n"
         "e3 = int32 1\n"
         "Project [id := e0, doubled := e1, one := e3]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n");
+        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"doubled\": Float64, \"one\": Int32\n");
 
   // The expressions belong to the projected node, and a name is in the output one time.
   auto of_input = projected.project(columns);
@@ -310,8 +311,10 @@ TEST_CASE("A C++ aggregate over a file scan states its keys and measures as colu
   CHECK(grouped.schema().field(2).value().type == DataType::float64);
   CHECK(grouped.schema().field(3).value().type == DataType::int64);
   CHECK(Plan::from_root(grouped).value().describe().value() ==
-        "Aggregate single keys=[flag] measures=[sum(price), avg(price), count(units)]\n"
-        "└─ ParquetScan(path=\"missing.parquet\")\n");
+        "Aggregate single keys=[flag] measures=[total := sum(price), mean := avg(price), "
+        "sold := count(units)]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"flag\": String, \"total\": Float64?, \"mean\": Float64?, \"sold\": Int64\n");
   CHECK(columns_of(scan.aggregate(AggregatePhase::single, {}, measures).value()) ==
         "total? mean? sold");
 
@@ -356,7 +359,8 @@ TEST_CASE("A C++ sort and a top-N over a file scan keep the schema and state the
   CHECK(Plan::from_root(first).value().describe().value() ==
         "TopN 10 [price desc, id asc nulls first]\n"
         "└─ Sort [price desc, id asc nulls first]\n"
-        "   └─ ParquetScan(path=\"missing.parquet\")\n");
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"price\": Float64\n");
 
   auto refused = [](const std::expected<PlanNode, Error>& node, std::string_view message) {
     REQUIRE_FALSE(node.has_value());

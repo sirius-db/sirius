@@ -803,9 +803,9 @@ unsafe extern "C" {
  Returns an empty string for NULL. Names and local paths are escaped. Only a scan location
  accepted as S3 is shown as `s3://<redacted>` instead of its bucket or key; a local path that
  resembles an S3 URI is still displayed as a path. A plan of one file scan and filters is
- printed as an indented chain followed by its output schema; any other plan is printed as a
- tree, one operator per line, root first. Formatting is diagnostic, not a
- serialization format or stable machine-readable interface.
+ printed as an indented chain; any other plan is printed as a tree, one operator per line,
+ root first. Both end with a line that gives the output schema of the root. Formatting is
+ diagnostic, not a serialization format or stable machine-readable interface.
  ```c
  const char *description = sirius_plan_describe(plan);
  ```*/

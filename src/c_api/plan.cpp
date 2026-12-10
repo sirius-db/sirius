@@ -296,9 +296,11 @@ std::string describer::node_text(const sirius_plan_node& node)
   const auto& value = std::get<aggregate>(node.value);
   const auto& input = *value.input->schema;
   std::string measures;
-  for (const auto& measure : value.measures) {
-    if (!measures.empty()) { measures += ", "; }
+  for (size_t i = 0; i < value.measures.size(); ++i) {
+    const auto& measure = value.measures[i];
+    if (i) { measures += ", "; }
     constexpr std::array functions{"sum", "avg", "min", "max", "count"};
+    measures += absl::CHexEscape(node.schema->fields[value.keys.size() + i].name) + " := ";
     measures += measure.function == SIRIUS_AGGREGATE_COUNT_STAR
                   ? "count(*)"
                   : std::string(functions[measure.function - SIRIUS_AGGREGATE_SUM]) + "(" +
@@ -371,7 +373,6 @@ std::string describer::text(const sirius_plan_node& root)
       result += node_text(*node) + '\n';
     }
   }
-  if (tree) { return definitions_ + result; }
   result += "Output: ";
   for (size_t i = 0; i < root.schema->fields.size(); ++i) {
     const auto& field = root.schema->fields[i];
