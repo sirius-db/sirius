@@ -102,8 +102,9 @@ regression or improvement.
   result file alone is not evidence of GPU execution; report when the evidence is unavailable.
 - Report the exact invocation and effective config path for new runs, including a derived
   config path if one was written.
-- Profiling (Workflow A without `--profile-dir`) needs `SIRIUS_CONFIG_FILE` set; the report
-  records it in `metadata.json`.
+- Profiling runs with the default configuration when `SIRIUS_CONFIG_FILE` is unset; set it when
+  the run must be reproducible or compared. The report records it in `metadata.json`, or
+  `unknown` when unset.
 
 ## Reading the Report
 

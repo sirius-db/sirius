@@ -70,16 +70,16 @@ Read this when interpreting the `report.md` / `summary.json` produced by `nsys_a
 
 ## NVTX domains and attribution
 
-Domain IDs are not fixed by Sirius; `nsys_analyze.sh` groups `NVTX_EVENTS` by `domainId` and
-treats domain 0 (the default domain, where `nvtx3::scoped_range` in operators lands) as Sirius
-operator ranges. What appears depends on which libraries emitted NVTX in the run. A typical
-mapping:
+Most Sirius ranges, including the pipeline task wrapper and operators such as top-N and filter,
+go to the named `sirius` NVTX domain (`sirius::nvtx_scoped_range` in `src/telemetry/nvtx.hpp`);
+a few still use `nvtx3::scoped_range` and land in the default domain 0. Domain IDs are assigned
+per capture: find the Sirius one by name in the report's NVTX Domain Summary.
 
-- **0 (Sirius)**: operator execution (`sirius_physical_*::execute/sink`)
-- **1 (libkvikio)**: I/O (`posix_host_read`, `task`)
-- **2 (cuFile)**: cuFile handle management
-- **3 (libcudf)**: cuDF operations (`aggregate`, `binary_operation`, ...)
-- **4 (CCCL)**: CUB/Thrust primitives (`DeviceFor::ForEachN`, `thrust::transform`, ...)
+`nsys_analyze.sh` still takes domain 0 as Sirius for the query window, the per-operator tables
+and operator -> kernel attribution. Until it uses the `sirius` domain, an operator can run and
+be missing from those sections, and the query window can be wrong; cross-check them against the
+per-domain breakdown before drawing conclusions. Other domains come from libraries (libcudf,
+libkvikio, cuFile, CCCL) and vary with what the run used.
 
 Operator -> kernel attribution correlates runtime API calls to kernels through
 `CUPTI_ACTIVITY_KIND_RUNTIME.correlationId`; a kernel belongs to the operator whose NVTX range

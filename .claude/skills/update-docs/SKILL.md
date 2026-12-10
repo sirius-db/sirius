@@ -40,7 +40,7 @@ For each classified change:
 
 Read the source of each changed file before updating its documentation; PR titles and descriptions don't say enough about the actual behavior.
 
-Apply the updates, then show each file's diff for review; revert any file the user rejects.
+Apply the updates, then show each file's diff for review. If the user rejects an update, undo only the edits you made and keep what the file contained before you started.
 
 STYLE: Do not use changelog language ("replaced X with Y", "extracted from", "previously X, now Y"). Describe the current design as-is. These are reference docs, not a changelog. Only include PR numbers in `optimizations.md` entries.
 

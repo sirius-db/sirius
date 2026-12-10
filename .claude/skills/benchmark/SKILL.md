@@ -160,9 +160,12 @@ the output tree is under [Output layout](../../../test/performance/README.md#out
 The harness's `--data-source` and `--pin` are distinct from the legacy
 `benchmark_and_validate.sh` `--data-source` / `--pinning-mode`.
 
-To confirm a pinned run hit the cache, grep the per-query Sirius log for
-`[sirius_scan_manager] assigned pinned entry`; a scan with no such line, or with
-`pinned entry '...' cannot serve operator`, read from disk.
+To confirm a `gpu` or `host` pinned run hit the cache, check the per-query Sirius log for an
+`[sirius_scan_manager] assigned pinned entry '<name>' to operator '<id>'` line for each scan
+operator, matched by operator ID; a scan operator without one read from disk. A `cannot serve
+operator` line only means the next pinned entry is tried, and an entry missing a requested column
+is skipped without a log line. `--pin parquet` serves resident column-chunk bytes through the
+ordinary scan path and logs no assignment line; see the README's `--pin parquet` section.
 
 `--profile cold` evicts dataset files with `posix_fadvise(DONTNEED)`, a hint the filesystem may
 ignore; pinned data stays resident and S3 input is not evicted. Report these limits with cold

@@ -31,7 +31,8 @@ References:
    reproduce. Parse `--timeout` (default 30 seconds).
 2. Classify the failure:
    - Query never returns or process stuck: **Hang Path**.
-   - Killed by SIGSEGV or SIGBUS: **Segfault Path**.
+   - Killed by SIGSEGV or SIGBUS, or stderr has a `*** SIGSEGV`/`*** SIGBUS` banner (the crash
+     handler exits with status 1, and may print only the raw-frames banner): **Segfault Path**.
    - Exception, error message, unexpected fallback or non-zero exit: **Runtime Error Path**.
 
 Pick the steps the evidence supports. Sanitizer builds, debugger sessions and repeated runs are
