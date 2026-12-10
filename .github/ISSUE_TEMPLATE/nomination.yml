@@ -8,11 +8,18 @@ body:
       value: |
           Please refer to our [GOVERNANCE.md](https://github.com/sirius-db/sirius/blob/main/GOVERNANCE.md) doc for the nomination process and available roles.
 
+  - type: markdown
+    attributes:
+      value: |
+          ---
+          ## Nominee information
+          Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.MD` or `MAINTAINERS.md` (depending on role)
+
   - type: dropdown
     id: role
     attributes:
-      label: Nomination role
-      description: Please ensure the nomination role is listed in the title
+      label: Role
+      description: Please ensure the selected role is listed in the title
       options:
         - Collaborator (For current contributors)
         - Maintainer (For current collaborators)
@@ -20,16 +27,10 @@ body:
     validations:
       required: true
 
-  - type: markdown
-    attributes:
-      value: |
-          ## Nominee information
-          Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.MD` or `MAINTAINERS.md` (depending on role)
-
   - type: input
     id: name
     attributes:
-      label: Nominee name
+      label: Name
       placeholder: "First and last name"
     validations:
       required: true
@@ -37,7 +38,7 @@ body:
   - type: input
     id: nominee
     attributes:
-      label: Nominee GitHub handle
+      label: GitHub handle
       placeholder: "@username"
     validations:
       required: true
@@ -45,7 +46,7 @@ body:
   - type: input
     id: affiliation
     attributes:
-      label: Nominee affiliation
+      label: Affiliation
       placeholder: "Which company or organization are you affiliated?"
     validations:
       required: true
