@@ -20,12 +20,13 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * A plan is a tree of nodes. Its leaf is a Parquet scan of a local file or of an S3 object. Over
- * it are filters, project nodes, aggregates, sorts and top-N nodes. Expressions are column
- * references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests, casts and
- * calls of the builtin functions `like`, `year` and `substring`. Each node retains its input.
- * Nodes are never fused or reordered. Node chains and expression trees are limited to 256
- * levels to bound traversal and destruction stack use.
+ * A plan is a tree of nodes. Its leaves are Parquet scans of a local file or of an S3 object. Over
+ * them are filters, project nodes, aggregates, sorts, top-N nodes, hash joins of seven types that
+ * can build runtime filters, and nested-loop joins. Expressions are column references, literals,
+ * comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests, casts and calls of the builtin
+ * functions `like`, `year` and `substring`. Each node retains its inputs. Nodes are never fused
+ * or reordered. Node chains and expression trees are limited to 256 levels to bound traversal
+ * and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -45,12 +46,14 @@ typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
 enum {
-  SIRIUS_NODE_PARQUET_SCAN = 1,
-  SIRIUS_NODE_FILTER       = 2,
-  SIRIUS_NODE_AGGREGATE    = 3,
-  SIRIUS_NODE_PROJECT      = 4,
-  SIRIUS_NODE_SORT         = 5,
-  SIRIUS_NODE_TOP_N        = 6
+  SIRIUS_NODE_PARQUET_SCAN     = 1,
+  SIRIUS_NODE_FILTER           = 2,
+  SIRIUS_NODE_AGGREGATE        = 3,
+  SIRIUS_NODE_PROJECT          = 4,
+  SIRIUS_NODE_SORT             = 5,
+  SIRIUS_NODE_TOP_N            = 6,
+  SIRIUS_NODE_HASH_JOIN        = 7,
+  SIRIUS_NODE_NESTED_LOOP_JOIN = 8
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -98,6 +101,22 @@ SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet(const char* location,
                                                      const sirius_schema* schema,
                                                      sirius_plan_node** out_node,
                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** What the scan end of a runtime filter waits for. SIRIUS_FILTER_WAIT_NEVER: the scan starts
+ * at once and applies the filter to what it reads after the filter arrives.
+ * SIRIUS_FILTER_WAIT_BUILD: the scan produces no row before the hash join that builds the filter
+ * has its build input complete. */
+typedef uint32_t sirius_filter_wait;
+enum { SIRIUS_FILTER_WAIT_NEVER = 0, SIRIUS_FILTER_WAIT_BUILD = 1 };
+/** One end of a runtime filter. id is chosen by the host and names the filter. On a hash join,
+ * column is a zero-based position in its key lists: the filter holds the build input's values
+ * of that key. wait is stated on the scan end, as one of the two values above; on a hash join
+ * it is SIRIUS_FILTER_WAIT_NEVER. Factories copy the descriptors.
+ */
+typedef struct sirius_runtime_filter {
+  uint32_t id;
+  size_t column;
+  sirius_filter_wait wait;
+} sirius_runtime_filter;
 /** Create a reference scoped to input at a zero-based column position. Its type and
  * nullability come from the schema. input and out_expression must not be NULL.
  * @code{.c}
@@ -446,6 +465,99 @@ SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                                                   size_t measure_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of the rows a hash join returns. */
+typedef uint32_t sirius_join_type;
+enum {
+  SIRIUS_JOIN_INNER                = 1,
+  SIRIUS_JOIN_LEFT_SEMI            = 2,
+  SIRIUS_JOIN_LEFT                 = 3,
+  SIRIUS_JOIN_RIGHT_SEMI           = 4,
+  SIRIUS_JOIN_RIGHT_ANTI           = 5,
+  SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI = 6,
+  SIRIUS_JOIN_RIGHT                = 7
+};
+/** Borrowed options of sirius_plan_hash_join(). filters are the runtime filters the join
+ * builds, and may be NULL when filter_count is zero. Factories copy the descriptors.
+ */
+typedef struct sirius_join_options {
+  const sirius_runtime_filter* filters;
+  size_t filter_count;
+} sirius_join_options;
+/** Join two inputs on equal keys with a hash table of the second input, the build side; the
+ * first input, the probe side, is matched against it. `probe_keys[i]` and `build_keys[i]` are
+ * zero-based columns of one type, and key_count is at least 1. The two sides are not swapped.
+ *
+ * SIRIUS_JOIN_INNER returns the pairs of rows whose keys are equal and not NULL: the output is
+ * the probe's columns, then the build's, and their names are unique together.
+ * SIRIUS_JOIN_LEFT_SEMI returns each probe row that has such a match in the build input, one
+ * time: the output is the probe's columns only. SIRIUS_JOIN_LEFT, a left outer join, returns
+ * each probe row with each of its matches, and one time with NULL build columns if it has none:
+ * the output is the inner join's, with the build's columns nullable. SIRIUS_JOIN_RIGHT_SEMI
+ * returns each build row that has a match in the probe input, one time: the output is the
+ * build's columns only, and the first input still probes. SIRIUS_JOIN_RIGHT_ANTI returns each
+ * build row that has no match in the probe input: the output is the build's columns only, and
+ * the first input still probes. SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it returns
+ * each probe row that has no match in the build input, but no row at all if a build key is
+ * NULL, and no probe row whose key is NULL unless the build input is empty. Its output is the
+ * probe's columns only and key_count is 1. A NULL build key counts where the join sees it, so
+ * each worker of a stage reads the whole build input, as a broadcast gives it.
+ * SIRIUS_JOIN_RIGHT, a right outer join, returns each build row with each of its matches, and
+ * one time with NULL probe columns if it has none: the output is the inner join's, with the
+ * probe's columns nullable, and the first input still probes. Any other type is refused.
+ *
+ * options may be NULL: the join then builds no runtime filter. options->filters are the runtime
+ * filters the join builds, for the scans of its probe input that name the same ids. column is
+ * less than key_count, wait is SIRIUS_FILTER_WAIT_NEVER, as the wait is stated on the scan end,
+ * and the join names an id once. An inner and a left semi join build filters; a left join keeps
+ * the probe rows without a match, so it builds none, and a right semi, a right anti, a null-aware
+ * left anti and a right join build none either: for the five filter_count is zero.
+ * @code{.c}
+ * size_t order_key = 0, line_key = 0;
+ * sirius_plan_node *joined = NULL;
+ * sirius_status status = sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, &order_key,
+ *                                              &line_key, 1, NULL, &joined, NULL);
+ * sirius_runtime_filter filter = {7, 0, SIRIUS_FILTER_WAIT_NEVER};
+ * sirius_join_options merged = {&filter, 1};
+ * sirius_plan_node *filtering = NULL;
+ * if (status == SIRIUS_SUCCESS)
+ *   status = sirius_plan_hash_join(lines, orders, SIRIUS_JOIN_INNER, &line_key, &order_key, 1,
+ *                                  &merged, &filtering, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
+                                                  const sirius_plan_node* build,
+                                                  sirius_join_type type,
+                                                  const size_t* probe_keys,
+                                                  const size_t* build_keys,
+                                                  size_t key_count,
+                                                  const sirius_join_options* options,
+                                                  sirius_plan_node** out_node,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Pair each row of the first input, the probe side, with each row of the second, the build
+ * side: an inner nested-loop join without a condition. The output is the probe's columns, then
+ * the build's, and their names are unique together. The two sides are not swapped. A condition
+ * on the pairs is a filter over this node (sirius_plan_filter()), whose predicate reads the
+ * output columns. A worker pairs the rows it reads: on a stage of several workers each reads
+ * the whole build input, as a broadcast gives it. The join builds no runtime filter. probe,
+ * build and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *pairs = NULL;
+ * sirius_status status = sirius_plan_nested_loop_join(sums, total, &pairs, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_nested_loop_join(const sirius_plan_node* probe,
+                                                         const sirius_plan_node* build,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Borrow the build input of a hash join or a nested-loop join; NULL for any other node.
+ * sirius_plan_node_input() returns its probe input. The returned node is owned by node.
+ * @code{.c}
+ * sirius_plan_node *build = sirius_plan_node_build_input(joined);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_plan_node* sirius_plan_node_build_input(const sirius_plan_node* node)
+  SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of the direction of a sort key: least value first, or greatest. */
 typedef uint32_t sirius_sort_direction;
 enum { SIRIUS_SORT_ASCENDING = 0, SIRIUS_SORT_DESCENDING = 1 };
@@ -510,7 +622,8 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a node that has one; NULL for a scan or a NULL node. The returned node is
+/** Borrow the input of a node that has one, or the probe input of a hash join or a nested-loop
+ * join; NULL for a scan or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);
