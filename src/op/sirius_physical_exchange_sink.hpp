@@ -70,6 +70,9 @@ struct exchange_spec {
   /// that position, since tasks finish, and so send, in any order; output without one is sent in
   /// send order. A sink sees positions on all of its input or on none of it.
   bool ordered = false;
+  /// hash, range, broadcast: the receiving workers, part i of the split going to targets[i].
+  /// Empty: every worker.
+  std::vector<exchange::worker_t> targets;
 };
 
 /**
@@ -78,7 +81,7 @@ struct exchange_spec {
  *
  * Each batch is split by the spec and each slice sent to its worker; this worker's own slice is
  * handed over without a copy. When the pipeline finishes, every worker that may receive is told the
- * stream has ended: all workers, or for a gather only the target.
+ * stream has ended: the spec's targets, else all workers, or for a gather only the target.
  *
  * In a plan it is the child of its EXCHANGE_SOURCE, so it ends the pipeline of its producer
  * subtree, and that pipeline feeds the source's (dataless) port.
@@ -103,8 +106,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   [[nodiscard]] exchange_spec const& spec() const noexcept { return _spec; }
 
-  /// range: the world size - 1 boundary rows, over key_columns only, ascending in the spec's
-  /// order; worker i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
+  /// range: one boundary row fewer than receiving workers, over key_columns only, ascending in the
+  /// spec's order; receiver i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
   void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
 
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
@@ -132,7 +135,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   void on_finalize_operator() override;
 
  private:
-  /// The slices of @p batch, one per worker; empty for a worker that gets none of it.
+  /// The slices of @p batch, one per receiving worker in _targets order; empty for a worker that
+  /// gets none of it.
   std::vector<std::shared_ptr<cucascade::data_batch>> route(
     cucascade::read_only_data_batch const& batch,
     std::shared_ptr<cucascade::data_batch> const& handle,
@@ -141,6 +145,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   std::shared_ptr<exchange::exchange_service> _service;
   exchange::stream_id _stream;
   exchange_spec _spec;
+  /// The workers that receive, in split order.
+  std::vector<exchange::worker_t> _targets;
   std::mutex _boundaries_mutex;
   std::shared_ptr<cudf::table const> _boundaries;
   mutable std::mutex _input_schema_mutex;
