@@ -1,7 +1,7 @@
 name: Governance nomination
 description: Nominate yourself to become a Sirius Collaborator or Maintainer
 labels: ["governance", "nominate"]
-title: "nominate: @username for <role>"
+title: "nominate: USERNAME for ROLE"
 body:
   - type: markdown
     attributes:
@@ -23,6 +23,7 @@ body:
   - type: markdown
     attributes:
       value: |
+          ## Nominee information
           Your full name, GitHub username, and affiliation will be listed on `COLLABORATORS.MD` and `MAINTAINERS.md`
 
   - type: input
@@ -48,6 +49,11 @@ body:
       placeholder: "Which company or organization are you affiliated?"
     validations:
       required: true
+
+  - type: markdown
+    attributes:
+      value: |
+          ## Supporting evidence
 
   - type: textarea
     id: rationale
