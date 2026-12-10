@@ -203,6 +203,13 @@ void exchange_service::abort(distributed_query_id query, std::string const& what
   if (_transport) { _transport->abort(query, what); }
 }
 
+void exchange_service::stop(distributed_query_id query, std::string const& what)
+{
+  end_query(query,
+            std::make_exception_ptr(sirius::internal_exception(
+              "exchange: query {} stopped on worker {}: {}", query, worker(), what)));
+}
+
 bool exchange_service::wait_sent(distributed_query_id query, std::chrono::milliseconds timeout)
 {
   auto const running = running_transport();

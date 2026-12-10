@@ -26,8 +26,9 @@ timeout. The runtime does not poll cancellation while a permit is parked. Open, 
 release it before waiting for work that needs its capacity. Opening consumes it and registers
 one independently admitted query. With a single slot, a downstream fragment
 waiting for an upstream fragment can hold the only permit the upstream fragment needs to
-start. Fragments that depend on each other need a group admission permit shared by all
-members. Use this standalone window for independent executions.
+start. Fragments that depend on each other share the one permit of a
+[query group](streaming-fragments.md#query-groups). Use this standalone window for independent
+executions.
 
 The runtime outlives the window and its workers. The caller supplies one interruption predicate.
 The admission thread polls it while waiting, and the execution owner and scan-preparation

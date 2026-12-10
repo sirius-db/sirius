@@ -30,7 +30,8 @@
 /// Every fragment of one query, on every worker, carries the host's number for that query, and
 /// exchange `n` of it is stream make_stream_id(query, n) everywhere. A worker can run several
 /// fragments of a query one after another, so a fragment's end does not retire the query: the
-/// host ends it, with end_query().
+/// query group of its fragments on the worker ends it, with end_query(), and for fragments
+/// without a group their host does.
 namespace sirius::exchange {
 
 class exchange_service;
@@ -67,13 +68,18 @@ void validate_fragment_edges(exec::fragment_spec const& spec);
 void settle_fragment_sends(exec::fragment_spec const& spec, bool sinks_in_body = false);
 
 /// @p spec's fragment failed with @p error: fails the query of its exchange edges on every worker,
-/// so no fragment of it waits for this one. Nothing to do for a fragment without edges.
+/// so no fragment of it waits for this one. With @p here_only, for a fragment its host stopped
+/// at a normal end of the query, it fails on this worker alone: the host of each peer ends the
+/// query there. Nothing to do for a fragment without edges.
 void abort_fragment_query(exec::fragment_spec const& spec,
-                          std::exception_ptr const& error) noexcept;
+                          std::exception_ptr const& error,
+                          bool here_only = false) noexcept;
 
-/// The host has finished with @p query on this worker, whether it succeeded or was aborted: waits
-/// (up to a minute) until the exchange holds none of the batches it sent, then forgets it, so
-/// what still arrives for it is dropped.
+/// @p query is over on this worker, whether it succeeded or was aborted: waits (up to a minute)
+/// until the exchange holds none of the batches it sent, then forgets it, so what still arrives
+/// for it is dropped. Called by the query group of the query's fragments when it ends
+/// (exec::query_group_member::uses_exchange()), and by the host of fragments that have no group
+/// once they have returned.
 void end_query(exchange_service& service, std::uint64_t query);
 
 }  // namespace sirius::exchange

@@ -62,16 +62,20 @@ class query_admission {
    public:
     permit() = default;
     permit(permit&& other) noexcept
-      : _state(std::move(other._state)), _kind(other._kind), _ticket(other._ticket)
+      : _state(std::move(other._state)),
+        _kind(other._kind),
+        _ticket(other._ticket),
+        _holds_slot(other._holds_slot)
     {
     }
     permit& operator=(permit&& other) noexcept
     {
       if (this != &other) {
         reset();
-        _state  = std::move(other._state);
-        _kind   = other._kind;
-        _ticket = other._ticket;
+        _state      = std::move(other._state);
+        _kind       = other._kind;
+        _ticket     = other._ticket;
+        _holds_slot = other._holds_slot;
       }
       return *this;
     }
@@ -83,7 +87,7 @@ class query_admission {
     void reset() noexcept
     {
       auto s = std::move(_state);
-      if (!s) return;
+      if (!s || !_holds_slot) return;
       {
         std::lock_guard lock(s->mutex);
         if (_kind == access::query) {
@@ -102,13 +106,15 @@ class query_admission {
 
    private:
     friend class query_admission;
-    permit(std::shared_ptr<state> s, access kind, std::uint64_t ticket)
-      : _state(std::move(s)), _kind(kind), _ticket(ticket)
+    permit(std::shared_ptr<state> s, access kind, std::uint64_t ticket, bool holds_slot = true)
+      : _state(std::move(s)), _kind(kind), _ticket(ticket), _holds_slot(holds_slot)
     {
     }
     std::shared_ptr<state> _state;
     access _kind{access::query};
     std::uint64_t _ticket{};
+    // False for a member permit, which releases nothing.
+    bool _holds_slot{true};
   };
 
   void configure(std::size_t limit)
@@ -206,6 +212,19 @@ class query_admission {
       s->changed.notify_all();
       throw;
     }
+  }
+
+  /// A permit for a member of the query that holds @p held: a ticket of its own, for a window
+  /// that runs under that permit. It holds no slot and releases none, so @p held must be kept
+  /// until the member's window has closed.
+  permit member_permit(const permit& held)
+  {
+    std::lock_guard lock(_state->mutex);
+    if (held._state != _state || held._kind != access::query || !held._holds_slot)
+      throw std::logic_error("a member permit needs a held query permit");
+    if (_state->next_ticket > max_query_id)
+      throw std::overflow_error("Sirius admission ID exhausted; restart the runtime");
+    return permit(_state, access::query, _state->next_ticket++, false);
   }
 
   counts snapshot() const

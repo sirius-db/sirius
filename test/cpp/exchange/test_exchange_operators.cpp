@@ -925,6 +925,31 @@ TEST_CASE("an aborted query fails its streams on every worker, and only its stre
   CHECK_THROWS(late.get_next_task_input_data());
 }
 
+TEST_CASE("a query stopped on one worker fails its streams there, and not on a peer",
+          "[exchange][operators]")
+{
+  workers c(2);
+  stream_id const stopped = sirius::exchange::make_stream_id(5, 1);
+  sirius_physical_exchange_source here(
+    key_value_types(), 0, c.all[0].service, stopped, {0, 1}, false);
+  sirius_physical_exchange_source there(
+    key_value_types(), 0, c.all[1].service, stopped, {0, 1}, false);
+
+  c.all[0].service->stop(sirius::exchange::query_of(stopped), "the host ended the query");
+
+  CHECK_THROWS(here.get_next_task_input_data());
+  CHECK_THROWS_WITH(
+    c.all[0].service->send(stopped, 1, key_value_batch(1, 0)),
+    Catch::Matchers::ContainsSubstring("stopped on worker 0: the host ended the query"));
+
+  // The peer hears nothing: its source still waits for rows, and it still sends.
+  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  auto const waiting = there.get_next_task_hint();
+  REQUIRE(waiting.has_value());
+  CHECK(waiting->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  CHECK_NOTHROW(c.all[1].service->send(stopped, 1, key_value_batch(1, 1)));
+}
+
 TEST_CASE("a peer's abort wakes a sender waiting for room, which fails with the abort",
           "[exchange][operators]")
 {

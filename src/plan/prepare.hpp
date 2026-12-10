@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <variant>
@@ -35,6 +36,10 @@ struct execution_bindings {
   std::shared_ptr<exchange::exchange_service> service;
   /// The host's id of the execution: opaque bytes, the same on every process.
   std::string execution_id;
+  /// The query group that the fragment's run joins on this process (see
+  /// exec::fragment_spec::group). Its id is the host's. Unset: the fragment is admitted alone,
+  /// and its owner ends the execution on the exchange (exchange::end_query()).
+  std::optional<exec::group_membership> group;
 };
 
 /// A node the engine cannot run, and why.
@@ -124,6 +129,11 @@ struct prepared {
 /// (FNV-1a 64, reduced to the width a stream id keeps), so every process that is given the same
 /// id names the same streams. It is `spec.edges->query` of a fragment that has ports.
 ///
+/// The fragment joins the group of @p bindings, if they state one, as they state it: the plans
+/// of an execution that a process prepares one at a time, each for a connection of its own, are
+/// the members of one group, which admits them once, stops them together and ends the execution
+/// on the exchange after the last of them.
+///
 /// @return The fragment's spec, or the first node of @p plans that the engine cannot run:
 ///         a scan of an S3 object, a join whose build side is AUTO or LEFT, an edge id that
 ///         does not fit a stream id, a sink that sends two partitions to one rank, two exchange
@@ -139,7 +149,10 @@ struct prepared {
 ///         id that is empty where a plan has a port, a sink edge without ranks in @p bindings,
 ///         with a rank count other than its partition count or with a rank outside the
 ///         exchange's world, two plans with a result, two plans that send on one edge, two
-///         sinks of one runtime filter, and plans that feed one another in a circle.
+///         sinks of one runtime filter, plans that feed one another in a circle, and a group
+///         that states no timeout and expects two or more members or states no number of them:
+///         a member that never joins, or a seal that never comes, would then hold the group's
+///         admission permit for ever.
 [[nodiscard]] std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> plans,
                                                           const execution_bindings& bindings);
 

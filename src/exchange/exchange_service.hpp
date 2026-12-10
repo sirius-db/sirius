@@ -106,6 +106,9 @@ class exchange_service {
   /// This worker's run of @p query failed with @p what: fails its streams here and on every peer,
   /// so no worker waits for the others. Once per query; a query a peer aborted is not re-sent.
   void abort(distributed_query_id query, std::string const& what);
+  /// This worker's run of @p query was stopped without a failure (its host ended the query):
+  /// fails its streams here only. The peers hear nothing; their own hosts end the query there.
+  void stop(distributed_query_id query, std::string const& what);
 
   /// Stops the transport, joining its engine thread and freeing the batches it and this service
   /// hold, while the memory spaces they live in still exist. Plans may keep the service alive

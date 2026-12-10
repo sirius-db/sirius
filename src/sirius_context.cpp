@@ -729,6 +729,18 @@ void SiriusContext::drop_query_runtime_state_best_effort(sirius::query_id_t quer
   }
 }
 
+namespace {
+
+void refuse_nested_window(const shared_ptr<SiriusConnectionState>& state)
+{
+  if (state && state->execution_window_active)
+    throw InvalidInputException(
+      "Nested Sirius execution windows are unsupported; concurrent FFI fragments require "
+      "separate execution contexts");
+}
+
+}  // namespace
+
 SiriusContext::SlotGuard::SlotGuard(SiriusContext& ctx,
                                     ClientContext& context,
                                     sirius::exec::query_admission::access kind)
@@ -895,6 +907,20 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   : ActiveQuery(AdmittedQuery(ctx, ctx.acquire_query_lifecycle_slot(&context, kind), [&context] {
                   return context.IsInterrupted();
                 }).open(label, &context))
+{
+}
+
+SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
+  SiriusContext& ctx,
+  ClientContext& context,
+  std::string_view label,
+  sirius::exec::query_admission::permit permit)
+  : ActiveQuery([&] {
+      // The check that taking a slot makes.
+      refuse_nested_window(get_sirius_connection_state(context));
+      return AdmittedQuery(ctx, std::move(permit), [&context] { return context.IsInterrupted(); })
+        .open(label, &context);
+    }())
 {
 }
 
@@ -2517,10 +2543,7 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
   const sirius::exec::query_admission::permit* writer = nullptr;
   if (context) {
     auto state = get_sirius_connection_state(*context);
-    if (state && state->execution_window_active)
-      throw InvalidInputException(
-        "Nested Sirius execution windows are unsupported; concurrent FFI fragments require "
-        "separate execution contexts");
+    refuse_nested_window(state);
     if (state && state->has_pinned_update_guard()) {
       if (kind == sirius::exec::query_admission::access::maintenance)
         throw InvalidInputException(

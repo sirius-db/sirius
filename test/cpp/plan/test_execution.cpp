@@ -1,8 +1,9 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
 // The plans of TPC-H queries 6 and 1 handed to an execution in the orders a host can get them
-// in, and run as one fragment on the one rank of a loopback exchange; what an execution refuses;
-// and where it ends on the exchange. The rows are compared with DuckDB's on the CPU.
+// in, and run as one fragment on the one rank of a loopback exchange; the same plans run as a
+// fragment each, and a plan that arrives after the others were fused; what an execution
+// refuses; and where it ends on the exchange. The rows are compared with DuckDB's on the CPU.
 
 #include "exchange/loopback_workers.hpp"
 #include "plan/execution.hpp"
@@ -19,15 +20,23 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <filesystem>
 #include <future>
+#include <optional>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
+using sirius::exec::group_membership;
 using sirius::plan::execution;
 using sirius::plan::execution_bindings;
+using sirius::plan::run_unit;
 using sirius::test::exchange_utils::loopback_workers;
+using sirius::test::exchange_utils::next_group_id;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -82,33 +91,76 @@ void wait_within_two_minutes(execution& run,
   waited.get();
 }
 
+/// A query group of its own for an execution. Its deadline ends a run that would hang.
+group_membership own_group() { return group_membership{next_group_id(), {1, 2min}}; }
+
+template <class Predicate>
+bool await(Predicate done)
+{
+  auto const end = std::chrono::steady_clock::now() + 10s;
+  while (!done() && std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(1ms);
+  }
+  return done();
+}
+
+/// The one rank of a loopback exchange in the test engine.
+struct one_rank {
+  one_rank()
+    : con(engine_connection()),
+      runtime(con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state")),
+      ranks(1, gpu_of(con))
+  {
+  }
+
+  [[nodiscard]] sirius::exchange::exchange_service& service() { return *ranks.all[0].service; }
+
+  /// The group of an execution has ended, and execution @p query has ended on the exchange.
+  void check_ended(std::uint64_t query)
+  {
+    CHECK(service().has_retired(query));
+    CHECK(runtime->query_groups().live_groups() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+  }
+
+  duckdb::Connection con;
+  duckdb::shared_ptr<duckdb::SiriusContext> runtime;
+  loopback_workers ranks;
+};
+
 /// Adds @p plans to an execution in the order @p order, on the one rank of a loopback
 /// exchange, which gets every partition of @p edges, and returns the rows of the result. The
-/// execution alone holds the plans when it completes.
-std::vector<std::vector<duckdb::Value>> run_execution(std::vector<sirius::Plan> plans,
-                                                      const std::vector<std::size_t>& order,
-                                                      const std::vector<std::uint32_t>& edges,
-                                                      const std::string& id)
+/// execution alone holds the plans when it completes. With @p group the execution's fragments
+/// join it, and the execution has ended on the exchange when the wait is over.
+std::vector<std::vector<duckdb::Value>> run_execution(
+  std::vector<sirius::Plan> plans,
+  const std::vector<std::size_t>& order,
+  const std::vector<std::uint32_t>& edges,
+  const std::string& id,
+  std::optional<group_membership> group = std::nullopt,
+  run_unit unit                         = run_unit::fused)
 {
-  auto con = engine_connection();
-  loopback_workers ranks(1, gpu_of(con));
-  auto const bindings = bindings_of(ranks, id, edges);
-  auto const query    = query_of(plans, bindings);
+  one_rank rank;
+  auto bindings    = bindings_of(rank.ranks, id, edges);
+  bindings.group   = group;
+  auto const query = query_of(plans, bindings);
 
   std::vector<std::vector<duckdb::Value>> rows;
-  con.BeginTransaction();
+  rank.con.BeginTransaction();
   {
-    execution run(*con.context, bindings);
+    execution run(*rank.con.context, bindings, unit);
     for (auto index : order) {
-      run.add(*plans[index].c_plan());
+      auto const refused = run.add(*plans[index].c_plan());
+      if (refused) { FAIL(refused->node << ": " << refused->reason); }
     }
     plans.clear();
     auto const refused = run.complete();
     if (refused) { FAIL(refused->node << ": " << refused->reason); }
-    wait_within_two_minutes(run, *bindings.service, query);
+    wait_within_two_minutes(run, rank.service(), query);
+    if (group) { rank.check_ended(query); }
     rows = rows_of(*run.take_result());
   }
-  con.Rollback();
+  rank.con.Rollback();
   return rows;
 }
 
@@ -157,7 +209,7 @@ std::vector<sirius::Plan> q6_plans(std::vector<sirius::ScanSplit> splits)
 }
 
 /// The Int64 column @p column of the file @p path of @p table.
-sirius::PlanNode order_keys(const char* table, const std::string& path, const char* column)
+sirius::PlanNode keys_of(const char* table, const std::string& path, const char* column)
 {
   using namespace sirius;
   Field columns[] = {{column, DataType::int64, true}};
@@ -192,8 +244,8 @@ TEST_CASE("an execution returns the node the engine cannot run from complete()",
   using namespace sirius;
   auto con = engine_connection();
   // The engine builds a join from its right input, and this one leaves the side open.
-  auto const lines  = order_keys("lineitem", tpch().lineitem(), "l_orderkey");
-  auto const orders = order_keys("orders", tpch().orders(), "o_orderkey");
+  auto const lines  = keys_of("lineitem", tpch().lineitem(), "l_orderkey");
+  auto const orders = keys_of("orders", tpch().orders(), "o_orderkey");
   std::size_t key[] = {0};
   auto const joined =
     Plan::from_root(lines.hash_join(orders, JoinType::inner, JoinBuildSide::auto_, key, key)
@@ -223,6 +275,9 @@ TEST_CASE("an execution refuses a plan after complete() and a run before it", "[
 {
   using namespace sirius;
   auto con = engine_connection();
+  // The fragments of a run per plan are the members of a query group.
+  CHECK_THROWS_WITH(execution(*con.context, execution_bindings{}, run_unit::per_plan),
+                    ContainsSubstring("needs a query group"));
   // One plan without a port: the bindings name no rank and no exchange.
   auto const whole =
     Plan::from_root(
@@ -237,7 +292,8 @@ TEST_CASE("an execution refuses a plan after complete() and a run before it", "[
     CHECK_THROWS_AS((void)run.complete(), sirius::invalid_input_exception);
     run.add(*whole.c_plan());
     CHECK_FALSE(run.complete().has_value());
-    CHECK_THROWS_AS(run.add(*whole.c_plan()), sirius::invalid_input_exception);
+    // A late plan runs in the query group of the bindings, which state none.
+    CHECK_THROWS_WITH(run.add(*whole.c_plan()), ContainsSubstring("needs a query group"));
     CHECK_THROWS_AS((void)run.complete(), sirius::invalid_input_exception);
     CHECK_THROWS_AS(run.take_result(), sirius::invalid_input_exception);
     run.wait();
@@ -252,7 +308,7 @@ TEST_CASE("an execution refuses a plan after complete() and a run before it", "[
     run.add(*whole.c_plan());
     run.add(*whole.c_plan());
     CHECK_THROWS_AS((void)run.complete(), sirius::invalid_input_exception);
-    CHECK_THROWS_AS(run.add(*whole.c_plan()), sirius::invalid_input_exception);
+    CHECK_THROWS_WITH(run.add(*whole.c_plan()), ContainsSubstring("takes no further plan"));
     CHECK_THROWS_AS(run.wait(), sirius::invalid_input_exception);
   }
   con.Rollback();
@@ -382,4 +438,295 @@ TEST_CASE("an execution that is destroyed before its run ends on the exchange", 
   }
   CHECK(service.has_retired(query));
   con.Rollback();
+}
+
+TEST_CASE("the query group of an execution's bindings ends the execution on the exchange",
+          "[plan][execution][query_group]")
+{
+  auto con     = engine_connection();
+  auto runtime = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(1, gpu_of(con));
+  auto& service = *ranks.all[0].service;
+  auto plans    = q6_plans({share_of(tpch().lineitem(), 0, 1)});
+  auto bindings = bindings_of(ranks, "ended by its group", {1});
+  // Whatever number of members the host states, the execution's one fragment is the group. The
+  // deadline ends a run that would hang.
+  bindings.group = group_membership{next_group_id(), {4, 2min}};
+
+  con.BeginTransaction();
+  {
+    auto const query = query_of(plans, bindings);
+    execution run(*con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    REQUIRE_FALSE(run.complete().has_value());
+    CHECK_FALSE(service.has_retired(query));
+    wait_within_two_minutes(run, service, query);
+    CHECK(service.has_retired(query));
+    CHECK(runtime->query_groups().live_groups() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+    auto const rows = rows_of(*run.take_result());
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+  }
+  {
+    // The id of the group ended with it, so it refuses the fragment of another execution. No
+    // group ends that execution on the exchange: the execution does.
+    bindings.execution_id = "refused by its group";
+    auto const query      = query_of(plans, bindings);
+    execution run(*con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    REQUIRE_FALSE(run.complete().has_value());
+    CHECK_THROWS_WITH(run.wait(), ContainsSubstring("has ended"));
+    CHECK(service.has_retired(query));
+  }
+  {
+    // Destroyed before its run, the fragment never joined its group.
+    bindings.execution_id = "never joined its group";
+    bindings.group        = group_membership{next_group_id(), {1, 2min}};
+    auto const query      = query_of(plans, bindings);
+    {
+      execution run(*con.context, bindings);
+      for (const auto& plan : plans) {
+        run.add(*plan.c_plan());
+      }
+      REQUIRE_FALSE(run.complete().has_value());
+      CHECK_FALSE(service.has_retired(query));
+    }
+    CHECK(service.has_retired(query));
+    CHECK(runtime->query_groups().live_groups() == 0);
+  }
+  con.Rollback();
+}
+
+TEST_CASE("an execution that runs each plan as a fragment returns the rows of the fused run",
+          "[plan][execution][query_group]")
+{
+  auto const fused = run_execution(q1_plans(), {2, 1, 0}, {1, 2}, "q1 fused", own_group());
+  check_rows(fused, q1_expected());
+
+  // Every fragment is started before its sender: each waits for rows under the group's permit.
+  check_rows(run_execution(
+               q1_plans(), {2, 1, 0}, {1, 2}, "q1 readers first", own_group(), run_unit::per_plan),
+             fused);
+
+  // Every fragment is started before its reader: its rows wait on the exchange.
+  check_rows(run_execution(
+               q1_plans(), {0, 1, 2}, {1, 2}, "q1 senders first", own_group(), run_unit::per_plan),
+             fused);
+}
+
+TEST_CASE("a plan added after complete() runs as a fragment in the group of the fused one",
+          "[plan][execution][query_group]")
+{
+  auto const expected = q1_expected();
+  for (bool const during_wait : {false, true}) {
+    INFO("the late plan is added " << (during_wait ? "during" : "before") << " wait()");
+    one_rank rank;
+    auto const plans = q1_plans();
+    auto bindings    = bindings_of(rank.ranks, during_wait ? "late, waiting" : "late", {1, 2});
+    bindings.group   = own_group();
+    auto const query = query_of(plans, bindings);
+    std::vector<std::vector<duckdb::Value>> rows;
+    rank.con.BeginTransaction();
+    {
+      execution run(*rank.con.context, bindings);
+      run.add(*plans[2].c_plan());
+      run.add(*plans[1].c_plan());
+      REQUIRE_FALSE(run.complete().has_value());
+      // The scan, which the fused fragment of the other two plans reads from.
+      const sirius_plan& late = *plans[0].c_plan();
+      if (during_wait) {
+        auto waited = std::async(std::launch::async,
+                                 [&] { wait_within_two_minutes(run, rank.service(), query); });
+        CHECK(await([&] { return rank.runtime->admission_counts().active_queries == 1; }));
+        CHECK_FALSE(run.add(late).has_value());
+        waited.get();
+      } else {
+        CHECK_FALSE(run.add(late).has_value());
+        wait_within_two_minutes(run, rank.service(), query);
+      }
+      rank.check_ended(query);
+      rows = rows_of(*run.take_result());
+      CHECK_THROWS_WITH(run.add(late), ContainsSubstring("after the execution ended"));
+    }
+    rank.con.Rollback();
+    check_rows(rows, expected);
+  }
+}
+
+TEST_CASE("a failure of one plan of an execution stops the others, and wait() reports it",
+          "[plan][execution][query_group]")
+{
+  auto const missing =
+    (std::filesystem::path(tpch().directory) / "execution_no_such_file.parquet").string();
+  {
+    one_rank rank;
+    // The reader waits for the scan, whose file does not exist.
+    auto const plans = q6_plans({{missing, 0, 1024}});
+    auto bindings    = bindings_of(rank.ranks, "one plan fails", {1});
+    bindings.group   = own_group();
+    auto const query = query_of(plans, bindings);
+    rank.con.BeginTransaction();
+    {
+      execution run(*rank.con.context, bindings, run_unit::per_plan);
+      CHECK_FALSE(run.add(*plans[1].c_plan()).has_value());
+      CHECK_FALSE(run.add(*plans[0].c_plan()).has_value());
+      CHECK_FALSE(run.complete().has_value());
+      CHECK_THROWS_WITH(wait_within_two_minutes(run, rank.service(), query),
+                        ContainsSubstring("execution_no_such_file"));
+      rank.check_ended(query);
+      CHECK_THROWS_AS(run.take_result(), sirius::invalid_input_exception);
+    }
+    rank.con.Rollback();
+  }
+  // The engine admits the next execution.
+  auto const rows = run_execution(q6_plans({share_of(tpch().lineitem(), 0, 1)}),
+                                  {1, 0},
+                                  {1},
+                                  "after a failure",
+                                  own_group(),
+                                  run_unit::per_plan);
+  REQUIRE(rows.size() == 1);
+  CHECK(rows[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+}
+
+TEST_CASE("a plan that fails when it is added stops the others, and wait() reports it",
+          "[plan][execution][query_group]")
+{
+  one_rank rank;
+  auto const plans = q6_plans({share_of(tpch().lineitem(), 0, 1)});
+  auto bindings    = bindings_of(rank.ranks, "fails when added", {1});
+  bindings.group   = own_group();
+  auto const query = query_of(plans, bindings);
+  rank.con.BeginTransaction();
+  {
+    execution run(*rank.con.context, bindings, run_unit::per_plan);
+    CHECK_FALSE(run.add(*plans[1].c_plan()).has_value());
+    CHECK_THROWS_WITH(run.add(*plans[1].c_plan()),
+                      ContainsSubstring("a second plan with a result"));
+    CHECK_FALSE(run.complete().has_value());
+    CHECK_THROWS_WITH(wait_within_two_minutes(run, rank.service(), query),
+                      ContainsSubstring("a second plan with a result"));
+    rank.check_ended(query);
+  }
+  {
+    // A plan whose port states another contract than a plan added before it.
+    bindings.execution_id = "another contract when added";
+    bindings.group        = own_group();
+    sirius::Port two_senders{1, sirius::PartitionScheme::single, std::nullopt, {}, 1, 2};
+    execution run(*rank.con.context, bindings, run_unit::per_plan);
+    CHECK_FALSE(run.add(*plans[1].c_plan()).has_value());
+    auto const sender = sending(q6_partial({share_of(tpch().lineitem(), 0, 1)}), two_senders);
+    CHECK_THROWS_WITH(run.add(*sender.c_plan()),
+                      ContainsSubstring("edge 1") && ContainsSubstring("senders"));
+    CHECK_FALSE(run.complete().has_value());
+    CHECK_THROWS_WITH(wait_within_two_minutes(run, rank.service(), query_of(plans, bindings)),
+                      ContainsSubstring("edge 1"));
+  }
+  {
+    // A second plan that sends on an edge: each is prepared alone, so the execution sees it.
+    bindings.execution_id = "two senders when added";
+    bindings.group        = own_group();
+    execution run(*rank.con.context, bindings, run_unit::per_plan);
+    CHECK_FALSE(run.add(*plans[1].c_plan()).has_value());
+    CHECK_FALSE(run.add(*plans[0].c_plan()).has_value());
+    CHECK_THROWS_WITH(run.add(*plans[0].c_plan()), ContainsSubstring("two plans send on edge 1"));
+  }
+  rank.con.Rollback();
+  CHECK(rank.runtime->query_groups().live_groups() == 0);
+  CHECK(rank.runtime->admission_counts().active_queries == 0);
+}
+
+TEST_CASE("a runtime filter whose other end is in another plan is unsupported in a run per plan",
+          "[plan][execution][query_group]")
+{
+  using namespace sirius;
+  // The join's plan builds filter 1 from the part keys it reads on edge 1, for the scan of
+  // lineitem in the plan that sends on edge 2.
+  auto const parts = keys_of("part", tpch().part(), "p_partkey");
+  auto const lines = keys_of("lineitem", tpch().lineitem(), "l_partkey")
+                       .runtime_filter_source(1, 0, FilterWait::build)
+                       .value();
+  std::size_t key[] = {0};
+  std::vector<Plan> plans;
+  plans.push_back(sending(parts, Port{1}));
+  plans.push_back(sending(lines, Port{2}));
+  plans.push_back(
+    Plan::from_root(reading(lines.schema(), Port{2})
+                      .hash_join(reading(parts.schema(), Port{1}).runtime_filter_sink(1, 0).value(),
+                                 JoinType::inner,
+                                 JoinBuildSide::right,
+                                 key,
+                                 key)
+                      .value()
+                      .output("result")
+                      .value())
+      .value());
+
+  one_rank rank;
+  auto bindings    = bindings_of(rank.ranks, "filter, fused", {1, 2});
+  bindings.group   = own_group();
+  auto const query = query_of(plans, bindings);
+  rank.con.BeginTransaction();
+  {
+    // Fused, the filter's two ends are in one fragment.
+    execution run(*rank.con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    CHECK_FALSE(run.complete().has_value());
+  }
+  CHECK(rank.service().has_retired(query));
+  {
+    bindings.execution_id = "filter, per plan";
+    bindings.group        = own_group();
+    auto const alone      = query_of(plans, bindings);
+    execution run(*rank.con.context, bindings, run_unit::per_plan);
+    CHECK_FALSE(run.add(*plans[0].c_plan()).has_value());
+    auto const refused = run.add(*plans[1].c_plan());
+    REQUIRE(refused.has_value());
+    CHECK(refused->node == "RuntimeFilterSource");
+    CHECK_THAT(refused->reason, ContainsSubstring("is not in this fragment"));
+    // The execution cannot succeed without the plan: the fragment that runs stops, and wait()
+    // says why.
+    CHECK_FALSE(run.complete().has_value());
+    CHECK_THROWS_WITH(wait_within_two_minutes(run, rank.service(), alone),
+                      ContainsSubstring("RuntimeFilterSource"));
+    rank.check_ended(alone);
+  }
+  rank.con.Rollback();
+}
+
+TEST_CASE("an execution whose host ended it normally waits without a failure",
+          "[plan][execution][query_group]")
+{
+  one_rank rank;
+  auto const plans = q1_plans();
+  auto bindings    = bindings_of(rank.ranks, "ended normally", {1, 2});
+  bindings.group   = own_group();
+  auto const query = query_of(plans, bindings);
+  rank.con.BeginTransaction();
+  {
+    execution run(*rank.con.context, bindings);
+    run.add(*plans[2].c_plan());
+    run.add(*plans[1].c_plan());
+    REQUIRE_FALSE(run.complete().has_value());
+    rank.runtime->query_groups().cancel(
+      bindings.group->id,
+      std::make_exception_ptr(sirius::invalid_input_exception("QUERY_FINISHED")),
+      true);
+    // The group refuses the plan, which is no failure of an execution that had what it needed.
+    CHECK_THROWS_WITH(run.add(*plans[0].c_plan()), ContainsSubstring("has ended"));
+    CHECK_NOTHROW(wait_within_two_minutes(run, rank.service(), query));
+    CHECK_THROWS_AS(run.take_result(), sirius::invalid_input_exception);
+    // No fragment joined the group, so the execution ended itself on the exchange.
+    CHECK(rank.service().has_retired(query));
+  }
+  rank.con.Rollback();
+  CHECK(rank.runtime->query_groups().live_groups() == 0);
+  CHECK(rank.runtime->admission_counts().active_queries == 0);
 }
