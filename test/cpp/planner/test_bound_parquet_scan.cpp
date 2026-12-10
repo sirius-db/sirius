@@ -631,6 +631,53 @@ TEST_CASE("bound scan: scalar declarations require matching Parquet storage", "[
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a Parquet scan runs without a connection",
+                 "[bound_scan][integration]")
+{
+  auto desc = ids(write("native_window", "SELECT unnest([31, NULL, 17, 31])::BIGINT AS id"));
+  con.reset();
+
+  // Read the file here first so the connection-bound control cannot warm its footer.
+  auto leaf = build(desc);
+  auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
+    leaf->types,
+    leaf->estimated_cardinality,
+    std::make_shared<cucascade::shared_data_repository>());
+  sink->children.push_back(std::move(leaf));
+  auto window = duckdb::SiriusContext::AdmittedQuery::acquire(*runtime).open("bound_scan_native");
+  rows actual;
+  {
+    auto options =
+      std::make_shared<const sirius::operator_params>(runtime->get_config().get_operator_params());
+    sirius::sirius_engine engine(window, {std::move(options)});
+    engine.initialize_internal(*sink);
+    engine.execute();
+    REQUIRE(engine.plan_users_quiescent());
+    while (auto batch = sink->pull()) {
+      auto locked = (*batch)->to_read_only();
+      auto stream = utils::default_stream();
+      locked.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
+      stream.sync();
+      auto table = sirius::get_cudf_table_view(locked);
+      REQUIRE(table.num_columns() == 1);
+      REQUIRE(table.column(0).type().id() == cudf::type_id::INT64);
+      for (auto const& value : host_column(table.column(0), type_id::BIGINT)) {
+        actual.push_back({value});
+      }
+    }
+    REQUIRE(sink->drained());
+  }
+  REQUIRE_FALSE(std::move(window).finish().failure());
+
+  auto control = bound_scan_fixture{}.execute(desc);
+  if (control.error) { std::rethrow_exception(control.error); }
+  rows const expected{{std::nullopt}, {"17"}, {"31"}, {"31"}};
+  REQUIRE(control.values == expected);
+  std::sort(actual.begin(), actual.end());
+  CHECK(actual == control.values);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: an undeclared decimal256 does not hide declared rows",
                  "[bound_scan][integration]")
 {
