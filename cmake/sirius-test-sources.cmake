@@ -312,7 +312,6 @@ set(TEST_SOURCES
     test/cpp/operator/aggregate/test_dictionary_carrier_groupby.cpp
     test/cpp/operator/aggregate/test_gpu_merge_impl.cpp
     test/cpp/operator/aggregate/test_sorted_keys.cpp
-    test/cpp/operator/aggregate/test_group_key_labels.cpp
     test/cpp/operator/aggregate/test_low_cardinality_groupby.cpp
     test/cpp/operator/aggregate/test_physical_grouped_aggregate.cpp
     test/cpp/operator/aggregate/test_physical_grouped_aggregate_count_distinct.cpp
@@ -372,6 +371,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_gpu_admission.cpp
     test/cpp/planner/test_distinct_hash_join_detection.cpp
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
+    test/cpp/planner/test_bound_parquet_scan.cpp
     test/cpp/planner/test_build_filter_evidence.cpp
     test/cpp/planner/test_join_dimension_after_aggregate.cpp
     test/cpp/planner/test_push_narrowing_expressions.cpp

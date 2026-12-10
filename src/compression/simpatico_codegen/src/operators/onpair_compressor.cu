@@ -10,6 +10,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -214,12 +215,13 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::equal_any(
     throw std::invalid_argument("onpair: equality needs INT32 or INT64 row offsets");
   }
   auto const n_rows = static_cast<cudf::size_type>(offsets.size() - 1);
-  auto result       = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::BOOL8},
-                                               n_rows,
-                                               rmm::device_buffer(n_rows, stream, mr),
-                                               rmm::device_buffer{},
-                                               0);
-  auto* out         = result->mutable_view().data<std::uint8_t>();
+  auto result       = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::BOOL8},
+    n_rows,
+    rmm::device_buffer(n_rows, stream, mr),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
+  auto* out = result->mutable_view().data<std::uint8_t>();
   if (n_rows == 0) return result;
   if (n_tokens == 0) {
     // Every row is empty.
@@ -305,7 +307,11 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::decompress(
     launch(static_cast<std::uint8_t*>(out.data()), stream.get(), nullptr);
   }
   return std::make_unique<cudf::column>(
-    original_type, num_rows, std::move(out), rmm::device_buffer{}, 0);
+    original_type,
+    num_rows,
+    std::move(out),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
 }
 
 namespace {
