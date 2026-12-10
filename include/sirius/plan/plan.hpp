@@ -83,15 +83,31 @@ struct Measure {
   std::size_t column{};                                       ///< Zero-based input column.
   std::string name;                                           ///< Output column name.
 };
-/// One key of Relation::sort() or Relation::top_n(): an input column, its direction, and where
+/// Direction of a SortKey. Values may be copied between threads.
+/// @code{.cpp}
+/// auto direction = sirius::SortDirection::descending;
+/// @endcode
+enum class SortDirection : sirius_sort_direction {
+  ascending  = SIRIUS_SORT_ASCENDING,  ///< Least value first.
+  descending = SIRIUS_SORT_DESCENDING  ///< Greatest value first.
+};
+/// Where the NULLs of a SortKey go. Values may be copied between threads.
+/// @code{.cpp}
+/// auto nulls = sirius::NullOrder::first;
+/// @endcode
+enum class NullOrder : sirius_null_order {
+  last  = SIRIUS_NULLS_LAST,  ///< NULLs after every value.
+  first = SIRIUS_NULLS_FIRST  ///< NULLs before every value.
+};
+/// One key of PlanNode::sort() or PlanNode::top_n(): an input column, its direction, and where
 /// its NULLs go.
 /// @code{.cpp}
-/// sirius::SortKey key{0};
+/// sirius::SortKey key{0, sirius::SortDirection::descending};
 /// @endcode
 struct SortKey {
-  std::size_t column{};     ///< Zero-based input column.
-  bool descending{false};   ///< Largest first.
-  bool nulls_first{false};  ///< NULLs before every value.
+  std::size_t column{};                               ///< Zero-based input column.
+  SortDirection direction{SortDirection::ascending};  ///< Least or greatest value first.
+  NullOrder nulls{NullOrder::last};                   ///< NULLs after or before every value.
 };
 
 struct CaseBranch;
