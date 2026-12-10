@@ -41,15 +41,15 @@ jobs:
         with:
           debug-only: ${{ github.event_name == 'pull_request' }} # Dry run on PRs for testing
 
-          stale-issue-message: ':robot: This issue is stale because it has been open ${{ env.STALE_ISSUE_DAYS }} days with no activity. Remove `stale` label or comment to keep this issue open. Add the `stale ignore` label to exempt this issue from stale checks. If there is no further activity this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
-          close-issue-message: ':robot: This issue was closed because it has been stale for ${{ env.STALE_CLOSE_DAYS }} days with no activity.'
+          stale-issue-message: ':robot: This issue is stale because it has been open ${{ env.STALE_ISSUE_DAYS }} days with no activity. Authors or maintainers please comment with an update to keep this issue open and reset the timer. Maintainers can also add the `stale ignore` label to exempt this issue from stale checks if additional time is needed. If there is no further activity, this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
+          close-issue-message: ':robot: This issue was closed because it has had no activity for ${{ env.STALE_CLOSE_DAYS }} days after being marked `stale`. If needed, you can reopen this issue and post a comment on why the issue should be reopened.'
           exempt-issue-labels: 'stale ignore'
           days-before-issue-stale: ${{ env.STALE_ISSUE_DAYS }}
           days-before-issue-close: ${{ env.STALE_CLOSE_DAYS }}
           stale-issue-label: 'stale'
 
-          stale-pr-message: ':robot: This pull request is stale because it has been open ${{ env.STALE_PR_DAYS }} days with no activity. Remove `stale` label or comment to keep this PR open. Add the `stale ignore` label to exempt this PR from stale checks. If there is no further activity this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
-          close-pr-message: ':robot: This pull request was closed because it has been stale for ${{ env.STALE_CLOSE_DAYS }} days with no activity.'
+          stale-pr-message: ':robot: This PR is stale because it has been open ${{ env.STALE_PR_DAYS }} days with no activity. Authors or maintainers please comment with an update to keep this issue open and reset the timer. Maintainers can also add the `stale ignore` label to exempt this issue from stale checks if additional time is needed. If there is no further activity, this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
+          close-pr-message: ':robot: This PR was closed because it has had no activity for ${{ env.STALE_CLOSE_DAYS }} days after being marked `stale`. If needed, you can reopen this PR and post a comment on why the PR should be reopened.'
           exempt-pr-labels: 'stale ignore'
           exempt-draft-pr: false # Review draft PRs
           days-before-pr-stale: ${{ env.STALE_PR_DAYS }}
