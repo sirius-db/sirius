@@ -7,7 +7,6 @@
 #include <sirius/schema.hpp>
 
 #include <concepts>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -41,11 +40,12 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
   filter       = SIRIUS_NODE_FILTER,
   output       = SIRIUS_NODE_OUTPUT,
-  aggregate    = SIRIUS_NODE_AGGREGATE,
-  project      = SIRIUS_NODE_PROJECT,
-  sort         = SIRIUS_NODE_SORT,
-  top_n        = SIRIUS_NODE_TOP_N
+  aggregate = SIRIUS_NODE_AGGREGATE,
+  project = SIRIUS_NODE_PROJECT,
+  sort = SIRIUS_NODE_SORT,
+  top_n = SIRIUS_NODE_TOP_N
 };
+
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
 /// auto function = sirius::AggregateFunction::count_star;
@@ -99,7 +99,7 @@ enum class NullOrder : sirius_null_order {
   last  = SIRIUS_NULLS_LAST,  ///< NULLs after every value.
   first = SIRIUS_NULLS_FIRST  ///< NULLs before every value.
 };
-/// One key of PlanNode::sort() or PlanNode::top_n(): an input column, its direction, and where
+/// One key of Relation::sort() or Relation::top_n(): an input column, its direction, and where
 /// its NULLs go.
 /// @code{.cpp}
 /// sirius::SortKey key{0, sirius::SortDirection::descending};
@@ -109,6 +109,7 @@ struct SortKey {
   SortDirection direction{SortDirection::ascending};  ///< Least or greatest value first.
   NullOrder nulls{NullOrder::last};                   ///< NULLs after or before every value.
 };
+
 
 struct CaseBranch;
 /** @brief A typed expression retaining its input scope and children.
@@ -712,8 +713,7 @@ class PlanNode {
     sirius_schema_retain(borrowed);
     return Schema(borrowed);
   }
-  /// Share ownership of the input node, or return an empty optional for a scan. A filter, a
-  /// project node, an aggregate, a sort and a top-N have one.
+  /// Share ownership of the input node, or return an empty optional for a scan.
   /// @code{.cpp}
   /// auto input = filtered->input();
   /// @endcode
@@ -845,19 +845,19 @@ class Relation {
     }
   }
 
-  /// Compute one phase of a grouped aggregation over this node. The output is the key
-  /// columns in the given order followed by one column per measure, of the type Measure
-  /// states (two for a partial avg: its Float64 sum, then its Int64 count), so a partial
-  /// aggregate's output is the state a final aggregate reads. A key or measure column out
-  /// of range, a repeated key, a measure column that is not Int64 or Float64 (an avg reads
-  /// Float64, and a final count Int64), a repeated output name, or neither a key nor a
-  /// measure returns ErrorCode::invalid_argument. With keys and no measure, every phase
-  /// gives the distinct keys.
+  /// Compute a grouped aggregation over this node: final values from its rows. The output is
+  /// the key columns in the given order followed by one column per measure, of the type
+  /// Measure states. Any phase but AggregatePhase::single, a key or measure column out of
+  /// range, a repeated key, a sum or an avg of a column that is not Int32, Int64 or Float64, a
+  /// repeated output name, or neither a key nor a measure returns ErrorCode::invalid_argument.
+  /// With keys and no measure, the aggregate gives the distinct keys. Without keys the output
+  /// is exactly one row, also over an input of no rows: there a count_star and a count are 0
+  /// and every other measure is NULL. With keys, an input of no rows gives no rows.
   /// @code{.cpp}
   /// std::size_t keys[] = {0};
   /// sirius::Measure measures[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
-  /// auto partial = scan->aggregate(sirius::AggregatePhase::partial, keys, measures);
-  /// if (!partial) return std::unexpected(partial.error());
+  /// auto counted = scan->aggregate(sirius::AggregatePhase::single, keys, measures);
+  /// if (!counted) return std::unexpected(counted.error());
   /// @endcode
   [[nodiscard]] std::expected<Relation, Error> aggregate(
     AggregatePhase phase,
@@ -904,7 +904,9 @@ class Relation {
       std::vector<sirius_sort_key> descriptors;
       descriptors.reserve(keys.size());
       for (const auto& key : keys)
-        descriptors.push_back({key.column, key.descending, key.nulls_first});
+        descriptors.push_back({key.column,
+                               static_cast<sirius_sort_direction>(key.direction),
+                               static_cast<sirius_null_order>(key.nulls)});
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
       const auto status =
@@ -922,7 +924,7 @@ class Relation {
   /// significant. The result keeps this node's schema. No key, a key column out of range, a
   /// repeated key column or a limit of 0 returns ErrorCode::invalid_argument.
   /// @code{.cpp}
-  /// sirius::SortKey keys[] = {{0, true}, {1}};
+  /// sirius::SortKey keys[] = {{0, sirius::SortDirection::descending}, {1}};
   /// auto first = merged->top_n(100, keys);
   /// @endcode
   [[nodiscard]] std::expected<Relation, Error> top_n(std::uint64_t limit,
@@ -932,7 +934,9 @@ class Relation {
       std::vector<sirius_sort_key> descriptors;
       descriptors.reserve(keys.size());
       for (const auto& key : keys)
-        descriptors.push_back({key.column, key.descending, key.nulls_first});
+        descriptors.push_back({key.column,
+                               static_cast<sirius_sort_direction>(key.direction),
+                               static_cast<sirius_null_order>(key.nulls)});
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
       const auto status        = sirius_plan_top_n(
