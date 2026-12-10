@@ -3111,15 +3111,11 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "substrait"
-version = "0.66.0"
+version = "0.66.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "892142c7b6e01b8d0bf63349ae22369094bfb66730cd330c970e003dcf962319"
+checksum = "6334f96ea7f84432f8f9185260b1b1eb0956b79d9625e31f4a12601da1a5752b"
 dependencies = [
- "indexmap",
- "prost",
  "semver",
- "serde",
- "serde_json",
  "substrait-extensions",
  "substrait-prost",
  "toml",
