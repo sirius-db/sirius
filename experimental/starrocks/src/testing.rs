@@ -1,6 +1,7 @@
 //! Seams for the tests of this crate's users, behind the feature `testing`: the real service
-//! with an injected translation, and, with the engine linked, the witness of one attempt on
-//! the engine's worker. A witness observes and pauses; it decides no result.
+//! with an injected translation or with the host's settings for lake scans, and, with the
+//! engine linked, the witness of one attempt on the engine's worker. A witness observes and
+//! pauses; it decides no result.
 
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use starrocks_thrift::internal_service::{TExecBatchPlanFragmentsParams, TExecPla
 
 use crate::compute_node_service::SiriusComputeNodeService;
 use crate::fragment_executor::FragmentExecutor;
+use crate::lake_host::LakeHost;
 use crate::lake_submit::{Completion, EngineCapability, InstanceId};
 pub use crate::proto::starrocks::{PFetchDataResult, StatusPb};
 use crate::result_store::FragmentInstanceId;
@@ -51,6 +53,19 @@ impl ServiceAdapter {
     ) -> Self {
         Self {
             service: SiriusComputeNodeService::for_tests(executor, capability, translate),
+        }
+    }
+
+    /// A service that dispatches to `executor`, asks `capability` what the library speaks, and
+    /// translates as a compute node does: with the translator, the ticket of each dispatch
+    /// and the receipt `lake_host` has for it. Its switch for declared scans is off.
+    pub fn with_lake_host(
+        executor: Arc<dyn FragmentExecutor>,
+        capability: Arc<dyn EngineCapability>,
+        lake_host: LakeHost,
+    ) -> Self {
+        Self {
+            service: SiriusComputeNodeService::with_engine(executor, capability, false, lake_host),
         }
     }
 

@@ -1890,6 +1890,7 @@ dependencies = [
  "prost-build",
  "protox 0.10.0",
  "quote",
+ "serde_json",
  "sirius-ffi",
  "starrocks-plan-translator",
  "starrocks-thrift",
@@ -1943,6 +1944,8 @@ name = "starrocks-plan-translator"
 version = "0.1.0"
 dependencies = [
  "prost",
+ "serde",
+ "serde_json",
  "starrocks-thrift",
  "substrait",
  "thiserror",

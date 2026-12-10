@@ -1,6 +1,6 @@
 //! Per-scan-node parquet file paths collected from a fragment's broker scan ranges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use starrocks_thrift::exprs::TExprNodeType;
 use starrocks_thrift::internal_service::{TExecPlanFragmentParams, TScanRangeParams};
@@ -65,16 +65,25 @@ impl ScanFilePaths {
     pub(crate) fn from_fragment(
         params: &TExecPlanFragmentParams,
         desc: &DescriptorTable,
+        declared: &BTreeSet<i32>,
     ) -> Result<Self> {
         let mut paths = Self::default();
         let Some(exec_params) = params.params.as_ref() else {
             return Ok(paths);
         };
+        // The ranges of a node in `declared` belong to a declared lake scan, which has read
+        // and checked them: they are not broker ranges.
         for (node_id, ranges) in &exec_params.per_node_scan_ranges {
+            if declared.contains(node_id) {
+                continue;
+            }
             paths.add_ranges(*node_id, ranges, desc)?;
         }
         if let Some(per_driver) = exec_params.node_to_per_driver_seq_scan_ranges.as_ref() {
             for (node_id, per_seq) in per_driver {
+                if declared.contains(node_id) {
+                    continue;
+                }
                 // A node must appear in exactly one of the two scan-range maps.
                 // StarRocks keeps them disjoint (LocalFragmentAssignmentStrategy),
                 // but that contract is invisible here, so enforce it locally: a node

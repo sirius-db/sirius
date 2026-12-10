@@ -18,6 +18,8 @@ use substrait::proto::{
 use crate::descriptor_table::{DescriptorTable, SlotKey};
 use crate::error::{Result, TranslateError};
 use crate::expr_translator::{self, ExprContext, TranslateExpr};
+use crate::lake::CnReason;
+use crate::lake_translate::{LakeBinding, lake_scan_table_name};
 use crate::row_layout::RowLayout;
 use crate::scan_paths::ScanFilePaths;
 use crate::type_mapper;
@@ -64,6 +66,8 @@ struct PlanContext<'a> {
     scan_paths: &'a ScanFilePaths,
     /// Input streams bound to exchange nodes, keyed by receiver node id.
     exchange_inputs: &'a HashMap<i32, &'a ExchangeInput>,
+    /// The declared scans of the fragment's `HDFS_SCAN_NODE`s.
+    lake: &'a LakeBinding,
     /// Substrait extension registry shared across the whole plan.
     registry: &'a mut ExtensionRegistry,
     /// Stream schemas recorded as exchanges are lowered, in translation order.
@@ -80,12 +84,14 @@ impl<'a> PlanContext<'a> {
         desc: &'a DescriptorTable,
         scan_paths: &'a ScanFilePaths,
         exchange_inputs: &'a HashMap<i32, &'a ExchangeInput>,
+        lake: &'a LakeBinding,
         registry: &'a mut ExtensionRegistry,
     ) -> Self {
         Self {
             desc,
             scan_paths,
             exchange_inputs,
+            lake,
             registry,
             stream_inputs: Vec::new(),
             consumed_above: HashMap::new(),
@@ -260,12 +266,19 @@ fn translate_file_scan(
     translate_scan(node, children, tuple_id, ctx)
 }
 
-/// Builds a named-table read for `HDFS_SCAN_NODE`.
+/// Builds the read of the scan declared for an `HDFS_SCAN_NODE`: the table the engine reserves
+/// for the scan's id, with the tuple's schema, under the node's filter conjuncts. Such a node is
+/// never read by the name of its table.
 fn translate_hdfs_scan(
     node: &TPlanNode,
     children: Vec<TranslatedRel>,
     ctx: &mut PlanContext<'_>,
 ) -> Result<TranslatedRel> {
+    expect_children(node, &children, 0)?;
+    // Every such node of a fragment is declared before any node is translated.
+    let scan_id = ctx.lake.scan_id(node.node_id).ok_or_else(|| {
+        TranslateError::lake(CnReason::MISSING_EVIDENCE, Some(node.node_id), "receipt")
+    })?;
     // `hdfs_scan_node.tuple_id` is optional, so fall back to the node row layout.
     let tuple_id = node
         .hdfs_scan_node
@@ -276,7 +289,20 @@ fn translate_hdfs_scan(
             context: "HDFS_SCAN_NODE",
             field: "tuple_id",
         })?;
-    translate_scan(node, children, tuple_id, ctx)
+    let input = TranslatedRel {
+        rel: Rel {
+            rel_type: Some(rel::RelType::Read(Box::new(ReadRel {
+                base_schema: Some(ctx.desc.named_struct(tuple_id)?),
+                read_type: Some(ReadType::NamedTable(NamedTable {
+                    names: vec![lake_scan_table_name(scan_id)],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }))),
+        },
+        layout: RowLayout::from_tuples(ctx.desc, &[tuple_id])?,
+    };
+    apply_conjuncts(input, node, ctx)
 }
 
 /// Builds a leaf named-table read for `tuple_id` and applies any filter conjuncts.
@@ -358,9 +384,10 @@ pub(crate) fn translate_plan(
     desc: &DescriptorTable,
     scan_paths: &ScanFilePaths,
     exchange_inputs: &HashMap<i32, &ExchangeInput>,
+    lake: &LakeBinding,
     registry: &mut ExtensionRegistry,
 ) -> Result<TranslatedFragment> {
-    let mut ctx = PlanContext::new(desc, scan_paths, exchange_inputs, registry);
+    let mut ctx = PlanContext::new(desc, scan_paths, exchange_inputs, lake, registry);
     let root = plan.translate(&mut ctx)?;
     // Carried common-expr columns are internal to the fragment; the sink row is the descriptor
     // row the receiver's `input_row_tuples` describes.
@@ -380,6 +407,27 @@ pub(crate) fn translate_plan(
         root,
         stream_inputs: ctx.stream_inputs,
     })
+}
+
+/// The slot each output slot of a projection passes on unchanged: the `(tuple, slot)` of the
+/// projection's row, and the `(tuple, slot)` its expression is a bare reference to.
+pub(crate) fn slot_aliases(plan: &TPlan) -> HashMap<(i32, i32), (i32, i32)> {
+    let mut aliases = HashMap::new();
+    for node in &plan.nodes {
+        let (Some(project), [tuple]) = (node.project_node.as_ref(), node.row_tuples.as_slice())
+        else {
+            continue;
+        };
+        for (slot, expr) in project.slot_map.iter().flatten() {
+            if let [reference] = expr.nodes.as_slice()
+                && reference.node_type == TExprNodeType::SLOT_REF
+                && let Some(source) = reference.slot_ref.as_ref()
+            {
+                aliases.insert((*tuple, *slot), (source.tuple_id, source.slot_id));
+            }
+        }
+    }
+    aliases
 }
 
 /// Common-expr slots, per `PROJECT_NODE`, that an ancestor reads even though no output tuple
@@ -1310,10 +1358,11 @@ pub(crate) fn project_exprs(
     registry: &mut ExtensionRegistry,
 ) -> Result<TranslatedRel> {
     // Root projections evaluate over already-translated inputs, so there are no
-    // scan nodes to resolve file paths for.
+    // scan nodes to resolve file paths or declared scans for.
     let scan_paths = ScanFilePaths::default();
     let exchange_inputs = HashMap::new();
-    let mut ctx = PlanContext::new(desc, &scan_paths, &exchange_inputs, registry);
+    let lake = LakeBinding::default();
+    let mut ctx = PlanContext::new(desc, &scan_paths, &exchange_inputs, &lake, registry);
     project_exprs_with_context(input, exprs, &mut ctx)
 }
 

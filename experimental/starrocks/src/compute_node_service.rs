@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use crate::fragment_executor::StubExecutor;
 use crate::fragment_executor::{FragmentExecutor, FragmentResult};
+use crate::lake_host::LakeHost;
 use crate::lake_submit::{
     self, AttemptId, Completion, EngineCapability, InstanceId, StoreSetHandle, Submission,
     SubmissionObserver,
@@ -15,10 +16,12 @@ use crate::proto::starrocks::{
     PExecPlanFragmentResult, PFetchDataRequest, PFetchDataResult, PGetFileSchemaRequest,
     PGetFileSchemaResult, PSlotDescriptor, StatusPb, p_internal_service_brpc::PInternalService,
 };
+use crate::redact::redact_debug;
 use crate::result_encoder::{self, ThriftBinary};
 use crate::result_store::{Ended, Fetched, FragmentInstanceId, Kept, RESULT_OVERHEAD, ResultStore};
 use starrocks_plan_translator::{
-    LakeClassKind, LakeOutcome, PlanTranslator, ReasonCode, TranslatedPlan,
+    AttemptKey, LakeClassKind, LakeOutcome, PlanTranslator, ReasonCode, TranslateError,
+    TranslatedPlan,
 };
 use starrocks_thrift::{
     data_sinks::{TDataSinkType, TResultSinkType},
@@ -58,8 +61,9 @@ pub(crate) struct SiriusComputeNodeService {
     /// What the service handed on, in counts.
     #[cfg(feature = "testing")]
     counters: Arc<Counters>,
-    /// The epoch of the next attempt.
-    epoch: Arc<AtomicU64>,
+    /// What the host designates for scans of lake tables: where they may read, the epoch of
+    /// this node's tickets and the receipts of the attempts.
+    lake_host: Arc<LakeHost>,
     /// A translation that stands in for the translator's.
     #[cfg(feature = "testing")]
     translate_with: Option<TranslateWith>,
@@ -82,9 +86,7 @@ impl std::fmt::Debug for Capability {
 
 /// A translation that stands in for the translator's, for tests.
 #[cfg(feature = "testing")]
-pub(crate) type TranslateFn = dyn Fn(
-        &TExecPlanFragmentParams,
-    ) -> std::result::Result<TranslatedPlan, starrocks_plan_translator::TranslateError>
+pub(crate) type TranslateFn = dyn Fn(&TExecPlanFragmentParams) -> std::result::Result<TranslatedPlan, TranslateError>
     + Send
     + Sync;
 
@@ -245,15 +247,22 @@ impl SiriusComputeNodeService {
     /// Builds the service with a caller-provided fragment executor (e.g. the GPU-backed
     /// `SiriusEngine`), shared across BRPC connections via the `Arc`.
     pub(crate) fn with_executor(executor: Arc<dyn FragmentExecutor>) -> Self {
-        Self::with_engine(executor, Arc::new(lake_submit::NoLakeCapability), false)
+        Self::with_engine(
+            executor,
+            Arc::new(lake_submit::NoLakeCapability),
+            false,
+            LakeHost::default(),
+        )
     }
 
     /// Builds the service for an engine: `capability` says what the linked library speaks of
-    /// declared scans, and `lake_enabled` is this compute node's switch for them.
+    /// declared scans, `lake_enabled` is this compute node's switch for them, and `lake_host`
+    /// is what the host designates for scans of lake tables.
     pub(crate) fn with_engine(
         executor: Arc<dyn FragmentExecutor>,
         capability: Arc<dyn EngineCapability>,
         lake_enabled: bool,
+        lake_host: LakeHost,
     ) -> Self {
         Self {
             translator: PlanTranslator::new(),
@@ -264,7 +273,7 @@ impl SiriusComputeNodeService {
             lake_enabled: Arc::new(AtomicBool::new(lake_enabled)),
             #[cfg(feature = "testing")]
             counters: Arc::default(),
-            epoch: Arc::new(AtomicU64::new(1)),
+            lake_host: Arc::new(lake_host),
             #[cfg(feature = "testing")]
             translate_with: None,
             #[cfg(feature = "testing")]
@@ -435,8 +444,43 @@ impl SiriusComputeNodeService {
             }
             return Ok(());
         }
-        let translated = self.translate_fragment_logged(&params, dump_seq)?;
+        let translated = match self.translate_fragment_logged(&params, dump_seq) {
+            Ok(translated) => translated,
+            Err(TranslateError::Lake { outcome, .. }) => {
+                return Err(self.refuse_translation(dispatch, outcome));
+            }
+            Err(err) => return Err(err.to_string().into()),
+        };
         self.execute_and_buffer(&params, translated, dispatch)
+    }
+
+    /// The translation refused the fragment's scans of lake tables. Nothing is submitted. The
+    /// refusal is the outcome of the instance: its dispatch replies with it, and a fetch of
+    /// the instance gets it.
+    fn refuse_translation(
+        &self,
+        dispatch: Option<Dispatch<'_>>,
+        outcome: LakeOutcome,
+    ) -> DispatchError {
+        if let Some(mut dispatch) = dispatch
+            && let Some(generation) = dispatch.generation
+            && self.results.declare(dispatch.id, generation)
+        {
+            dispatch.end(Ended::Refused(outcome));
+        }
+        DispatchError::lake("refused", &outcome)
+    }
+
+    /// The ticket of a dispatch: the query of the request and the epoch the host chose for
+    /// this compute node. It is selected before the fragment is translated and independently
+    /// of any receipt.
+    fn ticket(&self, params: &TExecPlanFragmentParams) -> Option<AttemptId> {
+        let exec = params.params.as_ref()?;
+        Some(AttemptId {
+            query_hi: exec.query_id.hi,
+            query_lo: exec.query_id.lo,
+            epoch: self.lake_host.epoch,
+        })
     }
 
     /// Restores descriptor tables omitted by StarRocks's per-query cache protocol.
@@ -477,7 +521,9 @@ impl SiriusComputeNodeService {
     }
 
     /// Writes the received fragment params to `$SIRIUS_CN_DUMP_FRAGMENTS/fragment-<seq>.txt`
-    /// (debug format) for offline plan analysis. No-op when the variable is unset.
+    /// for offline plan analysis: their debug form with every text replaced that is not a
+    /// name of the plan, so no location, credential, entity tag, default value or literal is
+    /// written ([`redact_debug`]). No-op when the variable is unset.
     fn dump_fragment(params: &TExecPlanFragmentParams) -> Option<u64> {
         use std::sync::atomic::{AtomicU64, Ordering};
         let Ok(dir) = std::env::var("SIRIUS_CN_DUMP_FRAGMENTS") else {
@@ -486,7 +532,7 @@ impl SiriusComputeNodeService {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::path::Path::new(&dir).join(format!("fragment-{seq:04}.txt"));
-        if let Err(err) = std::fs::write(&path, format!("{params:#?}")) {
+        if let Err(err) = std::fs::write(&path, redact_debug(&format!("{params:#?}"))) {
             tracing::warn!(error = %err, path = %path.display(), "failed to dump fragment params");
         }
         Some(seq)
@@ -611,10 +657,9 @@ impl SiriusComputeNodeService {
                 }
             }
         };
-        let attempt = AttemptId {
-            query_hi: exec.query_id.hi,
-            query_lo: exec.query_id.lo,
-            epoch: self.epoch.fetch_add(1, Ordering::Relaxed),
+        // The attempt of the submission is the ticket the fragment was translated with.
+        let Some(attempt) = self.ticket(params) else {
+            return Ended::Refused(lake_submit::unsupported_topology());
         };
         #[cfg(feature = "testing")]
         self.counters
@@ -816,15 +861,10 @@ impl SiriusComputeNodeService {
         &self,
         params: &TExecPlanFragmentParams,
         dump_seq: Option<u64>,
-    ) -> std::result::Result<TranslatedPlan, String> {
-        #[cfg(feature = "testing")]
-        if let Some(translate) = &self.translate_with {
-            return (translate.0)(params).map_err(|err| err.to_string());
-        }
-        let translated = self
-            .translator
-            .translate_fragment(params)
-            .map_err(|err| err.to_string())?;
+    ) -> std::result::Result<TranslatedPlan, TranslateError> {
+        let translated = self.translate(params)?;
+        // The plan reads a declared scan by the name the engine reserves for it: neither the
+        // plan nor this line holds a location.
         info!(
             output_names = ?translated.output_names,
             plan = ?translated.plan,
@@ -832,6 +872,36 @@ impl SiriusComputeNodeService {
         );
         Self::dump_substrait(&translated, dump_seq);
         Ok(translated)
+    }
+
+    /// Translates a fragment. The scans of lake tables are declared with the receipt of the
+    /// dispatch's ticket, when the host has one, or the fragment is refused.
+    fn translate(
+        &self,
+        params: &TExecPlanFragmentParams,
+    ) -> std::result::Result<TranslatedPlan, TranslateError> {
+        #[cfg(feature = "testing")]
+        if let Some(translate) = &self.translate_with {
+            return (translate.0)(params);
+        }
+        let Some(ticket) = self.ticket(params) else {
+            return self.translator.translate_fragment(params);
+        };
+        let receipt = self
+            .lake_host
+            .receipts
+            .as_ref()
+            .and_then(|source| source.receipt_for(&ticket, params));
+        self.translator.translate_fragment_with_receipt(
+            params,
+            &self.lake_host.config,
+            &AttemptKey {
+                query_hi: ticket.query_hi,
+                query_lo: ticket.query_lo,
+                epoch: ticket.epoch,
+            },
+            receipt.as_deref(),
+        )
     }
 
     /// Writes the translated Substrait plan bytes to `$SIRIUS_CN_DUMP_FRAGMENTS/plan-<seq>.substrait`
@@ -985,7 +1055,7 @@ impl SiriusComputeNodeService {
         capability: Arc<dyn EngineCapability>,
         translate: Box<TranslateFn>,
     ) -> Self {
-        let mut service = Self::with_engine(executor, capability, false);
+        let mut service = Self::with_engine(executor, capability, false, LakeHost::default());
         service.translate_with = Some(TranslateWith(Arc::from(translate)));
         service
     }
@@ -1372,6 +1442,106 @@ mod tests {
         let result = PFetchDataResult::decode(fetch.body.as_slice()).unwrap();
         assert_eq!(result.status.status_code, TStatusCode::INTERNAL_ERROR.0);
         assert!(fetch.attachment.is_empty());
+    }
+
+    #[test]
+    fn a_scan_of_a_lake_table_without_a_receipt_is_refused_with_its_class() {
+        use crate::lake_host::ReceiptSource;
+        use starrocks_plan_translator::{AssignmentReceipt, CnReason, HostConfig};
+
+        /// A host that has no receipt, and remembers which tickets it was asked for.
+        #[derive(Default)]
+        struct Asked(Mutex<Vec<AttemptId>>);
+        impl ReceiptSource for Asked {
+            fn receipt_for(
+                &self,
+                attempt: &AttemptId,
+                _: &TExecPlanFragmentParams,
+            ) -> Option<Arc<AssignmentReceipt>> {
+                self.0.lock().unwrap().push(*attempt);
+                None
+            }
+        }
+        /// An executor that must not be reached.
+        #[derive(Debug)]
+        struct Unreached;
+        impl FragmentExecutor for Unreached {
+            fn execute(&self, _: &TranslatedPlan) -> std::result::Result<FragmentResult, String> {
+                panic!("a refused fragment was executed");
+            }
+            fn submit(&self, _: Submission) -> Completion {
+                panic!("a refused fragment was submitted");
+            }
+            fn usage(&self) -> lake_submit::QueueUsage {
+                lake_submit::QueueUsage {
+                    submissions: 0,
+                    submission_bytes: 0,
+                    built_unrun: 0,
+                    parked_bytes: 0,
+                }
+            }
+        }
+
+        let asked = Arc::new(Asked::default());
+        let service = SiriusComputeNodeService::with_engine(
+            Arc::new(Unreached),
+            Arc::new(lake_submit::NoLakeCapability),
+            false,
+            LakeHost {
+                config: HostConfig {
+                    authorized_prefixes: vec!["s3://bucket/".to_string()],
+                },
+                epoch: 5,
+                receipts: Some(asked.clone()),
+            },
+        );
+        let mut params = supported_fragment();
+        let plan = params.fragment.as_mut().unwrap();
+        plan.output_sink = Some(result_sink());
+        plan.plan.as_mut().unwrap().nodes[0].node_type = TPlanNodeType::HDFS_SCAN_NODE;
+        params.params = Some(exec_params(TUniqueId::new(3, 4), TUniqueId::new(0, 41)));
+
+        let reply = route(
+            &service,
+            methods::EXEC_PLAN_FRAGMENT,
+            PExecPlanFragmentRequest {
+                attachment_protocol: Some("binary".to_string()),
+            }
+            .encode_to_vec(),
+            serialize_binary(&params),
+        );
+        let status = PExecPlanFragmentResult::decode(reply.body.as_slice())
+            .unwrap()
+            .status;
+        assert_eq!(status.status_code, TStatusCode::NOT_IMPLEMENTED_ERROR.0);
+        let refusal = "declared scan refused: unsupported, cn_lake_missing_evidence, phase 2";
+        assert_eq!(status.error_msgs, [refusal]);
+        // The host was asked once, for the ticket of the dispatch: its query and the epoch.
+        assert_eq!(
+            *asked.0.lock().unwrap(),
+            [AttemptId {
+                query_hi: 3,
+                query_lo: 4,
+                epoch: 5
+            }]
+        );
+        // The refusal is the outcome of the instance: a fetch gets it.
+        let fetch = route(
+            &service,
+            methods::FETCH_DATA,
+            fetch_request(0, 41),
+            Vec::new(),
+        );
+        let fetched = PFetchDataResult::decode(fetch.body.as_slice()).unwrap();
+        assert_eq!(
+            fetched.status.status_code,
+            TStatusCode::NOT_IMPLEMENTED_ERROR.0
+        );
+        assert!(fetch.attachment.is_empty());
+        assert_eq!(
+            CnReason::MISSING_EVIDENCE.wire_token(),
+            "cn_lake_missing_evidence"
+        );
     }
 
     #[test]

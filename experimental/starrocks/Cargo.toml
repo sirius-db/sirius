@@ -28,6 +28,8 @@ heck = "0.5"
 prettyplease = "0.3.0"
 proc-macro2 = "1"
 quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 syn = { version = "3", features = ["full", "parsing"] }
 substrait = { version = "0.65.0", features = ["protox"] }
 thiserror = "2"
@@ -83,6 +85,8 @@ quote.workspace = true
 syn.workspace = true
 
 [dev-dependencies]
+# The tests of the service read the translator's fixtures of scan assignments.
+serde_json.workspace = true
 # The engine integration test builds a local_files Substrait plan + a parquet fixture.
 substrait.workspace = true
 tempfile = "3"

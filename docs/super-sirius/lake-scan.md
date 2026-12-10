@@ -409,3 +409,113 @@ column or of another reason's text goes to the frontend.
 The crate's feature `testing` adds seams for its tests — the service with an injected
 translation, and a witness of one attempt on the engine's worker. It is not for production
 builds.
+
+## Translating scans of lake tables on the StarRocks compute node
+
+The translator of the experimental StarRocks compute node
+(`experimental/starrocks/crates/starrocks-plan-translator`) turns an `HDFS_SCAN_NODE` of a
+fragment into a declared scan. The plan reads the scan as the named table
+`lake_scan_table_name(id)`, the name the engine reserves for scan `id`; the id is the node's id.
+Such a node is declared or the fragment is refused: it is never read by the name of its table.
+The entries are `PlanTranslator::translate_fragment_with_receipt` and
+`translate_fragment_with_exchange_inputs_and_receipt`; the entries without a receipt refuse a
+fragment that has such a node.
+
+**What the translation is given.** Beside the fragment it takes three things. `HostConfig` is
+what the host designates for this compute node: the `s3://` prefixes declared scans may read
+under. `AttemptKey` is the ticket of the attempt — the query and an epoch — which the caller
+selects on its own. `AssignmentReceipt` is the evidence of that attempt, made by the host or
+read from a manifest that was frozen before the run (`AssignmentReceipt::from_manifest`; the
+module `lake_evidence` describes the manifest). The translator never derives evidence from the
+fragment it judges. The receipt says what a fragment cannot show: which frontend build and
+settings produced the assignment, the instances of the attempt, and per scan that its assignment
+is complete, the exact ranges, the files with their sizes and whether they can change, and for
+an Iceberg table the snapshot, the delete files with their edges and where the value of each
+field comes from.
+
+**Two profiles.** A scan of a file external table with a receipt for plain files is declared
+with the profile `parquet_files`: its columns are bound by exact name, have no field id and must
+be in every file; a file has no visibility and no delete. A scan of an Iceberg table with a
+receipt for Iceberg is declared with the profile `iceberg`: a column has the one current field
+id of the table's schema with its name; a field the receipt calls `null_when_absent` is declared
+`null_if_absent`, a `physical` one `required`, and any other source refuses the scan. A data
+file whose ranges list delete files is `listed` with those files, which have to be position
+deletes in Parquet and exactly the edges of the receipt; a file whose ranges carry no list is
+`proved_empty`; a list that is present and empty proves nothing and is refused. Another kind of
+table is refused.
+
+**What is checked.** The descriptor table is read first: in a fragment that scans a lake table a
+materialized slot without a type is `cn_lake_missing_evidence`, a slot without its id or its
+tuple is `cn_lake_invalid_assignment`, and a type the plan cannot carry is
+`cn_lake_unsupported_scan`. Then the checks run in this order, and the first that fails refuses
+the fragment before anything is declared. The id of a scan node of a lake table is the id of no
+other node of the plan. A range of a lake table is assigned to a scan node of that kind and
+selects no other kind of scan; assigned to anything else, the fragment is refused and is not
+read in another way. The ticket is of the query the request names, and the receipt is of the
+ticket; the frontend build is the one this workspace's Thrift definitions come from, and its
+incremental scan ranges and its identity-column optimization are off; the host designated at
+least one prefix. The attempt has one instance, which is this fragment, a root with a result
+sink and without an exchange, and what the request says of it agrees: one instance on this node,
+the only sender of its fragment, which sends to no one and to which no one sends. Every scan of
+the receipt names a scan node of the fragment, and every such node has one scan in the receipt,
+complete and of this instance. Every field of the scan node and of a range is used as it is
+meant, is known not to change the rows, or refuses the scan: a payload refuses whatever its flag
+says, a flag that is present and false refuses nothing, and what only prunes — the min/max
+conjuncts — is dropped. The scan's tuple is the one row of its node and names one table. The
+ranges of both assignment maps, taken together, are exactly the ranges of the receipt, no two
+ranges of a file share a byte, whatever empty range lies between them, and the files they name
+are exactly its inventory, with its sizes. A file that can change needs a strong entity tag in
+the receipt, for data files and delete files alike; a tag that is given has to be one by the
+rule the engine opens a file with, and it is carried on the declaration.
+
+**Locations and ranges.** A location is the producer's spelling: the full path of a range, or
+the table's location followed by the relative path, with nothing joined or normalized; when both
+are given they have to agree. One file is declared once, with all its ranges in the order they
+were sent, or as a whole file when its one range is `[0, size)`. `TranslatedPlan::raw_ranges`
+keeps every range as it was sent, with the map and the list it came in.
+
+**Stores.** The cloud configuration of the scan nodes gives the settings of the store, property
+by property: the endpoint, the region, the access key, the secret key and the session token of
+S3 with path-style addressing. A property without a value is not set. A setting for a role, for
+the SDK's or the instance's own credentials or for another cloud, an unknown property with a
+value, a location that is not `s3://`, and two nodes with different settings are refused;
+nothing is replaced by a default. The plan gets one `StoreProperties` per prefix the host
+designated. A location outside those prefixes is not refused here: the route refuses it when the
+scan is opened.
+
+**Reasons.** A refusal is `TranslateError::Lake` with an outcome and the name of the rule that
+refused, from a fixed list; it never holds a location, a key or a value.
+
+| Reason | Class | Phase | When |
+|---|---|---|---|
+| `cn_lake_missing_evidence` | unsupported | validation | No receipt, a receipt of another attempt or of an unqualified producer, no designated prefix, an assignment not known to be complete, a file that can change without an entity tag, a column or a field without evidence |
+| `cn_lake_invalid_assignment` | invalid | construction | The fragment contradicts the receipt or itself: a range, a size, a table, a delete list or an edge; two nodes with different store settings |
+| `cn_lake_unsupported_scan` | unsupported | validation | A table, a format, a field of the scan node or of a range, a delete kind or a column type that a declared scan does not serve |
+| `cn_lake_unsupported_store` | unsupported | validation | A store that is not S3 with static credentials and path-style addressing |
+| `cn_lake_unsupported_topology` | unsupported | validation | The attempt is not one standalone instance with a result sink |
+
+**On the compute node.** `--lake-authorized-prefix` (repeatable) designates the prefixes,
+`--lake-epoch` the epoch of this node's tickets (1 unless given), and `--lake-receipt-dir` a
+directory with one manifest per attempt, named by the query id as the frontend prints it and the
+epoch: `7c1d8d68-bbbe-11ec-af65-00163e1e238f-1.json`. The service selects the ticket of a
+dispatch — the query of the request and the node's epoch — before it translates, reads the
+manifest of that ticket, and submits the plan under the same ticket. A manifest has to be there
+before the frontend sends the fragment. Without a prefix, a directory or a manifest every scan
+of a lake table is refused as `cn_lake_missing_evidence`. A refusal by the translation submits
+nothing; it is the outcome of the instance, so the dispatch replies with its class and a fetch
+of the instance gets the same.
+
+**What is written.** With `SIRIUS_CN_DUMP_FRAGMENTS` set the service writes each fragment it
+receives. The dump keeps the shape of the request, the names of columns, tables, databases,
+functions and connectors, the numbers that are ids, kinds, counts, sizes or positions of the
+plan, and its flags. Everything else is replaced: a location, a credential, an entity tag, a
+default value, the value of a literal of an expression whatever its type, the bytes of a token
+or of a dictionary, the key of a map that is not keyed by node, slot or driver ids, and whatever
+the rule does not recognize, with all that is below it. The log line of a translated plan holds
+the plan, which reads a declared scan by its reserved name.
+
+**Not served yet.** A fragment is admitted only as the one, complete instance of its attempt; a
+plan of several fragments is refused as a whole. Only Parquet is read. The engine reads the
+profile `parquet_files` only: a declared scan with the profile `iceberg` is translated, and the
+engine refuses it until that profile and position deletes have their readers. Equality deletes,
+deletion vectors, partition values and row lineage are refused here.

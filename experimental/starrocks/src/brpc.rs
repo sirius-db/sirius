@@ -7,6 +7,7 @@ use std::{
 use crate::{
     compute_node_service::SiriusComputeNodeService,
     fragment_executor::{FragmentExecutor, StubExecutor},
+    lake_host::LakeHost,
     lake_submit::EngineCapability,
     proto::starrocks::p_internal_service_brpc::PInternalServiceRouter,
     prpc,
@@ -49,16 +50,19 @@ impl BrpcServer {
     }
 
     /// Builds a BRPC server for an engine: `capability` says what the linked library speaks of
-    /// declared lake scans, and `lake_enabled` is this compute node's switch for them.
+    /// declared lake scans, `lake_enabled` is this compute node's switch for them, and
+    /// `lake_host` is what the host designates for scans of lake tables.
     pub fn with_engine(
         executor: Arc<dyn FragmentExecutor>,
         capability: Arc<dyn EngineCapability>,
         lake_enabled: bool,
+        lake_host: LakeHost,
     ) -> Self {
         let service = PInternalServiceRouter::new(SiriusComputeNodeService::with_engine(
             executor,
             capability,
             lake_enabled,
+            lake_host,
         ));
         Self {
             inner: BrpcServiceServer::with_service(service),

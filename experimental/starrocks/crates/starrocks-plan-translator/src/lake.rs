@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// What kind of table a scan reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LakeProfileKind {
@@ -13,8 +15,9 @@ pub enum LakeProfileKind {
     Iceberg,
 }
 
-/// The type of a declared column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The type of a declared column. In a receipt's manifest it is its name in snake case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LakeTypeKind {
     Boolean,
     TinyInt,
@@ -116,6 +119,7 @@ pub struct StoreProperties {
     region: String,
     access_key: String,
     secret_key: String,
+    session_token: String,
     uri_prefix: String,
 }
 
@@ -135,6 +139,8 @@ pub struct FactorySettings<'a> {
     pub region: &'a str,
     pub access_key: &'a str,
     pub secret_key: &'a str,
+    /// Empty when the credentials have no session token.
+    pub session_token: &'a str,
     pub uri_prefix: &'a str,
 }
 
@@ -201,8 +207,15 @@ impl StoreProperties {
             region: region.to_owned(),
             access_key: access_key.to_owned(),
             secret_key: secret_key.to_owned(),
+            session_token: String::new(),
             uri_prefix: uri_prefix.to_owned(),
         }
+    }
+
+    /// The same settings with the session token of temporary credentials.
+    pub fn with_session_token(mut self, session_token: &str) -> Self {
+        self.session_token = session_token.to_owned();
+        self
     }
 
     /// What may be shown of the store. An endpoint or a prefix can carry user information, a
@@ -228,6 +241,7 @@ impl StoreProperties {
             region: &self.region,
             access_key: &self.access_key,
             secret_key: &self.secret_key,
+            session_token: &self.session_token,
             uri_prefix: &self.uri_prefix,
         }
     }
@@ -238,6 +252,7 @@ impl StoreProperties {
             + self.region.capacity()
             + self.access_key.capacity()
             + self.secret_key.capacity()
+            + self.session_token.capacity()
             + self.uri_prefix.capacity()
     }
 }
@@ -289,6 +304,15 @@ impl CnReason {
     pub const RESULT_DELIVERY: CnReason = CnReason("cn_result_delivery");
     /// A bound of the compute node's own queue was reached.
     pub const PROCESS_LIMIT: CnReason = CnReason("lake_process_limit");
+    /// The tuple, table, range or delete data of a scan contradict each other or the evidence
+    /// of the attempt, or one setting has two values.
+    pub const INVALID_ASSIGNMENT: CnReason = CnReason("cn_lake_invalid_assignment");
+    /// A well-formed assignment lacks the evidence that a declared scan needs.
+    pub const MISSING_EVIDENCE: CnReason = CnReason("cn_lake_missing_evidence");
+    /// The scan is of a kind that a declared scan does not serve.
+    pub const UNSUPPORTED_SCAN: CnReason = CnReason("cn_lake_unsupported_scan");
+    /// The store is set up in a way that a declared scan does not serve.
+    pub const UNSUPPORTED_STORE: CnReason = CnReason("cn_lake_unsupported_store");
     /// The fragment is part of a topology that a declared scan does not serve.
     pub const UNSUPPORTED_TOPOLOGY: CnReason = CnReason("cn_lake_unsupported_topology");
     /// The settings of a store are malformed, or two stores claim one prefix.
@@ -297,10 +321,14 @@ impl CnReason {
     pub const DUPLICATE_INSTANCE: CnReason = CnReason("cn_lake_duplicate_instance");
 
     /// The reasons this crate defines.
-    const LISTED: [CnReason; 6] = [
+    const LISTED: [CnReason; 10] = [
         Self::RESULT_ENCODING,
         Self::RESULT_DELIVERY,
         Self::PROCESS_LIMIT,
+        Self::INVALID_ASSIGNMENT,
+        Self::MISSING_EVIDENCE,
+        Self::UNSUPPORTED_SCAN,
+        Self::UNSUPPORTED_STORE,
         Self::UNSUPPORTED_TOPOLOGY,
         Self::INVALID_STORE,
         Self::DUPLICATE_INSTANCE,
@@ -360,6 +388,7 @@ mod tests {
             "secret-key-value",
             "s3://holder:token@bucket/prefix/?marker=private#part",
         );
+        let store = store.with_session_token("session-token-value");
         let shown = store.redacted();
         assert_eq!(shown.endpoint_host, "host.example:9000");
         assert_eq!(shown.uri_prefix, "s3://bucket/prefix/");
@@ -373,6 +402,7 @@ mod tests {
                 "signed",
                 "access-key-value",
                 "secret-key-value",
+                "session-token-value",
                 "holder",
                 "token",
                 "private",
@@ -383,6 +413,10 @@ mod tests {
             assert!(text.contains("host.example:9000") && text.contains("s3://bucket/prefix/"));
         }
         assert_eq!(store.factory_settings().secret_key, "secret-key-value");
+        assert_eq!(
+            store.factory_settings().session_token,
+            "session-token-value"
+        );
     }
 
     #[test]

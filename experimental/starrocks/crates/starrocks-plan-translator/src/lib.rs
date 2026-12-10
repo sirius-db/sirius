@@ -28,7 +28,7 @@
 //! | Plan node            | Substrait relation |
 //! |----------------------|--------------------|
 //! | `FILE_SCAN_NODE`     | `ReadRel` (local files) |
-//! | `HDFS_SCAN_NODE`     | `ReadRel` (named table) |
+//! | `HDFS_SCAN_NODE`     | `ReadRel` (the table of its declared lake scan), or a refusal |
 //! | `SELECT_NODE`        | `FilterRel`        |
 //! | `PROJECT_NODE`       | `ProjectRel` (common slots materialized first as hidden `ProjectRel`s) |
 //! | `AGGREGATION_NODE`   | `AggregateRel` (one-phase, or two-phase `SUM` via `agg_phase`) |
@@ -89,6 +89,7 @@ use prost::Message;
 use starrocks_thrift::exprs::{TExpr, TExprNodeType};
 use starrocks_thrift::internal_service::TExecPlanFragmentParams;
 use starrocks_thrift::partitions::TPartitionType;
+use starrocks_thrift::plan_nodes::TPlanNodeType;
 use substrait::proto::extensions::simple_extension_declaration;
 use substrait::proto::extensions::{SimpleExtensionDeclaration, SimpleExtensionUrn};
 use substrait::proto::{Plan, PlanRel, RelRoot, plan_rel};
@@ -102,6 +103,8 @@ pub(crate) mod descriptor_table;
 pub mod error;
 mod expr_translator;
 mod lake;
+mod lake_evidence;
+mod lake_translate;
 mod node_translator;
 mod row_layout;
 mod scan_paths;
@@ -115,6 +118,13 @@ pub use lake::{
     LakeFileDecl, LakeMissingKind, LakeOutcome, LakeProfileKind, LakeRanges, LakeScanDecl,
     LakeTypeKind, LakeVisibilityKind, ReasonCode, RedactedStore, StoreProperties,
 };
+pub use lake_evidence::{
+    AssignmentReceipt, AttemptKey, CatalogKind, DeleteKindEvidence, EdgeEvidence, FieldEvidence,
+    FieldSource, FileEvidence, HostConfig, MemberEvidence, MemberRole, ProducerEvidence,
+    QUALIFIED_FE_BUILD, RangeEvidence, ScanEvidence, ScanSource,
+};
+use lake_translate::LakeInputs;
+pub use lake_translate::lake_scan_table_name;
 use scan_paths::ScanFilePaths;
 
 /// Substrait comparison function extension URN used for scalar predicates.
@@ -148,6 +158,35 @@ pub struct TranslatedPlan {
     pub lake_scans: Vec<LakeScanDecl>,
     /// The object stores the declared scans may read from.
     pub store_properties: Vec<StoreProperties>,
+    /// Every `hdfs_scan_range` of the declared scans as the frontend sent it, in the order of
+    /// its own list. No order is claimed between two lists.
+    pub raw_ranges: Vec<RawRange>,
+}
+
+/// The assignment map a scan range was sent in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeMap {
+    /// `per_node_scan_ranges`.
+    PerNode,
+    /// `node_to_per_driver_seq_scan_ranges`.
+    PerDriverSequence,
+}
+
+/// One `hdfs_scan_range` of a declared scan, as the frontend sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRange {
+    pub map: RangeMap,
+    /// The scan node the range is assigned to.
+    pub node_id: i32,
+    /// The driver sequence of the list, for a range of the per-driver map.
+    pub driver: Option<i32>,
+    /// The position of the range in its own list.
+    pub index: usize,
+    /// The location in the producer's exact spelling.
+    pub location: String,
+    pub offset: i64,
+    pub length: i64,
+    pub file_length: i64,
 }
 
 /// The input stream bound to one StarRocks exchange node.
@@ -196,10 +235,32 @@ impl fmt::Debug for TranslatedPlan {
             .field("output_names", &self.output_names)
             .field("output_partition_columns", &self.output_partition_columns)
             .field("stream_inputs", &self.stream_inputs)
-            .field("lake_scans", &self.lake_scans)
+            .field("lake_scans", &ShownScans(&self.lake_scans))
             .field("store_properties", &self.store_properties)
+            .field("raw_ranges", &self.raw_ranges.len())
             .field("plan", &self.plan)
             .finish()
+    }
+}
+
+/// What is shown of declared scans: their ids, profiles and counts. A location or an entity
+/// tag of a file is never shown.
+struct ShownScans<'a>(&'a [LakeScanDecl]);
+
+impl fmt::Debug for ShownScans<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for scan in self.0 {
+            list.entry(&format_args!(
+                "scan {}: {:?}, {} columns, {} files, {} delete files",
+                scan.scan_id,
+                scan.profile,
+                scan.columns.len(),
+                scan.files.len(),
+                scan.delete_files.len()
+            ));
+        }
+        list.finish()
     }
 }
 
@@ -229,6 +290,9 @@ impl PlanTranslator {
     ///
     /// Equivalent to [`Self::translate_fragment_with_exchange_inputs`] with no bound streams, so
     /// a fragment containing an `EXCHANGE_NODE` is refused until the compute node binds one.
+    /// No receipt is given, so a fragment with an `HDFS_SCAN_NODE` is refused as
+    /// `cn_lake_missing_evidence`: such a scan is declared or refused, and never read by the
+    /// name of its table.
     pub fn translate_fragment(&self, params: &TExecPlanFragmentParams) -> Result<TranslatedPlan> {
         self.translate_fragment_with_exchange_inputs(params, &[])
     }
@@ -243,6 +307,63 @@ impl PlanTranslator {
         &self,
         params: &TExecPlanFragmentParams,
         exchange_inputs: &[ExchangeInput],
+    ) -> Result<TranslatedPlan> {
+        let (host, attempt) = (HostConfig::default(), AttemptKey::default());
+        let lake = LakeInputs {
+            host: &host,
+            attempt: &attempt,
+            receipt: None,
+        };
+        self.translate_core(params, exchange_inputs, &lake)
+    }
+
+    /// Translates a fragment whose scans of lake tables are declared to the engine.
+    ///
+    /// Every `HDFS_SCAN_NODE` becomes a declared scan in [`TranslatedPlan::lake_scans`], read
+    /// in the plan by [`lake_scan_table_name`], or the fragment is refused with
+    /// [`TranslateError::Lake`]. `host` is what the host designates for this compute node.
+    /// `attempt` is the ticket of the attempt, which the caller selects independently of the
+    /// receipt. `receipt` is the evidence of that attempt; without one a fragment that has
+    /// such a scan is refused.
+    pub fn translate_fragment_with_receipt(
+        &self,
+        params: &TExecPlanFragmentParams,
+        host: &HostConfig,
+        attempt: &AttemptKey,
+        receipt: Option<&AssignmentReceipt>,
+    ) -> Result<TranslatedPlan> {
+        self.translate_fragment_with_exchange_inputs_and_receipt(
+            params,
+            &[],
+            host,
+            attempt,
+            receipt,
+        )
+    }
+
+    /// [`Self::translate_fragment_with_receipt`] for a fragment whose exchange nodes read the
+    /// given input streams.
+    pub fn translate_fragment_with_exchange_inputs_and_receipt(
+        &self,
+        params: &TExecPlanFragmentParams,
+        exchange_inputs: &[ExchangeInput],
+        host: &HostConfig,
+        attempt: &AttemptKey,
+        receipt: Option<&AssignmentReceipt>,
+    ) -> Result<TranslatedPlan> {
+        let lake = LakeInputs {
+            host,
+            attempt,
+            receipt,
+        };
+        self.translate_core(params, exchange_inputs, &lake)
+    }
+
+    fn translate_core(
+        &self,
+        params: &TExecPlanFragmentParams,
+        exchange_inputs: &[ExchangeInput],
+        lake: &LakeInputs<'_>,
     ) -> Result<TranslatedPlan> {
         let fragment = params
             .fragment
@@ -263,8 +384,42 @@ impl PlanTranslator {
                 field: "desc_tbl",
             })?;
 
-        let desc = DescriptorTable::try_from(desc_tbl)?;
-        let scan_paths = ScanFilePaths::from_fragment(params, &desc)?;
+        let scans_lake = plan
+            .nodes
+            .iter()
+            .any(|node| node.node_type == TPlanNodeType::HDFS_SCAN_NODE);
+        let desc = DescriptorTable::try_from(desc_tbl).map_err(|err| match err {
+            // A type the plan cannot carry, in a fragment that scans a lake table: the scan is
+            // one a declared scan does not serve.
+            TranslateError::UnsupportedType { .. } if scans_lake => {
+                TranslateError::lake(CnReason::UNSUPPORTED_SCAN, None, "slot_type")
+            }
+            // A slot of such a fragment whose type the frontend did not state.
+            TranslateError::MissingField {
+                context: "TSlotDescriptor",
+                field: "slotType",
+            } if scans_lake => TranslateError::lake(CnReason::MISSING_EVIDENCE, None, "slot_type"),
+            // A slot of such a fragment that does not say which slot it is, or of which tuple.
+            TranslateError::MissingField {
+                context: "TSlotDescriptor",
+                field: "id",
+            } if scans_lake => {
+                TranslateError::lake(CnReason::INVALID_ASSIGNMENT, None, "slot_descriptors.id")
+            }
+            TranslateError::MissingField {
+                context: "TSlotDescriptor",
+                field: "parent",
+            } if scans_lake => TranslateError::lake(
+                CnReason::INVALID_ASSIGNMENT,
+                None,
+                "slot_descriptors.parent",
+            ),
+            err => err,
+        })?;
+        // The scans of lake tables are declared, or the fragment is refused, before anything
+        // else looks at their ranges.
+        let lake = lake_translate::bind(params, plan, desc_tbl, &desc, lake)?;
+        let scan_paths = ScanFilePaths::from_fragment(params, &desc, &lake.node_ids())?;
         let exchange_inputs =
             exchange_inputs
                 .iter()
@@ -286,9 +441,17 @@ impl PlanTranslator {
             &desc,
             &scan_paths,
             &exchange_inputs,
+            &lake,
             &mut registry,
         )?;
 
+        // In a fragment with declared scans an output that only passes a column on is named
+        // as that column. Other fragments keep the names they had.
+        let aliases = if lake.is_empty() {
+            HashMap::new()
+        } else {
+            node_translator::slot_aliases(plan)
+        };
         let output_names = if let Some(output_exprs) = fragment
             .output_exprs
             .as_ref()
@@ -298,7 +461,8 @@ impl PlanTranslator {
                 .iter()
                 .enumerate()
                 .map(|(idx, expr)| {
-                    output_name_for_expr(expr, &desc).unwrap_or_else(|| format!("expr_{idx}"))
+                    output_name_for_expr(expr, &desc, &aliases)
+                        .unwrap_or_else(|| format!("expr_{idx}"))
                 })
                 .collect::<Vec<_>>();
             translated =
@@ -375,13 +539,15 @@ impl PlanTranslator {
             ..Default::default()
         };
 
+        let (lake_scans, raw_ranges, store_properties) = lake.into_parts();
         Ok(TranslatedPlan {
             plan: substrait_plan,
             output_names,
             output_partition_columns,
             stream_inputs,
-            lake_scans: Vec::new(),
-            store_properties: Vec::new(),
+            lake_scans,
+            store_properties,
+            raw_ranges,
         })
     }
 }
@@ -471,13 +637,23 @@ pub fn translate_fragment(params: &TExecPlanFragmentParams) -> Result<Translated
 }
 
 /// Uses a simple slot-reference output expression as its root output name.
-fn output_name_for_expr(expr: &TExpr, desc: &DescriptorTable) -> Option<String> {
+fn output_name_for_expr(
+    expr: &TExpr,
+    desc: &DescriptorTable,
+    aliases: &HashMap<(i32, i32), (i32, i32)>,
+) -> Option<String> {
     match expr.nodes.as_slice() {
         [node] if node.node_type == TExprNodeType::SLOT_REF => {
             let slot_ref = node.slot_ref.as_ref()?;
-            desc.slot(slot_ref.tuple_id, slot_ref.slot_id)
-                .ok()
-                .map(SlotInfo::output_name)
+            // A slot of a projection that passes another slot on has no name of its own.
+            let mut key = (slot_ref.tuple_id, slot_ref.slot_id);
+            for _ in 0..aliases.len() {
+                match aliases.get(&key) {
+                    Some(source) => key = *source,
+                    None => break,
+                }
+            }
+            desc.slot(key.0, key.1).ok().map(SlotInfo::output_name)
         }
         _ => None,
     }

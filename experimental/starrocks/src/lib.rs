@@ -50,9 +50,11 @@ mod compute_node_service;
 mod engine;
 mod file_schema;
 mod fragment_executor;
+mod lake_host;
 mod lake_submit;
 mod proto;
 mod prpc;
+mod redact;
 mod result_encoder;
 mod result_store;
 #[cfg(feature = "testing")]
@@ -62,6 +64,7 @@ pub use brpc::BrpcServer;
 #[cfg(feature = "sirius-engine")]
 pub use engine::SiriusEngine;
 pub use fragment_executor::{FragmentExecutor, FragmentResult, StubExecutor};
+pub use lake_host::{LakeHost, ReceiptDirectory, ReceiptSource};
 pub use lake_submit::{
     AttemptId, Completion, ENGINE_LAKE_DISABLED, EngineCapability, InstanceId, QueueLimits,
     QueueUsage, Stage, StoreSetHandle, Submission, SubmissionObserver,

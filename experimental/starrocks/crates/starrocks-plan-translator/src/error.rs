@@ -2,6 +2,8 @@ use starrocks_thrift::exprs::TExprNodeType;
 use starrocks_thrift::plan_nodes::TPlanNodeType;
 use starrocks_thrift::types::{TPrimitiveType, TTypeNodeType};
 
+use crate::lake::{CnReason, LakeClassKind, LakeOutcome, ReasonCode};
+
 /// Translator result alias.
 pub type Result<T> = std::result::Result<T, TranslateError>;
 
@@ -64,9 +66,43 @@ pub enum TranslateError {
         /// Short unsupported reason.
         reason: &'static str,
     },
+    /// A scan of a lake table is refused before anything is declared. The text names the rule
+    /// and never a location, a key or a property value.
+    #[error("declared scan refused: {what}")]
+    Lake {
+        /// The class, the reason and the phase of the refusal.
+        outcome: LakeOutcome,
+        /// The scan node that was refused, when the refusal is about one node.
+        node_id: Option<i32>,
+        /// The field or the rule that refused, from a fixed list.
+        what: &'static str,
+    },
 }
 
 impl TranslateError {
+    /// Refuses a scan of a lake table with a reason of the compute node. `what` names the field
+    /// or the rule that refused.
+    pub(crate) fn lake(reason: CnReason, node_id: Option<i32>, what: &'static str) -> Self {
+        let invalid = reason == CnReason::INVALID_ASSIGNMENT;
+        Self::Lake {
+            outcome: LakeOutcome {
+                class: if invalid {
+                    LakeClassKind::Invalid
+                } else {
+                    LakeClassKind::Unsupported
+                },
+                reason: ReasonCode::Cn(reason),
+                phase: if invalid {
+                    LakeOutcome::PHASE_CONSTRUCTION
+                } else {
+                    LakeOutcome::PHASE_VALIDATION
+                },
+            },
+            node_id,
+            what,
+        }
+    }
+
     /// Builds a malformed-plan error from owned or borrowed text.
     pub(crate) fn malformed(message: impl Into<String>) -> Self {
         Self::MalformedPlan(message.into())

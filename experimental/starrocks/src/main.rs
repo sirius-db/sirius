@@ -9,9 +9,10 @@ use sirius_starrocks_cn::SiriusEngine;
 use sirius_starrocks_cn::StubExecutor;
 use sirius_starrocks_cn::{
     BackendServer, BrpcServer, ComputeNodeConfig, EngineCapability, FeConfig, FragmentExecutor,
-    HeartbeatServer, SharedHeartbeatState, register_node, report_to_frontend_once,
-    start_backend_server, start_heartbeat_server,
+    HeartbeatServer, LakeHost, ReceiptDirectory, ReceiptSource, SharedHeartbeatState,
+    register_node, report_to_frontend_once, start_backend_server, start_heartbeat_server,
 };
+use starrocks_plan_translator::HostConfig;
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
@@ -62,6 +63,34 @@ struct EngineConfig {
     /// setting `lake_scan.enabled` has to be on as well.
     #[arg(long)]
     lake_scan: bool,
+    /// An `s3://` prefix declared lake scans may read under. Repeat it for several. Without
+    /// one every scan of a lake table is refused.
+    #[arg(long = "lake-authorized-prefix", value_name = "PREFIX")]
+    lake_authorized_prefixes: Vec<String>,
+    /// The epoch of the attempts this compute node works on. With the query id of a request
+    /// it names the receipt of the attempt.
+    #[arg(long, default_value_t = 1)]
+    lake_epoch: u64,
+    /// A directory with the receipt manifest of each attempt, named
+    /// `<query id>-<epoch>.json`. Without it no attempt has a receipt, and every scan of a
+    /// lake table is refused.
+    #[arg(long, value_name = "DIRECTORY")]
+    lake_receipt_dir: Option<PathBuf>,
+}
+
+impl EngineConfig {
+    /// What the host designates for scans of lake tables.
+    fn lake_host(&self) -> LakeHost {
+        LakeHost {
+            config: HostConfig {
+                authorized_prefixes: self.lake_authorized_prefixes.clone(),
+            },
+            epoch: self.lake_epoch,
+            receipts: self.lake_receipt_dir.as_ref().map(|directory| {
+                Arc::new(ReceiptDirectory::new(directory)) as Arc<dyn ReceiptSource>
+            }),
+        }
+    }
 }
 
 impl Args {
@@ -107,6 +136,7 @@ impl Args {
             executor.clone(),
             capability,
             self.engine.lake_scan,
+            self.engine.lake_host(),
         )?;
         self.registration
             .register_node_with_retries(&self.fe, &self.compute_node)
@@ -285,6 +315,7 @@ impl BrpcRuntime {
         executor: Arc<dyn FragmentExecutor>,
         capability: Option<Arc<dyn EngineCapability>>,
         lake_scan: bool,
+        lake_host: LakeHost,
     ) -> Result<Self> {
         let listener = BrpcServer::bind(compute_node.bind_host.as_str(), compute_node.brpc_port)?;
         let shutdown = CancellationToken::new();
@@ -295,7 +326,9 @@ impl BrpcRuntime {
                 .build()
                 .map_err(|err| anyhow!("failed to create BRPC service runtime: {err}"))?;
             let server = match capability {
-                Some(capability) => BrpcServer::with_engine(executor, capability, lake_scan),
+                Some(capability) => {
+                    BrpcServer::with_engine(executor, capability, lake_scan, lake_host)
+                }
                 None => BrpcServer::with_executor(executor),
             };
             runtime.block_on(

@@ -227,6 +227,7 @@ impl StoreSetHandle {
                         region: settings.region.to_owned(),
                         access_key: settings.access_key.to_owned(),
                         secret_key: settings.secret_key.to_owned(),
+                        session_token: settings.session_token.to_owned(),
                         uri_prefix: settings.uri_prefix.to_owned(),
                         ..Default::default()
                     }
@@ -791,6 +792,7 @@ mod tests {
                     }],
                 }],
                 store_properties: Vec::new(),
+                raw_ranges: Vec::new(),
             }),
             stores: None,
         };
