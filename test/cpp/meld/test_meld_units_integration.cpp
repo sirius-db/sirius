@@ -504,6 +504,33 @@ TEST_CASE_METHOD(MeldUnitsFixture,
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld reports overflow where DuckDB caps at 18 digits where it does not fit",
+                 "[meld_units][integration]")
+{
+  // DuckDB types a product of two DECIMAL(10, 0) as DECIMAL(18, 0), not the DECIMAL(20, 0) that
+  // holds every product, and checks it. 3000000000 * 3000000000 fits an int64 but not 18 digits;
+  // 333333333 * 3000000000 fits both.
+  run_ok(
+    "CREATE TABLE capped AS SELECT "
+    "CASE WHEN i = 0 THEN 3000000000 WHEN i = 1 THEN 333333333 ELSE i END::DECIMAL(10, 0) AS a, "
+    "3000000000::DECIMAL(10, 0) AS b FROM range(1000) t(i);");
+  run_ok("CHECKPOINT;");
+  auto const type = con->Query("SELECT typeof(a * b) FROM capped LIMIT 1");
+  REQUIRE_FALSE(type->HasError());
+  REQUIRE(type->Collection().GetValue(0, 0).ToString() == "DECIMAL(18,0)");
+
+  compare_in_meld("SELECT sum(a * b) FROM capped WHERE a < 3000000000");
+
+  // Meld takes the query, and the batch it fails in is not counted as run.
+  auto const before = sirius::meld::meld_unit::plans_parsed();
+  auto result       = con->Query("SELECT sum(a * b) FROM capped");
+  REQUIRE(result->HasError());
+  CHECK_THAT(result->GetError(),
+             Catch::Matchers::ContainsSubstring("Overflow in multiplication of DECIMAL(18)"));
+  CHECK(sirius::meld::meld_unit::plans_parsed() > before);
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
                  "Meld matches LIKE against multi-byte characters as DuckDB does",
                  "[meld_units][integration]")
 {

@@ -658,7 +658,9 @@ class plan_builder {
 
     // Floating point and decimals only: integer arithmetic overflows differently in Meld than in
     // DuckDB, and DuckDB divides by zero to NULL. A decimal result is typed wide enough for its
-    // operands, so it does not overflow, unless DuckDB had to cap it at 38 digits; it then checks.
+    // operands, so it does not overflow, unless DuckDB capped it and checks it: a product of
+    // operands of up to 18 digits at 18, which Meld checks as DuckDB does, as it checks any result
+    // typed narrower than its operands; or a result at 38, which stays on Sirius.
     static std::map<sirius::function_id, char const*> const names = {
       {sirius::function_id::add, "add"},
       {sirius::function_id::sub, "subtract"},
