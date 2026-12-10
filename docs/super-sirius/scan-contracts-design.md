@@ -31,6 +31,8 @@ The certification budget measures only added in-memory `certify` work. Its 50 ms
 
 A source rejected before its scan node exists still gets a classified lookup verdict. The reason distinguishes an unknown function, bind data or catalog mismatch, missing trusted reference, and callback mismatch. The existing planning error is returned unchanged.
 
+The all-scans-before-lowering rule applies to SQL physical-tree certification. The bound Parquet scan factory (`planner::make_bound_parquet_scan`, see [Scan](scan.md#bound-parquet-scan)) is trusted engine construction: it validates one description, records that scan's `supported` verdict and constructs its leaf in one call, with no data I/O and no execution. No caller-supplied function or profile is admitted by name. The caller completes the whole tree before execution and, if a construction fails, discards that attempt's tree and registry. A bound scan has no original or candidate plan to correspond to and permits no CPU replay. The SQL certification sequence is unchanged.
+
 ## Source verification
 
 Sirius verifies supported scan functions against trusted definitions and the current catalog. A matching function name is insufficient.
@@ -63,13 +65,15 @@ Missing correspondence or changed inputs prevent GPU admission. Rebuilds and rep
 
 Each fresh split must belong to its consuming scan, even when another scan reads the same files. Parquet checks ownership before coalescing and validates each slice's certificate and footer before materialization.
 
-Physical checks run per input unit. A Parquet file is checked from its retained footer for codec, encryption, and type compatibility before cuDF reads it. The codec table follows the pinned libcudf 26.10.00 support set: UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4_RAW, and BROTLI; level encodings and an empty encoding list do not cause a refusal. Iceberg checks its file schema in the metadata worker before the profile check; qualified flat evolution compiles an immutable field-ID mapping and validates its physical read types before logical normalization; its former planning-time full-table footer sweep is gone. A pruned row group does not require a profile check. Type drift is allowed only for an export-only leaf when the actual export path performs the conversion; other semantic uses are refused before decode.
+Physical checks run per input unit. A Parquet file is checked from its retained footer for codec, encryption, and type compatibility before cuDF reads it. The codec table follows the pinned libcudf 26.12 support set: UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4_RAW, and BROTLI; level encodings and an empty encoding list do not cause a refusal. Iceberg checks its file schema in the metadata worker before the profile check; qualified flat evolution compiles an immutable field-ID mapping and validates its physical read types before logical normalization; its former planning-time full-table footer sweep is gone. A pruned row group does not require a profile check. Type drift is allowed only for an export-only leaf when the actual export path performs the conversion; other semantic uses are refused before decode.
+
+A bound Parquet scan declares its schema instead of binding it, so its verdict also requires `schema_per_file`. At open, the retained footer is checked against every declared column — one top-level field of that name with that decoded type — whether or not the column is read or a row group is selected. The file's certificate carries the check only after it passes, and each certificate of the scan's splits must carry it.
 
 Each Parquet footer producer stores the original schema record and encryption evidence before reader normalization. Coalescing ends a run when the next file's original schema differs, including its `ARROW:schema` entry. This keeps an admitted export-only type drift out of a mixed-schema multi-file reader.
 
 Native ranges carry their actual storage version and data and validity codec evidence. An insert delta combines the checks required by its persistent and transient segments and carries a checkpoint-key witness belonging to this query and database. A fresh or delta split with missing checks, a mismatched identity, or a non-empty payload without certificates is refused before materialization. An empty payload may have an empty certificate list.
 
-Cached batches use pin identity, layout, structure, and applicable iteration and visibility checks. The query token and all applicable results are validated before publication to the split connector, so the prefetcher cannot consume an unadmitted batch. Streaming inputs do not produce storage splits.
+Cached batches use pin identity, layout, structure, and applicable iteration and visibility checks. A bound Parquet scan takes no cached batches: a pin's identity has neither byte ranges nor declared types. The query token and all applicable results are validated before publication to the split connector, so the prefetcher cannot consume an unadmitted batch. Streaming inputs do not produce storage splits.
 
 ## Preparation and publication
 
