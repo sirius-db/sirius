@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-          Please refer to our [GOVNERNANCE.md](/blob/main/GOVERNANCE.md) doc for the nomination process and available roles.
+          Please refer to our [GOVERNANCE.md](https://github.com/sirius-db/sirius/blob/main/GOVERNANCE.md) doc for the nomination process and available roles.
 
   - type: dropdown
     id: role
@@ -66,5 +66,5 @@ body:
       options:
         - label: "A nomination is approved after seven calendar days with support from at least two maintainers other than the nominator, and no unresolved objections. Maintainers can show support by commenting on the nomination issue or adding a :thumbsup: reaction to the issue itself. Objections must be posted as comments on the nomination issue."
           required: false
-        - label: "On approval, follow [collaborator](../../GOVERNANCE.md#becoming-a-collaborator) and [maintainer](../../GOVERNANCE.md#becoming-a-maintainer) approval process."
+        - label: "On approval, follow [collaborator](https://github.com/sirius-db/sirius/blob/main/GOVERNANCE.md#becoming-a-collaborator) and [maintainer](https://github.com/sirius-db/sirius/blob/main/GOVERNANCE.md#becoming-a-maintainer) approval process."
           required: false
