@@ -4,11 +4,11 @@ vcpkg_from_github(
   OUT_SOURCE_PATH
   SOURCE_PATH
   REPO
-  rapidsai/cudf
+  NVIDIA/cudf
   REF
   v${VERSION}
   SHA512
-  f6ff4e53fd5a627ae3c869e1ec729ff0e30b408ac7330502b9b0c4b7a7012fcb664a1d36ba430c9e8eebcc7a81394fc54e09c334a308a839d4a3728a834da119
+  fc022478a271ba4ad551775283872b1ec2a422b86e093c50eb1cf719ceaeb511d721efc2a83711a890235c7fd49f91722f05dd8b74191d3381b88f681ff16f94
   HEAD_REF
   main)
 
@@ -18,9 +18,9 @@ vcpkg_from_github(
   REPO
   rapidsai/rapids-cmake
   REF
-  v26.10.00
+  v26.12.00
   SHA512
-  c5c2be8672faae3990713a990b8e0d4e1082307c9dfd5857805bd543243daf0ec2c1fe41bbdb1736d5ea4e4e9fa261de44b2e8b885d812ce822814251d9f65d2
+  b06a47011fd146e265f692671f91719befea8f7841dd1b2be6cb24bc16cf9cd32ca84a8fa32132fd9f646c435ab183e1b6d71ce07240b5a1b562cbe71a3500d2
   HEAD_REF
   main)
 
@@ -45,7 +45,7 @@ vcpkg_from_github(
   HEAD_REF
   main)
 
-set(RTCX_REF a9f63f8cdd4b0b41a2d88a9f705576a61b4222ec)
+set(RTCX_REF d3e85e2801f72893de8f789674aa3eacf1f55878)
 vcpkg_from_github(
   OUT_SOURCE_PATH
   RTCX_PATH
@@ -54,14 +54,9 @@ vcpkg_from_github(
   REF
   ${RTCX_REF}
   SHA512
-  e6f27dda72aa183be9ed636926e01fdd9740162f24f4ad5bcf2ce7a17d48cde0c554c24cbbd0ad351845c2253d4d82e2333bbbc5e57d346772ba64e52789a998
+  7132f4f7d27b36da897f38a99bbd2f41f36c8961a18d77a73c0ad6848ecf8f5f74e2123aae66a836658dd2a3eb426606d3c3020b0016ca18eee3757562746c9a
   HEAD_REF
   main)
-
-# librtcx's embed helper uses std::variant without including its header.
-vcpkg_replace_string(
-  "${RTCX_PATH}/include/rtcx/embed.hpp" "#include <utility>\n#include <vector>"
-  "#include <utility>\n#include <variant>\n#include <vector>")
 
 # Use the static CUDA redistributables supplied by the overlay ports.
 vcpkg_replace_string(
@@ -71,11 +66,11 @@ vcpkg_replace_string("${RTCX_PATH}/CMakeLists.txt" "CUDA::nvJitLink_static"
                      "nvjitlink::nvjitlink_static")
 vcpkg_replace_string(
   "${RTCX_PATH}/CMakeLists.txt"
-  "add_library(rtcx STATIC\n            src/hash.cpp"
+  "add_library(rtcx STATIC\n            src/rtcx.cpp"
   [[rapids_find_package(nvrtc REQUIRED CONFIG BUILD_EXPORT_SET rtcx-exports INSTALL_EXPORT_SET rtcx-exports)
 rapids_find_package(nvjitlink REQUIRED CONFIG BUILD_EXPORT_SET rtcx-exports INSTALL_EXPORT_SET rtcx-exports)
 add_library(rtcx STATIC
-            src/hash.cpp]])
+            src/rtcx.cpp]])
 
 set(BS_THREAD_POOL_VERSION 4.1.0)
 vcpkg_from_github(
@@ -113,19 +108,11 @@ vcpkg_from_github(
   REPO
   NVIDIA/cuCollections
   REF
-  8ed532dc0ba3ba664d1d41027269908ddcde04c8
+  9f69f1f17c1c45a2dc4038c29a26dc42dee9847f
   SHA512
-  dade9af000bb490b053288312ab60e24ac1e1ba07bd4bfdde84beca98d19e20538d5b3dde285bc5feb7c8d208791aff018b8428d2b3e493721c352b6b83f127b
+  9c9e86fadc918f624f117d04f290e477358d75b6dafb4ed2feb3821d46c23c2c81332c363862600b2f22f338c8092c66797bde901b2959e32220ed950442104d
   HEAD_REF
   dev)
-
-# cuco's bootstrap otherwise downloads RAPIDS.cmake from a moving branch.
-vcpkg_replace_string("${CUCO_PATH}/CMakeLists.txt" "file(DOWNLOAD"
-                     "file(COPY_FILE")
-vcpkg_replace_string(
-  "${CUCO_PATH}/CMakeLists.txt"
-  "https://raw.githubusercontent.com/rapidsai/rapids-cmake/\${rapids-cmake-branch}/RAPIDS.cmake"
-  "\"${RAPIDS_CMAKE_PATH}/RAPIDS.cmake\"")
 
 # Patch get_zstd.cmake to remove forced download - we provide zstd source via
 # CPM variable
@@ -140,13 +127,6 @@ vcpkg_replace_string(
   "${SOURCE_PATH}/cpp/cmake/thirdparty/get_dlpack.cmake"
   "find_and_configure_dlpack(\${CUDF_MIN_VERSION_dlpack} \${CUDF_EXCLUDE_DEPS_FROM_ALL})"
   "set(DLPACK_INCLUDE_DIR \"${CURRENT_INSTALLED_DIR}/include\")")
-
-# TODO: Remove with src/cudf/ast_compat.hpp once the release includes
-# cudf#24173. The 26.10 AST header uses std::variant without including its
-# header.
-vcpkg_replace_string(
-  "${SOURCE_PATH}/cpp/include/cudf/ast/expressions.hpp" "#include <vector>"
-  "#include <variant>\n#include <vector>")
 
 # cuDF asks CPM to download xxhash unconditionally. Use the installed vcpkg
 # package and its generated find module instead.
@@ -227,12 +207,19 @@ vcpkg_cmake_config_fixup(PACKAGE_NAME cudf CONFIG_PATH lib/cmake/cudf
                          DO_NOT_DELETE_PARENT_CONFIG_PATH)
 vcpkg_cmake_config_fixup(PACKAGE_NAME rtcx CONFIG_PATH lib/cmake/rtcx)
 
-# RTCX links zstd through its exported target, so load that target for every
-# RTCX consumer rather than relying on cuDF having been found first.
+# RTCX links zstd as a build-local interface when the build provides it, so the
+# exported rtcx::hash drops that link, and its dependency file does not find the
+# nvtx3 that rtcx::rtcx links. Restore both for consumers that don't find cuDF
+# first.
 vcpkg_replace_string(
   "${CURRENT_PACKAGES_DIR}/share/rtcx/rtcx-dependencies.cmake"
   "include(CMakeFindDependencyMacro)"
-  "include(CMakeFindDependencyMacro)\nfind_dependency(zstd CONFIG)")
+  "include(CMakeFindDependencyMacro)\nfind_dependency(zstd CONFIG)\nfind_dependency(nvtx3 CONFIG)"
+)
+vcpkg_replace_string(
+  "${CURRENT_PACKAGES_DIR}/share/rtcx/rtcx-targets.cmake"
+  [[INTERFACE_LINK_LIBRARIES "\$<LINK_ONLY:>;\$<LINK_ONLY:>"]]
+  [[INTERFACE_LINK_LIBRARIES "\$<LINK_ONLY:zstd::libzstd>"]])
 
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/include")
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/share")

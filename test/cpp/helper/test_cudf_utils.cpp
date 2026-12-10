@@ -32,6 +32,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
@@ -326,6 +327,31 @@ TEST_CASE("shared column comparison ignores unused storage and checks row validi
 
     null_at(*rhs, 2);
     REQUIRE_FALSE(columns_logically_equal(lhs->view(), rhs->view(), stream));
+  }
+
+  SECTION("validity and values are compared past the first mask words")
+  {
+    std::vector<int32_t> values(300);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      values[i] = static_cast<int32_t>(i);
+    }
+    auto lhs = make_column(values);
+    null_at(*lhs, 7);
+    values[250] = -1;
+    auto rhs    = make_column(values);
+    null_at(*rhs, 7);
+    REQUIRE_FALSE(columns_logically_equal(lhs->view(), rhs->view(), stream));
+
+    null_at(*rhs, 250);
+    REQUIRE_FALSE(columns_logically_equal(lhs->view(), rhs->view(), stream));
+    null_at(*lhs, 250);
+    REQUIRE(columns_logically_equal(lhs->view(), rhs->view(), stream));
+    auto const tail = [stream](cudf::column const& column) {
+      return cudf::slice(column.view(), {37, 300}, stream).front();
+    };
+    REQUIRE(columns_logically_equal(tail(*lhs), tail(*rhs), stream));
+    null_at(*rhs, 251);
+    REQUIRE_FALSE(columns_logically_equal(tail(*lhs), tail(*rhs), stream));
   }
 
   SECTION("all-valid masks are optional and mask padding is ignored")
