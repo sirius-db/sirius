@@ -333,8 +333,8 @@ unsafe extern "C" {
  infinity and NaN; sirius_expression_compare() states their order. out_expression must not be
  NULL.
  ```c
- sirius_expression *rate = NULL;
- sirius_status status = sirius_expression_literal_float64(0.05, &rate, NULL);
+ sirius_expression *half = NULL;
+ sirius_status status = sirius_expression_literal_float64(0.5, &half, NULL);
  ```*/
     pub fn sirius_expression_literal_float64(
         value: f64,
@@ -403,9 +403,9 @@ unsafe extern "C" {
  error or on wrapping until a selector of the overflow behaviour, an error or wrapping to
  begin with, is added. left, right and out_expression must not be NULL.
  ```c
- sirius_expression *revenue = NULL;
+ sirius_expression *area = NULL;
  sirius_status status =
-   sirius_expression_binary(price, SIRIUS_BINARY_MULTIPLY, discount, &revenue, NULL);
+   sirius_expression_binary(width, SIRIUS_BINARY_MULTIPLY, height, &area, NULL);
  ```*/
     pub fn sirius_expression_binary(
         left: *const sirius_expression,

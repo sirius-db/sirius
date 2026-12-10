@@ -116,7 +116,7 @@ class Expression {
   /// Create a non-null Float64 literal with no input scope. Every value is accepted, also an
   /// infinity and NaN; compare() states their order.
   /// @code{.cpp}
-  /// auto rate = sirius::Expression::literal_float64(0.05);
+  /// auto half = sirius::Expression::literal_float64(0.5);
   /// @endcode
   [[nodiscard]] static std::expected<Expression, Error> literal_float64(double value) noexcept
   {
@@ -246,7 +246,7 @@ class Expression {
   /// not coerced; other types return ErrorCode::invalid_argument. The result of an Int64 sum,
   /// difference or product that does not fit in Int64 is not specified yet.
   /// @code{.cpp}
-  /// auto total = price->add(*tax);
+  /// auto total = length->add(*margin);
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> add(const Expression& right) const noexcept
   {
@@ -255,7 +255,7 @@ class Expression {
 
   /// This expression minus another of the same type, Int64 or Float64.
   /// @code{.cpp}
-  /// auto rest = one->sub(*discount);
+  /// auto rest = whole->sub(*part);
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> sub(const Expression& right) const noexcept
   {
@@ -264,7 +264,7 @@ class Expression {
 
   /// The product of this expression and another of the same type, Int64 or Float64.
   /// @code{.cpp}
-  /// auto revenue = price->mul(*discount);
+  /// auto area = width->mul(*height);
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> mul(const Expression& right) const noexcept
   {
@@ -274,7 +274,7 @@ class Expression {
   /// This Float64 expression divided by another. Int64 operands return
   /// ErrorCode::invalid_argument. A zero divisor gives an infinity or NaN, not NULL.
   /// @code{.cpp}
-  /// auto share = promo->div(*total);
+  /// auto ratio = part->div(*whole);
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> div(const Expression& right) const noexcept
   {

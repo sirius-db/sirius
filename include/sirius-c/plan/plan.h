@@ -130,8 +130,8 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_boolean(
  * infinity and NaN; sirius_expression_compare() states their order. out_expression must not be
  * NULL.
  * @code{.c}
- * sirius_expression *rate = NULL;
- * sirius_status status = sirius_expression_literal_float64(0.05, &rate, NULL);
+ * sirius_expression *half = NULL;
+ * sirius_status status = sirius_expression_literal_float64(0.5, &half, NULL);
  * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_expression_literal_float64(
@@ -206,9 +206,9 @@ enum {
  * error or on wrapping until a selector of the overflow behaviour, an error or wrapping to
  * begin with, is added. left, right and out_expression must not be NULL.
  * @code{.c}
- * sirius_expression *revenue = NULL;
+ * sirius_expression *area = NULL;
  * sirius_status status =
- *   sirius_expression_binary(price, SIRIUS_BINARY_MULTIPLY, discount, &revenue, NULL);
+ *   sirius_expression_binary(width, SIRIUS_BINARY_MULTIPLY, height, &area, NULL);
  * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_expression_binary(const sirius_expression* left,

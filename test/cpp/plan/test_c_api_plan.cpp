@@ -468,7 +468,7 @@ TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other o
           "[public_plan]")
 {
   const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, 1},
-                                 {"price", 5, SIRIUS_TYPE_FLOAT64, 1},
+                                 {"width", 5, SIRIUS_TYPE_FLOAT64, 1},
                                  {"type", 4, SIRIUS_TYPE_STRING, 1},
                                  {"brand", 5, SIRIUS_TYPE_STRING, 0}};
   sirius_schema* raw          = nullptr;
@@ -476,12 +476,12 @@ TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other o
   schema_handle columns(raw, sirius_schema_release);
   auto source            = scan(columns.get());
   auto id                = column(source.get(), 0);
-  auto price             = column(source.get(), 1);
+  auto width             = column(source.get(), 1);
   auto type              = column(source.get(), 2);
   auto brand             = column(source.get(), 3);
   sirius_expression* out = nullptr;
 
-  REQUIRE(sirius_expression_binary(price.get(), SIRIUS_BINARY_DIVIDE, price.get(), &out, nullptr) ==
+  REQUIRE(sirius_expression_binary(width.get(), SIRIUS_BINARY_DIVIDE, width.get(), &out, nullptr) ==
           SIRIUS_SUCCESS);
   expression_handle ratio(out, sirius_expression_release);
   CHECK(sirius_expression_type(ratio.get()) == SIRIUS_TYPE_FLOAT64);
@@ -495,7 +495,7 @@ TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other o
         "Division operands are not Float64");
   sirius_error_destroy(error);
   CHECK(
-    sirius_expression_binary(price.get(), SIRIUS_BINARY_DIVIDE + 1, price.get(), &out, nullptr) ==
+    sirius_expression_binary(width.get(), SIRIUS_BINARY_DIVIDE + 1, width.get(), &out, nullptr) ==
     SIRIUS_INVALID_ARGUMENT);
 
   auto pattern = text("PROMO%");
