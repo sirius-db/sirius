@@ -75,6 +75,39 @@ expression_handle truth()
   REQUIRE(sirius_expression_literal_boolean(1, &out, nullptr) == SIRIUS_SUCCESS);
   return {out, sirius_expression_release};
 }
+expression_handle text(std::string_view value)
+{
+  sirius_expression* out = nullptr;
+  REQUIRE(sirius_expression_literal_string(value.data(), value.size(), &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  return {out, sirius_expression_release};
+}
+expression_handle int32(int32_t value)
+{
+  sirius_expression* out = nullptr;
+  REQUIRE(sirius_expression_literal_int32(value, &out, nullptr) == SIRIUS_SUCCESS);
+  return {out, sirius_expression_release};
+}
+sirius_status call(std::string_view name,
+                   std::initializer_list<const sirius_expression*> arguments,
+                   sirius_expression** out,
+                   sirius_error** error = nullptr)
+{
+  return sirius_expression_call(
+    name.data(), name.size(), arguments.begin(), arguments.size(), out, error);
+}
+std::string refused_call(std::string_view name,
+                         std::initializer_list<const sirius_expression*> arguments)
+{
+  sirius_expression* out = nullptr;
+  sirius_error* error    = nullptr;
+  CHECK(call(name, arguments, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  REQUIRE(error != nullptr);
+  std::string message(sirius_error_message(error), sirius_error_message_size(error));
+  sirius_error_destroy(error);
+  return message;
+}
 expression_handle compare(const sirius_expression* left, const sirius_expression* right)
 {
   sirius_expression* out = nullptr;
@@ -429,14 +462,16 @@ TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other o
 {
   const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, 1},
                                  {"price", 5, SIRIUS_TYPE_FLOAT64, 1},
-                                 {"type", 4, SIRIUS_TYPE_STRING, 1}};
+                                 {"type", 4, SIRIUS_TYPE_STRING, 1},
+                                 {"brand", 5, SIRIUS_TYPE_STRING, 0}};
   sirius_schema* raw          = nullptr;
-  REQUIRE(sirius_schema_create(fields, 3, &raw, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_schema_create(fields, 4, &raw, nullptr) == SIRIUS_SUCCESS);
   schema_handle columns(raw, sirius_schema_release);
   auto source            = scan(columns.get());
   auto id                = column(source.get(), 0);
   auto price             = column(source.get(), 1);
   auto type              = column(source.get(), 2);
+  auto brand             = column(source.get(), 3);
   sirius_expression* out = nullptr;
 
   REQUIRE(sirius_expression_arithmetic(
@@ -456,19 +491,39 @@ TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other o
           price.get(), SIRIUS_ARITHMETIC_DIVIDE + 1, price.get(), &out, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
 
-  REQUIRE(sirius_expression_like(type.get(), "PROMO%", 6, &out, nullptr) == SIRIUS_SUCCESS);
+  auto pattern = text("PROMO%");
+  REQUIRE(call("like", {type.get(), pattern.get()}, &out) == SIRIUS_SUCCESS);
   expression_handle promo(out, sirius_expression_release);
   CHECK(sirius_expression_type(promo.get()) == SIRIUS_TYPE_BOOLEAN);
   CHECK(sirius_expression_nullable(promo.get()) == 1);
-  REQUIRE(sirius_expression_like(type.get(), nullptr, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(call("like", {type.get(), text("").get()}, &out) == SIRIUS_SUCCESS);
   expression_handle empty(out, sirius_expression_release);
-  CHECK(sirius_expression_like(id.get(), "1%", 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  REQUIRE(call("like", {brand.get(), pattern.get()}, &out) == SIRIUS_SUCCESS);
+  expression_handle branded(out, sirius_expression_release);
+  CHECK(sirius_expression_nullable(branded.get()) == 0);
+  // The match belongs to the node of its first argument.
+  auto other                = scan(columns.get(), "other.parquet");
+  sirius_plan_node* no_node = nullptr;
+  CHECK(sirius_plan_filter(other.get(), promo.get(), &no_node, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(no_node == nullptr);
+  CHECK(refused_call("like", {id.get(), pattern.get()}) == "Like input is not String");
+  CHECK(refused_call("like", {type.get()}) == "Like takes 2 arguments");
+  CHECK(refused_call("like", {type.get(), pattern.get(), pattern.get()}) ==
+        "Like takes 2 arguments");
+  CHECK(refused_call("like", {type.get(), type.get()}) ==
+        "Like pattern is not a non-NULL String literal");
+  CHECK(refused_call("like", {type.get(), literal(1).get()}) ==
+        "Like pattern is not a non-NULL String literal");
+  REQUIRE(sirius_expression_literal_null(SIRIUS_TYPE_STRING, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle no_pattern(out, sirius_expression_release);
+  CHECK(refused_call("like", {type.get(), no_pattern.get()}) ==
+        "Like pattern is not a non-NULL String literal");
+  CHECK(call("like", {nullptr, pattern.get()}, &out) == SIRIUS_INVALID_ARGUMENT);
   CHECK(out == nullptr);
-  CHECK(sirius_expression_like(nullptr, "a", 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  CHECK(sirius_expression_like(type.get(), nullptr, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  CHECK(sirius_expression_like(type.get(), "a\0b", 3, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  CHECK(sirius_expression_like(type.get(), "\xff", 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  CHECK(sirius_expression_like(type.get(), "a", 1, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(call("like", {type.get(), nullptr}, &out) == SIRIUS_INVALID_ARGUMENT);
+  // The count is checked before any argument is read.
+  CHECK(refused_call("like", {type.get(), pattern.get(), nullptr}) == "Like takes 2 arguments");
+  CHECK(call("like", {type.get(), pattern.get()}, nullptr) == SIRIUS_INVALID_ARGUMENT);
 
   REQUIRE(sirius_expression_is_not_null(id.get(), &out, nullptr) == SIRIUS_SUCCESS);
   expression_handle present(out, sirius_expression_release);
@@ -514,8 +569,7 @@ TEST_CASE("C IS NULL and NOT state Booleans, and only a Boolean has an opposite"
   CHECK(sirius_expression_is_null(id.get(), nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 
   // A NOT LIKE is the opposite of a LIKE: NULL where the comment is.
-  REQUIRE(sirius_expression_like(comment.get(), "%special%requests%", 18, &out, nullptr) ==
-          SIRIUS_SUCCESS);
+  REQUIRE(call("like", {comment.get(), text("%special%requests%").get()}, &out) == SIRIUS_SUCCESS);
   expression_handle special(out, sirius_expression_release);
   REQUIRE(sirius_expression_not(special.get(), &out, nullptr) == SIRIUS_SUCCESS);
   expression_handle plain(out, sirius_expression_release);
@@ -562,25 +616,21 @@ TEST_CASE("C year states an Int64 of a Date32 and refuses other inputs", "[publi
   auto shipped           = column(source.get(), 2);
   sirius_expression* out = nullptr;
 
-  REQUIRE(sirius_expression_year(ordered.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(call("year", {ordered.get()}, &out) == SIRIUS_SUCCESS);
   expression_handle order_year(out, sirius_expression_release);
   CHECK(sirius_expression_type(order_year.get()) == SIRIUS_TYPE_INT64);
   CHECK(sirius_expression_nullable(order_year.get()) == 1);
-  REQUIRE(sirius_expression_year(shipped.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(call("year", {shipped.get()}, &out) == SIRIUS_SUCCESS);
   expression_handle ship_year(out, sirius_expression_release);
   CHECK(sirius_expression_nullable(ship_year.get()) == 0);
 
-  sirius_error* error = nullptr;
-  CHECK(sirius_expression_year(id.get(), &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(refused_call("year", {id.get()}) == "Year input is not Date32");
+  CHECK(refused_call("year", {order_year.get()}) == "Year input is not Date32");
+  CHECK(refused_call("year", {}) == "Year takes 1 argument");
+  CHECK(refused_call("year", {ordered.get(), shipped.get()}) == "Year takes 1 argument");
+  CHECK(call("year", {nullptr}, &out) == SIRIUS_INVALID_ARGUMENT);
   CHECK(out == nullptr);
-  REQUIRE(error != nullptr);
-  CHECK(std::string_view(sirius_error_message(error), sirius_error_message_size(error)) ==
-        "Year input is not Date32");
-  sirius_error_destroy(error);
-  CHECK(sirius_expression_year(order_year.get(), &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  CHECK(sirius_expression_year(nullptr, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  CHECK(out == nullptr);
-  CHECK(sirius_expression_year(ordered.get(), nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(call("year", {ordered.get()}, nullptr) == SIRIUS_INVALID_ARGUMENT);
 
   // The year is an Int64 as any other: it compares with an Int64 literal.
   auto in_1995   = compare(order_year.get(), literal(1995).get());
@@ -652,44 +702,56 @@ TEST_CASE("C substring states a String of a String and refuses other inputs and 
 {
   const sirius_field fields[] = {{"phone", 5, SIRIUS_TYPE_STRING, 1},
                                  {"name", 4, SIRIUS_TYPE_STRING, 0},
-                                 {"id", 2, SIRIUS_TYPE_INT64, 0}};
+                                 {"id", 2, SIRIUS_TYPE_INT64, 0},
+                                 {"width", 5, SIRIUS_TYPE_INT32, 0}};
   sirius_schema* raw          = nullptr;
-  REQUIRE(sirius_schema_create(fields, 3, &raw, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_schema_create(fields, 4, &raw, nullptr) == SIRIUS_SUCCESS);
   schema_handle columns(raw, sirius_schema_release);
   auto source            = scan(columns.get());
   auto phone             = column(source.get(), 0);
   auto name              = column(source.get(), 1);
   auto id                = column(source.get(), 2);
+  auto width             = column(source.get(), 3);
+  auto one               = int32(1);
+  auto two               = int32(2);
   sirius_expression* out = nullptr;
 
-  REQUIRE(sirius_expression_substring(phone.get(), 1, 2, &out, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(call("substring", {phone.get(), one.get(), two.get()}, &out) == SIRIUS_SUCCESS);
   expression_handle country_code(out, sirius_expression_release);
   CHECK(sirius_expression_type(country_code.get()) == SIRIUS_TYPE_STRING);
   CHECK(sirius_expression_nullable(country_code.get()) == 1);
   // No character is a substring too.
-  REQUIRE(sirius_expression_substring(name.get(), 3, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(call("substring", {name.get(), int32(3).get(), int32(0).get()}, &out) == SIRIUS_SUCCESS);
   expression_handle nothing(out, sirius_expression_release);
   CHECK(sirius_expression_type(nothing.get()) == SIRIUS_TYPE_STRING);
   CHECK(sirius_expression_nullable(nothing.get()) == 0);
 
-  auto refused = [&](const sirius_expression* input, int32_t start, int32_t length) {
-    sirius_error* error = nullptr;
-    CHECK(sirius_expression_substring(input, start, length, &out, &error) ==
-          SIRIUS_INVALID_ARGUMENT);
-    CHECK(out == nullptr);
-    REQUIRE(error != nullptr);
-    std::string text(sirius_error_message(error), sirius_error_message_size(error));
-    sirius_error_destroy(error);
-    return text;
-  };
-  CHECK(refused(id.get(), 1, 2) == "Substring input is not String");
-  CHECK(refused(phone.get(), 0, 2) == "Substring start is less than 1");
-  CHECK(refused(phone.get(), -1, 2) == "Substring start is less than 1");
-  CHECK(refused(phone.get(), 1, -1) == "Substring length is less than 0");
-  CHECK(sirius_expression_substring(nullptr, 1, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(refused_call("substring", {id.get(), one.get(), two.get()}) ==
+        "Substring input is not String");
+  CHECK(refused_call("substring", {phone.get(), int32(0).get(), two.get()}) ==
+        "Substring start is less than 1");
+  CHECK(refused_call("substring", {phone.get(), int32(-1).get(), two.get()}) ==
+        "Substring start is less than 1");
+  CHECK(refused_call("substring", {phone.get(), one.get(), int32(-1).get()}) ==
+        "Substring length is less than 0");
+  CHECK(refused_call("substring", {phone.get(), width.get(), two.get()}) ==
+        "Substring start is not a non-NULL Int32 literal");
+  CHECK(refused_call("substring", {phone.get(), one.get(), width.get()}) ==
+        "Substring length is not a non-NULL Int32 literal");
+  CHECK(refused_call("substring", {phone.get(), one.get(), literal(2).get()}) ==
+        "Substring length is not a non-NULL Int32 literal");
+  REQUIRE(sirius_expression_literal_null(SIRIUS_TYPE_INT32, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle no_bound(out, sirius_expression_release);
+  CHECK(refused_call("substring", {phone.get(), no_bound.get(), two.get()}) ==
+        "Substring start is not a non-NULL Int32 literal");
+  CHECK(refused_call("substring", {phone.get(), literal(1).get(), two.get()}) ==
+        "Substring start is not a non-NULL Int32 literal");
+  CHECK(refused_call("substring", {phone.get(), one.get()}) == "Substring takes 3 arguments");
+  CHECK(refused_call("substring", {phone.get(), one.get(), two.get(), two.get()}) ==
+        "Substring takes 3 arguments");
+  CHECK(call("substring", {nullptr, one.get(), two.get()}, &out) == SIRIUS_INVALID_ARGUMENT);
   CHECK(out == nullptr);
-  CHECK(sirius_expression_substring(phone.get(), 1, 2, nullptr, nullptr) ==
-        SIRIUS_INVALID_ARGUMENT);
+  CHECK(call("substring", {phone.get(), one.get(), two.get()}, nullptr) == SIRIUS_INVALID_ARGUMENT);
 
   // The substring is a String as any other: it compares with a String literal.
   REQUIRE(sirius_expression_literal_string("13", 2, &out, nullptr) == SIRIUS_SUCCESS);
@@ -702,6 +764,33 @@ TEST_CASE("C substring states a String of a String and refuses other inputs and 
                        "e3 = \"13\"\n"
                        "e0 = e1 = e3\n"
                        "Filter(e0)\n"));
+}
+
+TEST_CASE("C calls match a builtin name exactly and refuse any other", "[public_plan]")
+{
+  const sirius_field fields[] = {{"ordered", 7, SIRIUS_TYPE_DATE32, 0}};
+  sirius_schema* raw          = nullptr;
+  REQUIRE(sirius_schema_create(fields, 1, &raw, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw, sirius_schema_release);
+  auto source                    = scan(columns.get());
+  auto ordered                   = column(source.get(), 0);
+  const sirius_expression* one[] = {ordered.get()};
+  sirius_expression* out         = nullptr;
+
+  // The name ends at its size, not at a NUL.
+  REQUIRE(sirius_expression_call("yearly", 4, one, 1, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle order_year(out, sirius_expression_release);
+  CHECK(sirius_expression_type(order_year.get()) == SIRIUS_TYPE_INT64);
+
+  CHECK(refused_call("month", {ordered.get()}) == "Unknown function \"month\"");
+  CHECK(refused_call("YEAR", {ordered.get()}) == "Unknown function \"YEAR\"");
+  CHECK(refused_call("yea", {ordered.get()}) == "Unknown function \"yea\"");
+  CHECK(refused_call(std::string_view("year\0", 5), {ordered.get()}) ==
+        "Unknown function \"year\\x00\"");
+  CHECK(refused_call("", {ordered.get()}) == "Unknown function \"\"");
+  CHECK(sirius_expression_call(nullptr, 0, one, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_expression_call("year", 4, nullptr, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")

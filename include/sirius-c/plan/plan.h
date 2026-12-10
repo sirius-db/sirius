@@ -21,10 +21,10 @@ extern "C" {
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
  * A plan is a Parquet scan of a local file or of an S3 object, and filters over it. Expressions
- * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, LIKE, NULL
- * tests, a cast to Float64, the year of a date and substrings. Each node retains its input.
- * Nodes are never fused or reordered. Node chains and expression trees are limited to 256 levels
- * to bound traversal and destruction stack use.
+ * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests, a
+ * cast to Float64 and calls of the builtin functions `like`, `year` and `substring`. Each node
+ * retains its input. Nodes are never fused or reordered. Node chains and expression trees are
+ * limited to 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -251,21 +251,6 @@ SIRIUS_EXPORT sirius_status sirius_expression_case(const sirius_expression* cond
                                                    const sirius_expression* otherwise,
                                                    sirius_expression** out_expression,
                                                    sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** Match a String expression against a pattern: `%` matches any run of characters, also an
- * empty one, `_` matches one character, and any other character matches itself. There is no
- * escape character. pattern is UTF-8 of pattern_size bytes without NUL, and may be empty with
- * pattern_size 0; the expression owns a copy. The result is Boolean, with the nullability and
- * the scope of input. input and out_expression must not be NULL.
- * @code{.c}
- * sirius_expression *promo = NULL;
- * sirius_status status = sirius_expression_like(type, "PROMO%", 6, &promo, NULL);
- * @endcode
- */
-SIRIUS_EXPORT sirius_status sirius_expression_like(const sirius_expression* input,
-                                                   const char* pattern,
-                                                   size_t pattern_size,
-                                                   sirius_expression** out_expression,
-                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Test that an expression of any type is not NULL. The result is Boolean and never NULL, with
  * the scope of input. input and out_expression must not be NULL.
  * @code{.c}
@@ -289,8 +274,7 @@ SIRIUS_EXPORT sirius_status sirius_expression_is_null(const sirius_expression* i
                                                       sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** The opposite of a Boolean expression: true where input is false, false where it is true, and
  * NULL where it is NULL. The result is Boolean, with the nullability and the scope of input. A
- * NOT LIKE is the opposite of a sirius_expression_like(). input and out_expression must not be
- * NULL.
+ * NOT LIKE is the opposite of a `like` call. input and out_expression must not be NULL.
  * @code{.c}
  * sirius_expression *plain = NULL;
  * sirius_status status = sirius_expression_not(special, &plain, NULL);
@@ -312,31 +296,35 @@ SIRIUS_EXPORT sirius_status sirius_expression_cast(const sirius_expression* inpu
                                                    sirius_data_type type,
                                                    sirius_expression** out_expression,
                                                    sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** The calendar year of a Date32 expression, as 1995 for 1995-03-15. The result is Int64, with
- * the nullability and the scope of input. input and out_expression must not be NULL.
+/** Call a builtin function by name. name is name_size bytes that need not end in NUL, matched
+ * exactly: the names are lower case. arguments holds the argument_count expressions that the
+ * function takes, as stated below. The result has the nullability and the scope of the first
+ * argument. An unknown name, another argument count, an argument of another type and an
+ * expression where a literal is required are refused, with a diagnostic that names the
+ * function. name, arguments, each argument and out_expression must not be NULL.
+ *
+ * - `like` takes a String expression and a pattern, a String literal that is not NULL, and
+ *   states whether the expression matches it, as a Boolean. In the pattern `%` matches any run
+ *   of characters, also an empty one, `_` matches one character, and any other character
+ *   matches itself. There is no escape character.
+ * - `year` takes a Date32 expression and gives its calendar year as an Int64, 1995 for
+ *   1995-03-15.
+ * - `substring` takes a String expression, a start and a length, and gives length characters of
+ *   the expression from character start, where the first character is 1, as a String: fewer
+ *   where the string ends before, and an empty string where it ends before start. start is an
+ *   Int32 literal of at least 1 and length an Int32 literal of at least 0.
  * @code{.c}
- * sirius_expression *order_year = NULL;
- * sirius_status status = sirius_expression_year(order_date, &order_year, NULL);
+ * const sirius_expression *arguments[] = {type, pattern};
+ * sirius_expression *promo = NULL;
+ * sirius_status status = sirius_expression_call("like", 4, arguments, 2, &promo, NULL);
  * @endcode
  */
-SIRIUS_EXPORT sirius_status sirius_expression_year(const sirius_expression* input,
+SIRIUS_EXPORT sirius_status sirius_expression_call(const char* name,
+                                                   size_t name_size,
+                                                   const sirius_expression* const* arguments,
+                                                   size_t argument_count,
                                                    sirius_expression** out_expression,
                                                    sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** length characters of a String expression from character start, where the first character is
- * 1: fewer where the string ends before, and an empty string where it ends before start. start
- * is at least 1 and length at least 0; any other is refused, as is an input that is not a
- * String. The result is String, with the nullability and the scope of input. input and
- * out_expression must not be NULL.
- * @code{.c}
- * sirius_expression *country_code = NULL;
- * sirius_status status = sirius_expression_substring(phone, 1, 2, &country_code, NULL);
- * @endcode
- */
-SIRIUS_EXPORT sirius_status sirius_expression_substring(const sirius_expression* input,
-                                                        int32_t start,
-                                                        int32_t length,
-                                                        sirius_expression** out_expression,
-                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);

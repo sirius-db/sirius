@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -436,27 +437,6 @@ sirius_status sirius_expression_case(const sirius_expression* condition,
                                  depth);
   });
 }
-sirius_status sirius_expression_like(const sirius_expression* input,
-                                     const char* pattern,
-                                     size_t pattern_size,
-                                     sirius_expression** out_expression,
-                                     sirius_error** out_error) noexcept
-{
-  return create(out_expression, out_error, [&] {
-    require(input != nullptr, "Operand is NULL");
-    require(input->type == SIRIUS_TYPE_STRING, "Like input is not String");
-    require(pattern || !pattern_size, "Like pattern is NULL");
-    std::string text(pattern ? pattern : "", pattern_size);
-    require(text.find('\0') == std::string::npos, "Embedded NUL is not allowed");
-    require(is_valid_utf8(text), "Like pattern is not UTF-8");
-    require(input->depth < max_depth, "Expression depth exceeds 256");
-    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
-                                 input->nullable,
-                                 acquire(input->scope.get()),
-                                 like{acquire(input), std::move(text)},
-                                 input->depth + 1);
-  });
-}
 sirius_status sirius_expression_is_not_null(const sirius_expression* input,
                                             sirius_expression** out_expression,
                                             sirius_error** out_error) noexcept
@@ -515,38 +495,77 @@ sirius_status sirius_expression_cast(const sirius_expression* input,
       type, input->nullable, acquire(input->scope.get()), cast{acquire(input)}, input->depth + 1);
   });
 }
-sirius_status sirius_expression_year(const sirius_expression* input,
+namespace {
+using call_arguments = std::span<const sirius_expression* const>;
+sirius_expression* call_like(call_arguments arguments)
+{
+  auto* input = arguments[0];
+  require(input->type == SIRIUS_TYPE_STRING, "Like input is not String");
+  auto* pattern = std::get_if<std::string>(&arguments[1]->value);
+  require(pattern != nullptr, "Like pattern is not a non-NULL String literal");
+  require(input->depth < max_depth, "Expression depth exceeds 256");
+  return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                               input->nullable,
+                               acquire(input->scope.get()),
+                               like{acquire(input), *pattern},
+                               input->depth + 1);
+}
+sirius_expression* call_year(call_arguments arguments)
+{
+  auto* input = arguments[0];
+  require(input->type == SIRIUS_TYPE_DATE32, "Year input is not Date32");
+  require(input->depth < max_depth, "Expression depth exceeds 256");
+  return new sirius_expression(SIRIUS_TYPE_INT64,
+                               input->nullable,
+                               acquire(input->scope.get()),
+                               year{acquire(input)},
+                               input->depth + 1);
+}
+sirius_expression* call_substring(call_arguments arguments)
+{
+  auto* input = arguments[0];
+  require(input->type == SIRIUS_TYPE_STRING, "Substring input is not String");
+  auto* start  = std::get_if<int32_t>(&arguments[1]->value);
+  auto* length = std::get_if<int32_t>(&arguments[2]->value);
+  require(start != nullptr, "Substring start is not a non-NULL Int32 literal");
+  require(length != nullptr, "Substring length is not a non-NULL Int32 literal");
+  require(*start >= 1, "Substring start is less than 1");
+  require(*length >= 0, "Substring length is less than 0");
+  require(input->depth < max_depth, "Expression depth exceeds 256");
+  return new sirius_expression(SIRIUS_TYPE_STRING,
+                               input->nullable,
+                               acquire(input->scope.get()),
+                               substring{acquire(input), *start, *length},
+                               input->depth + 1);
+}
+struct builtin {
+  std::string_view name;
+  size_t argument_count;
+  const char* count_refusal;
+  sirius_expression* (*call)(call_arguments);
+};
+constexpr std::array builtins{
+  builtin{"like", 2, "Like takes 2 arguments", call_like},
+  builtin{"year", 1, "Year takes 1 argument", call_year},
+  builtin{"substring", 3, "Substring takes 3 arguments", call_substring}};
+}  // namespace
+sirius_status sirius_expression_call(const char* name,
+                                     size_t name_size,
+                                     const sirius_expression* const* arguments,
+                                     size_t argument_count,
                                      sirius_expression** out_expression,
                                      sirius_error** out_error) noexcept
 {
   return create(out_expression, out_error, [&] {
-    require(input != nullptr, "Operand is NULL");
-    require(input->type == SIRIUS_TYPE_DATE32, "Year input is not Date32");
-    require(input->depth < max_depth, "Expression depth exceeds 256");
-    return new sirius_expression(SIRIUS_TYPE_INT64,
-                                 input->nullable,
-                                 acquire(input->scope.get()),
-                                 year{acquire(input)},
-                                 input->depth + 1);
-  });
-}
-sirius_status sirius_expression_substring(const sirius_expression* input,
-                                          int32_t start,
-                                          int32_t length,
-                                          sirius_expression** out_expression,
-                                          sirius_error** out_error) noexcept
-{
-  return create(out_expression, out_error, [&] {
-    require(input != nullptr, "Operand is NULL");
-    require(input->type == SIRIUS_TYPE_STRING, "Substring input is not String");
-    require(start >= 1, "Substring start is less than 1");
-    require(length >= 0, "Substring length is less than 0");
-    require(input->depth < max_depth, "Expression depth exceeds 256");
-    return new sirius_expression(SIRIUS_TYPE_STRING,
-                                 input->nullable,
-                                 acquire(input->scope.get()),
-                                 substring{acquire(input), start, length},
-                                 input->depth + 1);
+    require(name != nullptr, "Function name is NULL");
+    std::string_view const function(name, name_size);
+    auto const found = std::ranges::find(builtins, function, &builtin::name);
+    if (found == builtins.end()) { throw plan_input_error("Unknown function " + quoted(function)); }
+    require(argument_count == found->argument_count, found->count_refusal);
+    require(arguments != nullptr, "Function arguments are NULL");
+    call_arguments const operands(arguments, argument_count);
+    require(std::ranges::find(operands, nullptr) == operands.end(), "Operand is NULL");
+    return found->call(operands);
   });
 }
 sirius_status sirius_expression_compare(const sirius_expression* left,

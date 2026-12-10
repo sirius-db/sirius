@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sirius {
 /// Predicate operator for Expression::compare(). Values may be copied between threads.
@@ -241,22 +242,6 @@ class Expression {
     return arithmetic(SIRIUS_ARITHMETIC_DIVIDE, right);
   }
 
-  /// Whether this String expression matches @p pattern, where `%` is any run of characters and
-  /// `_` is one character; there is no escape character. The result is Boolean, nullable as
-  /// this expression is.
-  /// @code{.cpp}
-  /// auto promo = type->like("PROMO%");
-  /// @endcode
-  [[nodiscard]] std::expected<Expression, Error> like(std::string_view pattern) const noexcept
-  {
-    sirius_expression* result = nullptr;
-    sirius_error* diagnostic  = nullptr;
-    const auto status =
-      sirius_expression_like(handle_, pattern.data(), pattern.size(), &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return Expression(result);
-  }
-
   /// Whether this expression, of any type, is not NULL: a Boolean that is never NULL.
   /// @code{.cpp}
   /// auto present = key->is_not_null();
@@ -284,9 +269,9 @@ class Expression {
   }
 
   /// The opposite of this Boolean expression, NULL where this expression is NULL: over a
-  /// like(), a NOT LIKE.
+  /// `like` call, a NOT LIKE.
   /// @code{.cpp}
-  /// auto plain = comment->like("%special%requests%")->not_();
+  /// auto plain = special->not_();
   /// @endcode
   [[nodiscard]] std::expected<Expression, Error> not_() const noexcept
   {
@@ -312,33 +297,36 @@ class Expression {
     return Expression(result);
   }
 
-  /// The calendar year of this Date32 expression: an Int64, nullable as this expression is.
+  /// Call a builtin function by name. `like` takes a String expression and a String literal
+  /// that is not NULL, its pattern, where `%` is any run of characters and `_` is one
+  /// character, and gives a Boolean. `year` takes a Date32 expression and gives an Int64.
+  /// `substring` takes a String expression and two Int32 literals, a start of at least 1 and a
+  /// length of at least 0, and gives a String. The result is nullable as the first argument
+  /// is, and belongs to its input node. An unknown name, another argument count or type, or
+  /// an expression where a literal is required returns ErrorCode::invalid_argument.
   /// @code{.cpp}
-  /// auto order_year = order_date->year();
+  /// const sirius::Expression arguments[] = {*type, *pattern};
+  /// auto promo = sirius::Expression::call("like", arguments);
   /// @endcode
-  [[nodiscard]] std::expected<Expression, Error> year() const noexcept
+  [[nodiscard]] static std::expected<Expression, Error> call(
+    std::string_view name, std::span<const Expression> arguments) noexcept
   {
-    sirius_expression* result = nullptr;
-    sirius_error* diagnostic  = nullptr;
-    const auto status         = sirius_expression_year(handle_, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return Expression(result);
-  }
-
-  /// @p length characters of this String expression from character @p start, where the first
-  /// character is 1: a String, nullable as this expression is. A @p start under 1, a @p length
-  /// under 0 or an input that is not a String returns ErrorCode::invalid_argument.
-  /// @code{.cpp}
-  /// auto country_code = phone->substring(1, 2);
-  /// @endcode
-  [[nodiscard]] std::expected<Expression, Error> substring(std::int32_t start,
-                                                           std::int32_t length) const noexcept
-  {
-    sirius_expression* result = nullptr;
-    sirius_error* diagnostic  = nullptr;
-    const auto status = sirius_expression_substring(handle_, start, length, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return Expression(result);
+    try {
+      std::vector<const sirius_expression*> handles;
+      handles.reserve(arguments.size());
+      for (const auto& argument : arguments)
+        handles.push_back(argument.handle_);
+      sirius_expression* result = nullptr;
+      sirius_error* diagnostic  = nullptr;
+      const auto status         = sirius_expression_call(
+        name.data(), name.size(), handles.data(), handles.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return Expression(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
   }
 
   /// Compare two expressions of the same type. Int64, Int32, Float64, Date32 and String

@@ -60,10 +60,12 @@ inspected with `root()` or `describe()` before creating a context. It supports
 one local Parquet scan with nullable i64 columns and comparison filters. Set both
 byte-range fields (`start` and `length`) to zero for a whole-file scan.
 
-`Expression::not_()` is the opposite of a Boolean expression: over a `like()`, a NOT LIKE.
+`Expression::not_()` is the opposite of a Boolean expression: over a `like` call, a NOT LIKE.
 `Expression::cast()` gives an Int32 or an Int64 expression as a Float64, to compare it with one.
-`Expression::substring()` gives the characters of a String expression from a start, where the
-first character is 1, for a length: the first two of a phone number are its country code.
+`Expression::call()` calls a builtin function by name: `like`, `year` or `substring`. The
+pattern of a `like` and the start and length of a `substring` are literals. A `substring` call
+gives the characters of a String expression from a start, where the first character is 1, for a
+length: the first two of a phone number are its country code.
 
 ## More documentation
 

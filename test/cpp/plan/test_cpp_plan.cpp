@@ -88,6 +88,40 @@ TEST_CASE("C++ plan construction propagates invalid argument diagnostics", "[cpp
   CHECK(scan.filter(Expression::literal_boolean(true).value()).has_value());
 }
 
+TEST_CASE("C++ calls build a builtin function by name and refuse an unknown name", "[cpp_plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"type", DataType::string, true}, {"ordered", DataType::date32, false}};
+  auto schema    = Schema::create(fields).value();
+  auto scan      = PlanNode::scan_parquet("missing.parquet", schema).value();
+
+  const Expression like[] = {scan.column(0).value(), Expression::literal_string("PROMO%").value()};
+  auto promo              = Expression::call("like", like).value();
+  CHECK(promo.type() == DataType::boolean);
+  CHECK(promo.nullable());
+  const Expression year[] = {scan.column(1).value()};
+  auto order_year         = Expression::call("year", year).value();
+  CHECK(order_year.type() == DataType::int64);
+  CHECK_FALSE(order_year.nullable());
+  const Expression substring[] = {scan.column(0).value(),
+                                  Expression::literal_int32(1).value(),
+                                  Expression::literal_int32(2).value()};
+  auto prefix                  = Expression::call("substring", substring).value();
+  CHECK(prefix.type() == DataType::string);
+  CHECK(prefix.nullable());
+  auto description = Plan::from_root(scan.filter(promo).value()).value().describe().value();
+  CHECK(description.starts_with("e1 = $0\ne0 = e1 LIKE \"PROMO%\"\nFilter(e0)\n"));
+
+  auto unknown = Expression::call("upper", year);
+  REQUIRE_FALSE(unknown.has_value());
+  CHECK(unknown.error().code == ErrorCode::invalid_argument);
+  CHECK(unknown.error().message.contains("upper"));
+  auto too_few = Expression::call("like", year);
+  REQUIRE_FALSE(too_few.has_value());
+  CHECK(too_few.error().code == ErrorCode::invalid_argument);
+  CHECK(too_few.error().message.contains("Like"));
+}
+
 TEST_CASE("C++ Parquet scans accept S3 locations and reject unsupported URIs", "[cpp_plan]")
 {
   using namespace sirius;
