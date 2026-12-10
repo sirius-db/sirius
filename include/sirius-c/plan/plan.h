@@ -22,14 +22,14 @@ extern "C" {
  *
  * A plan is a tree of nodes. Its leaves are Parquet scans, of a local file, of an S3 object or of
  * a list of byte-range splits of local files, and exchange sources. Over them are filters,
- * project nodes, aggregates, sorts, top-N nodes, hash joins of seven types and nested-loop joins.
- * The root can be a terminal, an exchange sink or a named output, which is the input of no node.
- * An exchange sink and an exchange source are the ports of a plan: each states the contract of
- * its edge, and nothing in this API connects two ports or compares their contracts. Expressions
- * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests,
- * casts and calls of the builtin functions `like`, `year` and `substring`. Each node retains its
- * inputs. Nodes are never fused or reordered. Node chains and expression trees are limited to
- * 256 levels to bound traversal and destruction stack use.
+ * project nodes, aggregates, sorts, top-N nodes, hash joins of seven types, nested-loop joins
+ * and the sinks and sources of runtime filters. The root can be a terminal, an exchange sink or a
+ * named output, which is the input of no node. An exchange sink and an exchange source are the
+ * ports of a plan: each states the contract of its edge, and nothing in this API connects two ports
+ * or compares their contracts. Expressions are column references, literals, comparisons, AND, OR
+ * and NOT, arithmetic, CASE, NULL tests, casts and calls of the builtin functions `like`, `year`
+ * and `substring`. Each node retains its inputs. Nodes are never fused or reordered. Node chains
+ * and expression trees are limited to 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -49,18 +49,20 @@ typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
 enum {
-  SIRIUS_NODE_PARQUET_SCAN       = 1,
-  SIRIUS_NODE_FILTER             = 2,
-  SIRIUS_NODE_AGGREGATE          = 3,
-  SIRIUS_NODE_PROJECT            = 4,
-  SIRIUS_NODE_SORT               = 5,
-  SIRIUS_NODE_TOP_N              = 6,
-  SIRIUS_NODE_HASH_JOIN          = 7,
-  SIRIUS_NODE_NESTED_LOOP_JOIN   = 8,
-  SIRIUS_NODE_PARQUET_SPLIT_SCAN = 9,
-  SIRIUS_NODE_EXCHANGE_SINK      = 10,
-  SIRIUS_NODE_EXCHANGE_SOURCE    = 11,
-  SIRIUS_NODE_OUTPUT             = 12
+  SIRIUS_NODE_PARQUET_SCAN          = 1,
+  SIRIUS_NODE_FILTER                = 2,
+  SIRIUS_NODE_AGGREGATE             = 3,
+  SIRIUS_NODE_PROJECT               = 4,
+  SIRIUS_NODE_SORT                  = 5,
+  SIRIUS_NODE_TOP_N                 = 6,
+  SIRIUS_NODE_HASH_JOIN             = 7,
+  SIRIUS_NODE_NESTED_LOOP_JOIN      = 8,
+  SIRIUS_NODE_PARQUET_SPLIT_SCAN    = 9,
+  SIRIUS_NODE_EXCHANGE_SINK         = 10,
+  SIRIUS_NODE_EXCHANGE_SOURCE       = 11,
+  SIRIUS_NODE_OUTPUT                = 12,
+  SIRIUS_NODE_RUNTIME_FILTER_SINK   = 13,
+  SIRIUS_NODE_RUNTIME_FILTER_SOURCE = 14
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -740,6 +742,49 @@ SIRIUS_EXPORT sirius_status sirius_plan_output(const sirius_plan_node* input,
                                                size_t name_size,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** What the source end of a runtime filter waits for. NEVER: its input starts at once and the
+ * filter applies to the rows read after it arrives. BUILD: the node produces no row before the
+ * sink of the filter has its input complete. */
+typedef uint32_t sirius_filter_wait;
+enum { SIRIUS_FILTER_WAIT_NEVER = 0, SIRIUS_FILTER_WAIT_BUILD = 1 };
+/** The sink of runtime filter filter_id: lets every row of input pass, and gives the filter the
+ * values of column once its input is complete. The node keeps its input's schema. column is a
+ * zero-based column of input.
+ *
+ * A filter id names one filter port of an execution: one sink gives the filter its values, and
+ * any number of sources, in any plan of the execution, apply it. The contract of the port is
+ * the type of the column. Construction checks neither that contract nor that a sink and a
+ * source of one id are in one plan, and it accepts either node over any input: which positions
+ * an engine runs is not checked here. input and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *held = NULL;
+ * sirius_status status = sirius_plan_runtime_filter_sink(orders, 5, 0, &held, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_runtime_filter_sink(const sirius_plan_node* input,
+                                                            uint32_t filter_id,
+                                                            size_t column,
+                                                            sirius_plan_node** out_node,
+                                                            sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** A source of runtime filter filter_id: keeps the rows of input whose column can match a value
+ * the filter holds. It can let extra rows pass and never drops a row that matches. The node
+ * keeps its input's schema. column is a zero-based column of input, and wait is one of the two
+ * values of sirius_filter_wait; any other is refused. The filter id is that of
+ * sirius_plan_runtime_filter_sink(). input and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *kept = NULL;
+ * sirius_status status =
+ *   sirius_plan_runtime_filter_source(lines, 5, 0, SIRIUS_FILTER_WAIT_BUILD, &kept, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_runtime_filter_source(const sirius_plan_node* input,
+                                                              uint32_t filter_id,
+                                                              size_t column,
+                                                              sirius_filter_wait wait,
+                                                              sirius_plan_node** out_node,
+                                                              sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);

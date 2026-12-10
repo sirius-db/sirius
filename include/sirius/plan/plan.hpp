@@ -32,18 +32,20 @@ enum class Comparison : sirius_comparison {
 /// bool is_scan = scan->kind() == sirius::PlanNodeKind::parquet_scan;
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
-  parquet_scan       = SIRIUS_NODE_PARQUET_SCAN,
-  filter             = SIRIUS_NODE_FILTER,
-  aggregate          = SIRIUS_NODE_AGGREGATE,
-  project            = SIRIUS_NODE_PROJECT,
-  sort               = SIRIUS_NODE_SORT,
-  top_n              = SIRIUS_NODE_TOP_N,
-  hash_join          = SIRIUS_NODE_HASH_JOIN,
-  nested_loop_join   = SIRIUS_NODE_NESTED_LOOP_JOIN,
-  parquet_split_scan = SIRIUS_NODE_PARQUET_SPLIT_SCAN,
-  exchange_sink      = SIRIUS_NODE_EXCHANGE_SINK,
-  exchange_source    = SIRIUS_NODE_EXCHANGE_SOURCE,
-  output             = SIRIUS_NODE_OUTPUT
+  parquet_scan          = SIRIUS_NODE_PARQUET_SCAN,
+  filter                = SIRIUS_NODE_FILTER,
+  aggregate             = SIRIUS_NODE_AGGREGATE,
+  project               = SIRIUS_NODE_PROJECT,
+  sort                  = SIRIUS_NODE_SORT,
+  top_n                 = SIRIUS_NODE_TOP_N,
+  hash_join             = SIRIUS_NODE_HASH_JOIN,
+  nested_loop_join      = SIRIUS_NODE_NESTED_LOOP_JOIN,
+  parquet_split_scan    = SIRIUS_NODE_PARQUET_SPLIT_SCAN,
+  exchange_sink         = SIRIUS_NODE_EXCHANGE_SINK,
+  exchange_source       = SIRIUS_NODE_EXCHANGE_SOURCE,
+  output                = SIRIUS_NODE_OUTPUT,
+  runtime_filter_sink   = SIRIUS_NODE_RUNTIME_FILTER_SINK,
+  runtime_filter_source = SIRIUS_NODE_RUNTIME_FILTER_SOURCE
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -179,6 +181,16 @@ struct Port {
   std::uint32_t partition_count{1};    ///< At least 1, and 1 for a single scheme.
   std::uint32_t sender_count{1};       ///< The sinks that send on the edge, at least 1.
   std::vector<AggregateState> states;  ///< The states that cross the edge, in column order.
+};
+/// What PlanNode::runtime_filter_source() waits for: with never its input starts at once and
+/// the filter applies to the rows read after it arrives, and with build the node produces no
+/// row before the sink of the filter has its input complete.
+/// @code{.cpp}
+/// auto wait = sirius::FilterWait::build;
+/// @endcode
+enum class FilterWait : sirius_filter_wait {
+  never = SIRIUS_FILTER_WAIT_NEVER,
+  build = SIRIUS_FILTER_WAIT_BUILD
 };
 /// Direction of a SortKey. Values may be copied between threads.
 /// @code{.cpp}
@@ -1100,6 +1112,48 @@ class PlanNode {
     return PlanNode(result);
   }
 
+  /// The sink of runtime filter @p filter_id: lets every row of this node pass, and gives the
+  /// filter the values of @p column once this node is complete. The result keeps this node's
+  /// schema. A filter id names one filter port of an execution: one sink gives the filter its
+  /// values, and any number of runtime_filter_source() nodes, in any plan of the execution,
+  /// apply it. Construction checks neither that the columns of the two ends have one type nor
+  /// that they are in one plan, and it accepts either node over any input. A column out of
+  /// range or a terminal input returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto held = orders->runtime_filter_sink(5, 0);
+  /// if (!held) return std::unexpected(held.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> runtime_filter_sink(
+    std::uint32_t filter_id, std::size_t column) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_runtime_filter_sink(handle_, filter_id, column, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// A source of runtime filter @p filter_id: keeps the rows of this node whose @p column can
+  /// match a value the filter holds. It can let extra rows pass and never drops a row that
+  /// matches. The result keeps this node's schema. A column out of range, an unknown wait or a
+  /// terminal input returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto kept = lines->runtime_filter_source(5, 0, sirius::FilterWait::build);
+  /// if (!kept) return std::unexpected(kept.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> runtime_filter_source(std::uint32_t filter_id,
+                                                                     std::size_t column,
+                                                                     FilterWait wait) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_runtime_filter_source(
+      handle_, filter_id, column, static_cast<sirius_filter_wait>(wait), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Return the operator kind.
   /// @code{.cpp}
   /// auto kind = scan->kind();
@@ -1119,8 +1173,9 @@ class PlanNode {
     return Schema(borrowed);
   }
   /// Share ownership of the input node, or return an empty optional for a scan or an
-  /// exchange source. A filter, a project node, an aggregate, a sort, a top-N, an exchange sink
-  /// and an output have one, and a hash join and a nested-loop join give their left input.
+  /// exchange source. A filter, a project node, an aggregate, a sort, a top-N, an exchange sink,
+  /// an output and a sink or a source of a runtime filter have one, and a hash join and a
+  /// nested-loop join give their left input.
   /// @code{.cpp}
   /// auto input = filtered->input();
   /// @endcode

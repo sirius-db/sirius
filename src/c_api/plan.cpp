@@ -238,6 +238,8 @@ const sirius_plan_node* input_of(const sirius_plan_node& node)
   if (auto value = std::get_if<project>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<sort>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<top_n>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<runtime_filter_sink>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<runtime_filter_source>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<hash_join>(&node.value)) { return value->left.get(); }
   if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->left.get(); }
   return nullptr;
@@ -371,6 +373,15 @@ std::string describer::node_text(const sirius_plan_node& node)
   }
   if (auto value = std::get_if<nested_loop_join>(&node.value)) {
     return std::string("NestedLoopJoin inner") + build_side_text(value->build_side);
+  }
+  if (auto value = std::get_if<runtime_filter_sink>(&node.value)) {
+    return "RuntimeFilterSink filter=" + std::to_string(value->filter_id) +
+           " column=" + absl::CHexEscape(node.schema->fields[value->column].name);
+  }
+  if (auto value = std::get_if<runtime_filter_source>(&node.value)) {
+    return "RuntimeFilterSource filter=" + std::to_string(value->filter_id) +
+           " column=" + absl::CHexEscape(node.schema->fields[value->column].name) +
+           (value->wait == SIRIUS_FILTER_WAIT_BUILD ? " wait=build" : " wait=never");
   }
   const auto& value = std::get<aggregate>(node.value);
   const auto& input = *value.input->schema;
@@ -1306,6 +1317,40 @@ sirius_status sirius_plan_output(const sirius_plan_node* input,
       acquire(input->schema.get()), output{acquire(input), std::move(text)}, input->depth + 1);
   });
 }
+sirius_status sirius_plan_runtime_filter_sink(const sirius_plan_node* input,
+                                              uint32_t filter_id,
+                                              size_t column,
+                                              sirius_plan_node** out_node,
+                                              sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Runtime filter input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
+    require(column < input->schema->fields.size(), "Runtime filter column is out of range");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    return new sirius_plan_node(acquire(input->schema.get()),
+                                runtime_filter_sink{acquire(input), filter_id, column},
+                                input->depth + 1);
+  });
+}
+sirius_status sirius_plan_runtime_filter_source(const sirius_plan_node* input,
+                                                uint32_t filter_id,
+                                                size_t column,
+                                                sirius_filter_wait wait,
+                                                sirius_plan_node** out_node,
+                                                sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Runtime filter input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
+    require(column < input->schema->fields.size(), "Runtime filter column is out of range");
+    require(wait <= SIRIUS_FILTER_WAIT_BUILD, "Unknown runtime filter wait");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    return new sirius_plan_node(acquire(input->schema.get()),
+                                runtime_filter_source{acquire(input), filter_id, column, wait},
+                                input->depth + 1);
+  });
+}
 sirius_data_type sirius_expression_type(const sirius_expression* value) noexcept
 {
   return value ? value->type : 0;
@@ -1317,7 +1362,7 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
   if (!node) { return 0; }
-  constexpr std::array<sirius_plan_node_kind, 12> kinds{SIRIUS_NODE_PARQUET_SCAN,
+  constexpr std::array<sirius_plan_node_kind, 14> kinds{SIRIUS_NODE_PARQUET_SCAN,
                                                         SIRIUS_NODE_FILTER,
                                                         SIRIUS_NODE_PARQUET_SPLIT_SCAN,
                                                         SIRIUS_NODE_AGGREGATE,
@@ -1328,7 +1373,9 @@ sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) no
                                                         SIRIUS_NODE_SORT,
                                                         SIRIUS_NODE_HASH_JOIN,
                                                         SIRIUS_NODE_TOP_N,
-                                                        SIRIUS_NODE_NESTED_LOOP_JOIN};
+                                                        SIRIUS_NODE_NESTED_LOOP_JOIN,
+                                                        SIRIUS_NODE_RUNTIME_FILTER_SINK,
+                                                        SIRIUS_NODE_RUNTIME_FILTER_SOURCE};
   return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept

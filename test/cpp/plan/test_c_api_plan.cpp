@@ -3093,6 +3093,112 @@ TEST_CASE("C exchange ports carry the states of a partial aggregate to a final o
   CHECK(message_of(error) == "Final aggregate input has no states");
 }
 
+TEST_CASE("C runtime filter sinks and sources name a filter and a column of their input",
+          "[public_plan][plan]")
+{
+  sirius_plan_node* out = nullptr;
+  // Reads the node a factory wrote to `out`; a call's status is its only argument, so the
+  // factory has returned by then.
+  auto owned = [&out](sirius_status status) {
+    REQUIRE(status == SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto line_columns =
+    schema_of({{"l_orderkey", 10, SIRIUS_TYPE_INT64, 1}, {"l_suppkey", 9, SIRIUS_TYPE_INT64, 1}});
+  auto order_columns =
+    schema_of({{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1}, {"o_custkey", 9, SIRIUS_TYPE_INT64, 1}});
+  auto lines  = split_scan("lineitem", line_columns.get());
+  auto orders = split_scan("orders", order_columns.get());
+
+  // Two sources over one scan, each of another filter. A source keeps the columns of its input.
+  auto waited = owned(
+    sirius_plan_runtime_filter_source(lines.get(), 2, 1, SIRIUS_FILTER_WAIT_BUILD, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(waited.get()) == SIRIUS_NODE_RUNTIME_FILTER_SOURCE);
+  CHECK(sirius_plan_node_input(waited.get()) == lines.get());
+  CHECK(sirius_plan_node_schema(waited.get()) == line_columns.get());
+  auto nested = owned(
+    sirius_plan_runtime_filter_source(waited.get(), 5, 0, SIRIUS_FILTER_WAIT_NEVER, &out, nullptr));
+  CHECK(sirius_plan_node_input(nested.get()) == waited.get());
+  CHECK(sirius_plan_node_schema(nested.get()) == line_columns.get());
+
+  // The sink of filter 5 lets its rows pass, with their columns, to the join that reads them.
+  auto held = owned(sirius_plan_runtime_filter_sink(orders.get(), 5, 0, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(held.get()) == SIRIUS_NODE_RUNTIME_FILTER_SINK);
+  CHECK(sirius_plan_node_input(held.get()) == orders.get());
+  CHECK(sirius_plan_node_schema(held.get()) == order_columns.get());
+  CHECK(sirius_plan_node_right_input(held.get()) == nullptr);
+  const size_t key = 0;
+  auto joined      = owned(sirius_plan_hash_join(nested.get(),
+                                            held.get(),
+                                            SIRIUS_JOIN_INNER,
+                                            SIRIUS_JOIN_BUILD_RIGHT,
+                                            &key,
+                                            &key,
+                                            1,
+                                            &out,
+                                            nullptr));
+  CHECK(columns_of(joined.get()) ==
+        "l_orderkey Int64?, l_suppkey Int64?, o_orderkey Int64?, o_custkey Int64?");
+  CHECK(std::string(sirius_plan_describe(plan(joined.get()).get())) ==
+        "HashJoin inner [l_orderkey] = [o_orderkey] build=right\n"
+        "├─ RuntimeFilterSource filter=5 column=l_orderkey wait=never\n"
+        "│  └─ RuntimeFilterSource filter=2 column=l_suppkey wait=build\n"
+        "│     └─ Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits\n"
+        "└─ RuntimeFilterSink filter=5 column=o_orderkey\n"
+        "   └─ Scan orders [o_orderkey, o_custkey]  shards=explicit_splits\n"
+        "Output: \"l_orderkey\": Int64?, \"l_suppkey\": Int64?, \"o_orderkey\": Int64?, "
+        "\"o_custkey\": Int64?\n");
+
+  // Either node is an input as any other, over any node: a plan can hold a source and no sink
+  // of its filter, and a source and a sink of one filter whose columns have two types.
+  auto fields   = schema();
+  auto leaf     = scan(fields.get());
+  auto of_flags = owned(
+    sirius_plan_runtime_filter_source(leaf.get(), 5, 1, SIRIUS_FILTER_WAIT_BUILD, &out, nullptr));
+  auto kept = filter(of_flags.get(), column(of_flags.get(), 1).get());
+  auto both = owned(sirius_plan_runtime_filter_sink(kept.get(), 5, 0, &out, nullptr));
+  CHECK(columns_of(both.get()) == "id Int64?, active Boolean");
+  CHECK(std::string(sirius_plan_describe(plan(both.get()).get())) ==
+        "e0 = $1\n"
+        "RuntimeFilterSink filter=5 column=id\n"
+        "└─ Filter(e0)\n"
+        "   └─ RuntimeFilterSource filter=5 column=active wait=build\n"
+        "      └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"id\": Int64?, \"active\": Boolean\n");
+
+  // No input, a column the input has not, a wait that is neither of the two, a terminal as
+  // the input, and no output slot.
+  sirius_error* error = nullptr;
+  const auto never    = SIRIUS_FILTER_WAIT_NEVER;
+  CHECK(sirius_plan_runtime_filter_sink(nullptr, 5, 0, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Runtime filter input is NULL");
+  CHECK(sirius_plan_runtime_filter_source(nullptr, 5, 0, never, &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Runtime filter input is NULL");
+  CHECK(sirius_plan_runtime_filter_sink(orders.get(), 5, 2, &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Runtime filter column is out of range");
+  CHECK(sirius_plan_runtime_filter_source(lines.get(), 5, 2, never, &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Runtime filter column is out of range");
+  CHECK(sirius_plan_runtime_filter_source(
+          lines.get(), 5, 0, SIRIUS_FILTER_WAIT_BUILD + 1, &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "Unknown runtime filter wait");
+  auto result = owned(sirius_plan_output(joined.get(), "result", 6, &out, nullptr));
+  CHECK(sirius_plan_runtime_filter_sink(result.get(), 5, 0, &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "A terminal node cannot be an input");
+  CHECK(sirius_plan_runtime_filter_source(result.get(), 5, 0, never, &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message_of(error) == "A terminal node cannot be an input");
+  CHECK(out == nullptr);
+  CHECK(sirius_plan_runtime_filter_sink(orders.get(), 5, 0, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_runtime_filter_source(lines.get(), 5, 0, never, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+}
+
 TEST_CASE("C terminals are the input of no node", "[public_plan][plan]")
 {
   auto fields              = schema();
