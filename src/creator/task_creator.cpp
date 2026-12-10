@@ -26,18 +26,16 @@
 #include "planner/query.hpp"
 #include "planner/query_index.hpp"
 #include "sirius/exception.hpp"
-#include "sirius_context.hpp"
 
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/memory_space.hpp>
-#include <duckdb/execution/execution_context.hpp>
-#include <duckdb/parallel/thread_context.hpp>
 
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -109,15 +107,17 @@ std::shared_ptr<task_creator::query_task_global_state> task_creator::get_query_t
   return it == _query_task_global_states.end() ? nullptr : it->second;
 }
 
-void task_creator::set_client_context(sirius::query_id_t query_id,
-                                      ::duckdb::ClientContext& client_context)
+void task_creator::register_query(
+  sirius::query_id_t query_id,
+  std::shared_ptr<const telemetry::telemetry_context> telemetry_context)
 {
+  if (!telemetry_context) { throw std::invalid_argument("Query telemetry context must be valid"); }
   std::lock_guard<std::mutex> lock(_global_state_mutex);
   // The window begins before the plan exists, so this is where the query's entry is created;
   // prepare_for_query then fills in the pipeline global states.
   auto& state = _query_task_global_states[query_id];
   if (!state) { state = std::make_shared<query_task_global_state>(); }
-  state->client_context = std::addressof(client_context);
+  state->telemetry_context = std::move(telemetry_context);
 }
 
 void task_creator::set_task_scheduler(sirius::pipeline::task_scheduler& task_scheduler)
@@ -142,16 +142,11 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
   if (!state) {
     throw sirius::internal_exception(
       "task_creator::prepare_for_query: no state registered for query {}; "
-      "set_client_context must run first (execution-window begin)",
+      "register_query must run first (execution-window begin)",
       query_id);
   }
 
   const auto& pipelines = query.get_pipelines();
-
-  auto* sirius_ctx =
-    state->client_context->registered_state->Get<duckdb::SiriusContext>("sirius_state").get();
-  std::shared_ptr<const telemetry::telemetry_context> telemetry_context =
-    sirius_ctx->get_telemetry_context();
 
   state->completion_handler = handler;
 
@@ -171,7 +166,7 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
     }
     size_t operator_id = source_operator->get_operator_id();
     auto gs            = std::make_shared<pipeline::gpu_pipeline_task_global_state>(
-      pipeline, telemetry_context, host_staging_space);
+      pipeline, state->telemetry_context, host_staging_space);
     gs->set_completion_handler(handler);
     if (auto it = pipeline_priorities.find(pipeline.get()); it != pipeline_priorities.end()) {
       gs->set_priority(it->second);
@@ -197,7 +192,7 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
   // Last: an exchange or streaming source schedules from another thread once its pipeline has a
   // creator, and a worker that finds no global state for the source drops the batch it took. An
   // exchange source notified earlier schedules nothing; it is scheduled again when its stream
-  // ends, which waits on this rank's own producer and so comes after the query starts.
+  // ends, which waits on this process's own producer and so comes after the query starts.
   for (const auto& pipeline : pipelines) {
     pipeline->set_task_creator(this);
   }
@@ -729,8 +724,7 @@ void task_creator::manager_loop()
               auto* pipelineable_input =
                 dynamic_cast<op::pipelineable_operator_data*>(input_data.get());
               if (!input_data ||
-                  (pipelineable_input && pipelineable_input->get_data_batches().empty() &&
-                   !node->runs_without_input())) {
+                  (pipelineable_input && pipelineable_input->get_data_batches().empty())) {
                 // no data to create task for
                 break;
               }
@@ -780,13 +774,9 @@ void task_creator::manager_loop()
                     }
                   }
                   if (!gpu_bytes.empty()) {
-                    // Data-locality: route to GPU with most data by bytes
-                    preferred_device_id = std::max_element(gpu_bytes.begin(),
-                                                           gpu_bytes.end(),
-                                                           [](const auto& a, const auto& b) {
-                                                             return a.second < b.second;
-                                                           })
-                                            ->first;
+                    // Data-locality: route to the admitted GPU with the most data by bytes
+                    preferred_device_id =
+                      _resident_placement.gpu_for_bytes(gpu_bytes, query_state->active_gpu_ids);
                   } else if (!host_bytes.empty() && _topology_index) {
                     // NUMA-affinity: no GPU data, route to a GPU on the same
                     // NUMA as the host data. When that NUMA hosts multiple
@@ -828,7 +818,10 @@ void task_creator::manager_loop()
                       auto* space = ro.get_memory_space();
                       if (space) {
                         if (space->get_tier() == cucascade::memory::Tier::GPU) {
-                          preferred_device_id = space->get_device_id();
+                          // The chunk's own GPU, or the next admitted GPU in rotation
+                          // when the query was not admitted to it.
+                          preferred_device_id = _resident_placement.gpu_for_home(
+                            space->get_device_id(), query_state->active_gpu_ids);
                         } else if (space->get_tier() == cucascade::memory::Tier::HOST &&
                                    _topology_index) {
                           // tier='host' pinned chunks carry a NUMA-local host
@@ -854,29 +847,14 @@ void task_creator::manager_loop()
                     }
                   }
                 }
-                // Confine the task to the admitted subset. Scan and partition preferences come
-                // from the subset, but locality preferences come from data residency, and the
-                // scheduler treats a preference as binding — so an excluded id would be honoured.
-                // Clamping a residency-derived one costs the locality it encoded, but honouring
-                // it would put the query on a GPU it was not admitted to. An unpreferred task
+                // Confine the task to the admitted subset. The picks above already choose among
+                // the admitted GPUs, so this is a backstop for a preference that still names an
+                // excluded one; the scheduler treats a preference as binding. An unpreferred task
                 // escapes too: the scheduler gives those to whichever executor asks first. Pin
                 // those as well, but only on a real subset, since a pin costs the scheduler's
                 // freedom to place them wherever frees up first.
-                if (!query_state->active_gpu_ids.empty()) {
-                  bool const names_excluded_device =
-                    preferred_device_id.has_value() &&
-                    std::find(query_state->active_gpu_ids.begin(),
-                              query_state->active_gpu_ids.end(),
-                              *preferred_device_id) == query_state->active_gpu_ids.end();
-                  bool const unpinned_on_a_subset =
-                    !preferred_device_id.has_value() &&
-                    query_state->active_gpu_ids.size() < query_state->full_gpu_count;
-                  if (names_excluded_device || unpinned_on_a_subset) {
-                    auto const idx =
-                      _admission_rr.fetch_add(1) % query_state->active_gpu_ids.size();
-                    preferred_device_id = query_state->active_gpu_ids[idx];
-                  }
-                }
+                preferred_device_id = _admission_clamp.confine(
+                  preferred_device_id, query_state->active_gpu_ids, query_state->full_gpu_count);
                 if (preferred_device_id.has_value()) {
                   local_state->set_preferred_device_id(preferred_device_id.value());
                 }

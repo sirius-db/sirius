@@ -84,7 +84,7 @@ filtered_table gpu_ingestible::materialize_table(
   const op::scan::scan_operator_input& split,
   ::cuda::stream_ref stream,
   bool like_swar_fastpath,
-  std::shared_ptr<const like_multiliteral_cache> like_cache,
+  std::shared_ptr<const expression_query_caches> expression_caches,
   expression_query_policy policy,
   split_validation const* validation)
 {
@@ -97,7 +97,7 @@ filtered_table gpu_ingestible::materialize_table(
                                                       *mem_space,
                                                       stream,
                                                       like_swar_fastpath,
-                                                      std::move(like_cache),
+                                                      std::move(expression_caches),
                                                       policy,
                                                       execution);
     if (split.mvcc_keep_mask.has_mask()) {

@@ -8,9 +8,9 @@ struct sirius_error {
 };
 
 namespace sirius::c_api {
-sirius_status fail(sirius_status status, const char* message, sirius_error** error) noexcept
+sirius_status fail(sirius_status status, std::string_view message, sirius_error** error) noexcept
 {
-  return with_diagnostic(status, error, [&] { return new sirius_error{message}; });
+  return with_diagnostic(status, error, [&] { return new sirius_error{std::string(message)}; });
 }
 }  // namespace sirius::c_api
 

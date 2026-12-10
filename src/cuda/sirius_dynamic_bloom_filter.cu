@@ -484,7 +484,7 @@ void sirius_dynamic_bloom_filter::merge_from(void const* words,
   if (bytes != storage_bytes() || bytes % sizeof(std::uint32_t) != 0) {
     throw std::invalid_argument("[sirius_dynamic_bloom_filter] merging a filter of another size");
   }
-  // Distributed ranks run on one GPU each, so a merged filter has no other replica to update.
+  // Distributed workers run on one GPU each, so a merged filter has no other replica to update.
   if (replica_count() > 1) {
     throw std::logic_error("[sirius_dynamic_bloom_filter] merge_from on a filter on several GPUs");
   }

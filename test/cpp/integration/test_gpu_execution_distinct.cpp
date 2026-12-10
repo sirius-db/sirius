@@ -33,8 +33,8 @@
  * -0.0, or NaN and -NaN, prints as whichever member each engine keeps.
  *
  * Every DISTINCT guard throws during `create_plan`, before any GPU work is scheduled, so the
- * guarded shapes use `expect_plan_fallback_matches_cpu` and assert the plan-time fallback counter
- * rather than the runtime one.
+ * guarded shapes call `expect_result_matches_cpu` with `execution_path::plan_time_fallback`, which
+ * asserts a Plan-time Fallback rather than CPU Replay.
  */
 
 #include <catch.hpp>
@@ -415,7 +415,6 @@ TEST_CASE_METHOD(DistinctFixture,
     compare_gpu_vs_cpu("SELECT k, avg(v), first(v) FROM dist_fd GROUP BY k");
   }
 
-  // COLLECT_SET puts the groupby, and its row selector, on cuDF's sort path.
   SECTION("COUNT(DISTINCT)")
   {
     compare_gpu_vs_cpu("SELECT k, first(v), count(DISTINCT v) FROM dist_fd GROUP BY k");
@@ -432,7 +431,6 @@ TEST_CASE_METHOD(DistinctFixture,
     compare_gpu_vs_cpu("SELECT k, first(k), sum(v) FROM dist_fd GROUP BY k");
   }
 
-  // M2 sorts the local input by key before the groupby.
   SECTION("stddev_samp")
   {
     compare_gpu_vs_cpu("SELECT k, first(v), first(0 - v), stddev_samp(v) FROM dist_fd GROUP BY k");
@@ -731,7 +729,6 @@ TEST_CASE_METHOD(DistinctBulkFixture,
     "count(*) AS c, sum(payload) AS s FROM dist_dup GROUP BY k",
     {0, 3, 4});
 
-  // MERGE_SETS puts the merge groupby, and its row selector, on cuDF's sort path.
   compare_gpu_vs_cpu(
     "SELECT count(*) FROM ("
     "  SELECT k, first(payload) AS a, count(DISTINCT payload % 7) AS c"
@@ -746,8 +743,7 @@ TEST_CASE_METHOD(DistinctBulkFixture,
                  "gpu_execution FIRST beside stddev_samp keeps each group's row",
                  "[integration][gpu_execution][distinct][aggregate]")
 {
-  // M2 sorts the local input by key, and MERGE_M2 puts the merge on cuDF's sort path. The checks
-  // match the many-batch FIRST case above; rounding keeps the stddev comparison exact.
+  // The checks match the many-batch FIRST case above; rounding keeps the stddev comparison exact.
   auto const check = [&] {
     compare_gpu_vs_cpu(
       "SELECT count(*) FROM ("
@@ -785,11 +781,11 @@ TEST_CASE_METHOD(DistinctBulkFixture,
 }
 
 TEST_CASE_METHOD(DistinctFixture,
-                 "gpu_execution FIRST beside a COUNT(DISTINCT) over a label-encoded key",
+                 "gpu_execution FIRST beside a COUNT(DISTINCT) over a large VARCHAR-keyed batch",
                  "[integration][gpu_execution][distinct][aggregate]")
 {
-  // COLLECT_SET, a VARCHAR key and at least 2^20 rows in one batch make the local groupby
-  // label-encode its keys, so the row selector runs over the encoded groupby.
+  // COLLECT_SET, a VARCHAR key and at least 2^20 rows in one batch: the row selector rides the
+  // same groupby as the COLLECT_SET request.
   run_ok(
     "CREATE TABLE dist_big AS "
     "SELECT (i % 10)::VARCHAR AS ks, i AS payload FROM range(2000000) t(i);");
@@ -804,6 +800,23 @@ TEST_CASE_METHOD(DistinctFixture,
     "SELECT ks, first(payload) AS a, min(payload) AS m, "
     "count(DISTINCT payload % 7) AS c FROM dist_big GROUP BY ks",
     {0, 2, 3});
+}
+
+TEST_CASE_METHOD(DistinctFixture,
+                 "gpu_execution COUNT(DISTINCT) over dictionary-encoded nullable string keys",
+                 "[integration][gpu_execution][distinct][aggregate]")
+{
+  // Long, low-cardinality VARCHAR keys are dictionary-encoded before the groupby and decoded
+  // afterwards; NULLs in the keys and the counted value exercise both sides. Each k1 group has its
+  // own distinct count, so a count attached to the wrong decoded key shows up.
+  run_ok(
+    "CREATE TABLE dist_dict AS SELECT "
+    "CASE WHEN i % 11 = 0 THEN NULL ELSE 'category_' || (i % 7)::VARCHAR || '_long_suffix' END "
+    "AS k1, i % 3 AS k2, CASE WHEN i % 13 = 0 THEN NULL ELSE i % (4 + 3 * (i % 7)) END AS v "
+    "FROM range(200000) t(i);");
+  run_ok("CHECKPOINT;");
+  compare_gpu_vs_cpu("SELECT k1, k2, count(DISTINCT v) FROM dist_dict GROUP BY k1, k2");
+  compare_gpu_vs_cpu("SELECT k1, count(DISTINCT v), count(*) FROM dist_dict GROUP BY k1");
 }
 
 //===----------------------------------------------------------------------===//
@@ -891,7 +904,6 @@ TEST_CASE_METHOD(DistinctFixture,
 {
   SECTION("beside a SUM and a COUNT(DISTINCT)")
   {
-    // COLLECT_SET puts the groupby, and its ranked row selector, on cuDF's sort path.
     compare_gpu_vs_cpu(
       "SELECT k, first(v ORDER BY t), sum(v), count(DISTINCT u) FROM dist_ord GROUP BY k");
   }
@@ -958,7 +970,6 @@ TEST_CASE_METHOD(DistinctFixture,
       "SELECT k, first(v ORDER BY dt DESC NULLS FIRST) FROM dist_ord_types GROUP BY k");
   }
 
-  // stddev_samp is an M2 request, so the groupby sorts every request's values, the rank included.
   SECTION("beside an M2 aggregate")
   {
     compare_gpu_vs_cpu_on_columns(
@@ -1150,7 +1161,6 @@ TEST_CASE_METHOD(DistinctBulkFixture,
                   "w IS DISTINCT FROM 999990 + k");
   compare_winners("SELECT DISTINCT ON (k) k, payload AS w FROM dist_dup ORDER BY payload",
                   "w IS DISTINCT FROM k");
-  // MERGE_SETS puts the merge groupby, and its ranked row selector, on cuDF's sort path.
   compare_gpu_vs_cpu(
     "SELECT k, first(payload ORDER BY payload DESC), count(*), count(DISTINCT payload % 7) "
     "FROM dist_dup GROUP BY k");
@@ -1431,7 +1441,8 @@ TEST_CASE_METHOD(DistinctFixture,
   auto const prior = prior_result->Collection().GetValue(0, 0);
   {
     sirius::test::scoped_sirius_setting collation{*con, "default_collation", "nocase"};
-    expect_plan_fallback_matches_cpu("SELECT DISTINCT s_short FROM dist_t");
+    expect_result_matches_cpu("SELECT DISTINCT s_short FROM dist_t",
+                              sirius::test::execution_path::plan_time_fallback);
   }
   // A failed restore would leak nocase into every later integration case.
   REQUIRE(con->Query("SELECT current_setting('default_collation');")->Collection().GetValue(0, 0) ==

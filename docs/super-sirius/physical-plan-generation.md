@@ -8,10 +8,11 @@ This document covers three interconnected topics: translating DuckDB logical pla
 
 The `sirius_physical_plan_generator::create_plan()` method is the entry point. It:
 
-1. Resolves types for each logical operator
-2. Resolves column references via `ColumnBindingResolver`
-3. Dispatches to operator-specific `create_plan()` overloads via a switch on `op.type`
-4. Returns a `sirius_physical_operator` tree
+1. Converts eligible MARK joins to SEMI or ANTI joins with `convert_mark_joins`. The optimizer hook can already convert these joins for subquery aggregate reuse or equal-join sharing.
+2. Resolves types for each logical operator
+3. Resolves column references via `ColumnBindingResolver`
+4. Dispatches to operator-specific `create_plan()` overloads via a switch on `op.type`
+5. Returns a `sirius_physical_operator` tree
 
 ### Operator Mapping Table
 
@@ -43,7 +44,7 @@ DuckDB clears each delim CTE's `filter_dependency` before it runs any extension'
 
 **Unsupported operators** (throw `NotImplementedException`, triggering CPU fallback):
 `LOGICAL_UNNEST`, `LOGICAL_SAMPLE`, `LOGICAL_ANY_JOIN` other than INNER, `LOGICAL_ASOF_JOIN`, `LOGICAL_RECURSIVE_CTE`.
-`LOGICAL_WINDOW` is planned by `sirius_plan_window.cpp` for aggregates over the whole partition (`SUM`, `AVG`, `COUNT`, `COUNT(*)`, `MIN`, `MAX`) with or without `PARTITION BY`, for `rank`, `dense_rank` and `row_number` with a window `ORDER BY`, with or without `PARTITION BY`, and for running `SUM`, `COUNT`, `COUNT(*)`, `MIN` and `MAX` over `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` with a window `ORDER BY`, with or without `PARTITION BY`. Expressions of one `LOGICAL_WINDOW` with different kinds, partitions or `ORDER BY` become stacked `WINDOW` stages, each with its own `PARTITION` and `CONCAT`, and a projection restores the order of the output columns. A plan can hold several window operators. A window `ORDER BY` on an aggregate with any other frame (including DuckDB's default `RANGE` frame), `AVG` or string `MIN` and `MAX` over a running frame, a bounded frame, `FILTER`, `DISTINCT`, `EXCLUDE`, `IGNORE NULLS` and other window functions throw `NotImplementedException`.
+`LOGICAL_WINDOW` is planned by `sirius_plan_window.cpp` for aggregates over the whole partition (`SUM`, `AVG`, `COUNT`, `COUNT(*)`, `MIN`, `MAX`) with or without `PARTITION BY`, for `rank`, `dense_rank` and `row_number` with a window `ORDER BY`, with or without `PARTITION BY`, and for running `SUM`, `COUNT`, `COUNT(*)`, `MIN` and `MAX` over `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` with a window `ORDER BY`, with or without `PARTITION BY`. Expressions of one `LOGICAL_WINDOW` with different kinds, partitions or `ORDER BY` become stacked `WINDOW` stages, each with its own exchange, and a projection restores the order of the output columns. Whole-partition, ranking and running stages read a hash exchange (`PARTITION` and `CONCAT`); framed stages read a sorted one. A plan can hold several window operators. With a `PARTITION BY` and a window `ORDER BY`, aggregates over any other frame are framed: `ROWS` frames with `UNBOUNDED`, `CURRENT ROW` and constant non-negative offsets, and `RANGE` frames bounded by `UNBOUNDED` and `CURRENT ROW` (including DuckDB's default frame), as well as `AVG` and string `MIN` and `MAX` over a running frame. A framed stage's sorted exchange is a distributed sort cut on its partition keys (`build_window_sort_exchange`). An aggregate over the whole partition with a window `ORDER BY` needs no sort and is planned as a whole-partition aggregate. Framed aggregates without `PARTITION BY`, a framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits (its frame sum could wrap undetected), `RANGE` offsets, `GROUPS` frames, `FILTER`, `DISTINCT`, `EXCLUDE`, `IGNORE NULLS` and other window functions throw `NotImplementedException`.
 
 **Unsupported expressions** are rejected the same way, during plan construction rather than at execution time. Wherever a plan builder translates a DuckDB expression via `sirius::ast::from_duckdb()`, a `nullptr` result (untranslatable expression) throws `NotImplementedException` so the query falls back to CPU instead of reaching the GPU evaluator with a hole in its expression list. Rejection sites: projections (`sirius_plan_projection.cpp`), filter predicates (`sirius_plan_filter.cpp`), pushed-down scan filters (`sirius_plan_get.cpp`, `src/op/scan/parquet_gpu_ingestible.cpp`, `sirius_physical_table_scan.cpp` — where a *skipped* pushdown translation is distinguished from a *failed* one so a predicate is never silently dropped), and join conditions (`src/expression/join_condition.cpp`). Nested-typed (STRUCT/LIST/MAP) columns are accepted for scan and projection passthrough but rejected as *operands* — in WHERE, GROUP BY, DISTINCT, JOIN ON, and sort keys (`sirius_plan_order.cpp`, `sirius_plan_top_n.cpp`) — via `reject_nested_column_operation()` in `sirius_physical_plan_generator.cpp`. Two further non-operator reject conditions: any plan node whose output types contain `SQLNULL` (e.g. an uncast `NULL` in `VALUES`), and any aggregate expression the translator declines (e.g. an `arg_min_null` with its own `ORDER BY`, whose `create_sort_key` input is left undecoded) — both throw in `sirius_physical_plan_generator.cpp` / `sirius_plan_aggregate.cpp`. Because rejection is a plan-capability decision, an unsupported expression falls back even when the input is empty.
 
@@ -333,13 +334,13 @@ For a dynamic-filter-producing `BUILD_PROBE` join, the build CONCAT switches to 
 
 ```mermaid
 graph LR
-    P1["Pipeline 1<br/>[scan, ..., ORDER_BY]"] -->|"PIPELINE"| P2["Pipeline 2<br/>[SORT_SAMPLE, SORT_PARTITION]"]
+    P1["Pipeline 1<br/>[scan, ..., ORDER_BY, SORT_KEY_SAMPLE]"] -->|"PIPELINE"| P2["Pipeline 2<br/>[SORT_SAMPLE, SORT_PARTITION]"]
     P2 -->|"FULL"| P3["Pipeline 3<br/>[MERGE_SORT]"]
     P3 -->|"FULL"| DS["downstream"]
 ```
 
-1. **Pipeline 1**: Current pipeline keeps ORDER_BY as sink (local sort per batch)
-2. **Pipeline 2**: SORT_SAMPLE and SORT_PARTITION run back-to-back in the same `gpu_pipeline_task`. `PIPELINE` barrier from Pipeline 1 — batches arrive as produced; SORT_SAMPLE overrides `get_next_task_hint()` to wait for N samples before computing boundaries; SORT_PARTITION reads boundaries directly from SORT_SAMPLE via `_sample_op`
+1. **Pipeline 1**: Current pipeline runs ORDER_BY (local sort per batch) and ends in SORT_KEY_SAMPLE, the sink, which keeps key rows of each sorted batch and passes the batch on
+2. **Pipeline 2**: SORT_SAMPLE and SORT_PARTITION run back-to-back in the same `gpu_pipeline_task`. `PIPELINE` barrier from Pipeline 1 — batches arrive as produced; SORT_SAMPLE overrides `get_next_task_hint()` to wait for all the input (or `sort_sample_bytes` of it) before computing boundaries from the key rows SORT_KEY_SAMPLE kept; SORT_PARTITION reads boundaries directly from SORT_SAMPLE via `_sample_op`
 3. **Pipeline 3**: MERGE_SORT. `FULL` barrier — must wait for all partitions. Downstream pipelines that previously used ORDER_BY as source are updated to use MERGE_SORT
 
 ### HASH_GROUP_BY
@@ -410,7 +411,7 @@ Eligibility is decided at plan time by `mark_fusable_merge_pipelines` (`sirius_p
 - **Partition sinks** (`PARTITION`, `SORT_PARTITION`) — require complete upstream input in one task.
 - **`MERGE_AGGREGATE`** (ungrouped aggregate) — uses a different partial-result handoff.
 
-Total-input structural sinks such as `ORDER_BY`, `TOP_N`, and an outer `GROUP BY` **are** fusable: they already buffer their full input, so folding the merge in does not change when they observe complete data.
+Total-input structural sinks such as `TOP_N` and an outer `GROUP BY` **are** fusable: they already buffer their full input, so folding the merge in does not change when they observe complete data. So is `SORT_KEY_SAMPLE`, which ends ORDER_BY's pipeline: it passes each batch through and needs no complete input.
 
 ## Part 4: Port Wiring
 

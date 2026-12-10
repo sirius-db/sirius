@@ -18,36 +18,16 @@
 #include <expression_evaluator/expression_evaluator_strategy.hpp>
 
 // standard library
-#include <cassert>
+#include <algorithm>
 
 namespace sirius {
 
 bool string_to_strategy(std::string_view sv, expression_evaluator_strategy& out)
 {
-  if (sv == "materialize") {
-    out = expression_evaluator_strategy::MATERIALIZE;
-    return true;
-  }
-  if (sv == "ast_interpret") {
-    out = expression_evaluator_strategy::AST_INTERPRET;
-    return true;
-  }
-  if (sv == "ast_jit") {
-    out = expression_evaluator_strategy::AST_JIT;
-    return true;
-  }
-  return false;
-}
-
-std::string_view strategy_to_string(expression_evaluator_strategy s)
-{
-  switch (s) {
-    case expression_evaluator_strategy::MATERIALIZE: return "materialize";
-    case expression_evaluator_strategy::AST_INTERPRET: return "ast_interpret";
-    case expression_evaluator_strategy::AST_JIT: return "ast_jit";
-  }
-  assert(false && "Unrecognized expression_evaluator_strategy");
-  __builtin_unreachable();
+  auto const match = std::ranges::find(all_expression_evaluator_strategies, sv, strategy_to_string);
+  if (match == all_expression_evaluator_strategies.end()) { return false; }
+  out = *match;
+  return true;
 }
 
 }  // namespace sirius

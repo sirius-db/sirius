@@ -53,7 +53,7 @@ class parquet_scan_core {
     const cucascade::memory::memory_space& mem_space,
     ::cuda::stream_ref stream,
     bool like_swar_fastpath,
-    std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+    std::shared_ptr<const sirius::expression_query_caches> expression_caches,
     expression_query_policy policy                           = {},
     std::shared_ptr<visibility_bindings const> visibility    = {},
     std::vector<required_visibility_input> visibility_owners = {},
@@ -64,7 +64,7 @@ class parquet_scan_core {
     const cucascade::memory::memory_space& mem_space,
     ::cuda::stream_ref stream,
     bool like_swar_fastpath,
-    std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+    std::shared_ptr<const sirius::expression_query_caches> expression_caches,
     std::unique_ptr<cudf::column>* survivors,
     std::span<std::size_t const> elided,
     expression_query_policy policy = {});
@@ -101,7 +101,7 @@ class parquet_scan_core {
                                           cucascade::memory::memory_space const&,
                                           ::cuda::stream_ref,
                                           bool,
-                                          std::shared_ptr<like_multiliteral_cache const>,
+                                          std::shared_ptr<expression_query_caches const>,
                                           expression_query_policy,
                                           scan_execution_context);
   decode_fn _decode_override;
@@ -164,7 +164,7 @@ class parquet_scan_core {
   // so post_filter_and_project assembles the residual from what the batch
   // reports rather than from anything precomputed here.
   std::shared_ptr<static_predicate_catalogue const> _catalogue;
-  // IDs in the full catalogue, fixed before any reader/statistics exclusions.
+  // IDs in the full catalogue, fixed before any statistics exclusions.
   std::vector<std::size_t> _reader_conjuncts;
 
   // The part of _duckdb_filter_expression safe to push into the reader: the
@@ -182,15 +182,6 @@ class parquet_scan_core {
   // dropped conjuncts would never be applied.
   bool _static_pushdown_is_complete = true;
 
-  // The part of _static_pushdown_expression pushed into the per-task reader:
-  // minus any top-level AND conjunct with an equality on a column whose bloom
-  // filter probe cuDF before 26.12 gets wrong (has_unreliable_bloom_filter_probe).
-  // The reader probes bloom filters, the row-group stats filter does not.
-  std::shared_ptr<duckdb::Expression> _reader_pushdown_expression;
-  // False when the reader filter is a strict subset of _duckdb_filter_expression,
-  // like _static_pushdown_is_complete.
-  bool _reader_pushdown_is_complete = true;
-
   // Only the simple `IS [NOT] NULL` over a bare column reference shape is
   // recorded; anything compound is left to the post-decode filter. Empty when
   // the predicate has no such conjunct.
@@ -204,10 +195,14 @@ class parquet_scan_core {
   // per claim; the coalescer downstream batches files and chunks row groups.
   std::atomic<std::size_t> _next_file_idx{0};
   std::atomic<std::size_t> _reader_calls{0};
+  /// Whether this scan's reads skip row groups by a dynamic filter's key range; set once, in the
+  /// constructor.
+  bool _skips_by_key_range = false;
 
   // Dynamic join filters shared with the producing hash join; null when none are wired.
-  // AST-capable filters are ANDed into the parquet reader filter; membership filtering happens in
-  // the downstream dynamic-filter operator.
+  // AST-capable filters are ANDed into the parquet reader filter, and a membership filter's key
+  // range drops the row groups that cannot hold a key before they are read (key_range_pruning.hpp);
+  // membership filtering itself happens in the downstream dynamic-filter operator.
   std::shared_ptr<sirius::op::sirius_dynamic_filter_set> _sirius_dynamic_filters;
 };
 

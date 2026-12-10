@@ -5,7 +5,11 @@
 #include <duckdb/planner/filter/dynamic_filter.hpp>
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/filter/table_filter_functions.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/table_filter_set.hpp>
+
+#include <stdexcept>
+#include <string>
 
 namespace sirius::test {
 
@@ -67,6 +71,34 @@ inline duckdb::unique_ptr<duckdb::ExpressionFilter> dynamic_filter(duckdb::Logic
     duckdb::make_shared_ptr<duckdb::DynamicFilterData>(
       duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO, duckdb::Value(type)),
     type));
+}
+
+/// Add `column IN (values)`, wrapped as an optional filter, to @p get, which must read @p column
+/// and have no filter on it yet.
+inline void add_optional_in_filter(duckdb::LogicalGet& get,
+                                   std::string const& column,
+                                   duckdb::vector<duckdb::Value> values)
+{
+  auto const& ids = get.GetColumnIds();
+  for (duckdb::idx_t slot = 0; slot < ids.size(); ++slot) {
+    auto const base = ids[slot].GetPrimaryIndex();
+    if (base < get.names.size() && get.names[base].GetIdentifierName() == column) {
+      auto const type = values.at(0).type();
+      get.table_filters.PushFilter(duckdb::ProjectionIndex(slot),
+                                   optional_filter(in_filter(std::move(values)), type));
+      return;
+    }
+  }
+  throw std::invalid_argument("add_optional_in_filter: the scan does not read " + column);
+}
+
+/// Whether a table filter of @p get is an optional filter at its root.
+inline bool has_optional_filter(duckdb::LogicalGet const& get)
+{
+  for (auto const& entry : get.table_filters) {
+    if (duckdb::ExpressionFilter::IsRootOptionalFilter(entry.Filter())) { return true; }
+  }
+  return false;
 }
 
 }  // namespace sirius::test

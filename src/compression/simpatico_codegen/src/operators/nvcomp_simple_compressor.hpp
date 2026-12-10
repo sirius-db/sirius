@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "codegen/device_buffer.hpp"
 #include "codegen/plan/representation.hpp"
 #include "decode/decode_session.hpp"
 #include "nvcomp_batched_codec.hpp"
@@ -36,7 +37,7 @@ namespace detail {
 
 // Compress a fixed-width column through `ops`. Returns the compressed frame and
 // its actual byte count.
-inline std::pair<std::unique_ptr<rmm::device_buffer>, std::size_t> nvcomp_compress_impl(
+inline std::pair<std::unique_ptr<column_data_buffer>, std::size_t> nvcomp_compress_impl(
   batched_codec_ops const& ops,
   cudf::column_view const& col,
   ::cuda::stream_ref stream,

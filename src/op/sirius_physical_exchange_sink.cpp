@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_exchange_sink.hpp"
 
+#include "data/batch_positions.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/wire.hpp"
@@ -113,25 +114,28 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
                                        _spec.null_precedence.size() != _spec.key_columns.size())) {
     throw sirius::invalid_input_exception("exchange sink: range routing needs an order per key");
   }
-  if (_spec.null_keys_to_every_rank && _spec.routing != mode::hash) {
+  if (_spec.null_keys_to_every_worker && _spec.routing != mode::hash) {
     throw sirius::invalid_input_exception(
-      "exchange sink: null keys go to every rank only in hash routing");
+      "exchange sink: null keys go to every worker only in hash routing");
   }
   if (_spec.routing == mode::gather && _spec.target >= _service->world_size()) {
     throw sirius::invalid_input_exception(
-      "exchange sink: gather to rank {} of {}", _spec.target, _service->world_size());
+      "exchange sink: gather to worker {} of {}", _spec.target, _service->world_size());
+  }
+  if (_spec.ordered && _spec.routing != mode::gather) {
+    throw sirius::invalid_input_exception("exchange sink: only a gather is ordered");
   }
 }
 
 void sirius_physical_exchange_sink::set_range_boundaries(
   std::shared_ptr<cudf::table const> boundaries)
 {
-  auto const ranks = static_cast<cudf::size_type>(_service->world_size());
-  if (!boundaries || boundaries->num_rows() != ranks - 1 ||
+  auto const workers = static_cast<cudf::size_type>(_service->world_size());
+  if (!boundaries || boundaries->num_rows() != workers - 1 ||
       boundaries->num_columns() != static_cast<cudf::size_type>(_spec.key_columns.size())) {
     throw sirius::invalid_input_exception(
       "exchange sink: range boundaries must be {} rows of the {} key columns",
-      ranks - 1,
+      workers - 1,
       _spec.key_columns.size());
   }
   std::lock_guard lock{_boundaries_mutex};
@@ -145,17 +149,17 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
   auto const& handles = input.get_data_batches();
   auto const batches  = input.get_read_only_batches();
   std::vector<std::shared_ptr<cucascade::data_batch>> slices;
-  std::vector<std::size_t> ranks;
-  bool row_to_every_rank = false;
+  std::vector<std::size_t> workers;
+  bool row_to_every_worker = false;
   if (!batches.empty()) {
     std::lock_guard lock{_input_schema_mutex};
     if (!_input_schema) { _input_schema = cudf::empty_like(get_cudf_table_view(batches.front())); }
   }
   for (std::size_t b = 0; b < handles.size(); ++b) {
-    // Nothing to send, and a range exchange's boundaries may not exist when no rank has rows.
+    // Nothing to send, and a range exchange's boundaries may not exist when no worker has rows.
     if (get_cudf_table_view(batches[b]).num_rows() == 0) { continue; }
-    if (_spec.null_keys_to_every_rank && !row_to_every_rank &&
-        !_every_rank_has_a_row.load(std::memory_order_acquire)) {
+    if (_spec.null_keys_to_every_worker && !row_to_every_worker &&
+        !_every_worker_has_a_row.load(std::memory_order_acquire)) {
       auto* space = batches[b].get_memory_space();
       if (space == nullptr) {
         throw sirius::internal_exception("exchange sink: the input batch is not resident");
@@ -166,38 +170,42 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
         *space,
         stream,
         batch_telemetry());
-      for (exchange::rank_t r = 0; r < _service->world_size(); ++r) {
+      for (exchange::worker_t r = 0; r < _service->world_size(); ++r) {
         slices.push_back(row);
-        ranks.push_back(r);
+        workers.push_back(r);
       }
-      row_to_every_rank = true;
+      row_to_every_worker = true;
     }
     std::vector<std::shared_ptr<cucascade::data_batch>> routed;
-    auto split = _spec.null_keys_to_every_rank
+    auto split = _spec.null_keys_to_every_worker
                    ? split_null_keys(batches[b], _spec.key_columns, stream, batch_telemetry())
                    : std::nullopt;
     if (!split) {
       routed = route(batches[b], handles[b], stream);
     } else {
-      for (exchange::rank_t r = 0; r < _service->world_size(); ++r) {
+      for (exchange::worker_t r = 0; r < _service->world_size(); ++r) {
         slices.push_back(split->null_keys);
-        ranks.push_back(r);
+        workers.push_back(r);
       }
       auto const keyed = split->keyed->to_read_only();
       if (get_cudf_table_view(keyed).num_rows() > 0) {
         routed = route(keyed, split->keyed, stream);
       }
     }
-    for (exchange::rank_t r = 0; r < routed.size(); ++r) {
+    for (exchange::worker_t r = 0; r < routed.size(); ++r) {
       if (!routed[r] || get_cudf_table_view(*routed[r]).num_rows() == 0) { continue; }
       slices.push_back(std::move(routed[r]));
-      ranks.push_back(r);
+      workers.push_back(r);
     }
   }
   // Only now: a task rescheduled after an OOM above must send its row again. Two tasks racing
   // may both send one, which is harmless.
-  if (row_to_every_rank) { _every_rank_has_a_row.store(true, std::memory_order_release); }
-  return std::make_unique<routed_operator_data>(std::move(slices), std::move(ranks));
+  if (row_to_every_worker) { _every_worker_has_a_row.store(true, std::memory_order_release); }
+  // An ordered gather sends a batch under its position, which names one batch: MERGE_SORT emits
+  // one per position, and what follows it in the pipeline keeps that.
+  auto const position = _spec.ordered ? input.get_position() : std::nullopt;
+  batch_positions::check_batch_count(position, slices.size());
+  return std::make_unique<routed_operator_data>(std::move(slices), std::move(workers), position);
 }
 
 std::unique_ptr<cudf::table> sirius_physical_exchange_sink::empty_like_input() const
@@ -212,9 +220,9 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
   std::shared_ptr<cucascade::data_batch> const& handle,
   ::cuda::stream_ref stream)
 {
-  using mode       = exchange_spec::mode;
-  auto const ranks = _service->world_size();
-  std::vector<std::shared_ptr<cucascade::data_batch>> slices(ranks);
+  using mode         = exchange_spec::mode;
+  auto const workers = _service->world_size();
+  std::vector<std::shared_ptr<cucascade::data_batch>> slices(workers);
   // The transport sends whole buffers: a sliced batch going to a peer is copied here, once,
   // under the task's reservation, rather than by the transport once per peer.
   auto const whole = [&]() -> std::shared_ptr<cucascade::data_batch> {
@@ -225,12 +233,12 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
     return make_data_batch(std::move(owned), *space, stream, batch_telemetry());
   };
   if (_spec.routing == mode::gather) {
-    slices[_spec.target] = _spec.target == _service->rank() ? handle : whole();
+    slices[_spec.target] = _spec.target == _service->worker() ? handle : whole();
     return slices;
   }
-  if (_spec.routing == mode::broadcast || ranks == 1) {
-    // Each rank's transport copies what it sends; this rank keeps the batch itself.
-    std::fill(slices.begin(), slices.end(), ranks == 1 ? handle : whole());
+  if (_spec.routing == mode::broadcast || workers == 1) {
+    // Each worker's transport copies what it sends; this worker keeps the batch itself.
+    std::fill(slices.begin(), slices.end(), workers == 1 ? handle : whole());
     return slices;
   }
   auto* space = batch.get_memory_space();
@@ -241,7 +249,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
     auto parts = gpu_partition_impl::hash_partition(batch,
                                                     _spec.key_columns,
                                                     _spec.key_cast_types,
-                                                    static_cast<int>(ranks),
+                                                    static_cast<int>(workers),
                                                     stream,
                                                     *space,
                                                     batch_telemetry(),
@@ -252,9 +260,9 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
     return slices;
   }
 
-  // Range: the batch is sorted on the keys, so each rank's rows are one contiguous run. Rank i
+  // Range: the batch is sorted on the keys, so each worker's rows are one contiguous run. Worker i
   // starts at the first row not below boundary i - 1: a row equal to a boundary goes to the
-  // higher rank, as SORT_PARTITION splits, and each run stays sorted.
+  // higher worker, as SORT_PARTITION splits, and each run stays sorted.
   std::shared_ptr<cudf::table const> boundaries;
   {
     std::lock_guard lock{_boundaries_mutex};
@@ -270,7 +278,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
                                         _spec.null_precedence,
                                         stream,
                                         space->get_default_allocator());
-  std::vector<cudf::size_type> split(ranks - 1);
+  std::vector<cudf::size_type> split(workers - 1);
   CUDF_CUDA_TRY(cudaMemcpyAsync(split.data(),
                                 starts->view().data<cudf::size_type>(),
                                 split.size() * sizeof(cudf::size_type),
@@ -284,7 +292,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
   }
   bounds.push_back(table.num_rows());
   auto const pieces = cudf::slice(table, bounds, stream);
-  for (std::size_t r = 0; r < ranks; ++r) {
+  for (std::size_t r = 0; r < workers; ++r) {
     if (pieces[r].num_rows() == 0) { continue; }
     auto owned = std::make_unique<cudf::table>(pieces[r], stream, space->get_default_allocator());
     slices[r]  = make_data_batch(std::move(owned), *space, stream, batch_telemetry());
@@ -297,17 +305,18 @@ void sirius_physical_exchange_sink::sink(const operator_data& input_data,
 {
   auto const& routed  = dynamic_cast<const routed_operator_data&>(input_data);
   auto const& batches = routed.get_data_batches();
-  auto const self     = _service->rank();
-  // A broadcast or NULL-key batch is one data_batch for every rank. This rank's copy lands in a
+  auto const self     = _service->worker();
+  auto const number   = routed.get_position();
+  // A broadcast or NULL-key batch is one data_batch for every worker. This worker's copy lands in a
   // spillable repository, and a spilled batch can no longer be sent, so the peers go first: each
   // peer's send holds a read lock until its frames are staged. Order per destination is kept.
   for (std::size_t i = 0; i < batches.size(); ++i) {
-    auto const to = static_cast<exchange::rank_t>(routed.destinations()[i]);
-    if (to != self) { _service->send(_stream, to, batches[i]); }
+    auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
+    if (to != self) { _service->send(_stream, to, batches[i], /*wait_for_room=*/true, number); }
   }
   for (std::size_t i = 0; i < batches.size(); ++i) {
-    auto const to = static_cast<exchange::rank_t>(routed.destinations()[i]);
-    if (to == self) { _service->send(_stream, to, batches[i]); }
+    auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
+    if (to == self) { _service->send(_stream, to, batches[i], /*wait_for_room=*/true, number); }
   }
 }
 
@@ -319,19 +328,19 @@ std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
   using mode        = exchange_spec::mode;
   bool const splits = _spec.routing == mode::hash || _spec.routing == mode::range;
   if (!splits) { return 0; }
-  return stats.bytes * (_spec.null_keys_to_every_rank ? 3 : 2);
+  return stats.bytes * (_spec.null_keys_to_every_worker ? 3 : 2);
 }
 
 void sirius_physical_exchange_sink::on_finalize_operator()
 {
-  // Every rank is told, even after a close to another fails. A failed close aborts the query on
-  // every rank, so no receiver waits for an end that will not come; rethrowing instead would leave
-  // this pipeline half finalized.
-  auto const end_to = [this](exchange::rank_t r) {
+  // Every worker is told, even after a close to another fails. A failed close aborts the query on
+  // every worker, so no receiver waits for an end that will not come; rethrowing instead would
+  // leave this pipeline half finalized.
+  auto const end_to = [this](exchange::worker_t r) {
     try {
       _service->close(_stream, r);
     } catch (std::exception const& e) {
-      SIRIUS_LOG_WARN("exchange sink: stream {} not closed to rank {}: {}", _stream, r, e.what());
+      SIRIUS_LOG_WARN("exchange sink: stream {} not closed to worker {}: {}", _stream, r, e.what());
       try {
         _service->abort(exchange::query_of(_stream), e.what());
       } catch (std::exception const& abort_error) {
@@ -343,7 +352,7 @@ void sirius_physical_exchange_sink::on_finalize_operator()
     end_to(_spec.target);
     return;
   }
-  for (exchange::rank_t r = 0; r < _service->world_size(); ++r) {
+  for (exchange::worker_t r = 0; r < _service->world_size(); ++r) {
     end_to(r);
   }
 }

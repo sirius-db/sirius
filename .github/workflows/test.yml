@@ -67,11 +67,17 @@ jobs:
       - name: Test concurrent benchmark harness without a GPU
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
-            -s test/tpch_performance -p 'test_concurrent_benchmark.py'
+            -s test/performance -p 'test_concurrent_benchmark.py'
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
-            -s test/tpch_performance -p 'test_throughput_validation.py'
+            -s test/performance -p 'test_throughput_validation.py'
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
-            -s test/tpch_performance -p 'test_performance_test_s3.py'
+            -s test/performance -p 'test_performance_test_s3.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_comparison_report.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_validate_results.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_tpcds_workload.py'
 
       - name: Test Simpatico cache identity without a GPU
         run: |
@@ -95,7 +101,7 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
-          version: v0.20.1
+          version: v0.21.0
 
       - name: Build
         env:
@@ -103,6 +109,14 @@ jobs:
         run: |
           set -o pipefail
           make -j$(nproc) 2>&1 | tee /tmp/build.log
+
+      - name: Test NVRTC device runtime compilation without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/test/cpp/sirius_nvrtc_device_runtime_test
+
+      - name: Build the static C Substrait smoke test
+        run: cmake --build build/release --target c_substrait_consumer
 
       - name: Test CUDA extension loader without a GPU
         run: |
@@ -164,10 +178,10 @@ jobs:
           grep -E '(FAILED:|: error:|: fatal error:)' /tmp/build.log | head -60 >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build Simpatico cache GPU regression workers
+      - name: Build Simpatico cache GPU regression workers and codec tests
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} cmake --build build/release \
-            --target simpatico_cache_gpu_tests
+            --target simpatico_cache_gpu_tests test_compressed_table_io test_masked_decode_variants
 
       - name: Package build artifacts
         run: tar -cf build.tar build/release/ sirius-duckdb/build/release/
@@ -225,6 +239,11 @@ jobs:
         # Downloaded binaries may contain paths from a different build runner.
         run: echo "LD_LIBRARY_PATH=$PWD/build/release/install/lib:$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
+      - name: Import a Substrait plan from C through the static library
+        run: |
+          export LD_LIBRARY_PATH="$CONDA_PREFIX/targets/x86_64-linux/lib:$LD_LIBRARY_PATH"
+          ./build/release/c_substrait_consumer
+
       - name: Check shared DuckDB scan host detection
         run: |
           export LD_LIBRARY_PATH="$PWD/build/release/duckdb/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -258,6 +277,8 @@ jobs:
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} \
             build/release/simpatico_codegen/tests/cache/test_cache_environment
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_jit_kernel_cache_single_flight
           pixi run -e ${{ matrix.cuda.pixi-environment }} python \
             src/compression/simpatico_codegen/tests/cache/test_cache_process.py \
             --worker build/release/simpatico_codegen/tests/cache/test_cache_worker \
@@ -265,11 +286,21 @@ jobs:
             --cccl-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_cccl \
             --version-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_version
 
+      - name: Test Simpatico serialization and selected decode
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_compressed_table_io
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_masked_decode_variants
+
       - name: Run C++ unit tests
         env:
           SIRIUS_EXTENSION_PATH: ${{ github.workspace }}/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
           SIRIUS_TEST_GPU: "1"
           SIRIUS_TEST_REQUIRE_DUCKLAKE: "1"
+          # Emptied for every job, so the nvrtc_jit tests compile their kernels with NVRTC; the
+          # job's shards share it.
+          SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
         run: |
           nvidia-smi
           python3 scripts/run_unit_tests.py --require-gpus 2 -- --abort
@@ -278,7 +309,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$PWD/build/release:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
-            --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi
+            --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
 
       - name: Scan smoke in no-export hosts (as linked)
         id: smoke
@@ -397,7 +428,7 @@ jobs:
           chmod -R a+r test_datasets/
           mkdir -p test_datasets/tpch_parquet_sf1
           ./sirius-duckdb/build/release/duckdb -f scripts/tpch_to_parquet.sql
-          ./test/tpcds_performance/generate_tpcds_data.sh 1 --format parquet
+          ./test/performance/generate_tpcds_data.sh 1 --format parquet
 
       - name: TPC-H performance snapshot
         id: tpch
@@ -405,7 +436,7 @@ jobs:
           SIRIUS_CONFIG_FILE: ${{ github.workspace }}/test/cpp/integration/integration.yaml
           PARQUET_DIR: ${{ github.workspace }}/test_datasets/tpch_parquet_sf1
         run: |
-          ./test/tpch_performance/benchmark_and_validate.sh 1
+          ./test/performance/benchmark_and_validate.sh 1
           RUN_DIR=$(ls -td runs/*/ | head -1)
           echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
           {
@@ -436,18 +467,27 @@ jobs:
           SIRIUS_CONFIG_FILE: ${{ github.workspace }}/test/cpp/integration/integration.yaml
           PARQUET_DIR: ${{ github.workspace }}/test_datasets/tpcds_parquet_sf1
         run: |
-          ./test/tpcds_performance/benchmark_and_validate.sh 1
-          RUN_DIR=$(ls -td runs/*/ | head -1)
+          python test/performance/performance_test.py --benchmark tpcds \
+            --input test_datasets/tpcds_parquet_sf1 --config "$SIRIUS_CONFIG_FILE" \
+            --engine both --validation --iterations 2 --keep-going --output runs/tpcds || true
+          RUN_DIR=$(ls -td runs/tpcds/tpcds_*/ 2>/dev/null | head -1)
+          if [ -z "$RUN_DIR" ] || [ ! -f "$RUN_DIR/validation.csv" ]; then
+            echo "::warning::TPC-DS snapshot: the run produced no results (non-blocking)"
+            [ -n "$RUN_DIR" ] && echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
           {
             echo "## TPC-DS Performance (SF1)"
             echo '```'
-            cat "$RUN_DIR/comparison.txt"
+            cat "$RUN_DIR/comparison.txt" 2>/dev/null || echo "(no comparison.txt)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          ERRORS=$(tail -n +2 "$RUN_DIR/validation.csv" | grep -cE ',error$' || true)
-          [ "$ERRORS" -gt 0 ] && echo "::warning::TPC-DS snapshot: $ERRORS queries errored (non-blocking)"
-          true
+          # csv.writer ends rows with CRLF.
+          FAILED=$(tail -n +2 "$RUN_DIR/validation.csv" | tr -d '\r' | grep -cE ',(error|validation)$' || true)
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::warning::TPC-DS snapshot: $FAILED queries failed or mismatched (non-blocking)"
+          fi
 
       - name: Upload TPC-DS run artifacts
         if: always() && steps.tpcds.outputs.run_dir != ''

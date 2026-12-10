@@ -17,7 +17,7 @@
 #pragma once
 
 #include "exchange/transport.hpp"
-#include "op/cross_rank_sort_boundaries.hpp"
+#include "op/cross_worker_sort_boundaries.hpp"
 
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -26,7 +26,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
-#include <optional>
+#include <mutex>
 #include <vector>
 
 namespace cucascade {
@@ -38,35 +38,45 @@ class memory_space;
 
 namespace sirius::exchange {
 class exchange_service;
-}
+class pending_all_gather;
+}  // namespace sirius::exchange
 
 namespace sirius::op {
 
 /**
- * @brief A SORT_SAMPLE's boundaries on one rank of a range exchange, from every rank's sample.
+ * @brief A SORT_SAMPLE's boundaries on one worker of a range exchange, from every worker's sample.
  *
- * Every rank shares an evenly spaced summary of its sample, and merges all of them in rank order,
- * so every rank holds the same global sample. From it each derives the same world size minus one
- * boundaries for the range exchange after the SORT_SAMPLE, and its own partition boundaries from
- * the part of the sample inside its range. Every rank takes part, one with no input included.
+ * Every worker shares an evenly spaced summary of its sample, and merges all of them in worker
+ * order, so every worker holds the same global sample. From it each derives the same world size
+ * minus one boundaries for the range exchange after the SORT_SAMPLE, and its own partition
+ * boundaries from the part of the sample inside its range. Every worker takes part, one with no
+ * input included.
+ *
+ * No thread waits for another worker: share() sends this worker's summary and returns, and the
+ * summaries of the others are kept as they arrive. A query that fails on any worker fails the
+ * gather on every worker. So does a summary, or the end that follows it, that has not arrived here
+ * `timeout` after this worker began to share: a worker that died says nothing, and the transport's
+ * stall timeout counts only while it has work in flight.
  *
  * distribute_plan() sets it on the plan's SORT_SAMPLE.
  */
-class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
+class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
  public:
-  //! Rows of each rank's sample summary, at most, unless its partitions need more.
+  //! Rows of each worker's sample summary, at most, unless its partitions need more.
   static constexpr std::size_t distributed_summary_rows = 1024;
-  //! Sample rows each of a rank's partitions gets from the global sample.
+  //! Sample rows each of a worker's partitions gets from the global sample.
   static constexpr std::size_t summary_rows_per_partition = 32;
-  //! all_gather's default: the sort cannot go on without every rank's sample.
+  //! all_gather's default: the sort cannot go on without every worker's sample.
   static constexpr std::chrono::milliseconds default_timeout{std::chrono::minutes{10}};
 
   /**
-   * @param stream The all-gather's stream id, the same on every rank.
+   * @param stream The all-gather's stream id, the same on every worker.
    * @param gpu Where gathered summaries are merged.
    * @param column_order The order of each sort key column.
    * @param set_exchange_boundaries Receives the range exchange's boundaries.
-   * @param timeout The query fails when a rank has not sent its sample by then.
+   * @param timeout The query fails when every worker's summary and end have not arrived here this
+   * long after share() began to send this worker's. Each worker counts from its own share(), and
+   * a summary sent in time but delivered late is late.
    */
   sample_all_gather_boundaries(
     std::shared_ptr<exchange::exchange_service> service,
@@ -76,19 +86,39 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
     std::vector<cudf::null_order> null_precedence,
     std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries,
     std::chrono::milliseconds timeout = default_timeout);
+  ~sample_all_gather_boundaries() override;
 
-  //! Shares the request's sample (sorted, possibly empty), then sets the range exchange's
-  //! boundaries and returns this rank's, from the global sample; this rank keeps up to
-  //! request.num_parts partitions.
-  sort_boundaries make(request const& request, ::cuda::stream_ref stream) override;
+  //! Sends a summary of the request's sample (sorted, possibly empty) to every worker; this worker
+  //! keeps up to request.num_parts partitions.
+  void share(request const& request, ::cuda::stream_ref stream) override;
 
-  //! Whether the gathered samples are still held: from the all-gather until make() has returned
-  //! its boundaries.
-  [[nodiscard]] bool holds_gathered_samples() const noexcept { return _gathered.has_value(); }
+  //! Every worker's summary has arrived, or the exchange has failed.
+  [[nodiscard]] bool ready() const override;
+
+  void on_ready(std::function<void()> wake) override;
+
+  void throw_if_failed() const override;
+
+  //! What make() will allocate, and nothing it will skip:
+  //! - the summaries that landed off the GPU, which it copies to it. Not where the GPU tracks
+  //!   reservations per stream: the copy is then charged outside the task's reservation.
+  //! - the merged sample, when more than one worker sent a summary.
+  //! - the range exchange's boundaries. It takes world - 1 rows, so a sample with fewer rows
+  //!   gives a row more than once.
+  //! - this worker's own boundaries, when it keeps more than one partition.
+  //! Each is at most the summaries' size, and together they are no less than the merge holds.
+  [[nodiscard]] std::size_t make_peak_bytes() const override;
+
+  //! Sets the range exchange's boundaries and returns this worker's, from the global sample.
+  sort_boundaries make(::cuda::stream_ref stream) override;
+
+  //! Whether the gathered samples are still held: from share() until make() has returned its
+  //! boundaries.
+  [[nodiscard]] bool holds_gathered_samples() const;
 
  private:
-  //! What make() does after its gather: sets the range exchange's boundaries and returns this
-  //! rank's, from @p gathered.
+  //! What make() does with the summaries: sets the range exchange's boundaries and returns this
+  //! worker's, from @p gathered.
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
     std::size_t num_parts,
@@ -102,12 +132,21 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
   std::vector<cudf::null_order> _null_precedence;
   std::function<void(std::shared_ptr<cudf::table const>)> _set_exchange_boundaries;
   std::chrono::milliseconds _timeout;
-  //! The all-gather's result, kept until make() returns its boundaries: an OOM retry of the
-  //! boundary task needs it, since the peers will not gather on that stream again. Released
-  //! then, since this hook lives as long as the plan. Only one boundary task runs at a time.
-  std::optional<std::vector<std::shared_ptr<::cucascade::data_batch>>> _gathered;
-  //! This rank has entered the all-gather.
-  bool _gather_entered = false;
+  std::function<void()> _wake;
+  //! From share()'s request, for make().
+  std::size_t _num_parts = 1;
+  telemetry::batch_telemetry_info _telemetry;
+
+  //! Guards the members below: the task creator asks ready() while a task shares or makes.
+  mutable std::mutex _mutex;
+  //! Every worker's summary, kept from share() until make() returns its boundaries: an OOM retry of
+  //! that task needs them, since the peers will not gather on that stream again. Released then,
+  //! since this hook lives as long as the plan.
+  std::unique_ptr<exchange::pending_all_gather> _gather;
+  //! This worker has begun to send its summary.
+  bool _share_entered = false;
+  //! make() has returned its boundaries.
+  bool _made = false;
 };
 
 }  // namespace sirius::op

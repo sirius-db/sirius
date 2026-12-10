@@ -22,6 +22,7 @@
 #include "meld/meld_unit.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -29,7 +30,9 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,8 +69,11 @@ ast::aggregate aggregate(sirius::aggregate_id id, std::unique_ptr<ast::node> arg
   auto return_type = argument ? f64 : logical_type::make(type_id::BIGINT);
   std::vector<std::unique_ptr<ast::node>> arguments;
   if (argument) { arguments.push_back(std::move(argument)); }
-  return ast::aggregate(id, std::move(arguments), return_type, false);
+  return ast::aggregate(id, std::move(arguments), return_type, false, {});
 }
+
+using partial = sirius::meld::meld_chain::partial;
+using kind    = partial::kind;
 
 /// SELECT sum(y), count(*), min(x), max(y) WHERE x < 24 OR y < 0.125, over (x, y), with a
 /// projection that swaps the columns between.
@@ -75,10 +81,6 @@ struct filtered_aggregates {
   std::unique_ptr<ast::node> filter;
   std::unique_ptr<ast::node> first  = ref(1);
   std::unique_ptr<ast::node> second = ref(0);
-  ast::aggregate sum                = aggregate(sirius::aggregate_id::sum, ref(1));
-  ast::aggregate count              = aggregate(sirius::aggregate_id::count_star, nullptr);
-  ast::aggregate min                = aggregate(sirius::aggregate_id::min, ref(1));
-  ast::aggregate max                = aggregate(sirius::aggregate_id::max, ref(0));
 
   filtered_aggregates()
   {
@@ -95,7 +97,7 @@ struct filtered_aggregates {
     chain.input_types = {f64, f64};
     chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
     chain.steps.emplace_back(sirius::meld::meld_chain::projection{{first.get(), second.get()}});
-    chain.aggregates = {&sum, &count, &min, &max};
+    chain.partials = {{kind::sum, 1}, {kind::count_star}, {kind::min, 1}, {kind::max, 0}};
     return chain;
   }
 };
@@ -134,10 +136,68 @@ struct q6 {
     chain.input_types = {f64, f64, f64};
     chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
     chain.steps.emplace_back(sirius::meld::meld_chain::projection{{product.get()}});
-    chain.aggregates = {&sum, &count, &avg};
+    std::string why;
+    auto partials = sirius::meld::partials_of({&sum, &count, &avg}, why);
+    INFO(why);
+    REQUIRE(partials);
+    chain.partials = std::move(*partials);
     return chain;
   }
 };
+
+std::unique_ptr<cudf::column> longs(std::vector<std::optional<std::int64_t>> const& values)
+{
+  auto stream = cudf::get_default_stream();
+  std::vector<std::int64_t> data;
+  std::vector<cudf::bitmask_type> mask(
+    cudf::bitmask_allocation_size_bytes(values.size()) / sizeof(cudf::bitmask_type), 0);
+  cudf::size_type nulls = 0;
+  for (std::size_t row = 0; row < values.size(); ++row) {
+    data.push_back(values[row].value_or(0));
+    if (values[row]) {
+      mask[row / 32] |= cudf::bitmask_type{1} << (row % 32);
+    } else {
+      ++nulls;
+    }
+  }
+  auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                          static_cast<cudf::size_type>(values.size()),
+                                          cudf::mask_state::UNALLOCATED,
+                                          stream);
+  cudaMemcpy(column->mutable_view().data<std::int64_t>(),
+             data.data(),
+             data.size() * sizeof(std::int64_t),
+             cudaMemcpyHostToDevice);
+  rmm::device_buffer device_mask(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream);
+  column->set_null_mask(std::move(device_mask), nulls);
+  stream.sync();
+  return column;
+}
+
+/// A column's values on the host, std::nullopt where they are NULL.
+template <typename T>
+std::vector<std::optional<T>> host_values(cudf::column_view const& column)
+{
+  std::vector<T> data(column.size());
+  cudaMemcpy(data.data(), column.data<T>(), data.size() * sizeof(T), cudaMemcpyDeviceToHost);
+  std::vector<cudf::bitmask_type> mask(
+    cudf::bitmask_allocation_size_bytes(column.size() + column.offset()) /
+    sizeof(cudf::bitmask_type));
+  if (column.nullable()) {
+    cudaMemcpy(mask.data(),
+               column.null_mask(),
+               mask.size() * sizeof(cudf::bitmask_type),
+               cudaMemcpyDeviceToHost);
+  }
+  std::vector<std::optional<T>> values;
+  for (cudf::size_type row = 0; row < column.size(); ++row) {
+    auto const bit = row + column.offset();
+    bool const valid =
+      !column.nullable() || (mask[bit / 32] >> (bit % 32) & cudf::bitmask_type{1}) != 0;
+    values.push_back(valid ? std::optional<T>(data[row]) : std::nullopt);
+  }
+  return values;
+}
 
 std::unique_ptr<cudf::column> doubles(std::vector<double> const& values)
 {
@@ -241,14 +301,9 @@ TEST_CASE("write_meld_plan does not hand Meld decimals", "[meld_plan_writer]")
 
 TEST_CASE("write_meld_plan does not hand Meld an integer sum", "[meld_plan_writer]")
 {
-  auto const i32 = logical_type::make(type_id::INTEGER);
-  std::vector<std::unique_ptr<ast::node>> arguments;
-  arguments.push_back(ref(0, i32));
-  ast::aggregate sum(
-    sirius::aggregate_id::sum, std::move(arguments), logical_type::make(type_id::BIGINT), false);
   sirius::meld::meld_chain chain;
-  chain.input_types = {i32};
-  chain.aggregates  = {&sum};
+  chain.input_types = {logical_type::make(type_id::INTEGER)};
+  chain.partials    = {{kind::sum, 0}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("floating point") != std::string::npos);
@@ -261,12 +316,100 @@ TEST_CASE("write_meld_plan does not hand Meld a physical carrier", "[meld_plan_w
   restore.target_type = logical_type::make(type_id::INTEGER);
   restore.kind        = ast::cast_kind::carrier_restore;
   ast::node restored(std::move(restore));
-  ast::aggregate count = aggregate(sirius::aggregate_id::count_star, nullptr);
   sirius::meld::meld_chain chain;
   chain.input_types = {logical_type::make(type_id::SMALLINT)};
   chain.steps.emplace_back(sirius::meld::meld_chain::projection{{&restored}});
-  chain.aggregates = {&count};
+  chain.partials = {{kind::count_star}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("carrier") != std::string::npos);
+}
+
+TEST_CASE("write_meld_plan writes a grouped aggregate that Meld runs", "[meld_plan_writer]")
+{
+  // SELECT k, sum(x), count(*), max(x) WHERE x < 24 GROUP BY k, over (x, k).
+  auto filter = less_than(ref(0), literal(24.0));
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64, logical_type::make(type_id::BIGINT)};
+  chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
+  chain.keys     = {1};
+  chain.partials = {{kind::sum, 0}, {kind::count_star}, {kind::max, 0}};
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+  auto const f64_type = cudf::data_type{cudf::type_id::FLOAT64};
+  auto const i64_type = cudf::data_type{cudf::type_id::INT64};
+  CHECK(unit->answer_types() ==
+        std::vector<cudf::data_type>{i64_type, f64_type, i64_type, f64_type});
+
+  auto x = doubles({1.0, 2.0, 4.0, 8.0, 30.0, 16.0, 0.5});
+  auto k = longs({7, 3, 7, std::nullopt, 3, std::nullopt, 7});
+  cudf::table_view batch({x->view(), k->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  // Row 4 has too much; the NULL keys are a group of their own.
+  struct group {
+    double sum;
+    std::int64_t count;
+    double max;
+    bool operator==(group const&) const = default;
+  };
+  auto keys   = host_values<std::int64_t>(answer->view().column(0));
+  auto sums   = host_values<double>(answer->view().column(1));
+  auto counts = host_values<std::int64_t>(answer->view().column(2));
+  auto maxes  = host_values<double>(answer->view().column(3));
+  std::map<std::optional<std::int64_t>, group> groups;
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    REQUIRE(sums[row]);
+    REQUIRE(counts[row]);
+    REQUIRE(maxes[row]);
+    groups[keys[row]] = {*sums[row], *counts[row], *maxes[row]};
+  }
+  CHECK(groups == std::map<std::optional<std::int64_t>, group>{
+                    {7, {5.5, 3, 4.0}}, {3, {2.0, 1, 2.0}}, {std::nullopt, {24.0, 2, 16.0}}});
+}
+
+TEST_CASE("write_meld_plan does not hand Meld a floating point key", "[meld_plan_writer]")
+{
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64};
+  chain.keys        = {0};
+  chain.partials    = {{kind::count_star}};
+  std::string why;
+  CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
+  CHECK(why.find("floating point key") != std::string::npos);
+}
+
+TEST_CASE("partials_of does not hand Meld a DISTINCT aggregate", "[meld_plan_writer]")
+{
+  std::vector<std::unique_ptr<ast::node>> arguments;
+  arguments.push_back(ref(0));
+  ast::aggregate count(sirius::aggregate_id::count,
+                       std::move(arguments),
+                       logical_type::make(type_id::BIGINT),
+                       true,
+                       {});
+  std::string why;
+  CHECK_FALSE(sirius::meld::partials_of({&count}, why));
+  CHECK(why.find("DISTINCT") != std::string::npos);
+}
+
+TEST_CASE("partials_of does not hand Meld an ordered aggregate", "[meld_plan_writer]")
+{
+  // min(x ORDER BY y): the key y trails the argument x.
+  std::vector<std::unique_ptr<ast::node>> arguments;
+  arguments.push_back(ref(0));
+  arguments.push_back(ref(1));
+  ast::aggregate min(
+    sirius::aggregate_id::min, std::move(arguments), f64, false, {ast::order_modifier{}});
+  std::string why;
+  CHECK_FALSE(sirius::meld::partials_of({&min}, why));
+  CHECK(why.find("ordered") != std::string::npos);
 }

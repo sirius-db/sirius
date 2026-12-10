@@ -330,7 +330,7 @@ void streaming_fragment::run()
     _engine->initialize(std::move(_plan_root));
     _engine->execute();
     if (is_result()) { _result = _engine->get_result(); }
-    window->finish();
+    std::move(*window).finish();
   } catch (...) {
     // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
     poison_outputs(std::current_exception());
