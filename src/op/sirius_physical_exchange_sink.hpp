@@ -74,6 +74,9 @@ struct exchange_spec {
   bool ordered = false;
 
   bool operator==(exchange_spec const&) const = default;
+  /// hash, range, broadcast: the receiving workers, part i of the split going to targets[i].
+  /// Empty: every worker.
+  std::vector<exchange::worker_t> targets;
 };
 
 /**
@@ -82,7 +85,7 @@ struct exchange_spec {
  *
  * Each batch is split by the spec and each slice sent to its worker; this worker's own slice is
  * handed over without a copy. When the pipeline finishes, every worker that may receive is told the
- * stream has ended: all workers, or for a gather only the target.
+ * stream has ended: the spec's targets, else all workers, or for a gather only the target.
  *
  * In a plan it is the child of its EXCHANGE_SOURCE, so it ends the pipeline of its producer
  * subtree, and that pipeline feeds the source's (dataless) port.
@@ -147,7 +150,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   void on_finalize_operator() override;
 
  private:
-  /// The slices of @p batch, one per worker; empty for a worker that gets none of it.
+  /// The slices of @p batch, one per receiving worker in _targets order; empty for a worker that
+  /// gets none of it.
   std::vector<std::shared_ptr<cucascade::data_batch>> route(
     cucascade::read_only_data_batch const& batch,
     std::shared_ptr<cucascade::data_batch> const& handle,
@@ -158,6 +162,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   exchange_spec _spec;
   /// See set_range_layout().
   std::shared_ptr<sort_range_layout const> _range_layout;
+  /// The workers that receive, in split order.
+  std::vector<exchange::worker_t> _targets;
   mutable std::mutex _input_schema_mutex;
   /// Empty, with the columns of the first input batch.
   std::unique_ptr<cudf::table> _input_schema;
