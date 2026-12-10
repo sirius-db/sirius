@@ -6,6 +6,7 @@
 #include "exchange/fragment_edges.hpp"
 #include "exchange/loopback_workers.hpp"
 #include "exchange/transport.hpp"
+#include "exec/query_group.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "expression/ast/node.hpp"
 #include "op/sirius_physical_filter.hpp"
@@ -23,25 +24,32 @@
 #include <unistd.h>
 #include <utils/sirius_test_env.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
+using sirius::exec::fragment_outcome;
+using sirius::exec::group_membership;
 using sirius::exec::streaming_fragment;
 using sirius::plan::execution_bindings;
 using sirius::plan::prepare;
 using sirius::plan::prepared;
 using sirius::plan::unsupported;
 using sirius::test::exchange_utils::loopback_workers;
+using sirius::test::exchange_utils::next_group_id;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -327,6 +335,148 @@ struct join_inputs {
     return sirius::PlanNode::scan_parquet_splits(table, splits, schema_of(fields)).value();
   }
 };
+
+/// The count of the rows of @p splits of lineitem per `l_returnflag`, as states sent on edge 3.
+sirius::Plan count_sender(std::vector<sirius::ScanSplit> splits)
+{
+  std::size_t keys[]      = {0};
+  sirius::Measure count[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
+  return plan_of(flags(std::move(splits))
+                   .aggregate(sirius::AggregatePhase::partial, keys, count)
+                   .value()
+                   .exchange_sink(hash_port(3, 1))
+                   .value());
+}
+
+/// The count that count_sender() starts: merges the states that arrive on edge @p edge, and has
+/// the result.
+sirius::Plan count_reader(std::uint32_t edge = 3)
+{
+  using namespace sirius;
+  Field state[]      = {{"l_returnflag", DataType::string, true}, {"cnt", DataType::int64, false}};
+  std::size_t keys[] = {0};
+  Measure merged[]   = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto port          = hash_port(edge, 1);
+  port.states        = {{AggregateFunction::count_star}};
+  return plan_of(PlanNode::exchange_source(schema_of(state), port, 0)
+                   .value()
+                   .aggregate(AggregatePhase::final, keys, merged)
+                   .value()
+                   .output("result")
+                   .value());
+}
+
+template <class Predicate>
+bool await(Predicate done)
+{
+  auto const end = std::chrono::steady_clock::now() + 10s;
+  while (!done() && std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(1ms);
+  }
+  return done();
+}
+
+/// A fragment on a connection of its own, built. Its transaction lasts until the member goes.
+struct member {
+  explicit member(sirius::exec::fragment_spec spec) : con(engine::connection())
+  {
+    con.BeginTransaction();
+    fragment = std::make_unique<streaming_fragment>(*con.context, std::move(spec));
+    fragment->build();
+  }
+  ~member()
+  {
+    fragment.reset();
+    try {
+      con.Rollback();
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+  }
+
+  duckdb::Connection con;
+  std::unique_ptr<streaming_fragment> fragment;
+};
+
+/// Hears whether an execution failed on a rank: the receiver of a stream of it that no fragment
+/// uses.
+struct failure_listener final : sirius::exchange::inbound {
+  std::atomic<bool> heard{false};
+
+  void on_batch(sirius::exchange::worker_t,
+                std::uint64_t,
+                std::shared_ptr<cucascade::data_batch>) override
+  {
+  }
+  void on_end(sirius::exchange::worker_t) override {}
+  void on_error(std::exception_ptr) override { heard = true; }
+  [[nodiscard]] bool failed() const { return heard; }
+};
+
+/// The ranks of one world in the test engine, for the two plans of the count by `l_returnflag`,
+/// and DuckDB's own answer on the CPU. Declared before the members that use its services.
+struct group_world {
+  explicit group_world(sirius::exchange::worker_t world)
+    : runtime(one.con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state")),
+      ranks(world, one.gpu()),
+      expected(counts(*one.answer("SELECT l_returnflag, count(*) FROM read_parquet('" +
+                                  data_path("lineitem") + "') GROUP BY l_returnflag")))
+  {
+    REQUIRE(expected.size() > 1);
+  }
+
+  /// The spec of @p plan on rank 0, which gets the one partition of edge 3, for execution @p id
+  /// in @p group.
+  [[nodiscard]] sirius::exec::fragment_spec spec(const sirius::Plan& plan,
+                                                 const std::string& id,
+                                                 const group_membership& group)
+  {
+    auto bindings  = bindings_of(ranks, 0, id, {{3, {0}}});
+    bindings.group = group;
+    return spec_of(plan, bindings);
+  }
+
+  /// The exchange's number for execution @p id.
+  [[nodiscard]] std::uint64_t query(const std::string& id)
+  {
+    return spec_of(count_reader(), bindings_of(ranks, 0, id, {})).edges.value().query;
+  }
+
+  [[nodiscard]] sirius::exchange::exchange_service& service(sirius::exchange::worker_t rank)
+  {
+    return *ranks.all[rank].service;
+  }
+
+  /// How the run of @p of ended. One that is not over in a minute fails execution @p query on
+  /// rank 0.
+  fragment_outcome outcome(member& of, std::uint64_t query)
+  {
+    auto waited = std::async(std::launch::async, [&] { return of.fragment->wait(); });
+    if (waited.wait_for(std::chrono::minutes{1}) != std::future_status::ready) {
+      service(0).abort(query, "the test's fragment did not end in a minute");
+    }
+    return waited.get();
+  }
+
+  /// Hears on rank 1 whether execution @p query failed.
+  [[nodiscard]] std::shared_ptr<failure_listener> listen(std::uint64_t query)
+  {
+    auto listener = std::make_shared<failure_listener>();
+    service(1).attach(sirius::exchange::make_stream_id(query, 99), listener);
+    return listener;
+  }
+
+  engine one;
+  duckdb::shared_ptr<duckdb::SiriusContext> runtime;
+  loopback_workers ranks;
+  std::map<std::string, std::int64_t> expected;
+};
+
+/// Every row group of lineitem as one split.
+std::vector<sirius::ScanSplit> all_of_lineitem()
+{
+  auto const path = data_path("lineitem");
+  return {{path, 0, static_cast<std::uint64_t>(std::filesystem::file_size(path))}};
+}
 
 const sirius::Field custkey{"c_custkey", sirius::DataType::int64, true};
 const sirius::Field name{"c_name", sirius::DataType::string, true};
@@ -1488,4 +1638,139 @@ TEST_CASE("a runtime filter crosses the plans of one fragment", "[plan][lower_pl
   refused                    = refusal_of(apart, bindings_of(ranks, 0, "apart", {{1, {1}}}));
   CHECK(refused.node == "RuntimeFilterSource");
   CHECK_THAT(refused.reason, ContainsSubstring("not under the left input of the join"));
+}
+
+// One connection per member, as the fragments of one execution on a process have: a connection
+// runs one execution window at a time.
+
+TEST_CASE("a prepared fragment joins the query group of its bindings", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  loopback_workers ranks(1, one.gpu());
+  auto const reader = count_reader();
+  auto bindings     = bindings_of(ranks, 0, "grouped", {});
+
+  // Without a group the fragment is admitted alone, and its owner ends the execution.
+  CHECK_FALSE(spec_of(reader, bindings).group.has_value());
+  bindings.group    = group_membership{7, {4, 60s}};
+  auto const joined = spec_of(reader, bindings).group;
+  REQUIRE(joined.has_value());
+  CHECK(joined->id == 7);
+  CHECK(joined->options == bindings.group->options);
+
+  // A member that never joined would hold the group's permit for ever.
+  bindings.group->options.timeout = 0ms;
+  const sirius_plan* plans[]      = {reader.c_plan()};
+  CHECK_THROWS_AS(prepare(plans, bindings), sirius::invalid_input_exception);
+  CHECK_THROWS_WITH(prepare(plans, bindings),
+                    ContainsSubstring("expects 4 members and states no timeout"));
+  bindings.group->options.expected_members = 1;
+  CHECK_NOTHROW(spec_of(reader, bindings));
+}
+
+TEST_CASE("two plans of a query group run under one permit, the reader started first",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(1);
+  // One permit: admitted on its own, the reader would keep the sender out for ever.
+  REQUIRE(world.runtime->get_config().max_concurrent_queries() == 1);
+  const group_membership group{next_group_id(), {2, 60s}};
+  auto const query = world.query("one permit");
+
+  // The reader is built first, so its source is attached before the first batch arrives.
+  member reader(world.spec(count_reader(), "one permit", group));
+  member sender(world.spec(count_sender(all_of_lineitem()), "one permit", group));
+  reader.fragment->start();
+  REQUIRE(await([&] { return world.runtime->admission_counts().active_queries == 1; }));
+  sender.fragment->start();
+  CHECK(world.outcome(sender, query) == fragment_outcome::completed);
+  REQUIRE(world.outcome(reader, query) == fragment_outcome::completed);
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  // Both members named the execution; the group ended it once, after the last of them.
+  CHECK(world.service(0).has_retired(query));
+  auto result = reader.fragment->take_result();
+  REQUIRE_FALSE(result->HasError());
+  CHECK(counts(*result) == world.expected);
+
+  // The id of the group has ended: a later fragment of it is refused.
+  member late(world.spec(count_reader(), "after the end", group));
+  CHECK_THROWS_WITH(late.fragment->start(), ContainsSubstring("has ended"));
+}
+
+TEST_CASE("a cancel at a normal end stops the members of a group that wait for their input",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(2);
+  const group_membership group{next_group_id(), {2, 60s}};
+  auto const query = world.query("normal end");
+  auto const peer  = world.listen(query);
+
+  // Two readers, and no sender: each waits on its edge.
+  member first(world.spec(count_reader(3), "normal end", group));
+  member second(world.spec(count_reader(4), "normal end", group));
+  first.fragment->start();
+  second.fragment->start();
+  REQUIRE(await([&] { return world.runtime->admission_counts().active_queries == 1; }));
+  std::this_thread::sleep_for(200ms);
+
+  world.runtime->query_groups().cancel(
+    group.id, std::make_exception_ptr(sirius::invalid_input_exception("QUERY_FINISHED")), true);
+  CHECK(world.outcome(first, query) == fragment_outcome::cancelled);
+  CHECK(world.outcome(second, query) == fragment_outcome::cancelled);
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  CHECK(world.service(0).has_retired(query));
+  // The execution had what it needed: the other rank hears no failure.
+  std::this_thread::sleep_for(200ms);
+  CHECK_FALSE(peer->failed());
+}
+
+TEST_CASE("the deadline of a group fails a member that never gets its input",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(2);
+  const group_membership group{next_group_id(), {2, 300ms}};
+  auto const query = world.query("deadline");
+  auto const peer  = world.listen(query);
+
+  member reader(world.spec(count_reader(), "deadline", group));
+  reader.fragment->start();
+  CHECK_THROWS_WITH(world.outcome(reader, query),
+                    ContainsSubstring("reached its deadline of 300 ms"));
+  // Stopped, so the group does not wait for its second member.
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  CHECK(world.service(0).has_retired(query));
+  // A failure, which the other rank hears.
+  CHECK(await([&] { return peer->failed(); }));
+}
+
+TEST_CASE("a member that joins after a normal end of its execution is cancelled on its rank only",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(2);
+  group_membership group{next_group_id(), {2, 60s}};
+  auto const peer = world.listen(world.query("late"));
+
+  // The host ended the execution before the first fragment of it started on this rank.
+  world.runtime->query_groups().cancel(
+    group.id, std::make_exception_ptr(sirius::invalid_input_exception("QUERY_FINISHED")), true);
+  member late(world.spec(count_reader(), "late", group));
+  CHECK_THROWS_WITH(late.fragment->start(), ContainsSubstring("has ended"));
+  CHECK(late.fragment->wait() == fragment_outcome::cancelled);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  std::this_thread::sleep_for(200ms);
+  CHECK_FALSE(peer->failed());
+
+  // After a cancel that was a failure, the refused member fails its execution on every rank.
+  group           = group_membership{next_group_id(), {2, 60s}};
+  auto const told = world.listen(world.query("gave up"));
+  world.runtime->query_groups().cancel(
+    group.id, std::make_exception_ptr(sirius::invalid_input_exception("the host gave up")), false);
+  member refused(world.spec(count_reader(), "gave up", group));
+  CHECK_THROWS_WITH(refused.fragment->start(), ContainsSubstring("has ended"));
+  CHECK_THROWS_WITH(refused.fragment->wait(), ContainsSubstring("has ended"));
+  CHECK(await([&] { return told->failed(); }));
 }

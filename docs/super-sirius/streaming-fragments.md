@@ -289,7 +289,8 @@ when their owner says so.
 A host with its own scheduler sends a worker the fragments of one query one at a time, in any
 order. A query group is those fragments in one engine. `fragment_spec::group` names it: an id of
 the host's, which need not be the query number of the exchange edges, and `query_group_options`,
-which every member states alike: how many members the group expects and a timeout. Each member
+which every member states alike: how many members the group expects and a timeout. A
+[prepared plan](#prepared-plans) takes it from `execution_bindings::group`. Each member
 runs on a connection of its own, since a connection has one execution window at a time.
 
 | Event | What the group does |
@@ -343,6 +344,7 @@ struct execution_bindings {
   std::map<std::uint32_t, std::vector<exchange::worker_t>> edge_ranks;  // edge_ranks[edge][p]
   std::shared_ptr<exchange::exchange_service> service;                  // null without ports
   std::string execution_id;                                             // the same on every process
+  std::optional<exec::group_membership> group;                          // the fragment's query group
 };
 struct unsupported { std::string node; std::string reason; };
 struct prepared { exec::fragment_spec spec; };
@@ -475,6 +477,13 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
   such chains, so they keep the order the host hands them over in, and that order decides which
   sink runs under which source: a host hands a chain over before the chain that reads what other
   processes make of its rows.
+- **The fragment joins the group of its bindings.** `prepare()` copies
+  `execution_bindings::group` to `fragment_spec::group`. Code that prepares the plans of an
+  execution one at a time gets a window per plan. Without a group it must run them in
+  dependency order and end the execution on the exchange itself. With one
+  [query group](#query-groups) in the bindings of every plan, and a connection per plan, it
+  starts them in any order, and the group ends the execution on the exchange after the last
+  of them. A [`plan::execution`](#executions) does this for a host.
 - **`unsupported` is a value.** A valid plan that the engine cannot run is returned as the name
   of its first such node and a reason a host can show, never thrown: a filter or a project
   node with a cast of a Float64 to an Int64, a scan of an S3 object, a
@@ -487,8 +496,9 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
 - **Invalid input is the caller's.** `prepare()` throws `sirius::invalid_input_exception` on no
   plan, an empty `execution_id` where a plan has a port, a sink edge without ranks, with a rank
   count other than its partition count or with a rank outside the exchange's world, two plans
-  with a result, two plans that send on one edge, two sinks of one runtime filter, and plans
-  that feed one another in a circle.
+  with a result, two plans that send on one edge, two sinks of one runtime filter, plans
+  that feed one another in a circle, and a group that expects two or more members and states no
+  timeout, where a member that never joins would hold the group's permit for ever.
 - **Nothing the plans cause throws in `build()`.** Every check of the plans is in `prepare()`.
   The operator source throws only for what the connection lacks, such as its Sirius state.
 
@@ -538,11 +548,17 @@ duckdb::unique_ptr<duckdb::QueryResult> take_result();
   end names them for its own plan. An edge whose other end is in another process is not
   compared, since no process holds both of its contracts.
 - **The execution closes its ports.** The execution ends on the exchange once, and the
-  execution does it: after the run in `wait()`, whether it succeeded or failed, or in the
+  execution sees to it: after the run in `wait()`, whether it succeeded or failed, or in the
   destructor where `complete()` gave it a fragment with ports and `wait()` did not get that
   far, also where `build()` failed. A host never calls `exchange::end_query()` for an
   execution, and needs no number for it. An execution whose `complete()` returned
   `unsupported` has no fragment and ends nothing.
+- **With a query group, the group ends it.** Where the bindings state a
+  [query group](#query-groups), the execution's fragment is its one member, whatever number of
+  members the bindings state, and the group ends the execution on the exchange when the
+  fragment's run is over. The execution ends it only where the exchange has not retired it
+  after the run or at the destructor: the fragment never started, or the group refused it
+  because its id had ended.
 
 ## Embedder API: `sirius::ffi::Context` plus `Fragment`
 
@@ -590,9 +606,9 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Spec errors of exchange edges |
 | `test/cpp/plan/test_plan_values.cpp` | `[plan][lower_plan]` | The rows of lowered plans against values worked out by hand. Under each expression strategy: an AND and an OR of three operands in a projection and in a filter; a `CASE` of two branches; each cast, alone and as an operand, with the halves that round to the even integer, and the refusal of a Float64 to Int64 cast wherever an expression holds it; Float64 comparisons with NaN, the infinities and -0.0 as literals and as column values. Each measure the builder accepts over each input type, by key and without keys, a sum of Int32 values past Int32 included; under each expression strategy, a sum of Int64 values that does not fit in Int64 fails its plan, and one that fits after passing it is right; an aggregate over an input of no rows gives one row of zero counts and NULLs without keys and no row with keys; each of those measures as a partial aggregate on two ranks and a final one on a third, where the state of an integer average is an Int64 sum and a count and a partial sum of Int32 values is past Int32, and a sum that passes Int64 on the way in a partial aggregate |
-| `test/cpp/plan/test_prepare.cpp` | `[plan][lower_plan]` | The exchange edges a plan's ports lower to and the execution's number; what `prepare()` throws and what it returns as `unsupported`; hash ports on Date32, Float64 and String keys build; a scan of one file reads it whole; a sum of an Int64 sum returns an Int64, with keys and without; the states of a count of rows, a `min`, a `max`, a count of a column and an Int64 sum cross a port from two partial aggregates to a final one, and the sender is `HASH_GROUP_BY` over `GPU_SCAN`; a final aggregate reduces a batch that holds a group more than once, with keys, without keys and with no measure; a prepared plan sends through a hash port to the prepared plans that read its two partitions on other ranks; a prepared plan joins two edges from other ranks; a failed plan aborts its execution, and an ended execution is not read again; the order `in_dependency_order()` gives plans, with those that no edge orders left as given, and a circle refused; the plans of one process run as one fragment and return the same rows in whatever order they are given, also as chains that another rank joins, where the hand-over order decides; the operators of each join type and of a nested-loop join; a source over a split scan lowers under a `DYNAMIC_FILTER` and the join over its sink publishes, with a scan that waits for the join's right input and one that does not, and two filters on one scan; a right semi join returns DuckDB's rows and pushes its filter to the scan of its left input; the runtime filters `prepare()` refuses; a filter whose sink and source are in two plans of one fragment, each plan alone refused, and a sender that runs under the source of another edge refused |
+| `test/cpp/plan/test_prepare.cpp` | `[plan][lower_plan]` | The exchange edges a plan's ports lower to and the execution's number; what `prepare()` throws and what it returns as `unsupported`; hash ports on Date32, Float64 and String keys build; a scan of one file reads it whole; a sum of an Int64 sum returns an Int64, with keys and without; the states of a count of rows, a `min`, a `max`, a count of a column and an Int64 sum cross a port from two partial aggregates to a final one, and the sender is `HASH_GROUP_BY` over `GPU_SCAN`; a final aggregate reduces a batch that holds a group more than once, with keys, without keys and with no measure; a prepared plan sends through a hash port to the prepared plans that read its two partitions on other ranks; a prepared plan joins two edges from other ranks; a failed plan aborts its execution, and an ended execution is not read again; the order `in_dependency_order()` gives plans, with those that no edge orders left as given, and a circle refused; the plans of one process run as one fragment and return the same rows in whatever order they are given, also as chains that another rank joins, where the hand-over order decides; the operators of each join type and of a nested-loop join; a source over a split scan lowers under a `DYNAMIC_FILTER` and the join over its sink publishes, with a scan that waits for the join's right input and one that does not, and two filters on one scan; a right semi join returns DuckDB's rows and pushes its filter to the scan of its left input; the runtime filters `prepare()` refuses; a filter whose sink and source are in two plans of one fragment, each plan alone refused, and a sender that runs under the source of another edge refused; a prepared fragment carries the query group of its bindings, and a group of several members without a timeout is refused; on a connection per member (`[query_group]`): a reader and a sender prepared alone run under one permit with the reader started first, and their ended group refuses a later fragment; a cancel at a normal end of members that wait for their input, which the other rank does not hear; the deadline, which it does; and a member that joins after a normal end, and after a cancel as a failure |
 | `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H queries 6, 1 and 12 stated with the plan API: one plan on one rank, and plans on 4 ranks (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; query 12 with the lineitem rows broadcast to 4 joins that each scan orders); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and the operators of a scan plan and of a final plan of each query are those its plan names; a runtime filter of the keys of a few parts, built by a join and applied by the scan of lineitem under it, on 4 ranks whose joins build from a broadcast edge and whose scans do not wait for the filter, and on one rank where the scan is in another plan of the fragment and waits for it |
-| `test/cpp/plan/test_execution.cpp` | `[plan][execution]` | The plans of TPC-H queries 6 and 1 on one rank added to an execution readers first, senders first and shuffled, with DuckDB's rows each time; a plan the engine cannot run returned by `complete()`, after which the execution takes no plan and does not run; what an execution throws: a plan after `complete()`, a `complete()` without a plan or called again, a `wait()` or a `take_result()` before a fragment is built, a result taken twice, two plans with a result, and a sink and a source of one edge with different sender counts; ends of one edge in two executions on two ranks are not compared; an execution has retired on its exchange after `wait()`, after a failed run, and after it is destroyed between `complete()` and `wait()`, and not before |
+| `test/cpp/plan/test_execution.cpp` | `[plan][execution]` | The plans of TPC-H queries 6 and 1 on one rank added to an execution readers first, senders first and shuffled, with DuckDB's rows each time; a plan the engine cannot run returned by `complete()`, after which the execution takes no plan and does not run; what an execution throws: a plan after `complete()`, a `complete()` without a plan or called again, a `wait()` or a `take_result()` before a fragment is built, a result taken twice, two plans with a result, and a sink and a source of one edge with different sender counts; ends of one edge in two executions on two ranks are not compared; an execution has retired on its exchange after `wait()`, after a failed run, and after it is destroyed between `complete()` and `wait()`, and not before; with a query group in the bindings, which states 4 members, the group ends with the fragment and has ended the execution on the exchange, a second execution that the ended group refuses ends itself there, and so does one destroyed before its fragment joined |
 | `test/cpp/plan/test_port_contract.cpp` | `[plan][port_contract]` | `port_difference()` of a sink and a source: none for one contract, also under other column names and nullability; a difference in the column count, a column type, the partition scheme, the hash function, the key columns, the partition count, the sender count, and the aggregate states by function and by number |
 | `test/cpp/exec/test_query_group.cpp` | `[query_group]` | The group alone, over an admission monitor: one permit for all members, member permits that hold no slot, a member that joins an admitted group, the permit kept until the group is sealed, refused members, the first failure, a stop that wakes a waiting member, a normal end and what the registry remembers of it, a cancel before the first member, the deadline, groups admitted in turn |
 | `test/cpp/exec/test_streaming_fragment_group.cpp` | `[integration][streaming_fragment][query_group]` | `start()` and `wait()` of a fragment; two fragments of a group queued once behind another query; a cancel, a normal end and the deadline of a group; a fragment refused by an ended group |

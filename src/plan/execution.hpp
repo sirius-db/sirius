@@ -21,11 +21,12 @@ namespace sirius::plan {
 class execution {
  public:
   /// @p context outlives the execution. @p bindings are those of every plan of the execution
-  /// on this process.
+  /// on this process. Where they state a query group, the execution's fragment is its one
+  /// member, whatever number of members they state.
   execution(duckdb::ClientContext& context, execution_bindings bindings);
 
   /// Ends the execution on the exchange of the bindings, where complete() gave it ports that
-  /// wait() has not closed.
+  /// neither wait() nor its query group has closed.
   ~execution();
 
   execution(const execution&)            = delete;
@@ -49,10 +50,12 @@ class execution {
   ///         takes no further plan and cannot run.
   [[nodiscard]] std::optional<unsupported> complete();
 
-  /// Runs the fragment and blocks until it has returned, then ends the execution on the
+  /// Runs the fragment and blocks until it has returned. The execution has then ended on the
   /// exchange of the bindings, whether the run succeeded or failed: the fragment is all of the
-  /// execution on this process. The execution ends there once, here or in the destructor, and
-  /// its host never calls exchange::end_query().
+  /// execution on this process. Its query group ends it there when the fragment's run is over;
+  /// the execution does where the bindings state no group, or the group refused the fragment.
+  /// Either way it ends there once, here or in the destructor, and its host never calls
+  /// exchange::end_query().
   /// @throws sirius::invalid_input_exception before complete() has built the fragment.
   /// @throws what exec::streaming_fragment::run() throws, also when called again.
   void wait();
@@ -75,7 +78,7 @@ class execution {
   std::vector<std::unique_ptr<const sirius_plan, plan_release>> _plans;
   bool _complete = false;
   // The exchange and the number of the execution on it, from the fragment that has ports until
-  // the execution has ended there.
+  // the execution has seen it end there.
   std::optional<exec::exchange_edges> _open_ports;
   std::unique_ptr<exec::streaming_fragment> _fragment;
 };

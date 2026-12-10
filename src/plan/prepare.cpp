@@ -1284,7 +1284,15 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
                                             const execution_bindings& bindings)
 {
   if (plans.empty()) { throw sirius::invalid_input_exception("prepare: no plan"); }
+  if (bindings.group && bindings.group->options.expected_members > 1 &&
+      bindings.group->options.timeout.count() <= 0) {
+    throw sirius::invalid_input_exception(
+      "prepare: query group {} expects {} members and states no timeout",
+      bindings.group->id,
+      bindings.group->options.expected_members);
+  }
   prepared result;
+  result.spec.group = bindings.group;
   filter_ends filters;
   auto senders = std::make_shared<producers>();
   // The edges the plans send on, in the order of the plans.
