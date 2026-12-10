@@ -59,7 +59,8 @@ cudf::binary_operator conjunction_op_to_binary(sirius::ast::conjunction::kind op
 }  // namespace
 
 evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& alt,
-                                               evaluation_mode mode)
+                                               evaluation_mode mode,
+                                               nvrtc::operand_position position)
 {
   if (alt.children.empty()) {
     throw invalid_input_exception(
@@ -67,8 +68,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& a
   }
   auto const ast_op_count = alt.cudf_ast_op_count();
 
-  if (_policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+  if (is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)) {
     auto const ast_op = conjunction_op_to_ast(alt.op);
 
     auto output = evaluate(*alt.children[0], evaluation_mode::AST);
@@ -92,43 +92,95 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& a
   }
 
   //===----------3: MATERIALIZE Mode, evaluate node with unary/binary ops----------===//
-  auto const binary_op = conjunction_op_to_binary(alt.op);
-  // Conjunction ops always return BOOLEAN.
-  auto const output_type = cudf::data_type{cudf::type_id::BOOL8};
+  if (position == nvrtc::operand_position::filter_set) { return evaluate_filter_set(alt); }
+
+  // As a value, DuckDB evaluates every operand on every row. In a condition, its `Select` runs a
+  // later AND operand only on the rows still TRUE and a later OR operand only on the rows not yet
+  // TRUE: the operand is evaluated here over all rows in a Poison Scope of its own, and keeps its
+  // Overflow Poison only on the rows DuckDB runs it for.
+  bool const in_condition           = position == nvrtc::operand_position::condition;
+  bool const is_and                 = alt.op == sirius::ast::conjunction::kind::op_and;
+  auto const evaluate_later_operand = [&](sirius::ast::node const& operand,
+                                          evaluate_result const& earlier) {
+    if (!in_condition) { return evaluate(operand, evaluation_mode::MATERIALIZE); }
+    auto [value, poison] = evaluate_guarded(operand, position);
+    deliver_poison(is_and
+                     ? select_poison(earlier, nvrtc::row_test::is_true, std::move(poison), {})
+                     : select_poison(earlier, nvrtc::row_test::is_true, {}, std::move(poison)));
+    return std::move(value);
+  };
 
   // Resolve the children incrementally into the output. Scalar children survive constant folding
   // when they can't decide the result, e.g. `x OR NULL`.
-  auto output = evaluate(*alt.children[0], evaluation_mode::MATERIALIZE);
+  auto output = evaluate(*alt.children[0], evaluation_mode::MATERIALIZE, position);
   for (std::size_t i = 1; i < alt.children.size(); ++i) {
-    auto child = evaluate(*alt.children[i], evaluation_mode::MATERIALIZE);
-    if (output.is_scalar() && child.is_scalar()) {
-      output = evaluate_result(
-        cudf::make_column_from_scalar(output.get_scalar(), _input_table.num_rows(), _stream, _mr));
-    }
-    std::unique_ptr<cudf::column> output_column;
-    if (output.is_scalar()) {
-      output_column = cudf::binary_operation(
-        output.get_scalar(), child.get_column_view(), binary_op, output_type, _stream, _mr);
-    } else if (child.is_scalar()) {
-      output_column = cudf::binary_operation(
-        output.get_column_view(), child.get_scalar(), binary_op, output_type, _stream, _mr);
-    } else {
-      output_column = cudf::binary_operation(
-        output.get_column_view(), child.get_column_view(), binary_op, output_type, _stream, _mr);
-    }
-    output = evaluate_result(std::move(output_column));
+    auto child = evaluate_later_operand(*alt.children[i], output);
+    output     = combine_operands(std::move(output), std::move(child), alt.op);
   }
   return output;
+}
+
+evaluate_result expression_evaluator::evaluate_filter_set(sirius::ast::conjunction const& alt)
+{
+  // DuckDB runs the filters separately in an order of its own, so none of them is the earlier one:
+  // a filter keeps its Overflow Poison on the rows that every other filter passes or poisons. A
+  // poisoned row therefore counts as TRUE in its own filter, and the united poison survives where
+  // the AND of the filters is TRUE.
+  nvrtc::poison_mask poison;
+  std::optional<evaluate_result> output;
+  for (auto const& operand : alt.children) {
+    auto [value, operand_poison] = evaluate_guarded(*operand, nvrtc::operand_position::filter_set);
+    if (!operand_poison.empty()) {
+      // The value of a poisoned row is unspecified.
+      auto const rows =
+        value.is_scalar()
+          ? cudf::make_column_from_scalar(value.get_scalar(), _input_table.num_rows(), _stream, _mr)
+          : nullptr;
+      value = evaluate_result(operand_poison.true_where_poisoned(
+        rows ? rows->view() : value.get_column_view(), _stream, _mr));
+      poison.merge(std::move(operand_poison), _stream, _mr);
+    }
+    output =
+      output ? combine_operands(std::move(*output), std::move(value), alt.op) : std::move(value);
+  }
+  deliver_poison(select_poison(*output, nvrtc::row_test::is_true, std::move(poison), {}));
+  return std::move(*output);
+}
+
+evaluate_result expression_evaluator::combine_operands(evaluate_result output,
+                                                       evaluate_result child,
+                                                       sirius::ast::conjunction::kind op)
+{
+  auto const binary_op = conjunction_op_to_binary(op);
+  // Conjunction ops always return BOOLEAN.
+  auto const output_type = cudf::data_type{cudf::type_id::BOOL8};
+  if (output.is_scalar() && child.is_scalar()) {
+    output = evaluate_result(
+      cudf::make_column_from_scalar(output.get_scalar(), _input_table.num_rows(), _stream, _mr));
+  }
+  std::unique_ptr<cudf::column> output_column;
+  if (output.is_scalar()) {
+    output_column = cudf::binary_operation(
+      output.get_scalar(), child.get_column_view(), binary_op, output_type, _stream, _mr);
+  } else if (child.is_scalar()) {
+    output_column = cudf::binary_operation(
+      output.get_column_view(), child.get_scalar(), binary_op, output_type, _stream, _mr);
+  } else {
+    output_column = cudf::binary_operation(
+      output.get_column_view(), child.get_column_view(), binary_op, output_type, _stream, _mr);
+  }
+  return evaluate_result(std::move(output_column));
 }
 
 evaluate_result expression_evaluator::evaluate_predicate(sirius::ast::node const& expr)
 {
   if (!expr.holds<sirius::ast::conjunction>()) {
-    return evaluate(expr, evaluation_mode::MATERIALIZE);
+    return evaluate(expr, evaluation_mode::MATERIALIZE, nvrtc::operand_position::condition);
   }
   auto const& alt = expr.get<sirius::ast::conjunction>();
-  return with_selective_retry([&] { return evaluate(alt, evaluation_mode::MATERIALIZE); },
-                              [&] { return evaluate_conjunction_selectively(alt); });
+  return with_selective_retry(
+    [&] { return evaluate(alt, evaluation_mode::MATERIALIZE, nvrtc::operand_position::condition); },
+    [&] { return evaluate_conjunction_selectively(alt); });
 }
 
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_conjunction_selectively(

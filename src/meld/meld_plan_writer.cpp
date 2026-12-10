@@ -119,7 +119,7 @@ class plan_builder {
 
   meld_plan build(meld_chain const& chain)
   {
-    if (chain.aggregates.empty()) { refuse("Meld does not support an aggregate of no measures"); }
+    if (chain.partials.empty()) { refuse("Meld does not support an aggregate of no measures"); }
     meld_plan result;
     mlir::OwningOpRef<mlir::meld::PlanOp> plan = mlir::meld::PlanOp::create(
       _builder, _loc, substrait_major_version, substrait_minor_version, substrait_patch_version);
@@ -150,7 +150,7 @@ class plan_builder {
         table = build_project(std::get<meld_chain::projection>(step).expressions, table);
       }
     }
-    table = build_aggregate(chain.aggregates, table);
+    table = build_aggregate(chain.keys, chain.partials, table);
     mlir::meld::YieldOp::create(_builder, _loc, table.ir);
 
     std::vector<std::string> root_names;
@@ -300,7 +300,7 @@ class plan_builder {
 
   /// A comparison of floats as DuckDB orders them, where a NaN equals a NaN and is greater than
   /// every other value; Meld compares them as IEEE 754 does, where a NaN is unordered.
-  value float_comparison(sirius::comparison_type op, value left, value right)
+  value float_comparison(sirius::comparison_type op, value const& left, value const& right)
   {
     using sirius::comparison_type;
     switch (op) {
@@ -529,21 +529,29 @@ class plan_builder {
     return {project, types_of(outputs)};
   }
 
-  relation build_aggregate(std::vector<sirius::ast::aggregate const*> const& aggregates,
+  relation build_aggregate(std::vector<std::uint32_t> const& keys,
+                           std::vector<meld_chain::partial> const& partials,
                            relation const& input)
   {
     auto aggregate = mlir::meld::AggregateOp::create(_builder, _loc, input.ir.getType(), input.ir);
     mlir::OpBuilder::InsertionGuard guard(_builder);
     open_region(aggregate.getKeys(), input);
-    mlir::meld::YieldOp::create(_builder, _loc, mlir::ValueRange{});
+    std::vector<value> outputs;
+    for (auto column : keys) {
+      if (column >= _scope.size()) { refuse("no column {} to group by", column); }
+      if (is_float(_scope[column].type)) { refuse("Meld does not support a floating point key"); }
+      outputs.push_back(_scope[column]);
+    }
+    mlir::meld::YieldOp::create(_builder, _loc, mlir_values_of(outputs));
     open_region(aggregate.getMeasures(), input);
     std::vector<value> measures;
-    for (auto const* each : aggregates) {
-      emit_measures(*each, measures);
+    for (auto const& partial : partials) {
+      emit_measure(partial, measures);
     }
     mlir::meld::YieldOp::create(_builder, _loc, mlir_values_of(measures));
-    aggregate.getResult().setType(relation_type(measures));
-    return {aggregate, types_of(measures)};
+    outputs.insert(outputs.end(), measures.begin(), measures.end());
+    aggregate.getResult().setType(relation_type(outputs));
+    return {aggregate, types_of(outputs)};
   }
 
   void measure(char const* urn,
@@ -565,52 +573,36 @@ class plan_builder {
     measures.push_back({result, std::move(result_type)});
   }
 
-  void emit_measures(sirius::ast::aggregate const& aggregate, std::vector<value>& measures)
+  void emit_measure(meld_chain::partial const& partial, std::vector<value>& measures)
   {
-    if (aggregate.distinct()) { refuse("Meld does not support DISTINCT aggregates"); }
-    std::vector<value> args;
-    for (auto const& argument : aggregate.arguments()) {
-      if (!argument->holds<sirius::ast::reference>()) {
-        refuse("Meld does not support an aggregate over an expression");
-      }
-      args.push_back(emit(*argument));
-    }
+    using kind            = meld_chain::partial::kind;
     auto const count_type = logical_type::make(type_id::BIGINT);
-    switch (aggregate.function()) {
-      case sirius::aggregate_id::count_star:
-        measure(aggregate_urn, "count", {}, count_type, false, measures);
-        return;
-      case sirius::aggregate_id::count:
-        measure(aggregate_urn, "count", args, count_type, false, measures);
-        return;
-      case sirius::aggregate_id::sum:
-      case sirius::aggregate_id::sum_no_overflow:
-      case sirius::aggregate_id::avg:
+    if (partial.what == kind::count_star) {
+      measure(aggregate_urn, "count", {}, count_type, false, measures);
+      return;
+    }
+    if (partial.column >= _scope.size()) { refuse("no column {} to aggregate", partial.column); }
+    std::vector<value> args{_scope[partial.column]};
+    switch (partial.what) {
+      case kind::count: measure(aggregate_urn, "count", args, count_type, false, measures); return;
+      case kind::sum:
         // An integer sum is accumulated wider than its type in Sirius, to keep it from
         // overflowing.
-        if (args.size() != 1 || !is_float(args[0].type)) {
+        if (!is_float(args[0].type)) {
           refuse("Meld does not support SUM or AVG other than of floating point");
         }
         measure(arithmetic_urn, "sum", args, args[0].type, true, measures);
-        if (aggregate.function() == sirius::aggregate_id::avg) {
-          measure(aggregate_urn, "count", args, count_type, false, measures);
-        }
         return;
-      case sirius::aggregate_id::min:
-      case sirius::aggregate_id::max:
-        if (args.size() != 1) {
-          refuse("Meld does not support MIN or MAX over {} arguments", args.size());
-        }
+      case kind::min:
+      case kind::max:
         measure(arithmetic_urn,
-                aggregate.function() == sirius::aggregate_id::min ? "min" : "max",
+                partial.what == kind::min ? "min" : "max",
                 args,
                 args[0].type,
                 true,
                 measures);
         return;
-      default:
-        refuse("Meld does not support the aggregate {}",
-               sirius::to_duckdb_aggregate_name(aggregate.function()));
+      case kind::count_star: return;
     }
   }
 
@@ -624,6 +616,49 @@ class plan_builder {
 };
 
 }  // namespace
+
+std::optional<std::vector<meld_chain::partial>> partials_of(
+  std::vector<sirius::ast::aggregate const*> const& aggregates, std::string& why)
+{
+  using kind = meld_chain::partial::kind;
+  std::vector<meld_chain::partial> partials;
+  for (auto const* aggregate : aggregates) {
+    if (aggregate->distinct()) {
+      why = "Meld does not support DISTINCT aggregates";
+      return std::nullopt;
+    }
+    if (!aggregate->order().empty()) {
+      why = "Meld does not support ordered aggregates";
+      return std::nullopt;
+    }
+    if (aggregate->function() == sirius::aggregate_id::count_star) {
+      partials.push_back({kind::count_star});
+      continue;
+    }
+    auto const& arguments = aggregate->arguments();
+    if (arguments.size() != 1 || !arguments[0]->holds<sirius::ast::reference>()) {
+      why = "Meld does not support an aggregate over an expression";
+      return std::nullopt;
+    }
+    auto const column = arguments[0]->get<sirius::ast::reference>().column_index;
+    switch (aggregate->function()) {
+      case sirius::aggregate_id::count: partials.push_back({kind::count, column}); break;
+      case sirius::aggregate_id::sum:
+      case sirius::aggregate_id::sum_no_overflow: partials.push_back({kind::sum, column}); break;
+      case sirius::aggregate_id::avg:
+        partials.push_back({kind::sum, column});
+        partials.push_back({kind::count, column});
+        break;
+      case sirius::aggregate_id::min: partials.push_back({kind::min, column}); break;
+      case sirius::aggregate_id::max: partials.push_back({kind::max, column}); break;
+      default:
+        why = std::format("Meld does not support the aggregate {}",
+                          sirius::to_duckdb_aggregate_name(aggregate->function()));
+        return std::nullopt;
+    }
+  }
+  return partials;
+}
 
 std::optional<meld_plan> write_meld_plan(meld_chain const& chain, std::string& why)
 {

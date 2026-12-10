@@ -27,6 +27,7 @@
 // cudf
 #include <cudf/column/column_factories.hpp>
 #include <cudf/cudf_utils.hpp>
+#include <cudf/round.hpp>
 #include <cudf/strings/convert/convert_fixed_point.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
 #include <cudf/unary.hpp>
@@ -128,8 +129,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
   // Carrier restores must reach the materialized branch, the only path authorized to use the
   // physical representation tunnel. Semantic casts may use the cuDF AST path.
   if (ast_supported && alt.kind == sirius::ast::cast_kind::semantic &&
-      _policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+      is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)) {
     auto child            = evaluate(*alt.child, evaluation_mode::AST);
     auto const& cast_expr = _ast_tree.emplace<cudf::ast::operation>(
       cast_op_to_ast(alt.target_type.id()), child.get_expr());
@@ -177,6 +177,12 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
   } else if (temporal::has_checked_timestamp_cast(input.type(), return_type)) {
     // Carrier restores were handled above; only semantic casts reach this branch.
     result_column = temporal::cast_timestamp_checked(input, return_type, _stream, _mr);
+  } else if (cudf::is_floating_point(input.type()) && cudf::is_integral(return_type) &&
+             !cudf::is_boolean(return_type)) {
+    // DuckDB rounds FLOAT/DOUBLE to the nearest integer (ties to even) before the range check;
+    // cudf::cast alone would truncate toward zero.
+    auto const rounded = cudf::round(input, 0, cudf::rounding_method::HALF_EVEN, _stream, _mr);
+    result_column      = cudf::cast(rounded->view(), return_type, _stream, _mr);
   } else {
     if (alt.child->return_type().id() == type_id::HUGEINT) {
       require_hugeint_cast_in_range(input, alt.target_type, _stream, _mr);

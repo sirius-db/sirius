@@ -141,16 +141,25 @@ Rules of thumb:
   snappy, 2.6x @ 260 GB/s) is right for a **host** pin (fewer bytes over the link) but
   wrong for a **GPU** pin — there is no link to save, so use `input -> identity` and let
   the column sit raw on the GPU.
+- For text, OnPair on `str_split.chars` (`str_split.chars -> onpair`) beats snappy on both
+  axes: on TPC-H SF1000 `l_comment` 5.1x @ 890 GB/s against snappy + ANS 2.5x @ 126 GB/s, and
+  `o_comment` 5.8x @ 935 GB/s. `onpair_strings` parses each string on its own, so no token
+  spans two strings; its ratio is within 1% of `onpair` on long text, and it lets the decode
+  answer equality and IN from the codes (see below). OnPair trains its dictionary on the host
+  and caches it for later batches the dictionary still fits. A chunk holds at most 4 GiB of
+  chars, the limit of its u32 output offsets.
 - `ans` materializes byte channels as cudf columns and fails above 2 GiB per batch; use
   nvcomp-backed codecs (snappy) or identity for large text columns. Pin batches are
   `scan_task_batch_size` of the *pinned subset*, so a narrow pin concentrates a column's
   chars in each batch.
 
-All newly written `.hpln` files use version 14, with either nvCOMP 5 or 6. Version 13
-introduced five-word bitpack decode guards; version 14 additionally records a payload-format
-identifier in each ANS and Cascaded leaf's metadata. These identifiers distinguish pre-v6
-and v6 nvCOMP payloads independently of future file-layout versions. Incompatible codec
-metadata and older file versions are rejected before fetching or decoding payloads.
+All newly written `.hpln` files use version 17, with either nvCOMP 5 or 6. Version 13
+introduced five-word bitpack decode guards; version 14 records a payload-format identifier in
+each ANS and Cascaded leaf's metadata, which distinguishes pre-v6 and v6 nvCOMP payloads
+independently of future file-layout versions; version 15 stores an unconsumed ZigZag output as
+a passthrough; version 16 adds bitpack's `chunk_divisors` channel; and version 17 adds the
+OnPair leaf metadata. Incompatible codec metadata and other file versions are rejected before
+fetching or decoding payloads.
 
 With nvCOMP 6, `nvcomp_cascaded` plans remain unavailable because the old configurable Cascaded
 options were removed. Its metadata field reserves the distinction needed to support the new
@@ -191,7 +200,8 @@ follows from the compressor at its root:
 | `bitpack` (leaf) | evaluates ranges into a selection mask; rejected rows are never unpacked |
 | `delta -> bitpack` | the chunk is still reconstructed (a prefix sum is sequential), but only survivors are STORED — saves the full-width write and the downstream compaction |
 | `dictionary` with bitpack codes | answers string equality/IN off the key set, and gathers only surviving keys. Wins 2.1-2.6x at EVERY selectivity, since it skips the string materialization round trip |
-| `str_split` | reconstructs offsets under the mask and gathers only the survivors' chars |
+| `str_split` | reconstructs offsets under the mask and gathers only the survivors' chars; with OnPair chars it decodes only the batches of 192 codes the survivors reach into |
+| `str_split` with `onpair_strings` chars | also answers string equality/IN from the codes and offsets without decoding the chars |
 | anything else (`identity`, entropy-coded, ...) | decodes full width and is compacted by a gather, which is admitted only when few rows survive |
 
 So a plan chosen purely for ratio can cost row-skipping. `input -> identity` is the right GPU-tier
@@ -268,7 +278,7 @@ SIRIUS_PRE_SQL="SET pin_table_compression = true; SET pin_table_input_compressio
 SIRIUS_PIN_TIER_LINEITEM=gpu SIRIUS_PIN_TIER_ORDERS=gpu \
 SIRIUS_PIN_TIER_PART=gpu SIRIUS_PIN_TIER_CUSTOMER=gpu SIRIUS_PIN_TIER_SUPPLIER=gpu \
 SIRIUS_PIN_TIER_NATION=gpu SIRIUS_PIN_TIER_REGION=gpu \
-python test/tpch_performance/performance_test.py --engine gpu --mode grouped \
+python test/performance/performance_test.py --engine gpu --mode grouped \
   --iterations 3 --pin host --input /data/tpch_parquet_sf1000 --data-source parquet
 ```
 

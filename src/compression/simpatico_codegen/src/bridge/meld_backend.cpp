@@ -273,7 +273,7 @@ Decoder describe(std::string scheme, int arch)
   return decoder;
 }
 
-jit::CompiledKernel compile(Decoder const& decoder)
+std::shared_ptr<jit::CompiledModule const> compile(Decoder const& decoder)
 {
   auto const start = std::chrono::steady_clock::now();
   std::string why;
@@ -287,7 +287,7 @@ jit::CompiledKernel compile(Decoder const& decoder)
   auto const linked = std::chrono::steady_clock::now();
   auto cubin        = link_ptx(image->ptx);
   g_meld_link_us.fetch_add(microseconds_since(linked), std::memory_order_relaxed);
-  return jit::load_kernel_from_cubin(std::move(cubin), image->entry, decoder.scheme);
+  return jit::CompiledModule::load(std::move(cubin), decoder.scheme);
 }
 
 std::mutex g_decoders_mu;
@@ -369,9 +369,6 @@ std::optional<DecodeKernel> plain_decode_kernel(jit::FusedTree const& tree, char
     decoder->request, meld_environment, decoder->entry, decoder->scheme, [&] {
       return compile(*decoder);
     });
-  if (!launch.kernel || !launch.kernel->kern) {
-    throw std::runtime_error("simpatico meld: null compiled kernel");
-  }
   g_meld_kernel_requests.fetch_add(1, std::memory_order_relaxed);
   launch.parameters       = decoder->parameters;
   launch.block_threads    = decoder->block_threads;

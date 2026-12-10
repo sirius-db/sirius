@@ -47,24 +47,10 @@ uint64_t arena_bytes(std::vector<std::string> const& paths)
     n = add(n, add(p.size(), 1));
   return n;
 }
-std::string_view bare(std::string_view path)
-{
-  return path.starts_with("file://") ? path.substr(7) : path;
-}
 std::string_view basename(std::string_view path)
 {
   return path.substr(path.find_last_of('/') == std::string_view::npos ? 0
                                                                       : path.find_last_of('/') + 1);
-}
-bool same_file(std::string_view a, std::string_view b)
-{
-  a = bare(a);
-  b = bare(b);
-  if (a == b) return true;
-  auto longer  = a.size() >= b.size() ? a : b;
-  auto shorter = a.size() >= b.size() ? b : a;
-  return !shorter.empty() && longer.ends_with(shorter) &&
-         longer[longer.size() - shorter.size() - 1] == '/';
 }
 }  // namespace
 scan_manager::scan_envelope iceberg_dv_preparation::envelope(
@@ -188,7 +174,7 @@ iceberg_dv_preparation::iceberg_dv_preparation(
           return basename(f->path) < key;
         });
       for (; it != sorted.end() && basename((*it)->path) == name; ++it)
-        if (same_file(dv.referenced_data_file, (*it)->path)) {
+        if (names_data_file(dv.referenced_data_file, (*it)->path, inventory_->exact_data_files)) {
           if (match)
             throw duckdb::NotImplementedException(
               "iceberg table '{}': delete file entry '{}' matches more than one scanned data file, "

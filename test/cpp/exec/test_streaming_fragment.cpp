@@ -19,7 +19,14 @@
 #include "exec/streaming_fragment.hpp"
 #include "helper/logical_type.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_operator_type.hpp"
+#include "op/sirius_physical_streaming_source.hpp"
+#include "pipeline/gpu_pipeline_executor.hpp"
+#include "pipeline/task_scheduler.hpp"
+#include "planner/gpu_admission.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_config.hpp"
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
 
@@ -47,6 +54,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -357,8 +365,8 @@ TEST_CASE_METHOD(fragment_fixture,
     REQUIRE(sirius_ctx != nullptr);
     query_window window(*sirius_ctx, *con->context, "frag_control");
     // execute() routes through task_creator::prepare_for_query, which requires
-    // set_client_context to have already run for the engine's exact query id — that only
-    // happens for the window's own id (begin_execution_window calls it), so the engine must be
+    // register_query to have already run for the engine's exact query id — that only
+    // happens for the window's own id during AdmittedQuery::open, so the engine must be
     // built on window.query_id() rather than with_initialized_engine's default synthesized one.
     sirius::test::with_initialized_engine(
       *con,
@@ -372,7 +380,7 @@ TEST_CASE_METHOD(fragment_fixture,
         rows = result->RowCount();
       },
       window.query_id());
-    window.finish();
+    std::move(window).finish();
     return rows;
   };
 
@@ -388,6 +396,27 @@ TEST_CASE_METHOD(fragment_fixture,
   {
     REQUIRE(row_count_of("SELECT n_nationkey FROM nation WHERE n_regionkey = 1") == 5);
   }
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-CONTROL: execute installs the query's spill order",
+                 "[integration][streaming_fragment_control]")
+{
+  auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(sirius_ctx != nullptr);
+  auto& registry = sirius_ctx->get_data_repository_registry();
+  query_window window(*sirius_ctx, *con->context, "frag_spill_order");
+  sirius::test::with_initialized_engine(
+    *con,
+    "SELECT n_regionkey, count(*) FROM nation GROUP BY n_regionkey",
+    [&](sirius::sirius_engine& engine) {
+      // The order reads the scheduler priorities, which prepare_for_query sets during execute.
+      CHECK(registry.get_spill_order(window.query_id()) == nullptr);
+      engine.execute();
+      CHECK(registry.get_spill_order(window.query_id()) != nullptr);
+    },
+    window.query_id());
+  std::move(window).finish();
 }
 
 // ============================================================================
@@ -1461,7 +1490,7 @@ TEST_CASE_METHOD(fragment_fixture,
   // Engine destruction and the execution window can both retire the same query.
   REQUIRE_NOTHROW(runtime->retire_query_work(query_id, retirement::cancelled));
   CHECK_FALSE(retained.expired());
-  window.finish();
+  std::move(window).finish();
   CHECK(retained.expired());
   CHECK(runtime->get_data_repository_manager(query_id) == nullptr);
   REQUIRE_NOTHROW(runtime->retire_query_work(query_id, retirement::cancelled));
@@ -1657,5 +1686,283 @@ TEST_CASE_METHOD(fragment_fixture,
       con->Rollback();
       throw;
     }
+  }
+}
+
+// ============================================================================
+// FRAG-17: GPU admission sizes a fragment from its streams as well as its scans
+// ============================================================================
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-17: admission sizes a large stream joined to a small scanned table",
+                 "[integration][streaming_fragment][gpu_admission]")
+{
+  using sirius::op::SiriusPhysicalOperatorType;
+  auto const types = sirius::from_duckdb_vec(
+    duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER, duckdb::LogicalType::BIGINT});
+  auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(sirius_ctx);
+  // The stream is 12 bytes a row; `nation` has 25 rows.
+  auto params                    = sirius_ctx->get_config().get_operator_params();
+  params.admission_bytes_per_gpu = 4ULL << 20;
+  const std::vector<int> candidates{0, 1, 2, 3};
+  auto plan_sql = sirius::test::sql_plan_source(
+    "SELECT s.v, n.n_regionkey FROM sirius_stream_source(0) s JOIN nation n "
+    "ON s.k = n.n_nationkey");
+
+  // Mirrors streaming_fragment::build(): declare the stream, bind, lower.
+  auto plan_with = [&](std::optional<std::uint64_t> declared_rows,
+                       duckdb::vector<sirius::logical_type> const& stream_types) {
+    catalog->declare(0,
+                     stream_input_binding{{"k", "v"},
+                                          stream_types,
+                                          std::make_shared<cucascade::shared_data_repository>(),
+                                          {0},
+                                          nullptr,
+                                          declared_rows});
+    auto bound = plan_sql(*con->context);
+    sirius::planner::sirius_physical_plan_generator generator(*con->context);
+    generator.contract_provenance.host_export_available = false;
+    auto plan = generator.create_plan(std::move(bound.plan));
+    catalog->erase(0);
+    return plan;
+  };
+  // Requires exactly one stream and one scan, so neither input is counted twice.
+  auto stream_of = [](sirius::op::sirius_physical_operator& plan) {
+    std::vector<const sirius::op::sirius_physical_operator*> inputs;
+    sirius::planner::collect_admission_inputs(plan, inputs);
+    REQUIRE(inputs.size() == 2);
+    auto const is_stream = [](auto const* input) {
+      return input->type == SiriusPhysicalOperatorType::STREAMING_SOURCE;
+    };
+    REQUIRE(std::ranges::count_if(inputs, is_stream) == 1);
+    REQUIRE(std::ranges::count_if(inputs, [](auto const* input) {
+              return input->type == SiriusPhysicalOperatorType::GPU_SCAN;
+            }) == 1);
+    auto const* found = *std::ranges::find_if(inputs, is_stream);
+    return const_cast<sirius::op::sirius_physical_streaming_source*>(  // NOLINT
+      &found->Cast<sirius::op::sirius_physical_streaming_source>());
+  };
+
+  con->BeginTransaction();
+  try {
+    // An open stream: no sender has closed it, so its declared count is all admission has. No
+    // fragment is admitted in this state (run() needs closed inputs); this is the fallback.
+    {
+      // 11.4 MiB of stream at 4 MiB per GPU; the scan is under a kilobyte.
+      auto plan    = plan_with(1'000'000, types);
+      auto* stream = stream_of(*plan);
+      CHECK(stream->declared_rows() == std::optional<std::uint64_t>{1'000'000});
+      CHECK_FALSE(stream->closed_input_bytes().has_value());
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) ==
+            std::vector<int>{0, 1, 2});
+      auto off                    = params;
+      off.admission_bytes_per_gpu = 0;
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, off) == candidates);
+    }
+    {
+      auto plan = plan_with(1'000, types);
+      CHECK(stream_of(*plan)->declared_rows() == std::optional<std::uint64_t>{1'000});
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0});
+    }
+    {
+      // An undeclared stream plans as one row, which must not size the query from the scan.
+      auto plan    = plan_with(std::nullopt, types);
+      auto* stream = stream_of(*plan);
+      CHECK_FALSE(stream->declared_rows().has_value());
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == candidates);
+      // Closed with nothing in it, the stream is empty, not unknown: the scan sizes the query.
+      stream->close_input(0);
+      CHECK(stream->closed_input_bytes() == std::optional<std::uint64_t>{0});
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0});
+    }
+
+    // A closed stream, which is what a fragment is admitted with: sized from the batches it
+    // holds, whatever was declared. The batches are real ones, the `customer` rows a sender
+    // fragment produced, and the stream is declared with that sender's column types.
+    fragment_spec sender_spec;
+    sender_spec.plan_source =
+      sirius::test::sql_plan_source("SELECT c_nationkey, c_custkey FROM customer");
+    sender_spec.outputs = {1};
+    streaming_fragment sender(*con->context, std::move(sender_spec));
+    sender.build();
+    sender.run();
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+    std::uint64_t held = 0;
+    while (auto batch = sender.pull(1)) {
+      held += sirius::get_batch_rows_and_bytes(**batch).bytes;
+      batches.push_back(std::move(*batch));
+    }
+    // Many times the scan's few hundred bytes, so the stream decides the counts below.
+    REQUIRE(held >= 16 * 1024);
+    auto fill = [&](sirius::op::sirius_physical_streaming_source& stream) {
+      for (auto const& batch : batches) {
+        REQUIRE(stream.push(batch));
+      }
+    };
+    // Half of `held` per GPU needs three GPUs for `held` plus the scan; twice `held` needs one.
+    auto half_per_gpu                      = params;
+    half_per_gpu.admission_bytes_per_gpu   = held / 2;
+    auto double_per_gpu                    = params;
+    double_per_gpu.admission_bytes_per_gpu = 2 * held;
+    {
+      // Undeclared. Open, that leaves the query unsized even with every batch queued, since
+      // more could arrive; closed, the queued bytes are the size.
+      auto plan    = plan_with(std::nullopt, sender.sink_types());
+      auto* stream = stream_of(*plan);
+      fill(*stream);
+      CHECK_FALSE(stream->closed_input_bytes().has_value());
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, half_per_gpu) == candidates);
+      stream->close_input(0);
+      CHECK(stream->closed_input_bytes() == std::optional<std::uint64_t>{held});
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, half_per_gpu) ==
+            std::vector<int>{0, 1, 2});
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, double_per_gpu) ==
+            std::vector<int>{0});
+    }
+    {
+      // Declared as one row, as a caller steering the join's build side might: open, that
+      // admits one GPU; closed, the real size admits three.
+      auto plan    = plan_with(1, sender.sink_types());
+      auto* stream = stream_of(*plan);
+      fill(*stream);
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, half_per_gpu) ==
+            std::vector<int>{0});
+      stream->close_input(0);
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, half_per_gpu) ==
+            std::vector<int>{0, 1, 2});
+    }
+    {
+      // Declared far too high: open, every GPU; closed, the one the real size needs.
+      auto plan    = plan_with(std::uint64_t{1} << 40, sender.sink_types());
+      auto* stream = stream_of(*plan);
+      fill(*stream);
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, double_per_gpu) == candidates);
+      stream->close_input(0);
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, double_per_gpu) ==
+            std::vector<int>{0});
+    }
+    con->Rollback();
+  } catch (...) {
+    catalog->erase(0);
+    con->Rollback();
+    throw;
+  }
+}
+
+// ============================================================================
+// FRAG-18: a fragment admitted to fewer GPUs than hold its input reads all of it
+// ============================================================================
+
+TEST_CASE("FRAG-18: a stream-only fragment cut to one GPU reads batches held on two",
+          "[integration][streaming_fragment][gpu_admission][multi_gpu]")
+{
+  if (!sirius::test::has_gpus(2)) { return; }
+  // The `[integration][multi_gpu]` tags make the `shared_env_listener` in `unittest.cpp` activate
+  // this environment; resuming it again here would replace its live SiriusContext.
+  auto* env = sirius::test::acquire_integration_env_for(2);
+  REQUIRE(env != nullptr);
+  REQUIRE(env->is_active());
+  auto con    = std::make_unique<duckdb::Connection>(env->make_connection());
+  auto run_ok = [&](std::string const& sql) {
+    auto result = con->Query(sql);
+    REQUIRE(result);
+    if (result->HasError()) { UNSCOPED_INFO("query error: " << result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+    return result;
+  };
+  auto const db_path = integration_db_path();
+  REQUIRE(fs::exists(db_path));
+  run_ok("ATTACH IF NOT EXISTS '" + db_path.string() + "' AS tpch (READ_ONLY);");
+  run_ok("USE tpch;");
+
+  std::string expected_count;
+  std::string expected_sum_k;
+  std::string expected_sum_v;
+  {
+    sirius::test::scoped_sirius_setting cpu_execution{*con, "gpu_execution", false};
+    auto cpu = run_ok("SELECT count(*), sum(l_orderkey), sum(l_partkey) FROM lineitem");
+    REQUIRE(cpu->RowCount() == 1);
+    expected_count = cpu->Collection().GetValue(0, 0).ToString();
+    expected_sum_k = cpu->Collection().GetValue(1, 0).ToString();
+    expected_sum_v = cpu->Collection().GetValue(2, 0).ToString();
+  }
+
+  auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(sirius_ctx);
+  auto tasks_per_gpu = [&] {
+    std::map<int, std::size_t> executed;
+    sirius_ctx->get_task_scheduler().visit_executors(
+      [&](int device_id, sirius::pipeline::gpu_pipeline_executor const& executor) {
+        executed[device_id] = executor.get_metrics().tasks_executed;
+      });
+    return executed;
+  };
+
+  // 1 MiB scan batches cut `lineitem` into several, which the sender's two GPUs share.
+  sirius::test::scoped_sirius_setting scan_batch{
+    *con, "scan_task_batch_size", std::uint64_t{1} << 20};
+  // Set once the sender has run: it must keep both GPUs.
+  std::optional<sirius::test::scoped_sirius_setting> admission;
+
+  con->BeginTransaction();
+  try {
+    fragment_spec sender_spec;
+    sender_spec.plan_source =
+      sirius::test::sql_plan_source("SELECT l_orderkey, l_partkey FROM lineitem");
+    sender_spec.outputs = {0};
+    streaming_fragment sender(*con->context, std::move(sender_spec));
+    sender.build();
+    auto const before_sender = tasks_per_gpu();
+    sender.run();
+    auto const after_sender = tasks_per_gpu();
+    // The case under test needs the sender's output on both GPUs: each must have run some of
+    // its scan tasks, whose batches stay on the GPU that decoded them.
+    REQUIRE(after_sender.size() == 2);
+    for (auto const& [device, executed] : after_sender) {
+      INFO("gpu=" << device << " sender tasks before=" << before_sender.at(device)
+                  << " after=" << executed);
+      REQUIRE(executed > before_sender.at(device));
+    }
+
+    // No row count is declared: admission sizes the receiver from the batches its closed stream
+    // holds, and at a terabyte per GPU that is one GPU, the first. The query reads both stream
+    // columns, in their declared order: a stream read takes no projection.
+    fragment_spec receiver_spec;
+    receiver_spec.plan_source =
+      sirius::test::sql_plan_source("SELECT count(*), sum(k), sum(v) FROM sirius_stream_source(0)");
+    receiver_spec.inputs[0] = stream_input_spec{{"k", "v"}, sender.sink_types(), {0}};
+    streaming_fragment receiver(*con->context, std::move(receiver_spec));
+    admission.emplace(*con, "admission_bytes_per_gpu", std::uint64_t{1} << 40);
+    receiver.build();
+    REQUIRE(receiver.relay_from(sender, 0, 0, 0) >= 2);
+
+    auto const before = tasks_per_gpu();
+    receiver.run();
+    auto const after        = tasks_per_gpu();
+    auto const admitted_gpu = after.begin()->first;
+    for (auto const& [device, executed] : after) {
+      INFO("gpu=" << device << " receiver tasks before=" << before.at(device)
+                  << " after=" << executed);
+      if (device == admitted_gpu) {
+        CHECK(executed > before.at(device));
+      } else {
+        // The GPU admission left out ran nothing, though it holds part of the input.
+        CHECK(executed == before.at(device));
+      }
+    }
+
+    auto result = receiver.take_result();
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->RowCount() == 1);
+    CHECK(result->Collection().GetValue(0, 0).ToString() == expected_count);
+    CHECK(result->Collection().GetValue(1, 0).ToString() == expected_sum_k);
+    CHECK(result->Collection().GetValue(2, 0).ToString() == expected_sum_v);
+
+    con->Rollback();
+  } catch (...) {
+    con->Rollback();
+    throw;
   }
 }

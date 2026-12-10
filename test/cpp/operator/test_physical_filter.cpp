@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "filter_set_test_utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "operator_test_utils.hpp"
@@ -21,6 +22,7 @@
 
 #include <catch.hpp>
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <expression/ast/from_duckdb.hpp>
@@ -113,4 +115,50 @@ TEMPLATE_TEST_CASE("sirius_physical_filter executes on data_batch for multiple n
 
   REQUIRE(host_filter == expected_filter);
   REQUIRE(host_vals == expected_data);
+}
+
+TEST_CASE(
+  "sirius_physical_filter evaluates the filters the planner split off a scan as a Filter "
+  "Set",
+  "[physical_filter][nvrtc_jit][sql_errors][filter_set]")
+{
+  auto memory_manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space         = memory_manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+
+  // The cast overflows on row 1, which `#1 < 2` excludes.
+  std::vector<int64_t> cast_values{100, beyond_integer, 7};
+  std::vector<int32_t> small_values{1, 5, 1};
+  auto input_batch = make_two_column_batch<int64_t, int32_t>(
+    *space, cast_values, small_values, cudf::type_id::INT32, std::nullopt);
+
+  auto predicate =
+    duckdb::make_uniq<duckdb::BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+  predicate->GetChildrenMutable().push_back(narrowing_cast_is_100(0));
+  predicate->GetChildrenMutable().push_back(is_below_2(1));
+  duckdb::vector<duckdb::LogicalType> types{duckdb::LogicalType::BIGINT,
+                                            duckdb::LogicalType::INTEGER};
+  sirius_physical_filter filter(
+    sirius::from_duckdb_vec(types), sirius::ast::from_duckdb(*predicate), cast_values.size());
+  filter.set_pipeline(make_nvrtc_jit_pipeline());
+  std::vector<std::shared_ptr<cucascade::data_batch>> inputs{input_batch};
+
+  SECTION("split off a scan, the row another filter excludes raises nothing")
+  {
+    filter.is_filter_set = true;
+    auto outputs = filter.execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
+    auto const& batches =
+      dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches();
+    REQUIRE(batches.size() == 1);
+    auto out_view = sirius::get_cudf_table_view(*batches[0]);
+    CHECK(copy_column_to_host<int64_t>(out_view.column(0)) == std::vector<int64_t>{100});
+    CHECK(copy_column_to_host<int32_t>(out_view.column(1)) == std::vector<int32_t>{1});
+  }
+
+  SECTION("of a DuckDB FILTER operator, the cast runs first and raises")
+  {
+    CHECK_THROWS_WITH(
+      filter.execute(pipelineable_operator_data(inputs), cudf::get_default_stream()),
+      Catch::Matchers::ContainsSubstring(narrowing_cast_site));
+  }
 }

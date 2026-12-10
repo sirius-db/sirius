@@ -87,8 +87,7 @@ namespace sirius::op::detail {
  * @brief The values of the request that picks each group's carried row, and its identity
  *
  * Keep this value alive until the groupby has consumed the request's borrowed values and
- * `gather_carried_columns` has read `permutation`. Sorting request values preserves the values
- * stored in the column.
+ * `gather_carried_columns` has read `permutation`.
  */
 struct carried_row_selector {
   std::unique_ptr<cudf::column> values;       ///< Row positions, or each row's rank under the order
@@ -102,8 +101,7 @@ struct carried_row_selector {
  * The request is a MIN. Without an order its values are the row positions of @p carried, so its
  * result is the lowest input row of each group. With @p order its values are each row's rank in
  * `cudf::sorted_order` of the order's keys, so its result is the sorted position of each group's
- * first row in that order. Either result survives the caller sorting every request's values
- * together with the keys before the groupby. Subsequent requests do not change its identity.
+ * first row in that order. Subsequent requests do not change its identity.
  *
  * @param requests The groupby's requests
  * @param carried The carried columns, in the row order of the groupby input

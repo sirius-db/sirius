@@ -111,21 +111,34 @@ enum class publication_path : std::uint8_t { ordinary, accumulated };
   return "invalid";
 }
 
+/// The run-time gate that skips a bound key, if any.
+enum class key_gate : std::uint8_t { none, coverage, unreduced_build };
+
+[[nodiscard]] constexpr char const* to_string(key_gate gate) noexcept
+{
+  switch (gate) {
+    case key_gate::none: return "none";
+    case key_gate::coverage: return "coverage";
+    case key_gate::unreduced_build: return "unreduced-build";
+  }
+  return "invalid";
+}
+
 /**
  * @brief Counts a bound @p key of a build with @p build_rows rows in `keys_considered`,
  * `keys_with_known_domain` and `keys_build_exceeded_domain`.
  *
- * @param publishable False when the path has already rejected the key, so the gate never skips
- * it
- * @return Whether the domain coverage gate skips the key; the caller counts the skip where its own
- * checks order it
+ * @param publishable False when the path has already rejected the key, so no gate skips it
+ * @return The gate that skips the key: the domain coverage gate, or the unreduced-build gate of a
+ * join wired on filter-target evidence alone. The caller counts the skip with `count_gated_key`
+ * where its own checks order it.
  */
-bool consider_bound_key(dynamic_filter_stats_snapshot& counts,
-                        dynamic_filter_publish_plan const& plan,
-                        dynamic_filter_publish_plan::admitted_key const& key,
-                        std::size_t build_rows,
-                        publication_path path,
-                        bool publishable) noexcept
+key_gate consider_bound_key(dynamic_filter_stats_snapshot& counts,
+                            dynamic_filter_publish_plan const& plan,
+                            dynamic_filter_publish_plan::admitted_key const& key,
+                            std::size_t build_rows,
+                            publication_path path,
+                            bool publishable) noexcept
 {
   ++counts.keys_considered;
   auto const& domain = key.build_key_domain;
@@ -134,12 +147,18 @@ bool consider_bound_key(dynamic_filter_stats_snapshot& counts,
     if (build_rows > domain.cardinality) { ++counts.keys_build_exceeded_domain; }
   }
   bool const eligible = publishable && key.domain_gate_eligible();
-  bool const gated    = domain_coverage_gate_fires(
-    build_rows, domain.cardinality, eligible, plan.domain_coverage_threshold());
+  auto gate           = key_gate::none;
+  if (domain_coverage_gate_fires(
+        build_rows, domain.cardinality, eligible, plan.domain_coverage_threshold())) {
+    gate = key_gate::coverage;
+  } else if (publishable &&
+             unreduced_build_gate_fires(build_rows, key.expected_reduced_scan_rows)) {
+    gate = key_gate::unreduced_build;
+  }
   log::log_noexcept([&] {
     SIRIUS_LOG_DEBUG(
       "[dynamic_filter_domain] path={} condition={} rows={} domain={} provenance={} eligible={} "
-      "threshold={} decision={}",
+      "threshold={} expected_scan_rows={} gate={} decision={}",
       to_string(path),
       key.planner_condition_index,
       build_rows,
@@ -147,9 +166,21 @@ bool consider_bound_key(dynamic_filter_stats_snapshot& counts,
       to_string(domain.source),
       static_cast<int>(eligible),
       plan.domain_coverage_threshold(),
-      gated ? "skip" : "keep");
+      key.expected_reduced_scan_rows,
+      to_string(gate),
+      gate == key_gate::none ? "keep" : "skip");
   });
-  return gated;
+  return gate;
+}
+
+/// Counts a key that @p gate skipped under that gate's counter.
+void count_gated_key(dynamic_filter_stats_snapshot& counts, key_gate gate) noexcept
+{
+  switch (gate) {
+    case key_gate::none: break;
+    case key_gate::coverage: ++counts.keys_skipped_domain_gate; break;
+    case key_gate::unreduced_build: ++counts.keys_skipped_unreduced_build; break;
+  }
 }
 
 /// The share of the key's value domain that @p build_rows build keys cover, a static estimate of
@@ -245,9 +276,9 @@ fanout_counts fan_out(dynamic_filter_publish_plan const& plan,
   return counts;
 }
 
-void merge_across_ranks(cross_rank_filter_merge& merge,
-                        std::vector<key_filters>& per_key,
-                        ::cuda::stream_ref stream);
+void merge_across_workers(cross_worker_filter_merge& merge,
+                          std::vector<key_filters>& per_key,
+                          ::cuda::stream_ref stream);
 void merge_without_filters(dynamic_filter_publish_plan const& plan) noexcept;
 
 }  // namespace
@@ -392,10 +423,10 @@ struct dynamic_filter_publication_session::state {
         settled = accumulation_result;
         record(outcome);
         complete(*settled, true);
-        leave_merge = plan.cross_rank_merge() != nullptr && !std::exchange(merge_started, true);
+        leave_merge = plan.cross_worker_merge() != nullptr && !std::exchange(merge_started, true);
       }
     }
-    // The other ranks wait on this rank's share of each key's merge, which it ended without.
+    // The other workers wait on this worker's share of each key's merge, which it ended without.
     if (leave_merge) { merge_without_filters(plan); }
     if (settled) {
       sirius::log::log_noexcept([&] {
@@ -474,12 +505,12 @@ struct dynamic_filter_publication_session::state {
           filter->set_estimated_selectivity(*estimated_selectivity[index]);
         }
       }
-      if (auto* merge = plan.cross_rank_merge()) {
+      if (auto* merge = plan.cross_worker_merge()) {
         {
           std::scoped_lock lock(mutex);
           merge_started = true;
         }
-        merge_across_ranks(*merge, per_key, stream);
+        merge_across_workers(*merge, per_key, stream);
       }
       std::optional<std::chrono::steady_clock::duration> latency;
       auto const counts = fan_out(plan, producers, per_key, [&] {
@@ -556,7 +587,7 @@ struct dynamic_filter_publication_session::state {
   // owed and has not run.
   std::optional<std::uint64_t> pending_publication;
   phase current = phase::OPEN;
-  /// Distributed: this rank has started its part in every key's merge, with filters or without.
+  /// Distributed: this worker has started its part in every key's merge, with filters or without.
   bool merge_started  = false;
   bool sealed         = false;
   bool input_closed   = false;
@@ -636,16 +667,16 @@ void dynamic_filter_publication_session::restrict_replicas_to(
   if (!operation.plan.enabled()) { operation.complete(completion::SKIPPED); }
 }
 
-void dynamic_filter_publication_session::set_cross_rank_merge(
-  std::shared_ptr<cross_rank_filter_merge> merge, dynamic_filter_publication_policy policy)
+void dynamic_filter_publication_session::set_cross_worker_merge(
+  std::shared_ptr<cross_worker_filter_merge> merge, dynamic_filter_publication_policy policy)
 {
   std::scoped_lock lock(_state->mutex);
   if (_state->sealed) {
     throw std::logic_error(
-      "[dynamic_filter_publication_session::set_cross_rank_merge] the plan cannot change during "
+      "[dynamic_filter_publication_session::set_cross_worker_merge] the plan cannot change during "
       "execution");
   }
-  _state->plan.set_cross_rank_merge(std::move(merge), policy);
+  _state->plan.set_cross_worker_merge(std::move(merge), policy);
 }
 
 void dynamic_filter_publication_session::seal_plan() noexcept
@@ -700,12 +731,12 @@ bool dynamic_filter_publication_session::try_begin_accumulation(
                (domain && membership_probe_compatible(*domain, probe));
       };
       bool const has_readable_binding = std::ranges::any_of(bindings, readable);
-      bool const gated                = consider_bound_key(selection,
-                                            plan,
-                                            key,
-                                            rows,
-                                            publication_path::accumulated,
-                                            type_matches && supported && has_readable_binding);
+      auto const gate                 = consider_bound_key(selection,
+                                           plan,
+                                           key,
+                                           rows,
+                                           publication_path::accumulated,
+                                           type_matches && supported && has_readable_binding);
       if (!type_matches) {
         ++selection.keys_skipped_type_mismatch;
         continue;
@@ -718,8 +749,8 @@ bool dynamic_filter_publication_session::try_begin_accumulation(
         selection.bindings_skipped_incompatible_probe += bindings.size();
         continue;
       }
-      if (gated) {
-        ++selection.keys_skipped_domain_gate;
+      if (gate != key_gate::none) {
+        count_gated_key(selection, gate);
         continue;
       }
       if (rows == 0) { continue; }
@@ -1064,9 +1095,9 @@ namespace {
 /**
  * @brief Hands every admitted key's membership filter to @p merge and takes back the merged ones.
  */
-void merge_across_ranks(cross_rank_filter_merge& merge,
-                        std::vector<key_filters>& per_key,
-                        ::cuda::stream_ref stream)
+void merge_across_workers(cross_worker_filter_merge& merge,
+                          std::vector<key_filters>& per_key,
+                          ::cuda::stream_ref stream)
 {
   std::vector<std::shared_ptr<sirius_dynamic_filter>> membership;
   membership.reserve(per_key.size());
@@ -1079,15 +1110,15 @@ void merge_across_ranks(cross_rank_filter_merge& merge,
   }
 }
 
-/// Distributed: this rank's share of every key's merge when it publishes nothing, so the other
-/// ranks drop each key's filter at once instead of at the merge timeout.
+/// Distributed: this worker's share of every key's merge when it publishes nothing, so the other
+/// workers drop each key's filter at once instead of at the merge timeout.
 ///
-/// Without waiting for the other ranks, since this rank keeps nothing from the merge: the caller
-/// finalizes a pipeline, and may be the exchange's engine thread delivering an end of stream, which
-/// a waiting merge would itself need to move its messages.
+/// Without waiting for the other workers, since this worker keeps nothing from the merge: the
+/// caller finalizes a pipeline, and may be the exchange's engine thread delivering an end of
+/// stream, which a waiting merge would itself need to move its messages.
 void merge_without_filters(dynamic_filter_publish_plan const& plan) noexcept
 {
-  if (auto* merge = plan.cross_rank_merge()) { merge->leave(); }
+  if (auto* merge = plan.cross_worker_merge()) { merge->leave(); }
 }
 
 }  // namespace
@@ -1109,7 +1140,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   }
   dynamic_filter_publication_outcome outcome;
 
-  // With publish_when_empty_or_drained neither shortcut applies: a cross-rank merge waits on this
+  // With publish_when_empty_or_drained neither shortcut applies: a cross-worker merge waits on this
   // process's part, so an empty build contributes an empty Bloom and still publishes the others'.
   auto const& policy = plan.policy();
   if (build_view.num_rows() == 0 && !policy.publish_when_empty_or_drained) {
@@ -1154,11 +1185,27 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   auto const l2_bytes      = device_l2_cache_bytes(plan.replica_spaces());
   auto const bloom_keys    = policy.fixed_bloom_keys;
 
+  // A key range is worth its reduction only where a consumer asked for one: a scan of Parquet
+  // files, which knows the bounds of a block of values before it reads the block. A cross-worker
+  // merge adds the other workers' keys to the filter, which this worker's bounds would not cover.
+  std::vector<bool> key_range_wanted(admitted_keys.size(), false);
+  if (policy.emit_key_ranges && plan.cross_worker_merge() == nullptr) {
+    for (auto const& target : probe_targets) {
+      if (!target_accepts_filters(target) || !target.filter_set->key_ranges_requested()) {
+        continue;
+      }
+      for (auto const& binding : target.key_bindings) {
+        key_range_wanted[binding.admitted_key_index] =
+          !admitted_keys[binding.admitted_key_index].preserve_nulls;
+      }
+    }
+  }
+
   std::vector<key_filters> per_key(admitted_keys.size());
   // Build columns restored from a narrowed carrier; filters copy from them asynchronously on
   // `stream`, so they must outlive the synchronize below.
   std::vector<std::unique_ptr<cudf::column>> restored_build_columns;
-  // Distributed: a failure before the merge must still take this rank's part in it.
+  // Distributed: a failure before the merge must still take this worker's part in it.
   bool merge_started = false;
 
   try {
@@ -1167,13 +1214,14 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
       if (probe_types[admitted_key_index].empty()) { continue; }
       auto const& admitted_key = admitted_keys[admitted_key_index];
       auto& filters            = per_key[admitted_key_index];
-      if (consider_bound_key(outcome,
-                             plan,
-                             admitted_key,
-                             build_rows,
-                             publication_path::ordinary,
-                             /*publishable=*/true)) {
-        ++outcome.keys_skipped_domain_gate;
+      if (auto const gate = consider_bound_key(outcome,
+                                               plan,
+                                               admitted_key,
+                                               build_rows,
+                                               publication_path::ordinary,
+                                               /*publishable=*/true);
+          gate != key_gate::none) {
+        count_gated_key(outcome, gate);
         continue;
       }
 
@@ -1238,6 +1286,9 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
       // carrier the build arrived at and then restored to the recorded type: two scalars, not the
       // whole column, so a narrowed build publishes the same zone map a native one does.
       filters.zone_map_type = admitted_key.storage_type;
+      // The key range, when a consumer asked for one. A zone map of the same key has the bounds
+      // already, so the range is read from them and the column is not reduced again.
+      std::optional<dynamic_filter_key_range> key_range;
       if (plan.emit_zone_map_filters() &&
           sirius::op::sirius_dynamic_zone_map_filter::supports(admitted_key.storage_type)) {
         nvtx_scoped_range vr{"dynfilter::build_zone_map"};
@@ -1252,6 +1303,9 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
                                   stream,
                                   allocator_ref);
         if (min_s && max_s && min_s->is_valid(stream) && max_s->is_valid(stream)) {
+          if (key_range_wanted[admitted_key_index]) {
+            key_range = membership_key_range_of(*min_s, *max_s, stream);
+          }
           if (col.type() != admitted_key.storage_type) {
             min_s = restore_scalar(*min_s, admitted_key.storage_type, stream, allocator_ref);
             max_s = restore_scalar(*max_s, admitted_key.storage_type, stream, allocator_ref);
@@ -1328,6 +1382,29 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
         if (auto const selectivity = estimated_selectivity_of(admitted_key, valid_rows)) {
           filters.membership->set_estimated_selectivity(*selectivity);
         }
+        // `col` is the complete build, so its bounds cover every key the filter holds. The range is
+        // an extra: running out of device memory for it must not cost the join the filter above.
+        // (Bounds that gave no range above belong to a key type without one, which this call
+        // answers before touching the column.)
+        if (key_range_wanted[admitted_key_index] && !key_range.has_value()) {
+          nvtx_scoped_range vr{"dynfilter::key_range"};
+          try {
+            key_range = membership_key_range_of(col, stream, allocator_ref);
+          } catch (rmm::out_of_memory const& error) {
+            SIRIUS_LOG_DEBUG(
+              "[publish_dynamic_filters] dynamic filter key {}: no key range, device memory "
+              "exhausted: {}",
+              admitted_key_index,
+              error.what());
+          }
+        }
+        if (key_range.has_value()) {
+          filters.membership->set_key_range(*key_range);
+          SIRIUS_LOG_DEBUG("[publish_dynamic_filters] dynamic filter key {}: key range [{}, {}]",
+                           admitted_key_index,
+                           key_range->min,
+                           key_range->max);
+        }
       }
       if (filters.zone_map) { ++outcome.zone_map_filters_built; }
       SIRIUS_LOG_DEBUG(
@@ -1344,9 +1421,9 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
         choice);
     }
 
-    if (auto* merge = plan.cross_rank_merge()) {
+    if (auto* merge = plan.cross_worker_merge()) {
       merge_started = true;
-      merge_across_ranks(*merge, per_key, stream);
+      merge_across_workers(*merge, per_key, stream);
     }
 
     // Finish construction and replication before publishing to independent consumer streams.
@@ -1412,7 +1489,7 @@ void dynamic_filter_publication_session::finish_input() noexcept
     operation.seal();
     operation.input_closed = true;
     if (operation.current == state::phase::OPEN) {
-      merge = operation.plan.enabled() && operation.plan.cross_rank_merge() != nullptr;
+      merge = operation.plan.enabled() && operation.plan.cross_worker_merge() != nullptr;
       if (merge) {
         operation.current = state::phase::PUBLISHING;
       } else {
@@ -1425,8 +1502,8 @@ void dynamic_filter_publication_session::finish_input() noexcept
     operation.abandon_pending_publication();
   }
   if (merge) {
-    // Every other rank waits on this rank's share of each key's merge. This rank never saw a whole
-    // build, so it may hold keys: it sends no filter, never an empty one.
+    // Every other worker waits on this worker's share of each key's merge. This worker never saw a
+    // whole build, so it may hold keys: it sends no filter, never an empty one.
     merge_without_filters(operation.plan);
     std::scoped_lock lock(operation.mutex);
     operation.complete(completion::SKIPPED);
