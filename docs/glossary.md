@@ -46,6 +46,8 @@ This document contains definitions of key terms and concepts used throughout the
 
 **Island** - A set of GPUs whose memory pools all grant each other direct access, so that data can be copied from any GPU of the set to any other without passing through host memory. Direct pool access between GPUs in different Islands is not guaranteed. A machine whose GPUs all reach each other is one Island; a GPU that reaches no other is an Island by itself. Computed by `sirius::memory::peer_islands`.
 
+**Island Chunk Owner** - For a given chunk of an accumulated dynamic filter, the member GPU of an Island (`members[chunk_seq % M]` in the order assigned by `sirius::op::detail::union_plan`) that reduces the Island's contributions for that chunk, exchanges that chunk with pinned host memory when multiple Islands participate, and fans the completed chunk out to the Island's other members.
+
 ## J
 
 ## K
