@@ -64,10 +64,15 @@ enum class AggregateFunction : sirius_aggregate_function {
 /// auto phase = sirius::AggregatePhase::single;
 /// @endcode
 enum class AggregatePhase : sirius_aggregate_phase { single = SIRIUS_AGGREGATE_SINGLE };
-/// One aggregate measure. count_star ignores the column, sum adds an Int64 or Float64 input
-/// column, min and max give the least and the greatest value of one, count counts the values
-/// of one that are not NULL, and avg gives the mean of a Float64 one. A count_star and a count
-/// are Int64, a sum, a min and a max have their column's type, and an avg is Float64.
+/// One aggregate measure. count_star counts rows, ignores the column and is Int64. Every other
+/// function reads the input column:
+/// - count counts the values that are not NULL, of a column of any type, and is Int64.
+/// - min and max give the least and the greatest value of a column of any type, where false is
+///   less than true, and have the column's type. What they give over a Float64 column that holds
+///   NaN is not specified yet.
+/// - sum adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an
+///   Int64 column is Int64, and the sum of a Float64 column is Float64.
+/// - avg gives the mean of an Int32, Int64 or Float64 column and is Float64.
 /// @code{.cpp}
 /// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
 /// @endcode
