@@ -599,7 +599,11 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   and all-gathers at once instead of waiting; the next query runs normally. If opening fails after the window is tied to its distributed query, the opening guard
   aborts that query on its peers and retires it on the local worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
   throws after the query was numbered, or whose statement is found interrupted once its plan is
-  made. A failure before the query is numbered tells no peer.
+  made. A statement that fails while it holds a gateway's number (see
+  [Cancel](distributed-gateway.md#the-coordinator)) fails that query on every worker too, also before
+  the query is numbered here: a peer that follows a plan description waits for no comparison, so
+  it would wait for this worker's rows. Without a gateway's number, a failure before the query
+  is numbered tells no peer.
   A statement that fails after it was planned and before its window is tied to its query is
   not aborted either, and its peers wait out their timeouts: one cancelled
   or refused while it waits for admission, or a prepared statement whose window fails to begin.

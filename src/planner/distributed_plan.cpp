@@ -80,7 +80,9 @@ enum class placement {
 /// A join's Bloom filters are sized for its estimated build rows, within these bounds and
 /// merged_bloom_keys()'s budget: the same size on every worker, since every worker plans the same
 /// estimate and, with like GPUs and settings, the same budget. Where the budgets differ the sizes
-/// do, and the key publishes nothing. A budget under the smallest size merges no filters.
+/// do: workers that plan for themselves then fail the description check, and a worker that
+/// follows a description builds worker 0's size. A budget under the smallest size merges no
+/// filters.
 constexpr std::size_t min_bloom_keys = std::size_t{1} << 16;
 constexpr std::size_t max_bloom_keys = std::size_t{1} << 30;
 /// A hash join whose estimated build has fewer rows publishes no merged Bloom filters.
