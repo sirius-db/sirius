@@ -305,6 +305,18 @@ TEST_CASE("the codec reports a device out of memory as an allocation failure",
   CHECK_NOTHROW(simpatico::throw_if_cu_error(CUDA_SUCCESS, "module load"));
 }
 
+TEST_CASE("a device out of memory does not stay the thread's last error",
+          "[compression][cuda_status_fault]")
+{
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  void* unused      = nullptr;
+  auto const status = cudaMalloc(&unused, std::size_t{1} << 60);
+  REQUIRE(status == cudaErrorMemoryAllocation);
+  REQUIRE(cudaPeekAtLastError() == cudaErrorMemoryAllocation);
+  CHECK_THROWS_AS(simpatico::throw_if_cuda_error(status, "copy"), rmm::out_of_memory);
+  CHECK(cudaPeekAtLastError() == cudaSuccess);
+}
+
 TEST_CASE("a decode stream pool whose start fails starts over on the next use",
           "[compression][cuda_status_fault]")
 {

@@ -21,7 +21,12 @@ inline void throw_if_cuda_error(cudaError_t err, const char* context)
 {
   if (err == cudaSuccess) return;
   auto message = std::string(context) + ": " + cudaGetErrorString(err);
-  if (err == cudaErrorMemoryAllocation) { throw rmm::out_of_memory(message); }
+  if (err == cudaErrorMemoryAllocation) {
+    // The caller retries: a status that a runtime call returned stays the thread's last error
+    // and would fail the next launch check.
+    (void)cudaGetLastError();
+    throw rmm::out_of_memory(message);
+  }
   throw std::runtime_error(message);
 }
 
