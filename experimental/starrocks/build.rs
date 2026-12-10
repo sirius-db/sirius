@@ -25,6 +25,12 @@ const STARROCKS_PROTOS: &[&str] = &[
 
 /// Generates StarRocks protobuf bindings, BRPC metadata bindings, and the BRPC service facade.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The compute node has to start against an engine library that is older than the lake-scan
+    // interface: its gate then refuses declared scans, and it calls none of the functions such
+    // a library lacks. Function symbols are therefore bound when they are first called.
+    if std::env::var_os("CARGO_FEATURE_SIRIUS_ENGINE").is_some() {
+        println!("cargo:rustc-link-arg-bins=-Wl,-z,lazy");
+    }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let brpc_dir = manifest_dir.join("brpc");
     let proto_dir = manifest_dir.join("starrocks/gensrc/proto");
@@ -155,7 +161,8 @@ impl ServiceGenerator for BrpcServiceGenerator {
                     Ok(crate::prpc::Response::with_attachment(
                         reply.message.encode_to_vec(),
                         reply.attachment,
-                    ))
+                    )
+                    .tracked(reply.delivery))
                 }
             }
         });

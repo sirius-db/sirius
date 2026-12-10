@@ -10,22 +10,41 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use starrocks_plan_translator::TranslatedPlan;
 
+use crate::lake_submit::{self, Completion, QueueUsage, Submission, SubmissionObserver};
+
 /// Output of executing one plan fragment: Arrow batches matching the fragment output schema.
 #[derive(Clone, Debug)]
 pub struct FragmentResult {
     /// Result batches in fragment output order. Empty for a fragment with no output columns.
     pub(crate) batches: Vec<RecordBatch>,
+    /// The result's share of the bound on results that wait to be delivered. It is given back
+    /// when the last copy of the result is dropped.
+    #[cfg_attr(not(feature = "sirius-engine"), allow(dead_code))]
+    pub(crate) parked: Option<Arc<lake_submit::Reservation>>,
 }
 
 impl FragmentResult {
     /// Builds a result from its output batches (in fragment output order).
     pub fn new(batches: Vec<RecordBatch>) -> Self {
-        Self { batches }
+        Self {
+            batches,
+            parked: None,
+        }
     }
 
     /// The result batches in fragment output order.
     pub fn batches(&self) -> &[RecordBatch] {
         &self.batches
+    }
+
+    /// A share of the bound of waiting results for `bytes` that are kept after this result is
+    /// dropped: what the result was encoded into. `Ok(None)` for a result of an executor that
+    /// has no such bound; `Err` when the bytes do not fit.
+    pub(crate) fn retain(&self, bytes: usize) -> Result<Option<lake_submit::Reservation>, ()> {
+        match &self.parked {
+            None => Ok(None),
+            Some(share) => share.ledger().reserve_parked(bytes).map(Some).ok_or(()),
+        }
     }
 }
 
@@ -41,8 +60,24 @@ impl FragmentResult {
 /// the `ResultStore` drains, and execution is cancellable from `cancel_plan_fragment`. Large/slow
 /// result queries then stream through `fetch_data` instead of risking dispatch-time timeout/OOM.
 pub trait FragmentExecutor: std::fmt::Debug + Send + Sync {
-    /// Executes `translated` and returns its Arrow result batches.
+    /// Executes `translated`, a plan without declared scans, and returns its Arrow result
+    /// batches.
     fn execute(&self, translated: &TranslatedPlan) -> Result<FragmentResult, String>;
+    /// Runs a plan with declared scans and blocks until it ended.
+    fn submit(&self, submission: Submission) -> Completion;
+
+    /// As [`FragmentExecutor::submit`], and tells `observer` when the submission is admitted
+    /// to the queue and when it is accepted. An executor that does not tell says nothing
+    /// before its completion.
+    fn submit_observed(
+        &self,
+        submission: Submission,
+        _observer: Arc<dyn SubmissionObserver>,
+    ) -> Completion {
+        self.submit(submission)
+    }
+    /// What the executor holds on behalf of submissions now.
+    fn usage(&self) -> QueueUsage;
 }
 
 /// Placeholder executor that fabricates one row so the result path works without a GPU.
@@ -58,9 +93,7 @@ impl FragmentExecutor for StubExecutor {
         // we emit one placeholder string row per output column so the FE→client path is exercised.
         let names = &translated.output_names;
         if names.is_empty() {
-            return Ok(FragmentResult {
-                batches: Vec::new(),
-            });
+            return Ok(FragmentResult::new(Vec::new()));
         }
         let fields: Vec<Field> = names
             .iter()
@@ -72,9 +105,16 @@ impl FragmentExecutor for StubExecutor {
             .collect();
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
             .map_err(|err| format!("failed to build stub result batch: {err}"))?;
-        Ok(FragmentResult {
-            batches: vec![batch],
-        })
+        Ok(FragmentResult::new(vec![batch]))
+    }
+
+    /// The stub has no engine: it accepts no declared scan and holds nothing.
+    fn submit(&self, _submission: Submission) -> Completion {
+        Completion::Refused(lake_submit::lake_disabled())
+    }
+
+    fn usage(&self) -> QueueUsage {
+        QueueUsage::default()
     }
 }
 
@@ -88,6 +128,8 @@ mod tests {
             output_names: names.iter().map(|name| name.to_string()).collect(),
             output_partition_columns: None,
             stream_inputs: Vec::new(),
+            lake_scans: Vec::new(),
+            store_properties: Vec::new(),
         }
     }
 

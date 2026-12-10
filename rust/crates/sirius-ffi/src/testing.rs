@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{Fragment, LakeOutcome};
+use crate::{Fragment, LakeOutcome, SiriusContext};
 
 #[cxx::bridge(namespace = "sirius::ffi::testing")]
 mod hooks {
@@ -13,7 +13,11 @@ mod hooks {
 
         #[namespace = "sirius::ffi"]
         type Fragment = crate::bridge::Fragment;
+        #[namespace = "sirius::ffi"]
+        type Context = crate::bridge::Context;
 
+        fn fail_next_build_commit(context: Pin<&mut Context>);
+        fn clear_build_commit_fault(context: Pin<&mut Context>);
         fn fail_next_run_commit(fragment: Pin<&mut Fragment>);
         fn fail_next_export(fragment: Pin<&mut Fragment>);
         fn fail_next_detail_allocation(fragment: Pin<&mut Fragment>);
@@ -37,6 +41,18 @@ pub fn fail_next_arrow_drain() {
 /// Decodes the three numbers of a status with the decoder the typed calls use.
 pub fn decode_raw_status(cls: u8, reason: u16, phase: u8) -> LakeOutcome {
     crate::lake::decode(cls, reason, phase, String::new())
+}
+
+/// The commit of the next `build` of a fragment of `context` fails.
+pub fn fail_next_build_commit(context: &SiriusContext) {
+    let mut engine = context.engine.lock();
+    hooks::fail_next_build_commit(engine.0.pin_mut());
+}
+
+/// Takes back [`fail_next_build_commit`] when no build has reached its commit since.
+pub fn clear_build_commit_fault(context: &SiriusContext) {
+    let mut engine = context.engine.lock();
+    hooks::clear_build_commit_fault(engine.0.pin_mut());
 }
 
 /// The next `run_typed` of `fragment` executes, and its commit fails.

@@ -7,6 +7,7 @@ use std::{
 use crate::{
     compute_node_service::SiriusComputeNodeService,
     fragment_executor::{FragmentExecutor, StubExecutor},
+    lake_submit::EngineCapability,
     proto::starrocks::p_internal_service_brpc::PInternalServiceRouter,
     prpc,
 };
@@ -42,6 +43,23 @@ impl BrpcServer {
     pub fn with_executor(executor: Arc<dyn FragmentExecutor>) -> Self {
         let service =
             PInternalServiceRouter::new(SiriusComputeNodeService::with_executor(executor));
+        Self {
+            inner: BrpcServiceServer::with_service(service),
+        }
+    }
+
+    /// Builds a BRPC server for an engine: `capability` says what the linked library speaks of
+    /// declared lake scans, and `lake_enabled` is this compute node's switch for them.
+    pub fn with_engine(
+        executor: Arc<dyn FragmentExecutor>,
+        capability: Arc<dyn EngineCapability>,
+        lake_enabled: bool,
+    ) -> Self {
+        let service = PInternalServiceRouter::new(SiriusComputeNodeService::with_engine(
+            executor,
+            capability,
+            lake_enabled,
+        ));
         Self {
             inner: BrpcServiceServer::with_service(service),
         }
@@ -182,6 +200,14 @@ where
                 }
                 Err(err) => Err(err),
             };
+            // A hook that is dropped unsettled — a shutdown, a failed write — was not delivered.
+            let (response, delivery) = match response {
+                Ok(mut response) => {
+                    let delivery = response.delivery.take();
+                    (Ok(response), delivery)
+                }
+                Err(err) => (Err(err), None),
+            };
             let response_frame = prpc::Frame::response_frame(correlation_id, response);
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -189,6 +215,9 @@ where
                     if let Err(err) = result {
                         warn!(error = %err, "failed to write PRPC response; closing connection");
                         return;
+                    }
+                    if let Some(delivery) = delivery {
+                        delivery.settle(true);
                     }
                 }
             }

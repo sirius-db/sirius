@@ -8,9 +8,9 @@ use sirius_starrocks_cn::SiriusEngine;
 #[cfg(not(feature = "sirius-engine"))]
 use sirius_starrocks_cn::StubExecutor;
 use sirius_starrocks_cn::{
-    BackendServer, BrpcServer, ComputeNodeConfig, FeConfig, FragmentExecutor, HeartbeatServer,
-    SharedHeartbeatState, register_node, report_to_frontend_once, start_backend_server,
-    start_heartbeat_server,
+    BackendServer, BrpcServer, ComputeNodeConfig, EngineCapability, FeConfig, FragmentExecutor,
+    HeartbeatServer, SharedHeartbeatState, register_node, report_to_frontend_once,
+    start_backend_server, start_heartbeat_server,
 };
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -58,6 +58,10 @@ struct EngineConfig {
     /// Path to a Sirius YAML config file. When unset, built-in engine defaults are used.
     #[arg(long)]
     sirius_config: Option<PathBuf>,
+    /// Submit plans with declared lake scans to the engine. Off by default; the engine's own
+    /// setting `lake_scan.enabled` has to be on as well.
+    #[arg(long)]
+    lake_scan: bool,
 }
 
 impl Args {
@@ -69,13 +73,21 @@ impl Args {
         // before FE can route work here); otherwise it is a stub. The handle is held for the
         // process lifetime and torn down after the servers stop, below.
         #[cfg(feature = "sirius-engine")]
-        let executor: Arc<dyn FragmentExecutor> = Arc::new(
-            SiriusEngine::start(self.engine.sirius_config.clone()).map_err(|err| anyhow!(err))?,
-        );
+        let (executor, capability) = {
+            let engine = Arc::new(
+                SiriusEngine::start(self.engine.sirius_config.clone())
+                    .map_err(|err| anyhow!(err))?,
+            );
+            let executor: Arc<dyn FragmentExecutor> = engine.clone();
+            let capability: Option<Arc<dyn EngineCapability>> = Some(engine);
+            (executor, capability)
+        };
         #[cfg(not(feature = "sirius-engine"))]
-        let executor: Arc<dyn FragmentExecutor> = {
+        let (executor, capability) = {
             warn_engine_disabled(&self.engine);
-            Arc::new(StubExecutor)
+            let executor: Arc<dyn FragmentExecutor> = Arc::new(StubExecutor);
+            let capability: Option<Arc<dyn EngineCapability>> = None;
+            (executor, capability)
         };
 
         let state = SharedHeartbeatState::new();
@@ -90,7 +102,12 @@ impl Args {
         // BackendService exposes the shallow CN RPC skeleton on the normal thrift port.
         let backend_server = start_backend_server(&self.compute_node)?;
         // BRPC PInternalService dispatches plan fragments on the brpc port.
-        let brpc_runtime = BrpcRuntime::start(&self.compute_node, executor.clone())?;
+        let brpc_runtime = BrpcRuntime::start(
+            &self.compute_node,
+            executor.clone(),
+            capability,
+            self.engine.lake_scan,
+        )?;
         self.registration
             .register_node_with_retries(&self.fe, &self.compute_node)
             .await?;
@@ -266,6 +283,8 @@ impl BrpcRuntime {
     fn start(
         compute_node: &ComputeNodeConfig,
         executor: Arc<dyn FragmentExecutor>,
+        capability: Option<Arc<dyn EngineCapability>>,
+        lake_scan: bool,
     ) -> Result<Self> {
         let listener = BrpcServer::bind(compute_node.bind_host.as_str(), compute_node.brpc_port)?;
         let shutdown = CancellationToken::new();
@@ -275,9 +294,12 @@ impl BrpcRuntime {
                 .enable_io()
                 .build()
                 .map_err(|err| anyhow!("failed to create BRPC service runtime: {err}"))?;
+            let server = match capability {
+                Some(capability) => BrpcServer::with_engine(executor, capability, lake_scan),
+                None => BrpcServer::with_executor(executor),
+            };
             runtime.block_on(
-                BrpcServer::with_executor(executor)
-                    .serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
+                server.serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
             )
         });
 

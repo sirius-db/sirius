@@ -21,7 +21,8 @@ pub use lake::{
     LAKE_KNOWN_REASONS, LakeCallError, LakeClass, LakeColumn, LakeDeleteFile, LakeDeleteKind,
     LakeFile, LakeFileShape, LakeMissing, LakeOutcome, LakePhase, LakeProfile, LakeReason,
     LakeScan, LakeScanShape, LakeType, LakeVersion, LakeVersionKind, LakeVisibility,
-    ObjectStoreSet, lake_abi_version, lake_compiled_reasons, lake_scan_name, lake_scan_shape,
+    ObjectStoreSet, StoreSetError, lake_abi_version, lake_abi_version_if_present,
+    lake_compiled_reasons, lake_scan_name, lake_scan_shape,
 };
 
 /// Test hooks of this wrapper and of the engine library.

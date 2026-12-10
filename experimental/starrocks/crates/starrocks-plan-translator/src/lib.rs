@@ -101,6 +101,7 @@ pub(crate) mod agg_phase;
 pub(crate) mod descriptor_table;
 pub mod error;
 mod expr_translator;
+mod lake;
 mod node_translator;
 mod row_layout;
 mod scan_paths;
@@ -109,6 +110,11 @@ pub(crate) mod type_mapper;
 use descriptor_table::{DescriptorTable, SlotInfo, SlotKey};
 use error::Result;
 pub use error::TranslateError;
+pub use lake::{
+    CnReason, FactorySettings, LakeClassKind, LakeColumnDecl, LakeDeleteDecl, LakeDeleteKindKind,
+    LakeFileDecl, LakeMissingKind, LakeOutcome, LakeProfileKind, LakeRanges, LakeScanDecl,
+    LakeTypeKind, LakeVisibilityKind, ReasonCode, RedactedStore, StoreProperties,
+};
 use scan_paths::ScanFilePaths;
 
 /// Substrait comparison function extension URN used for scalar predicates.
@@ -137,6 +143,11 @@ pub struct TranslatedPlan {
     /// One entry per exchange node lowered to a stream read. The caller declares these on the
     /// engine before handing it the plan: a stream has no file to infer a schema from.
     pub stream_inputs: Vec<StreamInputSchema>,
+    /// The scans the plan reads by a declared name. A plan that has any is handed to the engine
+    /// as a submission, with these declarations, and never as plan bytes alone.
+    pub lake_scans: Vec<LakeScanDecl>,
+    /// The object stores the declared scans may read from.
+    pub store_properties: Vec<StoreProperties>,
 }
 
 /// The input stream bound to one StarRocks exchange node.
@@ -185,6 +196,8 @@ impl fmt::Debug for TranslatedPlan {
             .field("output_names", &self.output_names)
             .field("output_partition_columns", &self.output_partition_columns)
             .field("stream_inputs", &self.stream_inputs)
+            .field("lake_scans", &self.lake_scans)
+            .field("store_properties", &self.store_properties)
             .field("plan", &self.plan)
             .finish()
     }
@@ -367,6 +380,8 @@ impl PlanTranslator {
             output_names,
             output_partition_columns,
             stream_inputs,
+            lake_scans: Vec::new(),
+            store_properties: Vec::new(),
         })
     }
 }

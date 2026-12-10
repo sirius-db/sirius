@@ -2319,6 +2319,11 @@ void fail_next_build_commit(Context& context)
   testing_access::of(context).fail_next_build_commit = true;
 }
 
+void clear_build_commit_fault(Context& context)
+{
+  testing_access::of(context).fail_next_build_commit = false;
+}
+
 void fail_next_run_commit(Fragment& fragment)
 {
   testing_access::of(fragment).fail_run_commit = true;

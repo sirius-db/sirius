@@ -1,17 +1,25 @@
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::fragment_executor::FragmentExecutor;
 #[cfg(test)]
 use crate::fragment_executor::StubExecutor;
+use crate::fragment_executor::{FragmentExecutor, FragmentResult};
+use crate::lake_submit::{
+    self, AttemptId, Completion, EngineCapability, InstanceId, StoreSetHandle, Submission,
+    SubmissionObserver,
+};
 use crate::proto::starrocks::{
     PExecBatchPlanFragmentsRequest, PExecBatchPlanFragmentsResult, PExecPlanFragmentRequest,
     PExecPlanFragmentResult, PFetchDataRequest, PFetchDataResult, PGetFileSchemaRequest,
     PGetFileSchemaResult, PSlotDescriptor, StatusPb, p_internal_service_brpc::PInternalService,
 };
 use crate::result_encoder::{self, ThriftBinary};
-use crate::result_store::{FragmentInstanceId, ResultStore};
-use starrocks_plan_translator::{PlanTranslator, TranslatedPlan};
+use crate::result_store::{Ended, Fetched, FragmentInstanceId, Kept, RESULT_OVERHEAD, ResultStore};
+use starrocks_plan_translator::{
+    LakeClassKind, LakeOutcome, PlanTranslator, ReasonCode, TranslatedPlan,
+};
 use starrocks_thrift::{
     data_sinks::{TDataSinkType, TResultSinkType},
     descriptors::TDescriptorTable,
@@ -43,6 +51,187 @@ pub(crate) struct SiriusComputeNodeService {
     results: Arc<ResultStore>,
     /// Descriptor tables retained for StarRocks's per-query cache protocol.
     descriptor_tables: Arc<Mutex<HashMap<FragmentInstanceId, TDescriptorTable>>>,
+    /// What the linked library says of its interface for declared scans.
+    capability: Capability,
+    /// This compute node's switch for declared scans. Off unless it is started with them on.
+    lake_enabled: Arc<AtomicBool>,
+    /// What the service handed on, in counts.
+    #[cfg(feature = "testing")]
+    counters: Arc<Counters>,
+    /// The epoch of the next attempt.
+    epoch: Arc<AtomicU64>,
+    /// A translation that stands in for the translator's.
+    #[cfg(feature = "testing")]
+    translate_with: Option<TranslateWith>,
+    /// Instances whose next result fails in the encoder.
+    #[cfg(feature = "testing")]
+    encoder_faults: Arc<Mutex<std::collections::HashSet<FragmentInstanceId>>>,
+}
+
+/// The library's capability, as the service keeps it.
+#[derive(Clone)]
+struct Capability(Arc<dyn EngineCapability>);
+
+impl std::fmt::Debug for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Capability")
+            .field(&self.0.lake_abi())
+            .finish()
+    }
+}
+
+/// A translation that stands in for the translator's, for tests.
+#[cfg(feature = "testing")]
+pub(crate) type TranslateFn = dyn Fn(
+        &TExecPlanFragmentParams,
+    ) -> std::result::Result<TranslatedPlan, starrocks_plan_translator::TranslateError>
+    + Send
+    + Sync;
+
+#[cfg(feature = "testing")]
+#[derive(Clone)]
+struct TranslateWith(Arc<TranslateFn>);
+
+#[cfg(feature = "testing")]
+impl std::fmt::Debug for TranslateWith {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TranslateWith")
+    }
+}
+
+/// What the service handed on.
+#[cfg(feature = "testing")]
+#[derive(Debug, Default)]
+struct Counters {
+    declarations_emitted: std::sync::atomic::AtomicUsize,
+    enqueued: std::sync::atomic::AtomicUsize,
+    submits: std::sync::atomic::AtomicUsize,
+    executes: std::sync::atomic::AtomicUsize,
+}
+
+/// One dispatch of an instance, from the moment its request names the instance. It holds the
+/// instance id unless a dispatch with declared scans that is worked on keeps it. A dispatch
+/// that is dropped before it ended — it returned an error, or unwound — gives the id up: a
+/// fetch that waits is woken, and a later dispatch is not refused as a duplicate.
+struct Dispatch<'a> {
+    results: &'a ResultStore,
+    id: FragmentInstanceId,
+    /// The generation the dispatch holds the id with; `None` when it does not hold it.
+    generation: Option<u64>,
+    ended: bool,
+}
+
+impl<'a> Dispatch<'a> {
+    fn start(results: &'a ResultStore, id: FragmentInstanceId) -> Self {
+        Self {
+            results,
+            id,
+            generation: results.begin(id).ok(),
+            ended: false,
+        }
+    }
+
+    fn end(&mut self, ended: Ended) -> Kept {
+        self.ended = true;
+        match self.generation {
+            Some(generation) => self.results.end(self.id, generation, ended),
+            None => Kept::Stale,
+        }
+    }
+
+    /// Gives the dispatch up. For a dispatch with declared scans: the outcome its record now
+    /// holds, and whether it had been accepted.
+    fn abandon(&mut self) -> Option<(bool, LakeOutcome)> {
+        self.ended = true;
+        self.results.abandon(self.id, self.generation?)
+    }
+}
+
+impl Drop for Dispatch<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.abandon();
+        }
+    }
+}
+
+/// The service's notice of what the executor does with one dispatch.
+struct DispatchObserver {
+    results: Arc<ResultStore>,
+    id: FragmentInstanceId,
+    generation: u64,
+    #[cfg(feature = "testing")]
+    counters: Arc<Counters>,
+}
+
+impl SubmissionObserver for DispatchObserver {
+    fn admitted(&self, _: &AttemptId, _: &InstanceId) {
+        #[cfg(feature = "testing")]
+        self.counters.enqueued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn accepted(&self, _: &AttemptId, _: &InstanceId, _: Option<&Arc<StoreSetHandle>>) {
+        self.results.accept(self.id, self.generation);
+    }
+}
+
+/// What a failed dispatch answers on the wire: a status code of the frontend's protocol and a
+/// message.
+#[derive(Debug)]
+pub(crate) struct DispatchError {
+    code: TStatusCode,
+    message: String,
+}
+
+impl From<String> for DispatchError {
+    fn from(message: String) -> Self {
+        Self {
+            code: TStatusCode::INTERNAL_ERROR,
+            message,
+        }
+    }
+}
+
+impl DispatchError {
+    /// The wire form of a lake outcome: a status code for its class, and a message of the
+    /// class, the engine's reason number or the name of a reason this compute node defines,
+    /// and the phase. Nothing of the engine's text, of a location, of a column or of a reason
+    /// that is not listed goes to the frontend.
+    fn lake(what: &str, outcome: &LakeOutcome) -> Self {
+        let (code, class) = match outcome.class {
+            LakeClassKind::Invalid => (TStatusCode::INVALID_ARGUMENT, "invalid".to_string()),
+            LakeClassKind::Unsupported => (
+                TStatusCode::NOT_IMPLEMENTED_ERROR,
+                "unsupported".to_string(),
+            ),
+            LakeClassKind::Failed => (TStatusCode::INTERNAL_ERROR, "failed".to_string()),
+            LakeClassKind::Cancelled => (TStatusCode::CANCELLED, "cancelled".to_string()),
+            LakeClassKind::Unknown(byte) => (TStatusCode::INTERNAL_ERROR, format!("class {byte}")),
+        };
+        let reason = match outcome.reason {
+            ReasonCode::Engine(number) => format!("engine reason {number}"),
+            ReasonCode::Cn(reason) => reason.wire_token().to_string(),
+        };
+        Self {
+            code,
+            message: format!(
+                "declared scan {what}: {class}, {reason}, phase {}",
+                outcome.phase
+            ),
+        }
+    }
+
+    fn prefixed(mut self, prefix: &str) -> Self {
+        self.message = format!("{prefix}: {}", self.message);
+        self
+    }
+
+    fn into_status(self) -> StatusPb {
+        StatusPb {
+            status_code: self.code.0,
+            error_msgs: vec![self.message],
+        }
+    }
 }
 
 impl SiriusComputeNodeService {
@@ -56,11 +245,30 @@ impl SiriusComputeNodeService {
     /// Builds the service with a caller-provided fragment executor (e.g. the GPU-backed
     /// `SiriusEngine`), shared across BRPC connections via the `Arc`.
     pub(crate) fn with_executor(executor: Arc<dyn FragmentExecutor>) -> Self {
+        Self::with_engine(executor, Arc::new(lake_submit::NoLakeCapability), false)
+    }
+
+    /// Builds the service for an engine: `capability` says what the linked library speaks of
+    /// declared scans, and `lake_enabled` is this compute node's switch for them.
+    pub(crate) fn with_engine(
+        executor: Arc<dyn FragmentExecutor>,
+        capability: Arc<dyn EngineCapability>,
+        lake_enabled: bool,
+    ) -> Self {
         Self {
             translator: PlanTranslator::new(),
             executor,
             results: Arc::new(ResultStore::default()),
             descriptor_tables: Arc::new(Mutex::new(HashMap::new())),
+            capability: Capability(capability),
+            lake_enabled: Arc::new(AtomicBool::new(lake_enabled)),
+            #[cfg(feature = "testing")]
+            counters: Arc::default(),
+            epoch: Arc::new(AtomicU64::new(1)),
+            #[cfg(feature = "testing")]
+            translate_with: None,
+            #[cfg(feature = "testing")]
+            encoder_faults: Arc::default(),
         }
     }
 }
@@ -85,8 +293,7 @@ impl PInternalService for SiriusComputeNodeService {
         })
         .await;
         let status = match outcome {
-            Ok(Ok(())) => Self::ok_status(),
-            Ok(Err(err)) => Self::internal_error(err),
+            Ok(result) => Self::dispatch_status(result),
             Err(join_err) => {
                 Self::internal_error(format!("fragment execution task panicked: {join_err}"))
             }
@@ -111,8 +318,7 @@ impl PInternalService for SiriusComputeNodeService {
         })
         .await;
         let status = match outcome {
-            Ok(Ok(())) => Self::ok_status(),
-            Ok(Err(err)) => Self::internal_error(err),
+            Ok(result) => Self::dispatch_status(result),
             Err(join_err) => Self::internal_error(format!(
                 "batch fragment execution task panicked: {join_err}"
             )),
@@ -132,34 +338,32 @@ impl PInternalService for SiriusComputeNodeService {
         _attachment: Vec<u8>,
     ) -> Result<crate::prpc::Reply<PFetchDataResult>, crate::prpc::Error> {
         let id = FragmentInstanceId::from(&request.finst_id);
-        // An unknown id is an error, not EOS: it means this CN never buffered a result for the
-        // fragment the FE is polling (wrong id, or a dispatch/result-sink path that did not run),
-        // and StarRocks treats a missing result buffer as a failure rather than an empty result.
-        let Some(outcome) = self.results.take_next(id) else {
-            return Ok(Self::fetch_data_result(
-                Self::internal_error(format!("no buffered result for fragment instance {id}")),
-                0,
-                true,
-            )
-            .into());
+        // A fetch of an instance whose dispatch with declared scans is still worked on, or whose
+        // rows are being written to another fetch, waits for that dispatch on a blocking
+        // worker: the runtime stays free.
+        let (result, attachment, delivery) = match self.results.try_fetch(id) {
+            Fetched::Waiting(generation) => {
+                let service = self.clone();
+                let waited = tokio::task::spawn_blocking(move || {
+                    let fetched = service.results.fetch_after(id, generation);
+                    service.fetch_reply(id, fetched)
+                });
+                match waited.await {
+                    Ok(reply) => reply,
+                    Err(join_err) => (
+                        Self::fetch_data_result(
+                            Self::internal_error(format!("fetch task panicked: {join_err}")),
+                            0,
+                            true,
+                        ),
+                        Vec::new(),
+                        None,
+                    ),
+                }
+            }
+            fetched => self.fetch_reply(id, fetched),
         };
-        match outcome.batch {
-            Some(batch) => match batch.to_binary() {
-                Ok(bytes) => Ok(crate::prpc::Reply::with_attachment(
-                    Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos),
-                    bytes,
-                )),
-                Err(err) => Ok(Self::fetch_data_result(
-                    Self::internal_error(err),
-                    outcome.packet_seq,
-                    true,
-                )
-                .into()),
-            },
-            None => Ok(
-                Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos).into(),
-            ),
-        }
+        Ok(crate::prpc::Reply::with_attachment(result, attachment).tracked(delivery))
     }
 
     /// Infers the schema of the FILES() target so the FE can resolve the table function.
@@ -189,7 +393,7 @@ impl SiriusComputeNodeService {
         &self,
         protocol: Option<&str>,
         attachment: &[u8],
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DispatchError> {
         Self::ensure_binary_protocol(protocol)?;
         let params = Self::deserialize_binary::<TExecPlanFragmentParams>(attachment)
             .map_err(|err| format!("failed to deserialize TExecPlanFragmentParams: {err}"))?;
@@ -199,10 +403,28 @@ impl SiriusComputeNodeService {
     /// Translates one fragment and, when it is a supported RESULT_SINK root, executes it and
     /// buffers the rows for later `fetch_data`. Shared by single and batch dispatch so both paths
     /// produce fetchable results for a RESULT_SINK instance.
-    fn process_fragment(
+    pub(crate) fn process_fragment(
         &self,
         params: &TExecPlanFragmentParams,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DispatchError> {
+        let dispatch = self.start_dispatch(params);
+        self.process_started(params, dispatch)
+    }
+
+    /// Takes the instance id of a request that names an instance. A dispatch takes its id
+    /// before anything in it can fail or take long: from then on nothing an earlier dispatch
+    /// left under the id is fetched, however this one ends, and dispatches of one id are
+    /// ordered as they come by here.
+    fn start_dispatch(&self, params: &TExecPlanFragmentParams) -> Option<Dispatch<'_>> {
+        Self::fragment_instance_id(params).map(|id| Dispatch::start(&self.results, id))
+    }
+
+    /// Works on a dispatch that holds its instance id, when its request names one.
+    fn process_started(
+        &self,
+        params: &TExecPlanFragmentParams,
+        dispatch: Option<Dispatch<'_>>,
+    ) -> std::result::Result<(), DispatchError> {
         let params = self.resolve_descriptor_table(params)?;
         let dump_seq = Self::dump_fragment(&params);
         // Survey mode: accept every fragment so the FE dispatches (and we dump) the whole
@@ -214,7 +436,7 @@ impl SiriusComputeNodeService {
             return Ok(());
         }
         let translated = self.translate_fragment_logged(&params, dump_seq)?;
-        self.execute_and_buffer(&params, &translated)
+        self.execute_and_buffer(&params, translated, dispatch)
     }
 
     /// Restores descriptor tables omitted by StarRocks's per-query cache protocol.
@@ -277,17 +499,251 @@ impl SiriusComputeNodeService {
     fn execute_and_buffer(
         &self,
         params: &TExecPlanFragmentParams,
-        translated: &TranslatedPlan,
-    ) -> std::result::Result<(), String> {
+        translated: TranslatedPlan,
+        dispatch: Option<Dispatch<'_>>,
+    ) -> std::result::Result<(), DispatchError> {
+        // A plan with declared scans is submitted or refused, whatever its sink: it is never
+        // acknowledged without either, and never executed as plan bytes.
+        if !translated.lake_scans.is_empty() {
+            return self.submit_and_buffer(params, translated, dispatch);
+        }
         if !Self::is_mysql_result_sink(params)? {
             return Ok(());
         }
-        let id = Self::fragment_instance_id(params)
+        let mut dispatch = dispatch
             .ok_or_else(|| "RESULT_SINK fragment is missing a fragment_instance_id".to_string())?;
-        let result = self.executor.execute(translated)?;
+        if dispatch.generation.is_none() {
+            let id = dispatch.id;
+            return Err(
+                format!("fragment instance {id} is being dispatched with declared scans").into(),
+            );
+        }
+        #[cfg(feature = "testing")]
+        self.counters.executes.fetch_add(1, Ordering::Relaxed);
+        let result = self.executor.execute(&translated)?;
         let batch = result_encoder::MysqlResultEncoder::encode(&result.batches, 0)?;
-        self.results.insert(id, batch);
+        dispatch.end(Ended::Buffered(batch));
         Ok(())
+    }
+
+    /// Hands a plan with declared scans to the worker and keeps its rows for the fetch. The
+    /// frontend gets a status code and a message without the engine's text.
+    fn submit_and_buffer(
+        &self,
+        params: &TExecPlanFragmentParams,
+        translated: TranslatedPlan,
+        dispatch: Option<Dispatch<'_>>,
+    ) -> std::result::Result<(), DispatchError> {
+        let mut dispatch =
+            dispatch.ok_or_else(|| "fragment is missing a fragment_instance_id".to_string())?;
+        let id = dispatch.id;
+        // A dispatch with declared scans that is worked on keeps the id and its record; so does
+        // a newer dispatch that took the id while this one was translated.
+        let duplicate = || DispatchError::lake("refused", &lake_submit::duplicate_instance());
+        let generation = dispatch.generation.ok_or_else(duplicate)?;
+        if !self.results.declare(id, generation) {
+            return Err(duplicate());
+        }
+        // From here on the dispatch keeps the id, and a fetch waits for it. If it unwinds it is
+        // given up, and its reply is the outcome its record holds: what unwound is not read.
+        let run = AssertUnwindSafe(|| self.run_declared(params, id, generation, translated));
+        let Ok(ended) = catch_unwind(run) else {
+            let (accepted, outcome) = dispatch.abandon().unwrap_or((
+                true,
+                lake_submit::unclassified(LakeOutcome::PHASE_EXECUTION),
+            ));
+            let what = if accepted { "failed" } else { "refused" };
+            return Err(DispatchError::lake(what, &outcome));
+        };
+        let reply = match &ended {
+            Ended::Buffered(_) | Ended::Rows { .. } => Ok(()),
+            Ended::Refused(outcome) => Err(DispatchError::lake("refused", outcome)),
+            Ended::Failed(outcome) => Err(DispatchError::lake("failed", outcome)),
+        };
+        match dispatch.end(ended) {
+            Kept::Yes => reply,
+            Kept::OverBound(outcome) => Err(DispatchError::lake("failed", &outcome)),
+            // The record is of another dispatch by now: nothing of this one can be fetched.
+            Kept::Stale => Err(DispatchError::lake(
+                "failed",
+                &lake_submit::unclassified(LakeOutcome::PHASE_EXECUTION),
+            )),
+        }
+    }
+
+    /// Gates, submits and encodes one dispatch of a plan with declared scans. The capability,
+    /// the switch and the engine's own setting are checked before anything is declared or
+    /// enqueued.
+    fn run_declared(
+        &self,
+        params: &TExecPlanFragmentParams,
+        id: FragmentInstanceId,
+        generation: u64,
+        translated: TranslatedPlan,
+    ) -> Ended {
+        let enabled = self.lake_enabled.load(Ordering::Relaxed);
+        if let Err(outcome) = lake_submit::gate(self.capability.0.as_ref(), enabled) {
+            return Ended::Refused(outcome);
+        }
+        // Only the root of a result is served; another fragment with declared scans belongs to
+        // a topology that is not.
+        let Some(exec) = params.params.as_ref() else {
+            return Ended::Refused(lake_submit::unsupported_topology());
+        };
+        if !matches!(Self::is_mysql_result_sink(params), Ok(true)) {
+            return Ended::Refused(lake_submit::unsupported_topology());
+        }
+        // The one place the store factory runs: here, not on the worker.
+        let stores = if translated.store_properties.is_empty() {
+            None
+        } else {
+            match StoreSetHandle::check(&translated.store_properties) {
+                Ok(set) => Some(set),
+                // A set that is malformed is the plan's defect; a factory that failed for
+                // another reason is not.
+                Err(lake_submit::SetRefusal::Invalid(_)) => {
+                    return Ended::Refused(lake_submit::invalid_store());
+                }
+                Err(lake_submit::SetRefusal::Failed(_)) => {
+                    return Ended::Refused(lake_submit::unclassified(
+                        LakeOutcome::PHASE_CONSTRUCTION,
+                    ));
+                }
+            }
+        };
+        let attempt = AttemptId {
+            query_hi: exec.query_id.hi,
+            query_lo: exec.query_id.lo,
+            epoch: self.epoch.fetch_add(1, Ordering::Relaxed),
+        };
+        #[cfg(feature = "testing")]
+        self.counters
+            .declarations_emitted
+            .fetch_add(translated.lake_scans.len(), Ordering::Relaxed);
+        let observer = Arc::new(DispatchObserver {
+            results: Arc::clone(&self.results),
+            id,
+            generation,
+            #[cfg(feature = "testing")]
+            counters: Arc::clone(&self.counters),
+        });
+        let completion = self.executor.submit_observed(
+            Submission {
+                attempt,
+                instance: InstanceId {
+                    hi: exec.fragment_instance_id.hi,
+                    lo: exec.fragment_instance_id.lo,
+                },
+                plan: Arc::new(translated),
+                stores,
+            },
+            observer,
+        );
+        #[cfg(feature = "testing")]
+        self.counters.submits.fetch_add(1, Ordering::Relaxed);
+        match completion {
+            Completion::Done(result) => {
+                let Ok(bytes) = self.encode(id, &result) else {
+                    return Ended::Failed(lake_submit::result_encoding());
+                };
+                // The rows that are kept take their share before the result they were encoded
+                // from gives its own back.
+                match result.retain(RESULT_OVERHEAD.saturating_add(bytes.len())) {
+                    Ok(share) => Ended::Rows { bytes, share },
+                    Err(()) => {
+                        Ended::Failed(lake_submit::process_limit(LakeOutcome::PHASE_EXECUTION))
+                    }
+                }
+            }
+            Completion::Refused(outcome) => Ended::Refused(outcome),
+            Completion::AcceptedFailure(outcome) => Ended::Failed(outcome),
+        }
+    }
+
+    /// Encodes a result of a submission as the attachment of its fetch reply.
+    fn encode(
+        &self,
+        _id: FragmentInstanceId,
+        result: &FragmentResult,
+    ) -> std::result::Result<Vec<u8>, String> {
+        #[cfg(feature = "testing")]
+        if self
+            .encoder_faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&_id)
+        {
+            return Err("the encoder was made to fail".to_string());
+        }
+        result_encoder::MysqlResultEncoder::encode(result.batches(), 0)?.to_binary()
+    }
+
+    /// The next packet of an instance's result, its attachment, which holds the rows, and what
+    /// is told of the reply's delivery. It waits while a dispatch of the instance with declared
+    /// scans is worked on, or while its rows are being written to another fetch.
+    #[cfg(feature = "testing")]
+    pub(crate) fn fetch_next(
+        &self,
+        id: FragmentInstanceId,
+    ) -> (PFetchDataResult, Vec<u8>, Option<crate::prpc::Delivery>) {
+        let fetched = self.results.fetch(id);
+        self.fetch_reply(id, fetched)
+    }
+
+    fn fetch_reply(
+        &self,
+        id: FragmentInstanceId,
+        fetched: Fetched,
+    ) -> (PFetchDataResult, Vec<u8>, Option<crate::prpc::Delivery>) {
+        let failed =
+            |status: StatusPb| (Self::fetch_data_result(status, 0, true), Vec::new(), None);
+        match fetched {
+            // An unknown id is an error, not EOS: it means this CN never buffered a result for
+            // the fragment the FE is polling (wrong id, or a dispatch/result-sink path that did
+            // not run), and StarRocks treats a missing result buffer as a failure rather than
+            // an empty result.
+            Fetched::Unknown => failed(Self::internal_error(format!(
+                "no buffered result for fragment instance {id}"
+            ))),
+            Fetched::Buffered(batch) => match batch.to_binary() {
+                Ok(bytes) => (
+                    Self::fetch_data_result(Self::ok_status(), 0, false),
+                    bytes,
+                    None,
+                ),
+                Err(err) => failed(Self::internal_error(err)),
+            },
+            Fetched::Rows(bytes, ticket) => (
+                Self::fetch_data_result(Self::ok_status(), 0, false),
+                bytes,
+                Some(crate::prpc::Delivery::new(move |delivered| {
+                    ticket.settle(delivered)
+                })),
+            ),
+            Fetched::Drained => (
+                Self::fetch_data_result(Self::ok_status(), 1, true),
+                Vec::new(),
+                None,
+            ),
+            // The fetch of a refused or failed instance fails with the outcome that was latched.
+            Fetched::Failed { accepted, outcome } => failed(
+                DispatchError::lake(if accepted { "failed" } else { "refused" }, &outcome)
+                    .into_status(),
+            ),
+            // The dispatch this fetch waited for is not the instance's dispatch any more, and
+            // the fetch is not answered from another one.
+            Fetched::Waiting(_) | Fetched::Stale => failed(Self::internal_error(format!(
+                "fragment instance {id} was dispatched again"
+            ))),
+        }
+    }
+
+    /// The status a dispatch replies with.
+    pub(crate) fn dispatch_status(result: std::result::Result<(), DispatchError>) -> StatusPb {
+        match result {
+            Ok(()) => Self::ok_status(),
+            Err(err) => err.into_status(),
+        }
     }
 
     /// Deserializes a FE batch attachment and merges common params into each instance.
@@ -295,10 +751,26 @@ impl SiriusComputeNodeService {
         &self,
         protocol: Option<&str>,
         attachment: &[u8],
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), DispatchError> {
         Self::ensure_binary_protocol(protocol)?;
         let batch = Self::deserialize_binary::<TExecBatchPlanFragmentsParams>(attachment)
             .map_err(|err| format!("failed to deserialize TExecBatchPlanFragmentsParams: {err}"))?;
+        self.process_batch(&batch)
+    }
+
+    /// Merges the common params of a batch into each of its instances and processes them.
+    pub(crate) fn process_batch(
+        &self,
+        batch: &TExecBatchPlanFragmentsParams,
+    ) -> std::result::Result<(), DispatchError> {
+        // Every instance the batch names takes its id before anything in the batch can fail,
+        // its common parameters included, and before any of them is worked on.
+        let dispatches: Vec<_> = batch
+            .unique_param_per_instance
+            .iter()
+            .flatten()
+            .map(|instance| self.start_dispatch(instance))
+            .collect();
         let common = batch
             .common_param
             .as_ref()
@@ -309,11 +781,13 @@ impl SiriusComputeNodeService {
 
         if instances.is_empty() {
             return Err(
-                "TExecBatchPlanFragmentsParams.unique_param_per_instance is empty".to_string(),
+                "TExecBatchPlanFragmentsParams.unique_param_per_instance is empty"
+                    .to_string()
+                    .into(),
             );
         }
 
-        for (idx, instance) in instances.iter().enumerate() {
+        for (idx, (instance, dispatch)) in instances.iter().zip(dispatches).enumerate() {
             let mut params = instance.clone();
             if params.desc_tbl.is_none() {
                 params.desc_tbl = common.desc_tbl.clone();
@@ -328,8 +802,8 @@ impl SiriusComputeNodeService {
                 params.resource_info = common.resource_info.clone();
             }
 
-            self.process_fragment(&params)
-                .map_err(|err| format!("fragment {idx}: {err}"))?;
+            self.process_started(&params, dispatch)
+                .map_err(|err| err.prefixed(&format!("fragment {idx}")))?;
         }
 
         Ok(())
@@ -343,6 +817,10 @@ impl SiriusComputeNodeService {
         params: &TExecPlanFragmentParams,
         dump_seq: Option<u64>,
     ) -> std::result::Result<TranslatedPlan, String> {
+        #[cfg(feature = "testing")]
+        if let Some(translate) = &self.translate_with {
+            return (translate.0)(params).map_err(|err| err.to_string());
+        }
         let translated = self
             .translator
             .translate_fragment(params)
@@ -496,6 +974,45 @@ impl SiriusComputeNodeService {
             status_code: TStatusCode::INTERNAL_ERROR.0,
             error_msgs: vec![message.into()],
         }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl SiriusComputeNodeService {
+    /// The service with `translate` in the translator's place, and its switch off.
+    pub(crate) fn for_tests(
+        executor: Arc<dyn FragmentExecutor>,
+        capability: Arc<dyn EngineCapability>,
+        translate: Box<TranslateFn>,
+    ) -> Self {
+        let mut service = Self::with_engine(executor, capability, false);
+        service.translate_with = Some(TranslateWith(Arc::from(translate)));
+        service
+    }
+
+    pub(crate) fn disposition(&self, instance: &InstanceId) -> Option<Completion> {
+        self.results
+            .disposition(FragmentInstanceId::from_halves(instance.hi, instance.lo))
+    }
+
+    pub(crate) fn counters(&self) -> crate::testing::AdapterCounters {
+        crate::testing::AdapterCounters {
+            declarations_emitted: self.counters.declarations_emitted.load(Ordering::Relaxed),
+            enqueued: self.counters.enqueued.load(Ordering::Relaxed),
+            submits: self.counters.submits.load(Ordering::Relaxed),
+            executes: self.counters.executes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn set_lake_enabled(&self, enabled: bool) {
+        self.lake_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn fail_next_encoding(&self, id: FragmentInstanceId) {
+        self.encoder_faults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id);
     }
 }
 
@@ -766,6 +1283,95 @@ mod tests {
 
         let err = service.resolve_descriptor_table(&reference).unwrap_err();
         assert!(err.contains("descriptor table cache miss"), "{err}");
+    }
+
+    #[test]
+    fn a_dispatch_refused_before_it_runs_leaves_no_older_result_of_its_instance() {
+        // An instance has a result that was not fetched. It is dispatched again, and the
+        // dispatch is refused before anything runs: by its descriptor table, then by its sink.
+        // A fetch must not get the rows of the first dispatch.
+        let dispatch = |service: &SiriusComputeNodeService, params: &TExecPlanFragmentParams| {
+            let reply = route(
+                service,
+                methods::EXEC_PLAN_FRAGMENT,
+                PExecPlanFragmentRequest {
+                    attachment_protocol: Some("binary".to_string()),
+                }
+                .encode_to_vec(),
+                serialize_binary(params),
+            );
+            PExecPlanFragmentResult::decode(reply.body.as_slice())
+                .unwrap()
+                .status
+                .status_code
+        };
+        let instance = TUniqueId::new(0, 31);
+        let mut good = supported_fragment();
+        good.fragment.as_mut().unwrap().output_sink = Some(result_sink());
+        good.params = Some(exec_params(TUniqueId::new(0, 1), instance.clone()));
+        let cached = TDescriptorTable::new(None, Vec::new(), None, Some(true));
+        let mut no_table = fragment_params(None, Some(cached));
+        no_table.fragment.as_mut().unwrap().output_sink = Some(result_sink());
+        no_table.params = Some(exec_params(TUniqueId::new(9, 1), instance.clone()));
+        let mut bad_sink = supported_fragment();
+        bad_sink.fragment.as_mut().unwrap().output_sink =
+            Some(result_sink_typed(TResultSinkType::STATISTIC));
+        bad_sink.params = Some(exec_params(TUniqueId::new(0, 2), instance));
+        for refused in [&no_table, &bad_sink] {
+            let service = SiriusComputeNodeService::new();
+            assert_eq!(dispatch(&service, &good), TStatusCode::OK.0);
+            assert_eq!(dispatch(&service, refused), TStatusCode::INTERNAL_ERROR.0);
+            let fetch = route(
+                &service,
+                methods::FETCH_DATA,
+                fetch_request(0, 31),
+                Vec::new(),
+            );
+            let result = PFetchDataResult::decode(fetch.body.as_slice()).unwrap();
+            assert_eq!(result.status.status_code, TStatusCode::INTERNAL_ERROR.0);
+            assert!(
+                result.status.error_msgs[0].contains("no buffered result"),
+                "{:?}",
+                result.status.error_msgs
+            );
+            assert!(
+                fetch.attachment.is_empty(),
+                "the rows of the first dispatch were fetched"
+            );
+        }
+        // A batch names every instance it holds before it works on any of them: when its first
+        // instance is refused, the older result of a later one is not fetched either.
+        let service = SiriusComputeNodeService::new();
+        assert_eq!(dispatch(&service, &good), TStatusCode::OK.0);
+        let mut first = bad_sink.clone();
+        first.params = Some(exec_params(TUniqueId::new(0, 3), TUniqueId::new(0, 32)));
+        let batch = TExecBatchPlanFragmentsParams::new(
+            Some(fragment_params(None, Some(desc_table()))),
+            Some(vec![first, good.clone()]),
+        );
+        let reply = route(
+            &service,
+            methods::EXEC_BATCH_PLAN_FRAGMENTS,
+            PExecBatchPlanFragmentsRequest {
+                attachment_protocol: Some("binary".to_string()),
+            }
+            .encode_to_vec(),
+            serialize_binary(&batch),
+        );
+        let reply = PExecBatchPlanFragmentsResult::decode(reply.body.as_slice()).unwrap();
+        assert_eq!(
+            reply.status.unwrap().status_code,
+            TStatusCode::INTERNAL_ERROR.0
+        );
+        let fetch = route(
+            &service,
+            methods::FETCH_DATA,
+            fetch_request(0, 31),
+            Vec::new(),
+        );
+        let result = PFetchDataResult::decode(fetch.body.as_slice()).unwrap();
+        assert_eq!(result.status.status_code, TStatusCode::INTERNAL_ERROR.0);
+        assert!(fetch.attachment.is_empty());
     }
 
     #[test]

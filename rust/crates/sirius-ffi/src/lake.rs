@@ -306,6 +306,17 @@ const LAKE_ARROW_IMPORT: LakeReason = LakeReason(52);
 const LAKE_ARROW_DRAIN: LakeReason = LakeReason(53);
 
 impl LakeClass {
+    /// The number of the class, as the engine reported it.
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Invalid => 0,
+            Self::Unsupported => 1,
+            Self::Failed => 2,
+            Self::Cancelled => 3,
+            Self::Unknown(number) => number,
+        }
+    }
+
     fn from_wire(number: u8) -> Self {
         match number {
             0 => Self::Invalid,
@@ -318,6 +329,17 @@ impl LakeClass {
 }
 
 impl LakePhase {
+    /// The number of the phase, as the engine reported it.
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Construction => 1,
+            Self::Validation => 2,
+            Self::Preparation => 3,
+            Self::Execution => 4,
+            Self::Unknown(number) => number,
+        }
+    }
+
     fn from_wire(number: u8) -> Self {
         match number {
             1 => Self::Construction,
@@ -357,6 +379,34 @@ pub fn lake_compiled_reasons() -> Vec<(u16, String, u8)> {
 /// The version of the lake-scan ABI of the linked library.
 pub fn lake_abi_version() -> u32 {
     bridge::lake_abi_version()
+}
+
+/// The version of the lake-scan ABI of the library that is loaded, or `None` when that library
+/// has no lake-scan entry. The symbol is looked up when this is called, so a caller that uses
+/// nothing else of the lake-scan interface also runs against a library that is older than it.
+pub fn lake_abi_version_if_present() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{c_char, c_void};
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        // SAFETY: a null handle is the default search order of glibc and musl, and the name is
+        // a NUL-terminated string.
+        let symbol = unsafe { dlsym(std::ptr::null_mut(), c"sirius_lake_abi_version_v1".as_ptr()) };
+        if symbol.is_null() {
+            return None;
+        }
+        // SAFETY: the library declares the symbol as `uint32_t sirius_lake_abi_version_v1()
+        // noexcept` with C linkage.
+        let probe: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(symbol) };
+        // SAFETY: the function takes nothing and reads a constant.
+        Some(unsafe { probe() })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(lake_abi_version())
+    }
 }
 
 /// The outcome of a declared scan: its class as the engine reported it, its reason and the
@@ -472,6 +522,21 @@ impl ObjectStoreSet {
             .map_err(SiriusError::Engine)
     }
 
+    /// As [`ObjectStoreSet::new`], and tells a configuration the factory refused from any
+    /// other failure of the factory. It does not read the text of the error to do so.
+    pub fn new_checked(configs: &[ObjectStoreConfigArgs]) -> Result<Self, StoreSetError> {
+        let mut refused = false;
+        bridge::make_object_store_set_handle_checked(configs, &mut refused)
+            .map(Self)
+            .map_err(|err| {
+                if refused {
+                    StoreSetError::Refused(SiriusError::Engine(err))
+                } else {
+                    StoreSetError::Failed(SiriusError::Engine(err))
+                }
+            })
+    }
+
     /// Whether the two sets authorize the same stores with the same settings.
     pub fn same_stores(&self, other: &Self) -> bool {
         match (self.0.as_ref(), other.0.as_ref()) {
@@ -479,6 +544,15 @@ impl ObjectStoreSet {
             _ => false,
         }
     }
+}
+
+/// Why [`ObjectStoreSet::new_checked`] made no set.
+#[derive(Debug)]
+pub enum StoreSetError {
+    /// A configuration was refused. The error names the field, never its value.
+    Refused(SiriusError),
+    /// The factory failed for a reason that is not a configuration.
+    Failed(SiriusError),
 }
 
 impl std::fmt::Debug for ObjectStoreSet {

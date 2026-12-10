@@ -42,6 +42,10 @@ struct ObjectStoreSetHandle {
 };
 std::unique_ptr<ObjectStoreSetHandle> make_object_store_set_handle(
   rust::Slice<const ObjectStoreConfigArgs> configs);
+/// As make_object_store_set_handle(); `refused` is set when the failure is a configuration the
+/// factory refused, and cleared for any other failure.
+std::unique_ptr<ObjectStoreSetHandle> make_object_store_set_handle_checked(
+  rust::Slice<const ObjectStoreConfigArgs> configs, bool& refused);
 bool object_store_set_handles_equal(const ObjectStoreSetHandle& a,
                                     const ObjectStoreSetHandle& b) noexcept;
 

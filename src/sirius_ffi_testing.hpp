@@ -45,10 +45,12 @@ void with_connection(Context& context, std::function<void(duckdb::Connection&)> 
 /// @throws std::out_of_range when the fragment is not built or does not declare the scan
 [[nodiscard]] std::string lake_provider_key(const Fragment& fragment, std::uint64_t scan_id);
 
+// The six hooks below are reached by the tests of the Rust wrapper and of its users as well,
+// which link the library: they are exported from it.
 /// The commit of the next build() on `context` fails.
-void fail_next_build_commit(Context& context);
-// The four hooks below are reached by the tests of the Rust wrapper as well, which link the
-// library: they are exported from it.
+__attribute__((visibility("default"))) void fail_next_build_commit(Context& context);
+/// Takes fail_next_build_commit() back when no build() has reached its commit since.
+__attribute__((visibility("default"))) void clear_build_commit_fault(Context& context);
 /// The next run() of `fragment` executes, and its commit fails.
 __attribute__((visibility("default"))) void fail_next_run_commit(Fragment& fragment);
 /// The next export of `fragment` fails, after a successful run and commit.

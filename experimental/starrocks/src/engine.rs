@@ -14,16 +14,24 @@
 //! serializes queries — both lifted by the streaming evolution.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use arrow_array::RecordBatch;
-use sirius_ffi::SiriusContext;
-use starrocks_plan_translator::TranslatedPlan;
+use sirius_ffi::{LakeCallError, SiriusContext};
+use starrocks_plan_translator::{
+    LakeClassKind, LakeDeleteKindKind, LakeMissingKind, LakeOutcome, LakeProfileKind, LakeRanges,
+    LakeScanDecl, LakeTypeKind, LakeVisibilityKind, ReasonCode, TranslatedPlan,
+};
 use tracing::info;
 
 use crate::fragment_executor::{FragmentExecutor, FragmentResult};
+use crate::lake_submit::{
+    self, AttemptId, Completion, EngineCapability, Ledger, QueueLimits, QueueUsage, Reservation,
+    Stage, StoreSetHandle, Submission, SubmissionObserver, Unobserved,
+};
 
 /// One execution request handed to the engine thread.
 struct ExecuteRequest {
@@ -31,6 +39,89 @@ struct ExecuteRequest {
     plan: Vec<u8>,
     /// Channel the engine thread sends the result (or a flattened error) back on.
     respond: Sender<Result<Vec<RecordBatch>, String>>,
+}
+
+/// A plan with declared scans for the engine thread, with its share of the queue.
+struct SubmitRequest {
+    /// The submission as the queue keeps it: its plan is encoded.
+    queued: lake_submit::Queued,
+    reserved: Reservation,
+    watch: Watch,
+    /// Told when the submission is accepted.
+    observer: Arc<dyn SubmissionObserver>,
+    /// Set when the submission is accepted: its caller reads it when the worker is gone.
+    accepted: Arc<AtomicBool>,
+    respond: Sender<Completion>,
+}
+
+/// The test witness of one attempt, when a test holds one. Without the feature `testing` it is
+/// empty and every call on it does nothing: it observes and pauses, and decides no result.
+struct Watch {
+    #[cfg(feature = "testing")]
+    state: Option<Arc<crate::testing::WitnessState>>,
+}
+
+impl Watch {
+    /// The attempt reached `stage`.
+    fn reached(&self, _stage: Stage) {
+        #[cfg(feature = "testing")]
+        if let Some(state) = &self.state {
+            state.reached(_stage);
+        }
+    }
+
+    /// Waits while a test holds the attempt before `stage`.
+    fn before(&self, _stage: Stage) {
+        #[cfg(feature = "testing")]
+        if let Some(state) = &self.state {
+            state.wait_before(_stage);
+        }
+    }
+
+    /// The set the worker bound.
+    fn bound(&self, _stores: &Arc<StoreSetHandle>) {
+        #[cfg(feature = "testing")]
+        if let Some(state) = &self.state {
+            state.bound(_stores);
+        }
+    }
+
+    /// How the worker ended the attempt, and how often the store factory ran on the worker
+    /// meanwhile.
+    fn finished(&self, _completion: &Completion, _factory_calls: usize) {
+        #[cfg(feature = "testing")]
+        if let Some(state) = &self.state {
+            state.factory_calls(_factory_calls);
+            state.finished(match _completion {
+                Completion::Done(_) => Ok(()),
+                Completion::Refused(outcome) | Completion::AcceptedFailure(outcome) => {
+                    Err(*outcome)
+                }
+            });
+        }
+    }
+
+    /// Whether a test asked for the commit of this attempt's build to fail.
+    #[cfg(feature = "testing")]
+    fn take_fail_build_commit(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.take_fail_build_commit())
+    }
+
+    /// Whether a test asked for the commit of this attempt's run to fail.
+    #[cfg(feature = "testing")]
+    fn take_fail_run_commit(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.take_fail_run_commit())
+    }
+}
+
+/// What the engine thread is asked to do.
+enum Request {
+    Execute(ExecuteRequest),
+    Submit(SubmitRequest),
 }
 
 /// GPU-backed [`FragmentExecutor`] running plans on an embedded Sirius engine.
@@ -42,9 +133,16 @@ struct ExecuteRequest {
 pub struct SiriusEngine {
     /// Sender to the engine thread. `Mutex<Option<..>>` makes the `!Sync` sender shareable and
     /// lets `Drop` close the channel before joining; sends are brief (the thread serializes work).
-    requests: Mutex<Option<Sender<ExecuteRequest>>>,
+    requests: Mutex<Option<Sender<Request>>>,
     /// Engine thread handle, taken and joined on drop.
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// What the engine holds on behalf of submissions, against its bounds.
+    ledger: Arc<Ledger>,
+    /// Whether the engine has declared scans turned on: read once, when it came up.
+    lake_enabled: bool,
+    /// The witnesses of the attempts tests watch.
+    #[cfg(feature = "testing")]
+    witnesses: Arc<crate::testing::Witnesses>,
 }
 
 impl SiriusEngine {
@@ -54,16 +152,28 @@ impl SiriusEngine {
     /// failure surfaces here, before any RPC is served. `config` is the optional Sirius YAML path
     /// (built-in defaults when `None`).
     pub fn start(config: Option<PathBuf>) -> Result<Self, String> {
-        let (request_tx, request_rx) = channel::<ExecuteRequest>();
-        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
+        Self::start_with_limits(config, QueueLimits::default())
+    }
+
+    /// As [`SiriusEngine::start`], with the bounds of what the engine holds on behalf of
+    /// submissions.
+    pub fn start_with_limits(config: Option<PathBuf>, limits: QueueLimits) -> Result<Self, String> {
+        let (request_tx, request_rx) = channel::<Request>();
+        let (ready_tx, ready_rx) = channel::<Result<bool, String>>();
+        let ledger = Ledger::new(limits);
+        let worker_ledger = Arc::clone(&ledger);
         let thread = std::thread::Builder::new()
             .name("sirius-engine".to_string())
-            .spawn(move || engine_thread(config, request_rx, ready_tx))
+            .spawn(move || engine_thread(config, request_rx, ready_tx, worker_ledger))
             .map_err(|err| format!("failed to spawn sirius-engine thread: {err}"))?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(lake_enabled)) => Ok(Self {
                 requests: Mutex::new(Some(request_tx)),
                 thread: Mutex::new(Some(thread)),
+                ledger,
+                lake_enabled,
+                #[cfg(feature = "testing")]
+                witnesses: Arc::default(),
             }),
             Ok(Err(err)) => Err(err),
             Err(_) => Err("sirius-engine thread exited during bring-up".to_string()),
@@ -75,13 +185,14 @@ impl SiriusEngine {
 /// request channel closes. The context is dropped here, on this thread, when the loop ends.
 fn engine_thread(
     config: Option<PathBuf>,
-    requests: Receiver<ExecuteRequest>,
-    ready: Sender<Result<(), String>>,
+    requests: Receiver<Request>,
+    ready: Sender<Result<bool, String>>,
+    ledger: Arc<Ledger>,
 ) {
     let mut context = match build_context(config) {
         Ok(context) => {
             // A send error means the caller is already gone; nothing to serve.
-            if ready.send(Ok(())).is_err() {
+            if ready.send(Ok(lake_enabled(&context))).is_err() {
                 return;
             }
             context
@@ -91,20 +202,80 @@ fn engine_thread(
             return;
         }
     };
-    info!("sirius-engine thread ready");
+    info!(
+        lake_abi = ?sirius_ffi::lake_abi_version_if_present(),
+        "sirius-engine thread ready"
+    );
     // One query at a time until the handle (and its sender) is dropped.
     while let Ok(request) = requests.recv() {
-        // `execute_substrait` drains the Arrow stream and drops the context-referencing wrapper
-        // here, on the engine thread, returning owned batches whose buffers are released via their
-        // own Arrow C release callbacks — independent of the context. So the batches are safe to
-        // send to, and drop on, the caller's thread.
-        let result = context
-            .execute_substrait(&request.plan)
-            .map_err(|err| err.to_string());
-        // Ignore a send error: the waiting fragment may have been dropped/cancelled.
-        let _ = request.respond.send(result);
+        match request {
+            Request::Execute(request) => {
+                // `execute_substrait` drains the Arrow stream and drops the context-referencing
+                // wrapper here, on the engine thread, returning owned batches whose buffers are
+                // released via their own Arrow C release callbacks — independent of the context.
+                // So the batches are safe to send to, and drop on, the caller's thread.
+                let result = context
+                    .execute_substrait(&request.plan)
+                    .map_err(|err| err.to_string());
+                // Ignore a send error: the waiting fragment may have been dropped/cancelled.
+                let _ = request.respond.send(result);
+            }
+            Request::Submit(request) => {
+                #[cfg(feature = "testing")]
+                let factory_calls = lake_submit::factory_calls_on_this_thread();
+                let completion = run_submission(&context, &ledger, &request);
+                #[cfg(feature = "testing")]
+                let factory_calls = lake_submit::factory_calls_on_this_thread() - factory_calls;
+                #[cfg(not(feature = "testing"))]
+                let factory_calls = 0;
+                request.watch.finished(&completion, factory_calls);
+                request.watch.before(Stage::Delivered);
+                // The submission is no longer worked on: what the queue kept of it goes, then
+                // its share, both before its completion is handed back. A result keeps a share
+                // of its own until it is dropped.
+                drop(request.queued);
+                drop(request.reserved);
+                let done = matches!(completion, Completion::Done(_));
+                // A caller that is gone drops the completion, and with it the result's share.
+                if request.respond.send(completion).is_ok() && done {
+                    request.watch.reached(Stage::Delivered);
+                }
+            }
+        }
     }
     info!("sirius-engine thread shutting down");
+}
+
+/// Whether the engine has declared scans turned on. A library without the lake-scan interface
+/// is not asked: none of its lake functions exists. One that has it refuses every declaring
+/// call as `lake_disabled` while the setting is off, so a scan without files is declared on a
+/// fragment that is then dropped.
+fn lake_enabled(context: &SiriusContext) -> bool {
+    if sirius_ffi::lake_abi_version_if_present() != Some(lake_submit::LAKE_ABI) {
+        return false;
+    }
+    let Ok(mut fragment) = context.fragment() else {
+        return false;
+    };
+    let scan = sirius_ffi::LakeScan {
+        profile: sirius_ffi::LakeProfile::ParquetFiles,
+        profile_version: 1,
+        selector: String::new(),
+        label: String::new(),
+        columns: vec![sirius_ffi::LakeColumn {
+            name: "c".to_string(),
+            ty: sirius_ffi::LakeType::BigInt,
+            nullable: true,
+            field_id: None,
+            missing: sirius_ffi::LakeMissing::Required,
+        }],
+        delete_files: Vec::new(),
+        files: Vec::new(),
+    };
+    !matches!(
+        fragment.declare_scan(0, &scan),
+        Err(LakeCallError::Outcome(outcome)) if outcome.reason.0 == lake_submit::ENGINE_LAKE_DISABLED
+    )
 }
 
 /// Brings up a [`SiriusContext`] from an optional config path (built-in defaults when `None`).
@@ -118,20 +289,296 @@ fn build_context(config: Option<PathBuf>) -> Result<SiriusContext, String> {
     Ok(context)
 }
 
-impl FragmentExecutor for SiriusEngine {
-    fn execute(&self, translated: &TranslatedPlan) -> Result<FragmentResult, String> {
-        let (respond_tx, respond_rx) = channel();
-        let request = ExecuteRequest {
-            plan: translated.to_substrait_bytes(),
-            respond: respond_tx,
-        };
+/// The outcome a failed call of a submission carries: the engine's triple as it was reported,
+/// or, for a failure the engine did not classify, the executor's in the phase of the call.
+fn outcome_of(err: &LakeCallError, phase: u8) -> LakeOutcome {
+    match err {
+        LakeCallError::Outcome(outcome) => LakeOutcome {
+            class: LakeClassKind::from_engine(outcome.class.number()),
+            reason: ReasonCode::Engine(outcome.reason.0),
+            phase: outcome.phase.number(),
+        },
+        LakeCallError::Other(_) => lake_submit::unclassified(phase),
+    }
+}
+
+/// A declaration as the engine takes it. The kinds correspond by name.
+fn engine_scan(scan: &LakeScanDecl) -> sirius_ffi::LakeScan {
+    let version = |etag: &Option<String>| {
+        etag.as_ref().map(|value| sirius_ffi::LakeVersion {
+            kind: sirius_ffi::LakeVersionKind::StrongEtag,
+            value: value.clone(),
+        })
+    };
+    sirius_ffi::LakeScan {
+        profile: match scan.profile {
+            LakeProfileKind::ParquetFiles => sirius_ffi::LakeProfile::ParquetFiles,
+            LakeProfileKind::Iceberg => sirius_ffi::LakeProfile::Iceberg,
+        },
+        profile_version: 1,
+        selector: String::new(),
+        label: String::new(),
+        columns: scan
+            .columns
+            .iter()
+            .map(|column| sirius_ffi::LakeColumn {
+                name: column.name.clone(),
+                ty: match column.ty {
+                    LakeTypeKind::Boolean => sirius_ffi::LakeType::Boolean,
+                    LakeTypeKind::TinyInt => sirius_ffi::LakeType::TinyInt,
+                    LakeTypeKind::SmallInt => sirius_ffi::LakeType::SmallInt,
+                    LakeTypeKind::Integer => sirius_ffi::LakeType::Integer,
+                    LakeTypeKind::BigInt => sirius_ffi::LakeType::BigInt,
+                    LakeTypeKind::UTinyInt => sirius_ffi::LakeType::UTinyInt,
+                    LakeTypeKind::USmallInt => sirius_ffi::LakeType::USmallInt,
+                    LakeTypeKind::UInteger => sirius_ffi::LakeType::UInteger,
+                    LakeTypeKind::UBigInt => sirius_ffi::LakeType::UBigInt,
+                    LakeTypeKind::Float => sirius_ffi::LakeType::Float,
+                    LakeTypeKind::Double => sirius_ffi::LakeType::Double,
+                    LakeTypeKind::Varchar => sirius_ffi::LakeType::Varchar,
+                },
+                nullable: column.nullable,
+                field_id: column.field_id,
+                missing: match column.missing {
+                    LakeMissingKind::Required => sirius_ffi::LakeMissing::Required,
+                    LakeMissingKind::NullIfAbsent => sirius_ffi::LakeMissing::NullIfAbsent,
+                },
+            })
+            .collect(),
+        delete_files: scan
+            .delete_files
+            .iter()
+            .map(|file| sirius_ffi::LakeDeleteFile {
+                kind: match file.kind {
+                    LakeDeleteKindKind::Position => sirius_ffi::LakeDeleteKind::Position,
+                    LakeDeleteKindKind::Equality => sirius_ffi::LakeDeleteKind::Equality,
+                    LakeDeleteKindKind::DeletionVector => {
+                        sirius_ffi::LakeDeleteKind::DeletionVector
+                    }
+                },
+                location: file.location.clone(),
+                size: file.size,
+                version: version(&file.strong_etag),
+            })
+            .collect(),
+        files: scan
+            .files
+            .iter()
+            .map(|file| sirius_ffi::LakeFile {
+                location: file.location.clone(),
+                size: file.size,
+                version: version(&file.strong_etag),
+                ranges: match &file.ranges {
+                    LakeRanges::Whole => None,
+                    LakeRanges::Ranged(list) => Some(list.clone()),
+                },
+                row_count: file.row_count,
+                delete_key: file.delete_key.clone(),
+                visibility: match file.visibility {
+                    LakeVisibilityKind::NotDeclared => sirius_ffi::LakeVisibility::NotDeclared,
+                    LakeVisibilityKind::ProvedEmpty => sirius_ffi::LakeVisibility::ProvedEmpty,
+                    LakeVisibilityKind::Listed => sirius_ffi::LakeVisibility::Listed,
+                },
+                deletes: file.deletes.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Runs one submission on the engine thread. It is accepted when the build of its fragment is
+/// committed: a failure before that is a refusal, a failure after it the failure of an accepted
+/// submission. Both carry the outcome as the engine reported it.
+fn run_submission(
+    context: &SiriusContext,
+    ledger: &Arc<Ledger>,
+    request: &SubmitRequest,
+) -> Completion {
+    use LakeOutcome as Phase;
+    let (queued, watch) = (&request.queued, &request.watch);
+    let mut fragment = match context.fragment() {
+        Ok(fragment) => fragment,
+        Err(_) => return Completion::Refused(lake_submit::unclassified(Phase::PHASE_CONSTRUCTION)),
+    };
+    for scan in &queued.scans {
+        if let Err(err) = fragment.declare_scan(scan.scan_id, &engine_scan(scan)) {
+            return Completion::Refused(outcome_of(&err, Phase::PHASE_CONSTRUCTION));
+        }
+    }
+    // The worker uses the set it was given: nothing is checked again here.
+    if let Some(stores) = &queued.stores {
+        if let Err(err) = fragment.bind_object_stores(stores.engine_set()) {
+            return Completion::Refused(outcome_of(&err, Phase::PHASE_CONSTRUCTION));
+        }
+        watch.bound(stores);
+    }
+    watch.before(Stage::BuildCommitted);
+    // A fragment that is built and has not run has its share before it is built.
+    let Some(built) = ledger.reserve_built() else {
+        return Completion::Refused(lake_submit::process_limit(Phase::PHASE_VALIDATION));
+    };
+    #[cfg(feature = "testing")]
+    let fault = watch.take_fail_build_commit();
+    #[cfg(feature = "testing")]
+    if fault {
+        sirius_ffi::testing::fail_next_build_commit(context);
+    }
+    let built_fragment = fragment.build_typed(&queued.plan);
+    // A fault that this build did not reach is not left for the next one.
+    #[cfg(feature = "testing")]
+    if fault {
+        sirius_ffi::testing::clear_build_commit_fault(context);
+    }
+    if let Err(err) = built_fragment {
+        return Completion::Refused(outcome_of(&err, Phase::PHASE_VALIDATION));
+    }
+    // Accepted: told before the fragment is prepared or run.
+    request.accepted.store(true, Ordering::Release);
+    request
+        .observer
+        .accepted(&queued.attempt, &queued.instance, queued.stores.as_ref());
+    watch.reached(Stage::BuildCommitted);
+    if let Err(err) = fragment.prepare() {
+        return Completion::AcceptedFailure(outcome_of(&err, Phase::PHASE_PREPARATION));
+    }
+    watch.reached(Stage::Prepared);
+    watch.before(Stage::Ran);
+    #[cfg(feature = "testing")]
+    if watch.take_fail_run_commit() {
+        sirius_ffi::testing::fail_next_run_commit(&mut fragment);
+    }
+    let ran = fragment.run_typed();
+    drop(built);
+    if let Err(err) = ran {
+        return Completion::AcceptedFailure(outcome_of(&err, Phase::PHASE_EXECUTION));
+    }
+    let result = match fragment.result_to_arrow_typed() {
+        Ok(result) => result,
+        Err(err) => {
+            return Completion::AcceptedFailure(outcome_of(&err, Phase::PHASE_EXECUTION));
+        }
+    };
+    // The result waits to be delivered: it has its share until it is dropped.
+    let bytes = result
+        .batches
+        .iter()
+        .map(RecordBatch::get_array_memory_size)
+        .sum();
+    let Some(parked) = ledger.reserve_parked(bytes) else {
+        return Completion::AcceptedFailure(lake_submit::process_limit(Phase::PHASE_EXECUTION));
+    };
+    let mut done = FragmentResult::new(result.batches);
+    done.parked = Some(Arc::new(parked));
+    watch.reached(Stage::Ran);
+    Completion::Done(done)
+}
+
+impl EngineCapability for SiriusEngine {
+    /// The version the library reports, when it has the lake-scan interface. The symbol is
+    /// looked up when it is asked for: a library without it still loads.
+    fn lake_abi(&self) -> Option<u32> {
+        sirius_ffi::lake_abi_version_if_present()
+    }
+
+    fn lake_enabled(&self) -> bool {
+        self.lake_enabled
+    }
+}
+
+impl SiriusEngine {
+    /// The witness of `attempt`, when the feature `testing` is on and a test holds one.
+    fn watch(&self, _attempt: &AttemptId) -> Watch {
+        Watch {
+            #[cfg(feature = "testing")]
+            state: self.witnesses.held(_attempt),
+        }
+    }
+
+    /// The witnesses of this engine's attempts.
+    #[cfg(feature = "testing")]
+    pub(crate) fn witnesses(&self) -> &Arc<crate::testing::Witnesses> {
+        &self.witnesses
+    }
+
+    fn send(&self, request: Request) -> Result<(), String> {
         self.requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .ok_or_else(|| "sirius-engine is shutting down".to_string())?
             .send(request)
-            .map_err(|_| "sirius-engine thread is not running".to_string())?;
+            .map_err(|_| "sirius-engine thread is not running".to_string())
+    }
+}
+
+impl FragmentExecutor for SiriusEngine {
+    fn submit(&self, submission: Submission) -> Completion {
+        self.submit_observed(submission, Arc::new(Unobserved))
+    }
+
+    fn submit_observed(
+        &self,
+        submission: Submission,
+        observer: Arc<dyn SubmissionObserver>,
+    ) -> Completion {
+        let construction = LakeOutcome::PHASE_CONSTRUCTION;
+        // Without the lake-scan interface in the library, or with the engine's own setting off,
+        // nothing is declared: the worker is not asked, whoever calls.
+        if !self.lake_enabled {
+            return Completion::Refused(lake_submit::lake_disabled());
+        }
+        // A submission has a share of the queue for everything the queue keeps of it, before
+        // any of it is made. One that weighs more than the queue may hold is refused here, not
+        // by the engine.
+        let reserved = lake_submit::Queued::weight(&submission)
+            .and_then(|weight| self.ledger.reserve_submission(weight));
+        let Some(reserved) = reserved else {
+            return Completion::Refused(lake_submit::process_limit(construction));
+        };
+        // The engine works on one submission at a time, so a further one cannot be built or
+        // have a result while those bounds are reached: it is refused here, not when its turn
+        // comes.
+        if self.ledger.built_full() || self.ledger.parked_full() {
+            return Completion::Refused(lake_submit::process_limit(construction));
+        }
+        let watch = self.watch(&submission.attempt);
+        watch.reached(Stage::Admitted);
+        let (attempt, instance) = (submission.attempt, submission.instance);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let (respond_tx, respond_rx) = channel();
+        let request = Request::Submit(SubmitRequest {
+            // The queue keeps the plan encoded: the decoded plan is let go before the enqueue.
+            queued: lake_submit::Queued::of(submission),
+            reserved,
+            watch,
+            observer: Arc::clone(&observer),
+            accepted: Arc::clone(&accepted),
+            respond: respond_tx,
+        });
+        if self.send(request).is_err() {
+            return Completion::Refused(lake_submit::unclassified(construction));
+        }
+        observer.admitted(&attempt, &instance);
+        // A worker that is gone answers nothing. What it left is a refusal, unless it had
+        // told that the submission was accepted.
+        respond_rx.recv().unwrap_or_else(|_| {
+            if accepted.load(Ordering::Acquire) {
+                Completion::AcceptedFailure(lake_submit::unclassified(LakeOutcome::PHASE_EXECUTION))
+            } else {
+                Completion::Refused(lake_submit::unclassified(construction))
+            }
+        })
+    }
+
+    fn usage(&self) -> QueueUsage {
+        self.ledger.usage()
+    }
+    fn execute(&self, translated: &TranslatedPlan) -> Result<FragmentResult, String> {
+        let (respond_tx, respond_rx) = channel();
+        let request = Request::Execute(ExecuteRequest {
+            plan: translated.to_substrait_bytes(),
+            respond: respond_tx,
+        });
+        self.send(request)?;
         let batches = respond_rx
             .recv()
             .map_err(|_| "sirius-engine thread dropped the response".to_string())??;
@@ -206,6 +653,8 @@ mod tests {
             output_names: names,
             output_partition_columns: None,
             stream_inputs: Vec::new(),
+            lake_scans: Vec::new(),
+            store_properties: Vec::new(),
         }
     }
 
@@ -276,6 +725,8 @@ mod tests {
             output_names: names,
             output_partition_columns: None,
             stream_inputs: Vec::new(),
+            lake_scans: Vec::new(),
+            store_properties: Vec::new(),
         }
     }
 
@@ -295,10 +746,10 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
-            .send(ExecuteRequest {
+            .send(Request::Execute(ExecuteRequest {
                 plan,
                 respond: respond_tx,
-            })
+            }))
             .unwrap();
         let batches = respond_rx
             .recv()

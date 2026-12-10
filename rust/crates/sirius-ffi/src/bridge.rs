@@ -254,6 +254,13 @@ mod ffi {
             configs: &[ObjectStoreConfigArgs],
         ) -> Result<UniquePtr<ObjectStoreSetHandle>>;
 
+        /// As `make_object_store_set_handle`; `refused` says whether a failure is a
+        /// configuration the factory refused.
+        fn make_object_store_set_handle_checked(
+            configs: &[ObjectStoreConfigArgs],
+            refused: &mut bool,
+        ) -> Result<UniquePtr<ObjectStoreSetHandle>>;
+
         fn object_store_set_handles_equal(
             a: &ObjectStoreSetHandle,
             b: &ObjectStoreSetHandle,
@@ -488,5 +495,5 @@ pub(crate) use ffi::{
     fragment_scan_add_delete_file, fragment_scan_add_file, fragment_scan_begin, fragment_scan_end,
     lake_abi_version, lake_check_file, lake_check_file_range, lake_compiled_reasons,
     lake_scan_name_raw, make_lake_scan_draft, make_object_store_set_handle,
-    object_store_set_handles_equal,
+    make_object_store_set_handle_checked, object_store_set_handles_equal,
 };

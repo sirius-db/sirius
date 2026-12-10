@@ -3,6 +3,7 @@
 #include "sirius-ffi/src/bridge.rs.h"  // ObjectStoreConfigArgs (cxx-generated shared struct)
 
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -92,13 +93,28 @@ std::unique_ptr<std::string> lake_scan_name_raw(std::uint64_t scan_id, RawLakeSt
 std::unique_ptr<ObjectStoreSetHandle> make_object_store_set_handle(
   rust::Slice<const ObjectStoreConfigArgs> configs)
 {
-  std::vector<std::shared_ptr<ObjectStoreConfig>> snapshots;
-  snapshots.reserve(configs.size());
-  for (auto const& args : configs) {
-    snapshots.push_back(make_object_store_config(args));
+  bool refused = false;
+  return make_object_store_set_handle_checked(configs, refused);
+}
+
+std::unique_ptr<ObjectStoreSetHandle> make_object_store_set_handle_checked(
+  rust::Slice<const ObjectStoreConfigArgs> configs, bool& refused)
+{
+  refused = false;
+  try {
+    std::vector<std::shared_ptr<ObjectStoreConfig>> snapshots;
+    snapshots.reserve(configs.size());
+    for (auto const& args : configs) {
+      snapshots.push_back(make_object_store_config(args));
+    }
+    return std::make_unique<ObjectStoreSetHandle>(
+      ObjectStoreSetHandle{make_object_store_set(snapshots)});
+  } catch (const std::invalid_argument&) {
+    // The factory refuses a configuration with this type; anything else it throws is not about
+    // the configurations.
+    refused = true;
+    throw;
   }
-  return std::make_unique<ObjectStoreSetHandle>(
-    ObjectStoreSetHandle{make_object_store_set(snapshots)});
 }
 
 bool object_store_set_handles_equal(const ObjectStoreSetHandle& a,

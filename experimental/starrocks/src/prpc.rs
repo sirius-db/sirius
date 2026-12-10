@@ -53,13 +53,46 @@ impl Request {
     }
 }
 
+/// What the sender of a response wants to hear of it: whether the response was written and
+/// flushed to its connection. A hook that is dropped without being settled was not delivered.
+pub(crate) struct Delivery(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl Delivery {
+    pub(crate) fn new(settle: impl FnOnce(bool) + Send + 'static) -> Self {
+        Self(Some(Box::new(settle)))
+    }
+
+    /// The response was written and flushed, or it was not.
+    pub(crate) fn settle(mut self, delivered: bool) {
+        if let Some(settle) = self.0.take() {
+            settle(delivered);
+        }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Some(settle) = self.0.take() {
+            settle(false);
+        }
+    }
+}
+
+impl std::fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Delivery")
+    }
+}
+
 /// Service response before it is wrapped back into a PRPC frame.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Response {
     /// Protobuf-encoded method response body.
     pub(crate) body: Vec<u8>,
     /// Optional response attachment. The current CN plan path does not use it.
     pub(crate) attachment: Vec<u8>,
+    /// Told what became of the response once it was written.
+    pub(crate) delivery: Option<Delivery>,
 }
 
 impl Response {
@@ -67,7 +100,17 @@ impl Response {
     /// Result-bearing RPCs such as `fetch_data` ship the serialized `TResultBatch` here; other
     /// RPCs pass an empty attachment.
     pub(crate) fn with_attachment(body: Vec<u8>, attachment: Vec<u8>) -> Self {
-        Self { body, attachment }
+        Self {
+            body,
+            attachment,
+            delivery: None,
+        }
+    }
+
+    /// The same response, with a hook that is told whether it was delivered.
+    pub(crate) fn tracked(mut self, delivery: Option<Delivery>) -> Self {
+        self.delivery = delivery;
+        self
     }
 }
 
@@ -75,12 +118,14 @@ impl Response {
 ///
 /// Every StarRocks BRPC reply may carry an attachment, so the generated service trait returns
 /// this wrapper. Handlers that have no attachment return the bare message via `.into()`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Reply<M> {
     /// Protobuf response message.
     pub(crate) message: M,
     /// Optional response attachment bytes.
     pub(crate) attachment: Vec<u8>,
+    /// Told what became of the reply once it was written.
+    pub(crate) delivery: Option<Delivery>,
 }
 
 impl<M> Reply<M> {
@@ -89,7 +134,14 @@ impl<M> Reply<M> {
         Self {
             message,
             attachment,
+            delivery: None,
         }
+    }
+
+    /// The same reply, with a hook that is told whether it was delivered.
+    pub(crate) fn tracked(mut self, delivery: Option<Delivery>) -> Self {
+        self.delivery = delivery;
+        self
     }
 }
 
@@ -99,6 +151,7 @@ impl<M> From<M> for Reply<M> {
         Self {
             message,
             attachment: Vec::new(),
+            delivery: None,
         }
     }
 }

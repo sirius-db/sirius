@@ -328,3 +328,84 @@ needs it: a built fragment runs without it, and the call starts nothing.
 `lake_reason_catalog` lists every reason the library was compiled with, and
 `sirius_lake_abi_version_v1` returns the version of this interface, 1. A loader can look that
 symbol up before it binds any other of these symbols.
+
+## Submitting declared scans from the StarRocks compute node
+
+The experimental StarRocks compute node (`experimental/starrocks`) hands a translated plan that
+has declared scans to its engine with `FragmentExecutor::submit`, on a fragment of the kind
+described above. A plan without declared scans is executed with `execute`, as before, and keeps
+its errors and their text.
+
+**The gate.** Declared scans are submitted only when the compute node is started with
+`--lake-scan`, the engine library that is loaded reports version 1 of the interface, and the
+engine's own setting `lake_scan.enabled` is on; the compute node reads that setting once, when
+its engine comes up. Otherwise the service refuses the plan as `lake_disabled` in phase
+construction, before anything is declared, enqueued or executed. The engine's worker, asked
+directly, refuses the same way when the library lacks the interface or the engine's setting is
+off; the compute node's switch is the service's. The compute node looks the interface up when it
+starts and binds the engine's functions when they are first called, so it also starts against a
+library that is older than the interface: the gate is then closed, no set of stores is made, and
+plans without declared scans run as before. A plan with declared scans is gated whatever its
+sink. Only the root of a MySQL result is served: another fragment with declared scans is refused
+as `cn_lake_unsupported_topology`.
+
+**Acceptance.** A submission is accepted when the build of its fragment is committed. The worker
+tells the submission's `SubmissionObserver` at that point, with the attempt and the set of
+stores the fragment is bound to, before the fragment is prepared or run. A failure before that
+is a refusal; a failure after it — preparation, the run, its commit, the result — is the failure
+of an accepted submission. Both carry the class, the reason and the phase as the engine reported
+them. The observer's other notice, that the submission was handed to the queue, is for counting:
+it is not ordered with the acceptance.
+
+**Bounds.** `QueueLimits` bounds what the engine holds for submissions: how many wait or are
+worked on and what they weigh, how many fragments are built and have not run, and the bytes of
+the results that wait. The queue keeps a submission's plan encoded, as the bytes the build is
+given, and lets the decoded plan go before the submission is enqueued. A submission weighs those
+bytes, its declarations by the capacity of their names, locations, entity tags and ranges —
+twice, because the worker converts them into the engine's form — and its set of stores by the
+settings the set keeps. A share is taken before the thing it stands for is enqueued or kept and
+is given back when that thing is dropped. A submission that would pass a bound when it is
+admitted is refused as `lake_process_limit` in phase construction, a reason of the compute node
+that is not in the engine's catalog; the engine works on one submission at a time, so a further
+one is also refused there while the bound of built fragments or of waiting results is reached. A
+result that does not fit the bound of waiting results when it is ready fails its accepted
+submission as `lake_process_limit` in phase execution.
+
+**Stores.** The service checks the stores of a plan once, with `StoreSetHandle::checked`, and
+the worker binds the set it is given: the factory does not run on the worker. The same sets pass
+with and without the engine: a store needs its endpoint, its region and both keys; the endpoint
+is `http://host[:port]` or `https://host[:port]` with a port from 1 to 65535; the prefix is
+empty, `s3://bucket/` or `s3://bucket/prefix/`; equal stores of one prefix are one and different
+stores of one prefix are refused. A set that does not pass is refused as `cn_lake_invalid_store`
+in phase construction; a factory that fails for another reason is not such a refusal. The handle
+shows its stores without keys, user information or query. The properties themselves are plain
+data of whoever built them.
+
+**Results.** The service's store of results is the one owner of an instance id. It keeps one
+record per id, of one dispatch, with or without declared scans: a dispatch takes the id as soon
+as its request names the instance, before its plan is translated, so a fetch never gets the rows
+of an earlier dispatch of that id, however the new one ends. Until a dispatch is known to have
+declared scans it yields the id to a newer dispatch, and what it publishes later is dropped. For
+a dispatch with declared scans the record holds the encoded rows or the outcome the dispatch
+ended with. While such a dispatch is worked on, another dispatch of its id is refused — one with
+declared scans as `cn_lake_duplicate_instance` — and changes nothing, and a fetch waits for it
+and is answered from that dispatch or, when the id was dispatched again meanwhile, with an
+error. A fetch of a refused or failed instance fails with the outcome that was latched. The rows
+have a share of the bound of waiting results — or, when their executor has no such bound, of a
+bound of the store itself — until the transport has written and flushed the reply that carries
+them; a second fetch waits for that. When the transport reports that the reply was not written,
+the instance fails as `cn_result_delivery`, and later fetches get that failure, not an empty
+result. A result the service cannot encode is `cn_result_encoding`. A dispatch with declared
+scans that is given up before it ended — its executor unwound — fails its instance and replies
+with that failure, not with what unwound. Of the records of dispatches with declared scans that
+hold no rows, the last 4096 are kept.
+
+**What the frontend sees.** A status code for the class — `INVALID_ARGUMENT`,
+`NOT_IMPLEMENTED_ERROR`, `INTERNAL_ERROR` or `CANCELLED` — on the dispatch and on a fetch alike,
+and a message that holds the class, the engine's reason number or the name of one of the compute
+node's reasons listed here, and the phase. Nothing of the engine's text, of a location, of a
+column or of another reason's text goes to the frontend.
+
+The crate's feature `testing` adds seams for its tests — the service with an injected
+translation, and a witness of one attempt on the engine's worker. It is not for production
+builds.

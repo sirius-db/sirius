@@ -46,6 +46,9 @@ uuid = "1"
 default = ["sirius-engine"]
 # Bring up an embedded Sirius engine context for the compute node.
 sirius-engine = ["dep:sirius-ffi"]
+# Seams for the tests of this crate's users: the service with an injected translation and,
+# with the engine, the witness of an attempt on its worker. Not for production builds.
+testing = ["sirius-ffi?/testing"]
 
 [dependencies]
 anyhow.workspace = true
