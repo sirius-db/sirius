@@ -806,7 +806,58 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
   return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);
 }
 
+/// The edges that @p node and what is under it read.
+void reads_of(const sirius_plan_node& node, std::set<std::uint32_t>& edges)
+{
+  if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
+    edges.insert(source->port.edge_id);
+  }
+  if (auto* right = sirius_plan_node_right_input(&node)) { reads_of(*right, edges); }
+  if (auto* input = sirius_plan_node_input(&node)) { reads_of(*input, edges); }
+}
+
 }  // namespace
+
+std::vector<const sirius_plan*> in_dependency_order(std::span<const sirius_plan* const> plans)
+{
+  struct ends {
+    std::optional<std::uint32_t> sends;
+    std::set<std::uint32_t> reads;
+  };
+  std::vector<ends> of(plans.size());
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    if (auto sink = std::get_if<ir::exchange_sink>(&plans[i]->root->value)) {
+      of[i].sends = sink->port.edge_id;
+    }
+    reads_of(*plans[i]->root, of[i].reads);
+  }
+  // A plan that reads the edge it sends on is before itself, so it is never placed.
+  auto const before = [&](std::size_t first, std::size_t second) {
+    return of[first].sends && of[second].reads.contains(*of[first].sends);
+  };
+  // The first plan, in the order given, that has every plan before it placed: plans that
+  // nothing orders stay as they were given.
+  std::vector<const sirius_plan*> ordered;
+  std::vector<bool> placed(plans.size(), false);
+  while (ordered.size() < plans.size()) {
+    std::size_t next = 0;
+    for (; next < plans.size(); ++next) {
+      if (placed[next]) { continue; }
+      bool ready = true;
+      for (std::size_t other = 0; other < plans.size() && ready; ++other) {
+        ready = placed[other] || !before(other, next);
+      }
+      if (ready) { break; }
+    }
+    if (next == plans.size()) {
+      throw sirius::invalid_input_exception(
+        "in_dependency_order: the plans feed one another in a circle");
+    }
+    placed[next] = true;
+    ordered.push_back(plans[next]);
+  }
+  return ordered;
+}
 
 std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> plans,
                                             const execution_bindings& bindings)
@@ -817,7 +868,7 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
   // The edges the plans send on, in the order of the plans.
   std::vector<std::uint32_t> sent;
   std::shared_ptr<const sirius_plan_node> root;
-  for (const auto* plan : plans) {
+  for (const auto* plan : in_dependency_order(plans)) {
     const sirius_plan_node* body = plan->root.get();
     std::optional<exec::exchange_output> output;
     if (auto sink = std::get_if<ir::exchange_sink>(&body->value)) {
@@ -872,18 +923,15 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
     result.spec.exchange_output = last.mapped().output;
     unread.pop_back();
   }
+  // The plans feed one another in no circle, so one of them is read by none of them.
   auto under = std::make_shared<placement>();
-  if (root) { place_producers(*root, *senders, unread, *under); }
+  place_producers(*root, *senders, unread, *under);
   if (!unread.empty()) {
     return unsupported{
       "ExchangeSink",
       "edge " + std::to_string(unread.back()) +
         " is read by no plan of this process, and no plan after its sender has an exchange "
         "source that only other processes send to, which the sink could run under"};
-  }
-  // A sink that is under no source is in a circle that the root is not part of.
-  if (!root || under->size() != senders->size()) {
-    throw sirius::invalid_input_exception("prepare: the plans feed one another in a circle");
   }
   if (result.spec.exchange_output || !result.spec.inputs.empty()) {
     if (bindings.execution_id.empty()) {
