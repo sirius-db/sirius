@@ -46,31 +46,21 @@ enum class PlanNodeKind : sirius_plan_node_kind {
 enum class AggregateFunction : sirius_aggregate_function {
   count_star = SIRIUS_AGGREGATE_COUNT_STAR,
   sum        = SIRIUS_AGGREGATE_SUM,
-  avg        = SIRIUS_AGGREGATE_AVG,  ///< Its partial state is two columns: a sum and a count.
+  avg        = SIRIUS_AGGREGATE_AVG,
   min        = SIRIUS_AGGREGATE_MIN,
   max        = SIRIUS_AGGREGATE_MAX,
   count      = SIRIUS_AGGREGATE_COUNT  ///< Of the values of a column that are not NULL.
 };
-/// The half of a two-phase aggregation that PlanNode::aggregate() computes: partial states per
-/// worker, or the final merge of every worker's states. Or the whole of it: single computes
-/// final values from raw rows in one stage, where all rows of a group are on one worker.
+/// What PlanNode::aggregate() computes from its input: single, the only phase, computes the
+/// final value of each measure from the rows of the input.
 /// @code{.cpp}
-/// auto phase = sirius::AggregatePhase::partial;
+/// auto phase = sirius::AggregatePhase::single;
 /// @endcode
-enum class AggregatePhase : sirius_aggregate_phase {
-  partial = SIRIUS_AGGREGATE_PARTIAL,
-  final   = SIRIUS_AGGREGATE_FINAL,
-  single  = SIRIUS_AGGREGATE_SINGLE
-};
-/// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
-/// Int64 or Float64 input column, min and max give the least and the greatest value of one,
-/// count counts the values of one that are not NULL, and avg reads a Float64 one. In the final
-/// phase, the column is the input column that holds the measure's partial state. A count_star
-/// and a count are Int64, and a sum, a min and a max have their column's type. An avg is
-/// Float64: its partial phase gives two columns, the sum under the measure's name and an Int64
-/// count under `<name>.count`, and its final phase reads the sum at `column` and the count
-/// after it. In the single phase a measure reads its input as in the partial phase and gives
-/// its final value: an avg is one column.
+enum class AggregatePhase : sirius_aggregate_phase { single = SIRIUS_AGGREGATE_SINGLE };
+/// One aggregate measure. count_star ignores the column, sum adds an Int64 or Float64 input
+/// column, min and max give the least and the greatest value of one, count counts the values
+/// of one that are not NULL, and avg gives the mean of a Float64 one. A count_star and a count
+/// are Int64, a sum, a min and a max have their column's type, and an avg is Float64.
 /// @code{.cpp}
 /// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
 /// @endcode
@@ -652,19 +642,18 @@ class PlanNode {
     }
   }
 
-  /// Compute one phase of a grouped aggregation over this node. The output is the key
-  /// columns in the given order followed by one column per measure, of the type Measure
-  /// states (two for a partial avg: its Float64 sum, then its Int64 count), so a partial
-  /// aggregate's output is the state a final aggregate reads. A key or measure column out
-  /// of range, a repeated key, a measure column that is not Int64 or Float64 (an avg reads
-  /// Float64, and a final count Int64), a repeated output name, or neither a key nor a
-  /// measure returns ErrorCode::invalid_argument. With keys and no measure, every phase
-  /// gives the distinct keys.
+  /// Compute a grouped aggregation over this node: final values from its rows. The output is
+  /// the key columns in the given order followed by one column per measure, of the type
+  /// Measure states. Any phase but AggregatePhase::single, a key or measure column out of
+  /// range, a repeated key, a measure column that is not Int64 or Float64 (an avg reads
+  /// Float64), a repeated output name, or neither a key nor a measure returns
+  /// ErrorCode::invalid_argument. With keys and no measure, the aggregate gives the distinct
+  /// keys.
   /// @code{.cpp}
   /// std::size_t keys[] = {0};
   /// sirius::Measure measures[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
-  /// auto partial = scan->aggregate(sirius::AggregatePhase::partial, keys, measures);
-  /// if (!partial) return std::unexpected(partial.error());
+  /// auto counted = scan->aggregate(sirius::AggregatePhase::single, keys, measures);
+  /// if (!counted) return std::unexpected(counted.error());
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> aggregate(
     AggregatePhase phase,

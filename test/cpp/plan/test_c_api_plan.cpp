@@ -1582,7 +1582,8 @@ TEST_CASE("C project nodes over a file scan name their columns and keep to their
   CHECK(sirius_plan_project(leaf.get(), columns, 3, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
-TEST_CASE("C aggregates over a file scan give each phase its output columns", "[public_plan][plan]")
+TEST_CASE("C aggregates over a file scan give their keys and measures as columns",
+          "[public_plan][plan]")
 {
   const sirius_field fields[] = {{"flag", 4, SIRIUS_TYPE_STRING, 1},
                                  {"price", 5, SIRIUS_TYPE_FLOAT64, 0},
@@ -1592,14 +1593,15 @@ TEST_CASE("C aggregates over a file scan give each phase its output columns", "[
   schema_handle columns(raw_schema, sirius_schema_release);
   auto leaf             = scan(columns.get());
   sirius_plan_node* out = nullptr;
-  auto aggregate        = [&](const sirius_plan_node* input,
-                       sirius_aggregate_phase phase,
-                       std::vector<size_t> keys,
-                       std::vector<sirius_measure> measures) {
-    REQUIRE(
-      sirius_plan_aggregate(
-        input, phase, keys.data(), keys.size(), measures.data(), measures.size(), &out, nullptr) ==
-      SIRIUS_SUCCESS);
+  auto aggregate        = [&](std::vector<size_t> keys, std::vector<sirius_measure> measures) {
+    REQUIRE(sirius_plan_aggregate(leaf.get(),
+                                  SIRIUS_AGGREGATE_SINGLE,
+                                  keys.data(),
+                                  keys.size(),
+                                  measures.data(),
+                                  measures.size(),
+                                  &out,
+                                  nullptr) == SIRIUS_SUCCESS);
     return node_handle(out, sirius_plan_node_release);
   };
   const sirius_measure average = {SIRIUS_AGGREGATE_AVG, 1, "avg", 3};
@@ -1607,36 +1609,19 @@ TEST_CASE("C aggregates over a file scan give each phase its output columns", "[
   const sirius_measure sold    = {SIRIUS_AGGREGATE_COUNT, 2, "sold", 4};
   const sirius_measure most    = {SIRIUS_AGGREGATE_MAX, 2, "most", 4};
 
-  // A partial average is its sum and its count. A count is never NULL; an average and a
-  // maximum of no value are, whatever their column declares.
-  auto partial = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {average, rows, sold, most});
-  CHECK(sirius_plan_node_get_kind(partial.get()) == SIRIUS_NODE_AGGREGATE);
-  CHECK(sirius_plan_node_input(partial.get()) == leaf.get());
-  CHECK(columns_of(partial.get()) ==
-        "flag String?, avg Float64?, avg.count Int64, rows Int64, sold Int64, most Int64?");
-  // The final phase reads each state at its column, an average's count after its sum.
-  auto final = aggregate(partial.get(),
-                         SIRIUS_AGGREGATE_FINAL,
-                         {0},
-                         {{SIRIUS_AGGREGATE_AVG, 1, "avg", 3},
-                          {SIRIUS_AGGREGATE_COUNT_STAR, 3, "rows", 4},
-                          {SIRIUS_AGGREGATE_COUNT, 4, "sold", 4},
-                          {SIRIUS_AGGREGATE_MAX, 5, "most", 4}});
-  CHECK(columns_of(final.get()) ==
+  // A count is never NULL; an average and a maximum of no value are, whatever their column
+  // declares.
+  auto grouped = aggregate({0}, {average, rows, sold, most});
+  CHECK(sirius_plan_node_get_kind(grouped.get()) == SIRIUS_NODE_AGGREGATE);
+  CHECK(sirius_plan_node_input(grouped.get()) == leaf.get());
+  CHECK(columns_of(grouped.get()) ==
         "flag String?, avg Float64?, rows Int64, sold Int64, most Int64?");
-  CHECK(std::string(sirius_plan_describe(plan(final.get()).get())) ==
-        "Aggregate final keys=[flag] measures=[avg(avg), count(*), count(sold), max(most)]\n"
-        "└─ Aggregate partial keys=[flag] measures=[avg(price), count(*), count(units), "
-        "max(units)]\n"
-        "   └─ ParquetScan(path=\"missing.parquet\")\n");
-  // One phase gives the final columns from the raw rows.
-  auto single = aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0}, {average, rows, sold, most});
-  CHECK(columns_of(single.get()) == columns_of(final.get()));
+  CHECK(std::string(sirius_plan_describe(plan(grouped.get()).get())) ==
+        "Aggregate single keys=[flag] measures=[avg(price), count(*), count(units), max(units)]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n");
   // Measures without a key are one row, and keys without a measure are the distinct keys.
-  CHECK(columns_of(aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {rows}).get()) ==
-        "rows Int64");
-  CHECK(columns_of(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {2, 0}, {}).get()) ==
-        "units Int64?, flag String?");
+  CHECK(columns_of(aggregate({}, {rows}).get()) == "rows Int64");
+  CHECK(columns_of(aggregate({2, 0}, {}).get()) == "units Int64?, flag String?");
 
   auto refusal = [&](const sirius_plan_node* input,
                      sirius_aggregate_phase phase,
@@ -1654,17 +1639,18 @@ TEST_CASE("C aggregates over a file scan give each phase its output columns", "[
     return message;
   };
   CHECK(refusal(leaf.get(), 0, {0}, {rows}) == "Unknown aggregate phase");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE + 1, {0}, {rows}) == "Unknown aggregate phase");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {}) ==
         "Expected at least one key or measure");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {3}, {rows}) == "Key column is out of range");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0, 0}, {rows}) == "Duplicate key column");
-  // A sum reads a number, an average a Float64, and the state of a count is an Int64.
-  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_SUM, 0, "s", 1}}) ==
+  // A sum and a count of values read a number, and an average a Float64.
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_SUM, 0, "s", 1}}) ==
         "Measure column is not Int64 or Float64");
-  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_AVG, 2, "a", 1}}) ==
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_COUNT, 0, "c", 1}}) ==
+        "Measure column is not Int64 or Float64");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_AVG, 2, "a", 1}}) ==
         "Average column is not Float64");
-  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_FINAL, {}, {{SIRIUS_AGGREGATE_COUNT, 1, "c", 1}}) ==
-        "Measure column is not Int64");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_MAX, 3, "m", 1}}) ==
         "Measure column is out of range");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{7, 1, "m", 1}}) ==

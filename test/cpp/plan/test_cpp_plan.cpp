@@ -288,7 +288,8 @@ TEST_CASE("A C++ project node over a file scan names the columns its expressions
   CHECK_FALSE(scan.project({}).has_value());
 }
 
-TEST_CASE("A C++ aggregate over a file scan states the columns of each phase", "[cpp_plan][plan]")
+TEST_CASE("A C++ aggregate over a file scan states its keys and measures as columns",
+          "[cpp_plan][plan]")
 {
   using namespace sirius;
   Field fields[] = {{"flag", DataType::string, false},
@@ -301,25 +302,16 @@ TEST_CASE("A C++ aggregate over a file scan states the columns of each phase", "
                         {AggregateFunction::count, 2, "sold"}};
 
   // The key as the scan declares it, a sum and an average that a group without a value leaves
-  // NULL, and a count that is never NULL. A partial average is its sum and its count.
-  auto partial = scan.aggregate(AggregatePhase::partial, keys, measures).value();
-  CHECK(partial.kind() == PlanNodeKind::aggregate);
-  CHECK(partial.input().value().kind() == PlanNodeKind::parquet_scan);
-  CHECK(columns_of(partial) == "flag total? mean? mean.count sold");
-  CHECK(partial.schema().field(3).value().type == DataType::int64);
-  // The final phase reads each state at its column and gives the columns of a single phase.
-  Measure merged[] = {{AggregateFunction::sum, 1, "total"},
-                      {AggregateFunction::avg, 2, "mean"},
-                      {AggregateFunction::count, 4, "sold"}};
-  auto final_rows  = partial.aggregate(AggregatePhase::final, keys, merged).value();
-  auto single      = scan.aggregate(AggregatePhase::single, keys, measures).value();
-  CHECK(columns_of(final_rows) == "flag total? mean? sold");
-  CHECK(columns_of(single) == columns_of(final_rows));
-  CHECK(final_rows.schema().field(2).value().type == DataType::float64);
-  CHECK(Plan::from_root(final_rows).value().describe().value() ==
-        "Aggregate final keys=[flag] measures=[sum(total), avg(mean), count(sold)]\n"
-        "└─ Aggregate partial keys=[flag] measures=[sum(price), avg(price), count(units)]\n"
-        "   └─ ParquetScan(path=\"missing.parquet\")\n");
+  // NULL, and a count that is never NULL.
+  auto grouped = scan.aggregate(AggregatePhase::single, keys, measures).value();
+  CHECK(grouped.kind() == PlanNodeKind::aggregate);
+  CHECK(grouped.input().value().kind() == PlanNodeKind::parquet_scan);
+  CHECK(columns_of(grouped) == "flag total? mean? sold");
+  CHECK(grouped.schema().field(2).value().type == DataType::float64);
+  CHECK(grouped.schema().field(3).value().type == DataType::int64);
+  CHECK(Plan::from_root(grouped).value().describe().value() ==
+        "Aggregate single keys=[flag] measures=[sum(price), avg(price), count(units)]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n");
   CHECK(columns_of(scan.aggregate(AggregatePhase::single, {}, measures).value()) ==
         "total? mean? sold");
 
@@ -330,14 +322,12 @@ TEST_CASE("A C++ aggregate over a file scan states the columns of each phase", "
   };
   Measure of_string[]   = {{AggregateFunction::sum, 0, "s"}};
   Measure of_int64[]    = {{AggregateFunction::avg, 2, "a"}};
-  Measure of_float64[]  = {{AggregateFunction::count_star, 1, "c"}};
   Measure like_a_key[]  = {{AggregateFunction::count_star, 0, "flag"}};
   std::size_t twice[]   = {0, 0};
   std::size_t outside[] = {3};
-  refused(scan.aggregate(AggregatePhase::partial, keys, of_string),
+  refused(scan.aggregate(AggregatePhase::single, keys, of_string),
           "Measure column is not Int64 or Float64");
-  refused(scan.aggregate(AggregatePhase::partial, keys, of_int64), "Average column is not Float64");
-  refused(scan.aggregate(AggregatePhase::final, keys, of_float64), "Measure column is not Int64");
+  refused(scan.aggregate(AggregatePhase::single, keys, of_int64), "Average column is not Float64");
   refused(scan.aggregate(AggregatePhase::single, keys, like_a_key), "Duplicate output column name");
   refused(scan.aggregate(AggregatePhase::single, twice, measures), "Duplicate key column");
   refused(scan.aggregate(AggregatePhase::single, outside, measures), "Key column is out of range");

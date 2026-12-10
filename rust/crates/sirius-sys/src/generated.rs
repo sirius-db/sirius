@@ -154,27 +154,20 @@ pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_7 = 4;
 pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_7 = 5;
 pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_7 = 6;
 pub type _bindgen_ty_7 = ::core::ffi::c_uint;
-/** Fixed-width selector of the half of a two-phase aggregation a node computes, or of the
- whole of it: SIRIUS_AGGREGATE_SINGLE computes final values from raw rows in one stage. A host
- states it only where all rows of a group are on one worker.*/
+/** Fixed-width selector of what an aggregate computes from its input.
+ SIRIUS_AGGREGATE_SINGLE, the only phase, computes the final value of each measure from the
+ rows of the input.*/
 pub type sirius_aggregate_phase = u32;
-pub const SIRIUS_AGGREGATE_PARTIAL: _bindgen_ty_8 = 1;
-pub const SIRIUS_AGGREGATE_FINAL: _bindgen_ty_8 = 2;
-pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_8 = 3;
+pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_8 = 1;
 pub type _bindgen_ty_8 = ::core::ffi::c_uint;
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  name; factories copy it.
 
- In the partial phase, COUNT_STAR counts the rows of a group and ignores column, SUM adds the
- Int64 or Float64 input column at column, MIN and MAX give the least and the greatest value of
- one, COUNT counts the values of one that are not NULL, and AVG reads a Float64 one. In the
- final phase, column is the input column that holds the measure's partial state, and the
- states of a group are merged. A COUNT_STAR and a COUNT are Int64 and not nullable, and their
- state is that count; a SUM, a MIN and a MAX have their column's type and are nullable. An AVG
- is Float64 and nullable: its partial phase gives its sum under the measure's name and its
- Int64 count under `<name>.count`, and its final phase reads the sum at column and the count
- after it. In the single phase a measure reads its input as in the partial phase and gives its
- final value: an AVG is one column.*/
+ COUNT_STAR counts the rows of a group and ignores column, SUM adds the Int64 or Float64 input
+ column at column, MIN and MAX give the least and the greatest value of one, COUNT counts the
+ values of one that are not NULL, and AVG gives the mean of a Float64 one. A COUNT_STAR and a
+ COUNT are Int64 and not nullable; a SUM, a MIN and a MAX have their column's type and are
+ nullable; an AVG is Float64 and nullable.*/
 #[repr(C)]
 pub struct sirius_measure {
     pub function: sirius_aggregate_function,
@@ -675,23 +668,19 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Create one phase of a grouped aggregation. keys are distinct zero-based input column
- positions. The output schema is the key columns in the given order, as the input declares
- them, followed by one column per measure (two for a partial SIRIUS_AGGREGATE_AVG: its sum,
- then its count as `<name>.count`), so the output of a partial aggregate is the state a final
- aggregate reads. A partial aggregate may run once per worker; a final aggregate
- needs every state of a group in its input, and a single aggregate every row of it. At least
- one key or measure is required, and
- output names must be unique. With keys and no measure, every phase gives the distinct keys:
- the output schema is the keys, which are also the state between a partial and a final
- aggregate. input and out_node must not be NULL; keys may be NULL when
- key_count is zero, and measures when measure_count is zero.
+    /** Create a grouped aggregation, which computes final values from the rows of the input. phase
+ is SIRIUS_AGGREGATE_SINGLE; any other value is refused. keys are distinct zero-based input
+ column positions. The output schema is the key columns in the given order, as the input
+ declares them, followed by one column per measure. At least one key or measure is required,
+ and output names must be unique. With keys and no measure, the aggregate gives the distinct
+ keys: the output schema is the keys. input and out_node must not be NULL; keys may be NULL
+ when key_count is zero, and measures when measure_count is zero.
  ```c
  size_t key = 0;
  sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
- sirius_plan_node *partial = NULL;
- sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_PARTIAL, &key, 1,
- &count, 1, &partial, NULL);
+ sirius_plan_node *counted = NULL;
+ sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_SINGLE, &key, 1,
+ &count, 1, &counted, NULL);
  ```*/
     pub fn sirius_plan_aggregate(
         input: *const sirius_plan_node,

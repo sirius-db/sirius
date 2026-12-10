@@ -303,9 +303,8 @@ std::string describer::node_text(const sirius_plan_node& node)
                   : std::string(functions[measure.function - SIRIUS_AGGREGATE_SUM]) + "(" +
                       absl::CHexEscape(input.fields[measure.column].name) + ")";
   }
-  constexpr std::array phases{"partial", "final", "single"};
-  return std::string("Aggregate ") + phases[value.phase - 1] + " keys=[" +
-         column_names(input, &value.keys) + "] measures=[" + measures + "]";
+  return "Aggregate single keys=[" + column_names(input, &value.keys) + "] measures=[" + measures +
+         "]";
 }
 std::string describer::tree_text(const sirius_plan_node& node,
                                  const std::string& first,
@@ -825,13 +824,12 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Aggregate input is NULL");
-    require(phase >= SIRIUS_AGGREGATE_PARTIAL && phase <= SIRIUS_AGGREGATE_SINGLE,
-            "Unknown aggregate phase");
+    require(phase == SIRIUS_AGGREGATE_SINGLE, "Unknown aggregate phase");
     require(key_count || measure_count, "Expected at least one key or measure");
     require((keys || !key_count) && (measures || !measure_count), "Keys or measures are NULL");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     const auto& columns = input->schema->fields;
-    aggregate value{acquire(input), phase, {}, {}};
+    aggregate value{acquire(input), {}, {}};
     std::vector<field> output;
     std::set<std::string> names;
     for (size_t i = 0; i < key_count; ++i) {
@@ -847,29 +845,18 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
       require(measure.function >= SIRIUS_AGGREGATE_COUNT_STAR &&
                 measure.function <= SIRIUS_AGGREGATE_COUNT,
               "Unknown aggregate function");
-      bool averages = measure.function == SIRIUS_AGGREGATE_AVG;
-      bool counts   = measure.function == SIRIUS_AGGREGATE_COUNT_STAR ||
+      bool counts = measure.function == SIRIUS_AGGREGATE_COUNT_STAR ||
                     measure.function == SIRIUS_AGGREGATE_COUNT;
-      // Only a count of rows reads no column: every other measure reads one, the Int64 states
-      // of a count or the Int64 or Float64 input of a count of values, or the input or states
-      // of a sum, a min or a max.
-      bool counts_rows =
-        measure.function == SIRIUS_AGGREGATE_COUNT_STAR && phase != SIRIUS_AGGREGATE_FINAL;
+      bool counts_rows      = measure.function == SIRIUS_AGGREGATE_COUNT_STAR;
       sirius_data_type type = SIRIUS_TYPE_INT64;
       if (!counts_rows) {
         require(measure.column < columns.size(), "Measure column is out of range");
         type = columns[measure.column].type;
-        if (averages) {
-          // The state of an average is its sum, then its count.
+        if (measure.function == SIRIUS_AGGREGATE_AVG) {
           require(type == SIRIUS_TYPE_FLOAT64, "Average column is not Float64");
-          require(phase != SIRIUS_AGGREGATE_FINAL ||
-                    (measure.column + 1 < columns.size() &&
-                     columns[measure.column + 1].type == SIRIUS_TYPE_INT64),
-                  "Average state has no Int64 count after its sum");
         } else {
-          bool state = counts && phase == SIRIUS_AGGREGATE_FINAL;
-          require(type == SIRIUS_TYPE_INT64 || (type == SIRIUS_TYPE_FLOAT64 && !state),
-                  state ? "Measure column is not Int64" : "Measure column is not Int64 or Float64");
+          require(type == SIRIUS_TYPE_INT64 || type == SIRIUS_TYPE_FLOAT64,
+                  "Measure column is not Int64 or Float64");
           if (counts) { type = SIRIUS_TYPE_INT64; }
         }
       }
@@ -877,12 +864,7 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
       require(is_valid_utf8(name), "Measure name is not UTF-8");
       require(names.insert(name).second, "Duplicate output column name");
       value.measures.push_back({measure.function, counts_rows ? 0 : measure.column});
-      auto count = name + ".count";
       output.push_back({std::move(name), type, !counts});
-      if (averages && phase == SIRIUS_AGGREGATE_PARTIAL) {
-        require(names.insert(count).second, "Duplicate output column name");
-        output.push_back({std::move(count), SIRIUS_TYPE_INT64, false});
-      }
     }
     owner<sirius_schema> schema(new sirius_schema(std::move(output)));
     return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);

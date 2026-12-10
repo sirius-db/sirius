@@ -131,7 +131,6 @@ struct measure {
 };
 struct aggregate {
   owner<sirius_plan_node> input;
-  sirius_aggregate_phase phase;
   std::vector<size_t> keys;
   std::vector<measure> measures;
 };

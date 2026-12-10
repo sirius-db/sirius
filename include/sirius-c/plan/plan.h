@@ -21,11 +21,11 @@ extern "C" {
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
  * A plan is a tree of nodes. Its leaf is a Parquet scan of a local file or of an S3 object. Over
- * it are filters, project nodes, aggregates in a partial, a final or a single phase, sorts and
- * top-N nodes. Expressions are column references, literals, comparisons, AND, OR and NOT,
- * arithmetic, CASE, NULL tests, casts and calls of the builtin functions `like`, `year` and
- * `substring`. Each node retains its input. Nodes are never fused or reordered. Node chains and
- * expression trees are limited to 256 levels to bound traversal and destruction stack use.
+ * it are filters, project nodes, aggregates, sorts and top-N nodes. Expressions are column
+ * references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests, casts and
+ * calls of the builtin functions `like`, `year` and `substring`. Each node retains its input.
+ * Nodes are never fused or reordered. Node chains and expression trees are limited to 256
+ * levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -392,24 +392,19 @@ enum {
   SIRIUS_AGGREGATE_MAX        = 5,
   SIRIUS_AGGREGATE_COUNT      = 6
 };
-/** Fixed-width selector of the half of a two-phase aggregation a node computes, or of the
- * whole of it: SIRIUS_AGGREGATE_SINGLE computes final values from raw rows in one stage. A host
- * states it only where all rows of a group are on one worker. */
+/** Fixed-width selector of what an aggregate computes from its input.
+ * SIRIUS_AGGREGATE_SINGLE, the only phase, computes the final value of each measure from the
+ * rows of the input. */
 typedef uint32_t sirius_aggregate_phase;
-enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2, SIRIUS_AGGREGATE_SINGLE = 3 };
+enum { SIRIUS_AGGREGATE_SINGLE = 1 };
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  * name; factories copy it.
  *
- * In the partial phase, COUNT_STAR counts the rows of a group and ignores column, SUM adds the
- * Int64 or Float64 input column at column, MIN and MAX give the least and the greatest value of
- * one, COUNT counts the values of one that are not NULL, and AVG reads a Float64 one. In the
- * final phase, column is the input column that holds the measure's partial state, and the
- * states of a group are merged. A COUNT_STAR and a COUNT are Int64 and not nullable, and their
- * state is that count; a SUM, a MIN and a MAX have their column's type and are nullable. An AVG
- * is Float64 and nullable: its partial phase gives its sum under the measure's name and its
- * Int64 count under `<name>.count`, and its final phase reads the sum at column and the count
- * after it. In the single phase a measure reads its input as in the partial phase and gives its
- * final value: an AVG is one column.
+ * COUNT_STAR counts the rows of a group and ignores column, SUM adds the Int64 or Float64 input
+ * column at column, MIN and MAX give the least and the greatest value of one, COUNT counts the
+ * values of one that are not NULL, and AVG gives the mean of a Float64 one. A COUNT_STAR and a
+ * COUNT are Int64 and not nullable; a SUM, a MIN and a MAX have their column's type and are
+ * nullable; an AVG is Float64 and nullable.
  */
 typedef struct sirius_measure {
   sirius_aggregate_function function;
@@ -417,23 +412,19 @@ typedef struct sirius_measure {
   const char* name;
   size_t name_size;
 } sirius_measure;
-/** Create one phase of a grouped aggregation. keys are distinct zero-based input column
- * positions. The output schema is the key columns in the given order, as the input declares
- * them, followed by one column per measure (two for a partial SIRIUS_AGGREGATE_AVG: its sum,
- * then its count as `<name>.count`), so the output of a partial aggregate is the state a final
- * aggregate reads. A partial aggregate may run once per worker; a final aggregate
- * needs every state of a group in its input, and a single aggregate every row of it. At least
- * one key or measure is required, and
- * output names must be unique. With keys and no measure, every phase gives the distinct keys:
- * the output schema is the keys, which are also the state between a partial and a final
- * aggregate. input and out_node must not be NULL; keys may be NULL when
- * key_count is zero, and measures when measure_count is zero.
+/** Create a grouped aggregation, which computes final values from the rows of the input. phase
+ * is SIRIUS_AGGREGATE_SINGLE; any other value is refused. keys are distinct zero-based input
+ * column positions. The output schema is the key columns in the given order, as the input
+ * declares them, followed by one column per measure. At least one key or measure is required,
+ * and output names must be unique. With keys and no measure, the aggregate gives the distinct
+ * keys: the output schema is the keys. input and out_node must not be NULL; keys may be NULL
+ * when key_count is zero, and measures when measure_count is zero.
  * @code{.c}
  * size_t key = 0;
  * sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
- * sirius_plan_node *partial = NULL;
- * sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_PARTIAL, &key, 1,
- * &count, 1, &partial, NULL);
+ * sirius_plan_node *counted = NULL;
+ * sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_SINGLE, &key, 1,
+ * &count, 1, &counted, NULL);
  * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
