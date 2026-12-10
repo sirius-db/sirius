@@ -18,7 +18,6 @@
 
 #include "creator/task_creator.hpp"
 #include "cudf/binaryop.hpp"
-#include "cudf/concatenate.hpp"
 #include "cudf/copying.hpp"
 #include "cudf/groupby.hpp"
 #include "cudf/join/distinct_hash_join.hpp"
@@ -2763,10 +2762,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
             auto result   = slot.hash_table->inner_join(probe_keys, {}, stream);
             left_indices  = std::move(result.first);
             right_indices = std::move(result.second);
-            if (slot.build_match_counts) {
-              count_probe_matches(
-                *slot.build_match_counts, left_full, *left_indices, *right_indices, stream);
-            } else {
+            // Marks can be set twice; counts are added at the end of the task (see below).
+            if (slot.build_matched) {
               mark_build_matches(*slot.build_matched, *right_indices, stream);
             }
             streamed_right_probe = &slot;
@@ -3088,43 +3085,38 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
 
   if (streamed_right_probe != nullptr) {
     auto& slot = *streamed_right_probe;
-    std::unique_ptr<cudf::table> out;
-    if (!_build_counts) {
-      out = gather_join_table(join_type,
-                              left_full,
-                              right_full,
-                              lhs_output_columns.col_idxs,
-                              rhs_output_columns.col_idxs,
-                              std::move(left_indices),
-                              std::move(right_indices),
-                              stream);
-    }
-    // Unmatched rows may be read only once this probe's marks have landed.
-    stream.sync();
-    bool const last_probe = slot.probes_in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1;
-    // Task completion schedules only downstream operators, so when the probe side has already
-    // finished, the last probe of a partition emits its unmatched rows itself.
-    auto* probe_port  = get_port("default");
-    bool unissued     = false;
-    auto const parted = dynamic_cast<const partitioned_operator_data*>(&input_data);
-    if (last_probe && probe_port->src_pipeline &&
-        probe_port->src_pipeline->is_pipeline_finished() &&
-        probe_port->repo->size(parted->get_partition_idx().value()) == 0 &&
-        slot.unmatched_issued.compare_exchange_strong(unissued, true)) {
-      auto unmatched = unmatched_build_table(slot, left_full, right_full, stream);
-      out = out ? cudf::concatenate(std::vector<cudf::table_view>{out->view(), unmatched->view()},
-                                    stream)
-                : std::move(unmatched);
-      stream.sync();
-      release_streamed_slot(slot);
-    }
-    if (!out) {
-      out = build_count_table(
-        rmm::device_uvector<std::int64_t>(0, stream), cudf::slice(right_full, {0, 0})[0], stream);
-    }
-    return std::make_unique<pipelineable_operator_data>(
+    // An OOM retry runs this task again on the same probe batch. So everything that allocates
+    // comes before the counts change, and the unmatched rows go out in a task of their own.
+    auto out    = _build_counts ? build_count_table(rmm::device_uvector<std::int64_t>(0, stream),
+                                                 cudf::slice(right_full, {0, 0})[0],
+                                                 stream)
+                                : gather_join_table(join_type,
+                                                 left_full,
+                                                 right_full,
+                                                 lhs_output_columns.col_idxs,
+                                                 rhs_output_columns.col_idxs,
+                                                 std::move(left_indices),
+                                                 std::move(right_indices),
+                                                 stream);
+    auto output = std::make_unique<pipelineable_operator_data>(
       std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
         std::move(out), *input_batches[0].get_memory_space(), stream, batch_telemetry())});
+    if (_build_counts) {
+      count_probe_matches(
+        *slot.build_match_counts, left_full, *left_indices, *right_indices, stream);
+    }
+    // The emit task reads the marks or counts on another stream.
+    stream.sync();
+    bool const drained = slot.probes_in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1;
+    // Nothing else polls this join once its probe pipeline has finished, so the last probe task
+    // requests the emit task. If the probe pipeline finishes later, its completion polls instead.
+    if (auto* probe_port = get_port("default");
+        drained && probe_port->src_pipeline && probe_port->src_pipeline->is_pipeline_finished()) {
+      if (auto pipeline = get_pipeline(); pipeline && pipeline->get_task_creator()) {
+        pipeline->get_task_creator()->schedule(this);
+      }
+    }
+    return output;
   }
 
   return gather_join_output(join_type,
@@ -3197,8 +3189,8 @@ std::unique_ptr<cudf::table> sirius_physical_hash_join::unmatched_build_table(
       CUDF_CUDA_TRY(cudaMemsetAsync(
         slot.build_match_counts->data(), 0, rows * sizeof(std::int64_t), stream.get()));
     }
-    auto counts = std::move(*slot.build_match_counts);
-    slot.build_match_counts.reset();
+    // A copy: the slot keeps its counts until the output exists, for an OOM retry of this task.
+    rmm::device_uvector<std::int64_t> counts(*slot.build_match_counts, stream);
     return build_count_table(std::move(counts), build_view, stream);
   }
   auto build_rows = unmatched_build_rows(slot.build_matched.get(), build_view.num_rows(), stream);
