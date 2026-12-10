@@ -55,10 +55,26 @@ struct credit_message {
   bool operator==(credit_message const&) const = default;
 };
 
+/// Size of the input represented by a collective contribution.
+struct input_size {
+  std::uint64_t bytes                      = 0;
+  std::uint64_t rows                       = 0;
+  bool operator==(input_size const&) const = default;
+};
+
+/// local covers one sender. planner is a query-wide fallback and may be repeated on peers.
+struct input_estimate {
+  input_size local{};
+  input_size planner{};
+
+  bool operator==(input_estimate const&) const = default;
+};
+
 /// The sender sent @p batches batches of @p stream in all, and will send no more.
 struct end_message {
   std::uint64_t stream{0};
   std::uint64_t batches{0};
+  input_estimate input{};
 
   bool operator==(end_message const&) const = default;
 };

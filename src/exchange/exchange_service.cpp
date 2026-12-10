@@ -97,9 +97,9 @@ exchange_service::exchange_service(fabric& fabric,
                               r->on_batch(from, batch, std::move(data));
                             }
                           },
-                          [this](stream_id stream, worker_t from) {
-                            if (auto r = receiver_of(stream, {from, 0, nullptr})) {
-                              r->on_end(from);
+                          [this](stream_id stream, worker_t from, input_estimate input) {
+                            if (auto r = receiver_of(stream, {from, 0, nullptr, input})) {
+                              r->on_end_with_estimate(from, input);
                             }
                           },
                           [this](std::exception_ptr error) {
@@ -242,7 +242,7 @@ void exchange_service::attach(stream_id stream, std::shared_ptr<inbound> receive
         if (e.data) {
           receiver->on_batch(e.from, e.batch, std::move(e.data));
         } else {
-          receiver->on_end(e.from);
+          receiver->on_end_with_estimate(e.from, e.input);
         }
       }
       _held.erase(it);
@@ -294,10 +294,10 @@ void exchange_service::send(stream_id stream,
   }
 }
 
-void exchange_service::close(stream_id stream, worker_t to)
+void exchange_service::close(stream_id stream, worker_t to, input_estimate input)
 {
   throw_if_failed();
-  if (auto const running = running_transport()) { running->close(stream, to); }
+  if (auto const running = running_transport()) { running->close(stream, to, input); }
 }
 
 std::shared_ptr<transport> exchange_service::running_transport()

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exchange/messages.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
 #include <cudf/table/table.hpp>
@@ -59,12 +60,14 @@ class cross_worker_sort_boundaries {
     //! The bytes the operator samples before it asks, 0 for all its input; a smaller sample_bytes
     //! is a short input.
     std::size_t target_sample_bytes = 0;
-    //! Partitions this process keeps, at most.
+    //! Partitions suggested by the local input, used to size its key summary.
     std::size_t num_parts = 1;
     telemetry::batch_telemetry_info telemetry;
     //! Whether make() may cut inside the rows equal to a boundary: it then returns
     //! sort_boundaries::equal_key_fractions.
     bool split_equal_keys = false;
+    exchange::input_estimate input{};
+    std::size_t target_range_bytes = 0;
   };
 
   /**
