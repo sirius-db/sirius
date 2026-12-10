@@ -26,8 +26,10 @@
 #include <catch.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/scoped_sirius_setting.hpp>
+#include <utils/scoped_temp_directory.hpp>
 
 #include <cstdint>
+#include <string>
 
 namespace {
 
@@ -56,13 +58,28 @@ class RowSelectorFixture : public sirius::test::GpuExecutionFixture {
     run_ok(
       "INSERT INTO sel_tie VALUES (1, 1, 1, 10), (1, 1, 5, 20), (1, 2, 9, 30), "
       "(2, NULL, 6, 60), (2, 3, 2, 40), (2, 3, 8, 50);");
+    run_ok("CREATE TABLE sel_mode (k INTEGER, x VARCHAR);");
+    run_ok(
+      "INSERT INTO sel_mode VALUES (1, 'a'), (1, 'b'), (1, 'b'), (2, 'c'), (2, 'c'), (2, 'c'), "
+      "(2, 'a'), (2, 'a'), (3, NULL), (3, NULL), (3, 'd'), (4, NULL);");
+    // Group 1's first row under `t` has a NULL `l`, and group 2's an empty one.
+    run_ok(
+      "COPY (SELECT * FROM (VALUES (1, 1, NULL::BIGINT[]), (1, 2, [20, 200]), (1, 3, [30]), "
+      "(2, 5, []), (2, 6, [50, NULL]), (3, NULL, [70])) v(k, t, l)) TO '" +
+      temp.directory + "/sel_list.parquet' (FORMAT PARQUET);");
     run_ok("CHECKPOINT;");
   }
+
+ protected:
+  sirius::test::scoped_temp_directory temp;
+  /// Parquet, because the DuckDB-native scan does not read a LIST column.
+  std::string const sel_list = "read_parquet('" + temp.directory + "/sel_list.parquet')";
 };
 
 /// Two million rows over a thousand keys, with `t` and `u` distinct. Groups with `k % 10 = 0` have
 /// eligible `p` rows only after row 1,800,000, so in late scan batches, and groups with
-/// `k % 10 = 1` have none. `sel_typed` carries the same rows as DECIMAL, VARCHAR and DATE.
+/// `k % 10 = 1` have none. `sel_typed` carries the same rows as DECIMAL, VARCHAR and DATE, and
+/// `sel_list_big` as a LIST.
 class RowSelectorBulkFixture : public sirius::test::GpuExecutionFixture {
  public:
   RowSelectorBulkFixture()
@@ -75,8 +92,17 @@ class RowSelectorBulkFixture : public sirius::test::GpuExecutionFixture {
     run_ok(
       "CREATE TABLE sel_typed AS SELECT k, t, u, p, CAST(v AS DECIMAL(18, 2)) AS d, "
       "CAST(w AS VARCHAR) AS s, DATE '2000-01-01' + CAST(w % 3650 AS INTEGER) AS dt FROM sel_big;");
+    run_ok(
+      "COPY (SELECT k, t, "
+      "CASE WHEN v IS NULL THEN NULL WHEN w % 5 = 0 THEN []::BIGINT[] ELSE [v, w] END AS l "
+      "FROM sel_big) TO '" +
+      temp.directory + "/sel_list_big.parquet' (FORMAT PARQUET);");
     run_ok("CHECKPOINT;");
   }
+
+ protected:
+  sirius::test::scoped_temp_directory temp;
+  std::string const sel_list_big = "read_parquet('" + temp.directory + "/sel_list_big.parquet')";
 };
 
 }  // namespace
@@ -196,12 +222,16 @@ TEST_CASE_METHOD(RowSelectorFixture,
                  "gpu_execution mode runs on the GPU",
                  "[integration][gpu_execution][aggregate][row_selector]")
 {
-  run_ok("CREATE TABLE sel_mode (k INTEGER, x VARCHAR);");
-  run_ok(
-    "INSERT INTO sel_mode VALUES (1, 'a'), (1, 'b'), (1, 'b'), (2, 'c'), (2, 'c'), (2, 'c'), "
-    "(2, 'a'), (2, 'a'), (3, NULL), (3, NULL), (3, 'd'), (4, NULL);");
-  run_ok("CHECKPOINT;");
   compare_gpu_vs_cpu("SELECT k, mode(x) FROM sel_mode GROUP BY k");
+}
+
+// A LIST value is carried through the selector's gather like any other column.
+TEST_CASE_METHOD(RowSelectorFixture,
+                 "gpu_execution NULL-keeping selectors over a LIST run on the GPU",
+                 "[integration][gpu_execution][aggregate][row_selector][list]")
+{
+  compare_gpu_vs_cpu("SELECT k, first(l ORDER BY t), last(l ORDER BY t), arg_min_null(l, t) FROM " +
+                     sel_list + " GROUP BY k");
 }
 
 TEST_CASE_METHOD(RowSelectorFixture,
@@ -258,6 +288,8 @@ TEST_CASE_METHOD(RowSelectorBulkFixture,
   compare_gpu_vs_cpu(
     "SELECT k, last(s ORDER BY t) FILTER (WHERE p), arg_min(d, t), max_by(dt, u) FROM sel_typed "
     "GROUP BY k");
+  compare_gpu_vs_cpu("SELECT k, first(l ORDER BY t), last(l ORDER BY t), arg_min_null(l, t) FROM " +
+                     sel_list_big + " GROUP BY k");
   // Each value is its own key, so the partials are the output: a partition's lone batch passes
   // through the merge as is, and several merge with no projection after.
   compare_gpu_vs_cpu(
@@ -314,6 +346,15 @@ TEST_CASE_METHOD(RowSelectorFixture,
     expect_plan_fallback_matches_cpu(query);
   }
 
+  SECTION("a NULL-skipping selector over a LIST")
+  {
+    auto const* selector = GENERATE("arg_max(l, t)", "any_value(l ORDER BY t)");
+    expect_plan_fallback_matches_cpu(std::string("SELECT k, ") + selector + " FROM " + sel_list +
+                                     " GROUP BY k");
+  }
+
   SECTION("a NULL-keeping selector over a STRUCT still runs on the GPU")
-  { compare_gpu_vs_cpu("SELECT k, arg_max_null({'a': v}, t) FROM sel GROUP BY k"); }
+  {
+    compare_gpu_vs_cpu("SELECT k, arg_max_null({'a': v}, t) FROM sel GROUP BY k");
+  }
 }

@@ -3571,8 +3571,10 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
     REQUIRE(chain.block.selectors.size() == 1);
-    REQUIRE(chain.block.source_columns.size() == 2);
+    CHECK(chain.block.source_columns == std::vector<int>{1, 2});
     CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{1, 0});
+    CHECK(chain.block.selectors[0].order.column_order ==
+          std::vector<cudf::order>{ascending, descending});
   }
 
   SECTION("FIRSTs under different ORDER BYs get one selector each")
