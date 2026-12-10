@@ -462,11 +462,6 @@ TEST_CASE("prepare() returns the node that the engine cannot run, and why", "[pl
   CHECK(refused.node == "ParquetScan");
   CHECK_THAT(refused.reason, ContainsSubstring("S3 object"));
 
-  refused = refusal_of(lines.runtime_filter_sink(7, 0).value());
-  CHECK(refused.node == "RuntimeFilterSink");
-  refused = refusal_of(counted(lines.runtime_filter_source(7, 0, FilterWait::never).value()));
-  CHECK(refused.node == "RuntimeFilterSource");
-
   // The engine builds a join from its right input.
   auto const others = flags({{"/data/b.parquet", 0, 100}});
   for (auto const side : {JoinBuildSide::auto_, JoinBuildSide::left}) {
@@ -1219,4 +1214,278 @@ TEST_CASE("a lowered nested-loop join is a cross product, under a FILTER where i
     CHECK(
       filter.children[0]->Cast<sirius::op::sirius_physical_nested_loop_join>().conditions.empty());
   });
+}
+
+TEST_CASE("a runtime filter is built by a join and applied by the scans under its left input",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  ScanSplit line_splits[]  = {{data_path("lineitem"), 0, 100}};
+  ScanSplit order_splits[] = {{data_path("orders"), 0, 100}};
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, true},
+                              {"l_shipmode", DataType::string, true},
+                              {"l_discount", DataType::float64, true}};
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, true},
+                              {"o_clerk", DataType::string, true},
+                              {"o_totalprice", DataType::float64, true}};
+  auto const lines =
+    PlanNode::scan_parquet_splits("lineitem", line_splits, schema_of(line_fields)).value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, schema_of(order_fields)).value();
+  std::size_t key[]        = {0};
+  std::size_t text_key[]   = {1};
+  std::size_t number_key[] = {2};
+  /// @p left probes @p right in a left semi join on the columns @p keys.
+  auto const semi =
+    [](const PlanNode& left, const PlanNode& right, std::span<const std::size_t> keys) {
+      return left.hash_join(right, JoinType::left_semi, JoinBuildSide::right, keys, keys).value();
+    };
+  auto const applied = [&](std::size_t column, FilterWait wait = FilterWait::build) {
+    return lines.runtime_filter_source(7, column, wait).value();
+  };
+  auto const built = [&](std::size_t column) {
+    return orders.runtime_filter_sink(7, column).value();
+  };
+
+  one.in_transaction([&] {
+    // The sink on the join's right input makes the join build the filter, and the source over
+    // the scan puts the scan under the endpoint that applies it.
+    auto const body = one.operators_of(plan_of(semi(applied(0), built(0), key)));
+    REQUIRE(body->type == T::HASH_JOIN);
+    CHECK(body->Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+    // Neither node is an operator: the join's inputs are the scans.
+    CHECK(body->children[1]->children[0]->children[0]->type == T::GPU_SCAN);
+    REQUIRE(body->children[0]->children[0]->children[0]->type == T::DYNAMIC_FILTER);
+    // The scan makes no task before the join's right input is complete, and sends the task
+    // creator on to that input meanwhile.
+    auto& scan = *body->children[0]->children[0]->children[0]->children[0];
+    REQUIRE(scan.type == T::GPU_SCAN);
+    auto const waiting = scan.get_next_task_hint();
+    REQUIRE(waiting.has_value());
+    CHECK(waiting->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    CHECK(waiting->producer == body->children[1].get());
+    CHECK(scan.get_next_task_input_data() == nullptr);
+    body->children[1]->finalize_operator();
+    auto const ready = scan.get_next_task_hint();
+    REQUIRE(ready.has_value());
+    CHECK(ready->hint == sirius::op::TaskCreationHint::READY);
+
+    // A source that states FilterWait::never is under the endpoint as well and waits for
+    // nothing: its scan is the engine's, ready before the join's right input is complete.
+    auto const eager =
+      one.operators_of(plan_of(semi(applied(0, FilterWait::never), built(0), key)));
+    CHECK(eager->Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+    REQUIRE(eager->children[0]->children[0]->children[0]->type == T::DYNAMIC_FILTER);
+    auto const at_once =
+      eager->children[0]->children[0]->children[0]->children[0]->get_next_task_hint();
+    REQUIRE(at_once.has_value());
+    CHECK(at_once->hint == sirius::op::TaskCreationHint::READY);
+
+    // A scan under two sources applies two filters, each built by its own join.
+    auto const twice = lines.runtime_filter_source(7, 0, FilterWait::build)
+                         .value()
+                         .runtime_filter_source(8, 1, FilterWait::build)
+                         .value();
+    auto const both = one.operators_of(plan_of(
+      semi(semi(twice, built(0), key), orders.runtime_filter_sink(8, 1).value(), text_key)));
+    CHECK(both->Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+    auto const& inner = *both->children[0]->children[0]->children[0];
+    REQUIRE(inner.type == T::HASH_JOIN);
+    CHECK(inner.Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+    CHECK(inner.children[0]->children[0]->children[0]->type == T::DYNAMIC_FILTER);
+
+    // A join without a sink publishes no filter, and its scan has no endpoint.
+    auto const plain = one.operators_of(plan_of(semi(lines, orders, key)));
+    CHECK_FALSE(plain->Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+    CHECK(plain->children[0]->children[0]->children[0]->type == T::GPU_SCAN);
+  });
+
+  /// What prepare() refuses of @p root: the node and a part of the reason.
+  auto const refused = [](const PlanNode& root, const char* node, const char* reason) {
+    auto const refusal = refusal_of(root);
+    CHECK(refusal.node == node);
+    CHECK_THAT(refusal.reason, ContainsSubstring(reason));
+  };
+  // The other end of a filter is in the plans of the same fragment.
+  refused(
+    applied(0), "RuntimeFilterSource", "the sink of runtime filter 7 is not in this fragment");
+  refused(semi(lines, built(0), key),
+          "RuntimeFilterSink",
+          "no source of runtime filter 7 is in this fragment");
+  // A sink is the right input of a hash join that can build a filter, on one of its keys.
+  refused(built(0), "RuntimeFilterSink", "not the right input of a hash join");
+  refused(semi(built(0), orders, key), "RuntimeFilterSink", "not the right input of a hash join");
+  refused(applied(0).nested_loop_join(built(0), JoinBuildSide::right).value(),
+          "RuntimeFilterSink",
+          "not the right input of a hash join");
+  refused(semi(applied(0), built(1), key), "RuntimeFilterSink", "'o_clerk' is not a key");
+  refused(applied(0).hash_join(built(0), JoinType::left, JoinBuildSide::right, key, key).value(),
+          "RuntimeFilterSink",
+          "left rows that have no match");
+  // A source is over a split scan, under the left input of the join that builds its filter.
+  auto const kept = lines.filter(lines.column(0).value().is_not_null().value()).value();
+  refused(semi(kept.runtime_filter_source(7, 0, FilterWait::build).value(), built(0), key),
+          "RuntimeFilterSource",
+          "not over a split scan");
+  refused(semi(lines,
+               orders.runtime_filter_source(7, 0, FilterWait::build)
+                 .value()
+                 .runtime_filter_sink(7, 0)
+                 .value(),
+               key),
+          "RuntimeFilterSource",
+          "not under the left input of the join that builds runtime filter 7");
+  // A scan takes one filter of a join key.
+  refused(semi(applied(0).runtime_filter_source(7, 0, FilterWait::build).value(), built(0), key),
+          "RuntimeFilterSource",
+          "two runtime filters that one join builds from one key");
+  refused(semi(applied(0).runtime_filter_source(8, 0, FilterWait::build).value(),
+               built(0).runtime_filter_sink(8, 0).value(),
+               key),
+          "RuntimeFilterSource",
+          "two runtime filters that one join builds from one key");
+  // The two ends have one type, which the engine's dynamic filters take.
+  refused(semi(applied(2), built(2), number_key),
+          "RuntimeFilterSink",
+          "Int64, Int32, Date32 and String keys");
+  refused(semi(applied(1), built(0), key),
+          "RuntimeFilterSource",
+          "'l_shipmode' does not have the type of 'o_orderkey'");
+  auto const on_text             = plan_of(semi(applied(1), built(1), text_key));
+  const sirius_plan* text_plan[] = {on_text.c_plan()};
+  CHECK(std::holds_alternative<prepared>(prepare(text_plan, execution_bindings{})));
+  // A filter has one sink.
+  auto const two_sinks       = plan_of(semi(semi(applied(0), built(0), key), built(0), key));
+  const sirius_plan* twice[] = {two_sinks.c_plan()};
+  CHECK_THROWS_WITH(prepare(twice, execution_bindings{}),
+                    ContainsSubstring("runtime filter 7 has two sinks"));
+}
+
+TEST_CASE("a right semi join builds a runtime filter for the scan of its left input",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  auto const orders_path    = data_path("orders");
+  auto const customers_path = data_path("customer");
+  auto const expected       = only_value(*one.answer(
+    "SELECT count(*) FROM read_parquet('" + customers_path +
+    "') WHERE c_custkey IN (SELECT o_custkey FROM read_parquet('" + orders_path + "'))"));
+  REQUIRE(expected > 0);
+
+  auto const whole = [](const std::string& path) {
+    return ScanSplit{path, 0, static_cast<std::uint64_t>(std::filesystem::file_size(path))};
+  };
+  ScanSplit order_splits[]    = {whole(orders_path)};
+  ScanSplit customer_splits[] = {whole(customers_path)};
+  Field order_fields[]        = {order_custkey};
+  Field customer_fields[]     = {custkey};
+  std::size_t key[]           = {0};
+  Measure count[]             = {{AggregateFunction::count_star, 0, "customers"}};
+  // The join returns the customers that have an order. An order of no customer changes
+  // nothing, so the filter of the customer keys is for the scan of orders.
+  auto const customers =
+    PlanNode::scan_parquet_splits("customer", customer_splits, schema_of(customer_fields)).value();
+  auto const plan =
+    plan_of(PlanNode::scan_parquet_splits("orders", order_splits, schema_of(order_fields))
+              .value()
+              .runtime_filter_source(7, 0, FilterWait::build)
+              .value()
+              .hash_join(customers.runtime_filter_sink(7, 0).value(),
+                         JoinType::right_semi,
+                         JoinBuildSide::right,
+                         key,
+                         key)
+              .value()
+              .aggregate(AggregatePhase::single, {}, count)
+              .value());
+
+  auto const pushed = [&] {
+    return one.con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state")
+      ->get_dynamic_filter_stats()
+      .snapshot()
+      .filters_pushed;
+  };
+  auto const before = pushed();
+  CHECK(only_value(*result_of(one, plan)) == expected);
+  CHECK(pushed() > before);
+}
+
+TEST_CASE("a runtime filter crosses the plans of one fragment", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  ScanSplit line_splits[]  = {{data_path("lineitem"), 0, 100}};
+  ScanSplit order_splits[] = {{data_path("orders"), 0, 100}};
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, true}};
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, true}};
+  auto const lines =
+    PlanNode::scan_parquet_splits("lineitem", line_splits, schema_of(line_fields)).value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, schema_of(order_fields)).value();
+  std::size_t key[] = {0};
+  // One plan scans lineitem under the filter and sends its rows on an edge. Another reads
+  // that edge and probes orders with them, which builds the filter.
+  auto const sender = [&](std::uint32_t edge) {
+    return plan_of(lines.runtime_filter_source(7, 0, FilterWait::build)
+                     .value()
+                     .exchange_sink(Port{edge})
+                     .value());
+  };
+  auto const reader = [&](std::uint32_t edge) {
+    return plan_of(PlanNode::exchange_source(lines.schema(), Port{edge}, 0)
+                     .value()
+                     .hash_join(orders.runtime_filter_sink(7, 0).value(),
+                                JoinType::left_semi,
+                                JoinBuildSide::right,
+                                key,
+                                key)
+                     .value());
+  };
+  loopback_workers ranks(2, one.gpu());
+
+  auto const sending = sender(1);
+  auto const reading = reader(1);
+  one.in_transaction([&] {
+    const sirius_plan* plans[] = {sending.c_plan(), reading.c_plan()};
+    auto spec                  = spec_of(plans, bindings_of(ranks, 0, "crossing", {{1, {0}}}));
+    spec.operators = [operators = std::move(spec.operators)](duckdb::ClientContext& context) {
+      auto body = operators(context);
+      // The join of one plan publishes to the scan of the other, which is under the join's
+      // left input: under the source of the edge is the sink that sends on it.
+      REQUIRE(body->type == T::HASH_JOIN);
+      CHECK(body->Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+      auto const& source = *body->children[0]->children[0]->children[0];
+      REQUIRE(source.type == T::EXCHANGE_SOURCE);
+      REQUIRE(source.children.size() == 1);
+      REQUIRE(source.children[0]->type == T::EXCHANGE_SINK);
+      auto const& endpoint = *source.children[0]->children[0];
+      REQUIRE(endpoint.type == T::DYNAMIC_FILTER);
+      // The scan waits for the right input of the join in the other plan.
+      auto const waiting = endpoint.children[0]->get_next_task_hint();
+      REQUIRE(waiting.has_value());
+      CHECK(waiting->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+      CHECK(waiting->producer == body->children[1].get());
+      return body;
+    };
+    streaming_fragment fragment(*one.con.context, std::move(spec));
+    CHECK_NOTHROW(fragment.build());
+  });
+
+  // Each plan alone is half a filter: its other end is not in the fragment.
+  auto refused = refusal_of(sending.root(), bindings_of(ranks, 0, "alone", {{1, {1}}}));
+  CHECK(refused.node == "RuntimeFilterSource");
+  CHECK_THAT(refused.reason, ContainsSubstring("is not in this fragment"));
+  refused = refusal_of(reading.root(), bindings_of(ranks, 1, "alone", {}));
+  CHECK(refused.node == "RuntimeFilterSink");
+  CHECK_THAT(refused.reason, ContainsSubstring("no source of runtime filter 7"));
+
+  // A sender whose edge this process does not read runs under the source of another edge. Its
+  // rows reach the join through another process, if at all, so the filter does not cross.
+  auto const elsewhere       = reader(5);
+  const sirius_plan* apart[] = {sending.c_plan(), elsewhere.c_plan()};
+  refused                    = refusal_of(apart, bindings_of(ranks, 0, "apart", {{1, {1}}}));
+  CHECK(refused.node == "RuntimeFilterSource");
+  CHECK_THAT(refused.reason, ContainsSubstring("not under the left input of the join"));
 }

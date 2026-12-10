@@ -81,6 +81,18 @@ struct prepared {
 /// - A split scan becomes a GPU_SCAN of its files, columns and byte ranges, and a scan of one
 ///   local Parquet file a GPU_SCAN of the whole file. Columns are matched to the file's by name.
 ///   No file is opened before the fragment runs.
+/// - Runtime filter sources directly over a split scan put the scan under a DYNAMIC_FILTER
+///   endpoint, on the channel their filters arrive on. With SIRIUS_FILTER_WAIT_BUILD the scan
+///   makes no task before the right input of the join that builds the filter is complete
+///   (plan::waiting_scan); with SIRIUS_FILTER_WAIT_NEVER for every source it is the engine's
+///   scan, which starts at once.
+/// - Runtime filter sinks directly on the right input of a hash join that returns no left row
+///   without a match (inner, left semi, right, right semi and right anti), each on one of the
+///   join's right keys, make the join build a dynamic filter of that key. It
+///   publishes the filter, when its right input arrives whole, to the scans under the sources
+///   of the same filter id. A filter id names one filter of the plans of this call: the sink
+///   and the sources can be in different plans, where the source's plan sends on an edge that
+///   the join reads under its left input.
 /// - A filter becomes a FILTER and a project node a PROJECTION, each over the engine's own
 ///   expression tree.
 /// - A PARTIAL aggregate becomes a HASH_GROUP_BY, whose output is the states. A FINAL aggregate
@@ -113,16 +125,21 @@ struct prepared {
 /// id names the same streams. It is `spec.edges->query` of a fragment that has ports.
 ///
 /// @return The fragment's spec, or the first node of @p plans that the engine cannot run:
-///         a scan of an S3 object, a runtime filter node, a join
-///         whose build side is AUTO or LEFT, an edge id that does not fit a stream id, a sink
-///         that sends two partitions to one rank, two exchange sources that read one edge, a
-///         source with more senders than the exchange has ranks, and chains that no edge joins
-///         where no later chain has an exchange source for the earlier one to go under.
+///         a scan of an S3 object, a join whose build side is AUTO or LEFT, an edge id that
+///         does not fit a stream id, a sink that sends two partitions to one rank, two exchange
+///         sources that read one edge, a source with more senders than the exchange has ranks,
+///         and chains that no edge joins where no later chain has an exchange source for the
+///         earlier one to go under. Of runtime filters: a sink that is not on the right input
+///         of a hash join that can build a filter or not on one of its keys, a source that is
+///         not over a split scan, a filter whose other end is in none of @p plans, a source
+///         that is not under the left input of the join that builds its filter, a scan with
+///         two filters that one join builds from one key, and ends whose key types differ or
+///         are not Int64, Int32, Date32 or String.
 /// @throws sirius::invalid_input_exception on what the caller got wrong: no plan, an execution
 ///         id that is empty where a plan has a port, a sink edge without ranks in @p bindings,
 ///         with a rank count other than its partition count or with a rank outside the
-///         exchange's world, two plans with a result, two plans that send on one edge, and
-///         plans that feed one another in a circle.
+///         exchange's world, two plans with a result, two plans that send on one edge, two
+///         sinks of one runtime filter, and plans that feed one another in a circle.
 [[nodiscard]] std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> plans,
                                                           const execution_bindings& bindings);
 

@@ -306,6 +306,70 @@ std::vector<std::vector<duckdb::Value>> q12_expected()
     "GROUP BY l_shipmode ORDER BY l_shipmode"));
 }
 
+// ---- A runtime filter: lineitem probes a hash table of the few parts of one size, and the
+// ---- join builds a filter of their keys for the scan of lineitem.
+
+constexpr std::uint32_t kPartFilter = 1;
+
+/// lineitem as (l_partkey, l_extendedprice): the rows whose part key the filter can match. The
+/// scan waits for the right input of the filter's join, or with @p wait never starts at once.
+sirius::PlanNode filtered_lineitem(std::vector<sirius::ScanSplit> splits, sirius::FilterWait wait)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_partkey", DataType::int64, true},
+                     {"l_extendedprice", DataType::float64, true}};
+  return PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value())
+    .value()
+    .runtime_filter_source(kPartFilter, 0, wait)
+    .value();
+}
+
+/// The keys of the parts of size 1.
+sirius::PlanNode small_parts(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"p_partkey", DataType::int64, true}, {"p_size", DataType::int32, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("part", splits, Schema::create(columns).value()).value();
+  auto rows = scan
+                .filter(scan.column(1)
+                          .value()
+                          .compare(Comparison::equal, Expression::literal_int32(1).value())
+                          .value())
+                .value();
+  NamedExpression key[] = {{"p_partkey", rows.column(0).value()}};
+  return rows.project(key).value();
+}
+
+/// @p lineitem probes @p parts, whose keys the join builds the filter from, and the joined rows
+/// are counted and their prices added, in @p phase.
+sirius::PlanNode filtered_totals(const sirius::PlanNode& lineitem,
+                                 const sirius::PlanNode& parts,
+                                 sirius::AggregatePhase phase)
+{
+  using namespace sirius;
+  std::size_t key[]  = {0};
+  Measure measures[] = {{AggregateFunction::count_star, 0, "lines"},
+                        {AggregateFunction::sum, 1, "price"}};
+  return lineitem
+    .hash_join(parts.runtime_filter_sink(kPartFilter, 0).value(),
+               JoinType::inner,
+               JoinBuildSide::right,
+               key,
+               key)
+    .value()
+    .aggregate(phase, {}, measures)
+    .value();
+}
+
+std::vector<std::vector<duckdb::Value>> filtered_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query("SELECT count(*), sum(l_extendedprice) FROM read_parquet('" +
+                            tpch().lineitem() + "'), read_parquet('" + tpch().part() +
+                            "') WHERE l_partkey = p_partkey AND p_size = 1"));
+}
+
 /// The final counts of query 12 on each rank, gathered on edge @p to, and the sort of them on
 /// rank 3: the plans after the partial counts, which arrive hashed on edge @p from.
 void add_q12_finals(std::vector<ranked_plan>& plans,
@@ -492,4 +556,97 @@ TEST_CASE("TPC-H query 12 with a broadcast build side on 4 ranks returns DuckDB'
   check_rows(
     run_plans(plans, kRanks, {{1, kEveryRank}, {2, kEveryRank}, {3, {3}}}, "q12 broadcast").rows,
     q12_expected());
+}
+
+TEST_CASE("a scan that never waits for its runtime filter returns DuckDB's rows on 4 ranks",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // 4 scans of part, each broadcast to 4 joins; each join probes with its own scan of lineitem,
+  // whose source states FilterWait::never: it starts at once and applies the filter to what it
+  // reads after the filter arrives. The filter drops no row that the join matches, so the rows
+  // are the same however early the scan reads.
+  std::vector<ranked_plan> plans;
+  std::optional<Schema> parts;
+  for (worker_t rank = 0; rank < kRanks; ++rank) {
+    auto const rows = small_parts({share_of(tpch().part(), rank, kRanks)});
+    parts           = rows.schema();
+    plans.push_back({sending(rows, copied(1)), rank});
+  }
+  std::optional<Schema> states;
+  for (worker_t rank = 0; rank < kRanks; ++rank) {
+    auto const partial = filtered_totals(
+      filtered_lineitem({share_of(tpch().lineitem(), rank, kRanks)}, FilterWait::never),
+      reading(*parts, copied(1), rank),
+      AggregatePhase::partial);
+    states = partial.schema();
+    plans.push_back({sending(partial, gathered(2)), rank});
+  }
+  Measure merged[] = {{AggregateFunction::count_star, 0, "lines"},
+                      {AggregateFunction::sum, 1, "price"}};
+  auto const totals =
+    reading(
+      *states,
+      with_states(gathered(2),
+                  {{AggregateFunction::count_star}, {AggregateFunction::sum, DataType::float64}}))
+      .aggregate(AggregatePhase::final, {}, merged)
+      .value();
+  plans.push_back({Plan::from_root(totals.output("result").value()).value(), 3});
+
+  auto const ran = run_plans(plans, kRanks, {{1, kEveryRank}, {2, {3}}}, "filtered");
+  check_rows(ran.rows, filtered_expected());
+  // The scan of each join's plan is under the filter's endpoint.
+  for (worker_t rank = 0; rank < kRanks; ++rank) {
+    auto const& operators = ran.operators[kRanks + rank];
+    REQUIRE(operators.size() > 2);
+    CHECK(operators.back() == T::GPU_SCAN);
+    CHECK(operators[operators.size() - 2] == T::DYNAMIC_FILTER);
+  }
+}
+
+TEST_CASE("a runtime filter that crosses the plans of one fragment returns DuckDB's rows",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The plans of one rank: a scan of the small parts, a scan of lineitem under the filter, and
+  // the join that reads both edges and builds the filter. The join's plan publishes the keys
+  // of the parts to the scan of the lineitem plan, which waits for them.
+  auto const parts      = small_parts({share_of(tpch().part(), 0, 1)});
+  auto const lines      = filtered_lineitem({share_of(tpch().lineitem(), 0, 1)}, FilterWait::build);
+  auto const sent_parts = sending(parts, Port{1});
+  auto const sent_lines = sending(lines, Port{2});
+  auto const joined     = Plan::from_root(filtered_totals(reading(lines.schema(), Port{2}),
+                                                      reading(parts.schema(), Port{1}),
+                                                      AggregatePhase::single))
+                        .value();
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  auto const pushed_before = sirius_ctx->get_dynamic_filter_stats().snapshot().filters_pushed;
+  std::vector<std::vector<duckdb::Value>> rows;
+  con.BeginTransaction();
+  {
+    const sirius_plan* plans[] = {joined.c_plan(), sent_lines.c_plan(), sent_parts.c_plan()};
+    auto result                = sirius::plan::prepare(
+      plans, execution_bindings{{{1, {0}}, {2, {0}}}, ranks.all[0].service, "crossing filter"});
+    REQUIRE(std::holds_alternative<sirius::plan::prepared>(result));
+    auto spec        = std::move(std::get<sirius::plan::prepared>(result).spec);
+    auto const query = spec.edges->query;
+    streaming_fragment fragment(*con.context, std::move(spec));
+    fragment.build();
+    auto run = std::async(std::launch::async, [&] { fragment.run(); });
+    if (run.wait_for(std::chrono::minutes{2}) != std::future_status::ready) {
+      ranks.all[0].service->abort(query, "the test's fragment waited two minutes for itself");
+    }
+    run.get();
+    rows = rows_of(*fragment.take_result());
+    sirius::exchange::end_query(*ranks.all[0].service, query);
+  }
+  con.Rollback();
+
+  check_rows(rows, filtered_expected());
+  // The join published its filter to the scan of the other plan.
+  CHECK(sirius_ctx->get_dynamic_filter_stats().snapshot().filters_pushed > pushed_before);
 }
