@@ -158,9 +158,9 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
     return {};
   }
 
-  [[nodiscard]] std::size_t processes() const override { return ranks; }
+  [[nodiscard]] std::size_t processes() const override { return workers; }
 
-  std::size_t ranks = 1;
+  std::size_t workers = 1;
   std::vector<cudf::size_type> key_columns;
   std::vector<std::size_t> num_parts;
   //! Whether the other processes' samples are in.
@@ -1595,11 +1595,11 @@ TEST_CASE("sirius_physical_sort_sample sizes its share of the rows behind a rang
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
 
-  // The plan estimates 1000 rows (make_sort_sample) over every rank. A batch holds 100 rows and
-  // a partition one batch, so one rank alone keeps 10 partitions and one of five keeps 2.
+  // The plan estimates 1000 rows (make_sort_sample) over every worker. A batch holds 100 rows and
+  // a partition one batch, so one worker alone keeps 10 partitions and one of five keeps 2.
   constexpr std::size_t rows_per_batch = 100;
-  auto const ranks                     = GENERATE(std::size_t{1}, std::size_t{5});
-  auto const expected_parts            = 10 / ranks;
+  auto const workers                   = GENERATE(std::size_t{1}, std::size_t{5});
+  auto const expected_parts            = 10 / workers;
 
   std::vector<int32_t> values(rows_per_batch);
   std::iota(values.begin(), values.end(), 0);
@@ -1613,7 +1613,7 @@ TEST_CASE("sirius_physical_sort_sample sizes its share of the rows behind a rang
   auto sample_op = make_sort_sample(/*sort_sample_bytes=*/batch_bytes,
                                     /*max_partition_bytes=*/batch_bytes);
   auto hook      = std::make_shared<recording_boundaries>();
-  hook->ranks    = ranks;
+  hook->workers  = workers;
   sample_op.set_cross_worker_boundaries(hook);
   auto repo = std::make_unique<cucascade::shared_data_repository>();
   feed(sample_op, *repo, std::move(batch));
