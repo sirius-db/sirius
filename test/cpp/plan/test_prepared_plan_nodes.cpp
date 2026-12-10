@@ -277,3 +277,28 @@ TEST_CASE("Preparation bounds arithmetic DAG expansion even without cached size 
     make<sirius_plan_node>(sirius_plan_project, input.get(), columns, std::size(columns));
   CHECK_THROWS_AS(bind(project.get()), sirius::not_implemented_exception);
 }
+
+TEST_CASE("Public preparation rejects explicit aggregate states instead of computing SINGLE",
+          "[public_plan][prepared_nodes]")
+{
+  auto input                      = scan();
+  const std::size_t keys[]        = {0};
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_AVG, 1, "mean", 4}};
+  auto partial                    = make<sirius_plan_node>(sirius_plan_aggregate,
+                                        input.get(),
+                                        sirius_aggregate_phase{SIRIUS_AGGREGATE_PARTIAL},
+                                        keys,
+                                        std::size(keys),
+                                        measures,
+                                        std::size(measures));
+  const sirius_measure merged[]   = {{SIRIUS_AGGREGATE_AVG, 1, "mean", 4}};
+  auto final                      = make<sirius_plan_node>(sirius_plan_aggregate,
+                                      partial.get(),
+                                      sirius_aggregate_phase{SIRIUS_AGGREGATE_FINAL},
+                                      keys,
+                                      std::size(keys),
+                                      merged,
+                                      std::size(merged));
+  CHECK_THROWS_AS(bind(partial.get()), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(bind(final.get()), sirius::not_implemented_exception);
+}
