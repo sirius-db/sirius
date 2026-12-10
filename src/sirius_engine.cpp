@@ -16,6 +16,7 @@
 
 #include "sirius_engine.hpp"
 
+#include "data/spill_provenance.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
@@ -316,6 +317,12 @@ void sirius_engine::execute()
     if (query_) { pipeline::rethrow_finalize_failure(query_->get_pipelines()); }
     finish_scan_preparation(sirius_physical_plan.get());
     plan_users_quiescent_ = true;
+    if (spill_provenance::enabled()) {
+      spill_provenance::registry::get().report_and_reset(static_cast<std::uint64_t>(query_id_));
+      if (spill_provenance::trace::on()) {
+        spill_provenance::trace::get().flush(static_cast<std::uint64_t>(query_id_));
+      }
+    }
   } catch (const std::exception& e) {
     registry->report_failure(std::current_exception(), query_id_);
     log::log_noexcept([&] { SIRIUS_LOG_ERROR("Error executing query: {}", e.what()); });
