@@ -26,6 +26,7 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/pinned_entry_census.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -528,6 +529,22 @@ TEST_CASE_METHOD(MeldUnitsFixture,
   CHECK_THAT(result->GetError(),
              Catch::Matchers::ContainsSubstring("Overflow in multiplication of DECIMAL(18)"));
   CHECK(sirius::meld::meld_unit::plans_parsed() > before);
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld groups by the strings of a host pin, without CPU replay",
+                 "[meld_units][integration]")
+{
+  // Sirius moves a host pin's strings to the GPU through 64-bit offsets, however few characters
+  // they hold, and without CPU replay a run Meld failed would fail the query.
+  sirius::test::scoped_sirius_setting no_replay(*con, "enable_duckdb_fallback", false);
+  run_ok(
+    "CREATE TABLE flags AS SELECT CASE WHEN i % 3 = 0 THEN 'A' ELSE 'NO' END AS f, "
+    "(i % 64)::DOUBLE AS v FROM range(1000) t(i);");
+  run_ok("CHECKPOINT;");
+  run_ok("CALL pin_table(format='duckdb', name='flags', tier='host');");
+  compare_in_meld("SELECT f, count(*), sum(v) FROM flags GROUP BY f");
+  run_ok("CALL unpin_table('flags');");
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,

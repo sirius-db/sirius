@@ -251,7 +251,8 @@ cudf::data_type read_type(arrow::Field const& field)
 }
 
 /// @p column as Meld reads it, where cuDF holds it, uncopied. A strings column is its offsets,
-/// read as the values, and its chars, read as the one channel the offsets reach into.
+/// 32-bit or 64-bit, read as the values, and its chars, read as the one channel the offsets reach
+/// into.
 mlir::meld::BoundColumn plain_column(std::shared_ptr<arrow::Field> const& field,
                                      cudf::column_view const& column,
                                      ::cuda::stream_ref stream)
@@ -269,19 +270,9 @@ mlir::meld::BoundColumn plain_column(std::shared_ptr<arrow::Field> const& field,
   } else if (column.type().id() == cudf::type_id::STRING) {
     cudf::strings_column_view strings(column);
     auto const offsets = strings.offsets();
-    // cuDF holds the batch's strings through 64-bit offsets once they run past 2 GB of characters,
-    // which Meld has no reader for.
-    if (offsets.type().id() != cudf::type_id::INT32) {
-      throw internal_exception(
-        "Meld reads strings through 32-bit offsets only, and the batch holds the {} bytes of "
-        "characters of '{}' through 64-bit ones",
-        strings.chars_size(stream),
-        field->name());
-    }
-    chunk.values = mlir::meld::DataBuffer::device(
-      offsets.data<std::int32_t>(),
-      (column.offset() + column.size() + 1) * static_cast<std::int64_t>(sizeof(std::int32_t)),
-      nullptr);
+    chunk.offsetBytes  = cudf::size_of(offsets.type());
+    chunk.values       = mlir::meld::DataBuffer::device(
+      offsets.head(), (column.offset() + column.size() + 1) * chunk.offsetBytes, nullptr);
     chunk.channels.push_back({mlir::meld::DataBuffer::device(
                                 strings.chars_begin(stream), strings.chars_size(stream), nullptr),
                               0,
@@ -303,7 +294,7 @@ mlir::meld::BoundColumn plain_column(std::shared_ptr<arrow::Field> const& field,
   return bound_column;
 }
 
-/// The batch's columns as Meld reads them: each one where cuDF holds it, uncopied.
+/// The batch's columns as Meld reads them: each one as plain_column() reads it.
 mlir::meld::BoundTable bind_batch(cudf::table_view const& batch,
                                   mlir::meld::TableInput const& table,
                                   std::vector<std::string> const& column_names,

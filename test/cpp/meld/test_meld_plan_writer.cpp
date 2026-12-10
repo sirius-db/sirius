@@ -22,6 +22,7 @@
 #include "meld/meld_unit.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
@@ -597,8 +598,7 @@ TEST_CASE("write_meld_plan writes a grouping by strings that Meld runs", "[meld_
                                         {{"longer than eight", "F"}, 32.0}});
 }
 
-TEST_CASE("meld_unit says why it cannot read strings cuDF holds through 64-bit offsets",
-          "[meld_plan_writer]")
+TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_plan_writer]")
 {
   auto const varchar = logical_type::make(type_id::VARCHAR);
   sirius::meld::meld_chain chain;
@@ -613,23 +613,40 @@ TEST_CASE("meld_unit says why it cannot read strings cuDF holds through 64-bit o
   INFO(why);
   REQUIRE(unit);
 
+  // The rows the batch reads start past where 32-bit offsets reach, after a first row whose
+  // characters are left uninitialized.
   auto stream                       = cudf::get_default_stream();
-  std::vector<std::int64_t> offsets = {0, 1, 3};
+  std::int64_t const base           = std::int64_t{1} << 31;
+  std::vector<std::int64_t> offsets = {0, base + 1, base + 2, base + 4};
   auto offsets_column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
                                                   static_cast<cudf::size_type>(offsets.size()));
   cudaMemcpy(offsets_column->mutable_view().data<std::int64_t>(),
              offsets.data(),
              offsets.size() * sizeof(std::int64_t),
              cudaMemcpyHostToDevice);
-  std::string const chars = "ANO";
-  rmm::device_buffer chars_buffer(chars.data(), chars.size(), stream);
+  std::string const chars = "XANO";
+  rmm::device_buffer chars_buffer(static_cast<std::size_t>(base) + chars.size(), stream);
+  stream.sync();
+  cudaMemcpy(static_cast<char*>(chars_buffer.data()) + base,
+             chars.data(),
+             chars.size(),
+             cudaMemcpyHostToDevice);
   stream.sync();
   auto flag =
-    cudf::make_strings_column(2, std::move(offsets_column), std::move(chars_buffer), 0, {});
-  auto x = doubles({1.0, 2.0});
-  cudf::table_view batch({x->view(), flag->view()});
-  CHECK_THROWS_WITH(unit->run(batch, stream, cudf::get_current_device_resource_ref()),
-                    Catch::Matchers::ContainsSubstring("through 64-bit ones"));
+    cudf::make_strings_column(3, std::move(offsets_column), std::move(chars_buffer), 0, {});
+  auto x = doubles({64.0, 1.0, 2.0});
+  // Past the first row, so that the offsets are read from where the batch starts in them.
+  auto const batch = cudf::slice(cudf::table_view({x->view(), flag->view()}), {1, 3}).front();
+  auto answer      = unit->run(batch, stream, cudf::get_current_device_resource_ref());
+
+  auto flags = host_strings(answer->view().column(0));
+  auto sums  = host_values<double>(answer->view().column(1));
+  std::map<std::optional<std::string>, double> groups;
+  for (std::size_t row = 0; row < flags.size(); ++row) {
+    REQUIRE(sums[row]);
+    groups[flags[row]] = *sums[row];
+  }
+  CHECK(groups == std::map<std::optional<std::string>, double>{{"A", 1.0}, {"NO", 2.0}});
 }
 
 TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that Meld runs",
