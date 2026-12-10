@@ -546,6 +546,10 @@ std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::folded
   std::shared_ptr<sirius_dynamic_bloom_filter> folded{
     new sirius_dynamic_bloom_filter{_domain, std::move(empty)}};
   folded->merge_from(storage(), own, stream);
+  // The same keys: what the publisher estimated for this filter holds for the folded one.
+  if (auto const selectivity = estimated_selectivity()) {
+    folded->set_estimated_selectivity(*selectivity);
+  }
   return folded;
 }
 
