@@ -173,7 +173,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
   uint32_t seed,
-  bool preserve_input_order)
+  bool preserve_input_order,
+  partition_key_cast key_cast)
 {
   // Sanity check.
   if (num_partitions < 2) {
@@ -206,12 +207,19 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
       // a hash-only conversion, not a carrier restore.
       bool const hugeint_to_int64 = key.type() == hugeint_carrier_type() &&
                                     partition_key_cast_types[i].id() == cudf::type_id::INT64;
-      auto cast_col =
-        hugeint_to_int64
-          ? cudf::cast(
-              key, partition_key_cast_types[i], stream, memory_space.get_default_allocator())
-          : restore_prepared_key(
-              key, partition_key_cast_types[i], stream, memory_space.get_default_allocator());
+      std::unique_ptr<cudf::column> cast_col;
+      if (hugeint_to_int64) {
+        cast_col = cudf::cast(
+          key, partition_key_cast_types[i], stream, memory_space.get_default_allocator());
+      } else if (key_cast == partition_key_cast::normalize) {
+        if (key.type() != partition_key_cast_types[i]) {
+          cast_col = sirius::cast_through_rep(
+            key, partition_key_cast_types[i], stream, memory_space.get_default_allocator());
+        }
+      } else {
+        cast_col = restore_prepared_key(
+          key, partition_key_cast_types[i], stream, memory_space.get_default_allocator());
+      }
       if (!cast_col) { continue; }
       effective_key_idx[i] = static_cast<int>(all_col_views.size());
       all_col_views.push_back(cast_col->view());
