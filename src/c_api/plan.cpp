@@ -124,12 +124,23 @@ const char* binary_symbol(sirius_binary_operator operation) noexcept
   }
   return nullptr;
 }
-// Print shared expression nodes once; expanding a shared DAG can grow exponentially.
-std::string expression_text(const sirius_expression& expression,
-                            std::unordered_map<const sirius_expression*, size_t>& ids,
-                            std::string& definitions)
+/// The description of a plan. An expression is defined once, on a line of its own, and nodes
+/// and other expressions refer to it by its label: expanding a shared DAG can grow
+/// exponentially.
+class describer {
+ public:
+  /// The definitions of the expressions under @p root, its nodes and its output schema.
+  std::string text(const sirius_plan_node& root);
+
+ private:
+  /// The label of @p expression, which is defined the first time it is asked for.
+  std::string label_of(const sirius_expression& expression);
+  std::unordered_map<const sirius_expression*, size_t> ids_;
+  std::string definitions_;
+};
+std::string describer::label_of(const sirius_expression& expression)
 {
-  auto [position, inserted] = ids.emplace(&expression, ids.size());
+  auto [position, inserted] = ids_.emplace(&expression, ids_.size());
   auto label                = "e" + std::to_string(position->second);
   if (!inserted) { return label; }
   std::string value;
@@ -153,51 +164,47 @@ std::string expression_text(const sirius_expression& expression,
     auto const* connective = joined->operation == SIRIUS_LOGICAL_AND ? " AND " : " OR ";
     for (const auto& operand : joined->operands) {
       if (!value.empty()) { value += connective; }
-      value += expression_text(*operand, ids, definitions);
+      value += label_of(*operand);
     }
   } else if (auto chosen = std::get_if<choice>(&expression.value)) {
     value = "CASE";
     for (const auto& branch : chosen->branches) {
-      value += " WHEN " + expression_text(*branch.condition, ids, definitions);
-      value += " THEN " + expression_text(*branch.value, ids, definitions);
+      value += " WHEN " + label_of(*branch.condition);
+      value += " THEN " + label_of(*branch.value);
     }
-    value += " ELSE " + expression_text(*chosen->otherwise, ids, definitions) + " END";
+    value += " ELSE " + label_of(*chosen->otherwise) + " END";
   } else if (auto operation = std::get_if<binary>(&expression.value)) {
-    auto left  = expression_text(*operation->left, ids, definitions);
-    auto right = expression_text(*operation->right, ids, definitions);
+    auto left  = label_of(*operation->left);
+    auto right = label_of(*operation->right);
     value      = left + " " + binary_symbol(operation->operation) + " " + right;
   } else if (auto matched = std::get_if<like>(&expression.value)) {
-    value =
-      expression_text(*matched->input, ids, definitions) + " LIKE " + quoted(matched->pattern);
+    value = label_of(*matched->input) + " LIKE " + quoted(matched->pattern);
   } else if (auto tested = std::get_if<is_not_null>(&expression.value)) {
-    value = expression_text(*tested->input, ids, definitions) + " IS NOT NULL";
+    value = label_of(*tested->input) + " IS NOT NULL";
   } else if (auto tested = std::get_if<is_null>(&expression.value)) {
-    value = expression_text(*tested->input, ids, definitions) + " IS NULL";
+    value = label_of(*tested->input) + " IS NULL";
   } else if (auto negated = std::get_if<negation>(&expression.value)) {
-    value = "NOT " + expression_text(*negated->input, ids, definitions);
+    value = "NOT " + label_of(*negated->input);
   } else if (auto extracted = std::get_if<year>(&expression.value)) {
-    value = "year(" + expression_text(*extracted->input, ids, definitions) + ")";
+    value = "year(" + label_of(*extracted->input) + ")";
   } else if (auto converted = std::get_if<cast>(&expression.value)) {
-    value = "CAST(" + expression_text(*converted->input, ids, definitions) + " AS " +
-            type_name(expression.type) + ")";
+    value = "CAST(" + label_of(*converted->input) + " AS " + type_name(expression.type) + ")";
   } else if (auto sliced = std::get_if<substring>(&expression.value)) {
-    value = "substring(" + expression_text(*sliced->input, ids, definitions) + ", " +
-            std::to_string(sliced->start) + ", " + std::to_string(sliced->length) + ")";
+    value = "substring(" + label_of(*sliced->input) + ", " + std::to_string(sliced->start) + ", " +
+            std::to_string(sliced->length) + ")";
   } else {
     const auto& comparison = std::get<sirius::c_api::plan::comparison>(expression.value);
     constexpr std::array symbols{"=", "!=", "<", "<=", ">", ">="};
-    auto left  = expression_text(*comparison.left, ids, definitions);
-    auto right = expression_text(*comparison.right, ids, definitions);
+    auto left  = label_of(*comparison.left);
+    auto right = label_of(*comparison.right);
     value      = left + " " + symbols[comparison.operation] + " " + right;
   }
-  definitions += label + " = " + value + "\n";
+  definitions_ += label + " = " + value + "\n";
   return label;
 }
-std::string describe(const sirius_plan_node& root)
+std::string describer::text(const sirius_plan_node& root)
 {
   std::string result;
-  std::string definitions;
-  std::unordered_map<const sirius_expression*, size_t> expressions;
   auto* node         = &root;
   size_t indentation = 0;
   while (node) {
@@ -220,7 +227,7 @@ std::string describe(const sirius_plan_node& root)
       node = nullptr;
     } else {
       const auto& value = std::get<filter>(node->value);
-      result += "Filter(" + expression_text(*value.predicate, expressions, definitions) + ")\n";
+      result += "Filter(" + label_of(*value.predicate) + ")\n";
       node = value.input.get();
     }
     indentation += 2;
@@ -231,7 +238,7 @@ std::string describe(const sirius_plan_node& root)
     if (i) { result += ", "; }
     result += quoted(field.name) + ": " + type_name(field.type) + (field.nullable ? "?" : "");
   }
-  return definitions + result + '\n';
+  return definitions_ + result + '\n';
 }
 }  // namespace
 namespace sirius::c_api::plan {
@@ -691,7 +698,7 @@ sirius_status sirius_plan_from_root(const sirius_plan_node* root,
 {
   return create(out_plan, out_error, [&] {
     require(root != nullptr, "Root is NULL");
-    return new sirius_plan(acquire(root), describe(*root));
+    return new sirius_plan(acquire(root), describer().text(*root));
   });
 }
 sirius_plan_node* sirius_plan_root(const sirius_plan* plan) noexcept
