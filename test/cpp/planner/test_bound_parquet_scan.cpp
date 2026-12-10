@@ -413,6 +413,23 @@ struct bound_scan_fixture {
         before, after, decline ? execution_path::cpu_replay : execution_path::gpu);
     }
   }
+
+  void check_footer_only_filename(std::string const& path, bool allow_replay)
+  {
+    ok("SET gpu_execution=true");
+    ok(allow_replay ? "SET enable_duckdb_fallback=true" : "SET enable_duckdb_fallback=false");
+    auto before = runtime->get_transparent_execution_stats();
+    auto result = con->Query("SELECT filename FROM read_parquet(" + sql_literal(path) + ")");
+    auto after  = runtime->get_transparent_execution_stats();
+    REQUIRE(result);
+    CAPTURE(path, allow_replay);
+    INFO(result->GetError());
+    CHECK_FALSE(result->HasError());
+    if (!result->HasError()) { CHECK(cpu_rows(*result) == rows{{path}}); }
+    CHECK(after.parquet_reader_calls == before.parquet_reader_calls);
+    CHECK(after.split_physical_rejections == before.split_physical_rejections);
+    sirius::test::require_execution_path(before, after, sirius::test::execution_path::gpu);
+  }
 };
 
 rows id_rows(std::uint64_t begin, std::uint64_t end)
@@ -795,7 +812,18 @@ TEST_CASE_METHOD(bound_scan_fixture,
   }
   SECTION("filename with a planned carrier")
   {
-    check_sql_read("SELECT filename FROM read_parquet(" + sql_literal(path) + ")", path, true);
+    auto const allow_replay = GENERATE(false, true);
+    check_footer_only_filename(path, allow_replay);
+  }
+  SECTION("filename with a predicate on the renamed root")
+  {
+    // The single row's min/max would otherwise remove the predicate and its data column.
+    sirius::test::scoped_sirius_setting no_fold{
+      *con, "disabled_optimizers", "statistics_propagation"};
+    check_sql_read(
+      "SELECT filename FROM read_parquet(" + sql_literal(path) + ") WHERE \"X_1\" = 17",
+      path,
+      true);
   }
   SECTION("filename without a carrier opens the footer but decodes no column")
   {
@@ -807,6 +835,38 @@ TEST_CASE_METHOD(bound_scan_fixture,
     CHECK(after.split_physical_checks > before.split_physical_checks);
     CHECK(after.parquet_reader_calls == before.parquet_reader_calls);
   }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a footer-only filename scan ignores a dotted placeholder",
+                 "[bound_scan][integration][parquet_name_guard]")
+{
+  auto path = sirius::test::write_bound_projection(scratch, "sql-carrier-twin-wide");
+  check_footer_only_filename(path, false);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a virtual row filter uses each file's footer counts",
+                 "[bound_scan][integration][parquet_name_guard]")
+{
+  std::string twins = "SELECT true AS \"a.b\", struct_pack(b := 7) AS a FROM range(";
+  auto many         = write("many", twins + "3)");
+  auto empty        = write("empty", twins + "0)");
+  require_no_row_groups(empty);
+  auto one   = sirius::test::write_bound_projection(scratch, "sql-case");
+  auto files = "[" + sql_literal(many) + "," + sql_literal(empty) + "," + sql_literal(one) + "]";
+  ok("SET gpu_execution=true");
+  ok("SET enable_duckdb_fallback=false");
+  auto before = runtime->get_transparent_execution_stats();
+  auto result = ok("SELECT filename FROM read_parquet(" + files + ") WHERE file_row_number = 0");
+  auto after  = runtime->get_transparent_execution_stats();
+  rows expected{{many}, {one}};
+  std::sort(expected.begin(), expected.end());
+  CHECK(cpu_rows(*result) == expected);
+  CHECK(after.split_physical_checks == before.split_physical_checks + 3);
+  CHECK(after.parquet_reader_calls == before.parquet_reader_calls);
+  CHECK(after.split_physical_rejections == before.split_physical_rejections);
+  sirius::test::require_execution_path(before, after, sirius::test::execution_path::gpu);
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,

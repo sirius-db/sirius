@@ -1606,9 +1606,11 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // A plain Parquet scan without a declaration or a field-ID mapping looks the statistics of
   // its data columns up by name and, with a reader projection, names them to the reader: the
   // names DuckDB bound, or the file's own for a pin. Refuse a file in which a name can select
-  // another field.
+  // another field. A metadata-only scan makes its rows from the footer's counts: it reads no
+  // column, and the planner's row-count placeholder is not a name it uses.
   bool const reads_names = !_info->validate_declared_schema && !mapping &&
-                           _source_kind == parquet_source_kind::PLAIN_PARQUET;
+                           _source_kind == parquet_source_kind::PLAIN_PARQUET &&
+                           _read_mode != parquet_read_mode::METADATA_ONLY;
   auto require_read_names = [&](std::span<std::string const> names) {
     auto const named = check_parquet_read_names(metadata, names);
     if (named.approved) return;

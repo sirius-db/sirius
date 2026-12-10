@@ -157,14 +157,14 @@ Plain Parquet virtual-only queries with no physical value dependency or potentia
 
 ### Column names of a plain Parquet scan
 
-A plain Parquet scan without a declared schema or a field-ID mapping looks the statistics of its data columns up by name and, when it has a reader projection, names the columns to the reader. Without a reader projection, cuDF reads in file order; an explicit projection uses its column names, even if it includes every data column. A scan DuckDB bound uses the names DuckDB gave the columns; a pinned table keeps the file's own names. Two shapes of a file make a name select another field. A scan that reads a data column of such a file refuses the file with `parquet_type_unqualified` before its reader uses a statistic of the file or decodes a row; a statement is then replayed on the CPU where that is allowed, and a pin of decoded rows fails.
+A plain Parquet scan without a declared schema or a field-ID mapping looks the statistics of its data columns up by name and, when it has a reader projection, names the columns to the reader. Without a reader projection, cuDF reads in file order; an explicit projection uses its column names, even if it includes every data column. A scan DuckDB bound uses the names DuckDB gave the columns; a pinned table keeps the file's own names. Two shapes of a file make a name select another field. A scan that reads a data column of such a file refuses the file with `parquet_type_unqualified` before its reader uses a statistic of the file or decodes a row; a statement is then replayed on the CPU where that is allowed, and a pin of decoded rows fails. A scan of virtual columns alone that makes its rows from the footer's counts reads no data column and is not refused.
 
 - **Root names that are equal when case is not compared.** DuckDB renames the later ones — `X` after `x` becomes `X_1` — and the file can hold another root of that name.
 - **A name the scan reads that is also the dotted path of a nested field**, such as `a.b` beside a struct `a` with a child `b`. The cuDF reader names nested fields by such paths and takes the first field whose path equals the name.
 
 A pin with `tier='parquet'` keeps a file's bytes, not decoded rows, and is not checked; a scan that reads those bytes is. A scan whose `schema` argument identifies its columns by name is not taken by the GPU path: the argument maps each column onto the file's column of that name, and the scan would read the files by the names the schema gives.
 
-These checks are about names. A read without a reader projection takes the columns in the file's order, and a `schema` argument that identifies columns by field ID is read by the names it gives or, without a reader projection, by position; neither is checked against the file.
+These checks are about names, not about positions or field IDs. Without a reader projection cuDF decodes the columns in the file's order, and such a read is still refused for a file of one of the two shapes above. What is not checked is that the file holds the scan's columns in that order, nor, for a `schema` argument that identifies columns by field ID, that a name the scan reads belongs to the column with that ID.
 
 A bound Parquet scan declares the file's own names, and its declaration is checked instead.
 
