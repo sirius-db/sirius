@@ -18,10 +18,12 @@
 
 #include "exchange/transport.hpp"
 
+#include <chrono>
 #include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -34,15 +36,21 @@ namespace sirius::exchange {
 class inbound {
  public:
   virtual ~inbound() = default;
-  /// Batch @p batch (numbered per sender, from 0) of the stream, from worker @p from.
+  /// Batch @p batch of the stream from worker @p from: numbered per sender, from 0 in send order
+  /// unless the sender numbered its batches itself.
   virtual void on_batch(worker_t from,
                         std::uint64_t batch,
                         std::shared_ptr<cucascade::data_batch> data) = 0;
   /// Worker @p from will send no more.
   virtual void on_end(worker_t from) = 0;
   /// The exchange failed. A batch callback already selected for delivery may still run
-  /// concurrently or afterward.
+  /// concurrently or afterward. A throw is logged and goes no further, so the other receivers and
+  /// the peers are still told; on attach() replay it goes to the caller instead.
   virtual void on_error(std::exception_ptr error) = 0;
+  /// The time, from the transport's engine thread, about every transport::options::tick_interval
+  /// while attached: for a receiver that gives up at a deadline. A throw fails the stream's query
+  /// on every worker, as one from on_batch() or on_end() does.
+  virtual void on_tick(std::chrono::steady_clock::time_point /*now*/) {}
 };
 
 /**
@@ -56,6 +64,7 @@ class inbound {
  */
 class exchange_service {
  public:
+  /// @param opts Its on_tick, if set, still runs, before the receivers are told the time.
   exchange_service(fabric& fabric,
                    frame_ring& send,
                    frame_ring& recv,
@@ -74,11 +83,13 @@ class exchange_service {
   [[nodiscard]] worker_t worker() const noexcept { return _worker; }
   [[nodiscard]] worker_t world_size() const noexcept { return _world_size; }
 
+  /// See transport::send for @p number.
   /// @throws the exchange's error once it has failed, or the query's once it was aborted.
   void send(stream_id stream,
             worker_t to,
             std::shared_ptr<cucascade::data_batch> batch,
-            bool wait_for_room = true);
+            bool wait_for_room                  = true,
+            std::optional<std::uint64_t> number = std::nullopt);
   /// @throws the exchange's error once it has failed.
   void close(stream_id stream, worker_t to);
 
@@ -118,6 +129,8 @@ class exchange_service {
   };
 
   [[nodiscard]] std::shared_ptr<inbound> receiver_of(stream_id stream, held event);
+  /// Tells every attached receiver the time. Finding them allocates nothing.
+  void tick_receivers(std::chrono::steady_clock::time_point now);
   void throw_if_failed();
   /// The transport, held for the length of a call into it; null once shut down.
   [[nodiscard]] std::shared_ptr<transport> running_transport();

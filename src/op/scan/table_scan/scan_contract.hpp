@@ -212,6 +212,8 @@ enum class verdict_reason : uint16_t {
   iceberg_equality_budget,           // delete set above the plan-time budget
   iceberg_equality_remote,           // a remote delete file has no backend that reads it
   iceberg_equality_file_format,      // a delete file is not Parquet
+  iceberg_row_lineage,               // row lineage is read and a data file's is not proved
+  iceberg_position_order,            // a position delete cannot be ordered against a data file
   provider_admission_refused
 };
 
@@ -243,6 +245,8 @@ struct physical_check_counters {
   std::atomic<uint64_t> arrow_batches_imported{0}, arrow_rows_imported{0};
   std::atomic<uint64_t> arrow_schema_drift_refusals{0};
   std::atomic<uint64_t> iceberg_manifest_walks{0};
+  // Manifests delete discovery reads again: each that lists a position delete, and each data
+  // manifest of a spec under which a position delete is stored with a partition tuple.
   std::atomic<uint64_t> iceberg_dv_manifest_reads{0};
   std::atomic<uint64_t> iceberg_delete_payload_loads{0};
   // Data-file entries whose key bounds an equality-delete plan kept, whether or not its read of
@@ -524,13 +528,29 @@ struct iceberg_delete_inventory {
   std::vector<entry> entries;
   // Present only when the snapshot has live equality deletes and they were planned.
   std::optional<iceberg_equality_plan> equality;
+  /// The partition spec the manifest list names for each manifest, when the snapshot has live
+  /// position deletes.
+  std::unordered_map<std::string, int32_t> manifest_specs;
   /// What iceberg_metadata() read these entries by: a path, or a quoted catalog table name.
   std::string table;
 };
 
+/// What an Iceberg V3 data file's manifest entry gives rows that store no lineage of their own.
+struct file_row_lineage {
+  int64_t first_row_id;     ///< `_row_id` of the file's first row
+  int64_t sequence_number;  ///< the file's data sequence number
+  bool operator==(file_row_lineage const&) const = default;
+};
+
+/// Row lineage of the files of a scan's bound file list, by the path each has there. A file
+/// without a first row id has no row lineage and maps to nullopt.
+using bound_row_lineage = std::unordered_map<std::string, std::optional<file_row_lineage>>;
+
 struct pre_capture_result {
   std::optional<pre_decline> decline;
   std::optional<iceberg_delete_inventory> inventory;
+  // Set by the plan gate for an Iceberg scan that reads a row-lineage column.
+  std::optional<bound_row_lineage> row_lineage;
   certification_cost cost;
 };
 

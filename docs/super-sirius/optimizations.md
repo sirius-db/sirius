@@ -170,7 +170,7 @@ Two fast paths live inside the dense path. When every slot in the domain is occu
 
 **Motivation:** TPC-H q11's `HAVING` threshold, `sum(ps_supplycost * ps_availqty) * fraction`, sums the same `partsupp ⋈ supplier ⋈ nation` join that its `GROUP BY` reads. DuckDB's common-subplan optimizer shares such a join over native tables, but not over Parquet scans, so the plan Sirius receives computes the join twice.
 
-**Mechanism:** `share_equal_joins` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), before column bindings are resolved. It runs last there, after the subquery rewrites and the partial aggregate pushdown, preceded by `convert_mark_joins`: the sharing reads the SEMI and ANTI joins MARK joins become, and converting them in the hook gives the plan `create_plan` would have converted only while no other rewrite follows. The pushdown therefore decides as it would with the sharing off, and a region it rewrote has an aggregate among its leaves, which the sharing declines. If it throws, the plan is copied again without it. Plans that do not pass the hook (`gpu_execution(...)`, external plan fragments, SQL re-planned after a fallback) are not rewritten. Under an operator with two children (SLOT), it looks below each child, through operators with one child, for the first operator with any other number of children (the join region A or B):
+**Mechanism:** `share_equal_joins` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), before column bindings are resolved. It runs last, after subquery aggregate reuse and partial aggregate pushdown. Its pass first converts any remaining eligible MARK joins to SEMI or ANTI joins. A region that pushdown rewrote has an aggregate among its leaves, which the sharing declines. If it throws, the plan is copied again without it. Plans that do not pass the hook (`gpu_execution(...)`, external plan fragments, SQL re-planned after a fallback) are not rewritten. Under an operator with two children (SLOT), it looks below each child, through operators with one child, for the first operator with any other number of children (the join region A or B):
 
 ```
 SLOT                                   CTE c
@@ -281,6 +281,41 @@ DuckDB's own `PARTIAL_AGGREGATE_PUSHDOWN` optimizer stays disabled (`unsupported
 **Code path:** `src/planner/sirius_plan_partial_aggregate_pushdown.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp`, which plans without it if it throws.
 
 **Config:** `enable_partial_aggregate_below_join` (default `true`, see [Configuration](configuration.md)). The 70% share, the one extra key and the 8 rows per key are the test-only settings `partial_aggregate_min_kept_share`, `partial_aggregate_max_extra_keys` and `partial_aggregate_min_rows_per_key`.
+
+### Subquery Aggregate Reuse
+
+**Motivation:** TPC-H q18 sums `l_quantity` per order twice. Its `IN` subquery groups all of `lineitem` by `l_orderkey` to keep the orders whose total exceeds 300, and the outer query then joins all of `lineitem` again, the largest table, only to recompute that same total for the few orders the subquery kept.
+
+**Mechanism:** `reuse_subquery_aggregates` runs in `sirius_optimizer_hook` on Sirius's copy of DuckDB's optimized plan. The hook converts eligible MARK joins before reuse, then runs partial aggregate pushdown and finally `share_equal_joins`. Reuse verifies bindings in the rewritten plan before returning it. If verification or the rewrite throws, the hook retries from a fresh copy with the pass disabled. The rewrite turns the subquery's SEMI (or RIGHT_SEMI) join into an INNER join that carries the subquery's per-key partial aggregates up, removes the outer join with `L`, and combines the carried partials:
+
+```
+AGGREGATE(groups; f(l.c))                 AGGREGATE(groups; combine(p))
+ └─ ... (projections, filters, joins)      └─ ... (the same, reading o for l.k)
+     └─ JOIN l.k = o                            └─ ... (the same INNER joins, filters, projections)
+         ├─ L                                       └─ JOIN o = x (was SEMI)
+         └─ ... (INNER joins, filters,                  ├─ ...
+             projections)                               └─ ... carrying p = partial f(c)
+             └─ SEMI JOIN on o and x                        └─ AGGREGATE(x = k; partial f(c))
+                 ├─ ...                                         └─ T
+                 └─ ...
+                     └─ AGGREGATE(x = k; partial f(c))
+                         └─ T
+```
+
+The subquery's keys are unique, so the INNER join emits each surviving probe row once. Its subquery-side projection map emits only the carried partials, pruning unused subquery keys and `HAVING`-only aggregates. Every operator above it up to the outer aggregate passes the carried partials on: projections get references to them, and filters and joins get them added to their projection maps. Partials the subquery lacks are appended when their arguments contain no casts and cannot throw. A projection above the outer aggregate converts sums of partial counts to COUNT results. Each rewrite is decided completely before the plan changes. DuckDB's own plan, which a CPU fallback runs, keeps both reads; the removed `L` reads the same views as `T`, which the plan still reads, and read-view validation accepts a plan that reads an identical view fewer times.
+
+**When it applies:**
+- The outer join `J` is an INNER join whose conditions are all `=` between plain columns of one type: keys of one side `L` and probe keys of the other side. Only projections, filters, INNER joins and cross products lie between the outer aggregate (one grouping set, no grouping functions) and `J`.
+- The other side reaches, through INNER comparison joins, filters and projections that pass the probe keys on, a SEMI or RIGHT_SEMI join with one `=` or `IS NOT DISTINCT FROM` condition per probe key. If any condition is null-safe, the path to that join must be free of volatile or fallible expressions so that rejecting NULL keys earlier preserves their evaluation. The subquery side is, through projections that pass the keys on and filters, an aggregate grouped by exactly those keys, over an input `T`.
+- `L` and `T` hold the same rows (`flat::same_relation`): any trees of inner joins, filters and projections over unsampled scans of the same views, with the same predicates. The rewrite declines if a projection or predicate in `L` can throw. DuckDB's optional scan filters are left out when proving sameness and intersected onto `T`'s scans (`flat::intersect_optional_filters`) so each scan in `T` keeps only optional filter terms that also appear on the paired scan of `L`. The subquery's groups are `L`'s keys over those rows.
+- Nothing between the outer aggregate and `J`, nor the outer groups, reads `L` other than through its keys, and nothing there is volatile. Where something reads a key, the probe key replaces it, which requires a type whose `=` implies identical values (not floating point, intervals, times with a time zone or collated text). Projection slots that supply other columns of `L` to the replaced aggregates become NULL. The rewrite declines if any of those slots can throw.
+- Every outer aggregate, without DISTINCT, FILTER or ORDER BY, reads only `L` and is one of: `SUM` (or `sum_no_overflow`) of a type `sum_blocker(..., sum_grouping::MULTIPLE_KEYS_PER_GROUP)` accepts (exact integer and `<= 64`-bit decimal types, rejecting floating point), combined by a SUM of the same result type; `COUNT` and `COUNT(*)`, combined as a BIGINT sum of partial counts (0 without groups and rows); `MIN` and `MAX` of any type. A missing partial is appended only when `T` emits every column it reads and its bound argument contains no casts and cannot throw. This avoids evaluating a potentially failing GPU cast before `HAVING` can discard its group, including under `TRY_CAST`. Existing partials can be reused because the subquery already evaluates their arguments.
+- A row with probe key `o` joined every row of `L` with that key, and `T` holds the same rows, so the subquery's partials for `o` cover exactly what the outer aggregate took from those joined rows. A row passed the SEMI join only if that group exists. The removed inner join used `=` on every probe key, so the replacement join also uses `=` to exclude NULL keys, even when the original SEMI join matched them.
+- Declines: multiple grouping sets or grouping functions on either aggregate, `EXPORT_STATE`, a native `AVG`, other aggregates, floating-point or wide sums, operators other than those above on either path, a subquery grouped by other columns than the keys, inputs that differ in source, files, predicates or sampling, `L` columns other than keys read above `J`, keys whose equality is not identity read above `J`, and missing partials that read columns `T` does not emit or whose arguments contain a cast or can throw. When DuckDB has already lowered `AVG` to a division over `SUM` and `COUNT`, the rewrite can reuse those aggregates.
+
+**Code path:** `src/planner/subquery_aggregate_reuse.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_optimizer_hook`); `transparent_execution_stats::subquery_aggregate_reuses` counts the reused subqueries.
+
+**Config:** `enable_subquery_aggregate_reuse` (default `true`, see [Configuration](configuration.md)).
 
 ### Subquery Keys Carried Across an Equality
 

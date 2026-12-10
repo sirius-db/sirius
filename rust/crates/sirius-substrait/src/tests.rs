@@ -133,6 +133,7 @@ fn plan(input: p::Rel) -> p::Plan {
                 input: Some(input),
                 names: vec!["id".into()],
             })),
+            ..Default::default()
         }],
         ..Default::default()
     }

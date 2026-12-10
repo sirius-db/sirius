@@ -923,7 +923,7 @@ TEST_CASE("window retirement observes a provider close failure that arrives duri
       std::make_exception_ptr(std::runtime_error("original execution failure")));
     REQUIRE(observed->closes == 0);
     if (unwind) throw std::runtime_error("original execution failure");
-    window.finish();
+    std::move(window).finish();
     FAIL("late close failure must prevent replay");
   } catch (std::runtime_error const& error) {
     CHECK(std::string(error.what()) == "original execution failure");

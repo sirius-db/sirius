@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_exchange_sink.hpp"
 
+#include "data/batch_positions.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/wire.hpp"
@@ -121,6 +122,9 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
     throw sirius::invalid_input_exception(
       "exchange sink: gather to worker {} of {}", _spec.target, _service->world_size());
   }
+  if (_spec.ordered && _spec.routing != mode::gather) {
+    throw sirius::invalid_input_exception("exchange sink: only a gather is ordered");
+  }
 }
 
 void sirius_physical_exchange_sink::set_range_boundaries(
@@ -197,7 +201,11 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
   // Only now: a task rescheduled after an OOM above must send its row again. Two tasks racing
   // may both send one, which is harmless.
   if (row_to_every_worker) { _every_worker_has_a_row.store(true, std::memory_order_release); }
-  return std::make_unique<routed_operator_data>(std::move(slices), std::move(workers));
+  // An ordered gather sends a batch under its position, which names one batch: MERGE_SORT emits
+  // one per position, and what follows it in the pipeline keeps that.
+  auto const position = _spec.ordered ? input.get_position() : std::nullopt;
+  batch_positions::check_batch_count(position, slices.size());
+  return std::make_unique<routed_operator_data>(std::move(slices), std::move(workers), position);
 }
 
 std::unique_ptr<cudf::table> sirius_physical_exchange_sink::empty_like_input() const
@@ -298,16 +306,17 @@ void sirius_physical_exchange_sink::sink(const operator_data& input_data,
   auto const& routed  = dynamic_cast<const routed_operator_data&>(input_data);
   auto const& batches = routed.get_data_batches();
   auto const self     = _service->worker();
+  auto const number   = routed.get_position();
   // A broadcast or NULL-key batch is one data_batch for every worker. This worker's copy lands in a
   // spillable repository, and a spilled batch can no longer be sent, so the peers go first: each
   // peer's send holds a read lock until its frames are staged. Order per destination is kept.
   for (std::size_t i = 0; i < batches.size(); ++i) {
     auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
-    if (to != self) { _service->send(_stream, to, batches[i]); }
+    if (to != self) { _service->send(_stream, to, batches[i], /*wait_for_room=*/true, number); }
   }
   for (std::size_t i = 0; i < batches.size(); ++i) {
     auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
-    if (to == self) { _service->send(_stream, to, batches[i]); }
+    if (to == self) { _service->send(_stream, to, batches[i], /*wait_for_room=*/true, number); }
   }
 }
 

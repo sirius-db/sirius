@@ -169,6 +169,8 @@ struct rewriter {
         senders.insert(r);
       }
     }
+    // An ordered source releases each sender's batches by the numbers its sink gives them.
+    spec.ordered = ordered;
     shape += "X" + std::to_string(static_cast<int>(spec.routing)) + "/";
     for (auto const key : spec.key_columns) {
       shape += std::to_string(key) + ",";
@@ -390,6 +392,12 @@ struct rewriter {
           expect(*partition.children[0], T::SORT_SAMPLE).Cast<op::sirius_physical_sort_sample>();
         auto& key_sample = expect(*sample.children[0], T::SORT_KEY_SAMPLE);
         auto& order      = expect(*key_sample.children[0], T::ORDER_BY);
+        // The range exchange routes on every sort key, so rows tied on a shorter boundary prefix
+        // could reach different workers.
+        if (sample.boundary_key_count() != sample.orders.size()) {
+          throw sirius::not_implemented_exception(
+            "distributed execution: sort ranges cut on a key prefix");
+        }
         if (visit(order.children[0]) == placement::worker0) { return done(placement::worker0); }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
@@ -407,6 +415,12 @@ struct rewriter {
         auto& sink = insert(partition.children[0], std::move(spec), false);
         // The sample, now below the sink, takes its boundaries from every worker's sample.
         install_sort_boundaries(sample, sink, service, stream(), *gpu, sort_sample_bytes);
+        sample.set_query_lifecycle(*lifecycle);
+        // A worker that has its boundaries sends at once, to workers that may not have theirs yet:
+        // SORT_PARTITION gets those rows only once this worker's boundaries are made.
+        expect(*partition.children[0], T::EXCHANGE_SOURCE)
+          .Cast<op::sirius_physical_exchange_source>()
+          .hold_until([&sample] { return sample.boundaries_computed(); });
         return done(placement::ranged);
       }
 

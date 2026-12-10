@@ -24,9 +24,10 @@ DuckDB's optimizer calls one Sirius hook registered via `OptimizerExtension`:
 
 3. **OnFinalizePrepare** (`SiriusContext::OnFinalizePrepare`): After DuckDB generates its CPU physical plan, this hook:
    - Retrieves the stored logical plan copy
-   - Calls `sirius_physical_plan_generator::create_plan()` — the single source of truth for GPU support
-   - If successful, stashes DuckDB's CPU physical plan (kept for eligible SELECT runtime fallback) and replaces `prepared.physical_plan` with a `PhysicalSiriusExecution` operator (a DuckDB `PhysicalOperator` subclass)
-   - If `create_plan()` throws (unsupported operator/type), the CPU plan is left in place — plan-time fallback. When `enable_duckdb_fallback` is false the error is surfaced instead of silently running on CPU.
+   - Acquires a planning permit after any logical-plan copying or SQL replanning
+   - Calls `validate_gpu_plan()` to build the Sirius plan and verify that its scans match the CPU plan's bound read views
+   - While still holding the permit, stashes DuckDB's CPU physical plan (kept for eligible SELECT runtime fallback) and replaces `prepared.physical_plan` with a `PhysicalSiriusExecution` operator (a DuckDB `PhysicalOperator` subclass)
+   - If validation declines the plan and CPU fallback is allowed, DuckDB keeps its existing CPU plan unless Sirius applied a GPU rewrite. In that case, DuckDB prepares the statement again with GPU rewrites disabled. When `enable_duckdb_fallback` is false, Sirius returns the validation error.
 
 4. DuckDB's executor runs `PhysicalSiriusExecution::GetData()`, which delegates to the Sirius GPU engine (Step 3 below).
 

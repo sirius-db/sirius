@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -111,7 +112,8 @@ class transport {
   /// Called from the engine thread and from send()/close() callers at the same time, so they must
   /// be thread-safe, and must not call send() or close(): the engine thread would wait on itself.
   struct callbacks {
-    /// @p batch numbers the batches of one stream from one sender, from 0, in send() order.
+    /// @p batch is the batch's number among those of one stream from one sender: from 0 in send()
+    /// order, or the number its send() gave.
     std::function<void(
       stream_id, worker_t from, std::uint64_t batch, std::shared_ptr<cucascade::data_batch>)>
       on_batch;
@@ -134,6 +136,10 @@ class transport {
     /// Called on the engine thread, once per batch, when a batch of this many bytes finds no room
     /// on either tier. Must not block. Unset: the batch waits for room to appear.
     std::function<void(std::size_t bytes)> request_room;
+    /// Called on the engine thread about every tick_interval, whatever the traffic, with the
+    /// current time. Must not block; a throw fails the transport. Unset: no ticks.
+    std::function<void(std::chrono::steady_clock::time_point now)> on_tick;
+    std::chrono::milliseconds tick_interval{100};
   };
 
   /**
@@ -185,11 +191,17 @@ class transport {
   /// queue, with its batch, is over that. For a collective's table, which is worth less the
   /// later it arrives (a join's filter is for a scan that runs meanwhile); one unsliced batch
   /// queued for every worker is pinned once.
+  /// @param number What on_batch() reports as the batch's number, for a sender whose batches have
+  ///        an order other than its send() order; none: its place in send() order. A stream's
+  ///        sends to one worker give a number either all or never, and never the same one twice.
+  /// @throws sirius::internal_exception on mixed numbering or a repeated number, before delivery
+  ///         to this worker or publication to a peer.
   /// @throws the transport's error once it has failed.
   void send(stream_id stream,
             worker_t to,
             std::shared_ptr<cucascade::data_batch> batch,
-            bool wait_for_room = true);
+            bool wait_for_room                  = true,
+            std::optional<std::uint64_t> number = std::nullopt);
 
   /// No more batches of @p stream to worker @p to. Call once per stream and worker, after its last
   /// send(): a second close, or a send after it, fails the transport on the peer. The stream's
@@ -206,7 +218,7 @@ class transport {
   /// callback may call it.
   void cancel(distributed_query_id query);
 
-  /// This worker retired every query from @p first to @p last: drops their cancellations.
+  /// Drops cancellations and sender numbering for retired queries from @p first through @p last.
   void forget(distributed_query_id first, distributed_query_id last);
 
   /// Waits until this worker holds no batch it sent on a stream of @p query: the transport keeps a

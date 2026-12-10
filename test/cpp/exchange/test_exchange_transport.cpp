@@ -24,19 +24,28 @@
 #include "exchange/messages.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
+#include "utils/stream_gate.hpp"
+
+#include <cudf/copying.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -157,6 +166,160 @@ TEST_CASE("every worker sends to every worker, then the same streams again once 
     r.got->ended.clear();
   }
   all_to_all(c, {7, 9}, 2, 5'000);
+}
+
+TEST_CASE("a sender's own batch numbers reach the receiver, and its end still counts batches",
+          "[exchange][transport]")
+{
+  // What an ordered gather sends: numbers that are neither dense nor in send order.
+  struct numbered {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<std::pair<worker_t, std::uint64_t>, table_digest> batches;
+    std::set<worker_t> ended;
+    std::exception_ptr error;
+  };
+  loopback_hub hub{2, {.shuffle = true, .deliver_every = 3}};
+  std::vector<std::unique_ptr<frame_ring>> rings;
+  std::vector<std::unique_ptr<fabric>> fabrics;
+  std::vector<std::unique_ptr<numbered>> got;
+  std::vector<std::unique_ptr<transport>> transports;
+  for (worker_t r = 0; r < 2; ++r) {
+    auto& send = *rings.emplace_back(std::make_unique<frame_ring>(4, 64 * KiB));
+    auto& recv = *rings.emplace_back(std::make_unique<frame_ring>(4, 64 * KiB));
+    fabrics.push_back(hub.attach(r, send, recv));
+    auto* g = got.emplace_back(std::make_unique<numbered>()).get();
+    transports.push_back(std::make_unique<transport>(
+      *fabrics.back(),
+      send,
+      recv,
+      *env().gpu,
+      env().host,
+      transport::callbacks{
+        [g](
+          stream_id, worker_t from, std::uint64_t batch, std::shared_ptr<cucascade::data_batch> b) {
+          auto d = digest(b);
+          std::lock_guard lock{g->mutex};
+          if (!g->batches.emplace(std::make_pair(from, batch), std::move(d)).second) {
+            g->error = std::make_exception_ptr(std::runtime_error("a batch number came twice"));
+          }
+          g->changed.notify_all();
+        },
+        [g](stream_id, worker_t from) {
+          std::lock_guard lock{g->mutex};
+          g->ended.insert(from);
+          g->changed.notify_all();
+        },
+        [g](std::exception_ptr error) {
+          std::lock_guard lock{g->mutex};
+          g->error = error;
+          g->changed.notify_all();
+        },
+        [g](std::uint64_t, worker_t, std::string what) {
+          std::lock_guard lock{g->mutex};
+          g->error = std::make_exception_ptr(std::runtime_error(what));
+          g->changed.notify_all();
+        }}));
+  }
+  stream_id const stream = 3;
+  std::vector<std::uint64_t> const numbers{
+    (std::uint64_t{3} << 32) | 1, 7, 0, std::uint64_t{1} << 32};
+  // Worker 1 sends to worker 0 and to itself; about 400 KB a batch, several frames each.
+  for (worker_t to = 0; to < 2; ++to) {
+    for (std::size_t i = 0; i < numbers.size(); ++i) {
+      transports[1]->send(stream,
+                          to,
+                          exchange_batch(1, to, stream, static_cast<int>(i), 10'000),
+                          /*wait_for_room=*/true,
+                          numbers[i]);
+    }
+    auto extra = exchange_batch(1, to, stream, 4, 10'000);
+    CHECK_THROWS_WITH(transports[1]->send(stream, to, extra, true, numbers[1]),
+                      Catch::Matchers::ContainsSubstring("Duplicate batch position 7"));
+    CHECK_THROWS_WITH(transports[1]->send(stream, to, extra),
+                      Catch::Matchers::ContainsSubstring("with and without a position"));
+  }
+  // Empty peer batches are dropped before numbering, even on an already numbered stream.
+  auto empty = gpu_batch(sample_table(0));
+  CHECK_NOTHROW(transports[1]->send(stream, 0, empty, true, numbers[1]));
+  CHECK_NOTHROW(transports[1]->send(stream, 0, empty));
+  for (worker_t to = 0; to < 2; ++to) {
+    transports[1]->close(stream, to);
+    auto& g = *got[to];
+    std::unique_lock lock{g.mutex};
+    // The end waits for as many batches as were sent, whatever their numbers.
+    REQUIRE(g.changed.wait_for(
+      lock, std::chrono::seconds{60}, [&] { return g.error || g.ended.contains(1); }));
+    REQUIRE_FALSE(g.error);
+    REQUIRE(g.batches.size() == numbers.size());
+    for (std::size_t i = 0; i < numbers.size(); ++i) {
+      INFO("to worker " << to << ", number " << numbers[i]);
+      REQUIRE(g.batches.contains({1, numbers[i]}));
+      CHECK(g.batches.at({1, numbers[i]}) ==
+            digest(exchange_batch(1, to, stream, static_cast<int>(i), 10'000)));
+    }
+  }
+  for (auto& t : transports) {
+    t.reset();
+  }
+}
+
+TEST_CASE("a remote send checks the slice's position before preparation and again before enqueue",
+          "[exchange][transport]")
+{
+  bool const already_sent = GENERATE(true, false);
+  CAPTURE(already_sent);
+  cluster c(2, 4, 4);
+  auto& sender           = *c.workers[0].t;
+  stream_id const stream = 3;
+  // An unsliced fixed-width batch can claim the position while the slice's writer is gated.
+  std::vector<std::unique_ptr<cudf::column>> winning_columns;
+  winning_columns.push_back(
+    numeric_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, {9}));
+  auto winner         = gpu_batch(std::make_unique<cudf::table>(std::move(winning_columns)));
+  auto const expected = digest(winner);
+  if (already_sent) { sender.send(stream, 1, winner, true, 5); }
+
+  // Fixed-width, nonnullable data lets preparation enqueue the copy without a host readback.
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(numeric_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, {1, 2, 3}));
+  // Capture the table when its last owner drops. On regression the assertion can report an
+  // early release without letting CUDA read freed storage.
+  std::unique_ptr<cudf::table> released;
+  std::shared_ptr<cudf::table> parent{new cudf::table(std::move(columns)),
+                                      [&](cudf::table* table) { released.reset(table); }};
+  std::weak_ptr<cudf::table> const owner = parent;
+  auto const slice                       = cudf::slice(parent->view(), {1, 3}).front();
+  utils::default_stream().sync();
+  rmm::cuda_stream writer{rmm::cuda_stream::flags::non_blocking};
+  sirius::test::stream_gate gate{writer};
+  auto batch = sirius::make_data_batch_from_view(
+    slice, std::move(parent), 0, *env().gpu, writer, sirius::telemetry::batch_telemetry_info{});
+
+  std::promise<void> started;
+  auto attempt = std::async(std::launch::async, [&, batch = std::move(batch)]() mutable {
+    started.set_value();
+    sender.send(stream, 1, std::move(batch), true, 5);
+  });
+  started.get_future().wait();
+  auto const status = already_sent ? attempt.wait_for(std::chrono::seconds{5})
+                                   : attempt.wait_for(std::chrono::milliseconds{500});
+  bool const held   = !owner.expired();
+  if (!already_sent) { sender.send(stream, 1, winner, true, 5); }
+  gate.open();
+  CHECK_THROWS_WITH(attempt.get(),
+                    Catch::Matchers::ContainsSubstring("Duplicate batch position 5"));
+  REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+  CHECK_FALSE(gate.timed_out());
+  CHECK(status == (already_sent ? std::future_status::ready : std::future_status::timeout));
+  CHECK(held == !already_sent);
+  CHECK(owner.expired());
+  sender.close(stream, 1);
+  auto& got = *c.workers[1].got;
+  REQUIRE(got.wait_for([&] { return got.error || got.ended.contains({0, stream}); }));
+  std::lock_guard lock{got.mutex};
+  REQUIRE_FALSE(got.error);
+  CHECK(got.batches[{0, stream}] == std::vector<table_digest>{expected});
 }
 
 TEST_CASE("one credit per peer and one send frame still deliver many-frame batches",
@@ -314,7 +477,7 @@ TEST_CASE("a sender holds a batch of a query until its last frame is staged",
   REQUIRE(got.wait_for([&] { return got.ended.size() == 1; }));
 }
 
-TEST_CASE("send blocks while queued bytes exceed the cap, then delivers everything",
+TEST_CASE("valid sends wait for queue space while mixed numbering is rejected immediately",
           "[exchange][transport]")
 {
   // About 1.2 MB a batch against a 64 KiB cap: the first goes alone, the second waits for it.
@@ -324,12 +487,17 @@ TEST_CASE("send blocks while queued bytes exceed the cap, then delivers everythi
   auto first   = gpu_batch(sample_table(30'000));
   auto second  = gpu_batch(sample_table(30'001));
   std::future<void> blocked;
+  std::future<void> invalid;
   {
     auto const hold = hold_gpu();
-    sender.send(5, 1, std::move(first));
+    sender.send(5, 1, first);
     blocked = std::async(std::launch::async, [&] { sender.send(5, 1, std::move(second)); });
     CHECK(blocked.wait_for(std::chrono::milliseconds{500}) == std::future_status::timeout);
+    invalid = std::async(std::launch::async, [&] { sender.send(5, 1, first, true, 7); });
+    CHECK(invalid.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
   }
+  CHECK_THROWS_WITH(invalid.get(),
+                    Catch::Matchers::ContainsSubstring("with and without a position"));
   REQUIRE(blocked.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
   blocked.get();
   sender.close(5, 1);
