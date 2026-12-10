@@ -555,13 +555,31 @@ operator_ptr scan_operator(const sirius_plan_node& node, build_state& build)
     build.read_views);
 }
 
+/// The types of @p node's columns as the engine's aggregate gives them. It adds Int32 and Int64
+/// values up in 128 bits, as DuckDB does, so their sum is a HUGEINT where the plan states an
+/// Int64.
+duckdb::vector<sirius::logical_type> aggregated_types(const sirius_plan_node& node,
+                                                      const ir::aggregate& aggregate)
+{
+  auto types  = logical_types(*node.schema);
+  auto output = aggregate.keys.size();
+  for (const auto& measure : aggregate.measures) {
+    if (measure.function == SIRIUS_AGGREGATE_SUM &&
+        node.schema->fields[output].type == SIRIUS_TYPE_INT64) {
+      types[output] = sirius::logical_type::make(sirius::type_id::HUGEINT);
+    }
+    ++output;
+  }
+  return types;
+}
+
 /// A SINGLE aggregate is both halves, as the planner wraps a GROUP BY: the local half, and the
 /// merge half over its PARTITION. With keys and no measure they give the distinct keys, as the
-/// planner lowers a DISTINCT.
-operator_ptr aggregate_operator(const sirius_plan_node& node,
-                                const ir::aggregate& aggregate,
-                                operator_ptr input,
-                                build_state& build)
+/// planner lowers a DISTINCT. @p types are aggregated_types().
+operator_ptr aggregate_halves(const ir::aggregate& aggregate,
+                              duckdb::vector<sirius::logical_type> types,
+                              operator_ptr input,
+                              build_state& build)
 {
   const auto& in = *aggregate.input->schema;
   duckdb::vector<std::unique_ptr<ast::node>> groups;
@@ -582,14 +600,9 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
     if (measure.function != SIRIUS_AGGREGATE_COUNT_STAR) {
       arguments.push_back(column(in, measure.column));
     }
-    measures.push_back(
-      std::make_unique<ast::node>(ast::aggregate{function,
-                                                 std::move(arguments),
-                                                 logical_type(node.schema->fields[output++].type),
-                                                 false,
-                                                 {}}));
+    measures.push_back(std::make_unique<ast::node>(
+      ast::aggregate{function, std::move(arguments), types[output++], false, {}}));
   }
-  auto types         = logical_types(*node.schema);
   const auto& params = build.sirius.get_config().get_operator_params();
   if (aggregate.keys.empty()) {
     // Without keys the two halves are UNGROUPED_AGGREGATE and MERGE_AGGREGATE, with no
@@ -628,6 +641,31 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
   op::bind_partition_input(*merge, *partition);
   merge->children.push_back(std::move(partition));
   return merge;
+}
+
+/// The operators of @p aggregate under a PROJECTION that casts each sum the engine widened to
+/// the type the plan states, so the node above reads the columns of @p node's schema. Without
+/// such a sum there is no PROJECTION.
+operator_ptr aggregate_operator(const sirius_plan_node& node,
+                                const ir::aggregate& aggregate,
+                                operator_ptr input,
+                                build_state& build)
+{
+  auto const types  = aggregated_types(node, aggregate);
+  auto const stated = logical_types(*node.schema);
+  auto aggregated   = aggregate_halves(aggregate, types, std::move(input), build);
+  if (types == stated) { return aggregated; }
+  duckdb::vector<std::unique_ptr<ast::node>> columns;
+  for (std::size_t i = 0; i < types.size(); ++i) {
+    auto value = std::make_unique<ast::node>(ast::reference{static_cast<uint32_t>(i), types[i]});
+    if (types[i] != stated[i]) {
+      value = std::make_unique<ast::node>(ast::cast{std::move(value), stated[i]});
+    }
+    columns.push_back(std::move(value));
+  }
+  auto projected = duckdb::make_uniq<op::sirius_physical_projection>(stated, std::move(columns), 0);
+  projected->children.push_back(std::move(aggregated));
+  return projected;
 }
 
 /// The keys of a sort or a top-N over @p schema, as references to its columns.
