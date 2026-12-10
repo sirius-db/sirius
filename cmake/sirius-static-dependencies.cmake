@@ -3,8 +3,9 @@ find_dependency(CUDAToolkit)
 find_dependency(Threads)
 find_dependency(cudf CONFIG)
 if(cudf_VERSION VERSION_LESS 26.12)
-  message(
-    FATAL_ERROR "Sirius requires cuDF 26.12 or newer, found ${cudf_VERSION}")
+  set(sirius_static_NOT_FOUND_MESSAGE
+      "Sirius requires cuDF 26.12 or newer, found ${cudf_VERSION}")
+  return()
 endif()
 find_dependency(cuvs CONFIG)
 find_dependency(raft CONFIG)
