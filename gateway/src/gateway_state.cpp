@@ -569,6 +569,7 @@ gateway_state::turn::~turn()
   {
     std::lock_guard lock{gateway_.state_mutex_};
     gateway_.running_query_id_ = 0;
+    gateway_.turn_ended_       = steady_clock::now();
   }
   std::lock_guard lock{gateway_.queue_mutex_};
   leave();
@@ -1054,6 +1055,14 @@ void gateway_state::add_worker(ClientContext& context, worker_spec spec)
            known->exchange_port == spec.exchange_port && known->token == spec.token &&
            known->fingerprint == spec.fingerprint;
   };
+  // The name of a worker that the gateway starts: its health record and its process would be
+  // taken for this one's.
+  static std::regex const spawned{"worker_[0-9]+"};
+  if (std::regex_match(spec.name, spawned)) {
+    throw InvalidInputException(
+      "%s is the name of a worker that the gateway starts: register this one under another name",
+      spec.name);
+  }
   if (known_as_is()) { return; }
   turn t{*this, context};
   if (known_as_is()) { return; }
@@ -1133,6 +1142,7 @@ void gateway_state::stop_locked()
 {
   Connection admin{db_};
   std::lock_guard lock{state_mutex_};
+  ++stops_;
   for (auto& r : workers_) {
     r.channel.reset();
     admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
@@ -1741,9 +1751,11 @@ void gateway_state::check_workers(std::string const& sql,
                                   std::chrono::seconds lost_after)
 {
   std::vector<std::pair<uint32_t, std::string>> names;
+  uint64_t stops = 0;
   {
     std::lock_guard lock{state_mutex_};
     if (state_ != cluster_state::ready) { return; }
+    stops = stops_;
     for (auto const& r : workers_) {
       names.emplace_back(r.index, r.name);
     }
@@ -1783,7 +1795,7 @@ void gateway_state::check_workers(std::string const& sql,
     } said;
     std::lock_guard lock{state_mutex_};
     // The workers stopped or restarted meanwhile: the answers are of the old ones.
-    if (state_ != cluster_state::ready || index >= workers_.size() ||
+    if (state_ != cluster_state::ready || stops_ != stops || index >= workers_.size() ||
         workers_[index].name != name) {
       return;
     }
@@ -1793,8 +1805,11 @@ void gateway_state::check_workers(std::string const& sql,
     kept.query = query;
     // A registered worker that its launcher restarted answers on the same port, as a process that
     // has none of what the gateway's sessions set, and no place among the other workers' peers.
-    auto const* spec     = find_registered(name);
-    bool const restarted = spec && !boot.empty() && boot != spec->boot_id;
+    auto const* spec = workers_[index].registered ? find_registered(name) : nullptr;
+    // The id it joined with is from sirius_gateway_worker_boot_id_sql, and this one from the
+    // health call: a pair that never agreed is two kinds of id, not two processes.
+    kept.paired          = kept.paired || (spec && boot == spec->boot_id);
+    bool const restarted = spec && kept.paired && !boot.empty() && boot != spec->boot_id;
     auto const silent    = std::chrono::duration_cast<std::chrono::seconds>(now - kept.answered);
     if (answered) {
       if (std::exchange(kept.late, false)) {
@@ -1815,9 +1830,10 @@ void gateway_state::check_workers(std::string const& sql,
       bool const busy = running_query_id_ != 0;
       if (busy) { kept.excused = now; }
       // The statement timeout bounds a statement. The health timeout bounds an idle worker, and
-      // counts no time before the last round that a statement saw.
+      // counts no time before the last round that a statement saw, or before the last turn ended.
       if (lost_after.count() == 0 ||
-          (!gone && (busy || now - std::max(kept.answered, kept.excused) < lost_after))) {
+          (!gone &&
+           (busy || now - std::max({kept.answered, kept.excused, turn_ended_}) < lost_after))) {
         if (!gone && !std::exchange(kept.late, true)) {
           said.line =
             "worker " + std::to_string(index) + " is " + kept.text +
@@ -1865,14 +1881,21 @@ bool gateway_state::lost(uint32_t index)
 std::shared_ptr<worker_result> gateway_state::read_catalog(ClientContext& context,
                                                            std::string const& sql)
 {
+  uint64_t stops = 0;
   {
     std::lock_guard lock{state_mutex_};
     if (state_ != cluster_state::ready || workers_.empty() || replaying_) { return nullptr; }
+    stops = stops_;
   }
   std::string why;
   auto read = control_call(0, sql, 10s, why, &worker::reads);
   // An error is left to the turn's way, which reports it as the workers give it.
   if (!read || read->HasError()) { return nullptr; }
+  {
+    // The workers stopped meanwhile: the answer may be of a worker 0 that replays the log.
+    std::lock_guard lock{state_mutex_};
+    if (stops_ != stops) { return nullptr; }
+  }
   client_sink out{context};
   out.take(std::move(read));
   return out.result;

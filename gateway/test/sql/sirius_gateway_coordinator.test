@@ -20,13 +20,13 @@ SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
 statement ok
 SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway_coordinator';
 
-# The monitor makes no round of health calls on its own here: the test asks for each. A worker
-# that gives no answer is only reported, until a section sets the timeout.
-statement ok
-SET GLOBAL sirius_gateway_health_interval = 0;
-
+# A worker that gives no answer to a health call is only reported, until a section sets the
+# timeout.
 statement ok
 SET GLOBAL sirius_gateway_health_timeout = 0;
+
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 1;
 
 # Two threads for each worker: a statement that does not end leaves the host room for the cancel.
 statement ok
@@ -36,6 +36,20 @@ query I
 SELECT count(*) FROM sirius_gateway_start(2, quack_base_port := 19600) WHERE state = 'up' AND cluster = 'ready';
 ----
 2
+
+# The monitor starts with the workers: they have health calls before any statement. These workers
+# have no sirius_worker_info() to answer with, and one that takes long over its first call is late.
+statement ok
+SELECT sleep_ms(4000);
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE health LIKE 'the health call failed:%' OR health LIKE 'late:%';
+----
+2
+
+# From here the monitor makes no round of health calls on its own: the test asks for each.
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 0;
 
 # Each statement is a query with a record: its number, where it is in its life, how often it ran.
 statement ok

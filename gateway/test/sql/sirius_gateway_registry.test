@@ -141,6 +141,49 @@ SELECT worker, name, state FROM sirius_gateway_status() ORDER BY worker;
 0	127.0.0.1:19910	up
 1	c	up
 
+# worker_0, worker_1 and so on are the names of the workers that the gateway starts itself.
+statement error
+FROM sirius_gateway_add_worker('127.0.0.1:19912', exchange_port := 27212, token := 'regtoken', name := 'worker_1');
+----
+is the name of a worker that the gateway starts
+
+# A health answer names the worker's process. The id that a worker joined with comes from another
+# setting, sirius_gateway_worker_boot_id_sql: a health call that reports another kind of id never
+# agrees with it, and that is no restart.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT ''another kind of id'' AS boot_id';
+
+query TT
+SELECT DISTINCT health, cluster FROM sirius_gateway_check_workers();
+----
+ok	ready
+
+# Once the two ids agreed, another id is another process: the worker's launcher restarted it, and
+# the gateway restarts the workers before the next statement.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT id AS boot_id FROM boot';
+
+query TT
+SELECT DISTINCT health, cluster FROM sirius_gateway_check_workers();
+----
+ok	ready
+
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT id || ''!'' AS boot_id FROM boot';
+
+query TI
+SELECT DISTINCT cluster, error LIKE 'worker 0 (127.0.0.1:19910) restarted: its process % is not the one that joined%restarts the workers%' FROM sirius_gateway_check_workers();
+----
+failed	true
+
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'FROM sirius_worker_info()';
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
 # A registered worker that stops answering has no process the gateway can kill: after the grace
 # period and 10 s more its call is abandoned, the worker counts as lost, and the next statement
 # restarts the workers.

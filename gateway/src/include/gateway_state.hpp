@@ -474,6 +474,9 @@ class gateway_state {
     std::chrono::steady_clock::time_point answered;
     std::chrono::steady_clock::time_point excused;
     bool late = false;
+    /// The boot id of a health answer was once the one the worker joined with: the two come from
+    /// two settings, and only ids that can agree tell a restart.
+    bool paired = false;
   };
   std::map<std::string, health> health_;
   /// Workers that a round of health calls found lost, since the workers started.
@@ -481,8 +484,13 @@ class gateway_state {
   /// Set by signal_worker_at_next_statement until the next statement takes it.
   std::optional<std::tuple<uint32_t, int, std::chrono::milliseconds>> armed_signal_;
   /// The query on the workers now, for a round of health calls to cancel; null if none.
-  query* running_            = nullptr;
-  uint64_t control_serial_   = 0;
+  query* running_          = nullptr;
+  uint64_t control_serial_ = 0;
+  /// Counts the stops of the workers: an answer of a call that began under another count is of
+  /// workers that are gone.
+  uint64_t stops_ = 0;
+  /// When the last statement gave its turn back.
+  std::chrono::steady_clock::time_point turn_ended_;
   uint64_t query_id_         = 0;
   uint64_t running_query_id_ = 0;
   std::vector<log_entry> ddl_log_;

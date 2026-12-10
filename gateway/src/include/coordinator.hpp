@@ -249,6 +249,8 @@ class coordinator {
   /// The statements that have not ended, in order of arrival, then the last ones that have,
   /// newest first.
   std::vector<query_status> queries();
+  /// Starts the monitor's thread, if it does not run: when the workers start, and with a statement.
+  void start_monitor();
 
  private:
   /// A statement's row in queries() until it ends.
@@ -261,8 +263,7 @@ class coordinator {
 
   /// The monitor's thread: every `sirius_gateway_health_interval` seconds, one round of health
   /// calls on the workers' second sessions; every second, it ends the result in `reading_` if
-  /// that lost worker 0 or is open past its statement's deadline. It starts with the first
-  /// statement.
+  /// that lost worker 0 or is open past its statement's deadline. start_monitor() starts it.
   void watch();
 
   gateway_state& gateway_;

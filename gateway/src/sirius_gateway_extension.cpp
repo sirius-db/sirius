@@ -237,6 +237,8 @@ unique_ptr<FunctionData> start_bind(ClientContext& context,
   sirius_gateway::read_settings(context, options);
   auto& gateway = gateway_of(input);
   gateway.start(context, std::move(options), replay_saved);
+  // Workers that are started and left idle have their health calls too.
+  input.info->Cast<gateway_info>().coordinator.start_monitor();
   return status_rows(gateway, types, names);
 }
 
@@ -331,6 +333,7 @@ unique_ptr<FunctionData> restart_bind(ClientContext& context,
                                       vector<Identifier>& names)
 {
   gateway_of(input).restart(context);
+  input.info->Cast<gateway_info>().coordinator.start_monitor();
   return status_rows(gateway_of(input), types, names);
 }
 

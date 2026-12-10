@@ -513,15 +513,18 @@ void coordinator::watch()
   }
 }
 
+void coordinator::start_monitor()
+{
+  std::lock_guard lock{monitor_mutex_};
+  if (!monitor_.joinable() && !stopping_) {
+    monitor_ = std::thread([this] { watch(); });
+  }
+}
+
 std::shared_ptr<statement> coordinator::accept(duckdb::ClientContext& context,
                                                std::string const& sql)
 {
-  {
-    std::lock_guard lock{monitor_mutex_};
-    if (!monitor_.joinable() && !stopping_) {
-      monitor_ = std::thread([this] { watch(); });
-    }
-  }
+  start_monitor();
   auto taken = std::make_shared<accepted>(*this, sql);
   if (auto whole = taken->admit(context)) {
     return std::make_shared<whole_result>(std::move(whole));
