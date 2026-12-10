@@ -24,13 +24,13 @@ body:
     attributes:
       value: |
           ## Nominee information
-          Your full name, GitHub username, and affiliation will be listed on `COLLABORATORS.MD` and `MAINTAINERS.md`
+          Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.MD` or `MAINTAINERS.md` (depending on role)
 
   - type: input
     id: name
     attributes:
-      label: Nominee full name
-      placeholder: "Full Name"
+      label: Nominee name
+      placeholder: "First and last name"
     validations:
       required: true
 
