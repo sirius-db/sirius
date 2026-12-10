@@ -21,16 +21,22 @@ pub const SIRIUS_INTERNAL_ERROR: _bindgen_ty_1 = 6;
 /// Hardware resolution or engine initialization failed.
 pub const SIRIUS_CONTEXT_INITIALIZATION: _bindgen_ty_1 = 7;
 pub type _bindgen_ty_1 = ::core::ffi::c_uint;
-/** Primitive type identifier. SIRIUS_TYPE_STRING is variable-length UTF-8. SIRIUS_TYPE_DATE32
- is a calendar date, as days since 1970-01-01. SIRIUS_TYPE_INT32 is a signed 32-bit integer.
- Unknown identifiers are rejected by construction.*/
+/** Primitive type identifier. The values are the ids that Apache Arrow's `arrow::Type` gives the
+ same types, so they are not contiguous, and a type that is added later takes Arrow's id.
+ SIRIUS_TYPE_STRING is variable-length UTF-8. SIRIUS_TYPE_INT32 is a signed 32-bit integer.
+ SIRIUS_TYPE_DATE32 is a calendar date, as days since 1970-01-01. It is the only temporal type
+ so far: plans filter on dates and group by their year, and a date needs no parameter. A
+ timestamp needs a unit and a time zone and a decimal a precision and a scale, which an
+ identifier alone cannot carry, so those types wait for a parametric type descriptor.
+ Unknown identifiers are rejected by construction. Zero is not a type: the inspection of a
+ NULL handle returns it.*/
 pub type sirius_data_type = u32;
 pub const SIRIUS_TYPE_BOOLEAN: _bindgen_ty_2 = 1;
-pub const SIRIUS_TYPE_INT64: _bindgen_ty_2 = 2;
-pub const SIRIUS_TYPE_STRING: _bindgen_ty_2 = 3;
-pub const SIRIUS_TYPE_FLOAT64: _bindgen_ty_2 = 4;
-pub const SIRIUS_TYPE_DATE32: _bindgen_ty_2 = 5;
-pub const SIRIUS_TYPE_INT32: _bindgen_ty_2 = 6;
+pub const SIRIUS_TYPE_INT32: _bindgen_ty_2 = 7;
+pub const SIRIUS_TYPE_INT64: _bindgen_ty_2 = 9;
+pub const SIRIUS_TYPE_FLOAT64: _bindgen_ty_2 = 12;
+pub const SIRIUS_TYPE_STRING: _bindgen_ty_2 = 13;
+pub const SIRIUS_TYPE_DATE32: _bindgen_ty_2 = 16;
 pub type _bindgen_ty_2 = ::core::ffi::c_uint;
 /** Borrowed field descriptor. Names are nonempty UTF-8 without NUL and must be unique
  within a schema by byte equality (case-sensitive). nullable is exactly 0 or 1. Factories copy

@@ -166,10 +166,18 @@ std::string expression_text(const sirius_expression& expression,
   definitions += label + " = " + value + "\n";
   return label;
 }
-const char* type_name(sirius_data_type type)
+/// The name of @p type; nullptr for an unknown id.
+const char* type_name(sirius_data_type type) noexcept
 {
-  constexpr std::array names{"Boolean", "Int64", "String", "Float64", "Date32", "Int32"};
-  return names[type - 1];
+  switch (type) {
+    case SIRIUS_TYPE_BOOLEAN: return "Boolean";
+    case SIRIUS_TYPE_INT32: return "Int32";
+    case SIRIUS_TYPE_INT64: return "Int64";
+    case SIRIUS_TYPE_FLOAT64: return "Float64";
+    case SIRIUS_TYPE_STRING: return "String";
+    case SIRIUS_TYPE_DATE32: return "Date32";
+  }
+  return nullptr;
 }
 std::string describe(const sirius_plan_node& root)
 {
@@ -249,8 +257,7 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       auto name = bytes(fields[i].name, fields[i].name_size);
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
-      require(fields[i].type >= SIRIUS_TYPE_BOOLEAN && fields[i].type <= SIRIUS_TYPE_INT32,
-              "Unsupported field type");
+      require(type_name(fields[i].type) != nullptr, "Unsupported field type");
       require(fields[i].nullable <= 1, "Nullability must be 0 or 1");
       result.push_back({std::move(name), fields[i].type, fields[i].nullable != 0});
     }
@@ -358,7 +365,7 @@ sirius_status sirius_expression_literal_null(sirius_data_type type,
                                              sirius_error** out_error) noexcept
 {
   return create(out_expression, out_error, [&] {
-    require(type >= SIRIUS_TYPE_BOOLEAN && type <= SIRIUS_TYPE_INT32, "Unsupported literal type");
+    require(type_name(type) != nullptr, "Unsupported literal type");
     return new sirius_expression(type, true, {}, null_literal{}, 1);
   });
 }

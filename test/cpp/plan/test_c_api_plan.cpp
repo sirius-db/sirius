@@ -826,8 +826,11 @@ TEST_CASE("C schemas reject malformed names and field descriptors", "[public_pla
   sirius_field fields[] = {{"same", 4, SIRIUS_TYPE_INT64, 0}, {"same", 4, SIRIUS_TYPE_BOOLEAN, 1}};
   sirius_schema* out    = nullptr;
   CHECK(sirius_schema_create(fields, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
-  fields[0].type = UINT32_MAX;
-  CHECK(sirius_schema_create(fields, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  // The ids are Arrow's and leave gaps: a number between two types is no type.
+  for (sirius_data_type unknown : {0U, 2U, 8U, 17U, UINT32_MAX}) {
+    fields[0].type = unknown;
+    CHECK(sirius_schema_create(fields, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  }
   fields[0].type     = SIRIUS_TYPE_INT64;
   fields[0].nullable = 2;
   CHECK(sirius_schema_create(fields, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
