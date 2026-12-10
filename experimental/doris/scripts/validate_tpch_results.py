@@ -8,8 +8,9 @@ one row per tuple, `NULL` for nulls, decimals with their scale) and one comparis
                                              dataset and write the expected results
   consume   --plans DIR --expected DIR       run the translator's Substrait plans (qNN.substrait,
             [--extension PATH] [--out DIR]   from `dump-fragments --stitch --write-plan`) through
-                                             DuckDB's pinned pre-v2 Substrait consumer and compare them with the
-                                             expected results (the CPU differential, single-plan execution prep)
+                                             the Substrait reader Sirius embeds, loaded into DuckDB as an
+                                             extension, and compare them with the expected results (the
+                                             CPU differential, single-plan execution prep)
   validate  --actual DIR --expected DIR      compare a run-tpch.sh output tree (<actual>/qNN/
                                              result.tsv, the mysql client's tab-separated output)
                                              with the expected results
@@ -382,10 +383,25 @@ def compare(query: str, sql: str, actual: Result, expected: Result, tolerance: T
 # --- DuckDB -------------------------------------------------------------------------------
 
 
-# The optimizer rules src/sirius_ffi.cpp disables on the Substrait path (Context::Impl::bring_up);
-# the CPU differential lowers the plans the same way so the logical plan it runs is the one
-# Sirius would hand to its physical planner.
-FFI_DISABLED_OPTIMIZERS = "in_clause,compressed_materialization,statistics_propagation,column_lifetime,late_materialization"
+# The optimizer rules src/sirius_ffi.cpp disables on the Substrait path (Context::Impl::bring_up),
+# including sirius::planner::unsupported_optimizers (src/planner/unsupported_optimizers.hpp); the
+# CPU differential lowers the plans the same way so the logical plan it runs is the one Sirius
+# would hand to its physical planner. test_validate_tpch_results.py checks it against those files.
+FFI_DISABLED_OPTIMIZERS = ",".join(
+    [
+        "in_clause",
+        "compressed_materialization",
+        # sirius::planner::unsupported_optimizers
+        "partial_aggregate_pushdown",
+        "grouping_sets",
+        "aggregate_reuse",
+        "distinct_aggregate_rewrite",
+        "scalar_fn_pushdown",
+        "statistics_propagation",
+        "column_lifetime",
+        "late_materialization",
+    ]
+)
 
 
 def connect(extension: Path | None):
@@ -480,7 +496,7 @@ def cmd_consume(args) -> int:
         "SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'substrait'"
     ).fetchone()
     print(
-        f"==> DuckDB {duckdb.__version__} + substrait consumer {version[0] if version else '?'}: "
+        f"==> DuckDB {duckdb.__version__} + Substrait reader {version[0] if version else '?'}: "
         f"plans from {args.plans}, expected in {args.expected}"
     )
     summary = Summary()
@@ -570,7 +586,7 @@ def main() -> int:
     sub.add_argument("--out", type=Path, default=DEFAULT_EXPECTED_DIR)
     sub.set_defaults(func=cmd_expected)
 
-    sub = subparsers.add_parser("consume", help="run Substrait plans through DuckDB's substrait consumer and compare")
+    sub = subparsers.add_parser("consume", help="run Substrait plans through the Substrait reader Sirius embeds and compare")
     common(sub)
     comparing(sub)
     sub.add_argument("--plans", type=Path, required=True, help="directory of qNN.substrait files")
