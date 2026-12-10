@@ -565,7 +565,7 @@ TEST_CASE("one worker per process measures exchange bandwidth", "[.][nixl_bandwi
                  ++batches;
                  changed.notify_all();
                },
-               [&](stream_id stream, worker_t) {
+               [&](stream_id stream, worker_t, sirius::exchange::input_estimate) {
                  std::lock_guard lock{mutex};
                  ++ended[stream];
                  changed.notify_all();
@@ -807,7 +807,7 @@ TEST_CASE("pairs of workers on two nodes move batches at NVLink speed", "[.][nix
                  if (stream == verify_stream) { kept.emplace_back(from, index, std::move(batch)); }
                  changed.notify_all();
                },
-               [&](stream_id stream, worker_t) {
+               [&](stream_id stream, worker_t, sirius::exchange::input_estimate) {
                  std::lock_guard lock{mutex};
                  ++ends[stream];
                  ended_at[stream] = std::chrono::steady_clock::now();
