@@ -56,6 +56,8 @@ This document contains definitions of key terms and concepts used throughout the
 
 ## I
 
+**Island** - A set of GPUs whose memory pools all grant each other direct access, so that data can be copied from any GPU of the set to any other without passing through host memory. GPUs in different Islands exchange data through pinned host memory. A machine whose GPUs all reach each other is one Island; a GPU that reaches no other is an Island by itself. Computed by `sirius::memory::peer_islands`.
+
 ## J
 
 ## K
