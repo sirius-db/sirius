@@ -78,8 +78,8 @@ body:
   - type: textarea
     id: assessment
     attributes:
-      label: Self-assessment
-      description: "Why are you ready for this role? What would you bring to the Sirius community?"
+      label: Self-assessment readiness and impact
+      description: "Why are you ready for this role? What would you bring to the Sirius community in this role?"
       placeholder: "..."
     validations:
       required: true
