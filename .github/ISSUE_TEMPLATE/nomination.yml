@@ -20,6 +20,11 @@ body:
     validations:
       required: true
 
+  - type: markdown
+    attributes:
+      value: |
+          Your full name, GitHub username, and affiliation will be listed on `COLLABORATORS.MD` and `MAINTAINERS.md`
+
   - type: input
     id: name
     attributes:
@@ -40,7 +45,6 @@ body:
     id: affiliation
     attributes:
       label: Nominee affiliation
-      description: This is listed with your name and GitHub username on `COLLABORATORS.MD` and `MAINTAINERS.md`
       placeholder: "Which company or organization are you affiliated?"
     validations:
       required: true
