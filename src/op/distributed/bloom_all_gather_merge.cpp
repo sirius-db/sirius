@@ -153,6 +153,8 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
         membership[k].reset();
         continue;
       }
+      // The larger Bloom a fold reads on `stream`: kept until that read is done.
+      std::shared_ptr<sirius_dynamic_filter> unfolded;
       try {
         if (bloom->storage_bytes() != smallest) {
           SIRIUS_LOG_INFO(
@@ -161,9 +163,9 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
             k,
             bloom->storage_bytes(),
             smallest);
-          auto folded   = bloom->folded_to(smallest, stream, mr);
-          bloom         = folded.get();
-          membership[k] = std::move(folded);
+          auto folded = bloom->folded_to(smallest, stream, mr);
+          bloom       = folded.get();
+          unfolded    = std::exchange(membership[k], std::move(folded));
         }
         for (auto const& [words, bytes] : others) {
           bloom->merge_from(words, bytes, stream);
