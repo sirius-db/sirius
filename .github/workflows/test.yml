@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   build:
+    # Skips CI when `[skip ci]` is in the PR title
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]')
     env:
       SCCACHE_GHA_ENABLED: true
       CARGO_INCREMENTAL: "0"
@@ -503,8 +505,12 @@ jobs:
     if: always()
     steps:
       - name: Test workflow ok
-        if: ${{ needs['test-run'].result == 'success' && needs['test-benchmarks'].result == 'success' }}
+        if: >-
+          contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) &&
+          contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 0
       - name: Test workflow failed
-        if: ${{ needs['test-run'].result != 'success' || needs['test-benchmarks'].result != 'success' }}
+        if: >-
+          !contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) ||
+          !contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 1
