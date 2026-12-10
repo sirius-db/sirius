@@ -88,8 +88,10 @@ class mock_gpu_pipeline : public sirius::pipeline::sirius_pipeline {
   bool _finished;
 };
 
-sirius_physical_sort_sample make_sort_sample(uint64_t sort_sample_bytes,
-                                             uint64_t max_partition_bytes = 0)
+sirius_physical_sort_sample make_sort_sample(
+  uint64_t sort_sample_bytes,
+  uint64_t max_partition_bytes       = 0,
+  sirius::op::split_equal_keys split = sirius::op::split_equal_keys::no)
 {
   duckdb::vector<duckdb::BoundOrderByNode> orders;
   orders.push_back(make_order(0, duckdb::LogicalType::INTEGER));
@@ -98,7 +100,7 @@ sirius_physical_sort_sample make_sort_sample(uint64_t sort_sample_bytes,
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     std::move(orders),
     1000,
-    sirius::op::split_equal_keys::no,
+    split,
     sort_sample_bytes,
     max_partition_bytes);
 }
@@ -1584,4 +1586,83 @@ TEST_CASE("sirius_physical_sort_partition rejects a key type that differs from t
   CHECK_THROWS_AS(
     partition_op.execute(pipelineable_operator_data({wide}), cudf::get_default_stream()),
     sirius::internal_exception);
+}
+
+TEST_CASE(
+  "sirius_physical_sort_sample asks a cross-worker hook to split equal keys and keeps "
+  "its fractions",
+  "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream = cudf::get_default_stream();
+  bool const split  = GENERATE(false, true);
+  CAPTURE(split);
+
+  // Two boundaries on one key, with fractions only when the operator asks for the split.
+  class splitting_boundaries final : public cross_worker_sort_boundaries {
+   public:
+    explicit splitting_boundaries(std::unique_ptr<cudf::table> boundaries)
+      : boundaries_(std::move(boundaries))
+    {
+    }
+    void share(request const& request, ::cuda::stream_ref) override
+    {
+      asked = request.split_equal_keys;
+      ++shares;
+    }
+    [[nodiscard]] bool ready() const override { return shares != 0; }
+    void on_ready(std::function<void()>) override {}
+    void throw_if_failed() const override {}
+    [[nodiscard]] std::size_t make_peak_bytes() const override { return 0; }
+    sort_boundaries make(::cuda::stream_ref) override
+    {
+      return {
+        3, std::move(boundaries_), asked ? std::vector<double>{0.25, 0.75} : std::vector<double>{}};
+    }
+    bool asked         = false;
+    std::size_t shares = 0;
+
+   private:
+    std::unique_ptr<cudf::table> boundaries_;
+  };
+
+  auto boundary_batch = make_numeric_batch<int32_t>(*space, {20, 20}, cudf::type_id::INT32);
+  auto hook           = std::make_shared<splitting_boundaries>(std::make_unique<cudf::table>(
+    sirius::get_cudf_table_view(*boundary_batch), stream, space->get_default_allocator()));
+  auto sample         = make_sort_sample(
+    1024, 40, split ? sirius::op::split_equal_keys::yes : sirius::op::split_equal_keys::no);
+  sample.set_cross_worker_boundaries(hook);
+  cucascade::shared_data_repository repo;
+  add_int_batches(sample, repo, *space, 1, 30);
+  auto source =
+    std::make_shared<mock_gpu_pipeline>(sirius::pipeline::pipeline_build_context{nullptr});
+  source->set_finished(true);
+  attach_port(sample, repo, source);
+
+  // The task that shares this process's sample, then the one that makes the boundaries.
+  auto share = sample.get_next_task_input_data();
+  REQUIRE(share != nullptr);
+  prepare(*share, *space);
+  REQUIRE_NOTHROW(sample.execute(*share, stream));
+  REQUIRE(hook->shares == 1);
+  CHECK(hook->asked == split);
+  auto second = sample.get_next_task_input_data();
+  REQUIRE(second != nullptr);
+  prepare(*second, *space);
+  REQUIRE_NOTHROW(sample.execute(*second, stream));
+
+  REQUIRE(sample.boundaries_computed());
+  auto const stats = sample.get_range_sample_stats();
+  CHECK(stats.split_equal_keys == split);
+  if (split) {
+    // Each fraction is its own cut inside the key, so the repeated boundary stays.
+    CHECK(sample.get_num_partitions() == 3);
+    CHECK(sample.get_equal_key_fractions() == std::vector<double>{0.25, 0.75});
+    CHECK(stats.split_boundaries == 2);
+  } else {
+    CHECK(sample.get_num_partitions() == 2);
+    CHECK(sample.get_equal_key_fractions().empty());
+    CHECK(stats.split_boundaries == 0);
+  }
 }

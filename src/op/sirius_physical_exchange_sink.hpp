@@ -105,7 +105,10 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   /// range: the world size - 1 boundary rows, over key_columns only, ascending in the spec's
   /// order; worker i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
-  void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
+  /// @p equal_key_fractions, when given, holds for each boundary the fraction in [0, 1) of the
+  /// rows equal to it that go to the lower worker instead; the rest go to the higher one.
+  void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries,
+                            std::vector<double> equal_key_fractions = {});
 
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
@@ -143,6 +146,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   exchange_spec _spec;
   std::mutex _boundaries_mutex;
   std::shared_ptr<cudf::table const> _boundaries;
+  /// See set_range_boundaries(); empty when every row equal to a boundary goes to one worker.
+  std::vector<double> _boundary_fractions;
   mutable std::mutex _input_schema_mutex;
   /// Empty, with the columns of the first input batch.
   std::unique_ptr<cudf::table> _input_schema;
