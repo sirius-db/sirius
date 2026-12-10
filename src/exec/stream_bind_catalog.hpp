@@ -30,7 +30,19 @@
 #include <string>
 #include <vector>
 
+namespace sirius::exchange {
+class exchange_service;
+}  // namespace sirius::exchange
+
 namespace sirius::exec {
+
+/// An input read from a stream of the exchange: its plan leaf is an EXCHANGE_SOURCE, which ends
+/// once `sender_count` workers have ended the stream.
+struct exchange_input_binding {
+  std::shared_ptr<exchange::exchange_service> service;
+  std::uint64_t stream;
+  std::size_t sender_count;
+};
 
 /// Schema + provenance for one input stream. Caller-supplied; never inferred.
 struct stream_input_binding {
@@ -40,12 +52,17 @@ struct stream_input_binding {
   std::set<sender_id_t> expected_senders;
 
   /// Back-pointer into the engine-owned plan; filled during planning for session registration.
-  op::sirius_physical_streaming_source* built = nullptr;
+  /// A STREAMING_SOURCE, or with `exchange` set an EXCHANGE_SOURCE.
+  op::sirius_physical_operator* built = nullptr;
 
   /// Reported to the optimizer as the scan's cardinality, and what GPU admission sizes the
   /// stream from while it is still open; a closed stream is sized from the batches it holds.
   /// nullopt keeps DuckDB's default of 1 and leaves an open stream unsized.
   std::optional<std::uint64_t> estimated_rows;
+
+  /// Set when the stream arrives through the exchange; `repository` and `expected_senders` are
+  /// then unused.
+  std::optional<exchange_input_binding> exchange;
 };
 
 /// Per-connection declared input streams. ClientContextState so DuckDB bind can resolve schema
@@ -72,7 +89,7 @@ class stream_bind_catalog : public duckdb::ClientContextState {
   /// @throws sirius::invalid_input_exception when `id` was never declared, or when it already
   ///         has a built operator (the same declared stream read by more than one plan leaf —
   ///         fan-out reads of a single declared stream are not supported).
-  void set_built(stream_id_t id, op::sirius_physical_streaming_source* built);
+  void set_built(stream_id_t id, op::sirius_physical_operator* built);
 
   [[nodiscard]] std::vector<stream_id_t> declared_streams() const;
 

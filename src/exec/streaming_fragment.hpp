@@ -18,6 +18,7 @@
 
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
+#include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
 
 #include <duckdb/main/client_context.hpp>
@@ -45,6 +46,27 @@ class sirius_prepared_statement_data;
 
 namespace sirius::exec {
 
+/// An input that arrives through exchange `exchange_id` of the fragment's query, from
+/// `sender_count` workers.
+struct exchange_input {
+  std::uint32_t exchange_id;
+  std::size_t sender_count;
+};
+
+/// A fragment's output sent through exchange `exchange_id` of its query, to the workers `routing`
+/// names.
+struct exchange_output {
+  std::uint32_t exchange_id;
+  op::exchange_spec routing;
+};
+
+/// The exchange a fragment's edges go through, and the query they belong to: the number the host
+/// gives every fragment of one query on every worker, so both ends of an edge name the same stream.
+struct exchange_edges {
+  std::shared_ptr<exchange::exchange_service> service;
+  std::uint64_t query;
+};
+
 struct stream_input_spec {
   std::vector<std::string> names;
   duckdb::vector<sirius::logical_type> types;
@@ -52,6 +74,8 @@ struct stream_input_spec {
   std::set<sender_id_t> expected_senders;
   /// Row count the optimizer plans with. nullopt keeps DuckDB's default of 1.
   std::optional<std::uint64_t> estimated_rows;
+  /// Set: the input is read from the exchange and takes no push, close or relay.
+  std::optional<exchange_input> exchange;
 };
 
 /// Bound, optimized DuckDB logical plan from Substrait bytes, SQL, or similar.
@@ -73,7 +97,18 @@ struct fragment_spec {
   std::vector<stream_id_t> outputs;
   /// Absent = gather (single destination, no partitioning). Illegal when outputs.size() < 2.
   std::optional<op::partition_spec> partitioning;
+  /// Set: the root is an EXCHANGE_SINK. Exclusive with `outputs` and `partitioning`.
+  std::optional<exec::exchange_output> exchange_output;
+  /// Required when an input or the output goes through the exchange.
+  std::optional<exchange_edges> edges;
 };
+
+/// The cuDF type each hash key is cast to before hashing, so senders that planned a key with
+/// different widths route equal values alike. EMPTY hashes the key as it is.
+/// @throws sirius::invalid_input_exception on a key outside @p output_types or of a type that
+///         cannot be a hash key.
+[[nodiscard]] std::vector<cudf::data_type> hash_key_cast_types(
+  const std::vector<int>& key_columns, const duckdb::vector<sirius::logical_type>& output_types);
 
 /// Owns repositories, plan, engine, and session for one fragment. The query window exists only
 /// inside run(). Repositories outlive data_repository_manager_ cleanup, so queued batches
@@ -82,8 +117,9 @@ class streaming_fragment {
  public:
   /// Validates the spec and creates one repository per output stream.
   /// @throws sirius::invalid_input_exception when plan_source is unset, N>1 outputs have no
-  ///         partitioning, partitioning is set on fewer than two outputs, or on a duplicate
-  ///         output id. Empty outputs (a result fragment) are allowed.
+  ///         partitioning, partitioning is set on fewer than two outputs, on a duplicate
+  ///         output id, or on exchange edges that exchange::validate_fragment_edges() refuses.
+  ///         Empty outputs (a result fragment) are allowed.
   streaming_fragment(duckdb::ClientContext& context, fragment_spec spec);
 
   ~streaming_fragment();
@@ -91,10 +127,11 @@ class streaming_fragment {
   streaming_fragment(const streaming_fragment&)            = delete;
   streaming_fragment& operator=(const streaming_fragment&) = delete;
 
-  /// Declare inputs, lower to STREAMING_SOURCE plus STREAMING_SINK or RESULT_COLLECTOR, and
-  /// register with the session. Holds the engine's query-lifecycle slot only while generating
-  /// the physical plan, so any number of fragments may be built before any runs. Inputs can be
-  /// filled after this returns.
+  /// Declare inputs, lower to STREAMING_SOURCE plus STREAMING_SINK or RESULT_COLLECTOR (or to
+  /// the exchange operators, for edges that go through the exchange), and register with the
+  /// session. Holds the engine's query-lifecycle slot only while generating the physical plan,
+  /// so any number of fragments may be built before any runs. Inputs can be filled after this
+  /// returns.
   /// @throws sirius::invalid_input_exception when already built, after a failed build() (no
   ///         retry; create a new fragment), no catalog, no Sirius state, null plan, a declared
   ///         input the plan never reads, or bound_plan::prepared types that do not match the
@@ -103,7 +140,9 @@ class streaming_fragment {
   void build();
 
   /// Open the query window, execute, and block; the window closes before this returns. Every
-  /// input must already be closed. On failure, poisons every output before the window closes.
+  /// input must already be closed, except one read from the exchange, which this waits for. On
+  /// failure, poisons every output before the window closes, and aborts the query of its
+  /// exchange edges on every worker.
   /// @throws sirius::invalid_input_exception before build(), when an input is still open (the
   ///         fragment stays runnable), when already run, after a failed run() (create a new
   ///         fragment), or when a table was pinned or unpinned since build().
@@ -152,13 +191,18 @@ class streaming_fragment {
   ///         batch that is not GPU-resident.
   [[nodiscard]] std::uint64_t output_row_count(stream_id_t id) const;
 
-  [[nodiscard]] bool is_result() const { return _spec.outputs.empty(); }
+  [[nodiscard]] bool is_result() const
+  {
+    return _spec.outputs.empty() && !_spec.exchange_output.has_value();
+  }
 
  private:
   enum class phase : std::uint8_t { declared, build_failed, built, running, ran, run_failed };
 
   void require_built(const char* what) const;
   duckdb::unique_ptr<op::sirius_physical_operator> make_streaming_sink(
+    duckdb::unique_ptr<op::sirius_physical_operator> subtree);
+  duckdb::unique_ptr<op::sirius_physical_operator> make_exchange_sink(
     duckdb::unique_ptr<op::sirius_physical_operator> subtree);
   duckdb::unique_ptr<op::sirius_physical_operator> make_result_collector(
     duckdb::unique_ptr<op::sirius_physical_operator> subtree,

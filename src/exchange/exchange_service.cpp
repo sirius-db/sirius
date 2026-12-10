@@ -249,6 +249,12 @@ void exchange_service::detach(inbox_key const& key)
   _registry.detach(key);
 }
 
+bool exchange_service::has_retired(distributed_query_id query)
+{
+  std::lock_guard lock{_mutex};
+  return retired(query);
+}
+
 bool exchange_service::retired(distributed_query_id query) const
 {
   // Queries are numbered from 1; streams of query 0 belong to no query and never retire.

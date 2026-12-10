@@ -77,7 +77,7 @@ const stream_input_binding& stream_bind_catalog::get(stream_id_t id) const
   return it->second;
 }
 
-void stream_bind_catalog::set_built(stream_id_t id, op::sirius_physical_streaming_source* built)
+void stream_bind_catalog::set_built(stream_id_t id, op::sirius_physical_operator* built)
 {
   std::lock_guard<std::mutex> guard(_mutex);
   auto it = _entries.find(id);
