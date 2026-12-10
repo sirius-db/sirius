@@ -309,8 +309,9 @@ A host that plans each worker's part of a query itself, such as a StarRocks comp
 running the frontend's fragments, runs that part as streaming fragments. Each of the host's
 fragments names the exchange an input arrives through and the exchange its output goes to, and
 every fragment of a query carries the host's number for it, which numbers the streams. No
-fragment's end retires the query: the host ends it on each worker, or aborts it (see
-[Exchange edges](streaming-fragments.md#exchange-edges)).
+fragment's end retires the query: the [query group](streaming-fragments.md#query-groups) of its
+fragments on a worker ends it there, or the host does for fragments without a group, or aborts
+it (see [Exchange edges](streaming-fragments.md#exchange-edges)).
 
 ### Collectives (`src/exchange/all_gather.*`)
 

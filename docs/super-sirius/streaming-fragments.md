@@ -174,20 +174,27 @@ are built this way.
   `DOUBLE` → `EMPTY` (as-is: a host states one type for a `DATE` or `DOUBLE` key on every
   sender); `DECIMAL` → `FLOAT64`; any other type throws. An out-of-range key column throws first.
 
-**`run()`**
+**`start()`, `wait()` and `run()`**
 
-- Requires every input closed; otherwise it throws and the fragment stays runnable. Waiting inside
-  the window would block every other query on the engine.
-- Opens a `StandaloneQueryScope`, rejects the plan if a table was pinned or unpinned since
-  `build()`, builds the `sirius_engine` on the window's query id, executes, and calls `finish()`
-  before returning. Another fragment's concurrent `run()` waits for the slot; a second `run()` of
-  the same fragment throws.
-- On an exception it poisons every output, then closes the window and rethrows; otherwise a peer
-  in `wait()` would block forever (the S2/S3 hazard in
+- `start()` requires every input closed; otherwise it throws and the fragment stays startable.
+  Waiting inside the window would block every other query on the engine. It then starts the run
+  on a thread of its own and returns: it waits neither for admission nor for rows.
+- The run opens a `StandaloneQueryScope`, rejects the plan if a table was pinned or unpinned
+  since `build()`, builds the `sirius_engine` on the window's query id, executes, and calls
+  `finish()`. A fragment without `fragment_spec::group` takes a query admission permit of its
+  own for the window, so another fragment's run waits for the slot. A fragment with a group
+  runs under the group's permit (see [Query groups](#query-groups)). A second `start()` of the
+  same fragment throws.
+- `wait()` blocks until the run is over and reports how it ended: `completed`, or `cancelled`
+  when the host ended the query normally. It throws the run's error, or the cause that stopped
+  the run. It returns no rows: a result fragment's are read with `take_result()`.
+- When the run fails it poisons every output, then closes the window; otherwise a peer in
+  `wait()` on an output would block forever (the S2/S3 hazard in
   [Streaming Sessions](streaming-sessions.md#execbatch_stream)). A result whose `QueryResult`
-  carries an error also fails the run. A failed `run()` is final, and `pull()` rethrows its cause.
-- After `run()` the engine owns the plan and the fragment owns the engine, so outputs stay
+  carries an error also fails the run. A failed run is final, and `pull()` rethrows its cause.
+- After the run the engine owns the plan and the fragment owns the engine, so outputs stay
   pullable; query-window cleanup does not destroy them.
+- `run()` is `start()` then `wait()`. It throws where `wait()` reports `cancelled`.
 
 Do not open a `StandaloneQueryScope` around `build()` or `run()`: on the same thread both fail
 with "nested execution window"; on another thread they wait for the slot.
@@ -236,9 +243,12 @@ struct exchange_edges  {                                                        
   `outputs` and `partitioning`.
 - **An exchange input takes no push, close or relay.** Its source attaches to the stream in
   `build()`: what the senders sent before is replayed into it, and what arrives later queues on
-  it. `run()` does not need it closed. It waits until `sender_count` workers have ended the stream,
-  and holds the query window while it waits. The source has no port, so what queues on it stays
-  outside any repository and cannot spill (#2376).
+  it. `start()` does not need it closed. The run waits until `sender_count` workers have ended the
+  stream, and holds the query window while it waits. A sender on the same worker runs meanwhile
+  on another connection: under the same permit when both are members of one
+  [query group](#query-groups), and otherwise only if the admission limit leaves it a permit of
+  its own. The source has no port, so what queues on it stays outside any repository and cannot
+  spill (#2376).
 - **A failed `build()` loses the input.** The source detaches when its plan is destroyed, and the
   exchange drops what arrives for a detached stream. Abort the query; do not build the fragment
   again.
@@ -251,20 +261,71 @@ struct exchange_edges  {                                                        
   Neither occurs in a plan that `distribute_plan()` rewrote, where every `EXCHANGE_SINK` is the
   child of its `EXCHANGE_SOURCE`.
 
-**The host ends the query.** A worker can run several fragments of one query, one after another.
-A fragment's window is therefore not tied to the query, and a fragment's end does not retire it:
-`exchange_service::forget()` would drop the rows that arrive for the query's next fragment on
-this worker.
+**A fragment's end does not end the query.** A worker can run several fragments of one query,
+one after another. A fragment's window is therefore not tied to the query, and a fragment's end
+does not retire it: `exchange_service::forget()` would drop the rows that arrive for the query's
+next fragment on this worker. The query ends on a worker when the
+[query group](#query-groups) of its fragments there ends, or, for fragments without a group,
+when their owner says so.
 
-- `run()` of a fragment with an exchange output, or whose `operators` built an `EXCHANGE_SINK`
+- The run of a fragment with an exchange output, or whose `operators` built an `EXCHANGE_SINK`
   into the body, waits, up to a minute, until the exchange holds none of the batches the query
   sent. Then the window closes.
-- A failed `run()` aborts the query on every worker (`exchange_service::abort()`). A fragment that
-  waits for this one then fails with the abort.
+- A failed run aborts the query on every worker (`exchange_service::abort()`). A fragment that
+  waits for this one then fails with the abort. A run that its group stopped at a normal end of
+  the query fails the query's streams on this worker only (`exchange_service::stop()`): the
+  other workers' fragments of a query that had what it needed are not failed.
 - `exchange::end_query(service, query)` waits for sent batches the same way, then forgets the
-  query. The owner of the fragments calls it on each worker once the query's fragments there
-  have returned, also after an abort: `forget()` drops the abort too. For the plans of the plan
-  API that owner is the [`plan::execution`](#executions), so its host never calls it.
+  query, also after an abort: `forget()` drops the abort too. A query group calls it when it
+  ends, for the exchange and the query that its members' edges name. For fragments without a
+  group, their owner calls it on each worker once the query's fragments there have returned.
+  For the plans of the plan API that owner is the [`plan::execution`](#executions), so its host
+  never calls it.
+
+## Query groups
+
+**Files:** `src/exec/query_group.{hpp,cpp}`, `src/exec/query_admission.hpp`
+
+A host with its own scheduler sends a worker the fragments of one query one at a time, in any
+order. A query group is those fragments in one engine. `fragment_spec::group` names it: an id of
+the host's, which need not be the query number of the exchange edges, and `query_group_options`,
+which every member states alike: how many members the group expects and a timeout. Each member
+runs on a connection of its own, since a connection has one execution window at a time.
+
+| Event | What the group does |
+|---|---|
+| First `start()` | Makes the group and queues it for one `access::query` permit. |
+| Later `start()` | Joins. Refused on other options, beyond the expected count, or when the id has ended. A member that joins an admitted group runs at once. |
+| A member runs | In a `StandaloneQueryScope` of its own, opened with a member permit (`query_admission::member_permit()`): a ticket of its own, which is the window's id, and no slot. `admission_counts().active_queries` counts the group once. |
+| A member fails | The first failure is the group's cause. Every other member is stopped: one that waits for the permit wakes, one that runs gets its stop request. Each `wait()` throws that cause. |
+| `query_group_registry::cancel()` | Stops the group with the host's reason, as a failure or as a normal end. After a normal end a stopped member is `cancelled`, not failed. A cancel that finds no group records the id as ended, and how. |
+| Timeout | A watcher thread of the registry stops the group with a deadline error. |
+| Last member retires | Once the group is sealed (every expected member joined) or stopped, it ends: it ends the exchange queries its members named, releases the permit, and remembers the id as ended. |
+
+- **One permit.** A receiver that starts before its sender waits for rows under the group's
+  permit, and the sender joins and runs. Outside a group each fragment takes a permit of its
+  own, and a limit below the number of fragments a query has on the worker leaves a sender
+  waiting for admission behind its receiver.
+- **The group holds its permit until it is sealed.** Members that do not overlap, a sender that
+  finished before its receiver arrived for example, are still one admission. The timeout bounds
+  a group whose expected members never all arrive; without one, such a group keeps its permit
+  until the host cancels it.
+- **The group ends the query on the exchange.** A member with exchange edges names their
+  service and query number to the group (`query_group_member::uses_exchange()`). When the group
+  ends it calls `exchange::end_query()` once for each such pair, before it releases its permit,
+  whether it completed or was stopped.
+- **What the group knows of a member.** A window permit, a stop request, an outcome and the
+  exchange queries it named (`query_group_member`). It names no fragment and no connection, so
+  another kind of member can join the same group.
+- **Stopping a run.** A fragment's stop request interrupts its connection and fails the query of
+  its exchange edges: on every worker for a member's failure, a cancel as a failure or the
+  deadline, and on this worker only for a cancel at a normal end. The engine polls the interrupt
+  while it creates and awaits the query; a member that waits for rows ends when its streams
+  fail.
+- **A member that arrives after the end.** `start()` of a fragment whose group has ended, or
+  was cancelled before its first member, throws. Where the end was a normal one the fragment
+  is `cancelled` and fails its query's streams on this worker only; otherwise it has failed, and
+  aborts the query on every worker.
 
 ## Prepared plans
 
@@ -533,6 +594,8 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H queries 6, 1 and 12 stated with the plan API: one plan on one rank, and plans on 4 ranks (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; query 12 with the lineitem rows broadcast to 4 joins that each scan orders); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and the operators of a scan plan and of a final plan of each query are those its plan names; a runtime filter of the keys of a few parts, built by a join and applied by the scan of lineitem under it, on 4 ranks whose joins build from a broadcast edge and whose scans do not wait for the filter, and on one rank where the scan is in another plan of the fragment and waits for it |
 | `test/cpp/plan/test_execution.cpp` | `[plan][execution]` | The plans of TPC-H queries 6 and 1 on one rank added to an execution readers first, senders first and shuffled, with DuckDB's rows each time; a plan the engine cannot run returned by `complete()`, after which the execution takes no plan and does not run; what an execution throws: a plan after `complete()`, a `complete()` without a plan or called again, a `wait()` or a `take_result()` before a fragment is built, a result taken twice, two plans with a result, and a sink and a source of one edge with different sender counts; ends of one edge in two executions on two ranks are not compared; an execution has retired on its exchange after `wait()`, after a failed run, and after it is destroyed between `complete()` and `wait()`, and not before |
 | `test/cpp/plan/test_port_contract.cpp` | `[plan][port_contract]` | `port_difference()` of a sink and a source: none for one contract, also under other column names and nullability; a difference in the column count, a column type, the partition scheme, the hash function, the key columns, the partition count, the sender count, and the aggregate states by function and by number |
+| `test/cpp/exec/test_query_group.cpp` | `[query_group]` | The group alone, over an admission monitor: one permit for all members, member permits that hold no slot, a member that joins an admitted group, the permit kept until the group is sealed, refused members, the first failure, a stop that wakes a waiting member, a normal end and what the registry remembers of it, a cancel before the first member, the deadline, groups admitted in turn |
+| `test/cpp/exec/test_streaming_fragment_group.cpp` | `[integration][streaming_fragment][query_group]` | `start()` and `wait()` of a fragment; two fragments of a group queued once behind another query; a cancel, a normal end and the deadline of a group; a fragment refused by an ended group |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
