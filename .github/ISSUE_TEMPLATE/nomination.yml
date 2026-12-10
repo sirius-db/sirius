@@ -51,21 +51,12 @@ body:
     validations:
       required: true
 
-  - type: input
+  - type: textarea
     id: connections
     attributes:
       label: Maintainer connections
       description: "Please describe any existing maintainer relationships (same employer, personal relationship, etc.)"
       placeholder: "..."
-    validations:
-      required: true
-
-  - type: input
-    id: sponsor
-    attributes:
-      label: Maintainer sponsor
-      description: "Which maintainer have you worked with who can sponsor this nomination?"
-      placeholder: "@username"
     validations:
       required: true
 
@@ -88,7 +79,7 @@ body:
     id: assessment
     attributes:
       label: Self-assessment
-      description: "Why are you ready for this role?"
+      description: "Why are you ready for this role? What would you bring to the Sirius community?"
       placeholder: "..."
     validations:
       required: true
