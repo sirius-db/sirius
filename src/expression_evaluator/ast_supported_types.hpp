@@ -64,6 +64,25 @@ inline constexpr std::array<sirius::type_id, 3> supported_ast_cast_types_native{
          });
 }
 
+/// Whether @p call's result or any argument is an 8- or 16-bit integer. cuDF AST arithmetic
+/// follows C++ integral promotion and returns INT32 for such operands, which matches neither the
+/// declared type nor a sibling operand of that type, so such a function is materialized.
+[[nodiscard]] inline bool has_promoted_integer_operand(ast::function_call const& call)
+{
+  auto const promoted = [](logical_type const& type) {
+    switch (type.id()) {
+      case type_id::TINYINT:
+      case type_id::SMALLINT:
+      case type_id::UTINYINT:
+      case type_id::USMALLINT: return true;
+      default: return false;
+    }
+  };
+  return promoted(call.return_type()) ||
+         std::ranges::any_of(call.arguments(),
+                             [&](auto const& arg) { return promoted(arg->return_type()); });
+}
+
 /// Whether // or % needs row checks before cuDF can execute it. A nonzero constant other than
 /// -1 cannot divide by zero or overflow a signed minimum. Fixed-point constants are conservatively
 /// admitted only when positive; their arithmetic still materializes to preserve SQL width/scale.
@@ -102,7 +121,7 @@ inline constexpr std::array<function_id, 6> supported_ast_functions{function_id:
 [[nodiscard]] inline bool ast_supports_function(ast::function_call const& call)
 {
   return !call.date_operation().has_value() && !has_fixed_point_operand(call) &&
-         !division_requires_check(call) &&
+         !has_promoted_integer_operand(call) && !division_requires_check(call) &&
          std::find(supported_ast_functions.begin(),
                    supported_ast_functions.end(),
                    call.function()) != supported_ast_functions.end();
