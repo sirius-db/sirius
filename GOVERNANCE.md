@@ -16,9 +16,9 @@ Sirius is a _GPU-native SQL engine_ under the [Apache-2.0 license](./LICENSE). G
 
 **Signals we look for:** active contribution, quality of reviews and submitted PRs, and responsiveness to feedback.
 
-## Becoming Maintainer
+## Becoming a Maintainer
 
-1. A active collaborator self-opens a [nomination issue](https://github.com/sirius-db/sirius/issues/new?template=nomination.yml) with a short rationale and links to representative work (reviews and design input, not only authored PRs).
+1. An active collaborator self-opens a [nomination issue](https://github.com/sirius-db/sirius/issues/new?template=nomination.yml) with a short rationale and links to representative work (reviews and design input, not only authored PRs).
 2. A nomination is approved after seven calendar days with support from at least two maintainers other than the nominator, and no unresolved objections. Maintainers can show support by commenting on the nomination issue or adding a :thumbsup: reaction to the issue itself. Objections must be posted as comments on the nomination issue.
 3. On approval, a pull request adds the person to [MAINTAINERS.md](./MAINTAINERS.md) (removing them from `COLLABORATORS.md` and `@sirius-db/sirius-collaborators`) and access is granted to the [@sirius-db/sirius-maintainers](https://github.com/orgs/sirius-db/teams/sirius-maintainers) team to give `write` access to the repo (with merge).
 
