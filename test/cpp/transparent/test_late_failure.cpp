@@ -695,14 +695,14 @@ TEST_CASE("A SELECT with unconfirmed GPU completion keeps its operator tree",
       if (unconfirmed) {
         // The interface released its prepared statement, but the retained collector owns it.
         CHECK_FALSE(source.expired());
-        CHECK_THROWS_WITH(window.finish(),
+        CHECK_THROWS_WITH(std::move(window).finish(),
                           Catch::Matchers::ContainsSubstring("GPU work may still run") &&
                             Catch::Matchers::ContainsSubstring("at sink"));
         // The tree and the collector's partial result stay until the database closes.
         CHECK_FALSE(source.expired());
       } else {
         // Query cleanup releases the collector, and with it the operator tree.
-        CHECK_NOTHROW(window.finish());
+        CHECK_NOTHROW(std::move(window).finish());
         CHECK(source.expired());
       }
     }
@@ -758,11 +758,14 @@ TEST_CASE("Only the query with unconfirmed GPU completion keeps its resources",
 {
   // The failure latches the runtime unavailable, so each case gets a fresh process.
   auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
-  auto variant      = child && *child ? std::stoi(child) : GENERATE(0, 1);
+  auto variant      = child && *child ? std::stoi(child) : GENERATE(0, 1, 2);
   if (sirius::test::run_isolated(std::to_string(variant))) return;
-  // The window's own work is unconfirmed, or another registered query's.
-  bool const own_failure = variant == 0;
-  CAPTURE(own_failure);
+  // 0: the window's own work is unconfirmed. 1: only another registered query's is.
+  // 2: another query fails the runtime first; the window, which already has a terminal error,
+  //    then reports its own unconfirmed completion through its handle.
+  bool const late_own_report = variant == 2;
+  bool const own_failure     = variant != 1;
+  CAPTURE(variant);
   sirius::test::duckdb_identity_fixture checkpoint_storage;
   sirius::test::GpuExecutionFixture fixture;
   auto& con        = fixture.con;
@@ -788,21 +791,29 @@ TEST_CASE("Only the query with unconfirmed GPU completion keeps its resources",
     REQUIRE(
       lifecycle.report_failure(std::make_exception_ptr(sirius::unjoined_gpu_work{
                                  cudaErrorIllegalAddress, sirius::gpu_completion_point::execute}),
-                               own_failure ? query_id : other));
+                               own_failure && !late_own_report ? query_id : other));
     CHECK(state->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE);
-
-    using release_state = duckdb::SiriusContext::StandaloneQueryScope::lease_release_state;
-    if (own_failure) {
+    if (late_own_report) {
+      // The query's completion already has a winner, so its error callback will not run again;
+      // only the handle's own report can record what follows.
+      window.report_failure(std::make_exception_ptr(std::runtime_error("query failed first")));
+      window.report_failure(std::make_exception_ptr(
+        sirius::unjoined_gpu_work{cudaErrorLaunchFailure, sirius::gpu_completion_point::sink}));
+      // The runtime keeps the other query's failure as its first cause.
+      auto const cause = lifecycle.runtime_failure_message();
+      CHECK(cause.find("cudaErrorIllegalAddress") != std::string::npos);
+      CHECK(cause.find("cudaErrorLaunchFailure") == std::string::npos);
+      CHECK_THROWS_WITH(std::move(window).finish(),
+                        Catch::Matchers::ContainsSubstring("sink") &&
+                          Catch::Matchers::ContainsSubstring("cudaErrorLaunchFailure"));
+    } else if (own_failure) {
       // The error names the stage and CUDA status instead of a generic completion failure.
-      CHECK_THROWS_WITH(window.finish(),
+      CHECK_THROWS_WITH(std::move(window).finish(),
                         Catch::Matchers::ContainsSubstring("execute") &&
                           Catch::Matchers::ContainsSubstring("cudaErrorIllegalAddress"));
-      CHECK(window.lease_release().state == release_state::cleanup_failed);
     } else {
       // This query confirmed its own work: cleanup completes, which is what CPU replay needs.
-      CHECK_NOTHROW(window.finish());
-      CHECK(window.lease_release().state == release_state::released);
-      CHECK(window.lease_release().keys_released == 1);
+      CHECK(std::move(window).finish().lease_release().keys_released == 1);
     }
   }
   CHECK(resource.expired() != own_failure);

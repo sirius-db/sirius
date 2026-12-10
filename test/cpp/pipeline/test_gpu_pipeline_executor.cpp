@@ -1081,21 +1081,29 @@ TEST_CASE("a task that fails after its query already failed is not logged as an 
   using namespace std::chrono_literals;
   bool const query_already_failed = GENERATE(false, true);
   CAPTURE(query_already_failed);
-  // Counts only the dispatch failure message, not every ERROR in the process.
+  // Counts the two dispatch messages by the level they arrive at, not every line in the process.
   class dispatch_error_sink : public sirius::log::sink {
    public:
     void set_level(sirius::log::level) override {}
-    bool should_log(sirius::log::level level) const override
+    bool should_log(sirius::log::level) const override { return true; }
+    void log(sirius::log::level level,
+             const std::source_location&,
+             std::string_view message) override
     {
-      return level == sirius::log::level::error;
-    }
-    void log(sirius::log::level, const std::source_location&, std::string_view message) override
-    {
-      if (message.find("GPU task execution, retry or completion failed") != std::string_view::npos)
-        ++dispatch_errors;
+      bool const error = level == sirius::log::level::error;
+      bool const debug = level == sirius::log::level::debug;
+      if (message.find("GPU task execution, retry or completion failed") !=
+          std::string_view::npos) {
+        ++(error ? first_failure_errors : first_failure_other);
+      }
+      if (message.find("GPU task failed after its query had already failed") !=
+          std::string_view::npos) {
+        ++(error ? follow_on_errors : debug ? follow_on_debug : follow_on_other);
+      }
     }
     bool flush() override { return true; }
-    std::atomic<int> dispatch_errors{0};
+    std::atomic<int> first_failure_errors{0}, first_failure_other{0};
+    std::atomic<int> follow_on_errors{0}, follow_on_debug{0}, follow_on_other{0};
   };
   class failing_task : public sirius_pipeline_task {
    public:
@@ -1148,6 +1156,13 @@ TEST_CASE("a task that fails after its query already failed is not logged as an 
   CHECK(lifecycle.activity(query).work == 0);
   CHECK_FALSE(lifecycle.runtime_failed());
 #if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_ERROR
-  CHECK(sink->dispatch_errors.load() == (query_already_failed ? 0 : 1));
+  // Neither wording may reach ERROR for a follow-on failure; a first failure logs one ERROR.
+  CHECK(sink->first_failure_errors.load() == (query_already_failed ? 0 : 1));
+  CHECK(sink->follow_on_errors.load() == 0);
+#endif
+  CHECK(sink->first_failure_other.load() == 0);
+  CHECK(sink->follow_on_other.load() == 0);
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_DEBUG
+  CHECK(sink->follow_on_debug.load() == (query_already_failed ? 1 : 0));
 #endif
 }

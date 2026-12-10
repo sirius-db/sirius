@@ -1015,9 +1015,12 @@ void SiriusContext::ActiveQuery::report_failure(std::exception_ptr error) const
 {
   auto& window = registration();
   window.completion->report_error(error);
-  // A later fatal report still affects admission after the query has a terminal winner.
-  if (!window.runtime.query_lifecycle_.runtime_failed())
-    window.runtime.query_lifecycle_.report_failure(error);
+  // A later fatal report still affects admission after the query has a terminal winner. The
+  // completion handler invokes its error callback only for that winner, so report here as well,
+  // attributed to this query and even when the runtime has already failed: an unconfirmed GPU
+  // completion must be recorded for this query or its cleanup would release its resources. The
+  // registry keeps the runtime's first cause.
+  window.runtime.query_lifecycle_.report_failure(error, window.id);
 }
 sirius::transparent::failure_cause SiriusContext::StandaloneQueryScope::failure() const
 {

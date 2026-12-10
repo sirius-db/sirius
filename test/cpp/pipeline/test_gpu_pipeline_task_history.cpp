@@ -2419,6 +2419,9 @@ TEST_CASE("GPU task parked behind a retained reader stops with its query",
           "[gpu_pipeline_task][unsafe_completion]")
 {
   using namespace std::chrono_literals;
+  // A diagnostic sink that throws must not replace the stopped wait.
+  bool const sink_throws = GENERATE(false, true);
+  CAPTURE(sink_throws);
   pipeline_task_history_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream, stream_data_init;
@@ -2444,16 +2447,34 @@ TEST_CASE("GPU task parked behind a retained reader stops with its query",
   class error_sink : public sirius::log::sink {
    public:
     void set_level(sirius::log::level) override {}
+    explicit error_sink(bool throws) : throws(throws) {}
     bool should_log(sirius::log::level level) const override
     {
-      return level == sirius::log::level::error;
+      return level == sirius::log::level::error || level == sirius::log::level::debug;
     }
-    void log(sirius::log::level, const std::source_location&, std::string_view message) override
+    void log(sirius::log::level level,
+             const std::source_location&,
+             std::string_view message) override
     {
+      if (level == sirius::log::level::debug) {
+        // Only the operator layer's diagnostic, not the task layer's.
+        if (message.find("pipelineable_operator_data: stopped preparing batch") ==
+            std::string_view::npos) {
+          return;
+        }
+        ++operator_debug;
+        if (throws) {
+          ++thrown;
+          throw std::runtime_error("diagnostic sink failed");
+        }
+        return;
+      }
       std::lock_guard lock(mutex);
       errors += std::string(message) + "\n";
     }
     bool flush() override { return true; }
+    bool const throws;
+    std::atomic<int> operator_debug{0}, thrown{0};
     std::string logged()
     {
       std::lock_guard lock(mutex);
@@ -2465,7 +2486,7 @@ TEST_CASE("GPU task parked behind a retained reader stops with its query",
     std::string errors;
   };
   auto previous_sink = sirius::log::get_sink();
-  auto sink          = std::make_shared<error_sink>();
+  auto sink          = std::make_shared<error_sink>(sink_throws);
   sirius::log::set_sink(sink);
   struct restore_sink {
     std::shared_ptr<sirius::log::sink> previous;
@@ -2483,6 +2504,13 @@ TEST_CASE("GPU task parked behind a retained reader stops with its query",
   CHECK_THROWS_AS(run.get(), sirius::wait_stopped);
   CHECK(calls == 0);
 #if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_ERROR
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_DEBUG
+  // The operator layer logged its diagnostic once. When the sink threw there, the task above
+  // still received wait_stopped, not the logging error.
+  CHECK(sink->operator_debug.load() == 1);
+  CHECK(sink->thrown.load() == (sink_throws ? 1 : 0));
+#endif
+  CHECK(sink->logged().find("Unknown error in prepare_for_processing") == std::string::npos);
   // The query already has its error; no layer reports the stopped wait as another one.
   // Unrelated ERROR lines, such as this direct call's missing executor telemetry, do not count.
   INFO(sink->logged());
