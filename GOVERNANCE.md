@@ -5,7 +5,7 @@ Sirius is a _GPU-native SQL engine_ under the [Apache-2.0 license](./LICENSE). G
 ## Roles
 
 - **Contributors** - Anyone can open and contribute to issues and pull requests, including reviewing others' pull requests. Contributors will need approval for CI testing with all submitted PRs. See [CONTRIBUTING.md](./CONTRIBUTING.md) for more details.
-- **Collaborators** - Approved contributors who approve contributions, participate in technical decisions, and help to build the Sirius community. See [COLLABORATORS.md](./COLLABORATORS.md).
+- **Collaborators** - Select contributors who can approve contributions, participate in technical decisions, and help to build the Sirius community. See [COLLABORATORS.md](./COLLABORATORS.md).
 - **Maintainers** - Trusted contributors who can approve and merge contributions, make technical decisions, manage the maintainer base, and enforce the [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md). They decide by lazy consensus, falling back to a majority vote of maintainers when necessary. See [MAINTAINERS.md](./MAINTAINERS.md).
 
 ## Becoming a Collaborator
