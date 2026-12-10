@@ -281,8 +281,9 @@ void sirius_physical_sort_partition::sink(const operator_data& output, ::cuda::s
 void sirius_physical_sort_partition::on_finalize_operator()
 {
   sirius::log::log_noexcept([&] {
-    auto sizes        = get_range_sizes();
-    auto const sample = _layout ? _layout->sample_stats() : sort_range_layout::stats{};
+    auto sizes = get_range_sizes();
+    auto const sample =
+      _layout && _layout->ready() ? _layout->sample_stats() : sort_range_layout::stats{};
     sizes.resize(std::max(sizes.size(), sample.num_ranges));
     std::vector<std::size_t> rows, bytes;
     rows.reserve(sizes.size());

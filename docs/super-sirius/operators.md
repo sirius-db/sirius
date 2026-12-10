@@ -697,7 +697,10 @@ and the sizing statistics, and in a distributed sort the range exchange's bounda
 each, the fraction of the rows equal to it that go to the lower worker. The planner
 hands the same layout (`range_layout()`) to the operators that cut rows by it, SORT_PARTITION and
 the range EXCHANGE_SINK, so neither holds this operator. The layout is `ready()` once the
-partitions are set, and nothing in it changes afterwards.
+partitions are set. From then on the partition count, the equal-key fractions, the sizing
+statistics and the exchange boundaries do not change. The input batch count still rises as this
+operator passes the remaining batches through, and SORT_PARTITION frees the boundary rows when its
+pipeline ends.
 
 Without a cross-worker hook, boundary computation is one task that takes one batch, and follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`. A distributed sort has a hook and differs: see the two-task path below.
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
