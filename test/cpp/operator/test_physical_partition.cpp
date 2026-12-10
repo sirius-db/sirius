@@ -1417,7 +1417,7 @@ TEST_CASE("a hash PARTITION takes its waiting input batches in one task",
   auto* space  = manager->get_memory_space(Tier::GPU, 0);
   REQUIRE(space);
   grouped_partition_fixture f(partition_spec{{0}});
-  // Five small batches, as five pieces of one batch that an exchange cut by rank.
+  // Five small batches, as five pieces of one batch that an exchange cut by worker.
   std::vector<int32_t> sent;
   for (auto const& values :
        std::vector<std::vector<int32_t>>{{1, 2, 1}, {2, 3, 1}, {7}, {4, 4, 5, 6}, {3, 9}}) {
@@ -1451,6 +1451,41 @@ TEST_CASE("a hash PARTITION takes its waiting input batches in one task",
   std::sort(sent.begin(), sent.end());
   std::sort(received.begin(), received.end());
   CHECK(received == sent);
+}
+
+TEST_CASE("a hash PARTITION's input group stops at concat_batch_bytes",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto const batch_of_100 = [&] {
+    return make_numeric_batch<int32_t>(*space, std::vector<int32_t>(100, 1), cudf::type_id::INT32);
+  };
+  uint64_t batch_bytes;
+  {
+    auto const probe = batch_of_100();
+    batch_bytes      = probe->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  }
+  REQUIRE(batch_bytes > 0);
+  // Two batches fit the budget, the third does not; a budget of 0 groups nothing.
+  auto const budget = GENERATE_COPY(2 * batch_bytes, uint64_t{0});
+  auto const expected =
+    budget == 0 ? std::vector<std::size_t>{1, 1, 1} : std::vector<std::size_t>{2, 1};
+
+  grouped_partition_fixture f(partition_spec{{0}});
+  auto params                = std::make_shared<sirius::operator_params>();
+  params->concat_batch_bytes = budget;
+  f.router.set_pipeline(std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)}));
+  for (int i = 0; i < 3; ++i) {
+    f.input.add_data_batch(batch_of_100());
+  }
+  std::vector<std::size_t> claimed;
+  while (auto input = f.router.get_next_task_input_data()) {
+    claimed.push_back(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size());
+  }
+  CHECK(claimed == expected);
 }
 
 TEST_CASE("a PARTITION that keeps a single key's order takes one batch per task",
