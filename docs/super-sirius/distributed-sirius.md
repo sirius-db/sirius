@@ -274,6 +274,14 @@ every worker.
   not which. It takes a batch from any worker and ends once that many workers have ended the
   stream.
 
+`distribute_plan()` puts every `EXCHANGE_SINK` under its `EXCHANGE_SOURCE`. A plan built another
+way can also end at either operator:
+
+- An `EXCHANGE_SOURCE` without a child heads a pipeline that is scheduled when the query starts,
+  as a `STREAMING_SOURCE` is. Its stream may have ended before the query started.
+- An `EXCHANGE_SINK` at the plan's root makes its pipeline query-terminal: the run ends once the
+  sink has ended its stream to every worker that may receive it.
+
 `exchange_service` is one process's end of every exchange. It holds what arrives for a stream
 before the stream's source is planned, and replays it when the source attaches.
 
@@ -611,6 +619,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
+| `[exchange][plan_ends]` | A plan with an `EXCHANGE_SINK` at its root, read by a plan whose only source is an `EXCHANGE_SOURCE` without a child |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |

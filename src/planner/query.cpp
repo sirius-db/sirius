@@ -51,9 +51,14 @@ void query::build_indices()
       // STREAMING_SOURCE is also included: a receiver fragment has no table to scan.
       // It may return WAITING on that first hint (no batch has arrived yet); the
       // on_data hook wired in set_pipeline() re-schedules it when the first push lands.
+      // So is an EXCHANGE_SOURCE without a child, which reads what other plans send: its stream
+      // may have ended before the query started, and no producer of this plan would schedule it.
+      // One above its own EXCHANGE_SINK is reached from that sink's pipeline.
       if (source->type == op::SiriusPhysicalOperatorType::GPU_SCAN ||
           source->type == op::SiriusPhysicalOperatorType::GPU_VALUES ||
-          source->type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE) {
+          source->type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE ||
+          (source->type == op::SiriusPhysicalOperatorType::EXCHANGE_SOURCE &&
+           source->children.empty())) {
         _scan_operators.push_back(source.get());
       }
     }
