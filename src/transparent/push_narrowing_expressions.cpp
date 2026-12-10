@@ -37,8 +37,38 @@ namespace sirius::transparent {
 
 namespace {
 
+/// Whether the DECIMAL `+`, `-` or `*` @p function cannot leave its result type.
+///
+/// DuckDB gives a product of two 64-bit DECIMALs 18 digits and caps other results at 38, and then
+/// checks each value, as Sirius's expression evaluator does (Overflow Poison): below the join the
+/// check would also run on rows the join drops. Safe are a result type that holds every value of
+/// the input types, and an operation DuckDB's statistics proved cannot overflow (it then binds the
+/// unchecked operator, which cannot error).
+bool cannot_overflow(duckdb::BoundFunctionExpression const& function, bool multiply)
+{
+  if (function.Function().GetErrorMode() != duckdb::FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
+    return true;
+  }
+  int integral = 0;
+  int scale    = 0;
+  for (auto const& child : function.GetChildren()) {
+    auto const& type = child->GetReturnType();
+    if (type.id() != duckdb::LogicalTypeId::DECIMAL) { return false; }
+    int const child_scale    = duckdb::DecimalType::GetScale(type);
+    int const child_integral = duckdb::DecimalType::GetWidth(type) - child_scale;
+    integral = multiply ? integral + child_integral : std::max(integral, child_integral);
+    scale    = multiply ? scale + child_scale : std::max(scale, child_scale);
+  }
+  // A sum or difference of two values can carry into one more digit.
+  if (!multiply && function.GetChildren().size() == 2) { ++integral; }
+  auto const& result        = function.GetReturnType();
+  int const result_scale    = duckdb::DecimalType::GetScale(result);
+  int const result_integral = duckdb::DecimalType::GetWidth(result) - result_scale;
+  return result_scale >= scale && result_integral >= integral;
+}
+
 /// Whether @p expr is DECIMAL or DOUBLE `+`, `-`, `*` over columns, constants and widening DECIMAL
-/// casts.
+/// casts, and no DECIMAL operation can leave its type.
 bool movable(duckdb::Expression const& expr)
 {
   switch (expr.GetExpressionClass()) {
@@ -67,6 +97,9 @@ bool movable(duckdb::Expression const& expr)
       auto const result = function.GetReturnType().id();
       if ((name != "+" && name != "-" && name != "*") ||
           (result != duckdb::LogicalTypeId::DECIMAL && result != duckdb::LogicalTypeId::DOUBLE)) {
+        return false;
+      }
+      if (result == duckdb::LogicalTypeId::DECIMAL && !cannot_overflow(function, name == "*")) {
         return false;
       }
       return std::all_of(function.GetChildren().begin(),

@@ -76,7 +76,8 @@ struct pushdown_fixture {
       "1.5)::DECIMAL(15, 2) AS l_extendedprice, ((i % 10) / 100.0)::DECIMAL(15, 2) AS "
       "l_discount, ((i % 8) / 100.0)::DECIMAL(15, 2) AS l_tax, ((i % 50) + 1)::DOUBLE AS "
       "f_quantity, (i * 1.5)::DOUBLE AS f_extendedprice, ((i % 10) / 100.0)::DOUBLE AS "
-      "f_discount, ((i % 8) / 100.0)::DOUBLE AS f_tax FROM range(4000) t(i)");
+      "f_discount, ((i % 8) / 100.0)::DOUBLE AS f_tax, (i * 2.24e16)::DECIMAL(38, 18) AS "
+      "w_price, (i * 2.24e16)::DECIMAL(38, 18) AS w_rate FROM range(4000) t(i)");
     parquet_table("orders",
                   "SELECT i::BIGINT AS o_orderkey, DATE '1995-01-01' + (i % 300)::INTEGER AS "
                   "o_orderdate, (i * 3.25)::DECIMAL(15, 2) AS o_totalprice FROM range(500) t(i)");
@@ -164,6 +165,10 @@ TEST_CASE_METHOD(
          variant{"an outer join", yearly_sum(q9_amount, "", "left join")},
          variant{"integer arithmetic",
                  yearly_sum("l_orderkey * l_partkey - l_linenumber * l_partkey")},
+         // DuckDB caps these results at 38 digits, and the inputs' statistics allow a value
+         // above them: below the join, a row the join drops could overflow.
+         variant{"a DECIMAL product that can leave its type", yearly_sum("w_price * w_rate")},
+         variant{"a DECIMAL sum that can leave its type", yearly_sum("w_price + w_rate")},
        }) {
     INFO(why);
     std::size_t moved = 0;
