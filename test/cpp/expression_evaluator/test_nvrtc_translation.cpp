@@ -186,12 +186,12 @@ std::vector<std::string> parameter_names_of(sirius::nvrtc::translation_context c
 /** A Poison Mask with poisoned rows, whose bitmask no test reads. */
 sirius::nvrtc::poison_mask make_unread_poison(std::vector<sirius::nvrtc::overflow_site> sites)
 {
-  return sirius::nvrtc::poison_mask{
-    rmm::device_buffer{cudf::bitmask_allocation_size_bytes(fake_rows),
-                       cudf::get_default_stream(),
-                       cudf::get_current_device_resource_ref()},
-    fake_rows,
-    std::move(sites)};
+  return sirius::nvrtc::poison_mask{cudf::create_null_mask(fake_rows,
+                                                           cudf::mask_state::UNINITIALIZED,
+                                                           cudf::get_default_stream(),
+                                                           cudf::get_current_device_resource_ref()),
+                                    fake_rows,
+                                    std::move(sites)};
 }
 
 std::string overflow_message_of(ast_node const& expr)

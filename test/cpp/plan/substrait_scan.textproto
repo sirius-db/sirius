@@ -1,0 +1,51 @@
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+version { minor_number: 102 }
+execution_behavior { variable_eval_mode: VARIABLE_EVALUATION_MODE_PER_PLAN }
+extension_urns {
+  extension_urn_anchor: 1
+  urn: "extension:io.substrait:functions_comparison"
+}
+extensions {
+  extension_function {
+    extension_urn_reference: 1
+    function_anchor: 1
+    name: "gt:i64_i64"
+  }
+}
+relations {
+  root {
+    names: "id"
+    input {
+      read {
+        base_schema {
+          names: "id"
+          struct {
+            nullability: NULLABILITY_REQUIRED
+            types { i64 { nullability: NULLABILITY_NULLABLE } }
+          }
+        }
+        filter {
+          scalar_function {
+            function_reference: 1
+            arguments {
+              value {
+                selection {
+                  direct_reference { struct_field { field: 0 } }
+                  root_reference {}
+                }
+              }
+            }
+            arguments { value { literal { i64: 10 } } }
+            output_type { bool { nullability: NULLABILITY_NULLABLE } }
+          }
+        }
+        local_files {
+          items {
+            uri_file: "file:///does-not-exist/sirius%20orders.parquet"
+            parquet {}
+          }
+        }
+      }
+    }
+  }
+}

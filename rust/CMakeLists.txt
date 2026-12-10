@@ -14,7 +14,7 @@ corrosion_import_crate(MANIFEST_PATH Cargo.toml CRATES sirius-engine LOCKED)
 # runs never touch it.
 set(TELEMETRY_BRIDGE_INCLUDE_DIR ${CMAKE_CURRENT_BINARY_DIR}/include)
 corrosion_set_env_vars(
-  sirius_engine
+  sirius_engine "SIRIUS_BUILDING_ENGINE=1"
   "SIRIUS_TELEMETRY_BRIDGE_INCLUDE_DIR=${TELEMETRY_BRIDGE_INCLUDE_DIR}")
 # The generated telemetry headers are private to the engine build.
 target_include_directories(

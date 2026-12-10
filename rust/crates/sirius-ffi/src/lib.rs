@@ -519,6 +519,7 @@ mod tests {
                     input: Some(read),
                     names,
                 })),
+                ..Default::default()
             }],
             ..Default::default()
         }

@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
@@ -102,7 +103,7 @@ std::unique_ptr<cudf::column> make_patterned_column(std::size_t num_rows,
   for (std::size_t i = 0; i < num_rows; ++i) {
     host_vals[i] = seed + static_cast<std::int64_t>(i);
   }
-  rmm::device_buffer data{num_rows * sizeof(std::int64_t), stream, mr};
+  auto data = sirius::make_column_data_buffer(num_rows * sizeof(std::int64_t), stream, mr);
   cudaMemcpyAsync(data.data(),
                   host_vals.data(),
                   num_rows * sizeof(std::int64_t),
@@ -150,7 +151,8 @@ std::unique_ptr<cudf::column> make_strings_column_patterned(std::size_t num_rows
     chars[4 * i] = chars[4 * i + 1] = chars[4 * i + 2] = chars[4 * i + 3] = c;
   }
 
-  rmm::device_buffer offsets_buf{offsets.size() * sizeof(std::int32_t), stream, mr};
+  auto offsets_buf =
+    sirius::make_column_data_buffer(offsets.size() * sizeof(std::int32_t), stream, mr);
   cudaMemcpyAsync(offsets_buf.data(),
                   offsets.data(),
                   offsets.size() * sizeof(std::int32_t),
@@ -163,7 +165,7 @@ std::unique_ptr<cudf::column> make_strings_column_patterned(std::size_t num_rows
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
     0);
 
-  rmm::device_buffer chars_buf{chars.size(), stream, mr};
+  auto chars_buf = sirius::make_column_data_buffer(chars.size(), stream, mr);
   cudaMemcpyAsync(
     chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice, stream.get());
   stream.sync();
@@ -171,7 +173,7 @@ std::unique_ptr<cudf::column> make_strings_column_patterned(std::size_t num_rows
   return cudf::make_strings_column(
     static_cast<cudf::size_type>(num_rows),
     std::move(offsets_col),
-    std::move(chars_buf),
+    sirius::strings_data_buffer(std::move(chars_buf)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }

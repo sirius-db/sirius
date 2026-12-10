@@ -206,7 +206,7 @@ TEST_CASE("nvrtc_jit - ProjectSink evaluates references and constants across all
         vals[i] = static_cast<Rep>(base_val + static_cast<Rep>(i));
       }
     }
-    rmm::device_buffer mask{0, stream, mr};
+    auto mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
     cudf::size_type null_count = 0;
     if (with_nulls) {
       mask         = cudf::create_null_mask(n_rows, cudf::mask_state::ALL_VALID, stream, mr);

@@ -719,7 +719,7 @@ struct split_guard_shape {
 
 /** The device resources of a Poison Scope test, and the two outcomes it requires of `NVRTC_JIT`. */
 struct poison_scope_test {
-  rmm::cuda_stream_view stream      = cudf::get_default_stream();
+  ::cuda::stream_ref stream         = cudf::get_default_stream();
   rmm::device_async_resource_ref mr = get_resource_ref(*get_default_gpu_space());
 
   /**

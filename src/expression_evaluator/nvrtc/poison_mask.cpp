@@ -40,10 +40,10 @@ void append_new_sites(std::vector<overflow_site>& sites, std::span<overflow_site
 
 }  // namespace
 
-poison_mask::poison_mask(rmm::device_buffer bits,
+poison_mask::poison_mask(bitmask_buffer bits,
                          cudf::size_type num_rows,
                          std::vector<overflow_site> sites)
-  : _bits(std::make_unique<rmm::device_buffer>(std::move(bits))),
+  : _bits(std::make_unique<bitmask_buffer>(std::move(bits))),
     _num_rows(num_rows),
     _sites(std::move(sites))
 {

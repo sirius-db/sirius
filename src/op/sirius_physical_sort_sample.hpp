@@ -37,7 +37,18 @@
 #include <vector>
 
 namespace sirius {
+namespace exec {
+class query_lifecycle_registry;
+}  // namespace exec
+
 namespace op {
+
+//! Whether SORT_PARTITION may split rows that equal a range boundary across ranges.
+//!
+//! A plain ORDER BY passes `yes`: a run of equal keys larger than a range is then spread over
+//! several ranges, and any split of rows equal on the full sort key is still sorted. A sort that
+//! assembles window partitions passes `no`: every row of a partition must reach one range.
+enum class split_equal_keys : uint8_t { no, yes };
 
 class sirius_physical_sort_sample : public sirius_physical_operator {
  public:
@@ -71,12 +82,23 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     return sirius::OrderPreservationType::NO_ORDER;
   }
 
-  enum class BoundaryState : uint8_t { NOT_DONE, SCHEDULED, DONE };
+  //! Where the boundary work stands. With a cross-worker hook it takes two tasks, SHARING then
+  //! SCHEDULED, with no task while the other processes' samples are awaited (SHARED). Without
+  //! one it takes one task: NOT_DONE, SCHEDULED, DONE.
+  enum class BoundaryState : uint8_t {
+    NOT_DONE,
+    SHARING,    //!< The task that gives this process's sample is claimed.
+    SHARED,     //!< This process's sample is given.
+    SCHEDULED,  //!< The task that makes the boundaries is claimed.
+    DONE
+  };
 
   static constexpr const SiriusPhysicalOperatorType TYPE = SiriusPhysicalOperatorType::SORT_SAMPLE;
 
+  //! @p split has no default: every caller chooses whether equal keys may be split.
   sirius_physical_sort_sample(
     sirius_physical_order* order_by,
+    op::split_equal_keys split,
     uint64_t sort_sample_bytes           = config::DEFAULT_SORT_SAMPLE_BYTES,
     uint64_t max_partition_bytes         = 0,
     double max_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION);
@@ -85,6 +107,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     duckdb::vector<sirius::logical_type> types,
     duckdb::vector<duckdb::BoundOrderByNode> orders,
     std::size_t estimated_cardinality,
+    op::split_equal_keys split,
     uint64_t sort_sample_bytes           = config::DEFAULT_SORT_SAMPLE_BYTES,
     uint64_t max_partition_bytes         = 0,
     double max_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION);
@@ -104,6 +127,25 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   [[nodiscard]] double max_partition_memory_fraction() const noexcept
   {
     return _max_partition_memory_fraction;
+  }
+
+  /// Set the number of leading sort keys that range boundaries are sampled and compared on.
+  ///
+  /// By default all keys are used. A boundary row holds only these keys, and SORT_PARTITION
+  /// compares only these keys when it cuts a batch. The count does not change how ties are
+  /// treated: see get_partition_boundaries().
+  ///
+  /// Splitting equal keys needs boundaries on every sort key, so a shorter prefix is only valid
+  /// with split_equal_keys::no.
+  ///
+  /// @throws std::invalid_argument if @p count is zero or larger than the number of sort keys, or
+  /// smaller than it while equal keys are split.
+  void set_boundary_key_count(std::size_t count);
+
+  /// Number of leading sort keys the range boundaries are computed and compared on.
+  [[nodiscard]] std::size_t boundary_key_count() const
+  {
+    return _boundary_key_count.value_or(orders.size());
   }
 
  public:
@@ -146,23 +188,30 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   }
 
   //! READY for the boundary task once the input has ended, or once key rows of sort_sample_bytes()
-  //! of it were added when that is not 0; afterwards as the base class.
+  //! of it were added when that is not 0; afterwards as the base class. With a cross-worker hook,
+  //! READY again for the task that makes the boundaries once every process has shared its sample.
   std::optional<task_creation_hint> get_next_task_hint() override;
 
   //! One batch for the boundary task, which reads its sample from key_sample(), then one batch at
-  //! a time. The boundary task's input excludes it from the pipeline's memory history: see
+  //! a time. With a cross-worker hook the two boundary tasks take no batch
+  //! (input_free_operator_data), so the batches stay in the port until the boundaries are made.
+  //! A boundary task stays out of the pipeline's memory history: see
   //! no_history_peak_memory_estimate().
+  //! @throws what made the hook's sharing fail, in place of the task that makes the boundaries.
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
-  //! While the boundary task is claimed, the peak of that task: its batch as any task takes it,
-  //! and the kept key rows on the GPU twice. The task is sized by this each time it runs. It stays
-  //! out of the pipeline's memory history, which would scale its peak by the size of the later
-  //! batches.
-  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
-    input_stats const& stats) const override;
-
-  //! Get the computed partition boundaries (P-1 rows, all sort keys). When splitting equal keys,
-  //! get_equal_key_fractions() gives the fraction of matching rows preceding each boundary.
+  //! Get the computed partition boundaries: P-1 rows, each holding the first
+  //! boundary_key_count() sort key columns.
+  //!
+  //! Without equal-key splitting, SORT_PARTITION cuts a batch before the first row not less than
+  //! each boundary, so rows that are equal on the boundary keys always land in the same range. A
+  //! repeated boundary could then only yield an empty range, so repeats are removed and P counts
+  //! distinct boundaries (unless removing them hits an error the task would retry on: then the
+  //! repeats stay). The first range can still be empty, when the first boundary is the smallest
+  //! key in the input.
+  //!
+  //! When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
+  //! preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
   const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
@@ -186,27 +235,9 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! @p sample_bytes of input instead, unless that is 0 too.
   //! @throws std::logic_error once the boundary task has been claimed.
   void set_cross_worker_boundaries(std::shared_ptr<cross_worker_sort_boundaries> hook,
-                                   uint64_t sample_bytes = 0)
-  {
-    if (boundary_state() != BoundaryState::NOT_DONE) {
-      throw std::logic_error(
-        "[sirius_physical_sort_sample::set_cross_worker_boundaries] the plan cannot change during "
-        "execution");
-    }
-    _cross_worker_boundaries = std::move(hook);
-    if (_sort_sample_bytes == 0) { _sort_sample_bytes = sample_bytes; }
-  }
-  //! Enable splitting rows equal to a boundary. Set while planning, before input is claimed.
-  void set_split_equal_keys(bool enabled)
-  {
-    if (boundary_state() != BoundaryState::NOT_DONE) {
-      throw std::logic_error(
-        "[sirius_physical_sort_sample::set_split_equal_keys] the plan cannot change during "
-        "execution");
-    }
-    _split_equal_keys = enabled;
-  }
-  [[nodiscard]] bool split_equal_keys() const noexcept { return _split_equal_keys; }
+                                   uint64_t sample_bytes = 0);
+  //! Whether rows equal to a boundary may be split across ranges. Fixed at construction.
+  [[nodiscard]] op::split_equal_keys split_equal_keys() const noexcept { return _split_equal_keys; }
   //! The hook set by set_cross_worker_boundaries(), or null when this operator's sample stands
   //! alone.
   [[nodiscard]] cross_worker_sort_boundaries* cross_worker_boundaries() const noexcept
@@ -214,14 +245,23 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     return _cross_worker_boundaries.get();
   }
 
-  //! With a hook the boundary task is still owed, input or not, until it has been claimed.
+  //! The hook's wake-up schedules this operator's pipeline under a work lease of @p lifecycle:
+  //! it comes from a thread that does not hold the plan.
+  void set_query_lifecycle(exec::query_lifecycle_registry& lifecycle);
+
+  //! The pipeline the hook's wake-up schedules.
+  void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;
+
+  //! With a hook the boundary tasks are owed, input or not, until the boundaries are made.
   [[nodiscard]] bool all_ports_empty() override;
-  //! With a hook the boundary task runs with no input, since the other processes wait for it.
-  //! get_next_task_input_data() has already claimed it (SCHEDULED) when the task creator asks.
-  [[nodiscard]] bool runs_without_input() const override
-  {
-    return _cross_worker_boundaries != nullptr && boundary_state() != BoundaryState::DONE;
-  }
+
+  //! A boundary task is sized from the key rows it copies to the GPU and merges, and from its
+  //! batch if it takes one. With a cross-worker hook, the task that makes the boundaries is sized
+  //! from what the hook's make() holds (make_peak_bytes()). A boundary task leaves no record in the
+  //! pipeline's memory history, which sizes the tasks that pass batches through: one without a
+  //! batch has no input bytes, and the input of one with a batch excludes it.
+  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
+    const input_stats& stats) const override;
 
   //! A device INT32 column holding @p indices.
   static std::unique_ptr<cudf::column> index_column(std::vector<int32_t> const& indices,
@@ -279,9 +319,9 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                          cucascade::memory::memory_space& space,
                                          ::cuda::stream_ref stream) const;
 
-  //! Ends the boundary task with one range, or with the hook's answer to an empty sample.
-  //! @p stats holds what is known of the input; the range fields are set here.
-  void set_boundaries_without_sample(range_sample_stats stats, ::cuda::stream_ref stream);
+  //! Ends the boundary task with one range. @p stats holds what is known of the input; the range
+  //! fields are set here.
+  void set_boundaries_without_sample(range_sample_stats stats);
   //! Sets the boundaries from @p key_tables, each sorted and taken at @p stride.
   void set_boundaries(sample_summary const& summary,
                       range_sizing const& sizing,
@@ -290,11 +330,23 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                       std::size_t stride,
                       cucascade::memory::memory_space& space,
                       ::cuda::stream_ref stream);
+  //! The first task with a cross-worker hook: gives the hook the sample in @p key_tables, each
+  //! sorted and taken at @p stride. Ends in SHARED.
+  void share_sample(sample_summary const& summary,
+                    range_sizing const& sizing,
+                    key_order const& keys,
+                    std::vector<cudf::table_view> const& key_tables,
+                    std::size_t stride,
+                    cucascade::memory::memory_space& space,
+                    ::cuda::stream_ref stream);
+  //! The second task with a cross-worker hook: takes the boundaries the hook makes from every
+  //! process's sample.
+  void set_shared_boundaries(cucascade::memory::memory_space& space, ::cuda::stream_ref stream);
 
   //! Whether this operator's boundaries may carry equal-key fractions. A hook's never do.
   [[nodiscard]] bool equal_key_fractions_enabled() const noexcept
   {
-    return _split_equal_keys && _cross_worker_boundaries == nullptr;
+    return _split_equal_keys == op::split_equal_keys::yes && _cross_worker_boundaries == nullptr;
   }
 
   [[nodiscard]] BoundaryState boundary_state() const noexcept
@@ -302,23 +354,28 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     return _boundary_state.load(std::memory_order_acquire);
   }
 
+  //! Nominates this operator's pipeline for a task from a thread that does not hold the plan.
+  struct pipeline_wake;
+
   //! See key_sample().
   std::shared_ptr<sort_key_sample> _key_sample = std::make_shared<sort_key_sample>();
 
   //! Partition boundary rows (P-1 rows containing sort key column values)
   std::unique_ptr<cudf::table> _partition_boundaries;
   std::vector<double> _equal_key_fractions;
-  bool _split_equal_keys = false;
+  op::split_equal_keys _split_equal_keys;
 
   //! Number of partitions computed from the sample
   size_t _num_partitions = 1;
   range_sample_stats _range_stats;
   std::atomic<std::uint64_t> _input_batches{0};
 
-  //! Boundary computation lifecycle: NOT_DONE → SCHEDULED (input claimed) → DONE.
-  //! get_next_task_input_data() transitions to SCHEDULED under the task-creation lock;
-  //! execute() completes the transition to DONE. On OOM the state stays SCHEDULED so the
-  //! rescheduled task retries while task_creator does not spawn a duplicate boundary task.
+  //! Number of leading sort keys used for range boundaries; unset means all keys.
+  std::optional<std::size_t> _boundary_key_count;
+
+  //! See BoundaryState. get_next_task_input_data() claims a boundary task (SHARING, SCHEDULED)
+  //! under the task-creation lock; execute() ends it (SHARED, DONE). On OOM the state stays
+  //! claimed, so the rescheduled task retries while task_creator spawns no duplicate.
   std::atomic<BoundaryState> _boundary_state{BoundaryState::NOT_DONE};
 
   //! See sort_sample_bytes() (from sirius_config operator_params)
@@ -332,6 +389,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
 
   //! See set_cross_worker_boundaries().
   std::shared_ptr<cross_worker_sort_boundaries> _cross_worker_boundaries;
+  //! What the hook calls when every process's sample is in.
+  std::shared_ptr<pipeline_wake> _wake;
 };
 
 }  // namespace op

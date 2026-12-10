@@ -259,14 +259,6 @@ std::unique_ptr<node> translate_cast(duckdb::BoundFunctionExpression const& expr
   });
 }
 
-std::optional<int64_t> bigint_constant(duckdb::Expression const& expr)
-{
-  if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) { return std::nullopt; }
-  auto const& value = expr.Cast<duckdb::BoundConstantExpression>().GetValue();
-  if (value.IsNull() || value.type().id() != duckdb::LogicalTypeId::BIGINT) { return std::nullopt; }
-  return value.GetValue<int64_t>();
-}
-
 std::optional<int64_t> integer_index_constant(duckdb::Expression const& expr)
 {
   if (duckdb::BoundCastExpression::IsCast(expr) &&
@@ -662,6 +654,14 @@ std::optional<order_modifier> order_modifier_from_duckdb(duckdb::BoundOrderByNod
     default: return std::nullopt;
   }
   return modifier;
+}
+
+std::optional<int64_t> bigint_constant(duckdb::Expression const& expr)
+{
+  if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) { return std::nullopt; }
+  auto const& value = expr.Cast<duckdb::BoundConstantExpression>().GetValue();
+  if (value.IsNull() || value.type().id() != duckdb::LogicalTypeId::BIGINT) { return std::nullopt; }
+  return value.GetValue<int64_t>();
 }
 
 }  // namespace sirius::ast

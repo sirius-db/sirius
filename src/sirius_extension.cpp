@@ -14,38 +14,18 @@
  * limitations under the License.
  */
 
-#include "config.hpp"
-#include "duckdb/common/file_system.hpp"
-#include "duckdb/common/open_file_info.hpp"
-#include "duckdb/main/database.hpp"
-#include "exchange/exchange_runtime.hpp"
-#include "exchange/worker_control.hpp"
-#include "expression_evaluator/expression_evaluator_strategy.hpp"
-#include "telemetry/nvtx.hpp"
-
-#include <rmm/cuda_device.hpp>
-#include <rmm/cuda_stream.hpp>
-
-#include <absl/cleanup/cleanup.h>
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
-#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
-
-// Forward-declare CUDA profiler API functions (linked via libcudart).
-extern "C" int cudaProfilerStart();
-extern "C" int cudaProfilerStop();
 #include "compression/plan_utils.hpp"
 #include "compression/spill_compression.hpp"
+#include "config.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/assert.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -56,6 +36,7 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
@@ -72,10 +53,14 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/storage/single_file_block_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "exchange/exchange_runtime.hpp"
+#include "exchange/worker_control.hpp"
+#include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
+#include "telemetry/nvtx.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
@@ -83,6 +68,17 @@ extern "C" int cudaProfilerStop();
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+
+#include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream.hpp>
+
+#include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/data_batch.hpp>
+#include <cucascade/memory/common.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
+#include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <array>
 #include <chrono>
@@ -105,6 +101,7 @@ extern "C" int cudaProfilerStop();
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "pin_table.hpp"
+#include "profiler_functions.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/duckdb.hpp"
 #include "sirius_config.hpp"
@@ -596,7 +593,6 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
     sirius::transparent::late_failure_trace failure_trace;
     bool non_rollbackable_state = false;
     std::shared_ptr<sirius::op::scan::test_injections const> injections;
-    auto lease_release = duckdb::SiriusContext::StandaloneQueryScope::lease_release_result{};
 
     // The execution window: fresh plan extraction, Sirius physical plan
     // generation, execution and mandatory cleanup all happen inside one scope
@@ -657,23 +653,21 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       // exit may skip it; a non-std exception is handled by the window's
       // destructor backstop.
       if (window) {
-        injections = window->injections();
-        failure    = window->failure();
-        if (gpu_failed) failure_trace.cause = failure.cause;
+        injections             = window->injections();
         non_rollbackable_state = window->non_rollbackable_state();
-        if (gpu_failed && sirius_ctx) sirius_ctx->record_late_failure(failure.cause);
-        window->finish();
-        lease_release = window->lease_release();
+        if (gpu_failed) {
+          failure_trace.cause = window->failure().cause;
+          if (sirius_ctx) sirius_ctx->record_late_failure(*failure_trace.cause);
+        }
+        failure = std::move(*window).finish().failure().value_or(failure);
         window.reset();
+      } else if (gpu_failed && sirius_ctx) {
+        sirius_ctx->record_late_failure(failure.cause);
       }
     }
 
     if (gpu_failed) {
       failure_trace.cause = failure.cause;
-      if (lease_release.state ==
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered &&
-          sirius_ctx)
-        sirius_ctx->record_late_failure(failure.cause);
       // Cancellation is never a fallback candidate; a pre-existing-unavailable
       // error on an S3 query keeps its stable typed message (no CPU fallback
       // exists for S3, so the S3 rewrite inside the fallback helper must not
@@ -696,17 +690,9 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       // retains its existing SQL-text check as an additional S3 signal.
       sirius::transparent::require_cpu_replay(data.source_policy, "", gpu_error.RawMessage());
       if (sirius_ctx) { sirius_ctx->before_cpu_replay_for_testing(context); }
-      if (lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::released &&
-          lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered) {
-        if (sirius_ctx) { sirius_ctx->record_lease_held_at_replay(); }
-        throw std::runtime_error(
-          "SiriusExecuteQuery error: checkpoint-lease cleanup did not complete before CPU replay");
-      }
       // The retained helper also vetoes S3 mentioned only in SQL text (for example
       // an unused CTE omitted from the bound plan). Count replay only after this
-      // final source guard; keep its existing position after the lease check.
+      // final source guard and successful retirement of any window opened for this attempt.
       sirius::transparent::require_s3_cpu_replay(
         data.source_policy, data.cpu_fallback_query, gpu_error.RawMessage());
       D_ASSERT(!gstate.res && !gstate.finished);
@@ -774,16 +760,6 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
   plan->ResolveOperatorTypes();
 
   return plan;
-}
-
-static unique_ptr<FunctionData> ProfilerBind(ClientContext& context,
-                                             TableFunctionBindInput& input,
-                                             vector<LogicalType>& return_types,
-                                             vector<Identifier>& names)
-{
-  return_types.push_back(LogicalType::BOOLEAN);
-  names.push_back("ok");
-  return nullptr;
 }
 
 struct PinTableArgs {
@@ -1213,6 +1189,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
   // windows.
   duckdb::SiriusContext::StandaloneQueryScope window(
     *sirius_ctx, context, "pin_table", sirius::exec::query_admission::access::maintenance);
+  auto const query_id = window.query_id();
   try {
     // The read is driven by sirius::materialize_all_batches (pin_table.cpp), which
     // round-robins the materialized batches across GPU memory spaces. Host pins continue
@@ -1306,7 +1283,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         throw InvalidInputException("pin_table: DuckDB-native pins require a single-file database");
       }
       ingestible = sirius::op::scan::make_ingestible(std::move(info));
-      scan_mgr.acquire_checkpoint_key(window.query_id(), attached_database);
+      scan_mgr.acquire_checkpoint_key(query_id, attached_database);
       ingestible->ensure_metadata_prepared();
       sirius_ctx->observe_native_checkpoint_for_testing(
         context,
@@ -1355,7 +1332,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       // through it.
       if (data.args.tier == "parquet") {
         scan_mgr.pin_parquet_ranges(data.args.name, file_paths, data.args.cols);
-        window.finish();
+        std::move(window).finish();
         output.data[0].Append(Value::BOOLEAN(true));
         output.CheckCardinality(1);
         data.finished = true;
@@ -1655,10 +1632,10 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     output.data[0].Append(Value::BOOLEAN(true));
     output.CheckCardinality(1);
     data.finished = true;
-    window.finish();
+    std::move(window).finish();
   } catch (...) {
     auto error = std::current_exception();
-    sirius_ctx->get_query_lifecycle_registry().report_failure(error, window.query_id());
+    sirius_ctx->get_query_lifecycle_registry().report_failure(error, query_id);
     throw;
   }
 }
@@ -1749,40 +1726,6 @@ void SiriusRegistration::ResetSiriusCacheFunction(ClientContext& context,
     sirius_ctx->reset_caches();
   }
 
-  output.data[0].Append(Value::BOOLEAN(true));
-  output.CheckCardinality(1);
-  data.finished = true;
-}
-
-struct ProfilerFunctionData : public GlobalTableFunctionState {
-  bool finished = false;
-};
-
-static unique_ptr<GlobalTableFunctionState> ProfilerInit(ClientContext& context,
-                                                         TableFunctionInitInput& input)
-{
-  return make_uniq<ProfilerFunctionData>();
-}
-
-static void ProfilerStartFunction(ClientContext& context,
-                                  TableFunctionInput& data_p,
-                                  DataChunk& output)
-{
-  auto& data = data_p.global_state->Cast<ProfilerFunctionData>();
-  if (data.finished) return;
-  cudaProfilerStart();
-  output.data[0].Append(Value::BOOLEAN(true));
-  output.CheckCardinality(1);
-  data.finished = true;
-}
-
-static void ProfilerStopFunction(ClientContext& context,
-                                 TableFunctionInput& data_p,
-                                 DataChunk& output)
-{
-  auto& data = data_p.global_state->Cast<ProfilerFunctionData>();
-  if (data.finished) return;
-  cudaProfilerStop();
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
   data.finished = true;
@@ -2657,16 +2600,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
     sirius::exchange::register_worker_control_functions(instance);
   }
 
-  // Profiler control functions for nsys --capture-range=cudaProfilerApi
-  TableFunction profiler_start(
-    "profiler_start", {}, ProfilerStartFunction, ProfilerBind, ProfilerInit);
-  CreateTableFunctionInfo profiler_start_info(profiler_start);
-  catalog.CreateTableFunction(transaction, profiler_start_info);
-
-  TableFunction profiler_stop(
-    "profiler_stop", {}, ProfilerStopFunction, ProfilerBind, ProfilerInit);
-  CreateTableFunctionInfo profiler_stop_info(profiler_stop);
-  catalog.CreateTableFunction(transaction, profiler_stop_info);
+  sirius_duckdb::register_profiler_functions(catalog, transaction);
 
   // pin_table takes either a positional path (parquet) or no positional (duckdb,
   // where 'name' is the catalog table reference) — register both arities as a set.
@@ -3291,6 +3225,16 @@ static void SetEnableEqualJoinSharing(ClientContext& context, SetScope scope, Va
   params->enable_equal_join_sharing = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated config ENABLE_EQUAL_JOIN_SHARING to {}",
                    params->enable_equal_join_sharing);
+}
+
+static void SetEnableSubqueryAggregateReuse(ClientContext& context,
+                                            SetScope scope,
+                                            Value& parameter)
+{
+  auto* params                            = get_operator_params(context, scope);
+  params->enable_subquery_aggregate_reuse = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_SUBQUERY_AGGREGATE_REUSE to {}",
+                   params->enable_subquery_aggregate_reuse);
 }
 
 static void SetEnableExistsMinmaxRewrite(ClientContext& context, SetScope scope, Value& parameter)
@@ -3995,6 +3939,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetEnableEqualJoinSharing);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "enable_subquery_aggregate_reuse",
+                    "reuse an IN subquery's per-key aggregates instead of scanning its rows again",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_subquery_aggregate_reuse),
+                    SetEnableSubqueryAggregateReuse);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "enable_exists_minmax_rewrite",
                     "runtime override for the correlated EXISTS MIN/MAX rewrite",
                     LogicalType::BOOLEAN,
@@ -4448,7 +4399,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "admission_bytes_per_gpu",
-    "Target projected scan bytes per GPU at admission; 0 disables the estimate and "
+    "Target projected input bytes per GPU at admission; 0 disables the estimate and "
     "leaves the allocation to topology.gpus_per_query",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.admission_bytes_per_gpu),
@@ -4456,8 +4407,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "avg_variable_column_bytes",
-    "Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT, ARRAY) when "
-    "estimating scan output at admission; must be greater than zero",
+    "Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT) when "
+    "estimating input bytes; must be greater than zero",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.avg_variable_column_bytes),
     SetAvgVariableColumnBytes);

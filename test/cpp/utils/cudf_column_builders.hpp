@@ -25,6 +25,8 @@
  * a NULL row of a strings column is empty.
  */
 
+#include "cudf/column_data_buffer.hpp"
+
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
@@ -62,10 +64,10 @@ inline void upload_column_buffer(void* device,
 }
 
 // Build the column buffers on the host and copy each buffer to the device once.
-inline rmm::device_buffer make_mask_from_valids(std::vector<bool> const& valids,
-                                                cudf::size_type& null_count,
-                                                ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+inline auto make_mask_from_valids(std::vector<bool> const& valids,
+                                  cudf::size_type& null_count,
+                                  ::cuda::stream_ref stream,
+                                  rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
   // cuDF reads masks in 64-byte padded units, so the buffer must have the padded allocation size.
@@ -79,7 +81,7 @@ inline rmm::device_buffer make_mask_from_valids(std::vector<bool> const& valids,
       ++null_count;
     }
   }
-  rmm::device_buffer mask(host.size() * sizeof(cudf::bitmask_type), stream, mr);
+  auto mask = cudf::create_null_mask(n, cudf::mask_state::UNINITIALIZED, stream, mr);
   upload_column_buffer(mask.data(), host.data(), host.size() * sizeof(cudf::bitmask_type), stream);
   return mask;
 }
@@ -93,8 +95,8 @@ std::unique_ptr<cudf::column> make_bulk_column(cudf::data_type type,
 {
   auto const n               = static_cast<cudf::size_type>(vals.size());
   cudf::size_type null_count = 0;
-  rmm::device_buffer mask =
-    valids.empty() ? rmm::device_buffer{} : make_mask_from_valids(valids, null_count, stream, mr);
+  auto mask = valids.empty() ? cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)
+                             : make_mask_from_valids(valids, null_count, stream, mr);
   std::unique_ptr<cudf::column> col;
   if (cudf::is_timestamp(type)) {
     col = cudf::make_timestamp_column(type, n, std::move(mask), null_count, stream, mr);
@@ -130,13 +132,16 @@ inline std::unique_ptr<cudf::column> make_bulk_strings(std::vector<std::string> 
   offsets[n] = static_cast<std::int32_t>(chars.size());
   auto offsets_col =
     make_bulk_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, offsets, {}, stream, mr);
-  rmm::device_buffer chars_buf(chars.size(), stream, mr);
+  auto chars_buf = sirius::make_column_data_buffer(chars.size(), stream, mr);
   upload_column_buffer(chars_buf.data(), chars.data(), chars.size(), stream);
   cudf::size_type null_count = 0;
-  rmm::device_buffer mask =
-    valids.empty() ? rmm::device_buffer{} : make_mask_from_valids(valids, null_count, stream, mr);
-  return cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), null_count, std::move(mask));
+  auto mask = valids.empty() ? cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)
+                             : make_mask_from_valids(valids, null_count, stream, mr);
+  return cudf::make_strings_column(n,
+                                   std::move(offsets_col),
+                                   sirius::strings_data_buffer(std::move(chars_buf)),
+                                   null_count,
+                                   std::move(mask));
 }
 
 }  // namespace sirius::test

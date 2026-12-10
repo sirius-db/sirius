@@ -72,16 +72,16 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 //!
 //! The returned function sorts a query's repositories, in place, so the ones whose batches are
 //! needed latest come first. A repository's batches are next used when its consumer pipeline
-//! runs. A consumer that has created a task is running, so its inputs rank -1 (in use). A
-//! consumer that has not started waits for its unfinished producers behind FULL barriers; it
-//! ranks at the latest scheduler priority among them (see
-//! `task_creator::compute_pipeline_priorities`; lower runs first), or -1 if there are none. Inputs
-//! behind other barriers are drained while their producer runs, so they do not hold the consumer
-//! back. A join whose build side has not been produced yet thus spills before the input of a
-//! pipeline whose only producer is about to finish. The rank follows the dispatch order, not
-//! task durations, so it only approximates when the consumer actually runs. Ties, and
-//! repositories not created from @p wirings (rank -1), go in descending
-//! `(operator_id, port_id)`, the reverse of the manager's order.
+//! runs. Once a consumer has created a task (queued or running), its inputs rank -1 (in use). A
+//! consumer without a task ranks at the latest scheduler priority among its unfinished
+//! producers (see `task_creator::compute_pipeline_priorities`; lower runs first), or -1 if there
+//! are none. FULL and PARTIAL ports count, since the planner feeds a join through PARTIAL CONCAT
+//! ports. PIPELINE ports, which are consumed as data arrives, and a UNION's PARTIAL arms, which
+//! it drains in turn, do not. A join whose inputs have not been produced yet thus spills before
+//! the input of a pipeline whose only producer is about to finish. The rank follows the dispatch
+//! order, not task durations, so it only approximates when the consumer actually runs. Ties, and
+//! repositories not created from @p wirings (rank -1), go in descending `(operator_id, port_id)`,
+//! the reverse of the manager's order.
 //!
 //! Call after `task_creator::prepare_for_query`: the producers' priorities are read here, on the
 //! calling thread. The function computes each consumer's rank once per call, holds only weak

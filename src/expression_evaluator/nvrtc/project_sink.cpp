@@ -20,7 +20,6 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <cuda_runtime_api.h>
@@ -236,7 +235,7 @@ std::optional<project_sink_result> evaluate_project_sink(
     options.fuse_multiply_add);
 
   struct output_column_staging {
-    rmm::device_buffer null_mask;
+    bitmask_buffer null_mask;
     std::unique_ptr<cudf::column> col;
     void* data_ptr{nullptr};
     std::uint32_t* mask_ptr{nullptr};
@@ -244,7 +243,8 @@ std::optional<project_sink_result> evaluate_project_sink(
   std::vector<output_column_staging> outputs;
   outputs.reserve(out_regs.size());
   for (auto const& reg : out_regs) {
-    output_column_staging stg{rmm::device_buffer{0, stream, mr}, nullptr};
+    output_column_staging stg{cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+                              nullptr};
     if (!reg.is_statically_non_null) {
       stg.null_mask = cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, stream, mr);
       stg.mask_ptr  = static_cast<std::uint32_t*>(stg.null_mask.data());
@@ -267,7 +267,7 @@ std::optional<project_sink_result> evaluate_project_sink(
       "cudaMemsetAsync(status_and_null_counts)");
   }
 
-  std::optional<rmm::device_buffer> poison_bits;
+  std::optional<bitmask_buffer> poison_bits;
   std::uint32_t* poison_ptr = nullptr;
   if (reports_poison) {
     // Uninitialized: the kernel writes every word that holds a row.
