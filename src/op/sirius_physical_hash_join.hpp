@@ -598,12 +598,6 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     per_partition_build_state& slot,
     std::vector<::cucascade::read_only_data_batch> const& input_batches,
     ::cuda::stream_ref stream);
-  /// What a streamed partition emits once its probe is done: the build rows no probe matched, with
-  /// NULL probe columns, or the build keys' counts.
-  std::unique_ptr<cudf::table> unmatched_build_table(per_partition_build_state& slot,
-                                                     cudf::table_view const& probe_view,
-                                                     cudf::table_view const& build_view,
-                                                     ::cuda::stream_ref stream);
   /// Adds the pairs of one probe batch to per-build-row match counts.
   void count_probe_matches(rmm::device_uvector<std::int64_t>& counts,
                            cudf::table_view const& probe_view,

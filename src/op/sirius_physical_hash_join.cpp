@@ -1805,78 +1805,6 @@ static void gather_join_output_slice(duckdb::JoinType join_type,
     make_data_batch(std::move(output_cudf_table), memory_space, stream, telemetry_info));
 }
 
-// The join output as one table over cuDF gather maps; a null map means that side is not gathered.
-static std::unique_ptr<cudf::table> gather_join_table_from_maps(
-  duckdb::JoinType join_type,
-  const cudf::table_view& left_full,
-  const cudf::table_view& right_full,
-  std::vector<cudf::size_type> const& lhs_col_idxs,
-  std::vector<cudf::size_type> const& rhs_col_idxs,
-  cudf::column_view const* left_map,
-  cudf::column_view const* right_map,
-  ::cuda::stream_ref stream)
-{
-  bool collect_left =
-    (join_type != duckdb::JoinType::RIGHT_SEMI && join_type != duckdb::JoinType::RIGHT_ANTI);
-  bool collect_right = (join_type != duckdb::JoinType::SEMI && join_type != duckdb::JoinType::ANTI);
-
-  cudf::out_of_bounds_policy left_oob  = cudf::out_of_bounds_policy::DONT_CHECK;
-  cudf::out_of_bounds_policy right_oob = cudf::out_of_bounds_policy::DONT_CHECK;
-  if (sirius_physical_hash_join::is_left_like(join_type) || join_type == duckdb::JoinType::OUTER ||
-      join_type == duckdb::JoinType::SEMI) {
-    right_oob = cudf::out_of_bounds_policy::NULLIFY;
-  }
-  if (join_type == duckdb::JoinType::RIGHT || join_type == duckdb::JoinType::OUTER ||
-      join_type == duckdb::JoinType::RIGHT_SEMI) {
-    left_oob = cudf::out_of_bounds_policy::NULLIFY;
-  }
-
-  std::vector<std::unique_ptr<cudf::column>> out_cols;
-  if (collect_left) {
-    cudf::table_view left_cols_to_gather = left_full.select(lhs_col_idxs);
-    auto left_result = cudf::gather(left_cols_to_gather, *left_map, left_oob, stream);
-    out_cols         = left_result->release();
-  }
-  if (collect_right) {
-    cudf::table_view right_cols_to_gather = right_full.select(rhs_col_idxs);
-    auto right_result   = cudf::gather(right_cols_to_gather, *right_map, right_oob, stream);
-    auto right_out_cols = right_result->release();
-    for (auto& col : right_out_cols) {
-      out_cols.push_back(std::move(col));
-    }
-  }
-
-  return std::make_unique<cudf::table>(std::move(out_cols));
-}
-
-/// Gather output columns from both sides of a join using row index vectors. Handles collect/oob
-/// policy selection based on join type.
-/// @param left_indices   Row indices into left_full; may be null if the left side is not collected.
-/// @param right_indices  Row indices into right_full; may be null if the right side is not
-///                       collected.
-static std::unique_ptr<cudf::table> gather_join_table(
-  duckdb::JoinType join_type,
-  const cudf::table_view& left_full,
-  const cudf::table_view& right_full,
-  std::vector<cudf::size_type> const& lhs_col_idxs,
-  std::vector<cudf::size_type> const& rhs_col_idxs,
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices,
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices,
-  ::cuda::stream_ref stream)
-{
-  std::optional<cudf::column_view> left_map, right_map;
-  if (left_indices) { left_map = as_gather_map(*left_indices); }
-  if (right_indices) { right_map = as_gather_map(*right_indices); }
-  return gather_join_table_from_maps(join_type,
-                                     left_full,
-                                     right_full,
-                                     lhs_col_idxs,
-                                     rhs_col_idxs,
-                                     left_map ? &*left_map : nullptr,
-                                     right_map ? &*right_map : nullptr,
-                                     stream);
-}
-
 /// Gather output columns from both sides of a join using row index vectors, then assemble the
 /// result into an operator_data. Handles collect/oob policy selection based on join type.
 /// @param left_indices   Row indices into left_full; may be null if the left side is not collected.
@@ -3087,20 +3015,26 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
     auto& slot = *streamed_right_probe;
     // An OOM retry runs this task again on the same probe batch. So everything that allocates
     // comes before the counts change, and the unmatched rows go out in a task of their own.
-    auto out    = _build_counts ? build_count_table(rmm::device_uvector<std::int64_t>(0, stream),
-                                                 cudf::slice(right_full, {0, 0})[0],
-                                                 stream)
-                                : gather_join_table(join_type,
-                                                 left_full,
-                                                 right_full,
-                                                 lhs_output_columns.col_idxs,
-                                                 rhs_output_columns.col_idxs,
-                                                 std::move(left_indices),
-                                                 std::move(right_indices),
-                                                 stream);
-    auto output = std::make_unique<pipelineable_operator_data>(
-      std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
-        std::move(out), *input_batches[0].get_memory_space(), stream, batch_telemetry())});
+    std::unique_ptr<operator_data> output;
+    if (_build_counts) {
+      auto empty = build_count_table(
+        rmm::device_uvector<std::int64_t>(0, stream), cudf::slice(right_full, {0, 0})[0], stream);
+      output = std::make_unique<pipelineable_operator_data>(
+        std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
+          std::move(empty), *input_batches[0].get_memory_space(), stream, batch_telemetry())});
+    } else {
+      output = gather_join_output(join_type,
+                                  left_full,
+                                  right_full,
+                                  lhs_output_columns.col_idxs,
+                                  rhs_output_columns.col_idxs,
+                                  std::move(left_indices),
+                                  std::move(right_indices),
+                                  *input_batches[0].get_memory_space(),
+                                  stream,
+                                  batch_telemetry(),
+                                  _hash_partition_bytes);
+    }
     if (_build_counts) {
       count_probe_matches(
         *slot.build_match_counts, left_full, *left_indices, *right_indices, stream);
@@ -3176,35 +3110,6 @@ std::unique_ptr<cudf::table> sirius_physical_hash_join::build_count_table(
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
-std::unique_ptr<cudf::table> sirius_physical_hash_join::unmatched_build_table(
-  per_partition_build_state& slot,
-  cudf::table_view const& probe_view,
-  cudf::table_view const& build_view,
-  ::cuda::stream_ref stream)
-{
-  if (_build_counts) {
-    auto const rows = static_cast<std::size_t>(build_view.num_rows());
-    if (!slot.build_match_counts) {
-      slot.build_match_counts = std::make_unique<rmm::device_uvector<std::int64_t>>(rows, stream);
-      CUDF_CUDA_TRY(cudaMemsetAsync(
-        slot.build_match_counts->data(), 0, rows * sizeof(std::int64_t), stream.get()));
-    }
-    // A copy: the slot keeps its counts until the output exists, for an OOM retry of this task.
-    rmm::device_uvector<std::int64_t> counts(*slot.build_match_counts, stream);
-    return build_count_table(std::move(counts), build_view, stream);
-  }
-  auto build_rows = unmatched_build_rows(slot.build_matched.get(), build_view.num_rows(), stream);
-  auto probe_rows = no_match_rows(build_rows->size(), stream);
-  return gather_join_table(duckdb::JoinType::RIGHT,
-                           probe_view,
-                           build_view,
-                           lhs_output_columns.col_idxs,
-                           rhs_output_columns.col_idxs,
-                           std::move(probe_rows),
-                           std::move(build_rows),
-                           stream);
-}
-
 void sirius_physical_hash_join::release_streamed_slot(per_partition_build_state& slot)
 {
   slot.hash_table.reset();
@@ -3228,11 +3133,40 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::emit_unmatched_build_r
       std::to_string(input_batches.size()) + " batches in operator " +
       std::to_string(this->get_operator_id()));
   }
-  auto unmatched = unmatched_build_table(
-    slot, get_cudf_table_view(input_batches[0]), get_cudf_table_view(input_batches[1]), stream);
-  auto output = std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
-      std::move(unmatched), *input_batches[1].get_memory_space(), stream, batch_telemetry())});
+  auto const probe_view = get_cudf_table_view(input_batches[0]);
+  auto const build_view = get_cudf_table_view(input_batches[1]);
+  auto& space           = *input_batches[1].get_memory_space();
+  std::unique_ptr<operator_data> output;
+  if (_build_counts) {
+    auto const rows = static_cast<std::size_t>(build_view.num_rows());
+    if (!slot.build_match_counts) {
+      slot.build_match_counts = std::make_unique<rmm::device_uvector<std::int64_t>>(rows, stream);
+      CUDF_CUDA_TRY(cudaMemsetAsync(
+        slot.build_match_counts->data(), 0, rows * sizeof(std::int64_t), stream.get()));
+    }
+    // A copy: the slot keeps its counts until the output exists, for an OOM retry of this task.
+    rmm::device_uvector<std::int64_t> counts(*slot.build_match_counts, stream);
+    output = std::make_unique<pipelineable_operator_data>(
+      std::vector<std::shared_ptr<::cucascade::data_batch>>{
+        make_data_batch(build_count_table(std::move(counts), build_view, stream),
+                        space,
+                        stream,
+                        batch_telemetry())});
+  } else {
+    auto build_rows = unmatched_build_rows(slot.build_matched.get(), build_view.num_rows(), stream);
+    auto probe_rows = no_match_rows(build_rows->size(), stream);
+    output          = gather_join_output(duckdb::JoinType::RIGHT,
+                                probe_view,
+                                build_view,
+                                lhs_output_columns.col_idxs,
+                                rhs_output_columns.col_idxs,
+                                std::move(probe_rows),
+                                std::move(build_rows),
+                                space,
+                                stream,
+                                batch_telemetry(),
+                                _hash_partition_bytes);
+  }
   stream.sync();
   release_streamed_slot(slot);
   return output;
