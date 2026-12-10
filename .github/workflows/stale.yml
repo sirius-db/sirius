@@ -51,7 +51,7 @@ jobs:
           stale-pr-message: ':robot: This pull request is stale because it has been open ${{ env.STALE_PR_DAYS }} days with no activity. Remove `stale` label or comment to keep this PR open. Add the `stale ignore` label to exempt this PR from stale checks. If there is no further activity this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
           close-pr-message: ':robot: This pull request was closed because it has been stale for ${{ env.STALE_CLOSE_DAYS }} days with no activity.'
           exempt-pr-labels: 'stale ignore'
-          exempt-draft-pr: true # Do not review draft PRs
+          exempt-draft-pr: false # Review draft PRs
           days-before-pr-stale: ${{ env.STALE_PR_DAYS }}
           days-before-pr-close: ${{ env.STALE_CLOSE_DAYS }}
           stale-pr-label: 'stale'
