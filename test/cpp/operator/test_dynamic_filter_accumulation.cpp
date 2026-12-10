@@ -416,7 +416,7 @@ TEST_CASE("publication waits for contributions still queued on every GPU",
   // "sources": GPU 1 contributes, so the root merges it (fold, source-ready wait, merge, egress).
   // "root only": only the root contributes, so every other GPU copies the root's array directly
   // (fold, root-ready wait, egress). With three GPUs, GPU 2 is a target that contributes nothing.
-  // Without pool grants the same ordering comes from staging on each partial's stream.
+  // Between islands the same ordering holds for the copies to pinned HOST memory.
   bool const with_sources = GENERATE(true, false);
   acc::load_accumulation_kernels(static_cast<std::size_t>(gpus));
   acc::fixture fixture({.devices = static_cast<std::size_t>(gpus)});
@@ -550,7 +550,7 @@ TEST_CASE("non-aligned geometries publish with exactly the scratch lease free",
   fixture.contribute(extra);
 
   // The root (GPU 0) has one source, GPU 1.
-  auto const scratch = acc::merge_scratch_bytes(shape);
+  auto const scratch = acc::root_merge_scratch_bytes(shape);
   auto const spare   = fixture.reservable(0);
   REQUIRE(spare > scratch);
   auto blocker = fixture.gpu(0).make_reservation_or_null(spare - scratch);
@@ -568,6 +568,7 @@ TEST_CASE("non-aligned geometries publish with exactly the scratch lease free",
   auto const counters = fixture.stats.snapshot();
   REQUIRE(counters.accumulations_skipped_admission == 0);
   REQUIRE(counters.accumulation_publications_finished == 1);
+  REQUIRE(counters.accumulation_publications_degraded == 0);
   REQUIRE(counters.accumulations_skipped_error == 0);
   fixture.require_members({first, second, extra});
 }
@@ -623,7 +624,7 @@ TEST_CASE("duplicates and retries count once and only the final original ID publ
   REQUIRE(fixture.channel->snapshot().terminal());
 }
 
-TEST_CASE("a refused direct scratch allocation uses the smaller bounded HOST workspace",
+TEST_CASE("a publication whose root merge scratch is refused goes through pinned HOST memory",
           "[dynamic_filter][multi_partition][mgpu][multi_gpu]")
 {
   if (!sirius::test::has_gpus(2)) { return; }
@@ -634,9 +635,9 @@ TEST_CASE("a refused direct scratch allocation uses the smaller bounded HOST wor
   REQUIRE(fixture.begin({first, second}));
   fixture.contribute(second);
   fixture.contribute(first);
-  // The refusing test policy admits one chunk; the two-key merge requires two.
+  // The refusing test policy admits less than one chunk, refusing the root's merge scratch.
   auto refusing_task = op::detail::scoped_replica_reservation::try_acquire(
-    fixture.gpu(0), acc::bloom_geometry(8000).chunk_bytes, fixture.publication_stream(0));
+    fixture.gpu(0), 256, fixture.publication_stream(0));
   REQUIRE(refusing_task);
   fixture.publish(0, first->get_batch_id());
   REQUIRE(cudaStreamQuery(fixture.publication_stream(0).get()) == cudaSuccess);
@@ -645,6 +646,7 @@ TEST_CASE("a refused direct scratch allocation uses the smaller bounded HOST wor
   REQUIRE(counters.accumulations_skipped_admission == 0);
   REQUIRE(counters.accumulation_publications_finished == 1);
   REQUIRE(counters.accumulation_publications_host_staged == 1);
+  REQUIRE(counters.accumulation_publications_degraded == 1);
   REQUIRE(counters.filters_pushed == 2);
   REQUIRE(fixture.channel->snapshot().terminal());
   REQUIRE_FALSE(fixture.channel->snapshot().empty());
@@ -774,7 +776,7 @@ TEST_CASE("a tracked task thread charges the merge scratch to its own reservatio
   REQUIRE(fixture.begin({first, second}));
   fixture.contribute(first);
   // The root (GPU 0) has one source, GPU 1.
-  auto const scratch = acc::merge_scratch_bytes(acc::bloom_geometry(8000));
+  auto const scratch = acc::root_merge_scratch_bytes(acc::bloom_geometry(8000));
 
   auto const stream = fixture.task_stream(0);
   auto refusing_task =
@@ -807,14 +809,14 @@ TEST_CASE(
   if (!sirius::test::has_gpus(2)) { return; }
   acc::fixture fixture({.devices = 2});
   if (!acc::has_pool_access(fixture.spaces)) { return; }
-  // One million rows: one 2,000,128-byte chunk per key, so the root's double-buffered scratch
-  // for its one source exceeds a 1 MiB task reservation.
+  // One million rows: one 2,000,128-byte chunk per key, so the root's scratch for its owned chunk
+  // exceeds a 1 MiB task reservation.
   auto const first    = fixture.make_batch(1, 0, 500'000);
   auto const second   = fixture.make_batch(0, 1'000'000, 500'000);
   auto const baseline = fixture.allocated_bytes();
   REQUIRE(fixture.begin({first, second}));
   fixture.contribute(first);
-  auto const scratch = acc::merge_scratch_bytes(acc::bloom_geometry(1'000'000));
+  auto const scratch = acc::root_merge_scratch_bytes(acc::bloom_geometry(1'000'000));
   REQUIRE(scratch > mib);
   auto const stream = fixture.task_stream(0);
   auto& allocator   = fixture.allocator(0);
@@ -835,9 +837,7 @@ TEST_CASE(
     REQUIRE(counters.accumulation_publications_finished == 1);
     fixture.require_members({first, second});
   }
-  SECTION(
-    "under a limit policy that refuses the excess the publication is skipped before anything is "
-    "enqueued")
+  SECTION("under a limit policy that refuses the excess the publication goes through the host")
   {
     auto refusing_task =
       op::detail::scoped_replica_reservation::try_acquire(fixture.gpu(0), mib, stream);
@@ -850,14 +850,14 @@ TEST_CASE(
     REQUIRE(allocator.get_allocated_bytes(stream) == live);
     REQUIRE(allocator.get_peak_allocated_bytes(stream) == peak);
     auto const counters = fixture.stats.snapshot();
-    REQUIRE(counters.accumulations_skipped_admission == 1);
+    REQUIRE(counters.accumulations_skipped_admission == 0);
     REQUIRE(counters.accumulations_skipped_error == 0);
-    REQUIRE(counters.accumulation_publications_finished == 0);
-    REQUIRE(counters.filters_pushed == 0);
-    REQUIRE(fixture.channel->snapshot().terminal());
-    REQUIRE(fixture.channel->snapshot().empty());
-    // The partials stay retired while this thread tracks the root's allocator.
-    REQUIRE(fixture.allocated_bytes()[0] > baseline[0] + mib);
+    REQUIRE(counters.accumulation_publications_finished == 1);
+    REQUIRE(counters.accumulation_publications_host_staged == 1);
+    REQUIRE(counters.accumulation_publications_degraded == 1);
+    // Probing allocates on the task stream, beyond what the refusing reservation admits.
+    refusing_task.reset();
+    fixture.require_members({first, second});
   }
   // Once the task's reservation is gone, the untracked settle leaves only what the channel owns.
   fixture.session->finish_input();
@@ -2058,87 +2058,7 @@ TEST_CASE("cached fusion finds device-local replicas when a second GPU applies",
   REQUIRE(counts == expected);
 }
 
-TEST_CASE("accumulated publication matches the complete partial union and bounded workspace",
-          "[dynamic_filter][multi_partition][accumulation_workspace][multi_gpu]")
-{
-  if (!sirius::test::has_gpus(2)) { return; }
-  using transport       = op::detail::accumulated_bloom_builder::publication_transport;
-  bool const force_host = GENERATE(true, false);
-  auto const root       = GENERATE(0, 1, 2, 3);
-  bool const root_adds  = GENERATE(false, true);
-  bool const others_add = GENERATE(false, true);
-  auto const keys       = GENERATE(std::size_t{1}, std::size_t{2});
-  auto const visible    = std::min(acc::visible_gpus(), 4);
-  if (root >= visible) { return; }
-  auto const devices = static_cast<std::size_t>(visible);
-  CAPTURE(force_host, root, root_adds, others_add, keys, devices);
-  acc::fixture fixture({.devices = devices});
-  if (!force_host && !acc::has_pool_access(fixture.spaces)) { return; }
-  // Three chunks per key, including an aligned short tail; key 1 starts on the other half.
-  auto const geometry = acc::bloom_geometry(2'097'153, keys);
-  REQUIRE(geometry.chunks_per_key() == 3);
-  auto builder = acc::make_builder(fixture, geometry, keys);
-  // Every contributing GPU inserts its own rows, so each source sets bits the others do not.
-  std::vector<acc::batch_ptr> batches;
-  std::size_t sources = 0;
-  for (int device = 0; device < visible; ++device) {
-    if (device == root ? !root_adds : !others_add) { continue; }
-    batches.push_back(fixture.make_batch(device, std::int64_t{1000} * device, 100));
-    acc::add_to_builder(builder, fixture, batches.back());
-    sources += device == root ? 0 : 1;
-  }
-  auto const expected = acc::partial_union(builder, keys, devices);
-  auto* host          = fixture.spaces[static_cast<std::size_t>(root)]
-                 .get_host_staging_space()
-                 .get_memory_resource_of<cucascade::memory::Tier::HOST>();
-  REQUIRE(host);
-  auto const host_before = host->get_total_allocated_bytes();
-  auto const baseline    = fixture.allocated_bytes();
-  acc::builder_access::workspace_observation workspace;
-  std::optional<op::detail::accumulated_bloom_builder::publication> published;
-  {
-    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{root}};
-    published = acc::builder_access::finish(builder,
-                                            rmm::cuda_device_id{root},
-                                            fixture.publication_stream(root),
-                                            fixture.gpu(root).get_default_allocator(),
-                                            force_host,
-                                            &workspace);
-  }
-  REQUIRE(published);
-  REQUIRE(published->transport == (force_host ? transport::HOST_STAGED : transport::PEER_COPY));
-  acc::require_exact_union(published->filters, expected, devices);
-  auto const scratch = sources == 0 ? 0
-                       : force_host ? geometry.chunk_bytes
-                                    : acc::merge_scratch_bytes(geometry, keys, sources);
-  REQUIRE(workspace.device_scratch_bytes == op::detail::tracked_replica_allocation_bytes(scratch));
-  if (force_host) {
-    auto const block = host->get_block_size();
-    REQUIRE(workspace.host_staging_bytes == ((geometry.chunk_bytes + block - 1) / block) * block);
-  } else {
-    REQUIRE(workspace.host_staging_bytes == 0);
-  }
-  REQUIRE(host->get_total_allocated_bytes() == host_before);
-  REQUIRE(fixture.allocated_bytes() == baseline);
-  // Every replica answers for every contributed row, probed on the GPU that holds the row.
-  for (auto const& batch : batches) {
-    auto const source = batch->to_read_only();
-    auto const device = source.get_memory_space()->get_device_id();
-    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
-    for (std::size_t key = 0; key < keys; ++key) {
-      auto const mask = acc::probe_membership(
-        *published->filters[key],
-        sirius::get_cudf_table_view(source).column(static_cast<cudf::size_type>(key)),
-        device,
-        fixture.publication_stream(device),
-        fixture.gpu(device).get_default_allocator());
-      REQUIRE(mask);
-      REQUIRE(std::ranges::all_of(*mask, [](bool present) { return present; }));
-    }
-  }
-}
-
-TEST_CASE("local-only HOST publication allocates no transfer workspace",
+TEST_CASE("local-only publication moves nothing and allocates no transfer workspace",
           "[dynamic_filter][multi_partition][accumulation_workspace]")
 {
   acc::fixture fixture;
@@ -2147,58 +2067,72 @@ TEST_CASE("local-only HOST publication allocates no transfer workspace",
   auto batch          = fixture.make_batch(0, 0, 64);
   acc::add_to_builder(builder, fixture, batch);
   auto const expected = acc::partial_union(builder, 2, 1);
-  acc::builder_access::workspace_observation workspace{1, 1};
-  auto result = acc::builder_access::finish(builder,
-                                            rmm::cuda_device_id{0},
-                                            fixture.publication_stream(0),
-                                            fixture.gpu(0).get_default_allocator(),
-                                            true,
-                                            &workspace);
+  auto const before   = fixture.allocated_bytes();
+  auto* host          = fixture.spaces[0]
+                 .get_host_staging_space()
+                 .get_memory_resource_of<cucascade::memory::Tier::HOST>();
+  REQUIRE(host);
+  auto const host_before = host->get_total_allocated_bytes();
+  auto const host_peak   = host->get_peak_total_allocated_bytes();
+  auto result            = builder.finish(
+    rmm::cuda_device_id{0}, fixture.publication_stream(0), fixture.gpu(0).get_default_allocator());
   REQUIRE(result);
-  REQUIRE(result->transport ==
-          op::detail::accumulated_bloom_builder::publication_transport::HOST_STAGED);
+  REQUIRE_FALSE(result->crossed_host);
+  REQUIRE_FALSE(result->degraded);
   acc::require_exact_union(result->filters, expected, 1);
-  REQUIRE(workspace.host_staging_bytes == 0);
-  REQUIRE(workspace.device_scratch_bytes == 0);
+  REQUIRE(host->get_total_allocated_bytes() == host_before);
+  REQUIRE(host->get_peak_total_allocated_bytes() == host_peak);
+  REQUIRE(fixture.allocated_bytes() == before);
 }
 
-TEST_CASE("HOST scratch uses the unused task reservation and returns its excess",
+TEST_CASE("merge scratch uses the unused task reservation and returns its excess",
           "[dynamic_filter][multi_partition][accumulation_workspace][multi_gpu]")
 {
   if (!sirius::test::has_gpus(2)) { return; }
+  bool const separate   = GENERATE(false, true);
+  bool const both_sides = GENERATE(false, true);
+  if (separate && both_sides) { return; }
+  CAPTURE(separate, both_sides);
   acc::fixture fixture({.devices = 2});
+  if (!separate && !acc::has_pool_access(fixture.spaces)) { return; }
   auto const geometry = acc::bloom_geometry(8000);
-  auto builder        = acc::make_builder(fixture, geometry);
-  auto batch          = fixture.make_batch(1, 0, 100);
+  auto builder        = acc::make_builder(
+    fixture,
+    geometry,
+    2,
+    separate ? std::span{acc::separate_gpus}.first(2) : std::span<std::uint8_t const>{});
+  auto batch = fixture.make_batch(1, 0, 100);
+  std::shared_ptr<cucascade::data_batch> root_batch;
+  if (both_sides) {
+    root_batch = fixture.make_batch(0, 1000, 100);
+    acc::add_to_builder(builder, fixture, root_batch);
+  }
   acc::add_to_builder(builder, fixture, batch);
   auto const expected = acc::partial_union(builder, 2, 2);
   auto const before   = fixture.allocated_bytes();
   auto const stream   = fixture.publication_stream(0);
   auto& allocator     = fixture.allocator(0);
-  acc::builder_access::workspace_observation workspace;
   {
     acc::task_reservation task{fixture.gpu(0), mib, stream};
     rmm::device_buffer live{mib - 256, stream, fixture.gpu(0).get_default_allocator()};
     auto const tracked  = allocator.get_allocated_bytes(stream);
     auto const reserved = allocator.get_total_reserved_bytes();
-    auto filters        = acc::builder_access::finish(builder,
-                                               rmm::cuda_device_id{0},
-                                               stream,
-                                               fixture.gpu(0).get_default_allocator(),
-                                               true,
-                                               &workspace);
+    auto filters =
+      builder.finish(rmm::cuda_device_id{0}, stream, fixture.gpu(0).get_default_allocator());
     REQUIRE(filters);
-    REQUIRE(workspace.device_scratch_bytes ==
-            op::detail::tracked_replica_allocation_bytes(geometry.chunk_bytes));
-    REQUIRE(allocator.get_peak_allocated_bytes(stream) == tracked + workspace.device_scratch_bytes);
+    REQUIRE(filters->crossed_host == separate);
+    REQUIRE_FALSE(filters->degraded);
+    // In one island with two contributors the root merges its owned chunk through its scratch;
+    // with one contributor (in one island or across separate GPUs) it copies directly without
+    // scratch.
+    auto const scratch =
+      both_sides
+        ? op::detail::tracked_replica_allocation_bytes(acc::root_merge_scratch_bytes(geometry))
+        : 0;
+    REQUIRE(allocator.get_peak_allocated_bytes(stream) == tracked + scratch);
     REQUIRE(allocator.get_allocated_bytes(stream) == tracked);
     REQUIRE(allocator.get_total_reserved_bytes() == reserved);
     REQUIRE(fixture.allocated_bytes()[0] == before[0] + mib);
-    auto* host = fixture.spaces[0]
-                   .get_host_staging_space()
-                   .get_memory_resource_of<cucascade::memory::Tier::HOST>();
-    REQUIRE(geometry.chunk_bytes < host->get_block_size());
-    REQUIRE(workspace.host_staging_bytes == host->get_block_size());
     acc::require_exact_union(filters->filters, expected, 2);
   }
   REQUIRE(fixture.allocated_bytes() == before);

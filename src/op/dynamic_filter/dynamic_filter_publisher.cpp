@@ -455,10 +455,8 @@ struct dynamic_filter_publication_session::state {
         skip_locked(&dynamic_filter_stats_snapshot::accumulations_skipped_admission);
         return;
       }
-      auto const filters = published_filters->filters;
-      bool const host_staged =
-        published_filters->transport ==
-        detail::accumulated_bloom_builder::publication_transport::HOST_STAGED;
+      auto const filters      = published_filters->filters;
+      bool const crossed_host = published_filters->crossed_host;
       {
         std::scoped_lock lock(mutex);
         outcome.membership_filters_built = filters.size();
@@ -488,9 +486,9 @@ struct dynamic_filter_publication_session::state {
       });
       sirius::log::log_noexcept([&] {
         SIRIUS_LOG_INFO(
-          "[dynamic_filter_publication_session] accumulated Bloom published through {}: {} "
-          "filter(s) pushed to {} target(s), {:.1f} ms after the final contribution.",
-          host_staged ? "HOST staging" : "peer copies",
+          "[dynamic_filter_publication_session] accumulated Bloom published ({}): {} filter(s) "
+          "pushed to {} target(s), {:.1f} ms after the final contribution.",
+          crossed_host ? "through pinned HOST memory" : "without pinned HOST memory",
           counts.pushed,
           counts.active_targets,
           latency ? std::chrono::duration<double, std::milli>(*latency).count() : 0.0);
@@ -500,7 +498,8 @@ struct dynamic_filter_publication_session::state {
       outcome.filters_pushed                        = counts.pushed;
       outcome.bindings_skipped_incompatible_probe   = counts.incompatible_probes;
       outcome.accumulation_publications_finished    = published ? 1 : 0;
-      outcome.accumulation_publications_host_staged = published && host_staged ? 1 : 0;
+      outcome.accumulation_publications_host_staged = published && crossed_host ? 1 : 0;
+      outcome.accumulation_publications_degraded = published && published_filters->degraded ? 1 : 0;
       if (latency) {
         outcome.accumulation_publication_latency_ns = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(*latency).count());
