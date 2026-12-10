@@ -52,8 +52,20 @@ struct prepared {
   exec::fragment_spec spec;
 };
 
-/// Lowers @p plans, the plans of one execution that this process runs, to one fragment. Each
-/// plan comes after the plans that send on an edge it reads.
+/// @p plans, the plans of one execution that one process runs, with each plan after the plans
+/// that send on an edge it reads. The order is read from the plans' own ports.
+///
+/// Plans that no shared edge orders keep the order of @p plans, which is the order the host
+/// hands them over in. That order decides which sink runs under which exchange source where the
+/// plans are chains that only another process joins (see prepare()): a host hands a chain over
+/// before the chain that reads what other processes make of its rows.
+///
+/// @throws sirius::invalid_input_exception on plans that feed one another in a circle.
+[[nodiscard]] std::vector<const sirius_plan*> in_dependency_order(
+  std::span<const sirius_plan* const> plans);
+
+/// Lowers @p plans, the plans of one execution that this process runs, to one fragment.
+/// @p plans can be in any order: they are lowered in in_dependency_order().
 ///
 /// The root of a plan is an exchange sink, an output, or any other node, whose rows are then the
 /// result as an output's are. At most one plan has a result. Where a plan reads an edge that

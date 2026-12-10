@@ -340,13 +340,16 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
   `plans` sends on, the sender's `EXCHANGE_SINK` becomes the child of the reader's
   `EXCHANGE_SOURCE`, as `distribute_plan()` places a worker's own sink. The process then runs its
   part of the execution as one plan in one execution window: one admission, and no plan waits
-  for a later one to be started. The plans are given with each plan after the plans that send
-  on an edge it reads.
+  for a later one to be started. The plans are given in any order:
+  `plan::in_dependency_order()` puts each after the plans that send on an edge it reads.
   The plans can be two or more chains that no edge joins in this process, where a plan between
   them runs in other processes only. They are still one fragment: the last sink of an earlier
   chain goes under an exchange source of a later chain that no plan of this process sends to.
   That source gets no row from it and keeps its pipeline open until the sink has finished, as
-  the source of a worker that a gather does not target does.
+  the source of a worker that a gather does not target does. No edge of this process orders
+  such chains, so they keep the order the host hands them over in, and that order decides which
+  sink runs under which source: a host hands a chain over before the chain that reads what other
+  processes make of its rows.
 - **`unsupported` is a value.** A valid plan that the engine cannot run is returned as the name
   of its first such node and a reason a host can show, never thrown: a filter or a project
   node with a cast of a Float64 to an Int64, a scan of an S3 object, a
@@ -408,7 +411,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Spec errors of exchange edges |
 | `test/cpp/plan/test_plan_values.cpp` | `[plan][lower_plan]` | The rows of lowered plans against values worked out by hand. Under each expression strategy: an AND and an OR of three operands in a projection and in a filter; a `CASE` of two branches; each cast, alone and as an operand, with the halves that round to the even integer, and the refusal of a Float64 to Int64 cast wherever an expression holds it; Float64 comparisons with NaN, the infinities and -0.0 as literals and as column values |
-| `test/cpp/plan/test_prepare.cpp` | `[plan][lower_plan]` | The exchange edges a plan's ports lower to and the execution's number; what `prepare()` throws and what it returns as `unsupported`; hash ports on Date32, Float64 and String keys build; a scan of one file reads it whole; a prepared plan sends through a hash port to the prepared plans that read its two partitions on other ranks; a prepared plan joins two edges from other ranks; a failed plan aborts its execution, and an ended execution is not read again; the plans of one process run as one fragment, also as chains that another rank joins; the operators of each join type and of a nested-loop join |
+| `test/cpp/plan/test_prepare.cpp` | `[plan][lower_plan]` | The exchange edges a plan's ports lower to and the execution's number; what `prepare()` throws and what it returns as `unsupported`; hash ports on Date32, Float64 and String keys build; a scan of one file reads it whole; a prepared plan sends through a hash port to the prepared plans that read its two partitions on other ranks; a prepared plan joins two edges from other ranks; a failed plan aborts its execution, and an ended execution is not read again; the order `in_dependency_order()` gives plans, with those that no edge orders left as given, and a circle refused; the plans of one process run as one fragment and return the same rows in whatever order they are given, also as chains that another rank joins, where the hand-over order decides; the operators of each join type and of a nested-loop join |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 

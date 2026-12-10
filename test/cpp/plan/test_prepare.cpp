@@ -122,6 +122,29 @@ sirius::Port hash_port(std::uint32_t edge, std::uint32_t partitions, std::uint32
     edge, sirius::PartitionScheme::hash, sirius::HashFunction::murmur3, {0}, partitions, senders};
 }
 
+/// An exchange source of the single partition of edge @p edge that receives the counts.
+sirius::PlanNode counts_from(std::uint32_t edge)
+{
+  sirius::Field fields[] = {{"l_returnflag", sirius::DataType::string, true},
+                            {"cnt", sirius::DataType::int64, false}};
+  return sirius::PlanNode::exchange_source(schema_of(fields), sirius::Port{edge}, 0).value();
+}
+
+/// The plans of one process that count the rows of lineitem by `l_returnflag`: the leaf sends
+/// the flags of its splits on edge 3, the next counts them and sends the counts on edge 5, and
+/// the root returns what arrives on edge 5.
+struct count_plans {
+  sirius::Plan leaf;
+  sirius::Plan counting =
+    plan_of(counted(flags_from(hash_port(3, 1))).exchange_sink(sirius::Port{5}).value());
+  sirius::Plan root = plan_of(counts_from(5).output("result").value());
+
+  explicit count_plans(std::vector<sirius::ScanSplit> splits)
+    : leaf(plan_of(flags(std::move(splits)).exchange_sink(hash_port(3, 1)).value()))
+  {
+  }
+};
+
 /// Key to count, as a `(VARCHAR, BIGINT)` result holds them. A key in two rows fails the test.
 std::map<std::string, std::int64_t> counts(duckdb::QueryResult& result)
 {
@@ -690,56 +713,93 @@ TEST_CASE("a prepared plan that fails aborts its execution, which ends when its 
   });
 }
 
-TEST_CASE("the plans of one process run as one fragment", "[plan][lower_plan]")
+TEST_CASE("plans are put in the order of the edges they send on and read", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using sirius::plan::in_dependency_order;
+  using order = std::vector<const sirius_plan*>;
+  count_plans const plans({{"/data/a.parquet", 0, 100}});
+  auto const leaf     = plans.leaf.c_plan();
+  auto const counting = plans.counting.c_plan();
+  auto const root     = plans.root.c_plan();
+
+  // A plan is after the plan that sends on an edge it reads.
+  CHECK(in_dependency_order(order{root, counting, leaf}) == order{leaf, counting, root});
+  CHECK(in_dependency_order(order{counting, root, leaf}) == order{leaf, counting, root});
+  CHECK(in_dependency_order(order{leaf, counting, root}) == order{leaf, counting, root});
+
+  // Plans that no shared edge orders stay as they were given: another process counts, so
+  // nothing here joins the leaves and the root.
+  auto const again = plan_of(flags({{"/data/b.parquet", 0, 100}}).exchange_sink(Port{4}).value());
+  auto const other = again.c_plan();
+  CHECK(in_dependency_order(order{other, leaf, root}) == order{other, leaf, root});
+  CHECK(in_dependency_order(order{root, leaf, other}) == order{root, leaf, other});
+  // A plan that an edge orders moves, and the others keep their places around it.
+  CHECK(in_dependency_order(order{counting, other, leaf}) == order{other, leaf, counting});
+
+  // Two plans that each read what the other sends.
+  auto const there  = plan_of(flags_from(Port{1}).exchange_sink(Port{2}).value());
+  auto const back   = plan_of(flags_from(Port{2}).exchange_sink(Port{1}).value());
+  auto const circle = order{there.c_plan(), back.c_plan(), root};
+  CHECK_THROWS_AS(in_dependency_order(circle), sirius::invalid_input_exception);
+  CHECK_THROWS_WITH(in_dependency_order(circle), ContainsSubstring("in a circle"));
+  // One plan that reads the edge it sends on.
+  auto const self = plan_of(flags_from(Port{1}).exchange_sink(Port{1}).value());
+  CHECK_THROWS_WITH(in_dependency_order(order{root, self.c_plan()}),
+                    ContainsSubstring("in a circle"));
+}
+
+TEST_CASE("the plans of one process run as one fragment in whatever order they are given",
+          "[plan][lower_plan]")
 {
   using namespace sirius;
   engine one;
   auto const path  = data_path("lineitem");
   auto const whole = counts(*one.answer("SELECT l_returnflag, count(*) FROM read_parquet('" + path +
                                         "') GROUP BY l_returnflag"));
-  auto const leaf =
-    plan_of(flags({{path, 0, static_cast<std::uint64_t>(std::filesystem::file_size(path))}})
-              .exchange_sink(hash_port(3, 1))
-              .value());
-  auto const counting =
-    plan_of(counted(flags_from(hash_port(3, 1))).exchange_sink(Port{5}).value());
-  Field counted_fields[] = {{"l_returnflag", DataType::string, true},
-                            {"cnt", DataType::int64, false}};
-  auto const counts_from = [&](std::uint32_t edge) {
-    return PlanNode::exchange_source(schema_of(counted_fields), Port{edge}, 0).value();
-  };
-  auto const root = plan_of(counts_from(5).output("result").value());
+  count_plans const plans(
+    {{path, 0, static_cast<std::uint64_t>(std::filesystem::file_size(path))}});
+  auto const leaf     = plans.leaf.c_plan();
+  auto const counting = plans.counting.c_plan();
+  auto const root     = plans.root.c_plan();
 
   // Each plan's sink is under the source of the plan that reads its edge, all on rank 0.
   loopback_workers alone(1, one.gpu());
-  one.in_transaction([&] {
-    const sirius_plan* plans[] = {leaf.c_plan(), counting.c_plan(), root.c_plan()};
-    auto spec        = spec_of(plans, bindings_of(alone, 0, "fused", {{3, {0}}, {5, {0}}}));
-    auto const query = spec.edges->query;
-    spec.operators   = [operators = std::move(spec.operators)](duckdb::ClientContext& context) {
-      auto body = operators(context);
-      REQUIRE(body->type == T::EXCHANGE_SOURCE);
-      REQUIRE(body->children.size() == 1);
-      CHECK(body->children[0]->type == T::EXCHANGE_SINK);
-      return body;
-    };
-    streaming_fragment fragment(*one.con.context, std::move(spec));
-    fragment.build();
-    run_within_a_minute(fragment, *alone.all[0].service, query);
-    auto result = fragment.take_result();
-    REQUIRE_FALSE(result->HasError());
-    CHECK(counts(*result) == whole);
-    exchange::end_query(*alone.all[0].service, query);
-  });
+  auto const run = [&](std::vector<const sirius_plan*> given, const std::string& id) {
+    std::map<std::string, std::int64_t> rows;
+    one.in_transaction([&] {
+      auto spec        = spec_of(given, bindings_of(alone, 0, id, {{3, {0}}, {5, {0}}}));
+      auto const query = spec.edges->query;
+      spec.operators   = [operators = std::move(spec.operators)](duckdb::ClientContext& context) {
+        auto body = operators(context);
+        REQUIRE(body->type == T::EXCHANGE_SOURCE);
+        REQUIRE(body->children.size() == 1);
+        CHECK(body->children[0]->type == T::EXCHANGE_SINK);
+        return body;
+      };
+      streaming_fragment fragment(*one.con.context, std::move(spec));
+      fragment.build();
+      run_within_a_minute(fragment, *alone.all[0].service, query);
+      auto result = fragment.take_result();
+      REQUIRE_FALSE(result->HasError());
+      rows = counts(*result);
+      exchange::end_query(*alone.all[0].service, query);
+    });
+    return rows;
+  };
+  CHECK(run({leaf, counting, root}, "given") == whole);
+  CHECK(run({root, counting, leaf}, "reversed") == whole);
+  CHECK(run({counting, root, leaf}, "shuffled") == whole);
 
   // Three plans of this rank that plans of another rank join: one between the leaf and the
   // relay, one between the relay and the result. Each goes under the source of the next.
   auto const relay  = plan_of(counts_from(5).exchange_sink(Port{6}).value());
   auto const sorted = plan_of(counts_from(7).output("result").value());
   loopback_workers pair(2, one.gpu());
+  auto const bindings = bindings_of(pair, 0, "chains", {{3, {1}}, {6, {1}}});
   one.in_transaction([&] {
-    const sirius_plan* plans[] = {leaf.c_plan(), relay.c_plan(), sorted.c_plan()};
-    auto spec      = spec_of(plans, bindings_of(pair, 0, "chains", {{3, {1}}, {6, {1}}}));
+    const sirius_plan* handed_over[] = {leaf, relay.c_plan(), sorted.c_plan()};
+    auto spec                        = spec_of(handed_over, bindings);
     spec.operators = [operators = std::move(spec.operators)](duckdb::ClientContext& context) {
       auto body = operators(context);
       // The result's source over the relay's sink, whose source is over the leaf's sink.
@@ -757,6 +817,12 @@ TEST_CASE("the plans of one process run as one fragment", "[plan][lower_plan]")
     streaming_fragment fragment(*one.con.context, std::move(spec));
     CHECK_NOTHROW(fragment.build());
   });
+  // No edge of this rank orders the three, so the order they are handed over in decides: given
+  // the relay first, the leaf takes the result's source and the relay has none to run under.
+  const sirius_plan* relay_first[] = {relay.c_plan(), leaf, sorted.c_plan()};
+  auto const refused               = refusal_of(relay_first, bindings);
+  CHECK(refused.node == "ExchangeSink");
+  CHECK_THAT(refused.reason, ContainsSubstring("edge 6 is read by no plan of this process"));
 }
 
 TEST_CASE("a lowered left outer join is a LEFT join whose left input probes", "[plan][lower_plan]")
