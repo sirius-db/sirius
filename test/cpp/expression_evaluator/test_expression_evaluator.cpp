@@ -67,6 +67,7 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <future>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -4034,8 +4035,8 @@ TEST_CASE("AST_JIT keeps non-null inputs non-null on batches spanning several gr
           "[expression_evaluator][ast_jit]")
 {
   auto& space = *get_default_gpu_space();
-  // Row counts that are not a multiple of 32 and exceed the resident grid make one warp diverge
-  // across grid-stride iterations in cuDF < 26.12's null-aware JIT kernel.
+  // Row counts that are not a multiple of 32 and exceed the resident grid exercise the warp
+  // divergence across grid-stride iterations fixed by rapidsai/cudf#23981.
   auto const rows = GENERATE(100, 4'000'000, 1'000'003, 2'000'029, 4'000'003);
   std::vector<int32_t> left(rows), right(rows);
   for (int i = 0; i < rows; ++i) {
@@ -4355,8 +4356,8 @@ TEST_CASE("list_transform only evaluates elements in the input slice",
   CHECK(copy_column_to_host<int32_t>(lists.parent().child(1)) == expected);
 }
 
-// TPC-DS q8 filters on a 400-entry string IN list. Lowered to a comparison chain, every entry is a
-// separate input of the cuDF JIT kernel, which NVRTC fails to compile.
+// TPC-DS q8 filters on a 400-entry string IN list. Lowered to a comparison chain, every entry would
+// be a separate input of the cuDF JIT kernel.
 TEMPLATE_TEST_CASE("Long constant IN lists preserve membership semantics under every strategy",
                    "[expression_evaluator][in_list][constant_in][null_logic][large_in_list]",
                    int32_t,
@@ -4435,7 +4436,7 @@ TEMPLATE_TEST_CASE("Long constant IN lists preserve membership semantics under e
 }
 
 // Short IN lists stay fused into the enclosing AST, so an OR of many of them, or one long list
-// with a nonconstant entry, lowers to more inputs than NVRTC compiles into one JIT kernel.
+// with a nonconstant entry, lowers to more inputs than one JIT kernel should take.
 TEST_CASE("AST_JIT splits expressions with too many operators for one kernel",
           "[expression_evaluator][in_list][large_in_list]")
 {
@@ -4500,37 +4501,17 @@ TEST_CASE("AST_JIT splits expressions with too many operators for one kernel",
   }
 }
 
-// cuDF's JIT cache keeps a kernel whose compilation failed and reports the failure to every later
-// caller as std::future_error. The kernel's shape is unique to this test because the failure stays
-// in the process-wide cache.
 TEST_CASE("A cached JIT compilation failure is reported as an internal exception",
-          "[expression_evaluator][ast_jit][large_in_list]")
+          "[expression_evaluator][ast_jit]")
 {
-  auto& space = *get_default_gpu_space();
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto input  = make_nullable_rep_column<int64_t>(
-    space, cudf::data_type{cudf::type_id::INT64}, {std::optional<int64_t>{2}, std::nullopt}, 0);
-
-  // x = 2 OR x = 7 OR ... over 777 literals, far more kernel inputs than NVRTC compiles.
-  std::vector<std::unique_ptr<cudf::numeric_scalar<int64_t>>> literals;
-  cudf::ast::tree tree;
-  auto const& column                 = tree.emplace<cudf::ast::column_reference>(0);
-  cudf::ast::expression const* chain = nullptr;
-  for (int64_t i = 0; i < 777; ++i) {
-    literals.push_back(
-      std::make_unique<cudf::numeric_scalar<int64_t>>(5 * i + 2, true, stream, mr));
-    auto const& literal = tree.emplace<cudf::ast::literal>(*literals.back());
-    auto const& equal =
-      tree.emplace<cudf::ast::operation>(cudf::ast::ast_operator::EQUAL, column, literal);
-    chain = chain ? &tree.emplace<cudf::ast::operation>(
-                      cudf::ast::ast_operator::NULL_LOGICAL_OR, *chain, equal)
-                  : &equal;
-  }
-  cudf::table_view const table{{input->view()}};
-  REQUIRE_THROWS(sirius::cudf_compat::compute_column_jit(table, *chain, stream, mr));
-  REQUIRE_THROWS_AS(sirius::cudf_compat::compute_column_jit(table, *chain, stream, mr),
-                    sirius::internal_exception);
+  using sirius::cudf_compat::name_cached_jit_failure;
+  CHECK(name_cached_jit_failure([] { return 7; }) == 7);
+  CHECK_THROWS_AS(name_cached_jit_failure(
+                    []() -> int { throw std::future_error(std::future_errc::broken_promise); }),
+                  sirius::internal_exception);
+  CHECK_THROWS_AS(
+    name_cached_jit_failure([]() -> int { throw std::future_error(std::future_errc::no_state); }),
+    std::future_error);
 }
 
 TEST_CASE("a constant of an unsupported scalar type names the type",
