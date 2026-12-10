@@ -290,9 +290,8 @@ implemented and deployed, authors and reviewers are responsible for checking thi
 
 ### Skipping CI
 
-Sometimes PRs are documentation changes and do not require CI. If you would like to skip
-CI for a PR, please add `[skip ci]` to your PR title in order to skip the check and test
-workflows.
+Sometimes PRs are documentation changes and do not require CI. If you would like to skip CI
+for a PR, please add `[skip ci]` to your PR title in order to skip the check and test workflows.
 
 ### Reviewer assignment
 
