@@ -267,7 +267,7 @@ this worker.
 
 ## Prepared plans
 
-**Files:** `src/plan/prepare.{hpp,cpp}`
+**Files:** `src/plan/prepare.{hpp,cpp}`, `src/plan/waiting_scan.{hpp,cpp}`
 
 A plan of the public plan API (`sirius_plan_from_root()`, `sirius::Plan::from_root()`) is what
 one execution runs. Its exchange sinks and sources are its ports: each states the contract of one
@@ -296,6 +296,8 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
 | Output, or any other root | A result fragment |
 | Split scan | `GPU_SCAN` of the splits' files, the schema's columns by name, and each file's byte ranges |
 | Scan of one local Parquet file | `GPU_SCAN` of the whole file, the schema's columns by name |
+| Runtime filter source over a split scan | The scan under a `DYNAMIC_FILTER` endpoint that shares its filter channel. The node itself is no operator |
+| Runtime filter sink on the right input of a hash join | The join's `dynamic_filter_publish_plan`. The node itself is no operator: the join builds from what is under it |
 | `PARTIAL` aggregate | `HASH_GROUP_BY`, whose output is the states; without keys, `UNGROUPED_AGGREGATE` |
 | `FINAL` aggregate | `PARTITION` on the keys under `MERGE_GROUP_BY` of the states; without keys, `MERGE_AGGREGATE` |
 | `SINGLE` aggregate | `HASH_GROUP_BY` under `PARTITION` on the keys under `MERGE_GROUP_BY`, as the planner wraps a `GROUP BY`; without keys, `UNGROUPED_AGGREGATE` under `MERGE_AGGREGATE` |
@@ -346,6 +348,34 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
   swapped: no optimizer picks a build side or a join order. The engine builds from the right
   input, so a join whose build side is `AUTO` or `LEFT` is `unsupported`. The join is made by
   `planner::make_hash_join()`, so it takes the planner's settings from the operator parameters.
+- **A runtime filter is a dynamic filter the host placed.** A filter id names one filter of
+  the plans given to `prepare()`: one sink gives it its values and its sources apply it. A sink
+  is directly on the right input of a hash join that returns no left row without a match
+  (inner, left semi, right, right semi and right anti: the engine's
+  `probe_filter_join_type_admissible()`), on one of the join's right keys; several sinks there
+  are several filters, and a scan takes one filter of a join key. A source is directly over a split scan,
+  or over other sources over one. The lowering wires them with the planner's machinery and none
+  of its decisions: the scan gets one `sirius_dynamic_filter_set` channel, a consumer on it and
+  a `DYNAMIC_FILTER` endpoint above it, as `assemble_gpu_scan_leaf()` builds a filtered scan,
+  and the join gets a `dynamic_filter_publish_plan` with one admitted key per key position a
+  filter is built from and one scan-route target per channel, bound to the scan's column. The
+  key's domain is left unknown, so no coverage gate drops a filter the host planned. The join
+  publishes when its right input arrives whole (one partition, or a broadcast), also from an
+  `EXCHANGE_SOURCE`; otherwise it counts `publications_skipped_build_not_whole` and the scan
+  passes every row. For its sources that state `SIRIUS_FILTER_WAIT_BUILD` the scan is a
+  `plan::waiting_scan`, a `GPU_SCAN` that makes no task before the right input of every join
+  that builds one of those filters is finalized. A listener on that input closes the join's
+  publication and asks the task creator for the scan again. A scan whose sources all state
+  `SIRIUS_FILTER_WAIT_NEVER` gets the endpoint and no wait: it starts at once, as an engine
+  scan does, and a late filter misses the rows decoded before it.
+- **A filter can cross the plans of one fragment.** The sink and a source of one id can be in
+  two plans of the `prepare()` call. The source's plan then sends on an edge that the join
+  reads under its left input, so the scan's `EXCHANGE_SINK` is under that `EXCHANGE_SOURCE` and
+  the scan is under the join's left input in the fused plan, where the join finds it. A source
+  anywhere else is `unsupported`: a scan that waits for the filter under the join's right
+  input would wait for its own rows, and one whose rows reach the join through another process
+  only could do the same. The key types of the two ends are equal, and one that the engine's
+  membership filters take (Int64, Int32, Date32 and String, `op::membership_key_supported()`).
 - **Expressions are the engine's own tree.** A plan expression becomes a `sirius::ast::node`
   (reference, constant, comparison, conjunction, arithmetic call, `CASE`, `like` call,
   `IS NOT NULL`, `IS NULL`, `NOT`, `year` call, `cast`, `substring` call) with the type the plan
@@ -385,7 +415,8 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
 - **`unsupported` is a value.** A valid plan that the engine cannot run is returned as the name
   of its first such node and a reason a host can show, never thrown: a filter or a project
   node with a cast of a Float64 to an Int64, a scan of an S3 object, a
-  runtime filter node, a join whose build side is `AUTO` or
+  runtime filter that the two bullets above do not allow or whose other end is not in the
+  fragment, a join whose build side is `AUTO` or
   `LEFT`, an edge id of 2^20 or more (a stream id numbers the edges of an execution below that),
   a sink whose bindings send two partitions to one rank, two exchange sources of one edge in the
   process, a source with more senders than the exchange has ranks, and chains without an
@@ -393,7 +424,8 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
 - **Invalid input is the caller's.** `prepare()` throws `sirius::invalid_input_exception` on no
   plan, an empty `execution_id` where a plan has a port, a sink edge without ranks, with a rank
   count other than its partition count or with a rank outside the exchange's world, two plans
-  with a result, two plans that send on one edge, and plans that feed one another in a circle.
+  with a result, two plans that send on one edge, two sinks of one runtime filter, and plans
+  that feed one another in a circle.
 - **Nothing the plans cause throws in `build()`.** Every check of the plans is in `prepare()`.
   The operator source throws only for what the connection lacks, such as its Sirius state.
 
@@ -443,8 +475,8 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Spec errors of exchange edges |
 | `test/cpp/plan/test_plan_values.cpp` | `[plan][lower_plan]` | The rows of lowered plans against values worked out by hand. Under each expression strategy: an AND and an OR of three operands in a projection and in a filter; a `CASE` of two branches; each cast, alone and as an operand, with the halves that round to the even integer, and the refusal of a Float64 to Int64 cast wherever an expression holds it; Float64 comparisons with NaN, the infinities and -0.0 as literals and as column values. Each measure the builder accepts over each input type, by key and without keys, a sum of Int32 values past Int32 included; under each expression strategy, a sum of Int64 values that does not fit in Int64 fails its plan, and one that fits after passing it is right; an aggregate over an input of no rows gives one row of zero counts and NULLs without keys and no row with keys; each of those measures as a partial aggregate on two ranks and a final one on a third, where the state of an integer average is an Int64 sum and a count and a partial sum of Int32 values is past Int32, and a sum that passes Int64 on the way in a partial aggregate |
-| `test/cpp/plan/test_prepare.cpp` | `[plan][lower_plan]` | The exchange edges a plan's ports lower to and the execution's number; what `prepare()` throws and what it returns as `unsupported`; hash ports on Date32, Float64 and String keys build; a scan of one file reads it whole; a sum of an Int64 sum returns an Int64, with keys and without; the states of a count of rows, a `min`, a `max`, a count of a column and an Int64 sum cross a port from two partial aggregates to a final one, and the sender is `HASH_GROUP_BY` over `GPU_SCAN`; a final aggregate reduces a batch that holds a group more than once, with keys, without keys and with no measure; a prepared plan sends through a hash port to the prepared plans that read its two partitions on other ranks; a prepared plan joins two edges from other ranks; a failed plan aborts its execution, and an ended execution is not read again; the order `in_dependency_order()` gives plans, with those that no edge orders left as given, and a circle refused; the plans of one process run as one fragment and return the same rows in whatever order they are given, also as chains that another rank joins, where the hand-over order decides; the operators of each join type and of a nested-loop join |
-| `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H queries 6, 1 and 12 stated with the plan API: one plan on one rank, and plans on 4 ranks (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; query 12 with the lineitem rows broadcast to 4 joins that each scan orders); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and the operators of a scan plan and of a final plan of each query are those its plan names |
+| `test/cpp/plan/test_prepare.cpp` | `[plan][lower_plan]` | The exchange edges a plan's ports lower to and the execution's number; what `prepare()` throws and what it returns as `unsupported`; hash ports on Date32, Float64 and String keys build; a scan of one file reads it whole; a sum of an Int64 sum returns an Int64, with keys and without; the states of a count of rows, a `min`, a `max`, a count of a column and an Int64 sum cross a port from two partial aggregates to a final one, and the sender is `HASH_GROUP_BY` over `GPU_SCAN`; a final aggregate reduces a batch that holds a group more than once, with keys, without keys and with no measure; a prepared plan sends through a hash port to the prepared plans that read its two partitions on other ranks; a prepared plan joins two edges from other ranks; a failed plan aborts its execution, and an ended execution is not read again; the order `in_dependency_order()` gives plans, with those that no edge orders left as given, and a circle refused; the plans of one process run as one fragment and return the same rows in whatever order they are given, also as chains that another rank joins, where the hand-over order decides; the operators of each join type and of a nested-loop join; a source over a split scan lowers under a `DYNAMIC_FILTER` and the join over its sink publishes, with a scan that waits for the join's right input and one that does not, and two filters on one scan; a right semi join returns DuckDB's rows and pushes its filter to the scan of its left input; the runtime filters `prepare()` refuses; a filter whose sink and source are in two plans of one fragment, each plan alone refused, and a sender that runs under the source of another edge refused |
+| `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H queries 6, 1 and 12 stated with the plan API: one plan on one rank, and plans on 4 ranks (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; query 12 with the lineitem rows broadcast to 4 joins that each scan orders); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and the operators of a scan plan and of a final plan of each query are those its plan names; a runtime filter of the keys of a few parts, built by a join and applied by the scan of lineitem under it, on 4 ranks whose joins build from a broadcast edge and whose scans do not wait for the filter, and on one rank where the scan is in another plan of the fragment and waits for it |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
