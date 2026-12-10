@@ -66,7 +66,11 @@ class cross_worker_sort_boundaries {
     //! Whether make() may cut inside the rows equal to a boundary: it then returns
     //! sort_boundaries::equal_key_fractions.
     bool split_equal_keys = false;
+    //! The bytes and rows this process's input is estimated at. A planner estimate counts every
+    //! process's rows and is given apart, so the processes count it once. Used only with
+    //! split_equal_keys: the planner distributes no other sort.
     exchange::input_estimate input{};
+    //! The bytes this process wants in one of its ranges, 0 for no limit.
     std::size_t target_range_bytes = 0;
   };
 

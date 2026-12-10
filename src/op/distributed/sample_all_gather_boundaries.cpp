@@ -182,6 +182,14 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
   auto num_parts          = request.num_parts;
   // The planner's cardinality is cluster-wide. Scale it before using it to
   // decide how many sample keys this sender contributes.
+  //
+  // Only a sort that splits equal keys is corrected, here and in boundaries_from(), because the
+  // planner gives this hook no other sort. wrap_order_by() plans every ORDER BY with
+  // split_equal_keys::yes. The one sort planned with split_equal_keys::no is the input of a
+  // framed window (build_window_sort_exchange()). distribute_plan() refuses its WINDOW parent
+  // before it reaches the sort below, and would refuse the sort as well: its ranges are cut on
+  // the partition keys, a prefix of its sort keys. A distributed window needs both corrections
+  // for its sort before distribute_plan() places it.
   if (request.split_equal_keys && request.input.planner.rows > 0) {
     auto const world = _service->world_size();
     num_parts        = choose_sort_range_count(
