@@ -146,6 +146,7 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
   {
     key_columns.push_back(request.sample_keys.num_columns());
     num_parts.push_back(request.num_parts);
+    input = request.input;
   }
   [[nodiscard]] bool ready() const override { return !key_columns.empty() && others_shared; }
   void on_ready(std::function<void()> wake_up) override { wake = std::move(wake_up); }
@@ -162,6 +163,7 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
 
   std::vector<cudf::size_type> key_columns;
   std::vector<std::size_t> num_parts;
+  sirius::exchange::input_estimate input{};
   //! Whether the other processes' samples are in.
   bool others_shared = true;
   //! What the sharing failed with, if it did.
@@ -987,6 +989,37 @@ TEST_CASE("sirius_physical_sort_sample scales planner bytes by sampled rows",
   (void)sample_op.execute(*input, cudf::get_default_stream());
   CHECK(sample_op.get_num_partitions() == 3);
   CHECK(sample_op.get_range_sample_stats().est_source == "planner");
+}
+
+TEST_CASE("a distributed sort shares a planner-derived scan projection as a query-wide estimate",
+          "[physical_sort_sample]")
+{
+  struct projected_scan : test_physical_operator {
+    projected_scan() : test_physical_operator(SiriusPhysicalOperatorType::GPU_SCAN, {}, 0) {}
+    std::optional<std::size_t> total_source_output_bytes() const override { return 16'384; }
+  } scan;
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  const sirius::pipeline::pipeline_build_context ctx{nullptr};
+  auto source = std::make_shared<mock_gpu_pipeline>(ctx);
+  sirius::pipeline::sirius_pipeline_build_state build;
+  build.set_pipeline_source(*source, scan);
+  build.set_pipeline_sink(*source, sirius::optional_ptr<sirius_physical_operator>(&scan), 0);
+
+  cucascade::shared_data_repository repo;
+  auto sample = make_sort_sample(1, 1024, split_equal_keys::yes);
+  auto hook   = std::make_shared<recording_boundaries>();
+  sample.set_cross_worker_boundaries(hook);
+  attach_port(sample, repo, source);
+  add_int_batches(sample, repo, *space, 1, 256);
+  auto task = sample.get_next_task_input_data();
+  REQUIRE(task != nullptr);
+  prepare(*task, *space);
+  (void)sample.execute(*task, cudf::get_default_stream());
+
+  CHECK(sample.get_range_sample_stats().est_source == "projected");
+  CHECK(hook->input.local == sirius::exchange::input_size{1'024, 256});
+  CHECK(hook->input.planner == sirius::exchange::input_size{16'384, 4'096});
 }
 
 TEST_CASE("sirius_physical_sort_sample records key-row stride", "[physical_sort_sample]")

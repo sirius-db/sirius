@@ -543,9 +543,9 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
       return projected >= limit ? std::numeric_limits<std::size_t>::max()
                                 : static_cast<std::size_t>(projected);
     };
-    if (summary.projected_bytes) {
+    if (summary.projection) {
       sizing.est_source            = "projected";
-      sizing.estimated_total_bytes = std::max(*summary.projected_bytes, summary.bytes);
+      sizing.estimated_total_bytes = std::max(summary.projection->bytes, summary.bytes);
     } else if (summary.rows > 0 && estimated_cardinality > 0) {
       sizing.est_source = "planner";
       auto const scaled =
@@ -658,7 +658,8 @@ void sirius_physical_sort_sample::share_sample(sample_summary const& summary,
                            .target_range_bytes    = sizing.target_range_bytes};
   exchange::input_estimate input;
   exchange::input_size const estimate{sizing.estimated_total_bytes, sizing.estimated_total_rows};
-  if (sizing.est_source == "planner") {
+  if (sizing.est_source == "planner" ||
+      (summary.projection && summary.projection->planner_derived)) {
     input.local   = {summary.bytes, summary.rows};
     input.planner = estimate;
   } else {
@@ -792,9 +793,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
   summary.rows      = sample.input.rows;
   summary.bytes     = sample.input.bytes;
   if (!summary.upstream_finished && !port_ids.empty()) {
-    if (auto projected = pipeline::estimate_port_total_input_bytes(*this, port_ids[0])) {
-      summary.projected_bytes = projected->bytes;
-    }
+    summary.projection = pipeline::estimate_port_total_input_bytes(*this, port_ids[0]);
   }
   auto const sizing = size_ranges(summary, *space, stream);
   if (_cross_worker_boundaries) {

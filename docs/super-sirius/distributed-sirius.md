@@ -346,10 +346,11 @@ It is used three ways:
 
   For a sort that splits equal keys, each sender includes the bytes and rows its input
   represents in the sample stream's end marker. Each receiver sizes merge partitions for
-  its expected share of those totals using its own byte target. This includes receivers
-  whose scan was empty. A query-wide planner estimate supplies a floor on the total and
-  counts once across workers. A coarse sample can reuse a key for multiple cuts when the
-  expected rows or bytes would otherwise exceed the merge range targets.
+  its expected share of those totals using its own byte target, even when its scan was empty.
+  It also keeps at least the partition count chosen for its local input because disjoint key
+  ranges can send all of that input back to it. Query-wide planner estimates, including scan
+  projections derived from planner cardinality, count once across workers. A coarse sample can
+  reuse a key for multiple cuts when the expected rows or bytes exceed the merge range targets.
 
   The boundary work is two tasks, and neither takes a batch:
 

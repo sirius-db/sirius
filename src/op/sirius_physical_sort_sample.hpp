@@ -20,6 +20,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
+#include "pipeline/data_size_estimator.hpp"
 #include "sirius_config.hpp"
 
 #include <cudf/column/column.hpp>
@@ -343,7 +344,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     bool upstream_finished = false;
     bool complete_input    = false;
     //! Projected bytes of the whole input, while upstream is still running.
-    std::optional<std::size_t> projected_bytes;
+    std::optional<pipeline::data_size_estimate> projection;
   };
   //! Whether the boundary task may start on @p input: the input has ended, or a batch waits and
   //! key rows of sort_sample_bytes() of input were added. At 0 it waits for the end of the input.

@@ -158,7 +158,7 @@ std::size_t sample_all_gather_boundaries::make_peak_bytes() const
   std::size_t own       = _num_parts > 1 ? held.bytes : 0;
   if (_split_equal_keys) {
     auto const input = mean_sort_input(_gather->input_estimates());
-    auto const parts = received_sort_range_count(input, _target_range_bytes);
+    auto const parts = received_sort_range_count(input, _target_range_bytes, _num_parts);
     // Cuts can repeat a sample row. A fine singleton exchange cut can shorten this
     // worker's sample interval by less than one row. Bound how many evenly spaced
     // picks can lie in that row, including a worker whose whole interval is inside it.
@@ -379,7 +379,7 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
 
   // This worker's partition boundaries, from the part of the global sample inside its range.
   auto const parts_here =
-    _split_equal_keys ? received_sort_range_count(expected_input, _target_range_bytes)
+    _split_equal_keys ? received_sort_range_count(expected_input, _target_range_bytes, _num_parts)
                       : std::min<std::size_t>(_num_parts, std::max<cudf::size_type>(1, hi - lo));
   if (parts_here <= 1) { return {}; }
   if (!_split_equal_keys) {

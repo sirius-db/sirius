@@ -47,11 +47,14 @@ inline exchange::input_size mean_sort_input(std::span<exchange::input_estimate c
 
 // A sample row can stand for many incoming rows. Equal-key fractions can place
 // several boundaries inside it, up to one partition per expected input row.
-inline std::size_t received_sort_range_count(exchange::input_size input, std::size_t target_bytes)
+inline std::size_t received_sort_range_count(exchange::input_size input,
+                                             std::size_t target_bytes,
+                                             std::size_t local_parts)
 {
   constexpr auto max_parts = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
-  return choose_sort_range_count(
-    input.bytes, input.rows, target_bytes, std::min<std::size_t>(input.rows, max_parts));
+  auto const incoming = choose_sort_range_count(input.bytes, input.rows, target_bytes, input.rows);
+  // Disjoint key ranges can send all of a heavy worker's input back to it.
+  return std::min(max_parts, std::max(local_parts, incoming));
 }
 
 }  // namespace sirius::op
