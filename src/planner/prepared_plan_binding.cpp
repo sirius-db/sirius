@@ -69,6 +69,10 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
     return std::make_unique<prepared_node>(prepared_node{node, std::move(binding)});
   }
   if (const auto* aggregate = std::get_if<plan::aggregate>(&node.value)) {
+    if (aggregate->phase != SIRIUS_AGGREGATE_SINGLE)
+      throw not_implemented_exception(
+        "Public preparation supports only SINGLE aggregates; "
+        "PARTIAL and FINAL require fragment preparation");
     prepared_aggregate binding{bind_node(*aggregate->input), {}, {}, {}, {}, {}};
     const auto& in = *aggregate->input->schema;
     for (auto key : aggregate->keys)
