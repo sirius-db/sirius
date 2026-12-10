@@ -1,7 +1,7 @@
 name: Governance nomination
 description: Nominate yourself to become a Sirius Collaborator or Maintainer
 labels: ["governance", "nominate"]
-title: "nominate: USERNAME for ROLE"
+title: "nominate: @USERNAME for ROLE"
 body:
   - type: markdown
     attributes:
