@@ -121,6 +121,9 @@ class distributed_session {
   /// sends between a number and its statement: the connection's next statement holds the number.
   void end_statement(std::uint64_t connection, bool spent = true);
 
+  /// The number that the statement of @p connection holds now, or none.
+  [[nodiscard]] std::optional<std::uint64_t> held(std::uint64_t connection) const;
+
   /// Calls @p interrupt_connection with each connection that runs @p query now: one whose
   /// statement holds the number, and the one whose execution window runs the distributed query.
   /// Under the lock that statements and windows begin and end under, so the call, which must not

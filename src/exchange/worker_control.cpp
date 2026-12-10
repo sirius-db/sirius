@@ -227,19 +227,20 @@ unique_ptr<FunctionData> describe_bind(ClientContext& context,
   if (!sirius) { throw InvalidInputException("sirius_worker_describe: Sirius is not loaded"); }
   auto data = make_uniq<describe_data>();
   // The number is for the read that follows: a describe leaves it unspent, as a SET does, also
-  // when it fails and the workers plan the read themselves.
-  auto const leave_number = [&] {
+  // when it fails and the workers plan the read themselves. A describe that was cancelled spends
+  // it: no read follows, and a cancel that comes late must not reach the connection's next SET.
+  auto const leave_number = [&](bool spent) {
     if (auto* session = sirius->distributed()) {
-      session->end_statement(context.GetConnectionId(), /*spent=*/false);
+      session->end_statement(context.GetConnectionId(), spent);
     }
   };
   try {
     data->description = sirius->describe_distributed_plan(context, input.inputs[0].ToString());
   } catch (...) {
-    leave_number();
+    leave_number(/*spent=*/context.IsInterrupted());
     throw;
   }
-  leave_number();
+  leave_number(/*spent=*/context.IsInterrupted());
   types = {LogicalType::BLOB};
   names = {"description"};
   return std::move(data);

@@ -389,6 +389,24 @@ TEST_CASE("a worker plans a query from the description it was given for the quer
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
   }
 
+  SECTION("a statement that fails while it holds the number tells the other workers")
+  {
+    REQUIRE_FALSE(
+      con.Query("SET sirius_distributed_query_id = " + std::to_string(query))->HasError());
+    // A bind error on this worker only: its query is never numbered here. Before: worker 1
+    // waited for worker 0's rows until the gateway's statement timeout.
+    REQUIRE(con.Query("SELECT k FROM no_such_table")->HasError());
+    auto const started = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
+                                                   sirius::exchange::make_stream_id(query, 1),
+                                                   nullptr,
+                                                   gpu,
+                                                   ::cuda::stream_ref{cudaStream_t{}},
+                                                   std::chrono::seconds{60}),
+                      Catch::Matchers::ContainsSubstring("no_such_table"));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
+  }
+
   REQUIRE_FALSE(con.Query("RESET sirius_distributed_query_id")->HasError());
   ctx->set_exchange_service_for_testing(nullptr);
   services.clear();

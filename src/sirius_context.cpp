@@ -408,6 +408,20 @@ void SiriusContext::QueryEnd(ClientContext& context)
 
 void SiriusContext::QueryEnd(ClientContext& context, optional_ptr<ErrorData> error)
 {
+  // A statement that fails while it holds a gateway's number fails that query on every worker.
+  // It may have failed before its query was numbered here (a bind error on this worker only),
+  // and a peer that follows a plan description would wait for this worker's rows. Before the
+  // statement ends, while it holds the number; a no-op for a query that already ended.
+  if (error && error->HasError() && !is_internal_query_active(context)) {
+    try {
+      auto* session    = distributed();
+      auto const query = session ? session->held(context.GetConnectionId()) : std::nullopt;
+      if (auto const service = query ? session->service() : nullptr) {
+        service->abort(*query, error->RawMessage());
+      }
+    } catch (...) {  // best effort: the statement ends anyway
+    }
+  }
   QueryEnd(context);
 }
 

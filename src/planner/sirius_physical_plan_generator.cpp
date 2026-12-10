@@ -446,9 +446,11 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       // This worker's file list is not the one of the plan's description, or a file cannot be
       // sized. The other workers may already wait for this worker, in the all-gather of
       // descriptions or, with a description they were given, for its rows; and this worker
-      // never numbers the query, so nothing else would tell them.
+      // never numbers the query, so nothing else would tell them. Not while the plan is only
+      // described: no peer was sent the number, and the abort would fail the read that the
+      // gateway then runs under it.
       auto const sirius_ctx =
-        op_params.distributed_query_id != 0
+        op_params.distributed_query_id != 0 && !(scans && scans->describing)
           ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
           : nullptr;
       if (sirius_ctx) {
@@ -2643,6 +2645,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
     }
   } lists{context, op_params.distributed()};
   if (lists.state && given) { lists.state->given = &given->scans; }
+  if (lists.state) { lists.state->describing = describe_into != nullptr; }
   prepare_scan_statement(*plan, op_params, context);
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);

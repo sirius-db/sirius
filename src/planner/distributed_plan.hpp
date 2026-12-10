@@ -239,6 +239,9 @@ class plan_scans : public duckdb::ClientContextState {
   std::vector<plan_description::scan> made;
   /// How many scans of `given` this worker's scans took, in that order.
   std::size_t bound = 0;
+  /// The plan is only described (sirius_worker_describe): no worker runs its query yet, so a
+  /// scan that fails aborts none.
+  bool describing = false;
 
   /**
    * @brief The record the scan being lowered reads its shard from.

@@ -165,6 +165,33 @@ TEST_CASE("a statement holds its connection's number once, from its start to its
   CHECK_FALSE(cancel(query));
 }
 
+TEST_CASE("a describe leaves its number to the read after it, unless it was cancelled",
+          "[exchange][query_windows]")
+{
+  sirius::exchange::distributed_session session;
+  // The statement of connection 3 holds the number, and no other connection's does.
+  session.begin_statement(3, 9);
+  CHECK(session.held(3) == std::optional<std::uint64_t>{9});
+  CHECK_FALSE(session.held(4));
+  // The describe leaves the number while its statement runs, so the statement's end spends
+  // nothing: the read holds it.
+  session.end_statement(3, false);
+  CHECK_FALSE(session.held(3));
+  session.end_statement(3);
+  session.begin_statement(3, 9);
+  CHECK(session.held(3) == std::optional<std::uint64_t>{9});
+  // A describe that was cancelled spends it. Before: the SET after it held the number again, and
+  // a cancel that came late interrupted that SET.
+  session.end_statement(3, true);
+  session.end_statement(3);
+  session.begin_statement(3, 9);
+  CHECK_FALSE(session.held(3));
+  CHECK_FALSE(session.interrupt(9, [](std::uint64_t) {}));
+  // Nor does a later statement hold a lower number.
+  session.begin_statement(3, 8);
+  CHECK_FALSE(session.held(3));
+}
+
 TEST_CASE("sirius_worker_describe and sirius_worker_use_plan refuse what they cannot use",
           "[exchange][query_windows]")
 {

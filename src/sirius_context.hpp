@@ -583,7 +583,8 @@ class SiriusContext : public ClientContextState {
   /// \param context The client context.
   void QueryEnd(ClientContext& context) final;
 
-  /// \brief Called at the end of a query execution with context and error data.
+  /// \brief Called at the end of a query execution with context and error data. A statement
+  /// that failed while it holds its gateway number fails that query on every worker.
   /// \param context The client context.
   /// \param error Optional error data.
   void QueryEnd(ClientContext& context, optional_ptr<ErrorData> error) final;

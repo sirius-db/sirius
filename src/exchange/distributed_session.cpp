@@ -184,6 +184,14 @@ void distributed_session::end_statement(std::uint64_t connection, bool spent)
   _statements.erase(it);
 }
 
+std::optional<std::uint64_t> distributed_session::held(std::uint64_t connection) const
+{
+  std::lock_guard lock{_mutex};
+  auto const it = _statements.find(connection);
+  if (it == _statements.end()) { return std::nullopt; }
+  return it->second;
+}
+
 bool distributed_session::interrupt(
   std::uint64_t query,
   std::function<void(std::uint64_t connection)> const& interrupt_connection) const
