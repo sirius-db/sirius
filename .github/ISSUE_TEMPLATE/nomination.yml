@@ -11,8 +11,8 @@ body:
   - type: markdown
     attributes:
       value: |
-          ---
-          ## Nominee information
+          --
+          ### Nominee information
           Your name, GitHub handle, and affiliation will be listed on `COLLABORATORS.MD` or `MAINTAINERS.md` (depending on role)
 
   - type: dropdown
@@ -51,16 +51,44 @@ body:
     validations:
       required: true
 
+  - type: input
+    id: connections
+    attributes:
+      label: Maintainer connections
+      description: "Please describe any existing maintainer relationships (same employer, personal relationship, etc.)"
+      placeholder: ""
+    validations:
+      required: true
+
+  - type: input
+    id: sponsor
+    attributes:
+      label: Maintainer sponsor
+      description: "Which maintainer have you worked with who can sponsor this nomination?"
+      placeholder: "@username"
+    validations:
+      required: true
+
   - type: markdown
     attributes:
       value: |
-          ## Supporting evidence
+          ---
+          ### Supporting evidence
 
   - type: textarea
-    id: rationale
+    id: work
     attributes:
-      label: Rationale and representative work
+      label: Representative work
       description: Links to PRs, reviews, design discussions, or other contributions that support this nomination. For Maintainer nominations, favor reviews and design input over authored PRs alone.
+      placeholder: "..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: assessment
+    attributes:
+      label: Self-assessment
+      description: "Why are you ready for this role?"
       placeholder: "..."
     validations:
       required: true
