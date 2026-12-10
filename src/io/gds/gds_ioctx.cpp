@@ -614,6 +614,7 @@ cucascade::exec::semi_future<std::size_t> gds_ioctx::mixed_readv_async_io(
   auto req              = std::make_shared<request>();
   req->slices           = std::move(slices);
   auto future           = req->promise.get_semi_future();
+  std::size_t pieces    = 0;
   std::size_t submitted = 0;
   try {
     if (auto error = failure()) { std::rethrow_exception(error); }
@@ -623,7 +624,6 @@ cucascade::exec::semi_future<std::size_t> gds_ioctx::mixed_readv_async_io(
     // stream-ordered pool may still be in use by work queued on its stream.
     cudaStream_t drained = nullptr;
     bool any_drained     = false;
-    std::size_t pieces   = 0;
     req->targets.resize(req->slices.size());
     for (std::size_t index = 0; index < req->slices.size(); ++index) {
       auto& slice    = req->slices[index];
@@ -673,8 +673,7 @@ cucascade::exec::semi_future<std::size_t> gds_ioctx::mixed_readv_async_io(
       }
     }
   } catch (...) {
-    auto const error   = std::current_exception();
-    auto const pending = req->pending.load();
+    auto const error = std::current_exception();
     if (submitted == 0) {
       settle(req, error);
     } else {
@@ -684,7 +683,9 @@ cucascade::exec::semi_future<std::size_t> gds_ioctx::mixed_readv_async_io(
         std::lock_guard lock{req->error_mutex};
         if (!req->error) { req->error = error; }
       }
-      auto const missing = pending - submitted;
+      // From the count stored, not the one left now: pieces that already returned took
+      // themselves off it.
+      auto const missing = pieces - submitted;
       if (req->pending.fetch_sub(missing) == missing) { settle(req, error); }
     }
   }
