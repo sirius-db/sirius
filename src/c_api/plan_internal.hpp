@@ -103,11 +103,6 @@ class parquet_scan {
   explicit parquet_scan(source_type source) : source_(std::move(source)) {}
   source_type source_;
 };
-struct runtime_filter {
-  uint32_t id;
-  size_t column;            // a position in a join's key lists
-  sirius_filter_wait wait;  // of a scan; a join states SIRIUS_FILTER_WAIT_NEVER
-};
 struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
@@ -131,16 +126,17 @@ struct top_n {
   uint64_t limit;
 };
 struct hash_join {
-  owner<sirius_plan_node> probe;
-  owner<sirius_plan_node> build;
-  std::vector<size_t> probe_keys;
-  std::vector<size_t> build_keys;
+  owner<sirius_plan_node> left;
+  owner<sirius_plan_node> right;
+  std::vector<size_t> left_keys;
+  std::vector<size_t> right_keys;
   sirius_join_type type;
-  std::vector<runtime_filter> filters;
+  sirius_join_build_side build_side;
 };
 struct nested_loop_join {
-  owner<sirius_plan_node> probe;
-  owner<sirius_plan_node> build;
+  owner<sirius_plan_node> left;
+  owner<sirius_plan_node> right;
+  sirius_join_build_side build_side;
 };
 struct measure {
   sirius_aggregate_function function;

@@ -87,54 +87,18 @@ pub const SIRIUS_COMPARISON_LESS_EQUAL: _bindgen_ty_4 = 3;
 pub const SIRIUS_COMPARISON_GREATER: _bindgen_ty_4 = 4;
 pub const SIRIUS_COMPARISON_GREATER_EQUAL: _bindgen_ty_4 = 5;
 pub type _bindgen_ty_4 = ::core::ffi::c_uint;
-/** What the scan end of a runtime filter waits for. SIRIUS_FILTER_WAIT_NEVER: the scan starts
- at once and applies the filter to what it reads after the filter arrives.
- SIRIUS_FILTER_WAIT_BUILD: the scan produces no row before the hash join that builds the filter
- has its build input complete.*/
-pub type sirius_filter_wait = u32;
-pub const SIRIUS_FILTER_WAIT_NEVER: _bindgen_ty_5 = 0;
-pub const SIRIUS_FILTER_WAIT_BUILD: _bindgen_ty_5 = 1;
-pub type _bindgen_ty_5 = ::core::ffi::c_uint;
-/** One end of a runtime filter. id is chosen by the host and names the filter. On a hash join,
- column is a zero-based position in its key lists: the filter holds the build input's values
- of that key. wait is stated on the scan end, as one of the two values above; on a hash join
- it is SIRIUS_FILTER_WAIT_NEVER. Factories copy the descriptors.*/
-#[repr(C)]
-pub struct sirius_runtime_filter {
-    pub id: u32,
-    pub column: usize,
-    pub wait: sirius_filter_wait,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    [
-        "Size of sirius_runtime_filter",
-    ][::core::mem::size_of::<sirius_runtime_filter>() - 24usize];
-    [
-        "Alignment of sirius_runtime_filter",
-    ][::core::mem::align_of::<sirius_runtime_filter>() - 8usize];
-    [
-        "Offset of field: sirius_runtime_filter::id",
-    ][::core::mem::offset_of!(sirius_runtime_filter, id) - 0usize];
-    [
-        "Offset of field: sirius_runtime_filter::column",
-    ][::core::mem::offset_of!(sirius_runtime_filter, column) - 8usize];
-    [
-        "Offset of field: sirius_runtime_filter::wait",
-    ][::core::mem::offset_of!(sirius_runtime_filter, wait) - 16usize];
-};
 /// Fixed-width selector of a logical connective.
 pub type sirius_logical = u32;
-pub const SIRIUS_LOGICAL_AND: _bindgen_ty_6 = 0;
-pub const SIRIUS_LOGICAL_OR: _bindgen_ty_6 = 1;
-pub type _bindgen_ty_6 = ::core::ffi::c_uint;
+pub const SIRIUS_LOGICAL_AND: _bindgen_ty_5 = 0;
+pub const SIRIUS_LOGICAL_OR: _bindgen_ty_5 = 1;
+pub type _bindgen_ty_5 = ::core::ffi::c_uint;
 /// Fixed-width selector of a binary operator.
 pub type sirius_binary_operator = u32;
-pub const SIRIUS_BINARY_ADD: _bindgen_ty_7 = 0;
-pub const SIRIUS_BINARY_SUBTRACT: _bindgen_ty_7 = 1;
-pub const SIRIUS_BINARY_MULTIPLY: _bindgen_ty_7 = 2;
-pub const SIRIUS_BINARY_DIVIDE: _bindgen_ty_7 = 3;
-pub type _bindgen_ty_7 = ::core::ffi::c_uint;
+pub const SIRIUS_BINARY_ADD: _bindgen_ty_6 = 0;
+pub const SIRIUS_BINARY_SUBTRACT: _bindgen_ty_6 = 1;
+pub const SIRIUS_BINARY_MULTIPLY: _bindgen_ty_6 = 2;
+pub const SIRIUS_BINARY_DIVIDE: _bindgen_ty_6 = 3;
+pub type _bindgen_ty_6 = ::core::ffi::c_uint;
 /** One branch of a sirius_expression_case(): value where the Boolean condition is true. Both
  are borrowed for the call.*/
 #[repr(C)]
@@ -185,19 +149,19 @@ const _: () = {
 };
 /// Fixed-width aggregate function selector.
 pub type sirius_aggregate_function = u32;
-pub const SIRIUS_AGGREGATE_COUNT_STAR: _bindgen_ty_8 = 1;
-pub const SIRIUS_AGGREGATE_SUM: _bindgen_ty_8 = 2;
-pub const SIRIUS_AGGREGATE_AVG: _bindgen_ty_8 = 3;
-pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_8 = 4;
-pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_8 = 5;
-pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_8 = 6;
-pub type _bindgen_ty_8 = ::core::ffi::c_uint;
+pub const SIRIUS_AGGREGATE_COUNT_STAR: _bindgen_ty_7 = 1;
+pub const SIRIUS_AGGREGATE_SUM: _bindgen_ty_7 = 2;
+pub const SIRIUS_AGGREGATE_AVG: _bindgen_ty_7 = 3;
+pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_7 = 4;
+pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_7 = 5;
+pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_7 = 6;
+pub type _bindgen_ty_7 = ::core::ffi::c_uint;
 /** Fixed-width selector of what an aggregate computes from its input.
  SIRIUS_AGGREGATE_SINGLE, the only phase, computes the final value of each measure from the
  rows of the input.*/
 pub type sirius_aggregate_phase = u32;
-pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_9 = 1;
-pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_8 = 1;
+pub type _bindgen_ty_8 = ::core::ffi::c_uint;
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  name; factories copy it.
 
@@ -239,38 +203,25 @@ const _: () = {
         "Offset of field: sirius_measure::name_size",
     ][::core::mem::offset_of!(sirius_measure, name_size) - 24usize];
 };
-/// Fixed-width selector of the rows a hash join returns.
+/// Fixed-width selector of the rows a hash join returns, named by its left and right input.
 pub type sirius_join_type = u32;
-pub const SIRIUS_JOIN_INNER: _bindgen_ty_10 = 1;
-pub const SIRIUS_JOIN_LEFT_SEMI: _bindgen_ty_10 = 2;
-pub const SIRIUS_JOIN_LEFT: _bindgen_ty_10 = 3;
-pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_10 = 4;
-pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_10 = 5;
-pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_10 = 6;
-pub const SIRIUS_JOIN_RIGHT: _bindgen_ty_10 = 7;
+pub const SIRIUS_JOIN_INNER: _bindgen_ty_9 = 1;
+pub const SIRIUS_JOIN_LEFT_SEMI: _bindgen_ty_9 = 2;
+pub const SIRIUS_JOIN_LEFT: _bindgen_ty_9 = 3;
+pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_9 = 4;
+pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_9 = 5;
+pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_9 = 6;
+pub const SIRIUS_JOIN_RIGHT: _bindgen_ty_9 = 7;
+pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+/** Fixed-width selector of the build side of a join: the input whose rows the join holds, a
+ hash join in its hash table, while it reads the other input. SIRIUS_JOIN_BUILD_AUTO states no
+ side and leaves the choice to preparation. The build side changes neither the rows a join
+ returns nor its output columns.*/
+pub type sirius_join_build_side = u32;
+pub const SIRIUS_JOIN_BUILD_AUTO: _bindgen_ty_10 = 0;
+pub const SIRIUS_JOIN_BUILD_LEFT: _bindgen_ty_10 = 1;
+pub const SIRIUS_JOIN_BUILD_RIGHT: _bindgen_ty_10 = 2;
 pub type _bindgen_ty_10 = ::core::ffi::c_uint;
-/** Borrowed options of sirius_plan_hash_join(). filters are the runtime filters the join
- builds, and may be NULL when filter_count is zero. Factories copy the descriptors.*/
-#[repr(C)]
-pub struct sirius_join_options {
-    pub filters: *const sirius_runtime_filter,
-    pub filter_count: usize,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    [
-        "Size of sirius_join_options",
-    ][::core::mem::size_of::<sirius_join_options>() - 16usize];
-    [
-        "Alignment of sirius_join_options",
-    ][::core::mem::align_of::<sirius_join_options>() - 8usize];
-    [
-        "Offset of field: sirius_join_options::filters",
-    ][::core::mem::offset_of!(sirius_join_options, filters) - 0usize];
-    [
-        "Offset of field: sirius_join_options::filter_count",
-    ][::core::mem::offset_of!(sirius_join_options, filter_count) - 8usize];
-};
 /// Fixed-width selector of the direction of a sort key: least value first, or greatest.
 pub type sirius_sort_direction = u32;
 pub const SIRIUS_SORT_ASCENDING: _bindgen_ty_11 = 0;
@@ -783,82 +734,86 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Join two inputs on equal keys with a hash table of the second input, the build side; the
- first input, the probe side, is matched against it. `probe_keys[i]` and `build_keys[i]` are
- zero-based columns of one type, and key_count is at least 1. The two sides are not swapped.
+    /** Join two inputs on equal keys. left is the first input and right the second: `left_keys[i]`
+ and `right_keys[i]` are zero-based columns of one type, and key_count is at least 1. The inputs
+ are not swapped.
 
  SIRIUS_JOIN_INNER returns the pairs of rows whose keys are equal and not NULL: the output is
- the probe's columns, then the build's, and their names are unique together.
- SIRIUS_JOIN_LEFT_SEMI returns each probe row that has such a match in the build input, one
- time: the output is the probe's columns only. SIRIUS_JOIN_LEFT, a left outer join, returns
- each probe row with each of its matches, and one time with NULL build columns if it has none:
- the output is the inner join's, with the build's columns nullable. SIRIUS_JOIN_RIGHT_SEMI
- returns each build row that has a match in the probe input, one time: the output is the
- build's columns only, and the first input still probes. SIRIUS_JOIN_RIGHT_ANTI returns each
- build row that has no match in the probe input: the output is the build's columns only, and
- the first input still probes. SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it returns
- each probe row that has no match in the build input, but no row at all if a build key is
- NULL, and no probe row whose key is NULL unless the build input is empty. Its output is the
- probe's columns only and key_count is 1. A NULL build key counts where the join sees it, so
- each worker of a stage reads the whole build input, as a broadcast gives it.
- SIRIUS_JOIN_RIGHT, a right outer join, returns each build row with each of its matches, and
- one time with NULL probe columns if it has none: the output is the inner join's, with the
- probe's columns nullable, and the first input still probes. Any other type is refused.
+ left's columns, then right's, and their names are unique together. SIRIUS_JOIN_LEFT_SEMI
+ returns each left row that has such a match in right, one time: the output is left's columns
+ only. SIRIUS_JOIN_LEFT, a left outer join, returns each left row with each of its matches,
+ and one time with NULL right columns if it has none: the output is the inner join's, with
+ right's columns nullable. SIRIUS_JOIN_RIGHT_SEMI returns each right row that has a match in
+ left, one time: the output is right's columns only. SIRIUS_JOIN_RIGHT_ANTI returns each right
+ row that has no match in left: the output is right's columns only.
+ SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it returns each left row that has no match
+ in right, but no row at all if a right key is NULL, and no left row whose key is NULL unless
+ right is empty. Its output is left's columns only and key_count is 1. A NULL right key counts
+ only where the join reads it, so the join must read every right row, not a part of them.
+ SIRIUS_JOIN_RIGHT, a right outer join, returns each right row with each of its
+ matches, and one time with NULL left columns if it has none: the output is the inner join's,
+ with left's columns nullable. Any other type is refused.
 
- options may be NULL: the join then builds no runtime filter. options->filters are the runtime
- filters the join builds, for the scans of its probe input that name the same ids. column is
- less than key_count, wait is SIRIUS_FILTER_WAIT_NEVER, as the wait is stated on the scan end,
- and the join names an id once. An inner and a left semi join build filters; a left join keeps
- the probe rows without a match, so it builds none, and a right semi, a right anti, a null-aware
- left anti and a right join build none either: for the five filter_count is zero.
+ build_side names the input whose rows make the hash table: left for SIRIUS_JOIN_BUILD_LEFT and
+ right for SIRIUS_JOIN_BUILD_RIGHT. SIRIUS_JOIN_BUILD_AUTO leaves the choice to preparation.
+ Any other value is refused. Every type takes each of the three: construction checks types,
+ not what an engine supports. left, right and out_node must not be NULL.
  ```c
  size_t order_key = 0, line_key = 0;
  sirius_plan_node *joined = NULL;
- sirius_status status = sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, &order_key,
-                                              &line_key, 1, NULL, &joined, NULL);
- sirius_runtime_filter filter = {7, 0, SIRIUS_FILTER_WAIT_NEVER};
- sirius_join_options merged = {&filter, 1};
- sirius_plan_node *filtering = NULL;
- if (status == SIRIUS_SUCCESS)
-   status = sirius_plan_hash_join(lines, orders, SIRIUS_JOIN_INNER, &line_key, &order_key, 1,
-                                  &merged, &filtering, NULL);
+ sirius_status status =
+   sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_RIGHT, &order_key,
+                         &line_key, 1, &joined, NULL);
  ```*/
     pub fn sirius_plan_hash_join(
-        probe: *const sirius_plan_node,
-        build: *const sirius_plan_node,
+        left: *const sirius_plan_node,
+        right: *const sirius_plan_node,
         type_: sirius_join_type,
-        probe_keys: *const usize,
-        build_keys: *const usize,
+        build_side: sirius_join_build_side,
+        left_keys: *const usize,
+        right_keys: *const usize,
         key_count: usize,
-        options: *const sirius_join_options,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Pair each row of the first input, the probe side, with each row of the second, the build
- side: an inner nested-loop join without a condition. The output is the probe's columns, then
- the build's, and their names are unique together. The two sides are not swapped. A condition
- on the pairs is a filter over this node (sirius_plan_filter()), whose predicate reads the
- output columns. A worker pairs the rows it reads: on a stage of several workers each reads
- the whole build input, as a broadcast gives it. The join builds no runtime filter. probe,
- build and out_node must not be NULL.
+    /** Pair each row of left, the first input, with each row of right, the second: an inner
+ nested-loop join without a condition. The output is left's columns, then right's, and their
+ names are unique together. The inputs are not swapped. A condition on the pairs is a filter
+ over this node (sirius_plan_filter()), whose predicate reads the output columns. build_side
+ names the input whose rows the join holds while it reads the other, as for
+ sirius_plan_hash_join(): any of the three values is accepted and any other is refused. The
+ join pairs the rows it reads, so it must read every row of the input it holds, not a part of
+ them. left, right and out_node must not be NULL.
  ```c
  sirius_plan_node *pairs = NULL;
- sirius_status status = sirius_plan_nested_loop_join(sums, total, &pairs, NULL);
+ sirius_status status =
+   sirius_plan_nested_loop_join(sums, total, SIRIUS_JOIN_BUILD_RIGHT, &pairs, NULL);
  ```*/
     pub fn sirius_plan_nested_loop_join(
-        probe: *const sirius_plan_node,
-        build: *const sirius_plan_node,
+        left: *const sirius_plan_node,
+        right: *const sirius_plan_node,
+        build_side: sirius_join_build_side,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Borrow the build input of a hash join or a nested-loop join; NULL for any other node.
- sirius_plan_node_input() returns its probe input. The returned node is owned by node.
+    /** Borrow the right input, the second, of a hash join or a nested-loop join; NULL for any other
+ node and for a NULL node. sirius_plan_node_input() gives the left input. The returned node is
+ owned by node. Retain it before releasing node if it is needed independently.
  ```c
- sirius_plan_node *build = sirius_plan_node_build_input(joined);
+ sirius_plan_node *right = sirius_plan_node_right_input(joined);
  ```*/
-    pub fn sirius_plan_node_build_input(
+    pub fn sirius_plan_node_right_input(
         node: *const sirius_plan_node,
     ) -> *mut sirius_plan_node;
+    /** Return the build side that a hash join or a nested-loop join states. Any other node and a
+ NULL node state none and also give SIRIUS_JOIN_BUILD_AUTO, so check the node kind to tell a
+ join that leaves the choice to preparation from a node that is not a join.
+ ```c
+ sirius_join_build_side side = sirius_plan_node_join_build_side(joined);
+ ```*/
+    pub fn sirius_plan_node_join_build_side(
+        node: *const sirius_plan_node,
+    ) -> sirius_join_build_side;
     /** Order the rows of the input by the keys, the first key most significant. The node keeps
  its input's schema. key_count is at least 1, and a column is a key at most once.
  ```c
@@ -910,7 +865,7 @@ unsafe extern "C" {
     pub fn sirius_plan_node_get_kind(
         node: *const sirius_plan_node,
     ) -> sirius_plan_node_kind;
-    /** Borrow the input of a node that has one, or the probe input of a hash join or a nested-loop
+    /** Borrow the input of a node that has one, or the left input of a hash join or a nested-loop
  join; NULL for a scan or a NULL node. The returned node is
  owned by node. Retain it before releasing node if it is needed independently.
  ```c
