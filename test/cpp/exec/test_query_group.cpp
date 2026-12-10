@@ -138,8 +138,6 @@ TEST_CASE("a query group refuses a member it does not expect", "[query_group]")
 {
   group_fixture f(1);
   const query_group_options options{1, 0ms};
-  REQUIRE_THROWS_WITH(f.registry.join(1, query_group_options{0, 0ms}),
-                      ContainsSubstring("at least one member"));
   auto member = f.registry.join(1, options);
   REQUIRE_THROWS_WITH(f.registry.join(1, query_group_options{2, 0ms}),
                       ContainsSubstring("other options"));
@@ -149,6 +147,47 @@ TEST_CASE("a query group refuses a member it does not expect", "[query_group]")
   (void)member->await_admission();
   member->retire(nullptr);
   REQUIRE_THROWS_WITH(f.registry.join(1, options), ContainsSubstring("has ended"));
+}
+
+TEST_CASE("a query group that states no number of members ends when it is sealed", "[query_group]")
+{
+  group_fixture f(1);
+  const query_group_options open{0, 0ms};
+  auto first = f.registry.join(2, open);
+  (void)first->await_admission();
+  first->retire(nullptr);
+  // Any number of members may still come, so the group keeps its permit.
+  REQUIRE(f.registry.live_groups() == 1);
+  REQUIRE(f.monitor.snapshot().active_queries == 1);
+  auto second = f.registry.join(2, open);
+  auto third  = f.registry.join(2, open);
+  (void)second->await_admission();
+  second->retire(nullptr);
+
+  f.registry.seal(2);
+  REQUIRE_THROWS_WITH(f.registry.join(2, open), ContainsSubstring("already has its 3 members"));
+  // Sealed with a member that still runs: the group ends with it.
+  REQUIRE(f.registry.live_groups() == 1);
+  (void)third->await_admission();
+  third->retire(nullptr);
+  REQUIRE(f.registry.live_groups() == 0);
+  REQUIRE(f.monitor.snapshot().active_queries == 0);
+  REQUIRE_THROWS_WITH(f.registry.join(2, open), ContainsSubstring("has ended"));
+
+  // Sealed after its last member retired: the group ends at once. An id without a group stays
+  // free.
+  auto only = f.registry.join(5, open);
+  (void)only->await_admission();
+  only->retire(nullptr);
+  REQUIRE(f.monitor.snapshot().active_queries == 1);
+  f.registry.seal(5);
+  f.registry.seal(6);
+  REQUIRE(f.registry.live_groups() == 0);
+  REQUIRE(f.monitor.snapshot().active_queries == 0);
+  auto later = f.registry.join(6, open);
+  later->retire(nullptr);
+  f.registry.seal(6);
+  REQUIRE(f.registry.live_groups() == 0);
 }
 
 TEST_CASE("the first failure stops every member of a query group", "[query_group]")

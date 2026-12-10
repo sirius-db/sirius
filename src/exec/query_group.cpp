@@ -67,13 +67,12 @@ struct query_group_member::group {
   // What the group ends when it ends.
   std::vector<std::pair<std::shared_ptr<exchange::exchange_service>, std::uint64_t>> exchanges;
   std::optional<query_group_stop> stop;
+  // No more members join: every expected one has, or seal().
+  bool sealed{false};
   bool ended{false};
 
   // With the mutex held: the group has nothing left to wait for.
-  [[nodiscard]] bool over() const
-  {
-    return live.empty() && (stop.has_value() || joined == options.expected_members);
-  }
+  [[nodiscard]] bool over() const { return live.empty() && (stop.has_value() || sealed); }
 };
 
 query_group_member::query_group_member(query_group_registry& registry, std::shared_ptr<group> group)
@@ -192,9 +191,6 @@ query_group_registry::~query_group_registry()
 std::shared_ptr<query_group_member> query_group_registry::join(std::uint64_t id,
                                                                const query_group_options& options)
 {
-  if (options.expected_members == 0) {
-    throw sirius::invalid_input_exception("a query group expects at least one member");
-  }
   auto const name = "query group " + std::to_string(id);
   std::lock_guard lock(_mutex);
   if (_ended_ids.contains(id)) { throw sirius::invalid_input_exception(name + " has ended"); }
@@ -215,14 +211,36 @@ std::shared_ptr<query_group_member> query_group_registry::join(std::uint64_t id,
   if (g->options != options) {
     throw sirius::invalid_input_exception(name + " was made with other options");
   }
-  if (g->joined == g->options.expected_members) {
+  if (g->sealed) {
     throw sirius::invalid_input_exception(name + " already has its " + std::to_string(g->joined) +
                                           " members");
   }
   std::shared_ptr<query_group_member> member(new query_group_member(*this, g));
   ++g->joined;
+  if (g->joined == g->options.expected_members) { g->sealed = true; }
   g->live.push_back(member.get());
   return member;
+}
+
+void query_group_registry::seal(std::uint64_t id)
+{
+  std::shared_ptr<group> g;
+  {
+    std::lock_guard lock(_mutex);
+    auto const it = _groups.find(id);
+    if (it == _groups.end()) { return; }
+    g = it->second;
+  }
+  query_admission::permit permit;
+  {
+    std::lock_guard lock(g->mutex);
+    if (g->ended) { return; }
+    g->sealed = true;
+    if (!g->over()) { return; }
+    g->ended = true;
+    permit   = std::move(g->permit);
+  }
+  end(g, std::move(permit));
 }
 
 void query_group_registry::cancel(std::uint64_t id, std::exception_ptr cause, bool normal_end)

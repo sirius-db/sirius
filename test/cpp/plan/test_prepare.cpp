@@ -1665,6 +1665,10 @@ TEST_CASE("a prepared fragment joins the query group of its bindings", "[plan][l
   CHECK_THROWS_AS(prepare(plans, bindings), sirius::invalid_input_exception);
   CHECK_THROWS_WITH(prepare(plans, bindings),
                     ContainsSubstring("expects 4 members and states no timeout"));
+  // So would a seal that never came.
+  bindings.group->options.expected_members = 0;
+  CHECK_THROWS_WITH(prepare(plans, bindings),
+                    ContainsSubstring("states no number of members and states no timeout"));
   bindings.group->options.expected_members = 1;
   CHECK_NOTHROW(spec_of(reader, bindings));
 }

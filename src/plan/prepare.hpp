@@ -150,8 +150,9 @@ struct prepared {
 ///         with a rank count other than its partition count or with a rank outside the
 ///         exchange's world, two plans with a result, two plans that send on one edge, two
 ///         sinks of one runtime filter, plans that feed one another in a circle, and a group
-///         that expects two or more members and states no timeout: a member that never joins
-///         would then hold the group's admission permit for ever.
+///         that states no timeout and expects two or more members or states no number of them:
+///         a member that never joins, or a seal that never comes, would then hold the group's
+///         admission permit for ever.
 [[nodiscard]] std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> plans,
                                                           const execution_bindings& bindings);
 

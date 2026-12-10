@@ -42,7 +42,8 @@ namespace sirius::exec {
 /// What every member of a query group states when it joins. A member with other options is
 /// refused.
 struct query_group_options {
-  /// The group seals when this many members have joined. Not zero.
+  /// The group seals when this many members have joined. Zero: the number is not stated, and the
+  /// group seals with query_group_registry::seal().
   std::size_t expected_members{};
   /// The group stops this long after its first member joined. Zero: no deadline.
   std::chrono::milliseconds timeout{};
@@ -105,9 +106,9 @@ class query_group_member {
 
 /// The query groups of one engine. A group is the members of one host query that run in this
 /// process: the engine admits the group once, and a cancel, a failure or the deadline stops all
-/// of its members with one cause. A group ends when it is sealed (every expected member joined)
-/// or stopped, and its last member has retired; its id is then refused. Only a group ends a
-/// query's exchange in this engine: it ends the exchange queries its members named.
+/// of its members with one cause. A group ends when it is sealed (every expected member joined,
+/// or seal()) or stopped, and its last member has retired; its id is then refused. Only a group
+/// ends a query's exchange in this engine: it ends the exchange queries its members named.
 class query_group_registry {
  public:
   /// Takes one of the engine's query permits. @p check throws to give the wait up.
@@ -121,11 +122,16 @@ class query_group_registry {
   query_group_registry& operator=(const query_group_registry&) = delete;
 
   /// Joins group @p id, making it when this is its first member.
-  /// @throws sirius::invalid_input_exception on zero expected members, on options other than the
-  ///         group's, on a member beyond the expected number, or when the id has ended.
+  /// @throws sirius::invalid_input_exception on options other than the group's, on a member of
+  ///         a sealed group, or when the id has ended.
   /// @throws the group's cause when it stopped on a failure.
   [[nodiscard]] std::shared_ptr<query_group_member> join(std::uint64_t id,
                                                          const query_group_options& options);
+
+  /// Group @p id takes no more members: it ends when its last member has retired, and at once
+  /// when none is live. For a group that states no number of members, by the one who knows that
+  /// every member has joined. Nothing to do for an id that has no group.
+  void seal(std::uint64_t id);
 
   /// Stops group @p id with @p cause. An id that has no group yet is recorded as ended, so a
   /// member that joins later is refused.
