@@ -17,7 +17,7 @@
 #pragma once
 
 #include "config.hpp"
-#include "duckdb/main/client_context.hpp"
+#include "creator/admission_clamp.hpp"
 #include "event/query_event_publisher.hpp"
 #include "exec/bounded_thread_pool.hpp"
 #include "exec/config.hpp"
@@ -26,6 +26,7 @@
 #include "exec/query_lifecycle_registry.hpp"
 #include "exec/queue_priority.hpp"
 #include "memory/numa_affinity.hpp"
+#include "memory/resident_gpu_placement.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -66,6 +67,10 @@ using cucascade::memory::topology_index;
 
 namespace sirius::parallel {
 class itask;
+}
+
+namespace sirius::telemetry {
+class telemetry_context;
 }
 
 namespace sirius::creator {
@@ -158,9 +163,9 @@ class task_creator {
   /// \brief The GPU subset @p query_id was admitted onto, or empty if unknown / never narrowed.
   [[nodiscard]] std::vector<int> get_active_gpu_ids(sirius::query_id_t query_id) const;
 
-  /// \brief Bind @p query_id to the connection that is running it.
-  /// Called at execution-window begin, before prepare_for_query.
-  void set_client_context(sirius::query_id_t query_id, ::duckdb::ClientContext& client_context);
+  /// Call once when the execution window opens. Retains the non-null telemetry handle until reset.
+  void register_query(sirius::query_id_t query_id,
+                      std::shared_ptr<const telemetry::telemetry_context> telemetry_context);
 
   /// \brief sets pipeline executor reference
   void set_task_scheduler(sirius::pipeline::task_scheduler& task_scheduler);
@@ -342,7 +347,6 @@ class task_creator {
   task_creator_config _config;
   std::unique_ptr<exec::bounded_thread_pool> _bounded_pool;
   std::thread _manager_thread;
-  ::duckdb::ClientContext* _client_context;
   // Non-owning; SiriusContext stops and joins this creator before destroying the scheduler.
   sirius::pipeline::task_scheduler* _task_scheduler{nullptr};
   /// Observer of query event transitions.  Never null: seeded with an
@@ -370,9 +374,7 @@ class task_creator {
     std::unordered_map<size_t, std::shared_ptr<pipeline::sirius_pipeline_task_global_state>>
       global_states;
 
-    //! Client context of the connection running this query. Per query because two concurrent
-    //! queries on different connections have different contexts.
-    ::duckdb::ClientContext* client_context{nullptr};
+    std::shared_ptr<const telemetry::telemetry_context> telemetry_context;
 
     //! This query's completion signal, for the creation-failure path (which has this state in
     //! scope but no task). Same handler every pipeline's global state carries.
@@ -432,10 +434,12 @@ class task_creator {
   /// Rotate independently within each NUMA node, including interleaved host-pin inputs, and
   /// within each admitted set of that node's GPUs.
   sirius::memory::numa_affinity _numa_affinity;
-  /// Separate from NUMA affinity. A task can take a NUMA pick and then be clamped, so
-  /// sharing one counter advances it twice per task: against an even subset size the stride
-  /// never changes parity and every clamped task lands on the same GPU.
-  std::atomic<uint64_t> _admission_rr{0};
+  /// Keeps tasks with GPU-resident input on the query's admitted GPUs.
+  sirius::memory::resident_gpu_placement _resident_placement;
+  /// Its counter is separate from NUMA affinity. A task can take a NUMA pick and then be
+  /// clamped, so sharing one counter advances it twice per task: against an even subset size
+  /// the stride never changes parity and every clamped task lands on the same GPU.
+  admission_clamp _admission_clamp;
 };
 
 }  // namespace sirius::creator

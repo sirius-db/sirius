@@ -21,6 +21,7 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace sirius::meld {
@@ -42,6 +43,8 @@ class meld_ungrouped_aggregate final : public op::sirius_physical_ungrouped_aggr
                            std::shared_ptr<meld_unit const> unit);
 
   std::string get_name() const override;
+
+  [[nodiscard]] std::optional<quent::DynamicAttributes> telemetry_attributes() const override;
 
   std::unique_ptr<op::operator_data> execute(const op::operator_data& input_data,
                                              ::cuda::stream_ref stream) override;

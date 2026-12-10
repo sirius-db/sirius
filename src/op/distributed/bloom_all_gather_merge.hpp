@@ -17,7 +17,7 @@
 #pragma once
 
 #include "exchange/fabric.hpp"
-#include "op/dynamic_filter/cross_rank_filter_merge.hpp"
+#include "op/dynamic_filter/cross_worker_filter_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 
 #include <chrono>
@@ -35,23 +35,23 @@ class exchange_service;
 namespace sirius::op {
 
 /**
- * @brief Merges a join's Blooms across the ranks of an exchange, one all-gather per admitted key.
+ * @brief Merges a join's Blooms across the workers of an exchange, one all-gather per admitted key.
  *
- * After an exchange a rank's build holds only its share of the keys. Each rank builds a Bloom of
- * one size per key (see merged_bloom_policy()), all-gathers it with a header (key rep, family,
+ * After an exchange a worker's build holds only its share of the keys. Each worker builds a Bloom
+ * of one size per key (see merged_bloom_policy()), all-gathers it with a header (key rep, family,
  * scale, size), and ORs the others into its own. A key whose filters cannot all be merged
- * publishes nothing: a rank sent none, a header differs, or a rank missed the timeout.
+ * publishes nothing: a worker sent none, a header differs, or a worker missed the timeout.
  */
-class bloom_all_gather_merge final : public cross_rank_filter_merge {
+class bloom_all_gather_merge final : public cross_worker_filter_merge {
  public:
-  /// Shorter than all_gather's default: a late rank should cost the filter, not stall the build.
+  /// Shorter than all_gather's default: a late worker should cost the filter, not stall the build.
   static constexpr std::chrono::milliseconds default_timeout{std::chrono::minutes{2}};
 
   /**
-   * @param first_stream Admitted key k merges on stream first_stream + k, the same on every rank.
+   * @param first_stream Admitted key k merges on stream first_stream + k, the same on every worker.
    * @param key_count The join's admitted keys.
-   * @param gpu Where this rank's contribution and the gathered filters are allocated.
-   * @param timeout A rank that has not sent its filter by then is given up on.
+   * @param gpu Where this worker's contribution and the gathered filters are allocated.
+   * @param timeout A worker that has not sent its filter by then is given up on.
    */
   bloom_all_gather_merge(std::shared_ptr<exchange::exchange_service> service,
                          exchange::stream_id first_stream,
@@ -64,7 +64,7 @@ class bloom_all_gather_merge final : public cross_rank_filter_merge {
   void leave() noexcept override;
 
  private:
-  /// Takes this rank's part, with nothing, in the merges of admitted keys [first, count).
+  /// Takes this worker's part, with nothing, in the merges of admitted keys [first, count).
   void leave_merges(std::size_t first, std::size_t count) noexcept;
 
   std::shared_ptr<exchange::exchange_service> _service;
@@ -75,13 +75,13 @@ class bloom_all_gather_merge final : public cross_rank_filter_merge {
 };
 
 /**
- * @brief @p policy, changed so that every rank's filters merge: Blooms only, each sized for
- * @p bloom_keys keys whatever this rank's build, no zone maps, and no skipping an empty build or
- * drained targets, since the other ranks wait on this rank's part.
+ * @brief @p policy, changed so that every worker's filters merge: Blooms only, each sized for
+ * @p bloom_keys keys whatever this worker's build, no zone maps, and no skipping an empty build or
+ * drained targets, since the other workers wait on this worker's part.
  *
- * max_bloom_bytes_per_gpu does not cut the size: the merged Bloom holds every rank's keys, and
+ * max_bloom_bytes_per_gpu does not cut the size: the merged Bloom holds every worker's keys, and
  * Q05 at SF3000 on 2 GPUs, cut to 256 MiB, got ~1.5 bits per key, filtered almost nothing and ran
- * 3.5x slower. The planner's clamp bounds it until the streaming OR (#2375).
+ * 3.5x slower. The planner bounds it (planner::merged_bloom_keys()) until the streaming OR (#2375).
  */
 [[nodiscard]] dynamic_filter_publication_policy merged_bloom_policy(
   dynamic_filter_publication_policy policy, std::size_t bloom_keys) noexcept;

@@ -67,7 +67,8 @@ uint64_t derived_default_batch_size();
 constexpr uint64_t DEFAULT_SCAN_TASK_BATCH_SIZE = DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_HASH_PARTITION_BYTES = DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_CONCAT_BATCH_BYTES   = DEFAULT_BATCH_SIZE;
-constexpr uint64_t DEFAULT_SORT_SAMPLE_BYTES    = DEFAULT_BATCH_SIZE;
+/// 0: SORT_SAMPLE picks its range boundaries from all the input.
+constexpr uint64_t DEFAULT_SORT_SAMPLE_BYTES = 0;
 
 /// Fallback BUILD_PROBE budgets with the default hash partition size equal to batch size.
 /// Resolution derives the index budget from startup hash_partition_bytes; the resident budget
@@ -136,6 +137,15 @@ constexpr bool DEFAULT_ENABLE_DENSE_COUNT_JOIN = true;
 
 constexpr bool DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE = true;
 
+/// Compute two equal inner-join regions under one operator once, as a materialized CTE read in
+/// both places (TPC-H q11).
+constexpr bool DEFAULT_ENABLE_EQUAL_JOIN_SHARING = true;
+
+/// Take the outer query's per-key aggregates (SUM, COUNT, MIN, MAX) from an IN subquery that
+/// already computed them over the same rows, instead of scanning and aggregating those rows again
+/// (TPC-H Q18). See `reuse_subquery_aggregates`.
+constexpr bool DEFAULT_ENABLE_SUBQUERY_AGGREGATE_REUSE = true;
+
 /// Merge sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same
 /// table into one scan and a per-key MIN/MAX aggregate.
 constexpr bool DEFAULT_ENABLE_EXISTS_MINMAX_REWRITE = true;
@@ -200,10 +210,13 @@ struct operator_params {
   bool like_swar_fastpath                           = false;
   expression_evaluator_strategy expression_strategy = expression_query_policy{}.strategy;
   bool enable_regex_jit                             = expression_query_policy{}.regex_jit;
+  bool nvrtc_jit_fuse_multiply_add = expression_query_policy{}.nvrtc_jit_fuse_multiply_add;
 
   [[nodiscard]] expression_query_policy expression_policy() const noexcept
   {
-    return {expression_strategy, enable_regex_jit};
+    return {.strategy                    = expression_strategy,
+            .regex_jit                   = enable_regex_jit,
+            .nvrtc_jit_fuse_multiply_add = nvrtc_jit_fuse_multiply_add};
   }
 
   /// Target batch size (bytes) for DuckDB scan tasks.
@@ -226,7 +239,8 @@ struct operator_params {
   /// join is larger is split into tasks over row ranges of the left batch.
   uint64_t cross_join_task_bytes = config::DEFAULT_BATCH_SIZE;
 
-  /// Target size (bytes) of data to sample before computing sort partition boundaries.
+  /// Bytes of sorted input SORT_SAMPLE sees before it picks the range boundaries. 0 waits for
+  /// all the input.
   uint64_t sort_sample_bytes = config::DEFAULT_SORT_SAMPLE_BYTES;
 
   /// Estimated per-GPU cuco hash-table byte budget for BUILD_PROBE, computed from measured rows.
@@ -275,20 +289,50 @@ struct operator_params {
     return memory::saturating_mul(4, scan_task_batch_size);
   }
 
-  /// Distributed execution: "host:port" of every rank's exchange listener, indexed by rank.
-  /// Fewer than two run in one process. Every rank runs the same SQL over every file of each table
-  /// and scans its own share of the files; rank 0 returns the result.
+  /// Distributed execution: "host:port" of every worker's exchange listener, indexed by worker.
+  /// Fewer than two run in one process. Every worker runs the same SQL over every file of each
+  /// table and scans its own share of the files; worker 0 returns the result.
   std::vector<std::string> exchange_peers;
-  /// This process's rank among exchange_peers.
-  uint32_t exchange_rank = 0;
-  /// Distributed execution: whether the exchange host-stages its writes to peers.
+  /// This process's position among exchange_peers.
+  uint32_t exchange_worker = 0;
+  /// Distributed execution: "auto", "always", "never" or "remote" host-stage the exchange's writes
+  /// to peers (sirius::exchange::host_staging).
   exchange::host_staging exchange_host_staging = exchange::host_staging::automatic;
+  /// Distributed execution: "auto", "require" or "off" put the exchange's rings in fabric memory,
+  /// so that GPUs on other nodes of the NVLink domain write them over NVLink.
+  exchange::mnnvl_mode exchange_mnnvl = exchange::mnnvl_mode::automatic;
+  /// Distributed execution: the exchange's frame size; a positive multiple of 256.
+  uint64_t exchange_frame_bytes = 8ull << 20;
+  /// Distributed execution: send frames, shared by all peers.
+  uint32_t exchange_send_frames = 16;
+  /// Distributed execution: receive frames (credits) each peer may fill; over TCP lanes, one per
+  /// lane in flight.
+  uint32_t exchange_recv_frames_per_peer = 8;
+  /// Distributed execution: TCP lanes per worker to workers on other hosts; 0 shares 16 among the
+  /// workers on this host.
+  uint32_t exchange_tcp_lanes = 0;
 
-  /// More than one rank: plans are split across processes and exchange rows.
+  /// Nonzero: the number of the next distributed query, set by a gateway that numbers every
+  /// worker's queries. Must increase; zero numbers queries per process.
+  uint64_t distributed_query_id = 0;
+
+  /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
+
+  /// sort_sample_bytes as a sort whose rows are exchanged between workers takes it. Workers weight
+  /// their samples by this budget, so such a sort left at 0 takes one scan batch. A sort that
+  /// stays on one worker takes sort_sample_bytes as it is.
+  [[nodiscard]] uint64_t distributed_sort_sample_bytes() const noexcept
+  {
+    return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes;
+  }
 
   /// Emit build-key min/max filters in addition to membership filters.
   bool enable_dynamic_zone_map_filter = false;
+
+  /// Let a Parquet scan skip the row groups whose footer statistics lie outside the smallest and
+  /// largest key of a whole-build membership filter. Adds no row filter to the reader.
+  bool enable_dynamic_filter_row_group_pruning = true;
 
   /// Skip an eligible key when its complete build meets this known row-domain coverage. A key is
   /// eligible when proven unique, or declared through `pin_table(..., unique_cols => [...])` on a
@@ -333,10 +377,10 @@ struct operator_params {
   /// boundaries restore native carriers.
   bool enable_compressed_materialization = true;
 
-  /// Keep a VARCHAR column whose Simpatico pin is dictionary-encoded as a cuDF DICTIONARY32 carrier
-  /// (keys plus codes) past the scan, so a grouped aggregate groups on its codes instead of decoded
-  /// strings. Independent of `enable_compressed_materialization`. A column the scan filters on
-  /// keeps its native carrier.
+  /// Keep a dictionary-encoded VARCHAR column as a cuDF DICTIONARY32 carrier (keys plus codes) past
+  /// the scan, so a grouped aggregate groups on its codes instead of decoded strings. Covers
+  /// Simpatico pins and DuckDB-native columns stored as dictionaries. Independent of
+  /// `enable_compressed_materialization`. A column the scan filters on keeps its native carrier.
   bool enable_dictionary_carrier = false;
 
   /// Prove pinned parquet columns distinct at pin time and let the join planner treat a build key
@@ -380,6 +424,10 @@ struct operator_params {
   /// same. See `reuse_delim_rows_for_subquery_aggregates`.
   bool enable_delim_aggregate_reuse = config::DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE;
 
+  /// Compute two inner-join regions that hold the same rows under one operator once, as a
+  /// materialized CTE read in both places. See `share_equal_joins`.
+  bool enable_equal_join_sharing = config::DEFAULT_ENABLE_EQUAL_JOIN_SHARING;
+
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
   /// same table into one scan and `MIN(t.x), MAX(t.x) GROUP BY k`. See
   /// `rewrite_correlated_inequality_exists`.
@@ -390,6 +438,11 @@ struct operator_params {
   /// row. The join is an inner join, or an outer join that keeps every row of the aggregated
   /// side. See `push_partial_aggregates_below_joins`.
   bool enable_partial_aggregate_below_join = config::DEFAULT_ENABLE_PARTIAL_AGGREGATE_BELOW_JOIN;
+
+  /// Take the outer query's per-key aggregates (SUM, COUNT, MIN, MAX) from an IN subquery that
+  /// already computed them over the same rows, instead of scanning and aggregating those rows again
+  /// (TPC-H Q18). See `reuse_subquery_aggregates`.
+  bool enable_subquery_aggregate_reuse = config::DEFAULT_ENABLE_SUBQUERY_AGGREGATE_REUSE;
 
   /// Under `delim_join_as_cte`, a subquery restricted to the outer rows' keys on one column also
   /// gets them on every column of another table an equality ties to it. See
@@ -407,21 +460,33 @@ struct operator_params {
   /// Share of GPU tier capacity for the histogram when the budget above is 0.
   double dense_count_join_memory_fraction = config::DEFAULT_DENSE_COUNT_JOIN_MEMORY_FRACTION;
 
-  /// Admission-time GPU allocation: target bytes of projected scan output per GPU.
-  /// At query start, the engine estimates total scan output bytes from the plan's
-  /// estimated_cardinality × per-column width, then assigns
-  /// ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to [1, active_gpu_count].
+  /// Admission-time GPU allocation: target bytes of projected input per GPU.
+  /// At query start, the engine estimates the bytes the query's scans decode from each scan's
+  /// row count (the larger of the planner's estimate and the table's unfiltered count) × the
+  /// width of the columns it reads (output and filter-only), plus the bytes each streaming
+  /// source holds (its declared rows × the width of its columns while it is still open), then
+  /// assigns ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to
+  /// [1, active_gpu_count].
   /// 0 disables dynamic estimation and falls back to topology.gpus_per_query.
   uint64_t admission_bytes_per_gpu = 0;
 
-  /// Bytes assumed per variable-width column (VARCHAR, LIST, etc.) when computing
-  /// per-row byte estimates for admission. Only used when admission_bytes_per_gpu > 0.
+  /// Bytes assumed per variable-width column (VARCHAR, LIST, STRUCT) when computing per-row
+  /// byte estimates; a fixed-size ARRAY is sized from its element type and length instead.
+  /// Admission reads it only when admission_bytes_per_gpu > 0. The planner reads it for every
+  /// RIGHT SEMI / RIGHT ANTI join, to size the join's kept side against
+  /// max_build_probe_resident_bytes.
   uint64_t avg_variable_column_bytes = 32;
 
   /// Most uncached footers the footer-statistics pass reads for one scan, remote and local files
   /// apart: -1 no limit, 0 cached only. Explicit analysis and pin warming are exempt.
   std::int64_t parquet_footer_statistics_max_remote_reads = 1024;
   std::int64_t parquet_footer_statistics_max_local_reads  = 16384;
+};
+
+/// Distributed execution: whether this build registers its settings and functions.
+struct distributed_config {
+  /// Off in released extensions (SIRIUS_DISTRIBUTION_DEFAULTS), on otherwise.
+  static bool const default_register_options;
 };
 
 struct telemetry_config {
@@ -614,7 +679,7 @@ struct sirius_config {
 
   [[nodiscard]] const exec::thread_pool_config& get_gpu_pipeline_executor_config() const noexcept;
 
-  /// Rank CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
+  /// Process CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
   [[nodiscard]] const std::vector<int>& get_startup_cpus() const noexcept
   {
     return _scan_manager_config.startup_cpus;
@@ -622,7 +687,7 @@ struct sirius_config {
 
   /// Startup CPUs for unconfigured worker/management and exchange threads, excluding
   /// reserved reactor CPUs when any were reserved. Explicit pool masks remain authoritative
-  /// within the rank boundary.
+  /// within the process boundary.
   [[nodiscard]] std::vector<int> get_worker_startup_cpus() const;
 
   /// CPUs reserved for the pinned REST reactors and kept out of every Sirius
@@ -671,17 +736,11 @@ struct sirius_config {
   friend class parsed_sirius_config;
 
   /// Apply the knobs derived from the rest of the configuration: the readahead
-  /// scan budgets, the @c pipeline_width stamp, the multi-GPU backend
-  /// override and the uring prefetch reactors, in that order. Called by
+  /// scan budgets, the @c pipeline_width stamp and the uring prefetch
+  /// reactors, in that order. Called by
   /// parsed_sirius_config::resolve after memory capacities and operator
   /// defaults are resolved.
   void finalize_derived_config();
-
-  /// When @c _memory_space_configs contains more than one GPU memory space,
-  /// force @c _scan_manager_config.backend to @c io_backend::native (the
-  /// native backend is required for multi-GPU IO routing). Emits a WARNING when
-  /// the override takes effect. Called from @ref finalize_derived_config.
-  void enforce_native_backend_for_multi_gpu();
 
   /// Re-default @c _scan_manager_config.rest.n_max_concurrent_scans to a
   /// multiple of the configured pipeline pool size. Object-store reads are

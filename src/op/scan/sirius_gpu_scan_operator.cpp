@@ -477,7 +477,7 @@ filtered_table materialize_source(sirius_gpu_scan_operator const& scan,
   auto source = scan.get_ingestible().materialize_table(input,
                                                         stream,
                                                         scan.like_swar_fastpath_enabled(),
-                                                        scan.like_cache(),
+                                                        scan.expression_caches(),
                                                         scan.expression_policy(),
                                                         validation);
   if (scan.deferred_output().empty()) { return source; }
@@ -571,7 +571,7 @@ row_selection run_cached_checkpoint(sirius_gpu_scan_operator const& scan,
                                                          stream,
                                                          space->get_default_allocator(),
                                                          scan.like_swar_fastpath_enabled(),
-                                                         scan.like_cache(),
+                                                         scan.expression_caches(),
                                                          scan.expression_policy()));
   assembly.output       = result.take_output();
   assembly.survivors    = result.take_row_positions();
@@ -643,7 +643,7 @@ row_selection select_rows(sirius_gpu_scan_operator const& scan,
                                                   space,
                                                   stream,
                                                   scan.like_swar_fastpath_enabled(),
-                                                  scan.like_cache(),
+                                                  scan.expression_caches(),
                                                   deferred.empty() ? nullptr : &assembly.survivors,
                                                   deferred.output_positions,
                                                   scan.expression_policy());

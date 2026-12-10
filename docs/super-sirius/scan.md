@@ -43,7 +43,7 @@ The single GPU scan source operator. It owns:
 
 1. `gpu_ingestible::materialize_table(split, stream)` produces a `filtered_table` — the materialized `cudf::table` (wrapped in an `owning_table_view`), the retained legacy `filter_state`, and an optional execution record. Migrated Parquet/Iceberg producers report completed work in that record.
 2. A legacy `ROW_FILTERED_AND_PROJECTED` result is released directly. Migrated results pass through `gpu_ingestible::post_filter_and_project(...)`, which validates the record and executes only pending work, including skipping assembly when already complete. The internal resident Parquet checkpoint can instead combine the residual with membership masks before one projected gather; its placement flag is true by default (see [Dynamic Filters](dynamic-filters.md#resident-parquet-checkpoint)).
-3. If the plan carries a compressed-materialization physical sidecar, exact runtime bounds verify wider-to-narrower casts for columns containing non-null values before the table is normalized to that complete physical schema. Such a sidecar exists only for scans the pinned cache serves with pin-time-narrowed columns (the plan-time residency gate); fresh unpinned scans carry no sidecar and skip normalization entirely. A resident cached input without an override is restored to the native schema when its stored numeric carrier is narrow. Fresh feature-off scans retain their existing natural shape and types. See [Compressed Materialization](compressed-materialization.md) for the narrowing/restoration rules and [Compressed Pinning](compressed-pinning.md) for Simpatico-compressed pinned chunks.
+3. If the plan carries a compressed-materialization physical sidecar, exact runtime bounds verify wider-to-narrower casts for columns containing non-null values before the table is normalized to that complete physical schema. Such a sidecar exists only for scans the pinned cache serves with pin-time-narrowed columns (the plan-time residency gate), or for fresh DuckDB-native scans whose VARCHAR outputs are [dictionary carriers](optimizations.md#dictionary-carrier); other fresh unpinned scans carry no sidecar and skip normalization entirely. A dictionary carrier the source returned as strings (a non-`DICT_FSST` native segment) passes as the carrier's STRING form, and a carrier whose keys exceed the 512 KiB cap is decoded. A resident cached input without an override is restored to the native schema when its stored numeric carrier is narrow. Fresh feature-off scans retain their existing natural shape and types. See [Compressed Materialization](compressed-materialization.md) for the narrowing/restoration rules and [Compressed Pinning](compressed-pinning.md) for Simpatico-compressed pinned chunks.
 4. The result is wrapped in a `data_batch` tagged with the split's target `memory_space` and returned as a `pipelineable_operator_data` for the downstream pipeline.
 
 The operator handles two split shapes transparently, both delivered as `scan_operator_input`: a **fresh read** (the input carries a `scan_info`, materialized via the ingestible) and a **pinned-cache hit** (the input carries a resident `data_batch`, filtered when required and normalized to the planned carrier schema). The operator never sees the source format directly.
@@ -164,6 +164,23 @@ Plain Parquet virtual-only queries with no physical value dependency or potentia
 
 Positional deletes and deletion vectors identify original rows **within a data file**. On qualified virtual-column scans, safe reader comparisons or AST-capable dynamic filters can run before deletion using cuDF's original UINT64 row indices. Virtual columns reuse those indices; source indices are needed only for multiple sources, and paths remain per source. The GPU delete operation validates source/range bindings and releases hidden positions before gathering survivors. A filename-only query may need additional row indices for delete matching after reader filtering.
 
+**Position deletes.** A Parquet position delete or deletion vector applies to the data file it
+names when that file is a data file of the snapshot, its data sequence number is at most the
+delete's, and it is stored in the delete's partition: the same spec ID and the same partition
+tuple. Floating-point partition values compare by their bits, so `-0.0` and `0.0` are two
+partitions. A value compares across the types a promoted column leaves in older and newer
+manifests: an int as a long, a float as a double, a decimal as one of more digits and the same
+scale. The value of a `day` transform compares as its number of days since 1970-01-01,
+whether a manifest writes it as a date or as an int: the specification has readers accept both.
+An unpartitioned spec is one partition, so its deletes apply to its own data files only.
+A name that is no data file of the snapshot is ignored, whatever scanned path it fits by suffix,
+and a name that is one means that file, also after file pruning and when another data file has
+a matching path suffix. A name is a data file's when it equals the path the manifest writes for
+that file, character for character, as the specification compares them and DuckDB's reader does:
+a name that differs by a `file:` scheme names no data file. That path and a scanned path are
+then compared in one function (`names_data_file`), as the inventory lists data files, without a
+`file:` scheme.
+
 Without virtual columns, scans carrying deletes suppress reader filtering and use interval deletion before query predicates. They add no internal position columns, alternative position budget or position-filter snapshot. Scans without deletes retain their existing reader filtering. Bulk/hybrid, mapped, Hive and unsafe-type routes retain their existing restrictions. Virtual scans preserve unsafe-expression evaluation even with empty delete sets. Without reader selection, deletion uses the existing interval mapping and rejects filtered rows without positions. See [working-set accounting](memory-management.md#parquet-scan-working-sets).
 
 Row mapping is a **list of runs, not one offset**. `build_batch_layout` emits one `batch_row_run` per (file, row group), because splits span files and pruning leaves gaps; the decoded row count must equal the sum of run rows or it throws.
@@ -186,7 +203,7 @@ execution      coalescer keeps data files with different applicable groups in se
                decode -> field mapping -> positional deletes -> equality deletes -> residual -> projection
 ```
 
-**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
+**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. Tuples compare across the types a promoted column or a `day` transform leaves in manifests, as they do for position deletes. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
 
 **Key bounds.** The planner can remove a delete file from a data file's list when their
 manifest ranges are disjoint for any equality key. NULL keys compare equal, so the null count
@@ -218,7 +235,7 @@ on their lists.
 **Allocation and lifetime.** Lowering builds the group tables once on each GPU the query can be admitted to, with a stream and allocator from that GPU's memory space. Those are the first `topology.gpus_per_query` of the configured GPUs, or all of them: admission takes that prefix and may shorten it further once the plan is complete, at which point the tables on the GPUs it leaves out are released. A scan's batches are spread over the admitted GPUs, and a batch must not depend on reaching another device's memory. The first of them reads and decodes the delete files, as a single GPU does. Each other one receives a group's distinct keys in one buffer, copied with `memory::enqueue_device_copy` (a peer copy where the pools allow it, host staging otherwise), and builds its own hash table over them, so the files are read and decoded once. A batch probes the tables of the device it runs on, and one that finds none there fails instead of passing through. The tables count against their space's capacity and remain resident until the scan is released. They have no build reservation or spill path. If a read or an allocation fails on any device during planning, Sirius releases the tables of every device and follows the query's fallback policy. Equality deletes use eager preparation, including when the same scan has deletion vectors.
 
 **Delete discovery** (`iceberg_metadata_reader.{
-  hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields it does not expose (`content_offset`, `content_size_in_bytes`, `referenced_data_file`), which a `read_avro` query over the containing manifest supplies. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
+  hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields (`content_offset`, `content_size_in_bytes`, `referenced_data_file`) and the partition an entry is stored under. For a snapshot with position deletes, `iceberg_manifests()` supplies each manifest's spec ID from the manifest list, in the transaction that read the entries (a list that does not name a manifest of those entries is another table's and declines the scan), and `read_avro` queries supply the tuples on every statement: one per spec over the manifests that list a position delete (those that hold a deletion vector apart), and one per spec over the data manifests of a spec under which a position delete is stored with a partition tuple. Each manifest is given to `read_avro` as a file to open by its name (`{'filename': ...}`); given as a string, a name with `[`, `*` or `?` is a pattern and may open another file. A query binds its manifests by name to the union of their columns, so tuples of one spec that name different fields decline the scan and a field written in two types is read in one both cast to. DuckDB has no such type for a date and an int, the two ways a `day` value is written: that query fails, and each of its manifests is read by a query of its own, on a new connection. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
 
 Parquet position-delete files share `parquet_delete_reader` for local and remote reads. Remote reads retain the filesystem's access and consistency rules. Reading a fixed object version requires a caller-supplied identity check and backend enforcement.
 
@@ -257,6 +274,12 @@ failures, and typed planning refusals retain their own outcomes.
 
 The catalog lookup runs on a connection of its own. A catalog credential only the statement's transaction can see fails that lookup, which declines the scan.
 
+**Row lineage.** Iceberg V3 exposes `_row_id` and `_last_updated_sequence_number` as virtual columns
+on the GPU. The scan uses stored values when present. Otherwise, it derives `_row_id` from the
+file's first row ID plus the original row position and takes `_last_updated_sequence_number`
+from the file's data sequence number. Files without lineage return NULL for both columns.
+Filters on these columns run after the scan computes their values.
+
 Known unsupported bindings **decline at plan time** (`sirius_plan_get.cpp`); file-schema checks and admitted deletion-vector reads run during metadata preparation. Execution-time failures stop and drain the query before the [CPU replay policy](scan-contracts-design.md#cpu-replay-policy) is applied.
 
 Currently declined:
@@ -267,6 +290,10 @@ Currently declined:
 - **`allow_moved_paths = true`.** It rewrites every data-file path to `<table_path>/data/<name>`, while delete discovery calls `iceberg_metadata()` without the flag and keeps the manifests' original paths; the two would not match and the deletes would be dropped.
 - **Schema changes outside `iceberg_flat_v1`**, including nested transformations, date/timestamp or decimal evolution, files lacking complete field IDs, and missing columns whose partition-constant semantics cannot be proved. Existing matching-schema support for these types is unchanged.
 - **A deletion vector whose Puffin footer descriptor contradicts its manifest entry**, or whose decoded position count contradicts the entry's `record_count`.
+- **Unproven row lineage** (`iceberg_row_lineage`). The scan declines when required lineage
+  metadata is missing or inconsistent, or when it cannot read the stored lineage safely.
+- **Unproven position-delete applicability** (`iceberg_position_order`). The scan declines when
+  sequence, file identity, or partition metadata cannot establish which files a delete applies to.
 
 Any code opening its own `Connection` on this path must bracket it with `SiriusContext::InternalQueryGuard` on **that connection's** context — the bracket is per-connection, so a caller's guard does not cover a connection it opens.
 
@@ -335,7 +362,7 @@ For nested types (`STRUCT`, `LIST`, `MAP`), one DuckDB column maps to multiple p
   hpp, cpp}`, `balancing_strategy.hpp`, `round_robin_strategy.{
   hpp, cpp}`, `config.hpp`.
 
-`sirius_scan_manager` prepares scan-side state before a query runs and drives metadata production for every `GPU_SCAN` source. It owns a configurable thread pool, the cuCascade io registry and the contexts built from it — the default `cucascade::io::ioctx` (uring for `backend: native`) plus contexts built on first use for other schemes, such as REST for `s3://` — the `fs_cache` of each context that has one, and the registry of pinned-table entries. It runs alongside the GPU pipeline executors and is independent of the data-repository machinery used between intermediate operators.
+`sirius_scan_manager` prepares scan-side state before a query runs and drives metadata production for every `GPU_SCAN` source. It owns a configurable thread pool, the cuCascade io registry and the contexts built from it — the default `cucascade::io::ioctx` (uring for `backend: native`; cuFile for `backend: cufile`) plus contexts built on first use for other schemes, such as REST for `s3://` — the `fs_cache` of each context that has one, and the registry of pinned-table entries. It runs alongside the GPU pipeline executors and is independent of the data-repository machinery used between intermediate operators.
 
 ### Components
 
@@ -360,6 +387,37 @@ For nested types (`STRUCT`, `LIST`, `MAP`), one DuckDB column maps to multiple p
    - **Cache miss** — a `split_provider` is built over the operator's ingestible and stored with that query's scan entry.
 3. **Execution.** Preparation starts after GPU consumers are ready. Parquet/Iceberg coalescing runs asynchronously on NUMA-assigned metadata workers. These attempts, and attempts with query-owner or native-reader sources, use the manager's shared coordinator pool by default; `coordinator_workers: 0` selects a dedicated thread per attempt. All drivers use the same control steps to schedule coalescing and validate ready inputs, select a GPU, and publish batches to each operator's connector. Later scans can progress before earlier scans close. See [execution domains and ownership](scan-contracts-design.md#execution-and-ownership).
 4. **Teardown.** The coordinator closes each connector after all of its preparation lanes settle. Preparation errors are reported through the query completion handler, which preserves the first error. Once closed and drained, the operator's `all_ports_empty()` returns true and `get_next_task_hint()` returns `nullopt`. Success requires both preparation and GPU work to drain. Failure or interruption stops new preparation and publication and drains workers and consumers before resources are released. `quiesce(query_id)` drains that query's preparation and waits for its final control step to return, while retaining its providers; after execution work retires, `reset(query_id)` releases that query's state without stopping the shared pool.
+
+Preparation payloads are finally released outside the publication gate and live unit mutex.
+Out-of-lock unit cleanup and failure reporting remain counted until physical disposal
+finishes. Control steps are serialized, and teardown drains metadata, query-owner and
+native-reader work. An explicit unit retirement may dispose of detached owners concurrently
+with unrelated source work. The final quiescence check waits for that retirement credit.
+Lookahead counters measure scheduling occupancy and can settle before detached owners
+are destroyed. Release callbacks may make bounded,
+nonthrowing gate observations or notifications, but must not synchronously drain or destroy
+their own coordinator. Stop closes admission immediately; the control driver cancels units
+and discards pending work in bounded slices. It stops the per-query dispatcher shared by
+preparation and cached scan work.
+Pending jobs are discarded without running their computation; their captures are released
+outside the gate and remain accounted until disposal completes. Other queries retain their
+own dispatchers. After preparation becomes quiescent, late stop notifications leave the
+retired dispatcher untouched; query work leases still protect the remaining execution users.
+Explicit unit retirement returns registry membership, not a physical
+byte reservation. External ready snapshots, provider caches and published consumer inputs
+keep their existing ownership; preparation quiescence does not invalidate them.
+
+The normal C++ suite includes `[preparation_cleanup]`. Linux allocation-refusal
+tests are hidden and require the existing test-only interposer explicitly:
+
+```bash
+pixi run cmake --build --preset release --target sirius_host_allocation_fault
+pixi run env LD_PRELOAD="$PWD/build/release/libsirius_host_allocation_fault.so" \
+  build/release/test/cpp/sirius_unittest '[preparation_allocation_fault]'
+```
+
+This interposer checks ordinary `operator new` on the armed thread, not all native,
+aligned, device or process allocations.
 
 ### split_provider
 
@@ -441,7 +499,7 @@ Pinning drives the source's `gpu_ingestible` to completion (`materialize_all_bat
 - **GPU tier** (`materialize_all_batches`): each resulting batch is stored as a GPU-resident `cudf::table`, round-robining placement across the GPU memory spaces. Placement is deterministic so re-pinning the same source yields identical per-chunk placement (required by the merge path below).
 - **HOST tier** (`materialize_pin_to_host`): each resulting batch is converted on its round-robin GPU to a `host_data_representation` that preserves carrier type and decimal scale on that GPU's NUMA-local host space, then the GPU table is freed before the next batch. Peak GPU residency is therefore ~one batch, so a host pin never needs the whole table to fit in GPU memory.
 
-Pinned scans preserve these chunk boundaries. Host-affinity task placement rotates independently among the GPUs of each host NUMA domain; a shared counter across domains would repeatedly select the same local GPU for alternating host spaces. When a query is admitted onto a subset, the rotation covers only the admitted GPUs of that domain, so the chunks a pinned scan holds on one domain spread evenly over that domain's admitted GPUs. Each admitted set has its own counter per domain, so queries admitted to different subsets do not disturb each other's rotation. A chunk on a domain with no admitted GPU gets no locality preference; the task creator places it like any other unpreferred task. A chunk that is resident on a GPU outside the admitted set is still moved by the task creator's clamp.
+Pinned scans preserve these chunk boundaries. Host-affinity task placement rotates independently among the GPUs of each host NUMA domain; a shared counter across domains would repeatedly select the same local GPU for alternating host spaces. When a query is admitted onto a subset, the rotation covers only the admitted GPUs of that domain, so the chunks a pinned scan holds on one domain spread evenly over that domain's admitted GPUs. Each admitted set has its own counter per domain, so queries admitted to different subsets do not disturb each other's rotation. A chunk on a domain with no admitted GPU gets no locality preference; the task creator places it like any other unpreferred task. A GPU-tier chunk that is resident on a GPU outside the admitted set is given to the admitted GPUs in rotation (`resident_gpu_placement`). The rotation balances the moved chunks as a whole: the admitted GPUs each take the same number of them, to within one. It does not balance each excluded GPU's chunks. With excluded owners alternating `2, 3, 2, 3` over admitted GPUs `0, 1`, the chunks of GPU 2 all go to GPU 0 and the chunks of GPU 3 all go to GPU 1. It does not balance each query either: queries admitted to the same set share one cursor, so the moved chunks of one of two concurrent queries can land unevenly.
 
 ### Storage and matching
 
@@ -572,7 +630,7 @@ A DuckDB column inside a row group is a sequence of *segments*, each compressed 
 Decode splits into two entry points sharing the same run/segment descriptors:
 
 - **Fixed-width columns** — `gpu_decode_table()` (`gpu_native_decode.cuh`). Codecs: `UNCOMPRESSED`, `CONSTANT`, `RLE`, `BITPACKING`. Floating-point columns additionally decode DuckDB's `ALP`/`ALPRD` adaptive-lossless codecs. The dispatcher synchronizes the stream once before returning so columns come back with `null_count` populated.
-- **Varchar columns** — `gpu_decode_strings_column()` (`gpu_decode_strings.cuh`). Codecs: `UNCOMPRESSED`, `DICTIONARY`, `FSST`, `DICT_FSST`. The per-segment max-string-length stat captured during the metadata walk sizes the cuDF chars buffer up front, so the string path runs async modulo at most one host sync (the chars-buffer read-back, which only fires when that upper bound is unknown or pathological).
+- **Varchar columns** — `gpu_decode_strings_column()` (`gpu_decode_strings.cuh`). Codecs: `UNCOMPRESSED`, `DICTIONARY`, `FSST`, `DICT_FSST`. The per-segment max-string-length stat captured during the metadata walk sizes the cuDF chars buffer up front, so the string path runs async modulo at most one host sync (the chars-buffer read-back, which only fires when that upper bound is unknown or pathological). A column planned as a dictionary carrier goes through `gpu_decode_strings_dictionary_column()` instead when every run is `DICT_FSST` with no `FSST_ONLY` segment: it emits one deduplicated keys column for all segments plus INT32 codes, never materializing the rows' strings. It returns null when a run uses another codec, so the caller takes the string path, and decodes to strings from the state it already prepared a column with an `FSST_ONLY` segment, with no keys (every row NULL), or whose keys exceed the carrier cap; a segment dictionary larger than the cap skips building the keys. On every `DICT_FSST` read, whether or not the column is carried, dictionary entry lengths past the segment's dictionary region and row indices past its dictionary throw; the string path reads its index check back once per column with `DICT_FSST` segments.
 
 Each string codec lives in its own translation unit under `src/cuda/scan/strings/` (`uncompressed.cu`, `dictionary.cu`, `fsst.cu`, `dict_fsst.cu`) over shared device primitives in `src/cuda/scan/detail/` and `src/cuda/scan/strings/`; the fixed-width codecs live in `src/cuda/scan/` (`gpu_decode_bitpacking.cu`, `gpu_decode_rle.cu`, `gpu_decode_alp.cu`, `gpu_native_decode.cu`).
 
@@ -627,9 +685,9 @@ When filter pushdown is enabled and the `gpu_expression_translator` successfully
 
 3. **Reader-level filter pushdown:** the cuDF AST is set on `parquet_reader_options` via `set_filter()`, so cuDF applies the filter inside `read_parquet`. When the reader applies the row filter, `materialize_table` reports `ROW_FILTERED` (or `ROW_FILTERED_AND_PROJECTED` once hive partitions are assembled), so the scan operator skips a redundant post-decode filter.
 
-   Before cuDF 26.12, the reader's bloom filter probe is wrong for some column types (rapidsai/cudf#24319). The reader filter (`_reader_pushdown_expression`) therefore leaves out equalities on the types listed by `has_unreliable_bloom_filter_probe()`, and they are applied post-decode. From cuDF 26.12 the list is empty.
-
    `NOT IN` translates to inequalities joined by `NULL_LOGICAL_AND`, preserving SQL NULL semantics. It must not become `NOT` over an OR of equalities: the reader rewrites those equalities to Bloom membership probes, whose positive answers only mean a row group may contain a value. Negating those answers can discard mixed groups that also contain rows satisfying `NOT IN`.
+
+Independently of pushdown, a hash join's dynamic filter can carry the smallest and largest build key. A plain Parquet scan drops the row groups whose footer statistics lie outside that range, when a split is planned (read-ahead hints) and again when it is decoded. See [Key ranges](dynamic-filters.md#key-ranges).
 
 Reader-side pushdown is a per-split decision: an FLBA-decimal safety probe can disable it for a file, in which case the cached DuckDB filter expression is evaluated through `expression_evaluator` on the decoded batch in `post_filter_and_project`.
 
@@ -649,7 +707,7 @@ Only statically-known DuckDB `TableFilter`s participate in this DuckDB-native me
 
 **Files:** Sirius glue in `src/io/` (`path_utils.{hpp,cpp}`, `ioctx_resolver.hpp`, `parquet_helpers.{hpp,cpp}`, `s3/sirius_httpfs.{hpp,cpp}`) and `src/scan_manager/` (`sirius_scan_manager.cpp`, `uring_gauges_sampler.{hpp,cpp}`); the io library itself is cuCascade's, under `cucascade/include/cucascade/io/` plus `cucascade/include/cucascade/cudf/datasource.hpp`
 
-Sirius does not build its own IO stack. The `cudf::io::datasource` implementation, the backends (local io_uring, native REST/S3 over io_uring), the pinned file cache and the path→backend registry come from the io library of the cuCascade submodule (`cucascade::io`, built in-tree with `CUCASCADE_BUILD_IO=ON` and linked as `cuCascade::cucascade_io`; the `cudf::io::datasource` bridge itself lives in the cudf layer, `cuCascade::cucascade_cudf`). Sirius code names these types explicitly (`cucascade::io::ioctx`, `cucascade::io::datasource`, ...); `sirius::io` holds only the glue listed above. This section covers how Sirius uses the layer. For its internals — the reactors, per-backend behaviour, the cache's state machine — the reference is the doc comments in cuCascade's headers under `cucascade/include/cucascade/io/` (in the `cucascade/` submodule); the REST transport is described in cuCascade's `docs/io/rest-transport.md`. The layer is read-only: it has no write API.
+Sirius does not build its own IO stack. The `cudf::io::datasource` implementation, the backends (local io_uring, native REST/S3 over io_uring, cuFile), the pinned file cache and the path→backend registry come from the io library of the cuCascade submodule (`cucascade::io`, built in-tree with `CUCASCADE_BUILD_IO=ON` and linked as `cuCascade::cucascade_io`; the `cudf::io::datasource` bridge itself lives in the cudf layer, `cuCascade::cucascade_cudf`). Sirius code names these types explicitly (`cucascade::io::ioctx`, `cucascade::io::datasource`, ...); `sirius::io` holds only the glue listed above. This section covers how Sirius uses the layer. For its internals — the reactors, per-backend behaviour, the cache's state machine — the reference is the doc comments in cuCascade's headers under `cucascade/include/cucascade/io/` (in the `cucascade/` submodule); the REST transport is described in cuCascade's `docs/io/rest-transport.md`. The scan path only reads; DISK spill writes (see [DISK I/O and ownership](memory-management.md#disk-io-and-ownership)) use the same layer's write API through separate per-space contexts.
 
 ### Architecture
 
@@ -660,29 +718,30 @@ Header paths below are relative to `cucascade/include/cucascade/`.
 | `cucascade::io::datasource` | `cudf/datasource.hpp` | `cudf::io::datasource` implementation bound to one context and one opened `io_object`. Routes each read through the context's `fs_cache` when it has one, otherwise straight to the context. Also carries the per-scan `cache_handle` that `fadvise` registers. |
 | `ioctx` | `io/io_context.hpp` | Abstract backend context, shared by every scan and every GPU. Owns the optional `fs_cache` (`initialize_cache`) and an always-present `metadata_store`; exposes host and device reads over one prepared-slice backend hook (`mixed_readv_async_io`); `start()` / `shutdown()` start and stop its reactors. |
 | `templated_ioctx<Reactor>` | `io/templated_ioctx.hpp` | The context over a backend reactor (uring, REST). Owns the pool of reactors. `next_reactor` picks at most two of them for a read; the read's slices are split by bytes into one grouped request per picked reactor, all sharing one `grouped_coordinator`, and each is pushed onto its reactor's queue. |
-| `io_context_registry` | `io/datasource_factory.hpp` | Path→backend registry, built from `scan_manager_config::to_io_config()`. Registers uring (claims existing regular files) and REST (`s3://`), with no catch-all. `lookup_path` resolves a path to a backend type, and an unclaimed path to none; `make_ioctx(type)` builds a context and returns null when the backend's factory fails or declines (for example REST with an unconfigured object store). |
-| `cache::fs_cache` | `io/cache/fs_cache.hpp` | Pinned-memory chunk cache that replaced Sirius's `prefetching_cache`: lock-free per-chunk state machine, caller-driven prefetch and a background evictor. Serves partial reads and populates itself on read. Built only under `cache.mode: cucs`. |
+| `io_context_registry` | `io/datasource_factory.hpp` | Path→backend registry, built from `scan_manager_config::to_io_config()`. Registers uring and cuFile (local regular files), and REST (`s3://`), with no catch-all. `lookup_path` resolves a path to a backend type: `backend: native` uses uring locally, `backend: cufile` uses cuFile locally and keeps REST for `s3://`, and unclaimed paths return no backend; `make_ioctx(type)` builds a context and returns null when the backend's factory fails or declines (for example REST with an unconfigured object store). |
+| `cache::fs_cache` | `io/cache/fs_cache.hpp` | Pinned-memory chunk cache that replaced Sirius's `prefetching_cache`: lock-free per-chunk state machine, caller-driven prefetch and a background evictor. Serves partial reads and populates itself on read. Built only under `cache.mode: cucs` on supporting backends (uring and REST, not cuFile). |
 | `cache::metadata_store` | `io/cache/metadata_store.hpp` | Per-ioctx identity/profile metadata cache: one entry per exact path and parser profile, carrying the opened object's identity (a strong ETag for REST objects, `{device, inode, size, ctime_ns}` from the local descriptor, an open-local handle otherwise). Reuse requires the same identity; same-identity registration keeps the first value. `invalidate(path, profile)` drops one profile. Always present, independent of the `fs_cache`; Sirius parks parsed parquet footers here to avoid repeated parsing. |
 | `semi_future` / `try_t` / `completion_controller` | `exec/` | Async primitives the io layer is built on. Sirius's same-name headers re-export `cucascade::exec`; `thread_pool.hpp` and `scoped_dispatcher.hpp` keep Sirius's priority queues and dispatch-failure handling. |
 
 ### Reactor model
 
-The uring and REST contexts are `templated_ioctx`s over a pool of *reactors*. A reactor is one worker thread plus its own backend state and request queue: for uring, one io_uring ring, 64 MiB of pinned staging in whole host blocks (at most 64 slots, at least one block) and a two-tier priority queue; for REST, an io_uring ring driving up to `rest.max_connections` (default 128 with kTLS loaded, 64 without) keep-alive HTTP/1.1 connections, kTLS or user-space TLS for HTTPS endpoints, and a two-tier queue. There is no shared queue across reactors. The reactors of a REST pool share one non-copyable `rest_reactor::reactor_context` (configuration, authorizer, staging resource), held by `shared_ptr`.
+The uring and REST contexts are `templated_ioctx`s over a pool of *reactors*. A reactor is one worker thread plus its own backend state and request queue: for uring, one io_uring ring, 64 MiB of pinned staging in whole host blocks (at most 64 slots, at least one block) and a two-tier priority queue; for REST, an io_uring ring driving up to `rest.max_connections` (default 128 with kTLS loaded, 64 without) keep-alive HTTP/1.1 connections, kTLS or user-space TLS for HTTPS endpoints, and a two-tier queue. There is no shared queue across reactors. The cuFile context has one reactor per GPU, each with its
+own lane threads; see [Local cuFile Reads](#local-cufile-reads). The reactors of a REST pool share one non-copyable `rest_reactor::reactor_context` (configuration, authorizer, staging resource), held by `shared_ptr`.
 
-- `ioctx::start()` starts each reactor in turn — allocating its staging and launching its worker thread — so a failure such as a pinned staging allocation propagates out of `start()`. `uring_n_reactors` reactors serve uring (default 2 below 32 CPU hardware threads, 4 otherwise) and `rest_n_reactors` serve REST (per routed REST context, i.e. per distinct resolved object-store configuration, shared by all GPUs; unnamed, clamp(T/6, 8, 16) without kTLS and clamp(T/6, 4, 16) with it, or with kTLS one per steered NIC IRQ CPU (at least 4) when there are fewer than 16; `0` sizes each pool from the egress NIC's queue IRQs and pins each reactor to one IRQ CPU when the IRQs are steered to a strict subset of the NIC node's cores — see [`rest_n_reactors`](configuration.md#scan-manager--io-configuration)).
+- `ioctx::start()` starts each reactor in turn — allocating its staging and launching its worker thread — so a failure such as a pinned staging allocation propagates out of `start()`. `uring_n_reactors` read reactors spread over the GPUs (default 2 below 32 CPU hardware threads, 4 otherwise), plus a write reactor per GPU started by its first write, serve uring and `rest_n_reactors` serve REST (per routed REST context, i.e. per distinct resolved object-store configuration, shared by all GPUs; unnamed, clamp(T/6, 8, 16) without kTLS and clamp(T/6, 4, 16) with it, or with kTLS one per steered NIC IRQ CPU (at least 4) when there are fewer than 16; `0` sizes each pool from the egress NIC's queue IRQs and pins each reactor to one IRQ CPU when the IRQs are steered to a strict subset of the NIC node's cores — see [`rest_n_reactors`](configuration.md#scan-manager--io-configuration)).
 - **Routing.** `next_reactor` takes the next starting point of a rotating counter, ranks the reactors by `queued_bytes()` (approximate bytes not yet expanded into physical operations) and returns the least backlogged two (for REST, the least backlogged `rest.fan_out`, default 2); rotation breaks ties so synchronous reads do not stick to reactor zero. A multi-slice read is balanced by bytes across the reactors returned (whole slices), a single-slice read goes to the first.
 - **Per-reactor loop.** A uring reactor takes one request off its queue at a time (high tier first, see below) and works through it in order. Each loop pass it expands at most `slices_per_pass` slices of that request into physical operations, submits them, then waits for completions (a 20 ms poll tick when nothing completes). A future resolves, and its callbacks run, on the reactor thread that completed the request's last operation.
 - **Failure.** A reactor whose loop hits a fatal error closes its admission and fails its in-flight, active and queued requests with that error; it is not restarted, and later requests routed to it are failed as canceled. The other reactors keep serving, but `next_reactor` does not skip the dead one (its near-zero backlog makes it a likely pick), so a share of reads keeps failing until the process restarts. Sirius neither detects nor restarts a dead reactor.
 
 **Read priority.** Every read API (`ioctx`, `fs_cache`, and the datasource's `*_read_ranges_async`) takes an `io_priority` — `automatic` (the default), `high` or `low` — that picks the uring reactor queue tier. `automatic` resolves by call shape: device reads and single-range host reads (what an executor thread is blocked on) go `high`; multi-range host reads (`host_readv_async_io`, `host_read_ranges_async`, so the DuckDB-native decoder's column-chunk reads) and the `fs_cache` readahead prefetches go `low`. A uring reactor's queue is two lock-free moodycamel queues sharing one lightweight semaphore (`cucascade::io::tiered_blocking_queue`): the worker always takes a high request before a low one, and when a high request arrives while a low one is active it parks the low request at the next slice boundary, runs the high one, then resumes the parked request before taking any other low request. Physical reads already planned for the parked slice still complete first, so a high read waits behind at most one slice of low work plus what is already in flight. REST reactors take high requests before low ones from the same two-tier queue but do not park an active request.
 
-**Range batching.** Because a local read does not prefer bulk I/O (`prefers_bulk_io() == false`), `mixed_readv_async_io` splits a host-only multi-slice read into queue entries of at most `uring.range_batch_slices` slices (default 8) after balancing it across the two selected reactors; all entries share one coordinator, so the caller still sees one future. Reads with a device slice are never split.
+**Uring range batching.** Because a local uring read does not prefer bulk I/O (`prefers_bulk_io() == false`), `mixed_readv_async_io` splits a host-only multi-slice read into queue entries of at most `uring.range_batch_slices` slices (default 8) after balancing it across the two selected reactors; all entries share one coordinator, so the caller still sees one future. Reads with a device slice are never split.
 
 ### Sirius wiring
 
-- **Configuration.** `scan_manager_config` embeds cuCascade's config structs (`uring`, `rest`, `cache`, `object_store`); `to_io_config()` copies them and the reactor counts into the `cucascade::io::io_config` the registry is built from, maps `backend` (`native`) onto cuCascade's enum, and applies the cache mode. `uring_n_reactors` defaults to 4 and `uring.slices_per_pass` to 4 in both; `uring.n_max_concurrent_scans` is 0 in both, but `sirius_config` re-defaults it when it resolves a configuration: to the pipeline pool size for uring (an explicit 0 keeps the local readahead off) and to max(8, 2x the pool) for REST. `backend: kvikio` and the `scan_manager.kvikio` block are rejected with an error to use `native`, not loaded as aliases.
-- **Contexts.** The scan manager owns the registry. Its constructor builds and starts the default context — uring for `backend: native` — and throws if that fails. Contexts for other backends, such as REST for `s3://`, are built on first use (`ioctx_for_type` / `ioctx_for_path`), started, and then shared by every query and GPU. Each context gets its `fs_cache` when it is built (`init_cache_for`) when `cache.mode` is `cucs` and the backend can use one.
-- **Backend failures.** cuCascade's logging is compiled out and its registry reports a throwing factory only as a null context, so Sirius derives the likely cause itself (`explain_ioctx_failure`): for REST, the empty `object_store` fields (a WARN, since REST is then disabled by configuration); for uring, a missing HOST-tier memory space or an invalid `uring.*` setting. A context built on first use whose factory fails is reported once and its backend then resolves to no context; a `start()` failure on such a context propagates to the caller and the next use retries. For the default context the cause goes into the thrown exception. A requested `fs_cache` that cuCascade declined to build is reported with a WARN.
+- **Configuration.** `scan_manager_config` embeds cuCascade's config structs (`uring`, `rest`, `cufile`, `cache`, `object_store`); `to_io_config()` copies them and the reactor counts into the `cucascade::io::io_config` the registry is built from, maps `backend` (`native` / `cufile`) onto cuCascade's enum, and applies the cache mode. `uring_n_reactors` defaults to 4 and `uring.slices_per_pass` to 4 in both; `uring.n_max_concurrent_scans` is 0 in both, but `sirius_config` re-defaults it when it resolves a configuration: to the pipeline pool size for uring (an explicit 0 keeps the local readahead off) and to max(8, 2x the pool) for REST. `backend: kvikio` and the `scan_manager.kvikio` block are rejected with an error to use `native`, not loaded as aliases.
+- **Contexts.** The scan manager owns the registry. Its constructor builds and starts the default context — uring for `backend: native`, cuFile for `backend: cufile` — and throws if that fails. Contexts for other backends, such as REST for `s3://`, are built on first use (`ioctx_for_type` / `ioctx_for_path`), started, and then shared by every query and GPU. Each context gets its `fs_cache` when it is built (`init_cache_for`) when `cache.mode` is `cucs` and the backend can use one. cuFile cannot, so it does not run scan readahead even if `cache.mode: cucs` or a positive readahead budget is configured.
+- **Backend failures.** cuCascade's logging is compiled out and its registry reports a throwing factory only as a null context, so Sirius derives the likely cause itself (`explain_ioctx_failure`): for REST, the empty `object_store` fields (a WARN, since REST is then disabled by configuration); for uring, a missing HOST-tier memory space or an invalid `uring.*` setting; for optional cuFile contexts, build support and exposed `cufile.*` read settings. The mandatory local cuFile context instead uses the public config constructor directly, preserving its actual exception text rather than losing it in the registry's noexcept factory. A context built on first use whose factory fails is reported once and its backend then resolves to no context; a `start()` failure is logged and propagated, not cached; the next lookup rebuilds the context. For the default context the cause goes into the thrown exception; explicitly selecting cuFile does not silently switch to an unrelated backend after initialization failure. A requested `fs_cache` that cuCascade declined to build is reported with a WARN.
 - **Opening files.** Every Sirius open goes through `sirius::io::open_datasource(io_ctx, path[, hint])` (`src/io/path_utils.hpp`). It normalizes the path with Sirius's own `strip_file_scheme`, which parses a `file:` URI with DuckDB's `Path` (strips the scheme, folds `.`, `..` and empty segments, percent-decodes; any other path comes back byte-identical), and then calls `cucascade::io::open_datasource`. The `fs_cache` generations key on object identity, and the `metadata_store` keys on normalized path and parser profile while checking that identity, so normalization avoids path aliases in the metadata index. cuCascade's own `strip_file_scheme` strips the scheme and percent-decodes but does not fold segments.
 - **`[uring_gauges]` sampler.** When the default context is a `uring_ioctx`, the scan manager owns a `uring_gauges_sampler` (`src/scan_manager/uring_gauges_sampler.hpp`): a thread named `uring_gauges` that wakes every 250 ms and, only while the log sink accepts DEBUG, polls `uring_ioctx::reactor_gauges()` and logs one line per non-idle reactor — `[uring_gauges] reactor=… inflight=… max_inflight=… pending_ops=… active_slices=… queued_requests=… queued_low=… queued_MiB=… started=… preemptions=… MiB_s=…`, then the high-tier (`hq_*`) and low-tier (`lq_*`) queue-delay windows: count, sum and max in ms, and the non-empty log2-µs histogram buckets. Above DEBUG it costs a timed wakeup and does not reset the reactors' gauge windows. The scan manager stops it in `stop()`, before the contexts are released. REST contexts have no gauges. The default context's startup DEBUG line reports `n_reactors`, `slices_per_pass` and `range_batch_slices`.
 
@@ -691,7 +750,7 @@ The uring and REST contexts are `templated_ioctx`s over a pool of *reactors*. A 
 A scan resolves each file to a context — `split_provider` receives `ioctx_for_path` as a `sirius::io::ioctx_resolver` (`src/io/ioctx_resolver.hpp`) — and opens it with `sirius::io::open_datasource`. The backend creates an `io_object` (a local file's descriptors; for S3 a HEAD, or a suffix GET under the footer-probe hint) and `cucascade::io::open_datasource` wraps it in a `cucascade::io::datasource` bound to the context. Each cuDF read on the datasource forwards to the context:
 
 - With an `fs_cache`, `host_read` / `device_read` ask the cache to classify every requested chunk. Resident pieces are copied from pinned host chunks, loadable pieces become cache-backed `prepared_io_slice`s, and gaps become ordinary prepared slices; the mixed batch is then dispatched through the context's asynchronous backend hook.
-- Without one, the read becomes prepared slices directly. That is the case under `cache.mode: none` (uring reads with `O_DIRECT`), under `cache.mode: os` (uring reads buffered through the OS page cache), Under `os` the readahead stays enabled by configuration, but it has no pinned cache to fill: `fadvise` does nothing on a context without an `fs_cache`.
+- Without one, the read becomes prepared slices directly. That is the case under `cache.mode: none` (uring reads with `O_DIRECT`), under `cache.mode: os` (uring reads buffered through the OS page cache), and always for cuFile (cuFile registers the file's `O_DIRECT` descriptor when the filesystem gives one, whatever the cache mode). For native reads under `os` the readahead stays enabled by configuration, but it has no pinned cache to fill: `fadvise` does nothing on a context without an `fs_cache`.
 
 One `grouped_coordinator` owns the future of a logical read across all its grouped requests and physical operations. The future resolves, or reports the first error, only after every published operation has settled. A cache fill publishes its chunks when its own operation completes, so a later failure does not discard completed cache data.
 
@@ -699,10 +758,59 @@ One `grouped_coordinator` owns the future of a logical read across all its group
 
 | Backend | Context | Scheme | Notes |
 |---------|---------|--------|-------|
-| io_uring | `uring::uring_ioctx` (a `templated_ioctx<uring_reactor>`) | local files | `uring_n_reactors` reactors, each one worker thread with one ring and a 64 MiB pinned staging budget. A reactor chooses 256 KiB–16 MiB operations; compatible operations use `O_DIRECT`, with buffered fallback for unsupported or misaligned remainders (and buffered reads throughout under `cache.mode: os`). |
+| io_uring | `uring::uring_ioctx` (a `templated_ioctx<uring_reactor>`) | local files | `uring_n_reactors` read reactors spread over the GPUs and one lazily started write reactor per GPU, each one worker thread pinned to the GPU's NUMA node with one ring and a 64 MiB pinned staging budget. A reactor chooses 256 KiB–16 MiB operations; compatible operations use `O_DIRECT`, with buffered fallback for unsupported or misaligned remainders (and buffered reads throughout under `cache.mode: os`). |
 | REST / object store | `rest::rest_ioctx` (a `templated_ioctx<rest_reactor>`) | `s3://` | `rest_n_reactors` reactors (`0` = NIC-sized), each one worker thread with its own io_uring ring and up to `rest.max_connections` HTTP/1.1 connections; physical GETs of 4–16 MiB by default (`rest.min_segment_bytes` / `rest.max_segment_bytes`). See [S3 / Object-Store Backend](#s3--object-store-backend). |
+| cuFile | `cufile::cufile_ioctx` | local regular files | One reactor per GPU in `cufile.devices` (default: the GPU Sirius reads into), pinned to the CPUs of the GPU's NUMA node. A reactor has `cufile.lanes` read lanes and as many write lanes; each lane issues synchronous `cuFileRead` / `cuFileWrite` calls through its slot of a registered GPU arena. Host I/O goes through a host-only io_uring reactor. No `fs_cache` or scan readahead, regardless of cache mode. |
 
 A new backend is added in cuCascade (a reactor satisfying its `io_reactor_c` concept, plus a registry entry); on the Sirius side it then needs a case in the switches over `io_context_type`.
+
+### Local cuFile Reads
+
+`scan_manager.backend: cufile` selects cuCascade's cuFile context for local
+regular files; it does not replace the native REST backend. S3 reads,
+LIST and globs remain on REST.
+See [cuFile configuration](configuration.md#scan_managercufile--local-cufile-reads-iocufileconfighpp)
+for a YAML example and all read tunables.
+
+The scan manager builds a `cufile::cufile_ioctx` with one reactor per GPU in
+`cufile.devices`, which defaults to (and must list exactly) the GPUs Sirius reads into
+rather than every visible GPU. Each GPU has an arena of
+`(cufile.read_slots_per_lane + 1) x cufile.lanes x cufile.lane_bytes` of `cudaMalloc`
+memory registered with cuFile (per slot by default), and a reactor has two sets of
+`cufile.lanes` lanes, one reading and one writing. A lane is a thread, pinned to the CPUs
+of the GPU's NUMA node, that takes one slot of the arena and blocks in one synchronous
+`cuFileRead` / `cuFileWrite` at a time, so the lane count is the GPU's queue depth. The
+arena lives
+outside RMM for the life of the process; `SiriusContext::initialize` reserves it
+(`reserve_cufile_arenas`) before the GPU memory pools claim the device, for cuFile scans
+and for spills to a DISK space on a GDS mount.
+
+A device read is cut on the submitting thread into 4 KiB-aligned segments of at most
+`lane_bytes` (8 MiB); the destinations of one request that lie within
+`coalesce_gap_bytes` of each other share a segment. A lane reads the segment into its
+slot, never past the end of the file, and copies each destination's bytes out
+device-to-device on a stream of the segment's own; a completion thread frees the slot once
+the copies are done.
+Coalescing is per request, so `scan_manager.cufile_bulk_read` (default `on`)
+sends cuFile scans down the bulk route of `materialize_parquet`: one vectored
+`device_read_ranges_async` per file per split, decoded by cuDF's hybrid scan reader, as REST
+scans are; the files of a multi-file split are read together, after the worker's stream
+has drained (so no read holds arena slots behind the previous split's decode). The scan
+manager registers its cuFile context for that route
+(`sirius::io::bulk_read_registration`), and `sirius::io::prefers_bulk_read` is the one
+decision both `prefers_bulk_materialize` and the Iceberg reader-position eligibility read.
+With the knob `off` the scan keeps cuDF's general reader, which issues one
+`device_read_async` per contiguous run of column chunks, so runs are split into segments
+but never coalesced with each other.
+
+A device read is ordered after the work already queued on the caller's stream, through
+an event recorded on the submitting thread. Completion is host-observed: the read future
+settles only when the destination is ready. Host reads go through a host-only io_uring
+reactor the cuFile reactor owns. A file cuFile could not register moves its device bytes
+through a pinned host bounce buffer of the lane (`pread` / `pwrite`) instead. Neither
+cache mode nor an explicit readahead budget enables cuFile scan readahead. To inspect
+`cufile.log`, configure cuFile's JSON logging settings via `CUFILE_ENV_PATH_JSON` before
+first initialization; see the configuration section above.
 
 ### S3 / Object-Store Backend
 
@@ -771,7 +879,7 @@ Connection limits, GET-size bounds, the logical merge-gap hint, footer-probe siz
 
 Under `cache.mode: cucs`, each context whose backend can use it gets a `cache::fs_cache`, and `cucascade::io::datasource` forwards reads to it. The cache resolves hits immediately, claims missing chunks, and builds `prepared_io_slice`s that describe the caller's logical range plus contiguous host memory, cache fragments, and/or a device destination. It dispatches misses through the context's asynchronous backend hook; reactors see only this prepared buffer shape and a per-slice completion callback, not cache lookup policy.
 
-A cache is attached only when the backend can benefit from it — `ioctx::can_use_fs_cache()` is true iff the backend supports vectored host reads or staged host-to-device reads (uring and REST do). The backend's staging block size must also equal the cache chunk size; otherwise cuCascade runs the context without a cache, and Sirius logs a WARN.
+A cache is attached only when the backend can benefit from it — `ioctx::can_use_fs_cache()` is true iff the backend supports vectored host reads or staged host-to-device reads (uring and REST do, cuFile does not). The backend's staging block size must also equal the cache chunk size; otherwise cuCascade runs the context without a cache, and Sirius logs a WARN.
 
 The cache does two things beyond classic prefetch:
 

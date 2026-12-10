@@ -1,0 +1,16 @@
+[package]
+name = "sirius-substrait"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "Engine-side Substrait plan consumer for Sirius."
+publish = false
+
+[dependencies]
+percent-encoding = "2"
+prost = "0.14"
+sirius-plan-builder.workspace = true
+substrait = { version = "0.66", features = ["protox"] }
+
+[target.'cfg(not(unix))'.dependencies]
+url = "2"

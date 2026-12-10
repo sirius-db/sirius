@@ -59,7 +59,7 @@ Data repositories are thread-safe containers managed by a `shared_data_repositor
 - Support partitioned storage (multiple partitions per repository)
 - Provide `add_data_batch()` for producers and `pop_next_data_batch()` for consumers (non-blocking; returns `nullptr` if empty)
 - Track total size and per-partition sizes
-- Registered in the query's `shared_data_repository_manager` for downgrade candidate selection
+- Registered in the query's `shared_data_repository_manager` for downgrade candidate selection; the `data_repository_manager_registry` also holds the query's spill order, which orders that selection (see [Memory Management](memory-management.md#candidate-selection-strategy))
 
 ### Logical batch positions
 
@@ -87,7 +87,7 @@ Operators that reorder rows or combine unrelated sequences explicitly discard it
 
 Each in-flight query owns its own `shared_data_repository_manager`. The `sirius::data::data_repository_manager_registry` (held by `SiriusContext`) maps `query_id_t` → `shared_ptr<shared_data_repository_manager>`; managers are held by `shared_ptr` because a downgrade worker may still be sweeping a manager when its query ends. The registry exposes `get_all()` (a snapshot) for downgrade candidate selection, and the downgrade executor takes the registry — not a single manager — so it can sweep every active query.
 
-`query_id_t` is a strongly-typed id minted once per `SiriusContext::StandaloneQueryScope`. It drives repository ownership and cleanup scope, scheduling priority (`query_priority_bits`), and log correlation. Operator ids are assigned per plan by `pipeline::assign_operator_ids`, which combined with the per-query manager makes `(operator_id, port_id)` collisions across concurrent queries impossible.
+`query_id_t` is a strongly-typed id minted when the shared execution window opens for a native or DuckDB caller. It drives repository ownership and cleanup scope, scheduling priority (`query_priority_bits`), and log correlation. Operator ids are assigned per plan by `pipeline::assign_operator_ids`, which combined with the per-query manager makes `(operator_id, port_id)` collisions across concurrent queries impossible.
 
 ## Port System
 
