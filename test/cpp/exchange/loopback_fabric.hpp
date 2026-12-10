@@ -26,7 +26,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -49,6 +48,8 @@ using sirius::exchange::worker_t;
  */
 class loopback_hub {
  public:
+  enum class write_completion { normal, on_sender_shutdown, on_both_shutdown };
+
   struct options {
     /// Deliver each poll's notifications in a random order.
     bool shuffle = false;
@@ -58,18 +59,20 @@ class loopback_hub {
     std::optional<std::uint64_t> fail_after_writes;
     /// The most bytes one write may carry, as fabric::max_write_bytes() reports it.
     std::optional<std::size_t> max_write_bytes;
-    /// status() reports a write pending for this long after it was posted, whether it then ends
-    /// or fails.
-    std::chrono::milliseconds write_delay{0};
+    /// Hold even failed writes pending until the sender, or both endpoints, poll during shutdown.
+    write_completion complete_writes = write_completion::normal;
   };
 
-  loopback_hub(worker_t world, options opts) : _opts(opts), _inboxes(world), _recv(world, nullptr)
+  loopback_hub(worker_t world, options opts)
+    : _opts(opts), _inboxes(world), _recv(world, nullptr), _shutdown_polled(world)
   {
   }
   explicit loopback_hub(worker_t world) : loopback_hub(world, options{}) {}
 
   /// The most bytes one write has carried.
   [[nodiscard]] std::size_t largest_write() const noexcept { return _largest_write.load(); }
+
+  [[nodiscard]] std::size_t completed_writes() const noexcept { return _completed_writes.load(); }
 
   std::unique_ptr<fabric> attach(worker_t worker, frame_ring& send, frame_ring& recv)
   {
@@ -120,7 +123,7 @@ class loopback_hub {
           dst,
           peer);
       }
-      pending w{peer, std::move(notification), nullptr, false, std::chrono::steady_clock::now()};
+      pending w{peer, std::move(notification), nullptr, false};
       if (_hub._opts.fail_after_writes && _posted >= *_hub._opts.fail_after_writes) {
         w.failed = true;
       } else {
@@ -150,7 +153,12 @@ class loopback_hub {
       if (it == _writes.end()) {
         throw sirius::invalid_input_exception("loopback: unknown write {}", id);
       }
-      if (std::chrono::steady_clock::now() - it->second.posted < _hub._opts.write_delay) {
+      auto const when = _hub._opts.complete_writes;
+      if (when != write_completion::normal && !_hub._shutdown_polled[_worker].load()) {
+        return write_status::pending;
+      }
+      if (when == write_completion::on_both_shutdown &&
+          !_hub._shutdown_polled[it->second.peer].load()) {
         return write_status::pending;
       }
       if (it->second.failed) {
@@ -161,6 +169,7 @@ class loopback_hub {
       RMM_CUDA_TRY(cudaEventDestroy(it->second.done));
       _hub.deliver(it->second.peer, {_worker, std::move(it->second.notification)});
       _writes.erase(it);
+      ++_hub._completed_writes;
       return write_status::done;
     }
 
@@ -181,13 +190,14 @@ class loopback_hub {
       std::move(taken.begin(), taken.end(), std::back_inserter(out));
     }
 
+    void progress_shutdown() override { _hub._shutdown_polled[_worker].store(true); }
+
    private:
     struct pending {
       worker_t peer;
       std::string notification;
       cudaEvent_t done;
       bool failed;
-      std::chrono::steady_clock::time_point posted;
     };
 
     loopback_hub& _hub;
@@ -212,6 +222,8 @@ class loopback_hub {
   std::mutex _mutex;
   std::vector<std::vector<fabric_notification>> _inboxes;
   std::vector<frame_ring*> _recv;
+  std::vector<std::atomic<bool>> _shutdown_polled;
+  std::atomic<std::size_t> _completed_writes{0};
 };
 
 }  // namespace sirius::test::exchange_utils

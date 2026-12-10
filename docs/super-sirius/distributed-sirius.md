@@ -102,7 +102,9 @@ allocations, and a pool block could be reused while a peer's write into it is st
   a peer's error or a stall past the timeout, it tries to notify every peer and calls `on_error` once.
 - **Stop.** A batch counts as sent once its last frame is posted. At shutdown the transport
   sends queued ends and aborts, then polls posted writes for up to `stop_timeout` (10 s by
-  default). It drops batches with unposted frames. For same-host staging, polling a completed copy
+  default). While waiting, it also polls its receive agent so peers can finish direct writes
+  into its ring during simultaneous shutdown. It drops batches with unposted frames.
+  For same-host staging, polling a completed copy
   sends the notification that tells the peer to read its mirror. For a TCP lane, the fabric
   reports the write as done when it queues the copied frame for the lane thread. A network
   write that fails after the transport exits can therefore go unreported.

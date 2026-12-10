@@ -947,6 +947,7 @@ void transport::run()
     while (!e.writes.empty()) {
       // Read before the poll, so a write that ended in time is never counted as late.
       auto const late = clock::now() >= deadline;
+      e.fab.progress_shutdown();
       if (e.finish_writes()) { continue; }
       if (late) {
         throw sirius::internal_exception(

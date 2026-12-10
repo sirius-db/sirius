@@ -140,6 +140,10 @@ class fabric {
 
   /// Appends the notifications received since the last call to @p out.
   virtual void poll(std::vector<fabric_notification>& out) = 0;
+
+  /// Drives the receive endpoint while stopping so peers can finish writes into this worker.
+  /// Incoming notifications may be discarded.
+  virtual void progress_shutdown() = 0;
 };
 
 }  // namespace sirius::exchange

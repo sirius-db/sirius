@@ -756,9 +756,10 @@ TEST_CASE("a transport destroyed once its batches are sent still ends their writ
   // may tear down the moment wait_sent() returns.
   stream_id const stream = sirius::exchange::make_stream_id(5, 1);
   auto const query       = sirius::exchange::query_of(stream);
+  using completion       = loopback_hub::write_completion;
   SECTION("the peer receives the batch")
   {
-    cluster c(2, 4, 4, {.write_delay = std::chrono::milliseconds{300}}, env().host);
+    cluster c(2, 4, 4, {.complete_writes = completion::on_sender_shutdown}, env().host);
     auto& sender = *c.workers[0].t;
     sender.send(stream, 1, gpu_batch(sample_table(1'000)));
     sender.close(stream, 1);
@@ -778,7 +779,7 @@ TEST_CASE("a transport destroyed once its batches are sent still ends their writ
     cluster c(2,
               4,
               4,
-              {.write_delay = std::chrono::minutes{1}},
+              {.complete_writes = completion::on_both_shutdown},
               env().host,
               {.stop_timeout = std::chrono::milliseconds{200}});
     auto& sender = *c.workers[0].t;
@@ -794,11 +795,16 @@ TEST_CASE("a transport destroyed once its batches are sent still ends their writ
     REQUIRE(got.wait_for([&] { return got.error != nullptr; }, std::chrono::seconds{10}));
     std::lock_guard lock{got.mutex};
     CHECK(got.batches.empty());
+    CHECK_THROWS_WITH(std::rethrow_exception(got.error),
+                      Catch::Matchers::ContainsSubstring("had not ended 200 ms after the stop"));
   }
   SECTION("a write that fails while the stop waits for it is told to the peer")
   {
-    cluster c(
-      2, 4, 4, {.fail_after_writes = 0, .write_delay = std::chrono::milliseconds{300}}, env().host);
+    cluster c(2,
+              4,
+              4,
+              {.fail_after_writes = 0, .complete_writes = completion::on_sender_shutdown},
+              env().host);
     auto& sender = *c.workers[0].t;
     sender.send(stream, 1, gpu_batch(sample_table(1'000)));
     sender.close(stream, 1);
@@ -808,6 +814,32 @@ TEST_CASE("a transport destroyed once its batches are sent still ends their writ
     REQUIRE(got.wait_for([&] { return got.error != nullptr; }, std::chrono::seconds{10}));
     std::lock_guard lock{got.mutex};
     CHECK(got.batches.empty());
+    CHECK_THROWS_WITH(std::rethrow_exception(got.error),
+                      Catch::Matchers::ContainsSubstring("a write to a peer failed"));
+  }
+}
+
+TEST_CASE("two stopping transports progress each other's direct writes", "[exchange][transport]")
+{
+  cluster c(
+    2, 4, 4, {.complete_writes = loopback_hub::write_completion::on_both_shutdown}, env().host);
+  auto const stream = sirius::exchange::make_stream_id(5, 1);
+  auto const query  = sirius::exchange::query_of(stream);
+  for (worker_t from = 0; from < 2; ++from) {
+    // One frame each. Keep both writes pending until both workers enter the shutdown loop.
+    c.workers[from].t->send(stream, 1 - from, gpu_batch(sample_table(10)));
+    REQUIRE(c.workers[from].t->wait_sent(query, std::chrono::seconds{30}));
+  }
+  REQUIRE(c.hub.completed_writes() == 0);
+
+  std::thread other([&] { c.workers[0].t->stop(); });
+  c.workers[1].t->stop();
+  other.join();
+
+  CHECK(c.hub.completed_writes() == 2);
+  for (auto const& w : c.workers) {
+    CHECK(w.got->batches.empty());
+    CHECK_FALSE(w.got->error);
   }
 }
 
