@@ -25,9 +25,12 @@
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
+using sirius::exec::group_membership;
 using sirius::plan::execution;
 using sirius::plan::execution_bindings;
 using sirius::test::exchange_utils::loopback_workers;
+using sirius::test::exchange_utils::next_group_id;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -381,5 +384,67 @@ TEST_CASE("an execution that is destroyed before its run ends on the exchange", 
     CHECK_FALSE(service.has_retired(query));
   }
   CHECK(service.has_retired(query));
+  con.Rollback();
+}
+
+TEST_CASE("the query group of an execution's bindings ends the execution on the exchange",
+          "[plan][execution][query_group]")
+{
+  auto con     = engine_connection();
+  auto runtime = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(1, gpu_of(con));
+  auto& service = *ranks.all[0].service;
+  auto plans    = q6_plans({share_of(tpch().lineitem(), 0, 1)});
+  auto bindings = bindings_of(ranks, "ended by its group", {1});
+  // Whatever number of members the host states, the execution's one fragment is the group. The
+  // deadline ends a run that would hang.
+  bindings.group = group_membership{next_group_id(), {4, 2min}};
+
+  con.BeginTransaction();
+  {
+    auto const query = query_of(plans, bindings);
+    execution run(*con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    REQUIRE_FALSE(run.complete().has_value());
+    CHECK_FALSE(service.has_retired(query));
+    wait_within_two_minutes(run, service, query);
+    CHECK(service.has_retired(query));
+    CHECK(runtime->query_groups().live_groups() == 0);
+    CHECK(runtime->admission_counts().active_queries == 0);
+    auto const rows = rows_of(*run.take_result());
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+  }
+  {
+    // The id of the group ended with it, so it refuses the fragment of another execution. No
+    // group ends that execution on the exchange: the execution does.
+    bindings.execution_id = "refused by its group";
+    auto const query      = query_of(plans, bindings);
+    execution run(*con.context, bindings);
+    for (const auto& plan : plans) {
+      run.add(*plan.c_plan());
+    }
+    REQUIRE_FALSE(run.complete().has_value());
+    CHECK_THROWS_WITH(run.wait(), ContainsSubstring("has ended"));
+    CHECK(service.has_retired(query));
+  }
+  {
+    // Destroyed before its run, the fragment never joined its group.
+    bindings.execution_id = "never joined its group";
+    bindings.group        = group_membership{next_group_id(), {1, 2min}};
+    auto const query      = query_of(plans, bindings);
+    {
+      execution run(*con.context, bindings);
+      for (const auto& plan : plans) {
+        run.add(*plan.c_plan());
+      }
+      REQUIRE_FALSE(run.complete().has_value());
+      CHECK_FALSE(service.has_retired(query));
+    }
+    CHECK(service.has_retired(query));
+    CHECK(runtime->query_groups().live_groups() == 0);
+  }
   con.Rollback();
 }

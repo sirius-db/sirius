@@ -2,6 +2,7 @@
 #include "plan/execution.hpp"
 
 #include "c_api/plan_internal.hpp"
+#include "exchange/exchange_service.hpp"
 #include "exchange/fragment_edges.hpp"
 #include "plan/port_contract.hpp"
 #include "sirius/exception.hpp"
@@ -62,6 +63,7 @@ void execution::plan_release::operator()(const sirius_plan* plan) const noexcept
 execution::execution(duckdb::ClientContext& context, execution_bindings bindings)
   : _context(context), _bindings(std::move(bindings))
 {
+  if (_bindings.group) { _bindings.group->options.expected_members = 1; }
 }
 
 execution::~execution()
@@ -73,7 +75,9 @@ execution::~execution()
 
 void execution::close_ports()
 {
-  if (auto const ports = std::exchange(_open_ports, std::nullopt)) {
+  auto const ports = std::exchange(_open_ports, std::nullopt);
+  // A query group that the fragment joined has ended the execution there.
+  if (ports && !ports->service->has_retired(ports->query)) {
     exchange::end_query(*ports->service, ports->query);
   }
 }

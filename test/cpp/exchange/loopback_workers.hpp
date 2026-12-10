@@ -6,7 +6,9 @@
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -44,5 +46,14 @@ struct loopback_workers {
     }
   }
 };
+
+/// A query group id that no other test of this process has used. The ranks of a world run in
+/// one engine, which remembers the ids of its ended groups, so the fragment of each rank needs a
+/// group of its own, and no test can use the id of another.
+inline std::uint64_t next_group_id()
+{
+  static std::atomic<std::uint64_t> next{0};
+  return ++next;
+}
 
 }  // namespace sirius::test::exchange_utils
