@@ -1,0 +1,59 @@
+# Stale workflow action
+#
+# Every day this workflow reviews open issues and PRs, commenting if they are
+# stale (90 days issues and 45 days PRs). Issues and PRs are marked with a
+# `stale` label and if 30 days passes with no further update then the issue or
+# PR is closed with a message. Users can use the `stale ignore` label for both
+# issues and PRs to skip the stale check.
+#
+# In addition to the daily scheduled cron, this workflow runs on-demand from the
+# Actions page via workflow_dispatch and as a dry-run in PRs modifying this
+# workflow file.
+#
+# The labels `stale` and `stale ignore` were manually created as a part of this
+# deployment, given we do not manage labels via code currently.
+#
+# The version of the `actions/stale` runner was also added to our Actions
+# permissions policy (Settings > Actions > General) for this workflow.
+name: Stale
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/stale.yml'
+  schedule:
+    - cron: "0 0 * * *" # Run every 24 hours
+
+jobs:
+  check:
+    permissions:
+      issues: write
+      pull-requests: write
+    runs-on: ubuntu-slim
+    steps:
+      - name: Check for stale issues and PRs
+        uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        env:
+          STALE_ISSUE_DAYS: 90
+          STALE_PR_DAYS: 45
+          STALE_CLOSE_DAYS: 30
+        with:
+          debug-only: ${{ github.event_name == 'pull_request' }} # Dry run on PRs for testing
+
+          stale-issue-message: ':robot: This issue is stale because it has been open ${{ env.STALE_ISSUE_DAYS }} days with no activity. Authors or maintainers please comment with an update to keep this issue open and reset the timer. Maintainers can also add the `stale ignore` label to exempt this issue from stale checks if additional time is needed. If there is no further activity, this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
+          close-issue-message: ':robot: This issue was closed because it has had no activity for ${{ env.STALE_CLOSE_DAYS }} days after being marked `stale`. If needed, you can reopen this issue and post a comment on why the issue should be reopened.'
+          exempt-issue-labels: 'stale ignore'
+          days-before-issue-stale: ${{ env.STALE_ISSUE_DAYS }}
+          days-before-issue-close: ${{ env.STALE_CLOSE_DAYS }}
+          stale-issue-label: 'stale'
+
+          stale-pr-message: ':robot: This PR is stale because it has been open ${{ env.STALE_PR_DAYS }} days with no activity. Authors or maintainers please comment with an update to keep this issue open and reset the timer. Maintainers can also add the `stale ignore` label to exempt this issue from stale checks if additional time is needed. If there is no further activity, this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
+          close-pr-message: ':robot: This PR was closed because it has had no activity for ${{ env.STALE_CLOSE_DAYS }} days after being marked `stale`. If needed, you can reopen this PR and post a comment on why the PR should be reopened.'
+          exempt-pr-labels: 'stale ignore'
+          exempt-draft-pr: false # Review draft PRs
+          days-before-pr-stale: ${{ env.STALE_PR_DAYS }}
+          days-before-pr-close: ${{ env.STALE_CLOSE_DAYS }}
+          stale-pr-label: 'stale'
+
+          operations-per-run: 500

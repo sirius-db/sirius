@@ -98,138 +98,7 @@ The `duckdb/` and `sirius-duckdb/vcpkg/` directories are third-party submodules.
 
 ## Migrating your local clone from `dev` to `main`
 
-Sirius's default branch was renamed from `dev` to `main`
-([#1859](https://github.com/sirius-db/sirius/issues/1859)) — if your local clone or `gh-stack`
-predates that change, follow the steps below before continuing to develop. The old `main` is
-preserved as `legacy-main`, and a snapshot of `dev`'s tip at migration time is preserved as
-`legacy-dev`; both are read-only archives. GitHub automatically re-targeted open PRs and branch
-protection at the time of the rename.
-
-### Migration commands
-
-:warning: Run each command on its own — don't chain them.
-
-The commands you need depend on what your `origin` remote actually points to, not on how you
-originally cloned. Check first:
-
-```bash
-git remote -v
-```
-
-If you already have a local branch named `main` (common in this repo), check it for unpushed
-work before continuing — the steps below reuse the name `main` and expect it to be free.
-
-```bash
-git branch --list main
-```
-
-If it exists and has nothing you need, remove it:
-
-```bash
-git branch -D main
-```
-
-Skipping this step is what causes the `git branch -m dev main` command below to fail with
-`fatal: a branch named 'main' already exists`.
-
-#### `origin` is your personal fork
-
-This is the common case for Self-contained PR contributors, whether you cloned with
-`gh repo clone <your-fork>` (which sets this remote layout up for you automatically) or with
-plain `git clone` against your fork's URL.
-
-Add `upstream` if you don't already have it — skip this if `gh repo clone` already set it up:
-
-```bash
-git remote add upstream git@github.com:sirius-db/sirius.git
-```
-
-```bash
-git fetch upstream
-```
-
-```bash
-git branch -m dev main
-```
-
-```bash
-git branch -u upstream/main main
-```
-
-```bash
-git remote set-head upstream -a
-```
-
-Push your local `main` to your fork so `origin/main` matches too:
-
-```bash
-git push origin main
-```
-
-**Your fork's own `dev` branch will not be renamed automatically** — GitHub's rename only applies
-to `sirius-db/sirius` itself, not to forks, so a stale `dev` will keep sitting on your fork
-indefinitely (and reappear if you or anyone else clones it again). Once you've confirmed `main`
-is pushed above, and after ensuring all open work has been migrated to `main`, change your fork's
-default branch first: on GitHub, go to your fork's **Settings → Branches** and switch the
-**Default branch** to `main`. GitHub refuses to delete whichever branch is currently the repo's
-default, so skipping this step will fail:
-
-```bash
-git push origin --delete dev
-```
-
-Skipping the default-branch change above is what causes this to fail with
-`error: refusing to delete the current branch: refs/heads/dev`.
-
-#### `origin` is `sirius-db/sirius` directly
-
-This is the [Stacked PRs](#stacked-prs) maintainer convention — your `origin` was deliberately
-pointed at the main repo instead of your fork, per that section's setup instructions.
-
-```bash
-git fetch origin
-```
-
-```bash
-git branch -m dev main
-```
-
-```bash
-git branch -u origin/main main
-```
-
-```bash
-git remote set-head origin -a
-```
-
-If you also have a fork remote from before switching to the Stacked PRs convention, it has the
-same stale-`dev` problem described above — push `main` and delete `dev` on it if you still use it.
-
-If you have a stack (`gh stack view` shows branches) that predates the rename, its trunk branch
-name is pinned locally in `.git/gh-stack` at the time the stack was created — it still
-references `dev` by name and won't automatically pick up the rename on its own. Re-sync it
-against the new trunk:
-
-```bash
-gh stack sync
-```
-
-Then confirm it picked up the new trunk correctly:
-
-```bash
-gh stack view
-```
-
-If `gh stack view` still shows `dev` as the trunk or reports errors resolving branches, do not
-continue adding to the stack — ask in `#sirius` before proceeding, since `.git/gh-stack`'s
-pinned trunk reference may need manual correction.
-
-#### Something else
-
-If `git remote -v` doesn't match either case above — a renamed remote, multiple forks, or a
-non-standard setup — the general pattern is the same regardless: rename your local `dev` to
-`main`, point its tracking at whichever remote actually has `main`, then run
-`git remote set-head <remote> -a`. Ask in `#sirius` if you're not sure which remote that is.
+For a migration guide from `dev` to `main`, please refer to this [archive](https://github.com/sirius-db/sirius/blob/f9336a76fc15cf9c613ea7dac4389fe5b3787e9c/CONTRIBUTING.md#migrating-your-local-clone-from-dev-to-main).
 
 ## Troubleshooting CI failures
 
@@ -287,6 +156,16 @@ must explain why the change is needed and meet the [PR reviewability](#pr-review
 
 An agent-based CI check to flag PRs that need an issue is planned as follow-up work. Until it is
 implemented and deployed, authors and reviewers are responsible for checking this policy.
+
+### Staleness
+
+Sirius uses a stale [workflow](.github/workflows/stale.yml) to mark and close stale issues and PRs.
+This check labels stale issues after 90 days and stale PRs after 45 days. Draft PRs are not checked
+for staleness. Once an issue or PR is labeled `stale`, a comment is added with next steps. Any
+activity on the issue or PR resets the staleness clock; however, if there is no activity
+for 30 days after being marked stale the issue or PR is closed. For issues and PRs that need more
+time, use the `stale ignore` label to exempt the item from the stale check. This is a new process
+so we are asking for feedback on it in our announcements discussion section.
 
 ### Reviewer assignment
 
