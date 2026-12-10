@@ -1,11 +1,8 @@
 # Dependencies
 find_package(cudf REQUIRED CONFIG)
-if(NOT VCPKG_BUILD)
-  # TODO: Remove with ast_compat.hpp and the cudf port patch after cudf#24173
-  # ships. Cover transitive AST includes regardless of source header order.
-  target_compile_options(
-    cudf::cudf
-    INTERFACE "$<$<COMPILE_LANGUAGE:CXX,CUDA>:SHELL:-include variant>")
+if(cudf_VERSION VERSION_LESS 26.12)
+  message(
+    FATAL_ERROR "Sirius requires cuDF 26.12 or newer, found ${cudf_VERSION}")
 endif()
 find_package(raft REQUIRED CONFIG) # raft must be found before cuvs
 find_package(cuvs REQUIRED CONFIG)
@@ -68,11 +65,12 @@ if(VCPKG_BUILD)
   find_package(cuco CONFIG REQUIRED)
 else()
   include(FetchContent)
+  set(_cuco_ref 9f69f1f17c1c45a2dc4038c29a26dc42dee9847f)
   FetchContent_Declare(
     cuco
-    URL https://github.com/NVIDIA/cuCollections/archive/4b26118c99866221f99f35f4e3bc74afdbe063bc.tar.gz
+    URL https://github.com/NVIDIA/cuCollections/archive/${_cuco_ref}.tar.gz
     URL_HASH
-      SHA256=cfff0dfe8552ca2a8e3c53d04c26ab4d95364d14c159aaf8a37b3971b78b609d
+      SHA256=16e015751eb4a7e7d7c1fa784f0e162395bfaafff89767eae5df393e6bd3d85d
     SOURCE_SUBDIR do-not-build FIND_PACKAGE_ARGS CONFIG)
   FetchContent_MakeAvailable(cuco)
   # The fetched sources are not configured, so define the header-only target.
@@ -80,6 +78,10 @@ else()
     add_library(cuco::cuco INTERFACE IMPORTED)
     set_target_properties(cuco::cuco PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
                                                 "${cuco_SOURCE_DIR}/include")
+    set(SIRIUS_CUCO_SOURCE_DIR "${cuco_SOURCE_DIR}")
+    if(NOT FETCHCONTENT_SOURCE_DIR_CUCO)
+      set(SIRIUS_CUCO_SOURCE_REF "${_cuco_ref}")
+    endif()
   endif()
 endif()
 
@@ -209,5 +211,4 @@ if(VCPKG_BUILD)
   endif()
 endif()
 
-# Rust telemetry instrumentation (C++ FFI via Corrosion)
-add_subdirectory(rust/crates/telemetry/bridge)
+add_subdirectory(rust)

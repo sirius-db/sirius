@@ -21,7 +21,14 @@
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/data/data_repository_manager.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace sirius {
 namespace pipeline {
@@ -32,6 +39,41 @@ namespace {
 void assign_if_unassigned(op::sirius_physical_operator& op, size_t& next_id)
 {
   if (!op.has_operator_id()) { op.operator_id = next_id++; }
+}
+
+//! The operator that owns @p wiring's port: the destination pipeline's first operator, or its
+//! sink if it has none.
+op::sirius_physical_operator& destination_operator(const repository_wiring& wiring)
+{
+  auto& dest_pipeline = *wiring.dest_pipeline;
+  return dest_pipeline.get_operators().empty() ? *dest_pipeline.get_sink().get()
+                                               : dest_pipeline.get_operators()[0].get();
+}
+
+//! A producer the consumer waits for before it can start.
+struct gating_producer {
+  std::weak_ptr<sirius_pipeline> pipeline;
+  std::int64_t priority;
+};
+
+struct spill_consumer {
+  std::weak_ptr<sirius_pipeline> pipeline;
+  std::vector<gating_producer> gates;
+};
+
+//! -1 when @p consumer has created a task or all its gating producers have finished, else the
+//! latest priority among the unfinished ones.
+std::int64_t consumer_rank(const spill_consumer& consumer)
+{
+  if (auto pipeline = consumer.pipeline.lock(); pipeline && pipeline->get_tasks_created() > 0) {
+    return -1;
+  }
+  std::int64_t rank = -1;
+  for (const auto& gate : consumer.gates) {
+    auto pipeline = gate.pipeline.lock();
+    if (pipeline && !pipeline->is_pipeline_finished()) { rank = std::max(rank, gate.priority); }
+  }
+  return rank;
 }
 
 }  // namespace
@@ -58,11 +100,8 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
                                    cucascade::shared_data_repository_manager& data_repo_manager)
 {
   for (const auto& wiring : wirings) {
-    auto& dest_pipeline = wiring.dest_pipeline;
-    auto* next_op       = dest_pipeline->get_operators().size() == 0
-                            ? dest_pipeline->get_sink().get()
-                            : &dest_pipeline->get_operators()[0].get();
-    const size_t op_id  = next_op->get_operator_id();
+    auto* next_op      = &destination_operator(wiring);
+    const size_t op_id = next_op->get_operator_id();
 
     data_repo_manager.add_new_repository(
       op_id, wiring.port_id, std::make_unique<::cucascade::shared_data_repository>());
@@ -71,9 +110,61 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 
     next_op->add_port(wiring.port_id,
                       std::make_unique<op::sirius_physical_operator::port>(
-                        wiring.barrier_type, repo, wiring.source_pipeline, dest_pipeline));
+                        wiring.barrier_type, repo, wiring.source_pipeline, wiring.dest_pipeline));
     wiring.source_op->add_next_port_after_sink({next_op, wiring.port_id});
   }
+}
+
+std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill_order(
+  const std::vector<repository_wiring>& wirings,
+  cucascade::shared_data_repository_manager& data_repo_manager)
+{
+  using repository = cucascade::shared_data_repository;
+
+  std::vector<spill_consumer> consumers;
+  std::unordered_map<const sirius_pipeline*, std::size_t> consumer_index;
+  std::unordered_map<const repository*, std::size_t> repository_consumer;
+  for (const auto& wiring : wirings) {
+    auto [it, inserted] = consumer_index.try_emplace(wiring.dest_pipeline.get(), consumers.size());
+    if (inserted) { consumers.push_back({wiring.dest_pipeline, {}}); }
+    auto const& dest_op = destination_operator(wiring);
+    // A PIPELINE input is consumed as it arrives, and a UNION drains its arms in turn, so neither
+    // waits for its producer to finish.
+    auto const streams = wiring.barrier_type == op::MemoryBarrierType::PIPELINE ||
+                         (wiring.barrier_type == op::MemoryBarrierType::PARTIAL &&
+                          dest_op.type == op::SiriusPhysicalOperatorType::UNION);
+    if (!streams) {
+      consumers[it->second].gates.push_back(
+        {wiring.source_pipeline,
+         static_cast<std::int64_t>(wiring.source_pipeline->get_priority())});
+    }
+    auto const op_id = dest_op.get_operator_id();
+    repository_consumer.emplace(data_repo_manager.get_repository(op_id, wiring.port_id).get(),
+                                it->second);
+  }
+
+  return [consumers           = std::move(consumers),
+          repository_consumer = std::move(repository_consumer)](std::vector<repository*>& repos) {
+    std::vector<std::optional<std::int64_t>> ranks(consumers.size());
+    std::vector<std::pair<std::int64_t, std::size_t>> keyed;
+    keyed.reserve(repos.size());
+    for (std::size_t i = 0; i < repos.size(); ++i) {
+      std::int64_t rank = -1;
+      if (auto it = repository_consumer.find(repos[i]); it != repository_consumer.end()) {
+        auto& cached = ranks[it->second];
+        if (!cached) { cached = consumer_rank(consumers[it->second]); }
+        rank = *cached;
+      }
+      keyed.emplace_back(rank, i);
+    }
+    std::sort(keyed.begin(), keyed.end(), std::greater<>{});
+    std::vector<repository*> ordered;
+    ordered.reserve(repos.size());
+    for (auto const& [rank, i] : keyed) {
+      ordered.push_back(repos[i]);
+    }
+    repos = std::move(ordered);
+  };
 }
 
 }  // namespace pipeline

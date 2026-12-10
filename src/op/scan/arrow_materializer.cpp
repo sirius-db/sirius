@@ -1,6 +1,7 @@
 /* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
 #include "op/scan/arrow_materializer.hpp"
 
+#include "cudf/column_data_buffer.hpp"
 #include "op/scan/arrow/arrow_device_import.hpp"
 #include "op/scan/arrow/arrow_string_offsets.hpp"
 #include "transparent/replay_admission.hpp"
@@ -236,8 +237,6 @@ std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
         cudaMemcpyAsync(destination, source, bytes, cudaMemcpyHostToDevice, stream.get()));
   };
   for (auto const& input : batch.columns) {
-    // create_null_mask returns the mask buffer type of the linked cuDF, so the same
-    // code builds against the pinned release and the nightly API.
     auto const mask_state =
       input.nulls ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED;
     auto mask = cudf::create_null_mask(rows, mask_state, stream, mr);
@@ -253,10 +252,14 @@ std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
       copy(offsets->mutable_view().head<uint8_t>(),
            input.offsets.data(),
            input.offsets.size() * sizeof(int32_t));
-      rmm::device_buffer chars(static_cast<std::size_t>(input.offsets.back()), stream, mr);
+      auto chars =
+        make_column_data_buffer(static_cast<std::size_t>(input.offsets.back()), stream, mr);
       copy(chars.data(), input.source, chars.size());
-      column = cudf::make_strings_column(
-        rows, std::move(offsets), std::move(chars), input.nulls, std::move(mask));
+      column = cudf::make_strings_column(rows,
+                                         std::move(offsets),
+                                         strings_data_buffer(std::move(chars)),
+                                         input.nulls,
+                                         std::move(mask));
     } else {
       column =
         cudf::make_fixed_width_column(input.type, rows, cudf::mask_state::UNALLOCATED, stream, mr);

@@ -10,6 +10,12 @@ on the GPU — no special syntax needed.
 **The default branch is `main`** — branch and open PRs against it. If your local clone or a
 stack still references `dev`, see `CONTRIBUTING.md`'s "Migrating your local clone" section.
 
+Before substantial implementation, search for an existing issue and record the proposed approach
+there, following [Issue before PR](CONTRIBUTING.md#issue-before-pr). Open or identify the issue
+before opening any non-exempt PR, including a draft. Link every implementing PR (including each
+PR in a stack); use `Refs #NNN` for partial work and `Closes #NNN` only when it completes the issue.
+For an exempt human-authored PR, explain the applicable exception in its description.
+
 Before opening a PR, read `CONTRIBUTING.md`'s "PR branching strategy" section to determine which
 of the three approved paths applies — most work is **Self-contained** (push to a personal fork,
 not `origin`); dependent changes use **Stacked PRs**; CI/critical changes that need same-repo

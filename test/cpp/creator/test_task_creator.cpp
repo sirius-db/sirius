@@ -25,15 +25,16 @@
 #include "pipeline/task_scheduler.hpp"
 #include "utils/telemetry_utils.hpp"
 
+#include <cudf/utilities/default_stream.hpp>
+
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
-#include <duckdb/main/connection.hpp>
-#include <duckdb/main/database.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -166,7 +167,6 @@ class testable_task_creator : public task_creator {
  public:
   testable_task_creator(sirius::exec::query_lifecycle_registry& lifecycle,
                         int num_threads,
-                        duckdb::ClientContext& client_context,
                         task_scheduler& task_sched,
                         sirius::memory::sirius_memory_reservation_manager& mem_res_mgr,
                         sirius::query_id_t query_id = sirius::make_query_id(1))
@@ -178,8 +178,7 @@ class testable_task_creator : public task_creator {
       _query_id(query_id)
   {
     lifecycle.open_query(query_id);
-    // Binding a client context registers the creator state.
-    this->set_client_context(query_id, client_context);
+    this->register_query(query_id, sirius::test::make_test_telemetry_context());
     this->set_task_scheduler(task_sched);
   }
 
@@ -247,9 +246,7 @@ class testable_task_creator : public task_creator {
 class test_fixture {
  public:
   test_fixture()
-    : db(nullptr),
-      con(db),
-      memory_manager([] {
+    : memory_manager([] {
         cucascade::memory::reservation_manager_configurator builder;
         const size_t gpu_capacity  = 2ull << 27;
         const double limit_ratio   = 0.75;
@@ -283,8 +280,6 @@ class test_fixture {
     return std::make_shared<mock_gpu_pipeline>(build_ctx);
   }
 
-  duckdb::DuckDB db;
-  duckdb::Connection con;
   std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> memory_manager;
   pipeline::pipeline_build_context build_ctx{nullptr};
   sirius::exec::query_lifecycle_registry lifecycle;
@@ -301,7 +296,7 @@ TEST_CASE("task_creator thread pool starts and stops", "[task_creator]")
   test_fixture fixture;
 
   testable_task_creator creator(
-    fixture.lifecycle, 2, *fixture.con.context, fixture.pipeline_exec, *fixture.memory_manager);
+    fixture.lifecycle, 2, fixture.pipeline_exec, *fixture.memory_manager);
 
   SECTION("Creator starts not running") { REQUIRE_FALSE(creator.is_running()); }
 
@@ -336,7 +331,7 @@ TEST_CASE("task_creator thread pool is idempotent", "[task_creator]")
   test_fixture fixture;
 
   testable_task_creator creator(
-    fixture.lifecycle, 2, *fixture.con.context, fixture.pipeline_exec, *fixture.memory_manager);
+    fixture.lifecycle, 2, fixture.pipeline_exec, *fixture.memory_manager);
 
   SECTION("Multiple start_thread_pool calls don't create extra threads")
   {
@@ -377,7 +372,7 @@ TEST_CASE("task_creator destructor stops thread pool", "[task_creator]")
 
   {
     testable_task_creator creator(
-      fixture.lifecycle, 2, *fixture.con.context, fixture.pipeline_exec, *fixture.memory_manager);
+      fixture.lifecycle, 2, fixture.pipeline_exec, *fixture.memory_manager);
     creator.start_thread_pool();
     // Destructor should stop threads
   }
@@ -396,7 +391,7 @@ TEST_CASE("get_operator_for_next_task records every pipeline the hint walk visit
   test_fixture fixture;
 
   testable_task_creator creator(
-    fixture.lifecycle, 2, *fixture.con.context, fixture.pipeline_exec, *fixture.memory_manager);
+    fixture.lifecycle, 2, fixture.pipeline_exec, *fixture.memory_manager);
 
   auto pipeline_a = std::make_shared<mock_gpu_pipeline>(fixture.build_ctx);
   auto pipeline_b = std::make_shared<mock_gpu_pipeline>(fixture.build_ctx);
@@ -434,7 +429,7 @@ TEST_CASE("get_operator_for_next_task with monostate hint and empty priority_sca
   test_fixture fixture;
 
   testable_task_creator creator(
-    fixture.lifecycle, 2, *fixture.con.context, fixture.pipeline_exec, *fixture.memory_manager);
+    fixture.lifecycle, 2, fixture.pipeline_exec, *fixture.memory_manager);
 
   // Create a mock operator with no ports (will return monostate)
   auto mock_op = std::make_unique<mock_sirius_physical_operator>();
@@ -454,7 +449,7 @@ TEST_CASE("get_operator_for_next_task for operator with data returns the operato
   test_fixture fixture;
 
   testable_task_creator creator(
-    fixture.lifecycle, 2, *fixture.con.context, fixture.pipeline_exec, *fixture.memory_manager);
+    fixture.lifecycle, 2, fixture.pipeline_exec, *fixture.memory_manager);
 
   // Create the source operator that we will call process_next_task on
   auto source_op = std::make_unique<mock_sirius_physical_operator>();
@@ -495,7 +490,7 @@ TEST_CASE("get_operator_for_next_task for operator with data returns the operato
   // REQUIRE(scheduled_nodes[0] == hint_op.get());
 }
 
-TEST_CASE("task_creator creates the boundary task of a distributed SORT_SAMPLE with no input",
+TEST_CASE("task_creator creates the first boundary task of a distributed SORT_SAMPLE with no input",
           "[task_creator]")
 {
   test_fixture fixture;
@@ -505,20 +500,26 @@ TEST_CASE("task_creator creates the boundary task of a distributed SORT_SAMPLE w
                       duckdb::OrderByNullType::NULLS_FIRST,
                       duckdb::make_uniq<duckdb::BoundReferenceExpression>(
                         duckdb::LogicalType::INTEGER, duckdb::idx_t{0}));
-  // A SORT_SAMPLE that takes its boundaries from other processes owes its boundary task.
-  struct one_partition final : sirius::op::cross_rank_sort_boundaries {
-    sirius::op::sort_boundaries make(request const&, ::cuda::stream_ref) override { return {}; }
+  // A SORT_SAMPLE that takes its boundaries from other processes owes its boundary tasks.
+  struct one_partition final : sirius::op::cross_worker_sort_boundaries {
+    void share(request const&, ::cuda::stream_ref) override {}
+    [[nodiscard]] bool ready() const override { return false; }
+    void on_ready(std::function<void()>) override {}
+    void throw_if_failed() const override {}
+    [[nodiscard]] std::size_t make_peak_bytes() const override { return 0; }
+    sirius::op::sort_boundaries make(::cuda::stream_ref) override { return {}; }
   };
   sirius_physical_sort_sample sample(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     std::move(orders),
     /*estimated_cardinality=*/1000,
+    sirius::op::split_equal_keys::no,
     /*sort_sample_bytes=*/1 << 20,
     /*max_partition_bytes=*/0);
-  sample.set_cross_rank_boundaries(std::make_shared<one_partition>());
+  sample.set_cross_worker_boundaries(std::make_shared<one_partition>());
   sample.operator_id = 0;
 
-  // This rank's upstream finished without producing a batch.
+  // This worker's upstream finished without producing a batch.
   cucascade::shared_data_repository repo;
   auto upstream = fixture.create_mock_pipeline();
   upstream->set_finished(true);
@@ -534,7 +535,7 @@ TEST_CASE("task_creator creates the boundary task of a distributed SORT_SAMPLE w
   sample.set_pipeline(pipeline);
 
   testable_task_creator creator(
-    fixture.lifecycle, 1, *fixture.con.context, fixture.pipeline_exec, *fixture.memory_manager);
+    fixture.lifecycle, 1, fixture.pipeline_exec, *fixture.memory_manager);
   pipeline->set_query_id(creator.query_id());
   creator.register_global_state(sample.operator_id,
                                 std::make_shared<gpu_pipeline_task_global_state>(
@@ -554,7 +555,129 @@ TEST_CASE("task_creator creates the boundary task of a distributed SORT_SAMPLE w
   REQUIRE(task.has_value());
   auto* local = dynamic_cast<gpu_pipeline_task_local_state*>((*task)->local_state());
   REQUIRE(local != nullptr);
-  auto* input = dynamic_cast<pipelineable_operator_data*>(local->_input_data.get());
-  REQUIRE(input != nullptr);
-  CHECK(input->get_data_batches().empty());
+  // The task that shares this process's sample takes no batch.
+  REQUIRE(local->_input_data != nullptr);
+  CHECK(local->_input_data->get_type() == sirius::op::operator_data_type::INPUT_FREE);
+}
+
+TEST_CASE(
+  "task_creator creates the second boundary task of a distributed SORT_SAMPLE once its "
+  "hook wakes the pipeline",
+  "[task_creator]")
+{
+  test_fixture fixture;
+
+  duckdb::vector<duckdb::BoundOrderByNode> orders;
+  orders.emplace_back(duckdb::OrderType::ASCENDING,
+                      duckdb::OrderByNullType::NULLS_FIRST,
+                      duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+                        duckdb::LogicalType::INTEGER, duckdb::idx_t{0}));
+  // The other processes' samples are in when the test says so.
+  struct gathered_later final : sirius::op::cross_worker_sort_boundaries {
+    void share(request const&, ::cuda::stream_ref) override { shared = true; }
+    [[nodiscard]] bool ready() const override { return shared && others_shared; }
+    void on_ready(std::function<void()> wake_up) override { wake = std::move(wake_up); }
+    void throw_if_failed() const override {}
+    [[nodiscard]] std::size_t make_peak_bytes() const override { return 0; }
+    sirius::op::sort_boundaries make(::cuda::stream_ref) override { return {}; }
+    std::atomic<bool> shared{false};
+    std::atomic<bool> others_shared{false};
+    std::function<void()> wake;
+  };
+  auto hook = std::make_shared<gathered_later>();
+  sirius_physical_sort_sample sample(
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+    std::move(orders),
+    /*estimated_cardinality=*/1000,
+    sirius::op::split_equal_keys::no,
+    /*sort_sample_bytes=*/1 << 20,
+    /*max_partition_bytes=*/0);
+  sample.set_cross_worker_boundaries(hook);
+  sample.operator_id = 0;
+
+  // This worker's upstream finished without producing a batch.
+  cucascade::shared_data_repository repo;
+  auto upstream = fixture.create_mock_pipeline();
+  upstream->set_finished(true);
+  auto port          = std::make_unique<sirius_physical_operator::port>();
+  port->type         = MemoryBarrierType::PIPELINE;
+  port->repo         = &repo;
+  port->src_pipeline = upstream;
+  sample.add_port("input", std::move(port));
+
+  // Records a nomination and queues it as well, so what the hook's wake-up nominates is what the
+  // manager loop makes a task of.
+  struct queueing_task_creator final : testable_task_creator {
+    using testable_task_creator::testable_task_creator;
+    void schedule(sirius_physical_operator* request) override
+    {
+      testable_task_creator::schedule(request);
+      task_creator::schedule(request);
+    }
+  };
+  queueing_task_creator creator(
+    fixture.lifecycle, 1, fixture.pipeline_exec, *fixture.memory_manager);
+  auto pipeline = fixture.create_mock_pipeline();
+  sirius_pipeline_build_state build_state;
+  build_state.add_pipeline_operator(*pipeline, sample);
+  build_state.set_pipeline_source(*pipeline, sample);
+  // As planner::query does: the query id first, since the operator reads it with its pipeline.
+  pipeline->set_query_id(creator.query_id());
+  pipeline->set_task_creator(&creator);
+  sample.set_pipeline(pipeline);
+  sample.set_query_lifecycle(fixture.lifecycle);
+  creator.register_global_state(sample.operator_id,
+                                std::make_shared<gpu_pipeline_task_global_state>(
+                                  pipeline, sirius::test::make_test_telemetry_context()));
+  creator.start_thread_pool();
+
+  auto* queue              = fixture.pipeline_exec.get_pipeline_task_queue();
+  auto const wait_for_task = [&] {
+    auto const deadline = std::chrono::steady_clock::now() + 10s;
+    while (queue->empty() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+  };
+  auto const gpus =
+    fixture.memory_manager->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  REQUIRE(!gpus.empty());
+  auto const stream = cudf::get_default_stream();
+
+  // The first task gives this process's sample and ends, as an executor would run it.
+  creator.schedule(&sample);
+  wait_for_task();
+  auto first = queue->try_pop();
+  REQUIRE(first.has_value());
+  auto* sharing = dynamic_cast<gpu_pipeline_task_local_state*>((*first)->local_state());
+  REQUIRE(sharing != nullptr);
+  REQUIRE(sharing->_input_data != nullptr);
+  sharing->_input_data->prepare_for_processing(gpus.front(), stream);
+  static_cast<void>(sample.execute(*sharing->_input_data, stream));
+  CHECK(hook->shared.load());
+
+  // No task is made while the other processes' samples are awaited, and nothing asked for one.
+  std::vector<std::shared_ptr<sirius_pipeline>> visited;
+  CHECK_FALSE(creator.get_operator_for_next_task(&sample, visited).is_ready);
+  auto const nominations = creator.get_schedule_count();
+
+  // The last sample is in: the hook's wake-up nominates the pipeline's head.
+  hook->others_shared = true;
+  REQUIRE(static_cast<bool>(hook->wake));
+  hook->wake();
+  REQUIRE(creator.get_schedule_count() == nominations + 1);
+  CHECK(creator.get_scheduled_nodes().back() == &sample);
+
+  // That nomination is the only one made: from it the task creator makes the task that makes the
+  // boundaries, which takes no batch either.
+  wait_for_task();
+  creator.stop_thread_pool();
+  REQUIRE(queue->size() == 1);
+  auto second = queue->try_pop();
+  REQUIRE(second.has_value());
+  auto* making = dynamic_cast<gpu_pipeline_task_local_state*>((*second)->local_state());
+  REQUIRE(making != nullptr);
+  REQUIRE(making->_input_data != nullptr);
+  CHECK(making->_input_data->get_type() == sirius::op::operator_data_type::INPUT_FREE);
+  // It is claimed: no third task.
+  CHECK(sample.get_next_task_input_data() == nullptr);
 }

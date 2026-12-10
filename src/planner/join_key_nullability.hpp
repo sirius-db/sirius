@@ -19,10 +19,19 @@
 #include <cstddef>
 
 namespace duckdb {
+struct JoinCondition;
 class LogicalComparisonJoin;
-}
+}  // namespace duckdb
 
 namespace sirius::planner {
+
+/**
+ * @brief Change a null-safe equality to plain equality, preserving its keys and statistics.
+ *
+ * @pre The condition uses `IS NOT DISTINCT FROM`, and the caller has proven that NULL matches can
+ *      be discarded.
+ */
+void replace_with_plain_equality(duckdb::JoinCondition& condition);
 
 /**
  * @brief Replace null-safe equality with equality when a catalog NOT NULL constraint proves

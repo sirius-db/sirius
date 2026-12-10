@@ -21,6 +21,7 @@
 
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -168,6 +169,75 @@ std::size_t membership_rep_bytes(membership_key_rep rep) noexcept
     case membership_key_rep::u64: return sizeof(std::int64_t);
   }
   return sizeof(std::int64_t);
+}
+
+std::optional<membership_key_family> key_range_family(cudf::data_type type) noexcept
+{
+  auto const domain = classify_membership_key(type);
+  if (!domain.has_value() || (domain->family != membership_key_family::signed_int &&
+                              domain->family != membership_key_family::date_days)) {
+    return std::nullopt;
+  }
+  return domain->family;
+}
+
+namespace {
+
+template <typename T>
+std::int64_t numeric_value(cudf::scalar const& value, ::cuda::stream_ref stream)
+{
+  return static_cast<cudf::numeric_scalar<T> const&>(value).value(stream);
+}
+
+/// A signed integer or DATE scalar as a host integer (days since the epoch for a DATE).
+std::optional<std::int64_t> host_integer(cudf::scalar const& value, ::cuda::stream_ref stream)
+{
+  switch (value.type().id()) {
+    case cudf::type_id::INT8: return numeric_value<std::int8_t>(value, stream);
+    case cudf::type_id::INT16: return numeric_value<std::int16_t>(value, stream);
+    case cudf::type_id::INT32: return numeric_value<std::int32_t>(value, stream);
+    case cudf::type_id::INT64: return numeric_value<std::int64_t>(value, stream);
+    case cudf::type_id::TIMESTAMP_DAYS:
+      return static_cast<cudf::timestamp_scalar<cudf::timestamp_D> const&>(value)
+        .value(stream)
+        .time_since_epoch()
+        .count();
+    default: return std::nullopt;
+  }
+}
+
+}  // namespace
+
+std::optional<dynamic_filter_key_range> membership_key_range_of(cudf::column_view const& keys,
+                                                                ::cuda::stream_ref stream,
+                                                                rmm::device_async_resource_ref mr)
+{
+  auto const family = key_range_family(keys.type());
+  if (!family.has_value()) { return std::nullopt; }
+  // Both families reduce over signed integer storage; DATE bounds come back as epoch days.
+  auto const bounds = sirius::compute_exact_numeric_range(keys, stream, mr);
+  if (!bounds.has_value() || bounds->domain != numeric_range_domain::SIGNED_INTEGER ||
+      bounds->minimum > bounds->maximum) {
+    return std::nullopt;
+  }
+  return dynamic_filter_key_range{.min    = static_cast<std::int64_t>(bounds->minimum),
+                                  .max    = static_cast<std::int64_t>(bounds->maximum),
+                                  .family = *family};
+}
+
+std::optional<dynamic_filter_key_range> membership_key_range_of(cudf::scalar const& minimum,
+                                                                cudf::scalar const& maximum,
+                                                                ::cuda::stream_ref stream)
+{
+  auto const family = key_range_family(minimum.type());
+  if (!family.has_value() || minimum.type() != maximum.type() || !minimum.is_valid(stream) ||
+      !maximum.is_valid(stream)) {
+    return std::nullopt;
+  }
+  auto const low  = host_integer(minimum, stream);
+  auto const high = host_integer(maximum, stream);
+  if (!low.has_value() || !high.has_value() || *low > *high) { return std::nullopt; }
+  return dynamic_filter_key_range{.min = *low, .max = *high, .family = *family};
 }
 
 membership_build_keys prepare_membership_build(std::string_view filter_name,

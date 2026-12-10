@@ -173,21 +173,17 @@ insert_delta_workset prepare_insert_delta_tasks(
   for (auto& request : requests) {
     if (request.plan.empty()) { continue; }
 
-    // Close a bundle on the byte budget, the cudf int32 varchar threshold, or
-    // a cumulative row count off a byte boundary: staged validity needs
-    // byte-aligned row offsets.
+    // Close a bundle on the byte budget or the cudf int32 varchar threshold.
     auto const& rgs = request.plan.row_groups;
     std::vector<std::vector<std::size_t>> bundles_rgs;
     {
       std::vector<std::size_t> cur;
       std::size_t cur_budget = 0;
-      std::size_t cur_rows   = 0;
       std::vector<std::size_t> cur_varchar(request.union_cols.size(), 0);
       auto flush = [&] {
         if (!cur.empty()) { bundles_rgs.push_back(std::move(cur)); }
         cur.clear();
         cur_budget = 0;
-        cur_rows   = 0;
         std::fill(cur_varchar.begin(), cur_varchar.end(), 0);
       };
       for (std::size_t i = 0; i < rgs.size(); ++i) {
@@ -205,11 +201,9 @@ insert_delta_workset prepare_insert_delta_tasks(
         if (exceed) { flush(); }
         cur.push_back(i);
         cur_budget += rgs[i].decoded_bytes_budget;
-        cur_rows += rgs[i].row_count;
         for (std::size_t c = 0; c < cur_varchar.size(); ++c) {
           cur_varchar[c] += rgs[i].varchar_bytes_per_col[c];
         }
-        if (cur_rows % 8 != 0) { flush(); }  // validity byte-alignment cut
       }
       flush();
     }

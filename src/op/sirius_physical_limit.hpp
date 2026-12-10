@@ -79,6 +79,9 @@ class sirius_physical_unordered_streaming_limit : public sirius_physical_operato
   };
 
  private:
+  std::unique_ptr<operator_data> execute_batches(const pipelineable_operator_data& input,
+                                                 ::cuda::stream_ref stream);
+
   std::mutex _claim_mutex;
   std::size_t _remaining_offset;
   std::size_t _remaining_limit;

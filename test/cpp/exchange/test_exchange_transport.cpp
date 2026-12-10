@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// The exchange transport's protocol, with every rank in one process over a loopback fabric:
+// The exchange transport's protocol, with every worker in one process over a loopback fabric:
 // credits, landing, end of stream, notifications in any order, and failure.
 
 #include "catch.hpp"
@@ -24,28 +24,37 @@
 #include "exchange/messages.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
+#include "utils/stream_gate.hpp"
+
+#include <cudf/copying.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
 
 using namespace sirius::test::exchange_utils;
 
-/// World-size ranks, each with its rings, fabric and transport.
+/// World-size workers, each with its rings, fabric and transport.
 struct cluster {
-  struct rank_state {
+  struct worker_state {
     std::unique_ptr<frame_ring> send;
     std::unique_ptr<frame_ring> recv;
     std::unique_ptr<fabric> fab;
@@ -53,23 +62,23 @@ struct cluster {
     std::unique_ptr<transport> t;
   };
   loopback_hub hub;
-  std::vector<rank_state> ranks;
+  std::vector<worker_state> workers;
 
-  cluster(rank_t world, std::uint32_t send_frames, std::uint32_t recv_frames)
+  cluster(worker_t world, std::uint32_t send_frames, std::uint32_t recv_frames)
     : cluster(world, send_frames, recv_frames, loopback_hub::options{}, env().host)
   {
   }
 
-  cluster(rank_t world,
+  cluster(worker_t world,
           std::uint32_t send_frames,
           std::uint32_t recv_frames,
           loopback_hub::options opts,
           cucascade::memory::memory_space* host,
           transport::options transport_opts = {})
-    : hub(world, opts), ranks(world)
+    : hub(world, opts), workers(world)
   {
-    for (rank_t r = 0; r < world; ++r) {
-      auto& s = ranks[r];
+    for (worker_t r = 0; r < world; ++r) {
+      auto& s = workers[r];
       s.send  = std::make_unique<frame_ring>(send_frames, 64 * KiB);
       s.recv  = std::make_unique<frame_ring>(recv_frames, 64 * KiB);
       s.fab   = hub.attach(r, *s.send, *s.recv);
@@ -81,33 +90,37 @@ struct cluster {
   ~cluster()
   {
     // Transports stop before the fabrics and rings they use.
-    for (auto& s : ranks) {
+    for (auto& s : workers) {
       s.t.reset();
     }
   }
 };
 
-/// Rank 0's transport, and rank 1 as a bare fabric endpoint that notifies rank 0 what it likes.
+/// Worker 0's transport in a world of @p world workers, and worker @p forger as a bare fabric
+/// endpoint that notifies worker 0 what it likes.
 struct forged_peer {
-  loopback_hub hub{2};
+  loopback_hub hub;
   frame_ring send{4, 64 * KiB};
   frame_ring recv{4, 64 * KiB};
   frame_ring peer_send{4, 64 * KiB};
   frame_ring peer_recv{4, 64 * KiB};
-  std::unique_ptr<fabric> fab  = hub.attach(0, send, recv);
-  std::unique_ptr<fabric> peer = hub.attach(1, peer_send, peer_recv);
+  std::unique_ptr<fabric> fab;
+  std::unique_ptr<fabric> peer;
   received got;
   std::unique_ptr<transport> t;
 
-  explicit forged_peer(transport::options opts = {})
-    : t(std::make_unique<transport>(*fab, send, recv, *env().gpu, env().host, recording(got), opts))
+  explicit forged_peer(transport::options opts = {}, worker_t world = 2, worker_t forger = 1)
+    : hub(world),
+      fab(hub.attach(0, send, recv)),
+      peer(hub.attach(forger, peer_send, peer_recv)),
+      t(std::make_unique<transport>(*fab, send, recv, *env().gpu, env().host, recording(got), opts))
   {
   }
   ~forged_peer() { t.reset(); }
 
   void forge(sirius::exchange::message const& m) { peer->notify(0, sirius::exchange::encode(m)); }
 
-  /// Waits for rank 0 to fail, and checks its error says @p why.
+  /// Waits for worker 0 to fail, and checks its error says @p why.
   void fails_with(std::string const& why)
   {
     REQUIRE(got.wait_for([&] { return got.error != nullptr; }, std::chrono::seconds{30}));
@@ -127,32 +140,186 @@ std::vector<std::uint8_t> many_frame_header()
   return sirius::exchange::encode_header(out->header());
 }
 
-/// Every rank sends to every rank, itself included; checks what each received.
+/// Every worker sends to every worker, itself included; checks what each received.
 void all_to_all(cluster& c, std::vector<stream_id> const& streams, int per_stream, std::size_t rows)
 {
-  for (auto& r : c.ranks) {
+  for (auto& r : c.workers) {
     send_all(*r.t, streams, per_stream, rows);
   }
-  auto const world = static_cast<rank_t>(c.ranks.size());
-  for (rank_t to = 0; to < world; ++to) {
-    check_all(*c.ranks[to].got, to, world, streams, per_stream, rows);
+  auto const world = static_cast<worker_t>(c.workers.size());
+  for (worker_t to = 0; to < world; ++to) {
+    check_all(*c.workers[to].got, to, world, streams, per_stream, rows);
   }
 }
 
 }  // namespace
 
-TEST_CASE("every rank sends to every rank, then the same streams again once they ended",
+TEST_CASE("every worker sends to every worker, then the same streams again once they ended",
           "[exchange][transport]")
 {
   // The same ids carry a second round only if both ends forgot the first: its end and its counts.
   cluster c(3, /*send_frames=*/4, /*recv_frames=*/8);
   all_to_all(c, {7, 9}, 2, 5'000);
-  for (auto& r : c.ranks) {
+  for (auto& r : c.workers) {
     std::lock_guard lock{r.got->mutex};
     r.got->batches.clear();
     r.got->ended.clear();
   }
   all_to_all(c, {7, 9}, 2, 5'000);
+}
+
+TEST_CASE("a sender's own batch numbers reach the receiver, and its end still counts batches",
+          "[exchange][transport]")
+{
+  // What an ordered gather sends: numbers that are neither dense nor in send order.
+  struct numbered {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<std::pair<worker_t, std::uint64_t>, table_digest> batches;
+    std::set<worker_t> ended;
+    std::exception_ptr error;
+  };
+  loopback_hub hub{2, {.shuffle = true, .deliver_every = 3}};
+  std::vector<std::unique_ptr<frame_ring>> rings;
+  std::vector<std::unique_ptr<fabric>> fabrics;
+  std::vector<std::unique_ptr<numbered>> got;
+  std::vector<std::unique_ptr<transport>> transports;
+  for (worker_t r = 0; r < 2; ++r) {
+    auto& send = *rings.emplace_back(std::make_unique<frame_ring>(4, 64 * KiB));
+    auto& recv = *rings.emplace_back(std::make_unique<frame_ring>(4, 64 * KiB));
+    fabrics.push_back(hub.attach(r, send, recv));
+    auto* g = got.emplace_back(std::make_unique<numbered>()).get();
+    transports.push_back(std::make_unique<transport>(
+      *fabrics.back(),
+      send,
+      recv,
+      *env().gpu,
+      env().host,
+      transport::callbacks{
+        [g](
+          stream_id, worker_t from, std::uint64_t batch, std::shared_ptr<cucascade::data_batch> b) {
+          auto d = digest(b);
+          std::lock_guard lock{g->mutex};
+          if (!g->batches.emplace(std::make_pair(from, batch), std::move(d)).second) {
+            g->error = std::make_exception_ptr(std::runtime_error("a batch number came twice"));
+          }
+          g->changed.notify_all();
+        },
+        [g](stream_id, worker_t from) {
+          std::lock_guard lock{g->mutex};
+          g->ended.insert(from);
+          g->changed.notify_all();
+        },
+        [g](std::exception_ptr error) {
+          std::lock_guard lock{g->mutex};
+          g->error = error;
+          g->changed.notify_all();
+        },
+        [g](std::uint64_t, worker_t, std::string what) {
+          std::lock_guard lock{g->mutex};
+          g->error = std::make_exception_ptr(std::runtime_error(what));
+          g->changed.notify_all();
+        }}));
+  }
+  stream_id const stream = 3;
+  std::vector<std::uint64_t> const numbers{
+    (std::uint64_t{3} << 32) | 1, 7, 0, std::uint64_t{1} << 32};
+  // Worker 1 sends to worker 0 and to itself; about 400 KB a batch, several frames each.
+  for (worker_t to = 0; to < 2; ++to) {
+    for (std::size_t i = 0; i < numbers.size(); ++i) {
+      transports[1]->send(stream,
+                          to,
+                          exchange_batch(1, to, stream, static_cast<int>(i), 10'000),
+                          /*wait_for_room=*/true,
+                          numbers[i]);
+    }
+    auto extra = exchange_batch(1, to, stream, 4, 10'000);
+    CHECK_THROWS_WITH(transports[1]->send(stream, to, extra, true, numbers[1]),
+                      Catch::Matchers::ContainsSubstring("Duplicate batch position 7"));
+    CHECK_THROWS_WITH(transports[1]->send(stream, to, extra),
+                      Catch::Matchers::ContainsSubstring("with and without a position"));
+  }
+  // Empty peer batches are dropped before numbering, even on an already numbered stream.
+  auto empty = gpu_batch(sample_table(0));
+  CHECK_NOTHROW(transports[1]->send(stream, 0, empty, true, numbers[1]));
+  CHECK_NOTHROW(transports[1]->send(stream, 0, empty));
+  for (worker_t to = 0; to < 2; ++to) {
+    transports[1]->close(stream, to);
+    auto& g = *got[to];
+    std::unique_lock lock{g.mutex};
+    // The end waits for as many batches as were sent, whatever their numbers.
+    REQUIRE(g.changed.wait_for(
+      lock, std::chrono::seconds{60}, [&] { return g.error || g.ended.contains(1); }));
+    REQUIRE_FALSE(g.error);
+    REQUIRE(g.batches.size() == numbers.size());
+    for (std::size_t i = 0; i < numbers.size(); ++i) {
+      INFO("to worker " << to << ", number " << numbers[i]);
+      REQUIRE(g.batches.contains({1, numbers[i]}));
+      CHECK(g.batches.at({1, numbers[i]}) ==
+            digest(exchange_batch(1, to, stream, static_cast<int>(i), 10'000)));
+    }
+  }
+  for (auto& t : transports) {
+    t.reset();
+  }
+}
+
+TEST_CASE("a remote send checks the slice's position before preparation and again before enqueue",
+          "[exchange][transport]")
+{
+  bool const already_sent = GENERATE(true, false);
+  CAPTURE(already_sent);
+  cluster c(2, 4, 4);
+  auto& sender           = *c.workers[0].t;
+  stream_id const stream = 3;
+  // An unsliced fixed-width batch can claim the position while the slice's writer is gated.
+  std::vector<std::unique_ptr<cudf::column>> winning_columns;
+  winning_columns.push_back(
+    numeric_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, {9}));
+  auto winner         = gpu_batch(std::make_unique<cudf::table>(std::move(winning_columns)));
+  auto const expected = digest(winner);
+  if (already_sent) { sender.send(stream, 1, winner, true, 5); }
+
+  // Fixed-width, nonnullable data lets preparation enqueue the copy without a host readback.
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(numeric_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, {1, 2, 3}));
+  // Capture the table when its last owner drops. On regression the assertion can report an
+  // early release without letting CUDA read freed storage.
+  std::unique_ptr<cudf::table> released;
+  std::shared_ptr<cudf::table> parent{new cudf::table(std::move(columns)),
+                                      [&](cudf::table* table) { released.reset(table); }};
+  std::weak_ptr<cudf::table> const owner = parent;
+  auto const slice                       = cudf::slice(parent->view(), {1, 3}).front();
+  utils::default_stream().sync();
+  rmm::cuda_stream writer{rmm::cuda_stream::flags::non_blocking};
+  sirius::test::stream_gate gate{writer};
+  auto batch = sirius::make_data_batch_from_view(
+    slice, std::move(parent), 0, *env().gpu, writer, sirius::telemetry::batch_telemetry_info{});
+
+  std::promise<void> started;
+  auto attempt = std::async(std::launch::async, [&, batch = std::move(batch)]() mutable {
+    started.set_value();
+    sender.send(stream, 1, std::move(batch), true, 5);
+  });
+  started.get_future().wait();
+  auto const status = already_sent ? attempt.wait_for(std::chrono::seconds{5})
+                                   : attempt.wait_for(std::chrono::milliseconds{500});
+  bool const held   = !owner.expired();
+  if (!already_sent) { sender.send(stream, 1, winner, true, 5); }
+  gate.open();
+  CHECK_THROWS_WITH(attempt.get(),
+                    Catch::Matchers::ContainsSubstring("Duplicate batch position 5"));
+  REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+  CHECK_FALSE(gate.timed_out());
+  CHECK(status == (already_sent ? std::future_status::ready : std::future_status::timeout));
+  CHECK(held == !already_sent);
+  CHECK(owner.expired());
+  sender.close(stream, 1);
+  auto& got = *c.workers[1].got;
+  REQUIRE(got.wait_for([&] { return got.error || got.ended.contains({0, stream}); }));
+  std::lock_guard lock{got.mutex};
+  REQUIRE_FALSE(got.error);
+  CHECK(got.batches[{0, stream}] == std::vector<table_digest>{expected});
 }
 
 TEST_CASE("one credit per peer and one send frame still deliver many-frame batches",
@@ -163,6 +330,62 @@ TEST_CASE("one credit per peer and one send frame still deliver many-frame batch
   all_to_all(c, {1}, 2, 30'000);
 }
 
+TEST_CASE("one write covers consecutive frames, up to half a peer's credits",
+          "[exchange][transport]")
+{
+  // 8 credits per peer: writes of up to 4 frames, so two can be in flight to a peer. About
+  // 1.2 MB a batch: 19 frames of 64 KiB.
+  cluster c(2, /*send_frames=*/16, /*recv_frames=*/8);
+  all_to_all(c, {1, 2}, 3, 30'000);
+  CHECK(c.hub.largest_write() == 4 * 64 * KiB);
+}
+
+TEST_CASE("one write per frame when a peer has one credit", "[exchange][transport]")
+{
+  cluster c(2, /*send_frames=*/16, /*recv_frames=*/1);
+  all_to_all(c, {1}, 2, 30'000);
+  CHECK(c.hub.largest_write() == 64 * KiB);
+}
+
+TEST_CASE("one write per frame to a peer whose fabric takes a frame at a time",
+          "[exchange][transport]")
+{
+  // As over TCP lanes: 8 credits per peer would allow writes of 4 frames.
+  cluster c(2, 16, 8, {.max_write_bytes = 64 * KiB}, env().host);
+  all_to_all(c, {1, 2}, 3, 30'000);
+  CHECK(c.hub.largest_write() == 64 * KiB);
+}
+
+TEST_CASE("a write past the frames a peer holds fails the receiver", "[exchange][transport]")
+{
+  // Worker 1 holds worker 0's receive frames 0 to 3; frames 2 to 4 are not all its own.
+  forged_peer f;
+  sirius::exchange::frame_message m{1, 0, 0, 2, 3 * 64 * KiB, many_frame_header()};
+  m.frames = 3;
+  f.forge(m);
+  f.fails_with("which it does not hold");
+}
+
+TEST_CASE("a write into another peer's receive frames fails the receiver", "[exchange][transport]")
+{
+  // Three workers, so 2 of worker 0's 4 receive frames each: worker 1 holds 0 and 1, worker 2 holds
+  // 2 and 3. Both runs are inside the ring.
+  SECTION("a run that ends in the next peer's frames")
+  {
+    forged_peer f({}, 3, 1);
+    sirius::exchange::frame_message m{1, 0, 0, 1, 2 * 64 * KiB, many_frame_header()};
+    m.frames = 2;
+    f.forge(m);
+    f.fails_with("which it does not hold");
+  }
+  SECTION("a run that starts in the previous peer's frames")
+  {
+    forged_peer f({}, 3, 2);
+    f.forge(sirius::exchange::frame_message{1, 0, 0, 1, 64 * KiB, many_frame_header()});
+    f.fails_with("which it does not hold");
+  }
+}
+
 TEST_CASE("notifications may arrive in any order", "[exchange][transport]")
 {
   // Several notifications arrive together and shuffled: frames before their header, ends
@@ -171,14 +394,61 @@ TEST_CASE("notifications may arrive in any order", "[exchange][transport]")
   all_to_all(c, {1, 2}, 2, 8'000);
 }
 
+TEST_CASE("writes of several frames survive shuffled notifications", "[exchange][transport]")
+{
+  // 8 credits per peer: writes of up to 4 frames, with credits returned out of order, so a
+  // staged run is split over the runs of consecutive credits a peer has left.
+  cluster c(3, 16, 16, {.shuffle = true, .deliver_every = 5}, env().host);
+  all_to_all(c, {1, 2}, 3, 30'000);
+}
+
+TEST_CASE("a peer that returns no credits leaves send frames for the other peers",
+          "[exchange][transport]")
+{
+  // Worker 0's transport, and workers 1 and 2 as bare endpoints, which never return a credit. A
+  // batch is several frames. 8 credits per peer and 8 send frames, then 1 and 1: one send
+  // frame is never staged ahead of a credit.
+  auto const frames = GENERATE(std::uint32_t{8}, std::uint32_t{1});
+  loopback_hub hub{3};
+  frame_ring send{frames, 64 * KiB};
+  frame_ring recv{2 * frames, 64 * KiB};
+  frame_ring unused{1, 64 * KiB};
+  frame_ring recv1{2 * frames, 64 * KiB};
+  frame_ring recv2{2 * frames, 64 * KiB};
+  auto fab        = hub.attach(0, send, recv);
+  auto const one  = hub.attach(1, unused, recv1);
+  auto const two  = hub.attach(2, unused, recv2);
+  auto const took = [](fabric& peer, std::uint32_t frames) {
+    std::uint32_t seen  = 0;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (seen < frames && std::chrono::steady_clock::now() < deadline) {
+      std::vector<fabric_notification> in;
+      peer.poll(in);
+      for (auto const& n : in) {
+        seen += std::get<sirius::exchange::frame_message>(sirius::exchange::decode(n.body)).frames;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return seen;
+  };
+  received got;
+  transport t(*fab, send, recv, *env().gpu, env().host, recording(got));
+  t.send(1, 1, exchange_batch(0, 1, 1, 0, 30'000));
+  // Worker 1's credits are spent; what worker 0 stages for it from here on is never written.
+  REQUIRE(took(*one, frames) == frames);
+  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  t.send(1, 2, exchange_batch(0, 2, 1, 0, 30'000));
+  CHECK(took(*two, frames) == frames);
+}
+
 TEST_CASE("a receiver with no room holds the frames until room appears", "[exchange][transport]")
 {
   cluster c(2, 4, 4, loopback_hub::options{}, /*host=*/nullptr);
-  auto& got = *c.ranks[1].got;
+  auto& got = *c.workers[1].got;
   {
     auto const hold = hold_gpu();
-    c.ranks[0].t->send(5, 1, gpu_batch(sample_table(5'000)));
-    c.ranks[0].t->close(5, 1);
+    c.workers[0].t->send(5, 1, gpu_batch(sample_table(5'000)));
+    c.workers[0].t->close(5, 1);
     CHECK_FALSE(got.wait_for([&] { return !got.batches.empty(); }, std::chrono::seconds{1}));
   }
   REQUIRE(got.wait_for([&] { return got.ended.size() == 1; }));
@@ -192,8 +462,8 @@ TEST_CASE("a sender holds a batch of a query until its last frame is staged",
 {
   // About 1.2 MB: 19 frames of 64 KiB, against 4 receive frames a receiver with no room keeps.
   cluster c(2, 4, 4, loopback_hub::options{}, /*host=*/nullptr);
-  auto& sender           = *c.ranks[0].t;
-  auto& got              = *c.ranks[1].got;
+  auto& sender           = *c.workers[0].t;
+  auto& got              = *c.workers[1].got;
   stream_id const stream = sirius::exchange::make_stream_id(5, 1);
   auto const query       = sirius::exchange::query_of(stream);
   {
@@ -207,22 +477,27 @@ TEST_CASE("a sender holds a batch of a query until its last frame is staged",
   REQUIRE(got.wait_for([&] { return got.ended.size() == 1; }));
 }
 
-TEST_CASE("send blocks while queued bytes exceed the cap, then delivers everything",
+TEST_CASE("valid sends wait for queue space while mixed numbering is rejected immediately",
           "[exchange][transport]")
 {
   // About 1.2 MB a batch against a 64 KiB cap: the first goes alone, the second waits for it.
   cluster c(2, 4, 4, {}, /*host=*/nullptr, {.max_queued_bytes = 64 * KiB});
-  auto& sender = *c.ranks[0].t;
-  auto& got    = *c.ranks[1].got;
+  auto& sender = *c.workers[0].t;
+  auto& got    = *c.workers[1].got;
   auto first   = gpu_batch(sample_table(30'000));
   auto second  = gpu_batch(sample_table(30'001));
   std::future<void> blocked;
+  std::future<void> invalid;
   {
     auto const hold = hold_gpu();
-    sender.send(5, 1, std::move(first));
+    sender.send(5, 1, first);
     blocked = std::async(std::launch::async, [&] { sender.send(5, 1, std::move(second)); });
     CHECK(blocked.wait_for(std::chrono::milliseconds{500}) == std::future_status::timeout);
+    invalid = std::async(std::launch::async, [&] { sender.send(5, 1, first, true, 7); });
+    CHECK(invalid.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
   }
+  CHECK_THROWS_WITH(invalid.get(),
+                    Catch::Matchers::ContainsSubstring("with and without a position"));
   REQUIRE(blocked.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
   blocked.get();
   sender.close(5, 1);
@@ -231,14 +506,48 @@ TEST_CASE("send blocks while queued bytes exceed the cap, then delivers everythi
   CHECK(got.batches[{0, 5}].size() == 2);
 }
 
+TEST_CASE("a send that does not wait for room is queued over the cap, ahead of a sender that waits",
+          "[exchange][transport]")
+{
+  cluster c(2, 4, 4, {}, /*host=*/nullptr, {.max_queued_bytes = 64 * KiB});
+  auto& sender = *c.workers[0].t;
+  auto& got    = *c.workers[1].got;
+  auto first   = gpu_batch(sample_table(30'000));
+  auto second  = gpu_batch(sample_table(30'001));
+  auto third   = gpu_batch(sample_table(30'002));
+  // Declared before the hold: a send that waits after all is joined once the hold is released.
+  std::future<void> blocked;
+  std::future<void> unblocked;
+  {
+    auto const hold = hold_gpu();
+    sender.send(5, 1, std::move(first));
+    blocked = std::async(std::launch::async, [&] { sender.send(5, 1, std::move(second)); });
+    CHECK(blocked.wait_for(std::chrono::milliseconds{500}) == std::future_status::timeout);
+    unblocked = std::async(std::launch::async, [&] {
+      sender.send(6, 1, std::move(third), /*wait_for_room=*/false);
+      sender.close(6, 1);
+    });
+    REQUIRE(unblocked.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+    unblocked.get();
+    CHECK(blocked.wait_for(std::chrono::milliseconds{0}) == std::future_status::timeout);
+  }
+  REQUIRE(blocked.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+  blocked.get();
+  sender.close(5, 1);
+  REQUIRE(got.wait_for([&] { return got.ended.size() == 2; }));
+  std::lock_guard lock{got.mutex};
+  CHECK(got.batches[{0, 5}].size() == 2);
+  CHECK(got.batches[{0, 6}].size() == 1);
+}
+
 TEST_CASE("a cancelled query's sender stops waiting for room, and the transport carries on",
           "[exchange][transport]")
 {
   // About 1.2 MB a batch against a 64 KiB cap and a receiver with no room: the second send waits
   // for room that the first never frees.
   cluster c(2, 4, 4, {}, /*host=*/nullptr, {.max_queued_bytes = 64 * KiB});
-  auto& sender           = *c.ranks[0].t;
-  auto& got              = *c.ranks[1].got;
+  auto& sender           = *c.workers[0].t;
+  auto& got              = *c.workers[1].got;
   stream_id const stream = sirius::exchange::make_stream_id(5, 1);
   auto const query       = sirius::exchange::query_of(stream);
   auto first             = gpu_batch(sample_table(30'000));
@@ -277,7 +586,7 @@ TEST_CASE("a cancelled query's sender stops waiting for room, and the transport 
   }
 
   // Once forgotten, the number carries batches again.
-  sender.forget(query);
+  sender.forget(query, query);
   stream_id const again = sirius::exchange::make_stream_id(5, 2);
   sender.send(again, 1, gpu_batch(sample_table(5'000)));
   sender.close(again, 1);
@@ -285,6 +594,31 @@ TEST_CASE("a cancelled query's sender stops waiting for room, and the transport 
   std::lock_guard lock{got.mutex};
   REQUIRE_FALSE(got.error);
   CHECK(got.batches[{0, again}].size() == 1);
+}
+
+TEST_CASE("a stopped transport wakes a sender waiting for room, which drops its batch",
+          "[exchange][transport]")
+{
+  // As above: the second send waits for room that the first never frees.
+  cluster c(2, 4, 4, {}, /*host=*/nullptr, {.max_queued_bytes = 64 * KiB});
+  auto& sender           = *c.workers[0].t;
+  stream_id const stream = sirius::exchange::make_stream_id(5, 1);
+  auto const query       = sirius::exchange::query_of(stream);
+  auto first             = gpu_batch(sample_table(30'000));
+  auto second            = gpu_batch(sample_table(30'001));
+  auto const hold        = hold_gpu();
+  sender.send(stream, 1, std::move(first));
+  auto blocked = std::async(std::launch::async, [&] { sender.send(stream, 1, std::move(second)); });
+  CHECK(blocked.wait_for(std::chrono::milliseconds{500}) == std::future_status::timeout);
+  // The owner shuts down while the sender is still inside the transport.
+  sender.stop();
+  REQUIRE(blocked.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+  CHECK_NOTHROW(blocked.get());
+  CHECK_NOTHROW(sender.send(stream, 1, gpu_batch(sample_table(1'000))));
+  // The first batch is still queued, and nothing will send it: the wait returns at once.
+  auto const before = std::chrono::steady_clock::now();
+  CHECK_FALSE(sender.wait_sent(query, std::chrono::seconds{30}));
+  CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds{5});
 }
 
 TEST_CASE("a batch with no room asks for it once, and lands once it has it",
@@ -299,10 +633,10 @@ TEST_CASE("a batch with no room asks for it once, and lands once it has it",
     hold.reset();
   };
   cluster c(2, 4, 4, {}, /*host=*/nullptr, opts);
-  auto& got = *c.ranks[1].got;
+  auto& got = *c.workers[1].got;
   hold.emplace(hold_gpu());
-  c.ranks[0].t->send(5, 1, gpu_batch(sample_table(30'000)));
-  c.ranks[0].t->close(5, 1);
+  c.workers[0].t->send(5, 1, gpu_batch(sample_table(30'000)));
+  c.workers[0].t->close(5, 1);
   REQUIRE(got.wait_for([&] { return got.error != nullptr || got.ended.size() == 1; }));
   std::lock_guard lock{got.mutex};
   CHECK_FALSE(got.error);
@@ -310,19 +644,19 @@ TEST_CASE("a batch with no room asks for it once, and lands once it has it",
   CHECK(asked == 1);
 }
 
-TEST_CASE("a transport that makes no progress for the stall timeout fails both ranks",
+TEST_CASE("a transport that makes no progress for the stall timeout fails both workers",
           "[exchange][transport]")
 {
   // About 1.2 MB: more frames than credits, so the sender still holds the batch, and its memory,
   // while the receiver waits for room.
   cluster c(2, 4, 4, {}, /*host=*/nullptr, {.stall_timeout = std::chrono::milliseconds{300}});
   auto const hold = hold_gpu();
-  c.ranks[0].t->send(5, 1, gpu_batch(sample_table(30'000)));
-  for (auto& r : c.ranks) {
+  c.workers[0].t->send(5, 1, gpu_batch(sample_table(30'000)));
+  for (auto& r : c.workers) {
     auto& got = *r.got;
     REQUIRE(got.wait_for([&] { return got.error != nullptr; }, std::chrono::seconds{30}));
   }
-  CHECK_THROWS_WITH(std::rethrow_exception(c.ranks[1].got->error),
+  CHECK_THROWS_WITH(std::rethrow_exception(c.workers[1].got->error),
                     Catch::Matchers::ContainsSubstring("no progress"));
 }
 
@@ -357,22 +691,22 @@ TEST_CASE("an end whose promised batches never arrive fails the receiver at the 
   }
 }
 
-TEST_CASE("a failed write fails both ranks, and frees the batches the sender held",
+TEST_CASE("a failed write fails both workers, and frees the batches the sender held",
           "[exchange][transport]")
 {
   // About 1.2 MB: 19 frames of 64 KiB, more than the 4 send frames, so the batch is still held
   // when the first write fails.
   cluster c(2, 4, 4, {.fail_after_writes = 0}, env().host);
-  auto& sender           = *c.ranks[0].t;
+  auto& sender           = *c.workers[0].t;
   stream_id const stream = sirius::exchange::make_stream_id(5, 1);
   sender.send(stream, 1, gpu_batch(sample_table(30'000)));
-  for (auto& r : c.ranks) {
+  for (auto& r : c.workers) {
     auto& got = *r.got;
     REQUIRE(got.wait_for([&] { return got.error != nullptr; }));
   }
   CHECK(sender.wait_sent(sirius::exchange::query_of(stream), std::chrono::seconds{5}));
   CHECK_THROWS(sender.send(stream, 1, gpu_batch(sample_table(1'000))));
-  CHECK_THROWS(c.ranks[1].t->close(stream, 0));
+  CHECK_THROWS(c.workers[1].t->close(stream, 0));
 }
 
 TEST_CASE("a failed transport frees the batches it was still receiving", "[exchange][transport]")
@@ -397,16 +731,16 @@ TEST_CASE("a failed transport frees the batches it was still receiving", "[excha
 TEST_CASE("a transport destroyed right after close and abort still sends them",
           "[exchange][transport]")
 {
-  // A rank that already holds its peers' ends may tear down the moment it closes its own, as a
-  // barrier's slowest rank does. Many ends make it likely some are still queued at the teardown.
+  // A worker that already holds its peers' ends may tear down the moment it closes its own, as a
+  // barrier's slowest worker does. Many ends make it likely some are still queued at the teardown.
   cluster c(2, 4, 4);
   int const streams = 100;
   for (int s = 0; s < streams; ++s) {
-    c.ranks[0].t->close(static_cast<stream_id>(s), 1);
+    c.workers[0].t->close(static_cast<stream_id>(s), 1);
   }
-  c.ranks[0].t->abort(7, "stopped");
-  c.ranks[0].t.reset();
-  auto& got = *c.ranks[1].got;
+  c.workers[0].t->abort(7, "stopped");
+  c.workers[0].t.reset();
+  auto& got = *c.workers[1].got;
   REQUIRE(got.wait_for(
     [&] { return got.error != nullptr && got.ended.size() == static_cast<std::size_t>(streams); },
     std::chrono::seconds{10}));
@@ -417,13 +751,16 @@ TEST_CASE("a transport destroyed right after close and abort still sends them",
 TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange][transport]")
 {
   using namespace sirius::exchange;
+  frame_message several{7, 3, 4, 2, 3 * 1024, {}};
+  several.frames = 3;
   std::vector<message> const all{frame_message{7, 3, 0, 5, 1024, {1, 2, 3}},
                                  frame_message{7, 3, 4, 6, 99, {}},
+                                 several,
                                  credit_message{{1, 2, 3}},
                                  credit_message{},
                                  end_message{7, 12},
                                  error_message{"out of memory"},
-                                 abort_message{3, "rank 1: out of memory"}};
+                                 abort_message{3, "worker 1: out of memory"}};
   for (auto const& m : all) {
     CHECK(decode(encode(m)) == m);
   }
@@ -437,6 +774,10 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
                   sirius::invalid_input_exception);
   CHECK_THROWS_AS(decode(encode(frame_message{1, 1, 0, 0, 8, {}})),
                   sirius::invalid_input_exception);
+  // A write of no frames.
+  frame_message none{1, 1, 2, 0, 8, {}};
+  none.frames = 0;
+  CHECK_THROWS_AS(decode(encode(none)), sirius::invalid_input_exception);
   // A frame and an end with a byte too many, a credit with one too few.
   auto frame = encode(frame_message{7, 3, 0, 5, 1024, {1, 2, 3}});
   frame.push_back('\0');
@@ -512,7 +853,8 @@ TEST_CASE("a malformed notification from a peer fails the receiver", "[exchange]
   using namespace sirius::exchange;
   forged_peer c;
   constexpr stream_id stream = 5;
-  // Rank 1 holds rank 0's receive frames 0 to 3 as credits, and rank 0 holds rank 1's 0 to 3.
+  // Worker 1 holds worker 0's receive frames 0 to 3 as credits, and worker 0 holds worker 1's 0
+  // to 3.
   SECTION("bytes that are not a message")
   {
     c.peer->notify(0, std::string(1, '\x09'));
@@ -538,7 +880,7 @@ TEST_CASE("a malformed notification from a peer fails the receiver", "[exchange]
   SECTION("the peer's own failure")
   {
     c.forge(error_message{"forged failure"});
-    c.fails_with("rank 1 failed: forged failure");
+    c.fails_with("worker 1 failed: forged failure");
   }
   SECTION("a batch's frame 0 twice")
   {
@@ -554,13 +896,15 @@ TEST_CASE("a malformed notification from a peer fails the receiver", "[exchange]
   }
 }
 
-TEST_CASE("sirius_exchange_host_staging takes auto, always or never", "[exchange][transport]")
+TEST_CASE("sirius_exchange_host_staging takes auto, always, never or remote",
+          "[exchange][transport]")
 {
   using sirius::exchange::host_staging;
   using sirius::exchange::parse_host_staging;
   CHECK(parse_host_staging("auto") == host_staging::automatic);
   CHECK(parse_host_staging("always") == host_staging::always);
   CHECK(parse_host_staging("never") == host_staging::never);
+  CHECK(parse_host_staging("remote") == host_staging::remote);
   CHECK_THROWS_AS(parse_host_staging(""), sirius::invalid_input_exception);
   CHECK_THROWS_AS(parse_host_staging("Always"), sirius::invalid_input_exception);
 }

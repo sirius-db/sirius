@@ -167,6 +167,22 @@ void with_conversion_result(
   const std::string& query,
   const std::function<void(pipeline::pipeline_conversion_result&)>& consume)
 {
+  with_converted_plan(
+    con,
+    query,
+    [](op::sirius_physical_operator const&) {},
+    [&](op::sirius_physical_operator const&, pipeline::pipeline_conversion_result& result) {
+      consume(result);
+    });
+}
+
+void with_converted_plan(
+  duckdb::Connection& con,
+  const std::string& query,
+  const std::function<void(op::sirius_physical_operator const&)>& before_conversion,
+  const std::function<void(op::sirius_physical_operator const&,
+                           pipeline::pipeline_conversion_result&)>& consume)
+{
   auto& context = *con.context;
 
   // The optimizer's catalog reads and the GPU-native seq_scan ingestible construction require
@@ -187,6 +203,7 @@ void with_conversion_result(
     // Apply fusion before conversion; this path has no RESULT_COLLECTOR wrapper.
     sirius::planner::sirius_physical_plan_generator::mark_fusable_merge_pipelines(context,
                                                                                   *sirius_plan);
+    before_conversion(*sirius_plan);
 
     auto sirius_ctx_ptr = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
     if (!sirius_ctx_ptr) {
@@ -222,7 +239,7 @@ void with_conversion_result(
     // Consume *here*, while the plan tree and pipelines are in scope: the result's pipelines
     // reference operators owned by the plan tree, so a result that escaped to the caller
     // would read dangling pointers.
-    consume(result);
+    consume(*sirius_plan, result);
     con.Rollback();
   } catch (...) {
     con.Rollback();
@@ -239,7 +256,7 @@ void with_initialized_engine(duckdb::Connection& con,
 
   // Only mint a synthetic query id (and its stand-in repository-manager registration) when the
   // caller did not already open a real execution window: reusing that window's id here, instead,
-  // is what lets execute() find the set_client_context registration begin_execution_window made.
+  // lets execute() find the task creator entry registered when that window opened.
   std::optional<scoped_test_query> test_query;
   if (!query_id) {
     test_query.emplace(context);
@@ -255,8 +272,17 @@ void with_initialized_engine(duckdb::Connection& con,
     }
 
     sirius::planner::sirius_physical_plan_generator physical_planner(context);
+    physical_planner.copy_statement_sql = query;
     auto sirius_plan = physical_planner.create_plan(std::move(extracted.logical_plan));
-    auto prepared    = duckdb::make_shared_ptr<sirius_prepared_statement_data>(
+    // Like `sirius_interface`, a COPY plan's sink is the engine root.
+    if (sirius_plan->type == op::SiriusPhysicalOperatorType::COPY_TO_FILE) {
+      sirius_engine engine(context, *query_id);
+      engine.initialize(std::move(sirius_plan));
+      consume(engine);
+      con.Rollback();
+      return;
+    }
+    auto prepared = duckdb::make_shared_ptr<sirius_prepared_statement_data>(
       std::move(extracted.prepared), std::move(sirius_plan));
     auto collector =
       duckdb::make_uniq_base<op::sirius_physical_result_collector,
@@ -344,7 +370,7 @@ void with_initialized_streaming_fragment(
     // destroy the sink with the engine, leaving nothing to pull from afterwards.
     engine.initialize_internal(*sink);
     consume(engine, *sink);
-    window.finish();
+    std::move(window).finish();
 
     con.Rollback();
   } catch (...) {
@@ -374,10 +400,10 @@ std::string convert_query_to_raw_schedule(duckdb::Connection& con, const std::st
 std::filesystem::path tpch_queries_dir()
 {
 #ifdef SIRIUS_PROJECT_ROOT
-  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/tpch_performance/tpch_queries/orig";
+  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/performance/tpch_queries/orig";
 #else
   return std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
-         "test/tpch_performance/tpch_queries/orig";
+         "test/performance/tpch_queries/orig";
 #endif
 }
 
