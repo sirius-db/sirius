@@ -191,10 +191,14 @@ pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_7 = 5;
 pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_7 = 6;
 pub type _bindgen_ty_7 = ::core::ffi::c_uint;
 /** Fixed-width selector of what an aggregate computes from its input.
- SIRIUS_AGGREGATE_SINGLE, the only phase, computes the final value of each measure from the
- rows of the input.*/
+ SIRIUS_AGGREGATE_SINGLE computes the final value of each measure from the rows of the input.
+ SIRIUS_AGGREGATE_PARTIAL computes the state of each measure, per group, from the rows of the
+ input. SIRIUS_AGGREGATE_FINAL merges the states of its input into the final value of each
+ measure.*/
 pub type sirius_aggregate_phase = u32;
 pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_8 = 1;
+pub const SIRIUS_AGGREGATE_PARTIAL: _bindgen_ty_8 = 2;
+pub const SIRIUS_AGGREGATE_FINAL: _bindgen_ty_8 = 3;
 pub type _bindgen_ty_8 = ::core::ffi::c_uint;
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  name; factories copy it.
@@ -207,12 +211,15 @@ pub type _bindgen_ty_8 = ::core::ffi::c_uint;
    less than true. They have the column's type and are nullable. What they give over a Float64
    column that holds NaN is not specified yet.
  - SUM adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an Int64
-   column is Int64, the sum of a Float64 column is Float64, and both are nullable. A sum of
-   integers that does not fit in Int64 fails the query. A selector of the overflow behaviour,
-   an error or wrapping to begin with, is a later addition, as for sirius_expression_binary().
+   column is Int64, the sum of a Float64 column is Float64, and both are nullable. In a SINGLE
+   aggregate a sum of integers that does not fit in Int64 fails the query. What a PARTIAL and
+   a FINAL aggregate do with such a sum is not specified yet. A selector of the overflow
+   behaviour, an error or wrapping to begin with, is a later addition, as for
+   sirius_expression_binary().
  - AVG gives the mean of an Int32, Int64 or Float64 column. It is Float64 and nullable.
 
- A SUM or an AVG of a column of another type is refused.*/
+ A SUM or an AVG of a column of another type is refused. In a FINAL aggregate column is the
+ first column of the measure's state, also for a COUNT_STAR.*/
 #[repr(C)]
 pub struct sirius_measure {
     pub function: sirius_aggregate_function,
@@ -236,6 +243,31 @@ const _: () = {
     [
         "Offset of field: sirius_measure::name_size",
     ][::core::mem::offset_of!(sirius_measure, name_size) - 24usize];
+};
+/** The state of one measure of a PARTIAL aggregate: the function and the type of its input
+ column (COUNT_STAR has no input: input is 0). A state is one column, of the type the function
+ has over that input and nullable as a measure of that function is. The state of an AVG is two
+ columns: the sum of its input, typed and nullable as a SUM of that input, then the Int64
+ count of its values that are not NULL, which is not nullable.*/
+#[repr(C)]
+pub struct sirius_aggregate_state {
+    pub function: sirius_aggregate_function,
+    pub input: sirius_data_type,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of sirius_aggregate_state",
+    ][::core::mem::size_of::<sirius_aggregate_state>() - 8usize];
+    [
+        "Alignment of sirius_aggregate_state",
+    ][::core::mem::align_of::<sirius_aggregate_state>() - 4usize];
+    [
+        "Offset of field: sirius_aggregate_state::function",
+    ][::core::mem::offset_of!(sirius_aggregate_state, function) - 0usize];
+    [
+        "Offset of field: sirius_aggregate_state::input",
+    ][::core::mem::offset_of!(sirius_aggregate_state, input) - 4usize];
 };
 /// Fixed-width selector of the rows a hash join returns, named by its left and right input.
 pub type sirius_join_type = u32;
@@ -308,7 +340,10 @@ pub type _bindgen_ty_14 = ::core::ffi::c_uint;
  scheme: one or more distinct zero-based positions in the columns that cross the edge; hash is
  its hash function. SINGLE and BROADCAST take no keys and hash 0. partition_count is the number
  of partitions, at least 1, and 1 for SINGLE. sender_count is the number of sinks that send on
- the edge, at least 1. Factories copy the keys.*/
+ the edge, at least 1. states are the states that cross the edge, in the order of their columns,
+ which are the last columns that cross it: those of a PARTIAL aggregate whose output is sent.
+ state_count is 0, and states may be NULL, for an edge that carries no states. Factories copy
+ the keys and the states.*/
 #[repr(C)]
 pub struct sirius_port {
     pub edge_id: u32,
@@ -318,10 +353,12 @@ pub struct sirius_port {
     pub key_count: usize,
     pub partition_count: u32,
     pub sender_count: u32,
+    pub states: *const sirius_aggregate_state,
+    pub state_count: usize,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of sirius_port"][::core::mem::size_of::<sirius_port>() - 40usize];
+    ["Size of sirius_port"][::core::mem::size_of::<sirius_port>() - 56usize];
     ["Alignment of sirius_port"][::core::mem::align_of::<sirius_port>() - 8usize];
     [
         "Offset of field: sirius_port::edge_id",
@@ -344,6 +381,12 @@ const _: () = {
     [
         "Offset of field: sirius_port::sender_count",
     ][::core::mem::offset_of!(sirius_port, sender_count) - 36usize];
+    [
+        "Offset of field: sirius_port::states",
+    ][::core::mem::offset_of!(sirius_port, states) - 40usize];
+    [
+        "Offset of field: sirius_port::state_count",
+    ][::core::mem::offset_of!(sirius_port, state_count) - 48usize];
 };
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
@@ -817,15 +860,36 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
-    /** Create a grouped aggregation, which computes final values from the rows of the input. phase
- is SIRIUS_AGGREGATE_SINGLE; any other value is refused. keys are distinct zero-based input
- column positions. The output schema is the key columns in the given order, as the input
- declares them, followed by one column per measure. At least one key or measure is required,
- and output names must be unique. With keys and no measure, the aggregate gives the distinct
- keys: the output schema is the keys. Without keys the output is exactly one row, also over an
- input of no rows: there a COUNT_STAR and a COUNT are 0 and every other measure is NULL. With
- keys, an input of no rows gives no rows. input and out_node must not be NULL; keys may be
- NULL when key_count is zero, and measures when measure_count is zero.
+    /** Create a grouped aggregation in the stated phase; any other phase is refused. keys are
+ distinct zero-based input column positions. At least one key or measure is required, and
+ output names must be unique. input and out_node must not be NULL; keys may be NULL when
+ key_count is zero, and measures when measure_count is zero.
+
+ SIRIUS_AGGREGATE_SINGLE computes final values from the rows of the input. The output schema is
+ the key columns in the given order, as the input declares them, followed by one column per
+ measure. With keys and no measure, the aggregate gives the distinct keys: the output schema is
+ the keys. Without keys the output is exactly one row, also over an input of no rows: there a
+ COUNT_STAR and a COUNT are 0 and every other measure is NULL. With keys, an input of no rows
+ gives no rows.
+
+ SIRIUS_AGGREGATE_PARTIAL computes, for the rows of its input, the state of each measure per
+ group. Its measures read the input as those of a SINGLE do. The output schema is the key
+ columns, followed by the state columns of each measure in order (sirius_aggregate_state). A
+ state of one column has the measure's name. The sum of an AVG has the measure's name and its
+ count the name `<name>[count]`. The names of state columns only label them: a FINAL aggregate
+ and a port find a state by its position.
+
+ A node has states when it is a PARTIAL aggregate, which has one sirius_aggregate_state per
+ measure, or an exchange source whose port states them. Its key columns are the columns before
+ its state columns. No other node has states: a filter or a project node over one has none.
+
+ SIRIUS_AGGREGATE_FINAL merges states into final values. Its input has states equal, in order,
+ to its measures: `measures[i].function` is the function of state i and `measures[i].column`
+ the first column of state i. Its keys are the key columns of its input in order: `keys[i]` is
+ i, and key_count is their number. With no measure its input has no state columns, and its
+ keys are all the columns of its input in order. Anything else is refused. The output schema
+ is what a SINGLE gives over the rows the states were computed from: the keys, then one column
+ per measure, of the type a SINGLE gives for that function and input type.
  ```c
  size_t key = 0;
  sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
@@ -957,11 +1021,13 @@ unsafe extern "C" {
     ) -> sirius_status;
     /** Send the rows of input on an edge. The node is a terminal: it keeps its input's schema, which
  is what crosses the edge, and cannot be the input of another node. The key positions of a HASH
- scheme are columns of input. A port that breaks a rule of sirius_port is refused. input, port
- and out_node must not be NULL.
+ scheme are columns of input. Over an input that has states, a port with a state_count of 0
+ states the states of the input, and any other states must equal them; over an input without
+ states state_count is 0. A port that breaks a rule of sirius_port is refused. input, port and
+ out_node must not be NULL.
  ```c
  size_t key = 0;
- sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2};
+ sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2, NULL, 0};
  sirius_plan_node *sink = NULL;
  sirius_status status = sirius_plan_exchange_sink(counted, &port, &sink, NULL);
  ```*/
@@ -974,11 +1040,14 @@ unsafe extern "C" {
     /** The rows of one partition of an edge. schema declares the columns that arrive, by position;
  the key positions of a HASH scheme are columns of schema. partition is the partition this
  source receives, less than port->partition_count. The source ends once port->sender_count
- senders have ended the edge. A port that breaks a rule of sirius_port is refused. schema, port
- and out_node must not be NULL.
+ senders have ended the edge. The states of the port fit schema: its last columns have the
+ types of the state columns in order, as a PARTIAL aggregate gives them. Each state names a
+ known function and an input type that function reads. A port that breaks a rule of
+ sirius_port is refused. schema, port and out_node must not be NULL.
  ```c
  size_t key = 0;
- sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2};
+ sirius_aggregate_state count = {SIRIUS_AGGREGATE_COUNT_STAR, 0};
+ sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2, &count, 1};
  sirius_plan_node *source = NULL;
  sirius_status status = sirius_plan_exchange_source(schema, &port, 3, &source, NULL);
  ```*/

@@ -1666,7 +1666,7 @@ TEST_CASE("C aggregates over a file scan give their keys and measures as columns
     return message;
   };
   CHECK(refusal(leaf.get(), 0, {0}, {rows}) == "Unknown aggregate phase");
-  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE + 1, {0}, {rows}) == "Unknown aggregate phase");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_FINAL + 1, {0}, {rows}) == "Unknown aggregate phase");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {}) ==
         "Expected at least one key or measure");
   CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {3}, {rows}) == "Key column is out of range");
@@ -2598,6 +2598,499 @@ TEST_CASE("C exchange sinks and sources state the contract of their edge", "[pub
   CHECK(sirius_plan_output(gathered.get(), "result", 6, nullptr, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(out == nullptr);
+}
+
+TEST_CASE("C partial and final aggregates over a file scan give each phase its columns",
+          "[public_plan][plan]")
+{
+  auto columns          = schema_of({{"flag", 4, SIRIUS_TYPE_STRING, 1},
+                                     {"price", 5, SIRIUS_TYPE_FLOAT64, 0},
+                                     {"units", 5, SIRIUS_TYPE_INT64, 1}});
+  auto leaf             = scan(columns.get());
+  sirius_plan_node* out = nullptr;
+  auto aggregate        = [&](const sirius_plan_node* input,
+                       sirius_aggregate_phase phase,
+                       std::vector<size_t> keys,
+                       std::vector<sirius_measure> measures) {
+    REQUIRE(
+      sirius_plan_aggregate(
+        input, phase, keys.data(), keys.size(), measures.data(), measures.size(), &out, nullptr) ==
+      SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto refusal = [&](const sirius_plan_node* input,
+                     sirius_aggregate_phase phase,
+                     std::vector<size_t> keys,
+                     std::vector<sirius_measure> measures) {
+    sirius_error* error = nullptr;
+    CHECK(
+      sirius_plan_aggregate(
+        input, phase, keys.data(), keys.size(), measures.data(), measures.size(), &out, &error) ==
+      SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    return message_of(error);
+  };
+  const sirius_measure average = {SIRIUS_AGGREGATE_AVG, 1, "avg", 3};
+  const sirius_measure rows    = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "rows", 4};
+  const sirius_measure sold    = {SIRIUS_AGGREGATE_COUNT, 2, "sold", 4};
+  const sirius_measure most    = {SIRIUS_AGGREGATE_MAX, 2, "most", 4};
+
+  // The state of an average is its sum and its count, and any other state is one column.
+  auto partial = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {average, rows, sold, most});
+  CHECK(sirius_plan_node_get_kind(partial.get()) == SIRIUS_NODE_AGGREGATE);
+  CHECK(sirius_plan_node_input(partial.get()) == leaf.get());
+  CHECK(columns_of(partial.get()) ==
+        "flag String?, avg Float64?, avg[count] Int64, rows Int64, sold Int64, most Int64?");
+  const sirius_measure merged_average = {SIRIUS_AGGREGATE_AVG, 1, "avg", 3};
+  const sirius_measure merged_rows    = {SIRIUS_AGGREGATE_COUNT_STAR, 3, "rows", 4};
+  const sirius_measure merged_sold    = {SIRIUS_AGGREGATE_COUNT, 4, "sold", 4};
+  const sirius_measure merged_most    = {SIRIUS_AGGREGATE_MAX, 5, "most", 4};
+  // The final phase reads each state at its first column, and gives the columns of one phase.
+  auto final_rows = aggregate(partial.get(),
+                              SIRIUS_AGGREGATE_FINAL,
+                              {0},
+                              {merged_average, merged_rows, merged_sold, merged_most});
+  CHECK(sirius_plan_node_input(final_rows.get()) == partial.get());
+  CHECK(columns_of(final_rows.get()) ==
+        "flag String?, avg Float64?, rows Int64, sold Int64, most Int64?");
+  CHECK(std::string(sirius_plan_describe(plan(final_rows.get()).get())) ==
+        "Aggregate final keys=[flag] measures=[avg := avg(avg), rows := count(*), "
+        "sold := count(sold), most := max(most)]\n"
+        "└─ Aggregate partial keys=[flag] measures=[avg := avg(price), rows := count(*), "
+        "sold := count(units), most := max(units)]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"flag\": String?, \"avg\": Float64?, \"rows\": Int64, \"sold\": Int64, "
+        "\"most\": Int64?\n");
+  auto single = aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0}, {average, rows, sold, most});
+  CHECK(columns_of(single.get()) == columns_of(final_rows.get()));
+
+  // Keys and no measure are the distinct keys in every phase: the keys are the state, and a
+  // final aggregate without a measure merges the rows of an input without states on all its
+  // columns.
+  auto distinct = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {2, 0}, {});
+  CHECK(columns_of(distinct.get()) == "units Int64?, flag String?");
+  auto merged_keys = aggregate(distinct.get(), SIRIUS_AGGREGATE_FINAL, {0, 1}, {});
+  CHECK(columns_of(merged_keys.get()) == "units Int64?, flag String?");
+  CHECK(std::string(sirius_plan_describe(plan(merged_keys.get()).get())) ==
+        "Aggregate final keys=[units, flag] measures=[]\n"
+        "└─ Aggregate partial keys=[units, flag] measures=[]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"units\": Int64?, \"flag\": String?\n");
+  CHECK(columns_of(aggregate(leaf.get(), SIRIUS_AGGREGATE_FINAL, {0, 1, 2}, {}).get()) ==
+        "flag String?, price Float64, units Int64?");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_FINAL, {0, 1}, {}) ==
+        "A final aggregate keeps the key columns of its input in order");
+
+  // A final aggregate reads states: a scan has none, and neither has a filter over a partial
+  // aggregate.
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_FINAL, {0}, {rows}) ==
+        "Final aggregate input has no states");
+  auto kept = filter(partial.get(), truth().get());
+  CHECK(refusal(kept.get(), SIRIUS_AGGREGATE_FINAL, {0}, {merged_average}) ==
+        "Final aggregate input has no states");
+  // Its keys are the key columns of its input, in their order.
+  auto by_both = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0, 2}, {rows});
+  const sirius_measure rows_of_both = {SIRIUS_AGGREGATE_COUNT_STAR, 2, "rows", 4};
+  CHECK(
+    columns_of(aggregate(by_both.get(), SIRIUS_AGGREGATE_FINAL, {0, 1}, {rows_of_both}).get()) ==
+    "flag String?, units Int64?, rows Int64");
+  for (const auto& keys :
+       std::initializer_list<std::vector<size_t>>{{1, 0}, {0}, {}, {0, 2}, {0, 1, 2}}) {
+    CHECK(refusal(by_both.get(), SIRIUS_AGGREGATE_FINAL, keys, {rows_of_both}) ==
+          "A final aggregate keeps the key columns of its input in order");
+  }
+  // Its measures are the states of its input, in their order, each read at its first column.
+  CHECK(refusal(
+          partial.get(), SIRIUS_AGGREGATE_FINAL, {0}, {merged_average, merged_rows, merged_sold}) ==
+        "A final aggregate has one measure per state of its input");
+  CHECK(refusal(partial.get(), SIRIUS_AGGREGATE_FINAL, {0}, {}) ==
+        "A final aggregate has one measure per state of its input");
+  CHECK(refusal(partial.get(),
+                SIRIUS_AGGREGATE_FINAL,
+                {0},
+                {merged_average, merged_sold, merged_rows, merged_most}) ==
+        "A final measure differs from the state of its input");
+  CHECK(refusal(partial.get(),
+                SIRIUS_AGGREGATE_FINAL,
+                {0},
+                {{SIRIUS_AGGREGATE_SUM, 1, "avg", 3}, merged_rows, merged_sold, merged_most}) ==
+        "A final measure differs from the state of its input");
+  CHECK(refusal(partial.get(),
+                SIRIUS_AGGREGATE_FINAL,
+                {0},
+                {{SIRIUS_AGGREGATE_AVG, 2, "avg", 3}, merged_rows, merged_sold, merged_most}) ==
+        "A final measure reads the first column of its state");
+  CHECK(refusal(partial.get(),
+                SIRIUS_AGGREGATE_FINAL,
+                {0},
+                {merged_average, rows, merged_sold, merged_most}) ==
+        "A final measure reads the first column of its state");
+
+  // A partial measure reads its input as a one-phase measure does. The state of an average of
+  // an Int64 is an Int64 sum and a count, and the count has a name of its own.
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_SUM, 0, "s", 1}}) ==
+        "Sum column is not a number");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_AVG, 0, "a", 1}}) ==
+        "Average column is not a number");
+  CHECK(columns_of(
+          aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_AVG, 2, "a", 1}})
+            .get()) == "a Int64?, a[count] Int64");
+  CHECK(refusal(leaf.get(),
+                SIRIUS_AGGREGATE_PARTIAL,
+                {},
+                {average, {SIRIUS_AGGREGATE_COUNT_STAR, 0, "avg[count]", 10}}) ==
+        "Duplicate output column name");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {}) ==
+        "Expected at least one key or measure");
+}
+
+TEST_CASE("C min and max measures have their column's type, and their state is one column",
+          "[public_plan][plan]")
+{
+  auto columns = schema_of({{"part", 4, SIRIUS_TYPE_INT64, 1},
+                            {"cost", 4, SIRIUS_TYPE_FLOAT64, 0},
+                            {"size", 4, SIRIUS_TYPE_INT32, 1}});
+  auto leaf    = split_scan("partsupp", columns.get());
+
+  // A group without a value has none, whatever its column declares.
+  const size_t key                = 0;
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_MIN, 1, "least", 5},
+                                     {SIRIUS_AGGREGATE_MAX, 0, "last", 4}};
+  sirius_plan_node* out           = nullptr;
+  REQUIRE(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_PARTIAL, &key, 1, measures, 2, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle partial(out, sirius_plan_node_release);
+  CHECK(columns_of(partial.get()) == "part Int64?, least Float64?, last Int64?");
+
+  // The final phase takes the least of the least values and the greatest of the greatest.
+  const sirius_measure merged[] = {{SIRIUS_AGGREGATE_MIN, 1, "least", 5},
+                                   {SIRIUS_AGGREGATE_MAX, 2, "last", 4}};
+  REQUIRE(sirius_plan_aggregate(
+            partial.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, merged, 2, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle final(out, sirius_plan_node_release);
+  CHECK(columns_of(final.get()) == columns_of(partial.get()));
+  CHECK(std::string(sirius_plan_describe(plan(final.get()).get())) ==
+        "Aggregate final keys=[part] measures=[least := min(least), last := max(last)]\n"
+        "└─ Aggregate partial keys=[part] measures=[least := min(cost), last := max(part)]\n"
+        "   └─ Scan partsupp [part, cost, size]  shards=explicit_splits\n"
+        "Output: \"part\": Int64?, \"least\": Float64?, \"last\": Int64?\n");
+
+  // The state of a minimum or a maximum of an Int32 is an Int32.
+  for (sirius_aggregate_function function : {SIRIUS_AGGREGATE_MIN, SIRIUS_AGGREGATE_MAX}) {
+    const sirius_measure of_int32 = {function, 2, "m", 1};
+    REQUIRE(sirius_plan_aggregate(
+              leaf.get(), SIRIUS_AGGREGATE_PARTIAL, nullptr, 0, &of_int32, 1, &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    node_handle state(out, sirius_plan_node_release);
+    CHECK(columns_of(state.get()) == "m Int32?");
+  }
+}
+
+TEST_CASE(
+  "C partial measures state their state columns over every input type, and a final "
+  "measure the type of one phase",
+  "[public_plan][plan]")
+{
+  auto columns = schema_of({{"b", 1, SIRIUS_TYPE_BOOLEAN, 0},
+                            {"i", 1, SIRIUS_TYPE_INT32, 0},
+                            {"l", 1, SIRIUS_TYPE_INT64, 0},
+                            {"d", 1, SIRIUS_TYPE_FLOAT64, 0},
+                            {"s", 1, SIRIUS_TYPE_STRING, 0},
+                            {"t", 1, SIRIUS_TYPE_DATE32, 0}});
+  auto leaf    = scan(columns.get());
+  // The state columns of a measure over the input column, then the column a final aggregate
+  // over them gives; or why the partial aggregate is refused.
+  auto phases = [&](sirius_aggregate_function function, size_t column) {
+    const sirius_measure measure = {function, column, "m", 1};
+    sirius_plan_node* out        = nullptr;
+    sirius_error* error          = nullptr;
+    auto status                  = sirius_plan_aggregate(
+      leaf.get(), SIRIUS_AGGREGATE_PARTIAL, nullptr, 0, &measure, 1, &out, &error);
+    node_handle partial(out, sirius_plan_node_release);
+    if (status != SIRIUS_SUCCESS) {
+      CHECK(status == SIRIUS_INVALID_ARGUMENT);
+      return message_of(error);
+    }
+    const sirius_measure merged = {function, 0, "m", 1};
+    REQUIRE(sirius_plan_aggregate(
+              partial.get(), SIRIUS_AGGREGATE_FINAL, nullptr, 0, &merged, 1, &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    node_handle final(out, sirius_plan_node_release);
+    return columns_of(partial.get()) + " -> " + columns_of(final.get());
+  };
+  // Over a Boolean, an Int32, an Int64, a Float64, a String and a Date32, in that order.
+  struct row {
+    sirius_aggregate_function function;
+    const char* over[6];
+  };
+  const char* count      = "m Int64 -> m Int64";
+  const char* no_sum     = "Sum column is not a number";
+  const char* no_average = "Average column is not a number";
+  const char* of_integer = "m Int64?, m[count] Int64 -> m Float64?";
+  const row expected[] = {{SIRIUS_AGGREGATE_COUNT_STAR, {count, count, count, count, count, count}},
+                          {SIRIUS_AGGREGATE_COUNT, {count, count, count, count, count, count}},
+                          {SIRIUS_AGGREGATE_MIN,
+                           {"m Boolean? -> m Boolean?",
+                            "m Int32? -> m Int32?",
+                            "m Int64? -> m Int64?",
+                            "m Float64? -> m Float64?",
+                            "m String? -> m String?",
+                            "m Date32? -> m Date32?"}},
+                          {SIRIUS_AGGREGATE_MAX,
+                           {"m Boolean? -> m Boolean?",
+                            "m Int32? -> m Int32?",
+                            "m Int64? -> m Int64?",
+                            "m Float64? -> m Float64?",
+                            "m String? -> m String?",
+                            "m Date32? -> m Date32?"}},
+                          {SIRIUS_AGGREGATE_SUM,
+                           {no_sum,
+                            "m Int64? -> m Int64?",
+                            "m Int64? -> m Int64?",
+                            "m Float64? -> m Float64?",
+                            no_sum,
+                            no_sum}},
+                          {SIRIUS_AGGREGATE_AVG,
+                           {no_average,
+                            of_integer,
+                            of_integer,
+                            "m Float64?, m[count] Int64 -> m Float64?",
+                            no_average,
+                            no_average}}};
+  for (const auto& [function, over] : expected) {
+    for (size_t column = 0; column < 6; ++column) {
+      CAPTURE(function, column);
+      CHECK(phases(function, column) == over[column]);
+    }
+  }
+}
+
+TEST_CASE("C exchange ports carry the states of a partial aggregate to a final one",
+          "[public_plan][plan]")
+{
+  sirius_plan_node* out = nullptr;
+  // Reads the node a factory wrote to `out`; a call's status is its only argument, so the
+  // factory has returned by then.
+  auto owned = [&out](sirius_status status) {
+    REQUIRE(status == SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto described = [](const node_handle& node) {
+    return std::string(sirius_plan_describe(plan(node.get()).get()));
+  };
+  auto weather                    = schema_of({{"RainToday", 9, SIRIUS_TYPE_STRING, 1},
+                                               {"MinTemp", 7, SIRIUS_TYPE_INT64, 1},
+                                               {"Rainfall", 8, SIRIUS_TYPE_FLOAT64, 1}});
+  auto leaf                       = split_scan("weather", weather.get());
+  const size_t key                = 0;
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3},
+                                     {SIRIUS_AGGREGATE_SUM, 1, "total", 5},
+                                     {SIRIUS_AGGREGATE_AVG, 2, "rain", 4}};
+  auto partial                    = owned(sirius_plan_aggregate(
+    leaf.get(), SIRIUS_AGGREGATE_PARTIAL, &key, 1, measures, 3, &out, nullptr));
+  auto* state_columns             = sirius_plan_node_schema(partial.get());
+  CHECK(columns_of(partial.get()) ==
+        "RainToday String?, cnt Int64, total Int64?, rain Float64?, rain[count] Int64");
+
+  // A sink over a partial aggregate sends its states, whether its port names none or the same.
+  const sirius_aggregate_state states[] = {{SIRIUS_AGGREGATE_COUNT_STAR, 0},
+                                           {SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_INT64},
+                                           {SIRIUS_AGGREGATE_AVG, SIRIUS_TYPE_FLOAT64}};
+  const auto hash                       = SIRIUS_PARTITION_HASH;
+  const auto murmur3                    = SIRIUS_HASH_MURMUR3;
+  const sirius_port unstated            = {1, hash, murmur3, &key, 1, 2, 4, nullptr, 0};
+  const sirius_port stated              = {1, hash, murmur3, &key, 1, 2, 4, states, 3};
+  const std::string sink_text =
+    "ExchangeSink edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4 "
+    "states=[count(*), sum(Int64), avg(Float64)]\n"
+    "└─ Aggregate partial keys=[RainToday] measures=[cnt := count(*), total := sum(MinTemp), "
+    "rain := avg(Rainfall)]\n"
+    "   └─ Scan weather [RainToday, MinTemp, Rainfall]  shards=explicit_splits\n"
+    "Output: \"RainToday\": String?, \"cnt\": Int64, \"total\": Int64?, \"rain\": Float64?, "
+    "\"rain[count]\": Int64\n";
+  auto sent = owned(sirius_plan_exchange_sink(partial.get(), &unstated, &out, nullptr));
+  CHECK(described(sent) == sink_text);
+  CHECK(described(owned(sirius_plan_exchange_sink(partial.get(), &stated, &out, nullptr))) ==
+        sink_text);
+
+  // A source declares the states that arrive in its last columns, and a final aggregate over
+  // it merges them: the columns of one phase over the scan.
+  auto arrived = owned(sirius_plan_exchange_source(state_columns, &stated, 1, &out, nullptr));
+  CHECK(sirius_plan_node_schema(arrived.get()) == state_columns);
+  const sirius_measure merged[] = {{SIRIUS_AGGREGATE_COUNT_STAR, 1, "cnt", 3},
+                                   {SIRIUS_AGGREGATE_SUM, 2, "total", 5},
+                                   {SIRIUS_AGGREGATE_AVG, 3, "rain", 4}};
+  auto final                    = owned(sirius_plan_aggregate(
+    arrived.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, merged, 3, &out, nullptr));
+  CHECK(columns_of(final.get()) == "RainToday String?, cnt Int64, total Int64?, rain Float64?");
+  auto single = owned(sirius_plan_aggregate(
+    leaf.get(), SIRIUS_AGGREGATE_SINGLE, &key, 1, measures, 3, &out, nullptr));
+  CHECK(columns_of(final.get()) == columns_of(single.get()));
+  // A final aggregate has no states, so the sink over it sends none.
+  const sirius_port gather = {2, SIRIUS_PARTITION_SINGLE, 0, nullptr, 0, 1, 2, nullptr, 0};
+  auto merged_sink         = owned(sirius_plan_exchange_sink(final.get(), &gather, &out, nullptr));
+  CHECK(described(merged_sink) ==
+        "ExchangeSink edge=2 single partitions=1 senders=2\n"
+        "└─ Aggregate final keys=[RainToday] measures=[cnt := count(*), total := sum(total), "
+        "rain := avg(rain)]\n"
+        "   └─ ExchangeSource edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4 "
+        "states=[count(*), sum(Int64), avg(Float64)] partition=1\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64, \"total\": Int64?, \"rain\": Float64?\n");
+
+  // The states without a key column, and a count of values, whose state is an Int64 whatever
+  // it counts.
+  const sirius_measure counted[]        = {{SIRIUS_AGGREGATE_COUNT, 2, "wet", 3}};
+  const sirius_aggregate_state counts[] = {{SIRIUS_AGGREGATE_COUNT, SIRIUS_TYPE_FLOAT64}};
+  const sirius_port gathered = {3, SIRIUS_PARTITION_SINGLE, 0, nullptr, 0, 1, 4, counts, 1};
+  auto all                   = owned(sirius_plan_aggregate(
+    leaf.get(), SIRIUS_AGGREGATE_PARTIAL, nullptr, 0, counted, 1, &out, nullptr));
+  CHECK(
+    described(owned(sirius_plan_exchange_sink(all.get(), &gathered, &out, nullptr)))
+      .starts_with("ExchangeSink edge=3 single partitions=1 senders=4 states=[count(Float64)]\n"));
+  auto one = owned(
+    sirius_plan_exchange_source(sirius_plan_node_schema(all.get()), &gathered, 0, &out, nullptr));
+  const sirius_measure merged_count = {SIRIUS_AGGREGATE_COUNT, 0, "wet", 3};
+  CHECK(columns_of(
+          owned(sirius_plan_aggregate(
+                  one.get(), SIRIUS_AGGREGATE_FINAL, nullptr, 0, &merged_count, 1, &out, nullptr))
+            .get()) == "wet Int64");
+
+  auto refused_sink = [&](const sirius_plan_node* input, sirius_port port) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_exchange_sink(input, &port, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    return message_of(error);
+  };
+  auto refused_source = [&](const sirius_schema* schema, sirius_port port) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_exchange_source(schema, &port, 0, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    return message_of(error);
+  };
+  auto with_states = [&](const sirius_aggregate_state* items, size_t count) {
+    auto port        = unstated;
+    port.states      = items;
+    port.state_count = count;
+    return port;
+  };
+  // A sink states the states of its input and no other: not another function or input type,
+  // fewer or more, and none over an input that has no states, as a scan or a filter over a
+  // partial aggregate.
+  const sirius_aggregate_state other_function[] = {{SIRIUS_AGGREGATE_COUNT_STAR, 0},
+                                                   {SIRIUS_AGGREGATE_MAX, SIRIUS_TYPE_INT64},
+                                                   {SIRIUS_AGGREGATE_AVG, SIRIUS_TYPE_FLOAT64}};
+  const sirius_aggregate_state other_input[]    = {{SIRIUS_AGGREGATE_COUNT_STAR, 0},
+                                                   {SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_FLOAT64},
+                                                   {SIRIUS_AGGREGATE_AVG, SIRIUS_TYPE_FLOAT64}};
+  const sirius_aggregate_state one_more[]       = {{SIRIUS_AGGREGATE_COUNT_STAR, 0},
+                                                   {SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_INT64},
+                                                   {SIRIUS_AGGREGATE_AVG, SIRIUS_TYPE_FLOAT64},
+                                                   {SIRIUS_AGGREGATE_COUNT_STAR, 0}};
+  const char* not_the_inputs = "The states of a sink's port are those of its input";
+  CHECK(refused_sink(partial.get(), with_states(other_function, 3)) == not_the_inputs);
+  CHECK(refused_sink(partial.get(), with_states(other_input, 3)) == not_the_inputs);
+  CHECK(refused_sink(partial.get(), with_states(states, 2)) == not_the_inputs);
+  CHECK(refused_sink(partial.get(), with_states(one_more, 4)) == not_the_inputs);
+  CHECK(refused_sink(leaf.get(), with_states(states, 1)) == not_the_inputs);
+  CHECK(refused_sink(final.get(), with_states(states, 3)) == not_the_inputs);
+  auto kept = filter(partial.get(), truth().get());
+  CHECK(refused_sink(kept.get(), stated) == not_the_inputs);
+  CHECK(
+    described(owned(sirius_plan_exchange_sink(kept.get(), &unstated, &out, nullptr)))
+      .starts_with("e0 = true\n"
+                   "ExchangeSink edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4\n"));
+
+  // The states of a source fit its schema: its last columns have the types of the state
+  // columns, in order.
+  const char* no_fit = "Port states do not fit the schema";
+  CHECK(refused_source(weather.get(), stated) == no_fit);
+  auto* final_columns                            = sirius_plan_node_schema(final.get());
+  const sirius_aggregate_state average[]         = {{SIRIUS_AGGREGATE_AVG, SIRIUS_TYPE_FLOAT64}};
+  const sirius_aggregate_state sum_of_float64[]  = {{SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_FLOAT64}};
+  const sirius_aggregate_state sums_of_float64[] = {{SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_FLOAT64},
+                                                    {SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_FLOAT64}};
+  CHECK(refused_source(final_columns, with_states(average, 1)) == no_fit);
+  CHECK(refused_source(final_columns, with_states(sums_of_float64, 2)) == no_fit);
+  CHECK(refused_source(state_columns, with_states(states, 2)) == no_fit);
+  CHECK(refused_source(state_columns, with_states(one_more, 4)) == no_fit);
+  // A column name is free: the Float64 that ends the final columns is the state of a sum.
+  auto port_of_sum = with_states(sum_of_float64, 1);
+  auto sums = owned(sirius_plan_exchange_source(final_columns, &port_of_sum, 0, &out, nullptr));
+  const size_t three_keys[]      = {0, 1, 2};
+  const sirius_measure total_sum = {SIRIUS_AGGREGATE_SUM, 3, "sum", 3};
+  CHECK(columns_of(
+          owned(sirius_plan_aggregate(
+                  sums.get(), SIRIUS_AGGREGATE_FINAL, three_keys, 3, &total_sum, 1, &out, nullptr))
+            .get()) == "RainToday String?, cnt Int64, total Int64?, sum Float64?");
+
+  // A port copies its states.
+  sirius_aggregate_state moving[] = {{SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_FLOAT64}};
+  auto borrowed                   = with_states(moving, 1);
+  auto copied = owned(sirius_plan_exchange_source(final_columns, &borrowed, 0, &out, nullptr));
+  moving[0]   = {SIRIUS_AGGREGATE_MAX, SIRIUS_TYPE_FLOAT64};
+  CHECK(described(copied).ends_with(
+    "states=[sum(Float64)] partition=0\n"
+    "Output: \"RainToday\": String?, \"cnt\": Int64, \"total\": Int64?, \"rain\": Float64?\n"));
+
+  // A state names a known function and an input type that function reads.
+  const std::pair<sirius_aggregate_state, const char*> descriptors[] = {
+    {{0, SIRIUS_TYPE_INT64}, "Unknown aggregate function"},
+    {{SIRIUS_AGGREGATE_COUNT + 1, SIRIUS_TYPE_INT64}, "Unknown aggregate function"},
+    {{SIRIUS_AGGREGATE_COUNT_STAR, SIRIUS_TYPE_INT64},
+     "State input type does not fit its function"},
+    {{SIRIUS_AGGREGATE_SUM, 0}, "State input type does not fit its function"},
+    {{SIRIUS_AGGREGATE_SUM, SIRIUS_TYPE_STRING}, "State input type does not fit its function"},
+    {{SIRIUS_AGGREGATE_AVG, SIRIUS_TYPE_DATE32}, "State input type does not fit its function"},
+    {{SIRIUS_AGGREGATE_MIN, 2}, "State input type does not fit its function"},
+    {{SIRIUS_AGGREGATE_COUNT, UINT32_MAX}, "State input type does not fit its function"}};
+  for (const auto& [state, message] : descriptors) {
+    CAPTURE(state.function, state.input);
+    CHECK(refused_source(state_columns, with_states(&state, 1)) == message);
+    CHECK(refused_sink(partial.get(), with_states(&state, 1)) == message);
+  }
+  CHECK(refused_source(state_columns, with_states(nullptr, 1)) == "Port states are NULL");
+  CHECK(refused_sink(partial.get(), with_states(nullptr, 1)) == "Port states are NULL");
+  // A state has the type of its measure, not of its input: a minimum of a String is a String,
+  // a count of an Int32 an Int64, and an average of an Int64 an Int64 sum and an Int64 count.
+  const sirius_aggregate_state typed[] = {{SIRIUS_AGGREGATE_MIN, SIRIUS_TYPE_STRING},
+                                          {SIRIUS_AGGREGATE_COUNT, SIRIUS_TYPE_INT32},
+                                          {SIRIUS_AGGREGATE_AVG, SIRIUS_TYPE_INT64}};
+  auto typed_columns                   = schema_of({{"first", 5, SIRIUS_TYPE_STRING, 1},
+                                                    {"sizes", 5, SIRIUS_TYPE_INT64, 0},
+                                                    {"mean", 4, SIRIUS_TYPE_INT64, 1},
+                                                    {"values", 6, SIRIUS_TYPE_INT64, 0}});
+  auto port_of_typed                   = with_states(typed, 3);
+  auto typed_source =
+    owned(sirius_plan_exchange_source(typed_columns.get(), &port_of_typed, 0, &out, nullptr));
+  CHECK(described(typed_source).find("states=[min(String), count(Int32), avg(Int64)]") !=
+        std::string::npos);
+  const sirius_measure typed_merged[] = {{SIRIUS_AGGREGATE_MIN, 0, "first", 5},
+                                         {SIRIUS_AGGREGATE_COUNT, 1, "sizes", 5},
+                                         {SIRIUS_AGGREGATE_AVG, 2, "mean", 4}};
+  CHECK(
+    columns_of(
+      owned(
+        sirius_plan_aggregate(
+          typed_source.get(), SIRIUS_AGGREGATE_FINAL, nullptr, 0, typed_merged, 3, &out, nullptr))
+        .get()) == "first String?, sizes Int64, mean Float64?");
+  // A Float64 sum is not the state of an average of an Int64.
+  auto float_sum = schema_of({{"first", 5, SIRIUS_TYPE_STRING, 1},
+                              {"sizes", 5, SIRIUS_TYPE_INT64, 0},
+                              {"mean", 4, SIRIUS_TYPE_FLOAT64, 1},
+                              {"values", 6, SIRIUS_TYPE_INT64, 0}});
+  CHECK(refused_source(float_sum.get(), port_of_typed) == no_fit);
+
+  // A source whose port names no states has none: a final aggregate with a measure does not
+  // read it.
+  auto plain = owned(sirius_plan_exchange_source(state_columns, &unstated, 0, &out, nullptr));
+  sirius_error* error = nullptr;
+  CHECK(
+    sirius_plan_aggregate(plain.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, merged, 3, &out, &error) ==
+    SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(message_of(error) == "Final aggregate input has no states");
 }
 
 TEST_CASE("C terminals are the input of no node", "[public_plan][plan]")
