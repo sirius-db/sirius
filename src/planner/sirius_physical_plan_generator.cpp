@@ -1886,7 +1886,10 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
       // A kept-build join folds its build into one hash table per partition and streams the probe.
       if (hash_join.kept_build_streaming()) { return is_build; }
       return !is_build;
-    case duckdb::JoinType::RIGHT: return !is_build;
+    case duckdb::JoinType::RIGHT:
+      // A join that counts its build matches emits one row per build key and task, so a key's
+      // build rows must share a task even when the join runs STANDARD.
+      return !is_build || hash_join.build_counts().has_value();
     case duckdb::JoinType::OUTER: return true;
     case duckdb::JoinType::INNER: return false;
     default:

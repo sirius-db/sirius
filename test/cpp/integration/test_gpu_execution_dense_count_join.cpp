@@ -274,6 +274,30 @@ TEST_CASE_METHOD(DenseCountJoinFixture,
 }
 
 TEST_CASE_METHOD(DenseCountJoinFixture,
+                 "gpu_execution dense count-join: a counting RIGHT join that runs STANDARD over "
+                 "several build batches",
+                 "[integration][gpu_execution][dense_count_join]")
+{
+  // Every preserved key has two rows, 150000 rows apart, so they land in different build batches;
+  // a one-byte hash-table budget keeps the counting join STANDARD.
+  run_ok("CREATE TABLE dup_cust AS SELECT (i % 150000)::INTEGER c_id FROM range(300000) r(i);");
+  run_ok(
+    "CREATE TABLE many_ord AS SELECT i::BIGINT o_id, (i % 200000)::INTEGER o_cust "
+    "FROM range(400000) r(i);");
+  run_ok("CHECKPOINT;");
+  sirius::test::scoped_sirius_setting unfused{*con, "enable_dense_count_join", false};
+  sirius::test::scoped_setting const scan_batch{*con, "scan_task_batch_size", 65536};
+  sirius::test::scoped_setting const concat_batch{*con, "concat_batch_bytes", 65536};
+  sirius::test::scoped_setting const standard{*con, "max_build_hash_table_bytes", 1};
+  compare_gpu_vs_cpu(
+    "SELECT c_id, count(o_id) AS c_count FROM many_ord RIGHT JOIN dup_cust ON o_cust = c_id "
+    "GROUP BY c_id");
+  compare_gpu_vs_cpu(
+    "SELECT c_id, count(*) AS c_count FROM many_ord RIGHT JOIN dup_cust ON o_cust = c_id "
+    "GROUP BY c_id");
+}
+
+TEST_CASE_METHOD(DenseCountJoinFixture,
                  "gpu_execution dense count-join: matched key with only NULL COUNT arguments",
                  "[integration][gpu_execution][dense_count_join]")
 {
