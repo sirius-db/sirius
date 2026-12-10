@@ -54,6 +54,7 @@
  * `test_dynamic_filter_source_policy.cpp`.
  */
 
+#include "cudf/column_data_buffer.hpp"
 #include "op/dynamic_filter/bloom_sizing.hpp"
 #include "op/dynamic_filter/cross_worker_filter_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
@@ -292,11 +293,11 @@ std::unique_ptr<cudf::column> make_string_values(publisher_fixture const& fixtur
                           offsets.size() * sizeof(cudf::size_type),
                           cudaMemcpyHostToDevice,
                           fixture.stream.get()) == cudaSuccess);
-  rmm::device_buffer chars_buf{chars.data(), chars.size(), fixture.stream, mr};
+  auto chars_buf = sirius::copy_column_data_buffer(chars.data(), chars.size(), fixture.stream, mr);
   fixture.stream.sync();
   return cudf::make_strings_column(n,
                                    std::move(offsets_col),
-                                   std::move(chars_buf),
+                                   sirius::strings_data_buffer(std::move(chars_buf)),
                                    0,
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

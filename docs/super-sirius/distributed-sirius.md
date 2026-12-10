@@ -239,7 +239,7 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 | `hash` | by a hash of the key columns | PARTITION's key casts; its own seed, so PARTITION's split of each worker's share stays even. With `null_keys_to_every_worker`, a row with a NULL in a key column goes to every worker |
 | `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
 | `broadcast` | every row to every worker | |
-| `gather` | every row to one worker | |
+| `gather` | every row to one worker | With `ordered`, each batch travels under the position of the task output it came from |
 
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
@@ -251,7 +251,8 @@ neither routed nor sent, so a range exchange needs no boundaries when no worker 
   worker's own scans.
 - **Unordered,** each batch is a task on arrival.
 - **Ordered,** nothing is released until every sender has ended. Then everything goes out as one
-  task, by worker and then send order.
+  task, by worker and then batch number. Worker i holds the i-th range of the sort order, so this
+  is the global order once each worker's batches are numbered in that worker's order (below).
 - **Under `MERGE_AGGREGATE` or `MERGE_TOP_N`** the source ends its own pipeline, as a partial
   aggregate would, so the merge runs once over every worker's partials.
 - **A stream that brings nothing** still hands on one empty batch, shaped like the stream's
@@ -259,31 +260,96 @@ neither routed nor sent, so a range exchange needs no boundaries when no worker 
   that a gather does not target hands on none, since an aggregate there would make a row of
   nothing.
 - A failed exchange is the exception of the source's next task.
+- **A gate** (`hold_until()`) keeps arrivals until this worker has made something their consumer
+  needs. The range exchange of a sort uses it: a worker that has its boundaries sends at once, and
+  the receiving worker's `SORT_PARTITION` must not cut those rows before its own boundaries exist.
+  Once the source binds its repository, batches arriving at a closed gate stay there without
+  scheduling a task. Completing the local boundary task wakes the source to drain those batches.
+  Exchange errors and the last sender's end still wake it immediately.
 
 `exchange_service` is one process's end of every exchange. It holds what arrives for a stream
 before the stream's source is planned, and replays it when the source attaches.
 
+**Order through the final gather.** A worker's `MERGE_SORT` tasks finish in any order: its
+partitions are merged concurrently. The order is in each output's position, the partition's index
+(see [MERGE_SORT](operators.md#sirius_physical_merge_sort--merge_sort)), which the single-process
+sink sorts by. The ordered gather keeps it the same way:
+
+- `distribute_plan()` marks the sink of an ordered gather (`exchange_spec::ordered`).
+- That sink sends each batch with its task output's position as the batch number
+  (`transport::send(..., number)`), in place of the transport's count of sends. The number rides
+  in the frame notifications that already name the batch, so the wire format is unchanged, and
+  the end of stream still carries how many batches were sent.
+- Only worker 0 buffers batches for reordering. Its source holds them by (worker, number) until
+  every sender has ended. A remote sender still holds an outgoing batch while waiting for queue
+  space and while the transport stages its frames.
+
+A position names one batch: two batches at one position, a position sent twice, or a stream that
+mixes batches with and without positions fails the query rather than guess an order. Output
+without positions (no `MERGE_SORT` below the gather) is numbered in send order, as before.
+
 ### Collectives (`src/exchange/all_gather.*`)
 
-`all_gather()` sends one small table from every worker to every worker and blocks until all have
-arrived. Its tables are queued without waiting for room in the send queue (`max_queued_bytes`),
-where exchange sinks' smaller batches can otherwise hold a join's filter back until the scan it is
-for has sent everything. It is used three ways:
+An all-gather sends one small table from every worker to every worker. Its tables are queued
+without waiting for room in the send queue (`max_queued_bytes`), where exchange sinks' smaller
+batches can otherwise hold a join's filter back until the scan it is for has sent everything. It
+has two forms:
 
-- **`SORT_SAMPLE` in distributed mode.** Each worker shares up to 1024 evenly spaced rows of its
-  sorted sample, and every worker merges them all in worker order. From the same global sample each
-  worker derives the same world − 1 range boundaries for the exchange after it, and its own
-  `SORT_PARTITION` boundaries from inside its range. A worker's say is scaled by how much of
-  `sort_sample_bytes` its sample reached, so a range-exchanged sort left at the default (0, all
-  input) takes one scan batch instead; a sort that stays on worker 0 has no exchange and still
-  waits for all its input. A worker with no input still runs its boundary
-  task (`runs_without_input()`), since the others wait for it. `distribute_plan()` sets a
-  `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE` (`set_cross_worker_boundaries()`),
-  which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
-  again once the boundary task is claimed. It waits up to 10 minutes for the other workers' samples,
-  keeps what it gathered for a retry of the task, and frees it once the boundaries are made.
-- **The plan-shape check** (below).
-- **The Bloom merge** (below).
+- `pending_all_gather` sends this worker's table when it is made and keeps the others' as they
+  arrive. It never waits. A callback tells the caller when every table is in, or when the
+  exchange has failed, and the tables stay held until it is destroyed, so a retried task can
+  take them again. A table that landed in host memory is copied back to the GPU each time they
+  are taken. The copy is the caller's alone and is freed on the stream that copied it, so a
+  caller that reads it on its own stream lets that stream drain before it lets the copy go, on a
+  failure too. Given a time limit, it fails once a worker has missed it, and a worker that
+  answers later does not make it good. The limit runs from when the gather is made, and a worker
+  has met it once its table and its end marker have arrived here: sending them in time is not
+  enough. No thread waits for that either: the transport's engine thread passes the time to
+  every attached receiver about every 100 ms (`transport::options::on_tick`,
+  `inbound::on_tick`), one receiver at a time with no list of them to allocate, so an idle tick
+  cannot fail the transport for want of memory. A receiver that throws there fails its own query
+  on every worker, as one that throws on a batch does, and the transport carries on. One that
+  throws when it is told of a failure is passed over, whether or not the warning about it can be
+  written, so the query's other receivers and the peers are still told.
+- `all_gather()` is the same with a wait, for a caller that may block: it returns once every
+  worker's table has arrived.
+
+It is used three ways:
+
+- **`SORT_SAMPLE` in distributed mode**, without waiting. Each worker shares up to 1024 evenly
+  spaced rows of its sorted sample, and every worker merges them all in worker order. From the same
+  global sample each worker derives the same world − 1 range boundaries for the exchange after it,
+  and its own `SORT_PARTITION` boundaries from inside its range. A worker's say is scaled by how
+  much of `sort_sample_bytes` its sample reached, so a range-exchanged sort left at the default
+  (0, all input) takes one scan batch instead; a sort that stays on worker 0 has no exchange and
+  still waits for all its input.
+
+  The boundary work is two tasks, and neither takes a batch:
+
+  ```mermaid
+  flowchart LR
+      T1["task 1<br/>merge key rows,<br/>send this worker's summary"] --> W(["no task, no thread:<br/>the pipeline stays open"])
+      W -->|"last worker's summary arrives:<br/>the transport schedules the pipeline"| T2["task 2<br/>merge every summary,<br/>make the boundaries"]
+      T2 --> P["batches pass through<br/>to the range exchange"]
+  ```
+
+  A worker with no input still runs both, since the others wait for its part. The sorted batches
+  stay in the operator's port, where they can be spilled, until the boundaries are made.
+  `distribute_plan()` sets a `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE`
+  (`set_cross_worker_boundaries()`), which the operator asks instead of cutting its own sample:
+  `share()` in task 1, `ready()` when the task creator asks for a task, `make()` in task 2.
+  `share()` synchronizes its CUDA stream before it returns, since task 2 reads the worker's own
+  summary on another stream. It cannot be set again once the first task is claimed. A query that
+  fails on any worker fails the gather on every worker. So does the time limit: each worker has
+  10 minutes (`default_timeout`), counted from when its own task 1 makes the gather, to receive
+  every worker's summary and end marker. A summary that a peer sent in time but that was
+  delivered late misses it, so a timeout points at a peer's sampling task or at delivery. The
+  limit is there because a worker that died says nothing, and the transport's stall timeout
+  counts only while it has work in flight. It keeps what it gathered for a retry of task 2, and
+  frees it once the boundaries are made. If task 2 fails, it waits for its stream before it lets
+  go of a summary it copied from host memory.
+- **The plan-shape check** (below), with a wait, on the client thread.
+- **The Bloom merge** (below), with a wait.
 
 `leave_all_gather()` takes part in an all-gather with nothing and returns at once, dropping what
 the others send. A worker that would ignore the gathered tables uses it, so it never waits on a peer
@@ -307,7 +373,7 @@ single-process plan already partitions:
 | `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them |
 | `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
 | `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
-| the result | `gather` to worker 0, ordered after a distributed sort |
+| the result | `gather` to worker 0; after a distributed sort, ordered by worker and by `MERGE_SORT`'s positions within a worker |
 
 `GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement. A `CTE`
 places nothing itself: each worker materializes its share, and the `CTE_SCAN`s under the consumer side
@@ -367,8 +433,12 @@ else. Where an operator needs the other workers in the middle of its work, it as
 - The implementation holds the `exchange_service` and its stream ids.
 - Only `distribute_plan()` builds one and sets it, through one call per hook
   (`install_sort_boundaries()`, `install_filter_merge()`), and it adds to the plan shape there.
-- Two hooks on every operator cover the rest: `add_finalize_listener()` (act when an operator's
-  pipeline ends) and `runs_without_input()` (a task owed with no input).
+- One hook on every operator covers the rest: `add_finalize_listener()` (act when an operator's
+  pipeline ends). A task owed with no input is one whose input is an
+  `input_free_operator_data`.
+- An implementation must not hold a GPU worker thread while it waits for another worker. It gives
+  its part in one task, lets the task end, and has the operator's pipeline scheduled again when
+  the other workers' parts are in, as `sample_all_gather_boundaries` does.
 
 A new behaviour adds an implementation, an interface if its operator has none that fits, and a
 case in `distribute_plan()`: not an operator class.
@@ -490,13 +560,12 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   repository and cannot spill. Exchange sinks' sends block once a worker's queued sends exceed
   1 GiB (`transport::options::max_queued_bytes`; #2376); an all-gather's tables are queued over
   it.
-- **Blocking collectives:** `SORT_SAMPLE` and Bloom merges block a GPU worker thread until every
-  worker's contribution arrives (#2375).
+- **Blocking collectives:** a Bloom merge blocks a GPU worker thread until every worker's
+  contribution arrives (#2375). `SORT_SAMPLE` no longer does.
 - **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
   worker: the worker tells its peers (`exchange_service::abort`), and each fails that query's sources
-  and all-gathers at once instead of waiting; the next query runs normally. A query whose
-  execution window fails in `begin_execution_window()` is aborted the same way and retired on
-  that worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
+  and all-gathers at once instead of waiting; the next query runs normally. If opening fails after the window is tied to its distributed query, the opening guard
+  aborts that query on its peers and retires it on the local worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
   throws after the query was numbered. A failure before the query is numbered tells no peer.
   A statement that fails after it was planned and before its window is tied to its query is
   not aborted either, and its peers wait out their timeouts: one cancelled
@@ -538,10 +607,10 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | Tag | Covers |
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
-| `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
+| `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; batch numbers given by the sender; no room; failed writes |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
-| `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
+| `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |

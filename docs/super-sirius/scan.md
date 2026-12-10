@@ -164,6 +164,23 @@ Plain Parquet virtual-only queries with no physical value dependency or potentia
 
 Positional deletes and deletion vectors identify original rows **within a data file**. On qualified virtual-column scans, safe reader comparisons or AST-capable dynamic filters can run before deletion using cuDF's original UINT64 row indices. Virtual columns reuse those indices; source indices are needed only for multiple sources, and paths remain per source. The GPU delete operation validates source/range bindings and releases hidden positions before gathering survivors. A filename-only query may need additional row indices for delete matching after reader filtering.
 
+**Position deletes.** A Parquet position delete or deletion vector applies to the data file it
+names when that file is a data file of the snapshot, its data sequence number is at most the
+delete's, and it is stored in the delete's partition: the same spec ID and the same partition
+tuple. Floating-point partition values compare by their bits, so `-0.0` and `0.0` are two
+partitions. A value compares across the types a promoted column leaves in older and newer
+manifests: an int as a long, a float as a double, a decimal as one of more digits and the same
+scale. The value of a `day` transform compares as its number of days since 1970-01-01,
+whether a manifest writes it as a date or as an int: the specification has readers accept both.
+An unpartitioned spec is one partition, so its deletes apply to its own data files only.
+A name that is no data file of the snapshot is ignored, whatever scanned path it fits by suffix,
+and a name that is one means that file, also after file pruning and when another data file has
+a matching path suffix. A name is a data file's when it equals the path the manifest writes for
+that file, character for character, as the specification compares them and DuckDB's reader does:
+a name that differs by a `file:` scheme names no data file. That path and a scanned path are
+then compared in one function (`names_data_file`), as the inventory lists data files, without a
+`file:` scheme.
+
 Without virtual columns, scans carrying deletes suppress reader filtering and use interval deletion before query predicates. They add no internal position columns, alternative position budget or position-filter snapshot. Scans without deletes retain their existing reader filtering. Bulk/hybrid, mapped, Hive and unsafe-type routes retain their existing restrictions. Virtual scans preserve unsafe-expression evaluation even with empty delete sets. Without reader selection, deletion uses the existing interval mapping and rejects filtered rows without positions. See [working-set accounting](memory-management.md#parquet-scan-working-sets).
 
 Row mapping is a **list of runs, not one offset**. `build_batch_layout` emits one `batch_row_run` per (file, row group), because splits span files and pruning leaves gaps; the decoded row count must equal the sum of run rows or it throws.
@@ -186,7 +203,7 @@ execution      coalescer keeps data files with different applicable groups in se
                decode -> field mapping -> positional deletes -> equality deletes -> residual -> projection
 ```
 
-**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
+**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. Tuples compare across the types a promoted column or a `day` transform leaves in manifests, as they do for position deletes. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
 
 **Key bounds.** The planner can remove a delete file from a data file's list when their
 manifest ranges are disjoint for any equality key. NULL keys compare equal, so the null count
@@ -218,7 +235,7 @@ on their lists.
 **Allocation and lifetime.** Lowering builds the group tables once on each GPU the query can be admitted to, with a stream and allocator from that GPU's memory space. Those are the first `topology.gpus_per_query` of the configured GPUs, or all of them: admission takes that prefix and may shorten it further once the plan is complete, at which point the tables on the GPUs it leaves out are released. A scan's batches are spread over the admitted GPUs, and a batch must not depend on reaching another device's memory. The first of them reads and decodes the delete files, as a single GPU does. Each other one receives a group's distinct keys in one buffer, copied with `memory::enqueue_device_copy` (a peer copy where the pools allow it, host staging otherwise), and builds its own hash table over them, so the files are read and decoded once. A batch probes the tables of the device it runs on, and one that finds none there fails instead of passing through. The tables count against their space's capacity and remain resident until the scan is released. They have no build reservation or spill path. If a read or an allocation fails on any device during planning, Sirius releases the tables of every device and follows the query's fallback policy. Equality deletes use eager preparation, including when the same scan has deletion vectors.
 
 **Delete discovery** (`iceberg_metadata_reader.{
-  hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields it does not expose (`content_offset`, `content_size_in_bytes`, `referenced_data_file`), which a `read_avro` query over the containing manifest supplies. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
+  hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields (`content_offset`, `content_size_in_bytes`, `referenced_data_file`) and the partition an entry is stored under. For a snapshot with position deletes, `iceberg_manifests()` supplies each manifest's spec ID from the manifest list, in the transaction that read the entries (a list that does not name a manifest of those entries is another table's and declines the scan), and `read_avro` queries supply the tuples on every statement: one per spec over the manifests that list a position delete (those that hold a deletion vector apart), and one per spec over the data manifests of a spec under which a position delete is stored with a partition tuple. Each manifest is given to `read_avro` as a file to open by its name (`{'filename': ...}`); given as a string, a name with `[`, `*` or `?` is a pattern and may open another file. A query binds its manifests by name to the union of their columns, so tuples of one spec that name different fields decline the scan and a field written in two types is read in one both cast to. DuckDB has no such type for a date and an int, the two ways a `day` value is written: that query fails, and each of its manifests is read by a query of its own, on a new connection. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
 
 Parquet position-delete files share `parquet_delete_reader` for local and remote reads. Remote reads retain the filesystem's access and consistency rules. Reading a fixed object version requires a caller-supplied identity check and backend enforcement.
 
@@ -257,6 +274,12 @@ failures, and typed planning refusals retain their own outcomes.
 
 The catalog lookup runs on a connection of its own. A catalog credential only the statement's transaction can see fails that lookup, which declines the scan.
 
+**Row lineage.** Iceberg V3 exposes `_row_id` and `_last_updated_sequence_number` as virtual columns
+on the GPU. The scan uses stored values when present. Otherwise, it derives `_row_id` from the
+file's first row ID plus the original row position and takes `_last_updated_sequence_number`
+from the file's data sequence number. Files without lineage return NULL for both columns.
+Filters on these columns run after the scan computes their values.
+
 Known unsupported bindings **decline at plan time** (`sirius_plan_get.cpp`); file-schema checks and admitted deletion-vector reads run during metadata preparation. Execution-time failures stop and drain the query before the [CPU replay policy](scan-contracts-design.md#cpu-replay-policy) is applied.
 
 Currently declined:
@@ -267,6 +290,10 @@ Currently declined:
 - **`allow_moved_paths = true`.** It rewrites every data-file path to `<table_path>/data/<name>`, while delete discovery calls `iceberg_metadata()` without the flag and keeps the manifests' original paths; the two would not match and the deletes would be dropped.
 - **Schema changes outside `iceberg_flat_v1`**, including nested transformations, date/timestamp or decimal evolution, files lacking complete field IDs, and missing columns whose partition-constant semantics cannot be proved. Existing matching-schema support for these types is unchanged.
 - **A deletion vector whose Puffin footer descriptor contradicts its manifest entry**, or whose decoded position count contradicts the entry's `record_count`.
+- **Unproven row lineage** (`iceberg_row_lineage`). The scan declines when required lineage
+  metadata is missing or inconsistent, or when it cannot read the stored lineage safely.
+- **Unproven position-delete applicability** (`iceberg_position_order`). The scan declines when
+  sequence, file identity, or partition metadata cannot establish which files a delete applies to.
 
 Any code opening its own `Connection` on this path must bracket it with `SiriusContext::InternalQueryGuard` on **that connection's** context — the bracket is per-connection, so a caller's guard does not cover a connection it opens.
 
@@ -657,8 +684,6 @@ When filter pushdown is enabled and the `gpu_expression_translator` successfully
 2. **Null-count pruning:** a second statistics pass prunes on `null_count`: an `IS NULL` predicate drops row groups with `null_count == 0`, and `IS NOT NULL` drops row groups where every row is null (`null_count == rg.num_rows`); an absent `null_count` stat keeps the row group. The predicates come straight from the `TableFilterSet` (not the converted AST — see the translation-path note below), only from conjunctive positions, and only for scalar leaf columns (nested/legacy-repeated schemas are skipped).
 
 3. **Reader-level filter pushdown:** the cuDF AST is set on `parquet_reader_options` via `set_filter()`, so cuDF applies the filter inside `read_parquet`. When the reader applies the row filter, `materialize_table` reports `ROW_FILTERED` (or `ROW_FILTERED_AND_PROJECTED` once hive partitions are assembled), so the scan operator skips a redundant post-decode filter.
-
-   Before cuDF 26.12, the reader's bloom filter probe is wrong for some column types (rapidsai/cudf#24319). The reader filter (`_reader_pushdown_expression`) therefore leaves out equalities on the types listed by `has_unreliable_bloom_filter_probe()`, and they are applied post-decode. From cuDF 26.12 the list is empty.
 
    `NOT IN` translates to inequalities joined by `NULL_LOGICAL_AND`, preserving SQL NULL semantics. It must not become `NOT` over an OR of equalities: the reader rewrites those equalities to Bloom membership probes, whose positive answers only mean a row group may contain a value. Negating those answers can discard mixed groups that also contain rows satisfying `NOT IN`.
 

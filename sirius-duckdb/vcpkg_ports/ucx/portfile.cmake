@@ -7,9 +7,10 @@ vcpkg_from_github(
   REPO
   openucx/ucx
   REF
-  v${VERSION}
+  # openucx also has branches named after release tags.
+  refs/tags/v${VERSION}
   SHA512
-  7d2b02736a19a948dd8ee83386ce21304304ba4c981fabcef8e7668c847a57ab280a66dbd4762e5282f6858950843f585b9e30cba50f36bdf62c9048bbb49580
+  22c185293cb882ee27a63cd68f344f8572e4cdf40fad90ebbf97c47fc2570b31cf3da5439c8c6d34cdd412d7dbfd3c3e25b8e7327632ad0393cec43307d91044
   PATCHES
   static-pic.patch
   static-cudart.patch
