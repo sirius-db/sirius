@@ -1166,7 +1166,7 @@ TEST_CASE("a worker with no sample reserves for the boundaries of its incoming r
   CHECK(hooks[1]->make_peak_bytes() < 3 * key_bytes);
   for (worker_t r = 0; r < world; ++r) {
     auto const made = hooks[r]->make(utils::default_stream());
-    if (split) { CHECK(made.num_partitions == 3); }
+    if (split) { CHECK(made.num_partitions == (r == 0 ? 3 : 4)); }
   }
 }
 
@@ -1906,10 +1906,53 @@ TEST_CASE("an empty sort sender partitions its received half of a boundary key",
   });
   for (worker_t r = 0; r < 2; ++r) {
     CAPTURE(r);
-    auto const ranges = partition_received(*samples[r], *sources[r], r);
-    REQUIRE(ranges.size() == 8);
+    auto const ranges          = partition_received(*samples[r], *sources[r], r);
+    auto const expected_ranges = r == 0 ? 8 : 16;
+    REQUIRE(ranges.size() == expected_ranges);
     for (auto const& range : ranges) {
-      CHECK(range.rows == unit);
+      CHECK(range.rows == 8 * unit / expected_ranges);
+    }
+  }
+}
+
+TEST_CASE("a worker that keeps a disjoint key range retains its local merge partition count",
+          "[exchange][collectives]")
+{
+  worker_t const world = 4;
+  workers c(world);
+  constexpr std::size_t target = std::size_t{8} << 30;
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      49,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](auto, auto) {}));
+    // All four summaries are full, so each occupies a quarter of the sorted sample.
+    auto const keys        = keys_table(r * 1024, 1, 1024);
+    std::size_t const rows = r == 0 ? 3'000'000'000ULL : 200'000'000ULL;
+    auto const bytes       = rows * sizeof(std::int64_t);
+    auto const local       = sirius::op::choose_sort_range_count(bytes, rows, target, rows);
+    hooks[r]->share({keys->view(), 8192, 8192, local, {}, true, {{bytes, rows}}, target},
+                    utils::default_stream());
+  }
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    wait_until([&] { return hooks[r]->ready(); });
+    if (r == 0) {
+      // Reserve for the merged sample, the exchange cuts, and this worker's own cuts.
+      CHECK(hooks[r]->make_peak_bytes() >= 3 * world * 1024 * sizeof(std::int64_t));
+    }
+    auto const made = hooks[r]->make(utils::default_stream());
+    if (r == 0) {
+      // The mean of 900 million rows needs one range. Worker 0 keeps all three billion.
+      REQUIRE(made.num_partitions == 3);
+      REQUIRE(made.table != nullptr);
+      CHECK(keys_of(*made.table) == std::vector<std::int64_t>{341, 682});
+    } else {
+      CHECK(made.num_partitions == 1);
     }
   }
 }
