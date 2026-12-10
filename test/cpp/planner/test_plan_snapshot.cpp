@@ -25,6 +25,7 @@
 #include "op/plan_walk.hpp"
 #include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_replicate.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/sirius_pipeline_converter.hpp"
@@ -41,6 +42,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -378,6 +380,25 @@ TEST_CASE("plan_snapshot copies the plan and outlives it", "[planner][explain]")
     CHECK(copy.root().estimated_cardinality() == 10);
     CHECK(count_routing_only(copy) == 2);
   }
+}
+
+TEST_CASE("plan_snapshot owns REPLICATE output limits", "[planner][explain]")
+{
+  auto const max_bytes = GENERATE(std::size_t{4096}, std::numeric_limits<std::size_t>::max());
+  auto root            = make_op(SiriusPhysicalOperatorType::PROJECTION);
+  root->children.push_back(duckdb::make_uniq<sirius::op::sirius_physical_replicate>(
+    int_types(), sirius::op::gpu_replicate_impl::limits{123, max_bytes}, 1));
+
+  auto const snapshot = plan_snapshot::capture(*root);
+  root.reset();
+
+  CHECK(std::holds_alternative<std::monostate>(snapshot.root().params()));
+  REQUIRE(snapshot.root().children().size() == 1);
+  auto const* params =
+    std::get_if<plan_snapshot::replicate_params>(&snapshot.root().children().front().params());
+  REQUIRE(params != nullptr);
+  CHECK(params->max_rows == 123);
+  CHECK(params->max_bytes == max_bytes);
 }
 
 TEST_CASE("plan_walk rejects a RESULT_COLLECTOR root", "[planner][explain]")
