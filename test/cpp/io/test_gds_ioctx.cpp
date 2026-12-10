@@ -20,7 +20,6 @@
 #include "scan_manager/config.hpp"
 #include "utils/log_test_utils.hpp"
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <cuda_runtime.h>
@@ -130,7 +129,7 @@ TEST_CASE("gds_ioctx reads an unaligned range spanning several pieces", "[gds_io
 
   std::size_t const offset = 4097;
   std::size_t const size   = 3 * k_mib + 777;
-  rmm::device_buffer dst(size, rmm::cuda_stream_default);
+  rmm::device_buffer dst(size, default_stream());
   REQUIRE(read_device(ctx, *obj, offset, size, dst) == size);
 
   auto const got = to_host(dst, size);
@@ -148,7 +147,7 @@ TEST_CASE("gds_ioctx clamps reads at the end of the file", "[gds_ioctx]")
   gds_ioctx ctx(config, posix_options());
   auto const obj = ctx.open_io_object(file.path.string());
 
-  rmm::device_buffer dst(4096, rmm::cuda_stream_default);
+  rmm::device_buffer dst(4096, default_stream());
   CHECK(read_device(ctx, *obj, k_mib - 100, 4096, dst) == 100);
   CHECK(read_device(ctx, *obj, k_mib + 5, 4096, dst) == 0);
 
@@ -176,7 +175,7 @@ TEST_CASE("gds_ioctx keeps the reads of separate requests in flight together", "
   auto const obj = ctx.open_io_object(file.path.string());
 
   // What cuDF does for a row group: issue every column-chunk read, then wait.
-  rmm::device_buffer dst(4096, rmm::cuda_stream_default);
+  rmm::device_buffer dst(4096, default_stream());
   std::vector<cucascade::exec::semi_future<std::size_t>> reads;
   for (int i = 0; i < 4; ++i) {
     reads.push_back(ctx.device_read_async_io(
@@ -194,7 +193,7 @@ TEST_CASE("gds_ioctx reports a failed piece and a short read", "[gds_ioctx]")
   gds_config config;
   config.num_threads = 2;
   config.task_size   = k_mib;
-  rmm::device_buffer dst(4 * k_mib, rmm::cuda_stream_default);
+  rmm::device_buffer dst(4 * k_mib, default_stream());
 
   SECTION("the reader throws")
   {
@@ -244,7 +243,7 @@ TEST_CASE("gds_ioctx fails reads once one is stuck past the timeout", "[gds_ioct
   gds_ioctx ctx(config, std::move(opts));
   auto const obj = ctx.open_io_object(file.path.string());
 
-  rmm::device_buffer dst(4096, rmm::cuda_stream_default);
+  rmm::device_buffer dst(4096, default_stream());
   auto const started = std::chrono::steady_clock::now();
   CHECK_THROWS_AS(read_device(ctx, *obj, 0, 4096, dst), sirius::io::gds::read_stalled_error);
   CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
@@ -304,14 +303,14 @@ TEST_CASE("gds_ioctx reports a held read while it is out and when it returns", "
   releaser const on_exit{mutex, cv, release};
   auto const obj = ctx.open_io_object(file.path.string());
 
-  rmm::device_buffer held_dst(4096, rmm::cuda_stream_default);
+  rmm::device_buffer held_dst(4096, default_stream());
   auto held = ctx.device_read_async_io(
     *obj, 0, 4096, static_cast<std::uint8_t*>(held_dst.data()), default_stream());
   // The report names the read while it is still out, and other reads go on.
   auto const where = "4096 bytes at 0 of " + file.path.string();
   REQUIRE(logged(logs, "[gds] held: 1 reads have not returned, the oldest a cuFile read", where));
   CHECK(logged(logs, "[gds] held: 1 reads have not returned", "; GB/s received per RDMA port: "));
-  rmm::device_buffer dst(4096, rmm::cuda_stream_default);
+  rmm::device_buffer dst(4096, default_stream());
   CHECK(read_device(ctx, *obj, 8192, 4096, dst) == 4096);
   CHECK(ctx.counters().held_reads == 0);
 
@@ -343,7 +342,7 @@ TEST_CASE("gds_ioctx stops issuing reads when they stay slow", "[gds_ioctx]")
   auto const obj = ctx.open_io_object(file.path.string());
 
   // Slow reads still succeed until they have stayed slow for two seconds.
-  rmm::device_buffer dst(4096, rmm::cuda_stream_default);
+  rmm::device_buffer dst(4096, default_stream());
   auto const started = std::chrono::steady_clock::now();
   bool failed        = false;
   while (!failed && std::chrono::steady_clock::now() - started < std::chrono::seconds(10)) {
@@ -377,7 +376,7 @@ TEST_CASE("gds_ioctx holds device reads to max_gb_per_s", "[gds_ioctx]")
     config.max_gb_per_s = max_gb_per_s;
     gds_ioctx ctx(config, std::move(opts));
     auto const obj = ctx.open_io_object(file.path.string());
-    rmm::device_buffer dst(size, rmm::cuda_stream_default);
+    rmm::device_buffer dst(size, default_stream());
     auto const started = std::chrono::steady_clock::now();
     REQUIRE(read_device(ctx, *obj, 0, size, dst) == size);
     auto const elapsed =
