@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <set>
@@ -350,7 +349,6 @@ sirius_status sirius_expression_literal_float64(double value,
                                                 sirius_error** out_error) noexcept
 {
   return create(out_expression, out_error, [&] {
-    require(std::isfinite(value), "Float64 literal is not finite");
     return new sirius_expression(SIRIUS_TYPE_FLOAT64, false, {}, value, 1);
   });
 }

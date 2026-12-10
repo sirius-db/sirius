@@ -113,8 +113,8 @@ class Expression {
     return Expression(result);
   }
 
-  /// Create a non-null Float64 literal with no input scope. A value that is not finite
-  /// returns ErrorCode::invalid_argument.
+  /// Create a non-null Float64 literal with no input scope. Every value is accepted, also an
+  /// infinity and NaN; compare() states their order.
   /// @code{.cpp}
   /// auto rate = sirius::Expression::literal_float64(0.05);
   /// @endcode
@@ -243,7 +243,8 @@ class Expression {
                                                               const Expression& otherwise) noexcept;
 
   /// The sum of this expression and another of the same type, Int64 or Float64. Operands are
-  /// not coerced; other types return ErrorCode::invalid_argument.
+  /// not coerced; other types return ErrorCode::invalid_argument. The result of an Int64 sum,
+  /// difference or product that does not fit in Int64 is not specified yet.
   /// @code{.cpp}
   /// auto total = price->add(*tax);
   /// @endcode
@@ -372,7 +373,8 @@ class Expression {
 
   /// Compare two expressions of the same type. Int64, Int32, Float64, Date32 and String
   /// support all comparisons, strings by byte order. Booleans support equality and
-  /// inequality. A NULL operand gives a NULL result.
+  /// inequality. A Float64 NaN is equal to NaN and greater than every other value, and -0.0
+  /// is equal to 0.0. A NULL operand gives a NULL result.
   /// Column references on both sides must come from the same input node. Literals
   /// can be used on either side. An incompatible type, operator, or input node, or
   /// an expression tree deeper than 256 levels, returns ErrorCode::invalid_argument.

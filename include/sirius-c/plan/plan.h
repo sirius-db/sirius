@@ -126,8 +126,9 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_int32(
  */
 SIRIUS_EXPORT sirius_status sirius_expression_literal_boolean(
   uint32_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** Create a non-null Float64 literal with no input scope. value is finite; out_expression must
- * not be NULL.
+/** Create a non-null Float64 literal with no input scope. Every value is accepted, also an
+ * infinity and NaN; sirius_expression_compare() states their order. out_expression must not be
+ * NULL.
  * @code{.c}
  * sirius_expression *rate = NULL;
  * sirius_status status = sirius_expression_literal_float64(0.05, &rate, NULL);
@@ -200,8 +201,10 @@ enum {
  * are not coerced; sirius_expression_cast() converts one. The operators add, subtract, multiply
  * and divide Int64 or Float64 operands. The result has the operands' type and is nullable if
  * either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
- * infinity or NaN, as IEEE 754 defines, not NULL. left, right and out_expression must not be
- * NULL.
+ * infinity or NaN, as IEEE 754 defines, not NULL. The result of an Int64 addition, subtraction
+ * or multiplication that does not fit in Int64 is not specified yet: a caller cannot rely on an
+ * error or on wrapping until a selector of the overflow behaviour, an error or wrapping to
+ * begin with, is added. left, right and out_expression must not be NULL.
  * @code{.c}
  * sirius_expression *revenue = NULL;
  * sirius_status status =
@@ -216,8 +219,9 @@ SIRIUS_EXPORT sirius_status sirius_expression_binary(const sirius_expression* le
 /** Compare two expressions with identical types and compatible scopes. An unscoped
  * expression is compatible with either scope; otherwise both must reference the same input node.
  * Int64, Int32, Float64, Date32 and String support all comparisons, strings by byte order; Boolean
- * supports equality and inequality. The result is
- * Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
+ * supports equality and inequality. Float64 values compare as numbers, where -0.0 is equal to
+ * 0.0; NaN is equal to NaN and greater than every other value, also than positive infinity. The
+ * result is Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
  * left, right, and out_expression must not be NULL.
  * @code{.c}
  * sirius_expression *predicate = NULL;
