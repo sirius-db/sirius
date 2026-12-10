@@ -148,6 +148,7 @@ struct transport::engine {
     stream_id stream;
     std::uint64_t batch;
     std::shared_ptr<outgoing_batch> out;
+    input_estimate input{};
   };
   std::vector<std::deque<queued>> queues;
   std::vector<std::map<stream_id, batch_positions>> sent;
@@ -213,6 +214,7 @@ struct transport::engine {
   struct stream_end {
     std::uint64_t delivered{0};
     std::optional<std::uint64_t> expected;
+    input_estimate input{};
   };
   std::map<std::pair<worker_t, stream_id>, stream_end> ends;
   /// Ends in `ends` that promised more batches than were delivered so far: work a peer owes.
@@ -363,9 +365,10 @@ struct transport::engine {
     if (it == ends.end() || !it->second.expected || it->second.delivered != *it->second.expected) {
       return;
     }
+    auto const input = it->second.input;
     ends.erase(it);
     try {
-      cb.on_end(stream, from);
+      cb.on_end(stream, from, input);
     } catch (...) {
       fail_query(stream, std::current_exception());
     }
@@ -462,7 +465,8 @@ struct transport::engine {
         p.frames = p.current->out ? frames_for(p.current->out->stream_bytes(), frame_bytes()) : 0;
       }
       if (!p.current->out) {
-        fab.notify(peer, encode(end_message{p.current->stream, p.current->batch}));
+        fab.notify(peer,
+                   encode(end_message{p.current->stream, p.current->batch, p.current->input}));
         p.current.reset();
         progress = true;
         continue;
@@ -592,6 +596,7 @@ struct transport::engine {
           end.delivered);
       }
       end.expected = e->batches;
+      end.input    = e->input;
       if (end.delivered < e->batches) { ++owed_ends; }
       check_end(from, e->stream);
     } else if (auto* a = std::get_if<abort_message>(&m)) {
@@ -731,7 +736,7 @@ bool transport::wait_sent(distributed_query_id query, std::chrono::milliseconds 
   return !_held.contains(query);
 }
 
-void transport::close(stream_id stream, worker_t to)
+void transport::close(stream_id stream, worker_t to, input_estimate input)
 {
   auto& e = *_engine;
   if (to >= world_size()) {
@@ -744,11 +749,12 @@ void transport::close(stream_id stream, worker_t to)
     auto& streams   = e.sent[to];
     auto const sent = streams.find(stream);
     if (to != worker()) {
-      e.queues[to].push_back({stream, sent == streams.end() ? 0 : sent->second.count(), nullptr});
+      e.queues[to].push_back(
+        {stream, sent == streams.end() ? 0 : sent->second.count(), nullptr, input});
     }
     if (sent != streams.end()) { streams.erase(sent); }
   }
-  if (to == worker()) { e.cb.on_end(stream, to); }
+  if (to == worker()) { e.cb.on_end(stream, to, input); }
 }
 
 void transport::abort(distributed_query_id query, std::string what)
@@ -908,7 +914,9 @@ void transport::run()
     _aborts.clear();
     for (worker_t peer = 0; peer < e.queues.size(); ++peer) {
       for (auto const& q : e.queues[peer]) {
-        if (!q.out) { notes_out.emplace_back(peer, encode(end_message{q.stream, q.batch})); }
+        if (!q.out) {
+          notes_out.emplace_back(peer, encode(end_message{q.stream, q.batch, q.input}));
+        }
       }
     }
   }

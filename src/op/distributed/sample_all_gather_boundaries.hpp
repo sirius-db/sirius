@@ -112,7 +112,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   ~sample_all_gather_boundaries() override;
 
   //! Sends a summary of the request's sample (sorted, possibly empty) to every worker; this worker
-  //! keeps up to request.num_parts partitions.
+  //! supplies its byte target for the ranges it receives.
   void share(request const& request, ::cuda::stream_ref stream) override;
 
   //! Every worker's summary has arrived, or the exchange has failed.
@@ -129,7 +129,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! - the range exchange's boundaries. It takes world - 1 rows, so a sample with fewer rows
   //!   gives a row more than once.
   //! - this worker's own boundaries, when it keeps more than one partition.
-  //! Each is at most the summaries' size, and together they are no less than the merge holds.
+  //! The incoming size may require multiple boundary copies of a sample row.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
 
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.
@@ -144,8 +144,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! worker's, from @p gathered.
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
-    std::size_t num_parts,
-    bool split_equal_keys,
+    exchange::input_size expected_input,
     telemetry::batch_telemetry_info const& telemetry,
     ::cuda::stream_ref stream);
 
@@ -158,8 +157,9 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   std::chrono::milliseconds _timeout;
   std::function<void()> _wake;
   //! From share()'s request, for make().
-  std::size_t _num_parts = 1;
-  bool _split_equal_keys = false;
+  std::size_t _num_parts          = 1;
+  bool _split_equal_keys          = false;
+  std::size_t _target_range_bytes = 0;
   telemetry::batch_telemetry_info _telemetry;
 
   //! Guards the members below: the task creator asks ready() while a task shares or makes.

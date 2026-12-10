@@ -344,6 +344,13 @@ It is used three ways:
   Rows equal on every sort key can go to either side of a boundary, so the result is still
   sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY` planner turns on.
 
+  For a sort that splits equal keys, each sender includes the bytes and rows its input
+  represents in the sample stream's end marker. Each receiver sizes merge partitions for
+  its expected share of those totals using its own byte target. This includes receivers
+  whose scan was empty. A query-wide planner estimate supplies a floor on the total and
+  counts once across workers. A coarse sample can reuse a key for multiple cuts when the
+  expected rows or bytes would otherwise exceed the merge range targets.
+
   The boundary work is two tasks, and neither takes a batch:
 
   ```mermaid

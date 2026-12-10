@@ -350,6 +350,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   [[nodiscard]] bool boundary_input_ready(port const& input) const;
 
   struct range_sizing {
+    std::size_t estimated_total_rows  = 0;
     std::size_t num_parts             = 1;
     std::size_t target_range_bytes    = 0;
     std::size_t estimated_total_bytes = 0;

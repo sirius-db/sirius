@@ -559,6 +559,7 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
     rows_for_sizing = std::max(summary.rows, rows_for_bytes(sizing.estimated_total_bytes));
   }
 
+  sizing.estimated_total_rows = rows_for_sizing;
   auto const available_memory = space.get_available_memory(stream);
   sizing.target_range_bytes   = _max_partition_bytes_override > 0
                                   ? _max_partition_bytes_override
@@ -655,24 +656,30 @@ void sirius_physical_sort_sample::share_sample(sample_summary const& summary,
                            .estimated_total_bytes = sizing.estimated_total_bytes,
                            .est_source            = sizing.est_source,
                            .target_range_bytes    = sizing.target_range_bytes};
-  // No key rows: this process still takes part, since the others wait for it.
-  if (key_tables.empty()) {
-    _cross_worker_boundaries->share(
-      {{}, 0, _sort_sample_bytes, 1, batch_telemetry(), equal_key_fractions_enabled()}, stream);
-    _range_stats = stats;
-    return;
+  exchange::input_estimate input;
+  exchange::input_size const estimate{sizing.estimated_total_bytes, sizing.estimated_total_rows};
+  if (sizing.est_source == "planner") {
+    input.local   = {summary.bytes, summary.rows};
+    input.planner = estimate;
+  } else {
+    input.local = estimate;
   }
+  // Empty senders contribute zero but still need their local target to size incoming rows.
+  cross_worker_sort_boundaries::request request{.sample_keys         = {},
+                                                .sample_bytes        = summary.bytes,
+                                                .target_sample_bytes = _sort_sample_bytes,
+                                                .num_parts           = sizing.num_parts,
+                                                .telemetry           = batch_telemetry(),
+                                                .split_equal_keys   = equal_key_fractions_enabled(),
+                                                .input              = input,
+                                                .target_range_bytes = sizing.target_range_bytes};
   auto const merged_keys = merged_key_rows(
     key_tables, keys.column_order, keys.null_precedence, stream, space.get_default_allocator());
-  cudf::table_view const sort_keys_view = merged_keys ? merged_keys->view() : key_tables.front();
-  _cross_worker_boundaries->share({sort_keys_view,
-                                   summary.bytes,
-                                   _sort_sample_bytes,
-                                   sizing.num_parts,
-                                   batch_telemetry(),
-                                   equal_key_fractions_enabled()},
-                                  stream);
-  stats.sample_key_rows = static_cast<std::size_t>(sort_keys_view.num_rows());
+  if (!key_tables.empty()) {
+    request.sample_keys = merged_keys ? merged_keys->view() : key_tables.front();
+  }
+  _cross_worker_boundaries->share(request, stream);
+  stats.sample_key_rows = static_cast<std::size_t>(request.sample_keys.num_rows());
   _range_stats          = stats;
 }
 

@@ -21,6 +21,8 @@
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
+#include "memory/size_arithmetic.hpp"
+#include "op/distributed/sort_range_sizing.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "sirius/exception.hpp"
@@ -46,6 +48,11 @@ bool reserves_per_stream(cucascade::memory::memory_space const& gpu)
   using manager = sirius::memory::sirius_memory_reservation_manager;
   return manager::gpu_allocation_tracking_scope(gpu) ==
          manager::allocation_tracking_scope::PER_STREAM;
+}
+
+std::size_t ceil_div(std::size_t count, std::size_t divisor)
+{
+  return count == 0 ? 0 : 1 + (count - 1) / divisor;
 }
 
 //! Where a cut of the global sample falls.
@@ -147,21 +154,45 @@ std::size_t sample_all_gather_boundaries::make_peak_bytes() const
   // more than once when it has fewer rows than that.
   auto const boundaries = static_cast<std::size_t>(_service->world_size()) - 1;
   auto const repeats    = held.rows == 0 ? boundaries : (boundaries + held.rows - 1) / held.rows;
-  auto const exchange   = held.bytes * repeats;
-  // This worker's own boundaries are rows of the sample too, each once; one partition has none.
-  auto const own = _num_parts > 1 ? held.bytes : std::size_t{0};
-  // What stays after the merge is no less than the merge holds: its last two inputs, which are
-  // the summaries' size together, and its output.
-  return copied + merged + exchange + own;
+  auto const exchange   = memory::saturating_mul(held.bytes, repeats);
+  std::size_t own       = _num_parts > 1 ? held.bytes : 0;
+  if (_split_equal_keys) {
+    auto const input = mean_sort_input(_gather->input_estimates());
+    auto const parts = received_sort_range_count(input, _target_range_bytes);
+    // Cuts can repeat a sample row. A fine singleton exchange cut can shorten this
+    // worker's sample interval by less than one row. Bound how many evenly spaced
+    // picks can lie in that row, including a worker whose whole interval is inside it.
+    auto const share  = held.rows / _service->world_size();
+    auto const width  = share > 1 ? share - 1 : 1;
+    auto const copies = std::min(parts - 1, ceil_div(parts, width));
+    own               = memory::saturating_mul(held.bytes, copies);
+    if (copies > 1) {
+      // Index and both search positions for every internal boundary.
+      own = memory::saturating_add(own, (parts - 1) * 3 * sizeof(cudf::size_type));
+    }
+  }
+  return memory::saturating_add(memory::saturating_add(copied, merged),
+                                memory::saturating_add(exchange, own));
 }
 
 void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_ref stream)
 {
   auto const& sample_keys = request.sample_keys;
   auto const sample_bytes = request.sample_bytes;
-  auto const num_parts    = request.num_parts;
-  auto& gpu               = *_gpu;
-  auto const mr           = gpu.get_default_allocator();
+  auto num_parts          = request.num_parts;
+  // The planner's cardinality is cluster-wide. Scale it before using it to
+  // decide how many sample keys this sender contributes.
+  if (request.split_equal_keys && request.input.planner.rows > 0) {
+    auto const world = _service->world_size();
+    num_parts        = choose_sort_range_count(
+      std::max<std::size_t>(request.input.local.bytes,
+                            ceil_div(request.input.planner.bytes, world)),
+      std::max<std::size_t>(request.input.local.rows, ceil_div(request.input.planner.rows, world)),
+      request.target_range_bytes,
+      sample_keys.num_rows());
+  }
+  auto& gpu     = *_gpu;
+  auto const mr = gpu.get_default_allocator();
   {
     std::lock_guard lock{_mutex};
     // A retry of a task whose summary went out.
@@ -204,15 +235,21 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
 
   {
     std::lock_guard lock{_mutex};
-    _num_parts        = num_parts;
-    _split_equal_keys = request.split_equal_keys;
-    _telemetry        = request.telemetry;
-    _share_entered    = true;
+    _num_parts          = num_parts;
+    _split_equal_keys   = request.split_equal_keys;
+    _target_range_bytes = request.target_range_bytes;
+    _telemetry          = request.telemetry;
+    _share_entered      = true;
   }
   // Not under _mutex: summaries that are already here complete the gather while it is made, and
   // _wake may ask ready(). The caller looks at ready() again once this has returned.
   auto gather = std::make_unique<exchange::pending_all_gather>(
-    *_service, _stream, std::move(summary), _wake, _timeout);
+    *_service,
+    _stream,
+    std::move(summary),
+    _wake,
+    _timeout,
+    request.split_equal_keys ? request.input : exchange::input_estimate{});
   std::lock_guard lock{_mutex};
   _gather = std::move(gather);
 }
@@ -237,7 +274,9 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
   auto const gathered = gather->tables(*_gpu, stream.get());
   sort_boundaries made;
   try {
-    made = boundaries_from(gathered, _num_parts, _split_equal_keys, _telemetry, stream);
+    auto const expected_input =
+      _split_equal_keys ? mean_sort_input(gather->input_estimates()) : exchange::input_size{};
+    made = boundaries_from(gathered, expected_input, _telemetry, stream);
     // The boundaries may be copied straight from a gathered batch: that read ends before the
     // batch is freed.
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
@@ -260,8 +299,7 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
 
 sort_boundaries sample_all_gather_boundaries::boundaries_from(
   std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
-  std::size_t num_parts,
-  bool split_equal_keys,
+  exchange::input_size expected_input,
   telemetry::batch_telemetry_info const& telemetry,
   ::cuda::stream_ref stream)
 {
@@ -300,7 +338,7 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
       sirius_physical_sort_sample::evenly_spaced(global, 0, total, world, stream, mr);
     std::vector<double> exchange_fractions;
     std::vector<cudf::size_type> at(world - 1);
-    if (split_equal_keys) {
+    if (_split_equal_keys) {
       // The exchange cuts at each boundary's rank in the global sample, i * total / world, which
       // may lie inside the rows equal to the boundary and inside one row of them. With fewer
       // sample rows than workers several boundaries are one row, and their ranks tell them apart.
@@ -340,9 +378,11 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   }
 
   // This worker's partition boundaries, from the part of the global sample inside its range.
-  auto const parts_here = std::min<std::size_t>(num_parts, std::max<cudf::size_type>(1, hi - lo));
+  auto const parts_here =
+    _split_equal_keys ? received_sort_range_count(expected_input, _target_range_bytes)
+                      : std::min<std::size_t>(_num_parts, std::max<cudf::size_type>(1, hi - lo));
   if (parts_here <= 1) { return {}; }
-  if (!split_equal_keys) {
+  if (!_split_equal_keys) {
     return {parts_here,
             sirius_physical_sort_sample::evenly_spaced(global, lo, hi - lo, parts_here, stream, mr),
             {}};
