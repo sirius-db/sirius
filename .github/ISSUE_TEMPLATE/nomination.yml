@@ -8,8 +8,8 @@ body:
     attributes:
       label: Nomination type
       options:
-        - Collaborator
-        - Maintainer
+        - Collaborator (For current contributors)
+        - Maintainer (For current collaborators)
       default: 0
     validations:
       required: true
