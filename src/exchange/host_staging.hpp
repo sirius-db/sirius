@@ -22,9 +22,8 @@ namespace sirius::exchange {
 /// direct NIXL on a cluster configured for RDMA and TCP lanes on a TCP cluster. Use shared memory
 /// on this host when a GPU lacks peer access (NVML) or when more than two workers share the host,
 /// the peer has a mirror on another GPU, and this GPU has
-/// no active NVLink link. always: also to every peer on this host.
-/// never: NIXL to every peer. remote: TCP lanes to every peer, even on this host (for tests).
-enum class host_staging { automatic, always, never, remote };
+/// no active NVLink link. always: stage every peer. never: write directly to every peer.
+enum class host_staging { automatic, always, never };
 
 /// Whether the rings go in fabric memory, so that peers on other nodes of this NVLink domain
 /// write them over NVLink (MNNVL). automatic: where the GPU and driver allow it; require: every

@@ -641,6 +641,7 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
       "exchange NIXL: {} TCP lanes of {} send slots each", cfg.lanes, cfg.slots_per_lane);
   }
   if (auto const* tls = std::getenv("UCX_TLS")) { _rdma = ucx_tls_uses_rdma(tls); }
+  _host.use_shared_memory = cfg.use_shared_memory;
   RMM_CUDA_TRY(cudaGetDevice(&_device));
   _peers.resize(cfg.peers.size());
   for (worker_t r = 0; r < _peers.size(); ++r) {
@@ -1170,7 +1171,8 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
     if (p.route != path::tcp_lanes || h.mirror_base == 0 || h.mirror_bytes != _recv.bytes()) {
       throw sirius::invalid_input_exception(
         "exchange NIXL: {} offers TCP lanes, but this worker reaches it another way (set "
-        "sirius_exchange_host_staging and sirius_exchange_mnnvl alike on every worker)",
+        "sirius_exchange_host_staging, sirius_exchange_mnnvl and sirius_exchange_shared_memory "
+        "alike on every worker)",
         agent);
     }
     p.mirror_base = h.mirror_base;

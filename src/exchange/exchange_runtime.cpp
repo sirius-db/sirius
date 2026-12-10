@@ -157,10 +157,11 @@ std::shared_ptr<exchange_service> make_nixl_exchange(worker_t worker,
       b->recv->why_not_fabric());
   }
   nixl_fabric::config cfg{worker, std::move(peers)};
-  cfg.staging = opts.staging;
-  cfg.mnnvl   = opts.mnnvl;
-  cfg.lanes   = opts.tcp_lanes;
-  b->fabric   = std::make_unique<nixl_fabric>(std::move(cfg), *b->send, *b->recv);
+  cfg.staging           = opts.staging;
+  cfg.mnnvl             = opts.mnnvl;
+  cfg.lanes             = opts.tcp_lanes;
+  cfg.use_shared_memory = opts.use_shared_memory;
+  b->fabric             = std::make_unique<nixl_fabric>(std::move(cfg), *b->send, *b->recv);
   probe_exchange_peers(*b->fabric, opts);
   b->service = std::make_unique<exchange_service>(
     *b->fabric, *b->send, *b->recv, gpu, host, std::move(opts.transport_options));

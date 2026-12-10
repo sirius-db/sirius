@@ -181,13 +181,15 @@ TEST_CASE(
   "[exchange][distributed_session]")
 {
   sirius::operator_params params;
-  params.exchange_peers        = {"a:1", "b:2"};
-  params.exchange_worker       = 1;
-  params.exchange_host_staging = sirius::exchange::host_staging::always;
-  auto const wanted            = distributed_session::settings::from(params);
+  params.exchange_peers         = {"a:1", "b:2"};
+  params.exchange_worker        = 1;
+  params.exchange_host_staging  = sirius::exchange::host_staging::always;
+  params.exchange_shared_memory = false;
+  auto const wanted             = distributed_session::settings::from(params);
   CHECK(wanted.peers == params.exchange_peers);
   CHECK(wanted.worker == 1);
   CHECK(wanted.host_staging == sirius::exchange::host_staging::always);
+  CHECK_FALSE(wanted.shared_memory);
 
   two_workers c;
   distributed_session session;
@@ -205,11 +207,11 @@ TEST_CASE(
     change(other);
     return distributed_session::settings::from(other);
   };
-  for (auto const& other : {changed([](auto& p) { p.exchange_peers.push_back("c:3"); }),
-                            changed([](auto& p) { p.exchange_worker = 0; }),
-                            changed([](auto& p) {
-                              p.exchange_host_staging = sirius::exchange::host_staging::never;
-                            })}) {
+  for (auto const& other :
+       {changed([](auto& p) { p.exchange_peers.push_back("c:3"); }),
+        changed([](auto& p) { p.exchange_worker = 0; }),
+        changed([](auto& p) { p.exchange_host_staging = sirius::exchange::host_staging::never; }),
+        changed([](auto& p) { p.exchange_shared_memory = true; })}) {
     CHECK_THROWS_MATCHES(session.service(other, connect),
                          sirius::invalid_input_exception,
                          Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring(

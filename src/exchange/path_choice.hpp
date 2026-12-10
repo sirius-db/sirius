@@ -26,7 +26,7 @@
 
 namespace sirius::exchange {
 
-/// "auto", "always", "never" or "remote", as the sirius_exchange_host_staging setting takes it.
+/// "auto", "always" or "never", as the sirius_exchange_host_staging setting takes it.
 /// @throws sirius::invalid_input_exception on any other value.
 [[nodiscard]] host_staging parse_host_staging(std::string_view value);
 
@@ -76,6 +76,8 @@ struct host_view {
   std::size_t workers{1};
   /// This worker's GPU has an active NVLink link.
   bool nvlink{false};
+  /// Whether host staging can use a pinned shared-memory mirror.
+  bool use_shared_memory{true};
 };
 
 /// Whether a worker of @p world workers keeps a named receive mirror, which its hello then says:
@@ -87,7 +89,7 @@ struct host_view {
                                           host_view host,
                                           bool lacks_peer_access) noexcept
 {
-  if (world < 2) { return false; }
+  if (world < 2 || !host.use_shared_memory) { return false; }
   if (staging == host_staging::always) { return true; }
   return staging == host_staging::automatic &&
          ((crowded_host(host.workers) && !host.nvlink) || lacks_peer_access);
@@ -98,16 +100,18 @@ struct host_view {
  * but for the crowded-host rule, which each worker applies to its own writes: a worker takes direct
  * and staged writes alike.
  *
- * remote → tcp_lanes. always → shared_memory on this host, tcp_lanes to another. Otherwise a peer
- * whose GPU is in this GPU's NVLink domain, with both receive rings in fabric memory, gets
- * nvlink_fabric, on this host or another. Otherwise, never uses nixl for every peer.
- * Another host uses nixl when @p rdma is configured cluster-wide and tcp_lanes otherwise.
- * On this host, use shared_memory when NVML reports no @p peer_access, or when the host is
- * crowded, this GPU has no active NVLink link, and the peer keeps a mirror on another GPU.
- * Other same-host peers use nixl.
+ * `host_staging::always` stages every peer. A staged write uses `path::shared_memory` on this host
+ * when enabled and `path::tcp_lanes` otherwise. For other staging policies, use
+ * `path::nvlink_fabric` when the GPUs share an NVLink domain and both receive rings are in fabric
+ * memory. Otherwise `host_staging::never` uses `path::nixl` for every peer.
+ *
+ * For `host_staging::automatic`, another host uses `path::nixl` when @p rdma is configured
+ * cluster-wide and `path::tcp_lanes` otherwise. On this host, stage when NVML reports no
+ * @p peer_access, or when the host is crowded, this GPU has no active NVLink link, and the peer
+ * keeps a mirror on another GPU. Other same-host peers use `path::nixl`.
  *
  * @throws sirius::invalid_input_exception when @p mnnvl is require and the peer cannot be
- *         reached over the NVLink fabric, or @p staging (always, remote) stages every peer.
+ *         reached over the NVLink fabric, or @p staging is `host_staging::always`.
  */
 [[nodiscard]] path choose_path(endpoint const& me,
                                endpoint const& peer,

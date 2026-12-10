@@ -265,7 +265,8 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_duckdb_binary` | | DuckDB that runs each spawned worker |
 | `sirius_gateway_sirius_extension` | | Sirius extension the workers load; empty runs CPU workers, for tests |
 | `sirius_gateway_worker_init` | | SQL each worker's session runs after the exchange settings. It must not change them: a worker whose exchange settings differ from the ones it connected with fails every distributed query |
-| `sirius_gateway_exchange_host_staging` | `auto` | `sirius_exchange_host_staging` for every worker: `auto` (the NVLink fabric where it reaches, else direct RDMA or TCP lanes based on `UCX_TLS`), `always`, `never` (the fabric, else NIXL to every peer) or `remote` |
+| `sirius_gateway_exchange_host_staging` | `auto` | `sirius_exchange_host_staging` for every worker: `auto` (the NVLink fabric where it reaches, else direct RDMA or TCP lanes based on `UCX_TLS`), `always` (stage every peer), or `never` (the fabric, else NIXL to every peer) |
+| `sirius_gateway_exchange_shared_memory` | true | `sirius_exchange_shared_memory` for every worker. Set to false to send same-host staged writes over NIXL lanes |
 | `sirius_gateway_exchange_tcp_lanes` | 0 | `sirius_exchange_tcp_lanes` for every worker, at most 64; 0 shares 16 lanes among the workers of a host |
 | `sirius_gateway_exchange_mnnvl` | `auto` | `sirius_exchange_mnnvl` for every worker: `auto`, `require` or `off` put the rings in fabric memory, for NVLink between nodes |
 | `sirius_gateway_exchange_frame_bytes` | 8388608 | `sirius_exchange_frame_bytes` for every worker |

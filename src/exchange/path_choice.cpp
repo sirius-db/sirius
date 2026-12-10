@@ -28,9 +28,8 @@ host_staging parse_host_staging(std::string_view value)
   if (value == "auto") { return host_staging::automatic; }
   if (value == "always") { return host_staging::always; }
   if (value == "never") { return host_staging::never; }
-  if (value == "remote") { return host_staging::remote; }
   throw sirius::invalid_input_exception(
-    "sirius_exchange_host_staging must be auto, always, never or remote, not '{}'", value);
+    "sirius_exchange_host_staging must be auto, always or never, not '{}'", value);
 }
 
 mnnvl_mode parse_mnnvl(std::string_view value)
@@ -107,16 +106,15 @@ path choose_path(endpoint const& me,
       me.domain.to_string(),
       peer.domain.to_string());
   }
-  if (mnnvl == mnnvl_mode::require &&
-      (staging == host_staging::always || staging == host_staging::remote)) {
+  if (mnnvl == mnnvl_mode::require && staging == host_staging::always) {
     throw sirius::invalid_input_exception(
       "exchange: sirius_exchange_mnnvl is require, but sirius_exchange_host_staging stages "
       "every peer");
   }
   bool const same_host = me.boot_id == peer.boot_id;
-  if (staging == host_staging::remote) { return path::tcp_lanes; }
-  // Shared memory reaches only this host.
-  if (staging == host_staging::always) { return same_host ? path::shared_memory : path::tcp_lanes; }
+  auto const staged_path =
+    same_host && host.use_shared_memory ? path::shared_memory : path::tcp_lanes;
+  if (staging == host_staging::always) { return staged_path; }
   if (fabric) { return path::nvlink_fabric; }
   if (staging == host_staging::never) { return path::nixl; }
   if (!same_host) { return rdma ? path::nixl : path::tcp_lanes; }
@@ -124,7 +122,7 @@ path choose_path(endpoint const& me,
   // written directly.
   bool const stage_crowded =
     crowded_host(host.workers) && !host.nvlink && peer.mirror && me.pci_bus_id != peer.pci_bus_id;
-  return peer_access && !stage_crowded ? path::nixl : path::shared_memory;
+  return peer_access && !stage_crowded ? path::nixl : staged_path;
 }
 
 }  // namespace sirius::exchange

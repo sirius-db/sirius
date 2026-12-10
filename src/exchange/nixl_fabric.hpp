@@ -89,7 +89,7 @@ class nixl_fabric : public fabric {
     std::chrono::milliseconds connect_timeout{std::chrono::minutes{2}};
     /// automatic: direct NIXL with RDMA configured, otherwise TCP lanes to other hosts.
     /// On this host, stage to peers lacking GPU peer access or when the host is crowded.
-    /// always: stage every same-host peer through its mirror and other peers over lanes.
+    /// always: stage every peer.
     host_staging staging{host_staging::automatic};
     /// require: fail unless every peer is reached over the NVLink fabric.
     mnnvl_mode mnnvl{mnnvl_mode::automatic};
@@ -98,6 +98,8 @@ class nixl_fabric : public fabric {
     std::uint32_t lanes{0};
     /// Pinned send slots of a frame each, per lane.
     std::uint32_t slots_per_lane{2};
+    /// Use pinned shared-memory mirrors on this host. Staged writes use lanes when disabled.
+    bool use_shared_memory{true};
   };
 
   /// Blocks until every peer is reached or @p cfg.connect_timeout passes. @p send and @p recv must

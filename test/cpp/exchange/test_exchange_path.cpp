@@ -157,10 +157,14 @@ TEST_CASE("a peer on another host gets TCP lanes unless the NVLink fabric reache
           path::nvlink_fabric);
     CHECK(choose_path(me, far_fab, host_staging::always, mnnvl_mode::automatic, peer_access) ==
           path::tcp_lanes);
-    // remote: lanes to every peer, even on this host or on the fabric.
+    // Forced host staging without shared memory uses lanes for every peer.
     for (auto const& peer : {near, far, far_fab}) {
-      CHECK(choose_path(me, peer, host_staging::remote, mnnvl_mode::automatic, peer_access) ==
-            path::tcp_lanes);
+      CHECK(choose_path(me,
+                        peer,
+                        host_staging::always,
+                        mnnvl_mode::automatic,
+                        peer_access,
+                        {.use_shared_memory = false}) == path::tcp_lanes);
     }
     CHECK(choose_path(me, near, host_staging::always, mnnvl_mode::automatic, peer_access) ==
           path::shared_memory);
@@ -169,13 +173,23 @@ TEST_CASE("a peer on another host gets TCP lanes unless the NVLink fabric reache
   CHECK(choose_path(me, near, host_staging::automatic, mnnvl_mode::automatic, true) == path::nixl);
   CHECK(choose_path(me, near, host_staging::automatic, mnnvl_mode::automatic, false) ==
         path::shared_memory);
+  CHECK(choose_path(me,
+                    near,
+                    host_staging::automatic,
+                    mnnvl_mode::automatic,
+                    false,
+                    {.use_shared_memory = false}) == path::tcp_lanes);
+  CHECK(choose_path(me,
+                    near,
+                    host_staging::automatic,
+                    mnnvl_mode::automatic,
+                    true,
+                    {.use_shared_memory = false}) == path::nixl);
   CHECK_THROWS_WITH(choose_path(me, far, host_staging::automatic, mnnvl_mode::require, true),
                     Catch::Matchers::ContainsSubstring("cannot write worker 1"));
   // require cannot hold where every peer is staged, even for a peer the fabric reaches.
-  for (auto const staging : {host_staging::always, host_staging::remote}) {
-    CHECK_THROWS_WITH(choose_path(me, far_fab, staging, mnnvl_mode::require, true),
-                      Catch::Matchers::ContainsSubstring("stages every peer"));
-  }
+  CHECK_THROWS_WITH(choose_path(me, far_fab, host_staging::always, mnnvl_mode::require, true),
+                    Catch::Matchers::ContainsSubstring("stages every peer"));
   CHECK(std::string{describe(path::tcp_lanes)} == "host-staged over TCP lanes");
 }
 
@@ -211,7 +225,6 @@ TEST_CASE("on a host with more than two workers, GPUs joined only by PCIe stage 
     };
     CHECK(with(host_staging::never, near, true) == path::nixl);
     CHECK(with(host_staging::always, bare, true) == path::shared_memory);
-    CHECK(with(host_staging::remote, near, true) == path::tcp_lanes);
     CHECK(with(host_staging::automatic, bare, false) == path::shared_memory);
     CHECK(choose_path(me,
                       bare,
@@ -230,12 +243,12 @@ TEST_CASE("on a host with more than two workers, GPUs joined only by PCIe stage 
 
 TEST_CASE("a worker keeps a mirror where a same-host peer stages to it", "[exchange][path]")
 {
-  // always: every same-host peer stages. never and remote: no peer maps a named mirror.
+  // Every same-host peer can stage to a mirror when staging is forced and mirrors are enabled.
   CHECK(keeps_mirror(host_staging::always, 2, {.workers = 2, .nvlink = true}, false));
   CHECK_FALSE(keeps_mirror(host_staging::always, 1, {}, false));
-  for (auto const staging : {host_staging::never, host_staging::remote}) {
-    CHECK_FALSE(keeps_mirror(staging, 8, {.workers = 8}, true));
-  }
+  CHECK_FALSE(keeps_mirror(host_staging::never, 8, {.workers = 8}, true));
+  CHECK_FALSE(keeps_mirror(host_staging::always, 2, {.use_shared_memory = false}, true));
+  CHECK_FALSE(keeps_mirror(host_staging::automatic, 2, {.use_shared_memory = false}, true));
   // auto: a GPU without peer access to this one, or a crowded host of GPUs without NVLink.
   CHECK_FALSE(keeps_mirror(host_staging::automatic, 2, {.workers = 2}, false));
   CHECK(keeps_mirror(host_staging::automatic, 2, {.workers = 2}, true));

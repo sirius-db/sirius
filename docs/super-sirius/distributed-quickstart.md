@@ -105,6 +105,7 @@ number or list, stops the scripts before they apply any of it. `gateway.min_work
 | `node.quack_port` | `SIRIUS_NODE_QUACK_PORT` | 9500 | First worker's Quack port |
 | `node.exchange_port` | `SIRIUS_NODE_EXCHANGE_PORT` | 27000 | First worker's exchange port |
 | `exchange.host_staging` | `SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING` | `auto` | `sirius_gateway_exchange_host_staging`, which the gateway sets as `sirius_exchange_host_staging` on every worker. `auto` uses the NVLink fabric where it reaches, then direct RDMA or TCP lanes according to the cluster's `ucx.tls` profile. Same-host staging uses GPU topology |
+| `exchange.shared_memory` | `SIRIUS_GATEWAY_EXCHANGE_SHARED_MEMORY` | `true` | Allow pinned shared-memory mirrors for same-host staged writes. Set to `false` to send staged writes over NIXL lanes |
 | `exchange.tcp_lanes` | `SIRIUS_GATEWAY_EXCHANGE_TCP_LANES` | 0 | `sirius_gateway_exchange_tcp_lanes`: TCP lanes per worker, at most 64. 0 shares 16 among the workers of a host, at least 2 each |
 | `exchange.mnnvl` | `SIRIUS_GATEWAY_EXCHANGE_MNNVL` | `auto` | `sirius_gateway_exchange_mnnvl`, which the gateway sets as `sirius_exchange_mnnvl` on every worker: workers on other nodes of the NVLink domain exchange over NVLink |
 | `exchange.frame_bytes` | `SIRIUS_GATEWAY_EXCHANGE_FRAME_BYTES` | 8388608 | `sirius_gateway_exchange_frame_bytes`: the exchange's frame size |

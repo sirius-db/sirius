@@ -144,10 +144,13 @@ whose storage NICs sit on the GPUs' PCIe switches. The bound is set by that stal
 of one socket there move 32 GB/s per GPU direct and 24 staged. Two workers on a host write each
 other directly (48 GB/s each way there), and so, where the two GPUs have peer access, does a worker
 whose peer has no mirror or whose mirror it cannot map.
-`SET sirius_exchange_host_staging = 'always'` (or `'never'`) overrides the choice (default `auto`). Each worker logs
-its path to every peer at start. Staging maps the peer's mirror from this host's `/dev/shm`, so it
-works only between workers on one host that share `/dev/shm`; workers in separate IPC namespaces on one
-host need `never`. A worker that crashes or is killed leaves its mirror in `/dev/shm`, as the workers
+`SET sirius_exchange_host_staging = 'always'` stages writes to every peer. `'never'` uses direct
+writes to every peer. Each worker logs its path to every peer at start. Workers must share
+`/dev/shm` to use pinned shared-memory mirrors. To exercise host-staged lanes between every pair
+of workers, including within a host, set `sirius_exchange_host_staging = 'always'` and
+`sirius_exchange_shared_memory = false` on every worker before connecting the exchange. Use
+`UCX_TLS` to select the transport for the lanes.
+A worker that crashes or is killed leaves its mirror in `/dev/shm`, as the workers
 of a `sirius_slurm.sbatch` job do when it ends; the launchers in `scripts/` remove mirrors whose
 worker is gone before they start. A worker holds a file lock on its mirror, so a launcher in
 another PID namespace, which does not see the worker's process, leaves the mirror too.
@@ -166,8 +169,8 @@ lane thread writes the slot into the peer's receive mirror; the peer lands it as
 write. A worker makes its mirror, if it has none yet, when it first chooses this path for a peer.
 `sirius_exchange_tcp_lanes` sets the lanes per worker (default 16 shared by the workers on the host,
 at least 2), and `sirius_exchange_recv_frames_per_peer` the frames a peer may have in flight (a
-lane carries one). Every worker must use the same `sirius_exchange_host_staging` and
-`sirius_exchange_mnnvl`; a worker offered
+lane carries one). Use the same `sirius_exchange_host_staging`, `sirius_exchange_mnnvl`, and
+`sirius_exchange_shared_memory` across workers. A worker offered
 lanes by a peer it reaches another way fails to connect, saying so. On two GB200 nodes over one
 200 Gb/s port (`[nixl_bandwidth]`, 16 receive frames per peer), 1+1 workers with 16 lanes moved
 19.0 GB/s each way instead of 0.19, and 4+4 workers with 4 lanes about 10 GB/s per worker, 23 GB/s

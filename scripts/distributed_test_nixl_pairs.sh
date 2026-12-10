@@ -15,6 +15,7 @@
 #                    with [nixl_bandwidth]: require, 8 MiB, 16, 8)
 #   SIRIUS_EXCHANGE_HOST_STAGING (auto), SIRIUS_EXCHANGE_PAIRS_GPU_GIB (40)   likewise; with
 #                    [nixl_bandwidth] also SIRIUS_EXCHANGE_BW_BATCHES
+#   SIRIUS_EXCHANGE_SHARED_MEMORY=0   test input to use lanes for same-host staged writes
 #   SIRIUS_EXCHANGE_TCP_LANES   lanes per worker where lanes carry the writes (default: 16 shared
 #                    by the workers of a host, at least 2)
 #   WORKER_TIMEOUT     seconds before a worker is killed, default 900

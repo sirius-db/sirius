@@ -30,6 +30,7 @@ class DistributedConfig(unittest.TestCase):
     def test_exports(self):
         done = self.read(
             "sirius:\n  distributed:\n    cluster: a b\n    node: { gpus: [0, 1] }\n"
+            "    exchange: { shared_memory: false }\n"
         )
         self.assertEqual(done.returncode, 0)
         self.assertEqual(
@@ -37,6 +38,8 @@ class DistributedConfig(unittest.TestCase):
             [
                 "export SIRIUS_CLUSTER=${SIRIUS_CLUSTER:-'a b'}",
                 "export SIRIUS_NODE_GPUS=${SIRIUS_NODE_GPUS:-0,1}",
+                "export SIRIUS_GATEWAY_EXCHANGE_SHARED_MEMORY="
+                "${SIRIUS_GATEWAY_EXCHANGE_SHARED_MEMORY:-false}",
             ],
         )
 
