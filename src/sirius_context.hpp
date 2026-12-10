@@ -22,6 +22,7 @@
 #include "event/query_event_publisher.hpp"
 #include "exec/cancel_token.hpp"
 #include "exec/query_admission.hpp"
+#include "exec/query_group.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "log/sink.hpp"
 #include "memory/resource_ref_utils.hpp"
@@ -843,6 +844,13 @@ class SiriusContext : public ClientContextState {
       std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
       std::optional<sirius::exec::cancel_token> token = std::nullopt);
+    /// The window of a query group's member, under @p permit, which
+    /// sirius::exec::query_group_member::await_admission() returned. It takes no slot: the group
+    /// holds the one its members run under, and must hold it until this window has closed.
+    StandaloneQueryScope(SiriusContext& ctx,
+                         ClientContext& context,
+                         std::string_view label,
+                         sirius::exec::query_admission::permit permit);
     StandaloneQueryScope(StandaloneQueryScope&&) = delete;
     RetiredQuery finish() &&;
     using ActiveQuery::query_id;
@@ -1018,6 +1026,13 @@ class SiriusContext : public ClientContextState {
   {
     return admission_.snapshot();
   }
+
+  /// \brief The query groups of this engine: the members of one host query that share one
+  /// admission permit, one cancel, one deadline and one first failure.
+  [[nodiscard]] sirius::exec::query_group_registry& query_groups() noexcept
+  {
+    return query_groups_;
+  }
   [[nodiscard]] bool is_query_lifecycle_active() const noexcept;
 
   /// \brief Snapshot counters for transparent execution observability.
@@ -1147,6 +1162,18 @@ class SiriusContext : public ClientContextState {
 
   mutable std::mutex mutex_;
   sirius::exec::query_admission admission_;
+  // After admission_, whose permits its groups hold.
+  sirius::exec::query_group_registry query_groups_{
+    [this](const std::function<void()>& check) {
+      // A group is interrupted by its stop, which check throws.
+      return acquire_window_permit(sirius::exec::query_admission::access::query, [&check] {
+        check();
+        return false;
+      });
+    },
+    [this](const sirius::exec::query_admission::permit& held) {
+      return admission_.member_permit(held);
+    }};
   // See runtime_health: latched when a mandatory cleanup step fails.
   std::atomic<bool> runtime_unavailable_{false};
   void release_resources() noexcept;

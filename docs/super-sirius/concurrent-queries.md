@@ -28,6 +28,8 @@ reset cannot safely race allocation on another user's stream.
 Concurrent FFI/streaming calls on one Context are outside this contract; the FFI Context
 serializes them. Building a fragment does not retain a query admission permit. Running one
 holds a permit through execution and retirement, and nested execution windows fail explicitly.
+The fragments of one [query group](streaming-fragments.md#query-groups) share one permit
+instead, which the group holds from its first member's admission until it ends.
 Independent DatabaseInstances sharing the process GPU allocator also require a separate ownership
 contract. Multiple connections to one DatabaseInstance use the shared runtime described here.
 

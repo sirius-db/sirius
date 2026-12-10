@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exec/query_group.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
@@ -30,9 +31,11 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace duckdb {
@@ -65,6 +68,21 @@ struct exchange_output {
 struct exchange_edges {
   std::shared_ptr<exchange::exchange_service> service;
   std::uint64_t query;
+};
+
+/// The query group a fragment's run joins: the fragments of one host query in this engine, which
+/// share one admission permit, one cancel, one deadline and one first failure. The id is the
+/// host's, and need not be the query number of the fragment's exchange edges.
+struct group_membership {
+  std::uint64_t id;
+  query_group_options options;
+};
+
+/// How a run ended when it did not fail.
+enum class fragment_outcome : std::uint8_t {
+  completed,
+  /// Stopped because the host ended its query normally; the outputs are poisoned.
+  cancelled
 };
 
 struct stream_input_spec {
@@ -110,6 +128,8 @@ struct fragment_spec {
   std::optional<exec::exchange_output> exchange_output;
   /// Required when an input or the output goes through the exchange.
   std::optional<exchange_edges> edges;
+  /// Set: the run is a member of this query group. Unset: the run is admitted alone.
+  std::optional<group_membership> group;
 };
 
 /// The cuDF type each hash key is cast to before hashing, so senders that planned a key with
@@ -149,15 +169,35 @@ class streaming_fragment {
   /// @throws whatever the plan source, binder, or plan generator raises.
   void build();
 
-  /// Open the query window, execute, and block; the window closes before this returns. Every
-  /// input must already be closed, except one read from the exchange, which this waits for. On
-  /// failure, poisons every output before the window closes, and aborts the query of its
-  /// exchange edges on every worker.
+  /// Starts the run on a thread of its own and returns: it waits neither for admission nor for
+  /// rows. With fragment_spec::group the run joins that group first, and runs under the group's
+  /// permit; without, it takes a permit of its own. Every input must already be closed, except
+  /// one read from the exchange, which the run waits for. The run opens the query window,
+  /// executes, and closes the window. On failure it poisons every output before the window
+  /// closes, and aborts the query of its exchange edges on every worker; a run that its group
+  /// stopped at a normal end of the query fails that query's streams on this worker only. A
+  /// member's exchange edges are the group's to end: see query_group_member::uses_exchange().
   /// @throws sirius::invalid_input_exception before build(), when an input is still open (the
-  ///         fragment stays runnable), when already run, after a failed run() (create a new
-  ///         fragment), or when a table was pinned or unpinned since build().
-  /// @throws the result's error for a result fragment whose query failed.
-  /// @throws whatever the engine's execution raises.
+  ///         fragment stays runnable), when already started, or after a failed run (create a
+  ///         new fragment).
+  /// @throws what joining the group raises (see query_group_registry::join()); the fragment
+  ///         has then failed, or was cancelled when the host had ended the group at a normal
+  ///         end of its query. wait() says which.
+  void start();
+
+  /// Blocks until the run that start() began is over, and reports how it ended. It returns no
+  /// rows: a result fragment's are read with take_result(). May be called again, and gives the
+  /// same answer.
+  /// @throws sirius::invalid_input_exception before start().
+  /// @throws the cause of the stop, when its group stopped on a failure, a cancel or its
+  ///         deadline; the result's error for a result fragment whose query failed;
+  ///         sirius::invalid_input_exception when a table was pinned or unpinned since build();
+  ///         otherwise whatever the engine's execution raised.
+  fragment_outcome wait();
+
+  /// start(), then wait().
+  /// @throws as start() and wait(), and sirius::invalid_input_exception when the run was
+  ///         cancelled at a normal end of its query.
   void run();
 
   /// Move every parked batch on `source`'s output `source_stream_id` into this fragment's
@@ -219,6 +259,15 @@ class streaming_fragment {
     duckdb::shared_ptr<duckdb::PreparedStatementData> prepared);
   void register_sources();
   void poison_outputs(std::exception_ptr cause) noexcept;
+  // The run, on its thread.
+  void drive();
+  // The two halves of a failed run, around the close of its window: fail what peers wait on
+  // (returns the error the run reports), then record the outcome and retire from the group.
+  [[nodiscard]] std::exception_ptr fail_outputs(std::exception_ptr error) noexcept;
+  void end_failed(std::exception_ptr error) noexcept;
+  // Asks the run to stop; the first request is the one the run reports.
+  void request_stop(const query_group_stop& stop) noexcept;
+  [[nodiscard]] std::optional<query_group_stop> stop_requested() const;
 
   duckdb::ClientContext& _context;
   fragment_spec _spec;
@@ -239,8 +288,18 @@ class streaming_fragment {
   // Pinned-table registry epoch the plan was generated against; run() rejects a changed one.
   std::uint64_t _planned_pin_epoch{0};
   duckdb::vector<sirius::logical_type> _sink_types;
-  // The body sends on the exchange from sinks of its own, so run() waits for its sends.
+  // The body sends on the exchange from sinks of its own, so the run waits for its sends.
   bool _sinks_in_body{false};
+
+  // The run's thread, from start() until a wait() or the destructor joins it.
+  std::thread _driver;
+  std::mutex _wait_mutex;
+  // Written by the run's thread before it ends, read after the join.
+  std::exception_ptr _run_error;
+  bool _run_cancelled{false};
+  std::shared_ptr<query_group_member> _member;
+  mutable std::mutex _stop_mutex;
+  std::optional<query_group_stop> _stop;
 };
 
 }  // namespace sirius::exec
