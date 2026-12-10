@@ -40,8 +40,10 @@ namespace sirius::op {
  * so.
  *
  * The boundary task sets the exchange boundaries first, when the sort has them, and the partitions
- * last. From then on ready() is true and nothing changes, except that
- * release_partition_boundaries() frees the boundary rows.
+ * last. From then on ready() is true, and the partition count, the equal-key fractions, the
+ * statistics and the exchange boundaries do not change. Two things still do: the input batch count
+ * rises as SORT_SAMPLE takes the remaining batches, and release_partition_boundaries() frees the
+ * boundary rows.
  */
 class sort_range_layout {
  public:
@@ -121,11 +123,15 @@ class sort_range_layout {
     _input_batches.fetch_add(batches, std::memory_order_relaxed);
   }
 
-  //! Whether the partitions are set. The values below are final once this is true.
+  //! Whether the partitions are set. Read partition_boundaries(), equal_key_fractions() and
+  //! sample_stats() only once this is true.
   [[nodiscard]] bool ready() const noexcept { return _ready.load(std::memory_order_acquire); }
 
-  //! 1 until the layout is ready.
-  [[nodiscard]] std::size_t num_partitions() const noexcept { return _num_partitions; }
+  //! 1 until the layout is ready. May be called at any time.
+  [[nodiscard]] std::size_t num_partitions() const noexcept
+  {
+    return ready() ? _num_partitions : 1;
+  }
 
   //! Null with one partition, and after release_partition_boundaries().
   [[nodiscard]] cudf::table const* partition_boundaries() const noexcept
