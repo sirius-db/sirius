@@ -429,6 +429,41 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
 - **Nothing the plans cause throws in `build()`.** Every check of the plans is in `prepare()`.
   The operator source throws only for what the connection lacks, such as its Sirius state.
 
+## Executions
+
+**Files:** `src/plan/execution.{hpp,cpp}`
+
+A host gets the plans of an execution one at a time and in no fixed order. A `plan::execution`
+holds the plans that one process runs until the host says the set is whole, and then runs them as
+the one fragment `prepare()` makes of them:
+
+```cpp
+execution(duckdb::ClientContext& context, execution_bindings bindings);
+void add(const sirius_plan& plan);
+[[nodiscard]] std::optional<unsupported> complete();
+void wait();
+duckdb::unique_ptr<duckdb::QueryResult> take_result();
+```
+
+| Call | Does |
+|---|---|
+| `add()` | Retains the plan and starts nothing. Refused after `complete()` |
+| `complete()` | The host has added every plan of the execution that this process runs: `prepare()` lowers them to one fragment, and `build()` builds it |
+| `wait()` | Runs the fragment and blocks until it has returned, then ends the execution on the exchange of the bindings (`exchange::end_query()`), whether the run succeeded or failed |
+| `take_result()` | The rows of the plan that has the result, once, after `wait()` |
+
+- **The plans come in any order.** `prepare()` orders them from their ports, so a set added
+  readers first runs as the same fragment as one added senders first. Chains that no edge of
+  this process joins keep the order they are added in, as
+  [`prepare()` states](#prepared-plans).
+- **`unsupported` comes back from `complete()`.** A plan that the engine cannot run is the
+  `unsupported` value of `prepare()`, returned and not thrown. The execution then takes no
+  further plan and cannot run: the host runs that execution elsewhere.
+- **What the caller got wrong is thrown.** `sirius::invalid_input_exception` for a plan added
+  after `complete()`, a `complete()` without a plan (the execution stays open) or called again,
+  a `wait()` or a `take_result()` without a fragment, and whatever `prepare()` throws for the
+  set and its bindings. After a `complete()` that threw, the execution takes no further plan.
+
 ## Embedder API: `sirius::ffi::Context` plus `Fragment`
 
 **Files:** `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp`
@@ -477,6 +512,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/plan/test_plan_values.cpp` | `[plan][lower_plan]` | The rows of lowered plans against values worked out by hand. Under each expression strategy: an AND and an OR of three operands in a projection and in a filter; a `CASE` of two branches; each cast, alone and as an operand, with the halves that round to the even integer, and the refusal of a Float64 to Int64 cast wherever an expression holds it; Float64 comparisons with NaN, the infinities and -0.0 as literals and as column values. Each measure the builder accepts over each input type, by key and without keys, a sum of Int32 values past Int32 included; under each expression strategy, a sum of Int64 values that does not fit in Int64 fails its plan, and one that fits after passing it is right; an aggregate over an input of no rows gives one row of zero counts and NULLs without keys and no row with keys; each of those measures as a partial aggregate on two ranks and a final one on a third, where the state of an integer average is an Int64 sum and a count and a partial sum of Int32 values is past Int32, and a sum that passes Int64 on the way in a partial aggregate |
 | `test/cpp/plan/test_prepare.cpp` | `[plan][lower_plan]` | The exchange edges a plan's ports lower to and the execution's number; what `prepare()` throws and what it returns as `unsupported`; hash ports on Date32, Float64 and String keys build; a scan of one file reads it whole; a sum of an Int64 sum returns an Int64, with keys and without; the states of a count of rows, a `min`, a `max`, a count of a column and an Int64 sum cross a port from two partial aggregates to a final one, and the sender is `HASH_GROUP_BY` over `GPU_SCAN`; a final aggregate reduces a batch that holds a group more than once, with keys, without keys and with no measure; a prepared plan sends through a hash port to the prepared plans that read its two partitions on other ranks; a prepared plan joins two edges from other ranks; a failed plan aborts its execution, and an ended execution is not read again; the order `in_dependency_order()` gives plans, with those that no edge orders left as given, and a circle refused; the plans of one process run as one fragment and return the same rows in whatever order they are given, also as chains that another rank joins, where the hand-over order decides; the operators of each join type and of a nested-loop join; a source over a split scan lowers under a `DYNAMIC_FILTER` and the join over its sink publishes, with a scan that waits for the join's right input and one that does not, and two filters on one scan; a right semi join returns DuckDB's rows and pushes its filter to the scan of its left input; the runtime filters `prepare()` refuses; a filter whose sink and source are in two plans of one fragment, each plan alone refused, and a sender that runs under the source of another edge refused |
 | `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H queries 6, 1 and 12 stated with the plan API: one plan on one rank, and plans on 4 ranks (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; query 12 with the lineitem rows broadcast to 4 joins that each scan orders); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and the operators of a scan plan and of a final plan of each query are those its plan names; a runtime filter of the keys of a few parts, built by a join and applied by the scan of lineitem under it, on 4 ranks whose joins build from a broadcast edge and whose scans do not wait for the filter, and on one rank where the scan is in another plan of the fragment and waits for it |
+| `test/cpp/plan/test_execution.cpp` | `[plan][execution]` | The plans of TPC-H queries 6 and 1 on one rank added to an execution readers first, senders first and shuffled, with DuckDB's rows each time; a plan the engine cannot run returned by `complete()`, after which the execution takes no plan and does not run; what an execution throws: a plan after `complete()`, a `complete()` without a plan or called again, a `wait()` or a `take_result()` before a fragment is built, a result taken twice, and two plans with a result |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 

@@ -78,8 +78,8 @@ target_sources(sirius_unittest PRIVATE $<TARGET_OBJECTS:sirius_public_api_test>)
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_library(
     sirius_cpp23_plan_test OBJECT
-    test/cpp/plan/test_plan_values.cpp test/cpp/plan/test_prepare.cpp
-    test/cpp/plan/test_tpch_plans.cpp)
+    test/cpp/plan/test_execution.cpp test/cpp/plan/test_plan_values.cpp
+    test/cpp/plan/test_prepare.cpp test/cpp/plan/test_tpch_plans.cpp)
   target_compile_features(sirius_cpp23_plan_test PRIVATE cxx_std_23)
   target_compile_definitions(
     sirius_cpp23_plan_test
