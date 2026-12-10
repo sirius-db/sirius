@@ -768,7 +768,8 @@ bool dynamic_filter_publication_session::try_begin_accumulation(
       keys.push_back({key.build_key_ordinal, key.storage_type});
     }
     if (keys.empty()) { return false; }
-    // A scaled size (dynamic_filter_publication_policy::bloom_rows_scale) is uncapped.
+    // A scaled size (dynamic_filter_publication_policy::bloom_rows_scale) has its own bound,
+    // scaled_bloom_max_keys: max_bloom_bytes_per_gpu does not cut it.
     auto const scaled = scaled_keys(plan.policy(), rows);
     auto const cap =
       scaled != 0 ? std::numeric_limits<std::uint64_t>::max() : plan.max_bloom_bytes_per_gpu();

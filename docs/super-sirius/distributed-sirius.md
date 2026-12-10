@@ -474,7 +474,7 @@ completes, and that probe side may be what the other worker's probe waits on.
 
 These rules are the publication policy that `merged_bloom_policy()` gives a merged join:
 `bloom_only` (no IN-lists), `bloom_rows_scale` (each worker's Bloom is sized for its rows times the
-workers, uncapped) and
+workers, within the bounds above and not cut by `max_dynamic_filter_bloom_bytes_per_gpu`) and
 `publish_when_empty_or_drained` (an empty build or drained targets still take part). With one
 worker, all three keep their defaults and the publisher behaves as on one GPU.
 

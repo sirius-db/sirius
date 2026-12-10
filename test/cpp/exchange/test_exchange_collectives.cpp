@@ -462,7 +462,7 @@ TEST_CASE("a merged Bloom's largest size keeps every worker's copy within one GP
 TEST_CASE("workers merge the Blooms they accumulate from multi-partition builds",
           "[exchange][collectives][dynamic_filter]")
 {
-  // Planned for 32Ki keys at 2 bytes each.
+  // A floor of 32Ki keys at 2 bytes each.
   workers c(2);
   std::vector<std::unique_ptr<accumulating_join>> joins;
   for (worker_t r = 0; r < 2; ++r) {
@@ -512,7 +512,7 @@ TEST_CASE("workers that each accumulate several batches publish once, after thei
 TEST_CASE("a worker that accumulates and one that publishes a whole build size their Blooms alike",
           "[exchange][collectives][dynamic_filter]")
 {
-  // Planned for 64Ki keys, 128 KiB: the per-GPU cap of 64 KiB does not cut a distributed Bloom.
+  // A floor of 64Ki keys, 128 KiB: the per-GPU cap of 64 KiB does not cut a distributed Bloom.
   workers c(2);
   auto const planned = std::size_t{64} * KiB;
   accumulating_join accumulated(c.all[0].service, planned, 64 * KiB);
