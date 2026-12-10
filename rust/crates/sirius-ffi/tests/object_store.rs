@@ -2,10 +2,29 @@
 // cargo test --no-run checks that the bridge and the selected Sirius artifact link.
 use cxx::{SharedPtr, let_cxx_string};
 use sirius_ffi::{
-    ObjectStoreConfigArgs, SigningMode, Transport, drop_object_store_prefix,
-    make_context_from_config_with_object_store, make_object_store_config,
+    ObjectStoreConfigArgs, ObjectStoreSet, SigningMode, StoreSetError, Transport,
+    drop_object_store_prefix, make_context_from_config_with_object_store, make_object_store_config,
     object_store_config_for_uri,
 };
+
+#[test]
+fn checked_set_distinguishes_native_configuration_refusal() {
+    let mut config = ObjectStoreConfigArgs {
+        endpoint: "http://localhost:9000".into(),
+        region: "fixture".into(),
+        access_key: "access".into(),
+        secret_key: "secret".into(),
+        uri_prefix: "s3://b/fixture/".into(),
+        ..Default::default()
+    };
+    let good = ObjectStoreSet::new_checked(std::slice::from_ref(&config)).unwrap();
+    assert!(good.same_stores(&ObjectStoreSet::new(std::slice::from_ref(&config)).unwrap()));
+    config.region.clear();
+    assert!(matches!(
+        ObjectStoreSet::new_checked(&[config]),
+        Err(StoreSetError::Refused(_))
+    ));
+}
 
 #[test]
 fn object_store_debug_redacts_text() {
