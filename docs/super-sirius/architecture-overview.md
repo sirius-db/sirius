@@ -6,8 +6,11 @@ This document describes the high-level architecture of Super Sirius, including c
 
 ```mermaid
 graph TD
-    DuckDB["DuckDB Client"] -->|"CALL gpu_execution(...)"| EXT["sirius_extension.cpp"]
-    EXT --> IFACE["sirius_interface"]
+    DuckDB["DuckDB Client"] -->|"plain SQL"| OPT["optimizer hooks (src/transparent/)"]
+    OPT -->|"OnFinalizePrepare"| PSE["PhysicalSiriusExecution"]
+    PSE --> IFACE["sirius_interface"]
+    DuckDB -->|"CALL gpu_execution(...)"| EXT["sirius_extension.cpp"]
+    EXT --> IFACE
     IFACE --> ENGINE["sirius_engine"]
     ENGINE -->|"build pipelines"| PLANNER["sirius_physical_plan_generator"]
     ENGINE -->|"execute"| PE["task_scheduler"]
@@ -25,7 +28,7 @@ graph TD
     GPE -->|"consume/produce"| DRM["data_repository_manager_registry"]
 
     DE["downgrade_executor(s)"] -->|"monitor pressure"| MRM
-    DE -->|"move GPU→Host"| DRM
+    DE -->|"spill GPU→Host/Disk, Host→Disk"| DRM
 
     subgraph SiriusContext
         MRM
@@ -45,13 +48,13 @@ graph TD
 SiriusContext
 ├── sirius_config                       # Configuration (thread counts, memory sizes, operator params)
 ├── sirius_memory_reservation_manager   # GPU/Host/Disk memory management via cuCascade
-├── small_pinned_host_memory_resource   # Pinned host memory allocator
+├── numa_small_pinned_mr                # Small pinned host allocations, one pool per NUMA node
 ├── data_repository_manager_registry    # One repository manager per query
 ├── query_admission                     # Query/planning/maintenance permits
 ├── query_lifecycle_registry            # Publication gates, work leases and retained plans
 ├── task_scheduler                      # Top-level executor (owns the GPU pipeline executors)
 ├── sirius_scan_manager                 # Scan-side preparation + I/O (cuCascade ioctxs + fs_cache, split providers)
-├── downgrade_executor[]                # Per-memory-space monitors for GPU→Host spilling
+├── downgrade_executor[]                # One per GPU space (GPU→Host/Disk) and per host space (Host→Disk)
 ├── task_creator                        # Creates GPU pipeline tasks based on data availability
 └── per-query scan/creator state         # Registered and retired by query ID
 ```
@@ -91,8 +94,8 @@ Super Sirius uses multiple dedicated thread pools, each with a specific role:
 
 ┌─────────────────────────────────────────────────────────────────┐
 │  GPU Pipeline Executor (per GPU device)                         │
-│  - Manager thread: acquires kiosk ticket → requests task →      │
-│    reserves memory → dispatches to worker thread pool            │
+│  - Manager thread: reserves a worker slot → signals ready →     │
+│    receives task → reserves memory → dispatches to worker       │
 │  - Worker threads: execute GPU pipeline tasks (including the     │
 │    unified GPU scan source) on dedicated CUDA streams           │
 └─────────────────────────────────────────────────────────────────┘
@@ -115,10 +118,10 @@ Super Sirius uses multiple dedicated thread pools, each with a specific role:
 └─────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────┐
-│  Downgrade Executor(s) (per memory space)                       │
+│  Downgrade Executor(s) (per GPU and host memory space)          │
 │  - Monitor thread: polls memory pressure                        │
 │  - Manager thread: dispatches downgrade tasks                   │
-│  - Worker threads: move data GPU→Host                           │
+│  - Worker threads: move data GPU→Host/Disk or Host→Disk         │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -126,28 +129,29 @@ Super Sirius uses multiple dedicated thread pools, each with a specific role:
 
 A query through Super Sirius follows these steps:
 
-1. **Parse & Optimize** — DuckDB parses the SQL string and produces an optimized logical plan
+1. **Parse & Optimize** — DuckDB parses the SQL string and produces an optimized logical plan. Sirius's optimizer hooks (`src/transparent/`) classify the query; for a supported query, `SiriusContext::OnFinalizePrepare` replaces DuckDB's physical plan with a `PhysicalSiriusExecution`, which runs the steps below through `sirius_interface` on its first `GetData` call and replays on the CPU on failure where allowed. The explicit `CALL gpu_execution(...)` table function reaches `sirius_interface` directly. See [Execution Flow](execution-flow.md)
 2. **Physical Plan Generation** — `sirius_physical_plan_generator::create_plan()` converts the DuckDB logical plan into a Sirius physical operator tree
 3. **Engine Initialization** — `sirius_engine::initialize()` builds the pipeline graph:
    - Constructs `sirius_meta_pipeline` from the physical plan via `build()` + `ready()`
    - Splits operators (TABLE_SCAN, joins, aggregates, sorts) into multiple pipelines
    - Converts each TABLE_SCAN source into a unified GPU scan source with a per-table `gpu_ingestible`
-   - Injects PARTITION, CONCAT, MERGE operators at pipeline boundaries
+   - Injects PARTITION, CONCAT and MERGE_* operators at pipeline boundaries
    - Wires data repositories between pipelines with barrier types
-4. **Query Preparation** — `sirius_engine::execute()` creates this query's `completion_handler` and future. `SiriusContext::create_query()` passes the handler to `task_creator::prepare_for_query()`, which makes it available to the query's pipeline tasks, while `sirius_scan_manager::prepare_for_query()` registers per-query scan state, builds split providers, and matches pinned-cache entries
+4. **Query Preparation** — `sirius_engine::execute()` takes this query's `completion_handler` from its execution window and derives the future. `SiriusContext::create_query()` passes the handler to `task_creator::prepare_for_query()`, which makes it available to the query's pipeline tasks, while `sirius_scan_manager::prepare_for_query()` registers per-query scan state, builds split providers, and matches pinned-cache entries
 5. **Query Start** — `task_scheduler::start_query(query)` schedules the initial scan operator; the engine waits on the future it already owns
 6. **Scan Phase** — The scan manager drives split providers that pull bytes through the `io_context` (local io_uring, REST for `s3://`) and cuCascade's pinned `fs_cache`; the unified GPU scan source consumes splits and materializes GPU-ready batches into data repositories
 7. **Pipeline Execution** — GPU executor threads pull tasks from the queue, acquire memory reservations, and call `execute()` on every operator in the pipeline (source through sink) on CUDA streams, then call the sink's `sink()` to push results downstream
 8. **Task Creation** — After each task completes, the task creator is notified to schedule downstream consumers based on data availability in ports
-9. **Memory Management** — Downgrade executors monitor GPU memory pressure and spill data to host memory when thresholds are exceeded
+9. **Memory Management** — Downgrade executors monitor memory pressure and spill GPU data to host or disk, and host data to disk, when thresholds are exceeded
 10. **Completion** — A query-terminal pipeline signals the completion future when it transitions to finished; the GPU task epilogue may also signal it safely
-11. **Result Extraction** — The main thread extracts the `MaterializedQueryResult` from the result collector and returns it to DuckDB
+11. **Result Extraction** — The main thread extracts the result from the result collector; on the transparent path `PhysicalSiriusExecution` returns it to DuckDB's executor
 
 ## Key Source Files
 
 | File | Role |
 |------|------|
 | `src/sirius_context.hpp` | Ownership hierarchy, subsystem lifecycle |
+| `src/transparent/` | Transparent interception: optimizer hooks, `PhysicalSiriusExecution`, source policy, CPU replay |
 | `src/sirius_extension.cpp` | Extension registration, table functions, config |
 | `src/sirius_interface.cpp` | DuckDB-facing API, query lifecycle |
 | `src/sirius_engine.cpp` | Pipeline construction, execution orchestration |
@@ -158,6 +162,6 @@ A query through Super Sirius follows these steps:
 | `src/op/scan/sirius_gpu_scan_operator.hpp` | Unified GPU scan source operator |
 | `src/op/scan/gpu_ingestible.hpp` | Per-format split materialization (parquet, duckdb-native) |
 | `src/scan_manager/sirius_scan_manager.hpp` | Per-scan preparation, split providers, I/O ownership |
-| `src/io/` | Sirius I/O glue (`path_utils`, `ioctx_resolver`, `parquet_helpers`, `s3/sirius_httpfs`); the I/O layer itself (uring / native HTTP/1.1 REST backends, `fs_cache`) is cuCascade's `cucascade::io`, documented in the doc comments of its headers under `cucascade/include/cucascade/io/` |
+| `src/io/` | Sirius I/O glue (path resolution, ioctx selection, parquet helpers, S3 credentials and scoping); the I/O layer itself (uring / native HTTP/1.1 REST backends, `fs_cache`) is cuCascade's `cucascade::io`, documented in the doc comments of its headers under `cucascade/include/cucascade/io/` |
 | `src/downgrade/downgrade_executor.hpp` | Memory spilling |
 | `src/memory/sirius_memory_reservation_manager.hpp` | Memory management |

@@ -5,6 +5,7 @@
 
 #include "api/compressed_table_io.hpp"
 
+#include "codegen/device_buffer.hpp"
 #include "codegen/plan/operator_registry.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
@@ -17,6 +18,8 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/aligned.hpp>
+
 #include <cuda_runtime.h>
 
 #include <array>
@@ -24,10 +27,12 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -252,17 +257,23 @@ static bool read_meta(Reader& r, leaf_meta_v& out)
 using leaf_buffer_fill =
   std::function<void(std::size_t i, void* dst_device, std::size_t size, ::cuda::stream_ref)>;
 
-// Bytes make_col allocates from leaf_mr for one enumerated buffer: the leaf column
-// is sized to the DECODED element count (num_rows) times the element width — NOT the
-// compressed byte count. Every buffer that a decode kernel over-reads carries the
-// reachable tail inside its own num_rows, so this stays a plain product. Must stay in
-// lockstep with make_col below; build_compressed_table_header records this so a slab
-// caller reserves the right slice size (a decode kernel reaches the whole column).
-static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
+// Logical bytes of one reconstructed leaf channel, including any decode guard words.
+static std::uint64_t leaf_data_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
 {
   cudf::data_type const dt = tag_to_dtype(type_tag);
   auto const width         = static_cast<std::uint64_t>(cudf::size_of(dt));
   return num_rows * width;
+}
+
+// CUDA byte buffers round allocation requests up to their requested alignment.
+static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
+{
+  auto const bytes = leaf_data_bytes(type_tag, num_rows);
+  if constexpr (std::is_same_v<column_data_buffer, rmm::device_buffer>) {
+    return bytes;
+  } else {
+    return rmm::align_up(bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  }
 }
 
 static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
@@ -280,15 +291,19 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
   // from the i-th payload buffer. Any codec decode scratch allocated below the
   // leaf level goes through @p mr instead, so leaf placement stays exact.
   auto make_col = [&](std::size_t i) -> std::unique_ptr<cudf::column> {
-    auto const& bd     = bufs[i];
-    cudf::data_type dt = tag_to_dtype(bd.type_tag);
-    // Fixed-width, not numeric: an identity leaf keeps its column's type, which may
-    // be a decimal or chrono type that make_numeric_column rejects.
-    auto col = cudf::make_fixed_width_column(dt,
-                                             static_cast<cudf::size_type>(bd.num_rows),
-                                             cudf::mask_state::UNALLOCATED,
-                                             stream,
-                                             leaf_mr);
+    auto const& bd = bufs[i];
+    if (bd.num_rows > static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max())) {
+      throw std::invalid_argument("read: leaf row count exceeds the column size limit");
+    }
+    auto const num_rows = static_cast<cudf::size_type>(bd.num_rows);
+    cudf::data_type dt  = tag_to_dtype(bd.type_tag);
+    // Decode kernels vector-load even byte-typed leaves; retain their allocation alignment.
+    auto col = std::make_unique<cudf::column>(
+      dt,
+      num_rows,
+      make_column_data_buffer(leaf_data_bytes(bd.type_tag, bd.num_rows), stream, leaf_mr),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, leaf_mr),
+      0);
     if (bd.size_bytes > 0) {
       fill(i, col->mutable_view().head<void>(), static_cast<std::size_t>(bd.size_bytes), stream);
     }
