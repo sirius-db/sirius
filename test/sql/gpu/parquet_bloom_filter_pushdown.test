@@ -24,12 +24,11 @@ SET enable_duckdb_fallback = false;
 statement ok
 CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
 
-# Regression test for Parquet Bloom filter probes in libcudf 26.08 (rapidsai/cudf#24319). DuckDB writes
-# Bloom filters by default, and cuDF's reader probes them with the equality conjuncts of the pushed-down
-# filter. The probe hashes the literal as the cuDF type instead of the Parquet physical type, so
-# equality on TINYINT and SMALLINT dropped row groups that hold the value, and equality on DECIMAL threw
-# "Mismatched predicate column and literal types". Sirius keeps those conjuncts out of the reader filter
-# and applies them post-decode.
+# Regression tests for Parquet Bloom filter probes (rapidsai/cudf#24319). DuckDB writes Bloom filters by
+# default, and cuDF's reader probes them with the equality conjuncts of the pushed-down filter. A probe
+# that hashes the literal as the cuDF type instead of the Parquet physical type drops row groups that
+# hold the value for TINYINT and SMALLINT, and throws "Mismatched predicate column and literal types" for
+# DECIMAL.
 
 # The C++ fixtures write the files with a DuckDB instance that has Sirius disabled.
 statement ok
@@ -38,13 +37,29 @@ SET gpu_execution = false;
 # 300000 rows in six row groups, written by DuckDB with default settings (Bloom filters included), flat
 # and hive-partitioned (ParquetBloomFilterFixture, the first four cases).
 statement ok
-CREATE TABLE bf AS SELECT i::INTEGER AS id, (i % 7)::TINYINT AS t, (i % 5)::SMALLINT AS s, (i % 11)::INTEGER AS n, ((i % 11) - 5)::DECIMAL(5,2) AS d, ((i % 13) - 5)::DECIMAL(18,2) AS d18, (i % 2)::INTEGER AS part FROM range(300000) AS r(i)
+CREATE TABLE bf AS SELECT i::INTEGER AS id, (i % 7)::TINYINT AS t, (i % 5)::SMALLINT AS s, (i % 11)::INTEGER AS n, ((i % 11) - 5)::DECIMAL(5,2) AS d, ((i % 13) - 5)::DECIMAL(18,2) AS d18, (i % 7)::UTINYINT AS ut, (i % 5)::USMALLINT AS us, ((i % 9) * 0.5)::FLOAT AS f, ((i % 9) * 0.25)::DOUBLE AS dbl, TIMESTAMP '2020-01-01' + to_hours(i % 7) AS ts, (TIMESTAMP '2020-01-01' + to_hours(i % 7))::TIMESTAMP_NS AS ts_ns, (i % 2)::INTEGER AS part FROM range(300000) AS r(i)
 
 statement ok
 COPY (SELECT * EXCLUDE (part) FROM bf) TO '{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 50000)
 
 statement ok
 COPY bf TO '{TEST_DIR}/parquet_bloom_filter_pushdown_hive' (FORMAT PARQUET, PARTITION_BY (part))
+
+# The equality tests only exercise the reader's probes if every one of the six row groups has a Bloom
+# filter for the column (the fixture's loop over bloom_columns).
+query IT rowsort
+SELECT count(*) = 6 AND bool_and(bloom_filter_offset IS NOT NULL AND coalesce(bloom_filter_length, 0) > 0), path_in_schema FROM parquet_metadata('{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet') WHERE path_in_schema IN ('t', 's', 'd', 'd18', 'ut', 'us', 'f', 'dbl', 'ts', 'ts_ns') GROUP BY path_in_schema
+----
+true	d
+true	d18
+true	dbl
+true	f
+true	s
+true	t
+true	ts
+true	ts_ns
+true	us
+true	ut
 
 # ---- case: parquet equality on TINYINT and SMALLINT with bloom filters
 
@@ -89,10 +104,46 @@ SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_bloo
 
 endloop
 
+# ---- case: parquet equality on unsigned, floating and timestamp types with bloom filters
+
+# The other GPU-readable types Sirius kept out of the reader probes before cuDF 26.12, except
+# TIMESTAMP_S, which DuckDB writes as microseconds. Floating equality reaches the reader as a NaN-aware
+# OR.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort other_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet') WHERE ut = 3
+----
+
+query I rowsort other_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet') WHERE us = 3
+----
+
+query I rowsort other_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet') WHERE f = 1.5
+----
+
+query I rowsort other_4
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet') WHERE dbl = 0.75
+----
+
+query I rowsort other_5
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet') WHERE ts = TIMESTAMP '2020-01-01 03:00:00'
+----
+
+query I rowsort other_6
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_bloom.parquet') WHERE ts_ns = TIMESTAMP_NS '2020-01-01 03:00:00'
+----
+
+endloop
+
 # ---- case: parquet equality with bloom filters next to a pushed conjunct
 
-# Only the equality is kept out of the reader. The range conjunct is still pushed, so the scan is
-# partially filtered by the reader and must apply the equality post-decode.
+# Equalities pushed into the reader next to range conjuncts.
 
 foreach gpu false true
 
@@ -246,8 +297,8 @@ SELECT id, priority FROM read_parquet('{TEST_DIR}/parquet_bloom_filter_pushdown_
 
 endloop
 
-# What this file must do to the execution counters, counted from its statements: 24
-# GPU executions with 24 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# What this file must do to the execution counters, counted from its statements: 30
+# GPU executions with 30 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
 # that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
 # and the mismatch counters do not move.
 statement ok
@@ -256,4 +307,4 @@ SET gpu_execution = false;
 query IIIIIIIIIII
 SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-24	24	0	0	0	0	0	0	0	0	0
+30	30	0	0	0	0	0	0	0	0	0
