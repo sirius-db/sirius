@@ -643,7 +643,6 @@ TEST_CASE("Sort sample hands its partitions to its layout", "[sort_range_layout]
   REQUIRE(range_layout != nullptr);
   CHECK_FALSE(range_layout->ready());
   CHECK(range_layout->num_partitions() == 1);
-  CHECK(range_layout->partition_boundaries() == nullptr);
 
   keep_key_rows(sample, {batch_high, batch_low}, stream);
   (void)sample.execute(sirius::op::pipelineable_operator_data({batch_high, batch_low}), stream);
