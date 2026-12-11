@@ -20,8 +20,11 @@
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_operator.hpp"
 
+#include <cudf/io/parquet_schema.hpp>
+
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -63,6 +66,15 @@ namespace sirius::planner {
 
 struct connector;
 
+using parquet_footer_reader =
+  std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::string const& path)>;
+
+/// What distribute_plan needs to defer a join's probe scan (partition_exchange::defer_scan).
+struct deferred_scan_policy {
+  parquet_footer_reader footers;  ///< Reads the scan's row counts. Empty turns deferral off.
+  std::uint64_t min_bytes = 0;    ///< The smallest scan, over all workers, that is deferred.
+};
+
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
  * @p service, each over its own share of the scanned files.
@@ -70,6 +82,10 @@ struct connector;
  * Exchanges go where the single-process plan already partitions; "The plan rewrite" in
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
+ *
+ * A HAVING over a grouped aggregate whose group key a Parquet scan reads also drops, before the
+ * exchange, the partial groups already whole and failing it, when @p footers shows that no key
+ * strictly inside a row group's key range is in another row group (see complete_group_having).
  *
  * Every worker must plan the same query: before returning, this blocks until every worker of
  * @p service has planned it, comparing the plans' shapes in an all-gather.
@@ -83,6 +99,7 @@ struct connector;
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
+ * @param footers Reads a Parquet file's footer; may be empty.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker planned a different shape, on every
@@ -93,7 +110,9 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes = 0);
+                     std::uint64_t sort_sample_bytes = 0,
+                     parquet_footer_reader footers   = {},
+                     deferred_scan_policy deferred   = {});
 
 /// Bytes `[start, start + length)` of file `file` (an index into the table's files).
 struct file_byte_range {
