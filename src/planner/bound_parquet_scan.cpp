@@ -62,11 +62,10 @@ bool readable_type(sirius::logical_type const& type)
   }
 }
 
-void validate(bound_parquet_scan const& scan, bound_scan_planning const& planning)
+}  // namespace
+
+void validate_bound_parquet_scan(bound_parquet_scan const& scan)
 {
-  if (!planning.read_views) {
-    throw invalid_input_exception("bound scan has no read-view registry");
-  }
   if (scan.columns.empty()) { throw invalid_input_exception("bound scan declares no column"); }
   std::unordered_set<std::string> names;
   for (std::size_t c = 0; c < scan.columns.size(); ++c) {
@@ -128,12 +127,9 @@ void validate(bound_parquet_scan const& scan, bound_scan_planning const& plannin
       previous_end = start + length;
     }
   }
-  if (scan.files.empty()) { return; }
-  auto const& provenance = planning.provenance;
-  if (provenance.window_id ? *provenance.window_id == 0 : provenance.finalize_generation == 0) {
-    throw invalid_input_exception("bound scan has no planning generation or window");
-  }
 }
+
+namespace {
 
 void append_field(std::string& text, std::string_view value)
 {
@@ -231,7 +227,15 @@ duckdb::unique_ptr<op::sirius_physical_operator> make_bound_parquet_scan(
   duckdb::SiriusContext* runtime)
 {
   using namespace op::scan;
-  validate(description, planning);
+  if (!planning.read_views) {
+    throw invalid_input_exception("bound scan has no read-view registry");
+  }
+  validate_bound_parquet_scan(description);
+  auto const& provenance = planning.provenance;
+  if (!description.files.empty() &&
+      (provenance.window_id ? *provenance.window_id == 0 : provenance.finalize_generation == 0)) {
+    throw invalid_input_exception("bound scan has no planning generation or window");
+  }
 
   gpu_scan_leaf_spec spec;
   for (auto const position : description.output) {

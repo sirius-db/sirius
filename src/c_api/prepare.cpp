@@ -3,9 +3,12 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/plan_internal.hpp"
 #include "c_api/prepare_internal.hpp"
+#include "helper/type_conversions.hpp"
 #include "op/scan/parquet_metadata.hpp"
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
+#include "planner/bound_parquet_scan.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
 #include <filesystem>
@@ -31,17 +34,13 @@ struct prepare_failure : std::runtime_error {
 
 struct prepared_node;
 
-struct prepared_scan_parquet {
-  std::vector<std::string> paths;
-};
-
 struct prepared_filter {
   std::unique_ptr<const prepared_node> input;
 };
 
 struct prepared_node {
   const sirius_plan_node& plan_node;
-  std::variant<prepared_scan_parquet, prepared_filter> binding;
+  std::variant<planner::bound_parquet_scan, prepared_filter> binding;
 };
 
 std::string bind_local_path(const std::string& path)
@@ -64,8 +63,17 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
     if (!local) {
       throw prepare_failure(SIRIUS_UNSUPPORTED, "Parquet scan: S3 sources are unsupported");
     }
-    return std::make_unique<prepared_node>(
-      prepared_node{node, prepared_scan_parquet{{bind_local_path(local->path)}}});
+    planner::bound_parquet_scan description;
+    description.files.push_back({bind_local_path(local->path), {}});
+    description.columns.reserve(node.schema->fields.size());
+    description.output.reserve(node.schema->fields.size());
+    for (const auto& field : node.schema->fields) {
+      const auto type = field.type == SIRIUS_TYPE_INT64 ? type_id::BIGINT : type_id::BOOLEAN;
+      description.output.push_back(description.columns.size());
+      description.columns.push_back({field.name, logical_type::make(type), field.nullable});
+    }
+    planner::validate_bound_parquet_scan(description);
+    return std::make_unique<prepared_node>(prepared_node{node, std::move(description)});
   }
   // All filter expressions representable by the current builder are supported:
   // scoped columns, Boolean and INT64 literals, and typed comparisons.
@@ -78,40 +86,39 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
 
 }  // namespace
 
-void verify_parquet_files(std::span<const std::string> files,
-                          const sirius_schema& schema,
+void verify_parquet_files(const planner::bound_parquet_scan& scan,
                           scan_manager::sirius_scan_manager& manager,
                           sirius_source_check source_check)
 {
-  if (source_check == SIRIUS_SOURCE_CHECK_AT_OPEN) return;
+  if (source_check == SIRIUS_SOURCE_CHECK_AT_OPEN || scan.files.empty()) return;
 
   std::vector<std::string> names;
   std::vector<duckdb::LogicalType> types;
   std::vector<uint8_t> nullable;
-  names.reserve(schema.fields.size());
-  types.reserve(schema.fields.size());
-  nullable.reserve(schema.fields.size());
-  for (const auto& field : schema.fields) {
-    names.push_back(field.name);
-    types.push_back(field.type == SIRIUS_TYPE_INT64 ? duckdb::LogicalType::BIGINT
-                                                    : duckdb::LogicalType::BOOLEAN);
-    nullable.push_back(field.nullable);
+  names.reserve(scan.columns.size());
+  types.reserve(scan.columns.size());
+  nullable.reserve(scan.columns.size());
+  for (const auto& column : scan.columns) {
+    names.push_back(column.name);
+    types.push_back(to_duckdb(column.type));
+    nullable.push_back(column.nullable);
   }
 
   const auto options = cudf::io::parquet_reader_options::builder().build();
-  for (const auto& file : files) {
+  for (const auto& file : scan.files) {
+    const auto& path = file.path;
     std::shared_ptr<op::scan::parquet_metadata> metadata;
     try {
-      auto source = manager.create_datasource(file);
+      auto source = manager.create_datasource(path);
       if (!source) throw std::runtime_error("no local backend could open the file");
       const auto identity = source->get_io_object().identity_cache_key();
-      auto footer = op::scan::resolve_parquet_metadata_with_identity(*source, 0, file, options);
+      auto footer = op::scan::resolve_parquet_metadata_with_identity(*source, 0, path, options);
       if (footer.identity != identity) throw std::runtime_error("file identity changed");
       metadata = std::move(footer.artifact);
     } catch (const std::bad_alloc&) {
       throw;
     } catch (const std::exception& error) {
-      throw prepare_failure(SIRIUS_SOURCE_MISMATCH, "Parquet scan '" + file + "': " + error.what());
+      throw prepare_failure(SIRIUS_SOURCE_MISMATCH, "Parquet scan '" + path + "': " + error.what());
     }
     const auto check =
       op::scan::check_declared_parquet_schema(*metadata->file_metadata(),
@@ -121,7 +128,7 @@ void verify_parquet_files(std::span<const std::string> files,
                                               nullable,
                                               metadata->original_required_fields);
     if (!check.approved) {
-      throw prepare_failure(SIRIUS_SOURCE_MISMATCH, "Parquet scan '" + file + "': " + check.text);
+      throw prepare_failure(SIRIUS_SOURCE_MISMATCH, "Parquet scan '" + path + "': " + check.text);
     }
   }
 }
@@ -132,8 +139,8 @@ void verify_sources(const prepared_node& node,
                     scan_manager::sirius_scan_manager& manager,
                     sirius_source_check source_check)
 {
-  if (const auto* scan = std::get_if<prepared_scan_parquet>(&node.binding)) {
-    verify_parquet_files(scan->paths, *node.plan_node.schema, manager, source_check);
+  if (const auto* scan = std::get_if<planner::bound_parquet_scan>(&node.binding)) {
+    verify_parquet_files(*scan, manager, source_check);
     return;
   }
   verify_sources(*std::get<prepared_filter>(node.binding).input, manager, source_check);
@@ -227,6 +234,10 @@ sirius_status sirius_context_prepare_with(const sirius_context* context,
       return sirius_status{SIRIUS_SUCCESS};
     } catch (const prepare_failure& failure) {
       return fail(failure.status, failure.what(), error);
+    } catch (const sirius::not_implemented_exception& failure) {
+      return fail(SIRIUS_UNSUPPORTED, failure.what(), error);
+    } catch (const sirius::invalid_input_exception& failure) {
+      return fail(SIRIUS_BINDING_MISMATCH, failure.what(), error);
     }
   });
 }

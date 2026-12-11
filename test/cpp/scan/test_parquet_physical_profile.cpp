@@ -15,9 +15,9 @@
  */
 
 #include "../operator/operator_test_utils.hpp"
-#include "c_api/plan_internal.hpp"
 #include "c_api/prepare_internal.hpp"
 #include "cudf/parquet_metadata_compat.hpp"
+#include "planner/bound_parquet_scan.hpp"
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
@@ -42,7 +42,6 @@
 #include <initializer_list>
 #include <numeric>
 #include <set>
-#include <span>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -194,18 +193,22 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "[prepare][scan][parquet][profile][integration]")
 {
   auto folder = corpus() / "schema_variants" / "prepare-nullability";
-  std::array files{(folder / "b.parquet").string(), (folder / "a.parquet").string()};
+  sirius::planner::bound_parquet_scan scan{
+    {{(folder / "b.parquet").string(), {}}, {(folder / "a.parquet").string(), {}}},
+    {{"id", sirius::logical_type::make(sirius::type_id::BIGINT), false}},
+    {0}};
   auto& manager = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
-  const sirius_schema required({{"id", SIRIUS_TYPE_INT64, false}});
-  const sirius_schema nullable({{"id", SIRIUS_TYPE_INT64, true}});
   using sirius::c_api::verify_parquet_files;
-  CHECK_NOTHROW(verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_AT_OPEN));
-  // b.parquet marks id REQUIRED; a.parquet does not, so the check must reach the second file.
-  CHECK_NOTHROW(verify_parquet_files(
-    std::span(files).first(1), required, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
-  CHECK_THROWS_WITH(verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE),
+  CHECK_NOTHROW(sirius::planner::validate_bound_parquet_scan(scan));
+  CHECK_NOTHROW(verify_parquet_files(scan, manager, SIRIUS_SOURCE_CHECK_AT_OPEN));
+  // b.parquet marks id REQUIRED. The check must reach a.parquet to find the mismatch.
+  auto first_file = scan;
+  first_file.files.resize(1);
+  CHECK_NOTHROW(verify_parquet_files(first_file, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
+  CHECK_THROWS_WITH(verify_parquet_files(scan, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE),
                     Catch::Matchers::ContainsSubstring("footer does not mark it REQUIRED"));
-  CHECK_NOTHROW(verify_parquet_files(files, nullable, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
+  scan.columns.front().nullable = true;
+  CHECK_NOTHROW(verify_parquet_files(scan, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,

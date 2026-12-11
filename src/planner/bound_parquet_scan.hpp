@@ -60,6 +60,11 @@ struct bound_parquet_scan {
   std::vector<std::size_t> output;            ///< Positions in @ref columns, in output order.
 };
 
+/// Check the description's columns, output positions, paths and ranges without file I/O.
+/// Throws invalid_input_exception for malformed descriptions and not_implemented_exception
+/// for unsupported types or paths. No scan registry or planning provenance is needed.
+void validate_bound_parquet_scan(bound_parquet_scan const& scan);
+
 /// What the plan under construction lends to its scans.
 struct bound_scan_planning {
   /// The plan's one registry: every scan and stream source of a plan shares it.
