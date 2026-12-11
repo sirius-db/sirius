@@ -592,6 +592,30 @@ TEST_CASE("workers whose Blooms differ in size by a power of two fold them onto 
   }
 }
 
+TEST_CASE("workers whose Blooms are not a power-of-two number of blocks publish nothing",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // 48 and 96 keys: 3 and 6 blocks. One is twice the other, but 3 blocks do not take a fold. No
+  // join sizes a Bloom so (scaled_bloom_keys), so the merge is handed these Blooms itself.
+  workers c(2);
+  auto const plan =
+    filter_plan(std::make_shared<sirius::op::sirius_dynamic_filter_set>(), 64 * KiB);
+  auto const stream = utils::default_stream();
+  std::vector<std::shared_ptr<sirius::op::sirius_dynamic_filter>> filters;
+  for (worker_t r = 0; r < 2; ++r) {
+    auto const keys = numeric_column(cudf::data_type{cudf::type_id::INT64}, sequence(r, 2, 20));
+    auto bloom      = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
+      keys->view(), std::size_t{48} << r, stream, env().gpu->get_default_allocator());
+    stream.sync();
+    REQUIRE(bloom->storage_bytes() == (std::size_t{96} << r));
+    filters.push_back(std::move(bloom));
+  }
+  on_every_worker(
+    2, [&](worker_t r) { merge_over(c.all[r].service, plan)->merge({&filters[r], 1}, stream); });
+  CHECK(filters[0] == nullptr);
+  CHECK(filters[1] == nullptr);
+}
+
 TEST_CASE("each worker sizes its merged Bloom from its own build rows, not the plan",
           "[exchange][collectives][dynamic_filter]")
 {
