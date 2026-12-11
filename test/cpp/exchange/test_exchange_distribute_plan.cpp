@@ -606,6 +606,8 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   CHECK(distributed->orders.size() == planned.orders.size());
   CHECK(distributed->types == planned.types);
   CHECK(distributed->estimated_cardinality == planned.estimated_cardinality);
+  // That estimate counts both workers' rows: the hook says how many share them.
+  CHECK(distributed->cross_worker_boundaries()->processes() == 2);
   REQUIRE(distributed->children.size() == 1);
   // The key rows are still taken where the worker sorts, before the exchange.
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
