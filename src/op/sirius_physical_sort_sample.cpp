@@ -553,7 +553,9 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
       std::size_t const processes =
         _cross_worker_boundaries ? std::max<std::size_t>(_cross_worker_boundaries->processes(), 1)
                                  : 1;
-      auto const estimated_rows = (estimated_cardinality + processes - 1) / processes;
+      // Rounded up; a saturated estimate must not wrap.
+      auto const estimated_rows =
+        estimated_cardinality / processes + (estimated_cardinality % processes != 0 ? 1 : 0);
       auto const scaled =
         std::ceil(static_cast<long double>(summary.bytes) * estimated_rows / summary.rows);
       auto const limit = static_cast<long double>(std::numeric_limits<std::size_t>::max());

@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -1599,9 +1600,12 @@ TEST_CASE("sirius_physical_sort_sample sizes its share of the rows behind a rang
 
   // The plan estimates 1000 rows (make_sort_sample) over every worker. A batch holds 100 rows and
   // a partition one batch, so one worker alone keeps 10 partitions and one of five keeps 2.
+  // DuckDB saturates a join estimate at the largest value. Its share is still more rows than the
+  // sample holds, so the 100 sampled rows cap the count.
   constexpr std::size_t rows_per_batch = 100;
   auto const workers                   = GENERATE(std::size_t{1}, std::size_t{5});
-  auto const expected_parts            = 10 / workers;
+  bool const saturated                 = GENERATE(false, true);
+  auto const expected_parts            = saturated ? rows_per_batch : 10 / workers;
 
   std::vector<int32_t> values(rows_per_batch);
   std::iota(values.begin(), values.end(), 0);
@@ -1614,8 +1618,9 @@ TEST_CASE("sirius_physical_sort_sample sizes its share of the rows behind a rang
 
   auto sample_op = make_sort_sample(/*sort_sample_bytes=*/batch_bytes,
                                     /*max_partition_bytes=*/batch_bytes);
-  auto hook      = std::make_shared<recording_boundaries>();
-  hook->workers  = workers;
+  if (saturated) { sample_op.estimated_cardinality = std::numeric_limits<std::size_t>::max(); }
+  auto hook     = std::make_shared<recording_boundaries>();
+  hook->workers = workers;
   sample_op.set_cross_worker_boundaries(hook);
   auto repo = std::make_unique<cucascade::shared_data_repository>();
   feed(sample_op, *repo, std::move(batch));
