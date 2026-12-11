@@ -8,7 +8,6 @@
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 
-#include <array>
 #include <filesystem>
 #include <stdexcept>
 #include <variant>
@@ -145,7 +144,7 @@ int bind_device(const duckdb::SiriusContext& engine)
       return gpu->device_id;
     }
   }
-  throw prepare_failure(SIRIUS_UNSUPPORTED, "No configured GPU endpoint for local#0");
+  throw prepare_failure(SIRIUS_UNSUPPORTED, "The context has no configured GPU");
 }
 
 }  // namespace
@@ -156,7 +155,6 @@ struct sirius_prepared_plan {
   sirius::c_api::plan::owner<sirius_plan> plan;
   std::unique_ptr<const sirius::c_api::prepared_node> root;
   int device_id;
-  std::array<sirius_worker_ref, 1> workers{{{"local", 0}}};
 };
 
 sirius_status sirius_bindings_local(sirius_bindings** out, sirius_error** error) noexcept
@@ -234,13 +232,6 @@ sirius_status sirius_context_prepare_with(const sirius_context* context,
 sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan* prepared) noexcept
 {
   return prepared ? sirius::c_api::plan::acquire(prepared->plan.get()).release() : nullptr;
-}
-
-const sirius_worker_ref* sirius_prepared_plan_local_workers(const sirius_prepared_plan* prepared,
-                                                            size_t* out_count) noexcept
-{
-  if (out_count) *out_count = prepared ? prepared->workers.size() : 0;
-  return prepared ? prepared->workers.data() : nullptr;
 }
 
 void sirius_prepared_plan_destroy(sirius_prepared_plan* prepared) noexcept { delete prepared; }

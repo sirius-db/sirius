@@ -188,10 +188,6 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
   auto retained = [&] {
     auto prepared = make_prepared();
     context->reset();
-    auto workers = prepared.local_workers();
-    REQUIRE(workers.size() == 1);
-    CHECK(std::string_view(workers.front().set) == "local");
-    CHECK(workers.front().index == 0);
     return prepared.plan();
   }();
   CHECK(retained.root().kind() == sirius::PlanNodeKind::filter);

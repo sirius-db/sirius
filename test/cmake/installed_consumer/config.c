@@ -46,8 +46,6 @@ int main(void)
   CHECK(sirius_context_prepare_with(NULL, NULL, bindings, options, &prepared, NULL) ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(prepared == NULL);
-  size_t workers = 1;
-  CHECK(sirius_prepared_plan_local_workers(NULL, &workers) == NULL && workers == 0);
   CHECK(sirius_prepared_plan_plan(NULL) == NULL);
   sirius_prepared_plan_destroy(NULL);
   sirius_prepare_options_destroy(options);

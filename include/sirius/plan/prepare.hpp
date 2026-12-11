@@ -5,7 +5,6 @@
 #include <sirius/plan/plan.hpp>
 
 #include <memory>
-#include <span>
 
 namespace sirius {
 
@@ -45,9 +44,6 @@ class PrepareOptions {
   friend class Context;
 };
 
-/// The worker's set name and logical index. The set name is borrowed from the prepared plan.
-using WorkerRef = ::sirius_worker_ref;
-
 /// A physical plan bound to an initialized engine. Owns its plan and engine references.
 class PreparedPlan {
  public:
@@ -59,14 +55,6 @@ class PreparedPlan {
   [[nodiscard]] Plan plan() const noexcept
   {
     return Plan(sirius_prepared_plan_plan(handle_.get()));
-  }
-
-  /// Borrow the logical workers hosted by this process for the lifetime of the prepared handle.
-  [[nodiscard]] std::span<const WorkerRef> local_workers() const noexcept
-  {
-    std::size_t count   = 0;
-    const auto* workers = sirius_prepared_plan_local_workers(handle_.get(), &count);
-    return {workers, count};
   }
 
  private:

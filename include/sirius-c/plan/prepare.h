@@ -21,12 +21,6 @@ enum {
   SIRIUS_SOURCE_CHECK_AT_PREPARE = 1  /**< Also check every bound file during preparation. */
 };
 
-/** A logical worker hosted by this process. The index belongs to the named worker set. */
-typedef struct sirius_worker_ref {
-  const char* set; /**< NUL-terminated set name borrowed from the prepared plan. */
-  uint32_t index;
-} sirius_worker_ref;
-
 /** Create an immutable local placement policy. The current plan vocabulary uses local#0.
  * out_bindings is required and cleared before work. Release a successful result with
  * sirius_bindings_destroy(). out_error follows the context diagnostic convention.
@@ -83,13 +77,8 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare_with(const sirius_context* co
 SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan* prepared)
   SIRIUS_C_NOEXCEPT;
 
-/** Borrow the array of logical workers until prepared is destroyed. out_count is optional.
- * For a NULL prepared handle, returns NULL and reports zero workers. */
-SIRIUS_EXPORT const sirius_worker_ref* sirius_prepared_plan_local_workers(
-  const sirius_prepared_plan* prepared, size_t* out_count) SIRIUS_C_NOEXCEPT;
-
 /** Release a prepared handle and its references. NULL is allowed. Destruction must not
- * overlap use of the handle or its borrowed worker array. */
+ * overlap use of the handle. */
 SIRIUS_EXPORT void sirius_prepared_plan_destroy(sirius_prepared_plan* prepared) SIRIUS_C_NOEXCEPT;
 
 #ifdef __cplusplus
