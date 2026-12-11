@@ -1395,6 +1395,11 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::get_next_task_input_da
     if (auto emit = next_kept_build_emit_task()) { return emit; }
   }
 
+  // A streamed RIGHT join has input until its emit tasks have run (all_ports_empty), so the task
+  // creator asks again while probe tasks or an emit task are in flight. Nothing to issue is the
+  // expected answer then.
+  if (streams_right_join() && unmatched_rows_pending()) { return nullptr; }
+
   // No SCHEDULING slot and no BUILT slot with probe data. This happens when a hint's READY raced
   // ahead of another task draining the same probe data; there is simply nothing to issue now.
   SIRIUS_LOG_WARN(
