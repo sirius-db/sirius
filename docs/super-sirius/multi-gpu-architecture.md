@@ -157,7 +157,7 @@ For tasks that aren't bound to a specific chunk (e.g., downstream operators cons
 locality(task, gpu_id) = bytes of task input data already on gpu_id
 ```
 
-The task creator records the selected device as `preferred_device_id`, falling back to the task's NUMA-paired GPU if locality is tied or all data is on HOST. The scheduler then matches tasks to GPU executors that have signaled readiness: it first looks for a task preferring that exact GPU, then for a task with no preference. A preference is binding; a preference-less task may be claimed by any ready GPU. There is no round-robin ordering guarantee in the scheduler matcher.
+The task creator records the selected device as `preferred_device_id`, falling back to the task's NUMA-paired GPU if locality is tied or all data is on HOST. The scheduler then matches tasks to GPU executors that have signaled readiness: for a ready GPU it takes the task with the lowest priority value among those preferring that exact GPU and those with no preference (the exact-GPU task on a tie). A preference is binding; a preference-less task may be claimed by any ready GPU. There is no round-robin ordering guarantee in the scheduler matcher.
 
 The task creator resolves a task's `preferred_device_id` in priority order:
 
