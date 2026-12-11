@@ -294,6 +294,7 @@ set(TEST_SOURCES
     test/cpp/memory/test_resident_gpu_placement.cpp
     test/cpp/operator/test_build_probe_scheduling.cpp
     test/cpp/operator/test_build_probe_reclaim.cpp
+    test/cpp/operator/test_hash_join_streamed_right.cpp
     test/cpp/operator/test_ungrouped_aggregate_empty_input.cpp
     test/cpp/integration/test_gpu_execution_join_empty_sides.cpp
     test/cpp/operator/test_partition_placement.cpp

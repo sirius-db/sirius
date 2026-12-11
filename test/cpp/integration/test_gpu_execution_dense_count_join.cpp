@@ -336,3 +336,48 @@ TEST_CASE_METHOD(DenseCountJoinFixture,
   compare_fused_and_unfused(
     "SELECT c_id, count(*) AS c_count FROM cust LEFT JOIN ord ON c_id = o_cust GROUP BY c_id");
 }
+
+TEST_CASE_METHOD(DenseCountJoinFixture,
+                 "gpu_execution dense count-join: a counting RIGHT join with NULL keys, in several "
+                 "STANDARD partitions, and with a side that is empty at runtime",
+                 "[integration][gpu_execution][dense_count_join]")
+{
+  // One key in a thousand is NULL on either side, every customer id has two rows 150000 rows
+  // apart, ids from 100000 up have no order, and every order of an id divisible by 7 has a NULL
+  // o_val: a matched key whose count is zero.
+  run_ok(
+    "CREATE TABLE null_cust AS SELECT CASE WHEN i % 1000 = 999 THEN NULL ELSE "
+    "(i % 150000)::INTEGER END c_id FROM range(300000) r(i);");
+  run_ok(
+    "CREATE TABLE null_ord AS SELECT i::BIGINT o_id, CASE WHEN i % 997 = 0 THEN NULL ELSE "
+    "(i % 100000)::INTEGER END o_cust, CASE WHEN (i % 100000) % 7 = 0 OR i % 3 = 0 THEN NULL "
+    "ELSE i END o_val FROM range(400000) r(i);");
+  run_ok("CHECKPOINT;");
+  sirius::test::scoped_sirius_setting unfused{*con, "enable_dense_count_join", false};
+  // The customers stay the build side, whatever the filters below estimate.
+  sirius::test::disabled_optimizers_guard build_side_pin{*con, "build_side_probe_side"};
+  sirius::test::scoped_setting const scan_batch{*con, "scan_task_batch_size", 65536};
+  sirius::test::scoped_setting const concat_batch{*con, "concat_batch_bytes", 65536};
+  auto const compare_counts = [&](std::string const& orders, std::string const& customers) {
+    for (auto const* count : {"count(o_val)", "count(*)"}) {
+      compare_gpu_vs_cpu("SELECT c_id, " + std::string(count) + " AS c_count FROM " + orders +
+                         " RIGHT JOIN " + customers + " ON o_cust = c_id GROUP BY c_id");
+    }
+  };
+
+  SECTION("BUILD_PROBE over many probe batches") { compare_counts("null_ord", "null_cust"); }
+  SECTION("STANDARD in several partitions")
+  {
+    sirius::test::scoped_setting const standard{*con, "max_build_hash_table_bytes", 1};
+    sirius::test::scoped_setting const partitions{*con, "hash_partition_bytes", 524288};
+    compare_counts("null_ord", "null_cust");
+  }
+  SECTION("no order at runtime: the build is never probed")
+  {
+    compare_counts("(SELECT * FROM null_ord WHERE o_id < 0) o", "null_cust");
+  }
+  SECTION("no customer at runtime")
+  {
+    compare_counts("null_ord", "(SELECT * FROM null_cust WHERE c_id < 0) c");
+  }
+}
