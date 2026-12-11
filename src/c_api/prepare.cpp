@@ -1,19 +1,16 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "c_api/context_internal.hpp"
 #include "c_api/error_internal.hpp"
-#include "c_api/plan_internal.hpp"
 #include "c_api/prepare_internal.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/scan/parquet_metadata.hpp"
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
-#include "planner/bound_parquet_scan.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
 #include <filesystem>
 #include <stdexcept>
-#include <variant>
 
 struct sirius_bindings {};
 
@@ -22,6 +19,9 @@ struct sirius_prepare_options {
 };
 
 namespace sirius::c_api {
+using planner::prepared_filter;
+using planner::prepared_node;
+
 namespace {
 
 struct prepare_failure : std::runtime_error {
@@ -30,17 +30,6 @@ struct prepare_failure : std::runtime_error {
   {
   }
   sirius_status status;
-};
-
-struct prepared_node;
-
-struct prepared_filter {
-  std::unique_ptr<const prepared_node> input;
-};
-
-struct prepared_node {
-  const sirius_plan_node& plan_node;
-  std::variant<planner::bound_parquet_scan, prepared_filter> binding;
 };
 
 std::string bind_local_path(const std::string& path)
@@ -158,13 +147,6 @@ int bind_device(const duckdb::SiriusContext& engine)
 
 }  // namespace
 }  // namespace sirius::c_api
-
-struct sirius_prepared_plan {
-  std::shared_ptr<duckdb::SiriusContext> engine;
-  sirius::c_api::plan::owner<sirius_plan> plan;
-  std::unique_ptr<const sirius::c_api::prepared_node> root;
-  int device_id;
-};
 
 sirius_status sirius_bindings_local(sirius_bindings** out, sirius_error** error) noexcept
 {

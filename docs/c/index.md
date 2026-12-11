@@ -10,7 +10,8 @@ The public C API provides a C ABI for embedding Sirius. Include the headers unde
 - `<sirius-c/object_store/config_builder.h>` builds immutable object-store configurations.
 - `<sirius-c/object_store/registry.h>` maps URI prefixes to object-store configurations.
 - `<sirius-c/context/context.h>` creates and owns an engine context.
-- `<sirius-c/plan/prepare.h>` binds and inspects plans.
+- `<sirius-c/plan/prepare.h>` binds, inspects, and starts plans.
+- `<sirius-c/plan/execution.h>` waits for or releases a running plan.
 - `<sirius-c/schema.h>` constructs and inspects immutable typed schemas.
 - `<sirius-c/plan/plan.h>` constructs and inspects immutable physical plans.
 - `<sirius-c/error.h>` defines fixed-width status codes and owned diagnostics.
@@ -211,6 +212,18 @@ sirius_context_prepare() checks that a context can run a plan and binds it, usin
 bindings from sirius_bindings_local(). It opens no files unless
 sirius_context_prepare_with() asks for an early source check.
 `<sirius-c/plan/prepare.h>` documents each function.
+
+## Starting a prepared plan
+
+`sirius_prepared_plan_start()` consumes a prepared plan, lowers it and dispatches a native
+execution. A lowering or dispatch failure is returned by start. Admission, file-open and
+query failures are returned by `sirius_execution_wait()`, which consumes the execution and
+returns row and batch counts on success. The execution retains the engine after its context
+handle is destroyed.
+
+The reader output is NULL in this version. The query runs and releases each output batch
+after counting it. To abandon an execution, call `sirius_execution_destroy()` to request
+cancellation and wait for retirement.
 
 ## Ownership and errors
 

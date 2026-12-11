@@ -1,0 +1,24 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "planner/bound_parquet_scan.hpp"
+
+#include <memory>
+#include <variant>
+
+struct sirius_plan_node;
+
+namespace sirius::planner {
+
+struct prepared_node;
+
+struct prepared_filter {
+  std::unique_ptr<const prepared_node> input;
+};
+
+struct prepared_node {
+  const sirius_plan_node& plan_node;
+  std::variant<bound_parquet_scan, prepared_filter> binding;
+};
+
+}  // namespace sirius::planner
