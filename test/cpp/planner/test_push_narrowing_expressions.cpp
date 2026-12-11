@@ -55,6 +55,11 @@ void push_down(duckdb::OptimizerExtensionInput& input,
   }
 }
 
+/// The optimizers Sirius plans without (sirius_extension.cpp: publish_transparent_optimizer_mask).
+constexpr char const* disabled_optimizers =
+  "in_clause,compressed_materialization,partial_aggregate_pushdown,grouping_sets,aggregate_reuse,"
+  "distinct_aggregate_rewrite,scalar_fn_pushdown,late_materialization";
+
 /// lineitem and orders as Parquet files read through views, as Sirius plans TPC-H.
 struct pushdown_fixture {
   duckdb::DuckDB db{nullptr};
@@ -82,12 +87,7 @@ struct pushdown_fixture {
     dir = std::filesystem::temp_directory_path() /
           ("sirius_pushdown_" + std::to_string(getpid()) + "_" + std::to_string(counter++));
     std::filesystem::create_directories(dir);
-    // Sirius plans with these optimizers off
-    // (sirius_extension.cpp: publish_transparent_optimizer_mask).
-    run(
-      "SET disabled_optimizers = 'in_clause,compressed_materialization,"
-      "partial_aggregate_pushdown,grouping_sets,aggregate_reuse,distinct_aggregate_rewrite,"
-      "scalar_fn_pushdown,late_materialization'");
+    run("SET disabled_optimizers = '" + std::string{disabled_optimizers} + "'");
     parquet_table(
       "lineitem",
       "SELECT (i % 500)::BIGINT AS l_orderkey, (i % 37)::BIGINT AS l_partkey, (i % "
@@ -232,4 +232,49 @@ TEST_CASE_METHOD(pushdown_fixture,
   };
   expect_same_rows(1, yearly(q9_amount));
   expect_same_rows(1, yearly(q9_amount_double));
+}
+
+TEST_CASE_METHOD(pushdown_fixture,
+                 "rows the join drops do not change what an expression computed below it returns",
+                 "[planner][push_narrowing_expressions]")
+{
+  // DuckDB's run-time join filters would remove the dropped rows in the scan. Without them the
+  // projection below the join computes every row, as Sirius does.
+  run("SET disabled_optimizers = '" + std::string{disabled_optimizers} + ",join_filter_pushdown'");
+  // Only the even keys have an order. Rows 2 to 7 hold the largest values, each on a row the join
+  // keeps (even) and on one it drops (odd). In `a_over` and `d_over` the dropped row holds one
+  // more, so `a_over * b` and `c + d_over` overflow on a row the original plan never computes.
+  parquet_table(
+    "items",
+    "SELECT * EXCLUDE (i), CASE WHEN i = 3 THEN 10000000.02::DECIMAL(10, 2) ELSE a END AS a_over, "
+    "CASE WHEN i = 7 THEN 50000000000000000000000000000000000001::DECIMAL(38, 0) ELSE d END AS "
+    "d_over FROM (SELECT i, (i % 1000)::BIGINT AS k, CASE WHEN i IN (2, 3) THEN "
+    "10000000.01::DECIMAL(10, 2) WHEN i IN (4, 5) THEN -10000000.01::DECIMAL(10, 2) ELSE (((i * "
+    "37) % 20001 - 10000) / 100.0)::DECIMAL(10, 2) END AS a, CASE WHEN i IN (2, 3, 4, 5) THEN "
+    "9999999.99::DECIMAL(9, 2) WHEN i % 13 = 0 THEN NULL ELSE (((i * 53) % 2001 - 1000) / "
+    "100.0)::DECIMAL(9, 2) END AS b, CASE WHEN i IN (6, 7) THEN "
+    "49999999999999999999999999999999999999::DECIMAL(38, 0) WHEN i % 17 = 0 THEN NULL ELSE (i * "
+    "1000003 - 2000000000)::DECIMAL(38, 0) END AS c, CASE WHEN i IN (6, 7) THEN "
+    "50000000000000000000000000000000000000::DECIMAL(38, 0) ELSE (i * 7 - 14000)::DECIMAL(38, 0) "
+    "END AS d, CASE WHEN i % 5 = 0 THEN NULL ELSE (((i * 37) % 20001 - 10000) / "
+    "100.0)::DECIMAL(15, 2) END AS s1, CASE WHEN i % 6 = 0 THEN NULL ELSE (((i * 53) % 201 - 100) "
+    "/ 100.0)::DECIMAL(15, 2) END AS s2, CASE WHEN i = 9 THEN 1e308 WHEN i = 11 THEN "
+    "'NaN'::DOUBLE WHEN i = 13 THEN '-Infinity'::DOUBLE WHEN i % 31 = 0 THEN NULL ELSE ((i * 41) "
+    "% 2001 - 1000) / 4.0 END AS f1, CASE WHEN i = 9 THEN 1e308 ELSE ((i * 43) % 201 - 100) / 8.0 "
+    "END AS f2 FROM range(2000) t(i))");
+  parquet_table("evens",
+                "SELECT (2 * i)::BIGINT AS even_k, (i % 7)::INTEGER AS g FROM range(500) t(i)");
+  auto const grouped = [](std::string const& expression) {
+    return "select g, count(*), count(e), min(e), max(e) from (select g, " + expression +
+           " as e from items join evens on even_k = k) group by g order by g";
+  };
+  // The inputs' statistics reach exactly the largest value of the result type.
+  expect_same_rows(1, grouped("a * b"));
+  expect_same_rows(1, grouped("c + d"));
+  // One more on a dropped row: computed below the join, DuckDB would raise.
+  expect_same_rows(0, grouped("a_over * b"));
+  expect_same_rows(0, grouped("c + d_over"));
+  // NULL and negative inputs; 1e308 squared, NaN and an infinity on dropped rows.
+  expect_same_rows(1, grouped("s1 * s2"));
+  expect_same_rows(1, grouped("f1 * f2"));
 }

@@ -167,6 +167,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
+    test/cpp/integration/test_gpu_execution_narrowing_expression_pushdown.cpp
     test/cpp/integration/test_gpu_execution_subquery_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
     test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
