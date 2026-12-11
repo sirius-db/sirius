@@ -18,7 +18,7 @@ namespace sirius::c_api {
 using batch_observer =
   std::function<void(const cucascade::read_only_data_batch&, ::cuda::stream_ref, std::stop_token)>;
 
-/// Start through the public execution path, optionally observing output before it is discarded.
+/// Start through the public execution path, optionally observing batches at the terminal operator.
 sirius_status start_observing_batches(sirius_prepared_plan** prepared,
                                       sirius_execution** out_execution,
                                       sirius_batch_reader** out_reader,

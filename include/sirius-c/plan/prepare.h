@@ -153,9 +153,10 @@ SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan*
  *
  * prepared, *prepared, out_execution and out_reader are required. After argument validation,
  * *prepared becomes NULL even if lowering or dispatch fails. On success *out_execution
- * owns the execution and *out_reader is NULL. The query runs to completion and discards its
- * batches in this version. Admission, source and query failures are delivered through
- * sirius_execution_wait(). Release without waiting via sirius_execution_destroy().
+ * owns the execution and *out_reader owns the single materialized host result across all
+ * admitted GPUs. Release the reader with sirius_batch_reader_destroy(). Admission, source
+ * and query failures are available through both the reader and sirius_execution_wait().
+ * Release the execution without waiting via sirius_execution_destroy().
  */
 SIRIUS_EXPORT sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
                                                        sirius_execution** out_execution,
