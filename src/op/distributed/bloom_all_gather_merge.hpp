@@ -98,7 +98,7 @@ inline constexpr std::size_t merged_bloom_max_keys = std::size_t{1} << 30;
 [[nodiscard]] dynamic_filter_publication_policy merged_bloom_policy(
   dynamic_filter_publication_policy policy,
   std::size_t workers,
-  std::size_t min_keys = merged_bloom_min_keys,
-  std::size_t max_keys = merged_bloom_max_keys) noexcept;
+  std::size_t min_keys,
+  std::size_t max_keys) noexcept;
 
 }  // namespace sirius::op
