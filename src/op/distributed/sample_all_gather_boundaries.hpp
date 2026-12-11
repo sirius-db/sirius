@@ -18,6 +18,7 @@
 
 #include "exchange/transport.hpp"
 #include "op/cross_worker_sort_boundaries.hpp"
+#include "op/distributed/sort_range_sizing.hpp"
 
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -112,7 +113,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   ~sample_all_gather_boundaries() override;
 
   //! Sends a summary of the request's sample (sorted, possibly empty) to every worker; this worker
-  //! keeps up to request.num_parts partitions.
+  //! supplies its byte target for the ranges it receives.
   void share(request const& request, ::cuda::stream_ref stream) override;
 
   //! Every worker's summary has arrived, or the exchange has failed.
@@ -128,8 +129,9 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! - the merged sample, when more than one worker sent a summary.
   //! - the range exchange's boundaries. It takes world - 1 rows, so a sample with fewer rows
   //!   gives a row more than once.
-  //! - this worker's own boundaries, when it keeps more than one partition.
-  //! Each is at most the summaries' size, and together they are no less than the merge holds.
+  //! - this worker's own boundaries, when it keeps more than one partition. With the split a
+  //!   sample row can be the key of several of them and is held once: see size_own_sort_ranges()
+  //!   for the count.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
 
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.
@@ -140,12 +142,15 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   [[nodiscard]] bool holds_gathered_samples() const;
 
  private:
+  //! The ranges this worker keeps of a sort that splits equal keys, from every worker's estimate
+  //! and the summaries @p gather holds.
+  [[nodiscard]] std::size_t own_ranges(exchange::pending_all_gather const& gather) const;
+
   //! What make() does with the summaries: sets the range exchange's boundaries and returns this
-  //! worker's, from @p gathered.
+  //! worker's @p num_parts ranges, from @p gathered.
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
     std::size_t num_parts,
-    bool split_equal_keys,
     telemetry::batch_telemetry_info const& telemetry,
     ::cuda::stream_ref stream);
 
@@ -157,9 +162,14 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   set_exchange_boundaries_fn _set_exchange_boundaries;
   std::chrono::milliseconds _timeout;
   std::function<void()> _wake;
-  //! From share()'s request, for make().
+  //! From share()'s request, for make(). _num_parts is the count this worker's own sizing chose,
+  //! _input its estimate of its input and _plan_rows the plan's rows for every worker. The last
+  //! two are empty for a sort that keeps equal keys together.
   std::size_t _num_parts = 1;
-  bool _split_equal_keys = false;
+  exchange::input_estimate _input{};
+  std::uint64_t _plan_rows        = 0;
+  bool _split_equal_keys          = false;
+  std::size_t _target_range_bytes = 0;
   telemetry::batch_telemetry_info _telemetry;
 
   //! Guards the members below: the task creator asks ready() while a task shares or makes.

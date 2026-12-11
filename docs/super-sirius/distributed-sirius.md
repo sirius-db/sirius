@@ -344,6 +344,52 @@ It is used three ways:
   Rows equal on every sort key can go to either side of a boundary, so the result is still
   sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY` planner turns on.
 
+  For a sort that splits equal keys, each sender includes the bytes and rows its input
+  represents in the sample stream's end marker. Each receiver sizes merge partitions for
+  its expected share of those totals using its own byte target, even when its scan was empty.
+  It also keeps at least the partition count for its own input because disjoint key
+  ranges can send all of that input back to it. Query-wide planner estimates, including scan
+  projections derived from planner cardinality, count once across workers. The planner
+  estimates of the workers still reading need not agree, since a scan projection carries the
+  ratio each worker measured below the sort. What the estimates expect together is their
+  mean. The rows of it beyond those the workers counted are shared among the workers still
+  reading in proportion to their own estimates, and each share is taken at that worker's own
+  row width. So one sender with wide rows does not size every receiver, and a sender with
+  narrow rows, which has read more of them when a sample is cut off by bytes, does not hide
+  it. Where a worker's own estimate is above that mean, the difference counts as that
+  worker's own rows too: a worker that holds most of the rows looks the same as one whose
+  filter passes more of them, and the exchange can send it all of its rows back. An equal
+  share is taken of that mean, or of the plan's own rows if those are more: every worker
+  knows them from its plan (`request::plan_rows`), and a projection can be low on every
+  worker but one. The plan's rows do not change what a worker's own estimate adds to its
+  own input.
+
+  A worker keeps the partitions that the rows alone need before all else: a range above
+  cuDF's row limit cannot be merged. A worker that has not read its input to the end is
+  sized for every row that no worker has counted, out of the most rows that any estimate
+  gives, as a sort in one process is. An estimate of all workers cannot bound the rows of
+  one of them, also when the estimates agree, and the exchange can send a worker all of its
+  rows back. Every worker is sized for an equal share of those rows as well. Its bytes,
+  which a partition may exceed, are sized from its expected part and not from that most.
+  What the workers read, measured or projected from their own runs asks for its partitions
+  in full. What only a planner estimate promises asks for no more than
+  `max_estimated_sort_ranges` partitions, by its rows and by its bytes: such an estimate
+  can be the largest integer there is. Beyond the rows, a worker keeps at most one
+  partition for each row of its part of the global sample, as a sort without the split
+  does, and two when its part is shorter than that
+  (`size_own_sort_ranges()`). A sampled key can therefore be the key of several boundaries,
+  which differ in their fractions. Such a key is held once: the boundaries name its row
+  (`sort_boundaries::rows`), and SORT_PARTITION searches each batch for the distinct keys
+  only.
+
+  A sort that keeps equal keys in one range gets none of this sizing, and none reaches the
+  boundary hook. Every `ORDER BY` is planned with the split on (`wrap_order_by()`). The only
+  sort planned with it off is the input of a framed window (`build_window_sort_exchange()`),
+  and `distribute_plan()` has no placement for `WINDOW`: it refuses the query at the window,
+  before it visits the sort below. It would refuse that sort as well, whose ranges are cut on
+  the partition keys, a prefix of its sort keys. Distributing a window means sizing its sort
+  per worker first.
+
   The boundary work is two tasks, and neither takes a batch:
 
   ```mermaid

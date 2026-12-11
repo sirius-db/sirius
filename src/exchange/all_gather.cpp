@@ -41,6 +41,7 @@ struct pending_all_gather::collector : inbound {
   std::condition_variable changed;
   std::vector<std::shared_ptr<cucascade::data_batch>> tables;
   std::set<worker_t> ended;
+  std::vector<input_estimate> estimates;
   std::exception_ptr error;
   /// Not under mutex: it may come back into the pending_all_gather.
   std::function<void()> const on_complete;
@@ -54,6 +55,7 @@ struct pending_all_gather::collector : inbound {
             std::chrono::milliseconds limit,
             std::function<void()> notify)
     : tables(world),
+      estimates(world),
       on_complete(std::move(notify)),
       stream(id),
       timeout(limit),
@@ -92,13 +94,16 @@ struct pending_all_gather::collector : inbound {
     std::lock_guard lock{mutex};
     tables.at(from) = std::move(data);
   }
-  void on_end(worker_t from) override
+  void on_end(worker_t from) override { on_end_with_estimate(from, {}); }
+  void on_end_with_estimate(worker_t from, input_estimate input) override
   {
     bool done = false;
     {
       std::lock_guard lock{mutex};
       // An end past the deadline is too late, whether or not a tick has seen the deadline pass.
-      if (!expire(std::chrono::steady_clock::now())) { ended.insert(from); }
+      if (!expire(std::chrono::steady_clock::now()) && ended.insert(from).second) {
+        estimates[from] = input;
+      }
       done = complete();
       changed.notify_all();
     }
@@ -128,7 +133,8 @@ pending_all_gather::pending_all_gather(exchange_service& service,
                                        stream_id stream,
                                        std::shared_ptr<cucascade::data_batch> mine,
                                        std::function<void()> on_complete,
-                                       std::chrono::milliseconds timeout)
+                                       std::chrono::milliseconds timeout,
+                                       input_estimate input)
   : _service(&service),
     _stream(stream),
     _collector(
@@ -141,7 +147,7 @@ pending_all_gather::pending_all_gather(exchange_service& service,
     // it appears, and a join's filter can wait there until the scan it is for has sent everything.
     for (worker_t r = 0; r < service.world_size(); ++r) {
       if (contributes) { service.send(stream, r, mine, /*wait_for_room=*/false); }
-      service.close(stream, r);
+      service.close(stream, r, input);
     }
   } catch (...) {
     service.detach(stream);
@@ -173,6 +179,12 @@ std::exception_ptr pending_all_gather::error() const
 {
   std::lock_guard lock{_collector->mutex};
   return _collector->error;
+}
+
+std::vector<input_estimate> pending_all_gather::input_estimates() const
+{
+  std::lock_guard lock{_collector->mutex};
+  return _collector->estimates;
 }
 
 pending_all_gather::held_tables pending_all_gather::held() const

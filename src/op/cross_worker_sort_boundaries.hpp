@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exchange/messages.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
 #include <cudf/table/table.hpp>
@@ -33,10 +34,15 @@ namespace sirius::op {
 //! Partition boundaries of a sort.
 struct sort_boundaries {
   std::size_t num_partitions = 1;
-  //! num_partitions - 1 rows of the sort key columns; null for one partition.
+  //! Rows of the sort key columns, the keys of the num_partitions - 1 boundaries; null for one
+  //! partition. One row for each boundary in order, unless rows says which row each one is.
   std::unique_ptr<cudf::table> table;
   //! Fraction of rows equal to each boundary that precede it; empty means all zero.
   std::vector<double> equal_key_fractions;
+  //! For each boundary, the row of the table that is its key. Empty when the table holds one row
+  //! for each boundary. Set when several boundaries cut the rows equal to one key at different
+  //! fractions: the key is then held once, however many boundaries share it.
+  std::vector<cudf::size_type> rows;
 };
 
 /**
@@ -59,12 +65,22 @@ class cross_worker_sort_boundaries {
     //! The bytes the operator samples before it asks, 0 for all its input; a smaller sample_bytes
     //! is a short input.
     std::size_t target_sample_bytes = 0;
-    //! Partitions this process keeps, at most.
+    //! Partitions suggested by the local input, used to size its key summary.
     std::size_t num_parts = 1;
     telemetry::batch_telemetry_info telemetry;
     //! Whether make() may cut inside the rows equal to a boundary: it then returns
     //! sort_boundaries::equal_key_fractions.
     bool split_equal_keys = false;
+    //! The bytes and rows this process's input is estimated at. A planner estimate counts every
+    //! process's rows and is given apart, so the processes count it once. Used only with
+    //! split_equal_keys: the planner distributes no other sort.
+    exchange::input_estimate input{};
+    //! The bytes this process wants in one of its ranges, 0 for no limit.
+    std::size_t target_range_bytes = 0;
+    //! The rows the plan estimates for the sort over every process, as the planner gave them and
+    //! not scaled by anything this process measured; 0 for none. Every process plans the same
+    //! sort, so each knows this without being told.
+    std::uint64_t plan_rows = 0;
   };
 
   /**

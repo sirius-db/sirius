@@ -759,6 +759,29 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
     CHECK_THAT(refused("SELECT k FROM big UNION SELECT k FROM big2"),
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));
   }
+
+  SECTION("a window, whose sort is the only one that keeps equal keys in one range")
+  {
+    // The boundary hook sizes a worker's ranges for its share of a query-wide estimate only when
+    // the sort splits equal keys (sample_all_gather_boundaries::share). That is every sort the
+    // rewrite gives a hook: the one sort planned without the split is a framed window's input,
+    // and the rewrite refuses the WINDOW above it before it reaches that sort. The sort's ranges
+    // are cut on the partition key alone, which the rewrite refuses as well.
+    std::string const sql =
+      "SELECT sum(k) OVER (PARTITION BY v ORDER BY k "
+      "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM big";
+    auto p       = f.lowered(sql);
+    auto* window = find(*p, T::WINDOW);
+    REQUIRE(window);
+    REQUIRE(window->children.at(0)->type == T::MERGE_SORT);
+    auto* sample = find(*window, T::SORT_SAMPLE);
+    REQUIRE(sample);
+    auto const& sort_sample = sample->Cast<sirius::op::sirius_physical_sort_sample>();
+    CHECK(sort_sample.split_equal_keys() == sirius::op::split_equal_keys::no);
+    CHECK(sort_sample.boundary_key_count() < sort_sample.orders.size());
+    CHECK_THAT(refused(sql),
+               Catch::Matchers::ContainsSubstring("distributed execution does not support WINDOW"));
+  }
 }
 
 TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and the next query plans",

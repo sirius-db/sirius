@@ -20,6 +20,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
+#include "pipeline/data_size_estimator.hpp"
 #include "sirius_config.hpp"
 
 #include <cudf/column/column.hpp>
@@ -213,10 +214,17 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //!
   //! When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
   //! preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
+  //! Boundaries that share one sampled key can share its row: see get_boundary_rows().
   const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
     return _equal_key_fractions;
+  }
+  //! For each of the P-1 boundaries, the row of get_partition_boundaries() that is its key. Empty
+  //! when that table holds one row for each boundary in order.
+  [[nodiscard]] std::vector<cudf::size_type> const& get_boundary_rows() const noexcept
+  {
+    return _boundary_rows;
   }
 
   //! Get the computed number of partitions
@@ -343,13 +351,14 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     bool upstream_finished = false;
     bool complete_input    = false;
     //! Projected bytes of the whole input, while upstream is still running.
-    std::optional<std::size_t> projected_bytes;
+    std::optional<pipeline::data_size_estimate> projection;
   };
   //! Whether the boundary task may start on @p input: the input has ended, or a batch waits and
   //! key rows of sort_sample_bytes() of input were added. At 0 it waits for the end of the input.
   [[nodiscard]] bool boundary_input_ready(port const& input) const;
 
   struct range_sizing {
+    std::size_t estimated_total_rows  = 0;
     std::size_t num_parts             = 1;
     std::size_t target_range_bytes    = 0;
     std::size_t estimated_total_bytes = 0;
@@ -405,6 +414,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Partition boundary rows (P-1 rows containing sort key column values)
   std::unique_ptr<cudf::table> _partition_boundaries;
   std::vector<double> _equal_key_fractions;
+  //! See get_boundary_rows().
+  std::vector<cudf::size_type> _boundary_rows;
   op::split_equal_keys _split_equal_keys;
 
   //! Number of partitions computed from the sample

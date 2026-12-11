@@ -87,6 +87,20 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   auto& boundaries      = _sample_op->get_partition_boundaries();
   auto boundaries_view  = boundaries.view();
   auto const& fractions = _sample_op->get_equal_key_fractions();
+  // Several boundaries can share one row of the boundary table: see get_boundary_rows().
+  auto const& boundary_rows = _sample_op->get_boundary_rows();
+  auto const per_boundary   = [&boundary_rows](std::vector<int32_t> found) {
+    if (boundary_rows.empty()) { return found; }
+    std::vector<int32_t> all(boundary_rows.size());
+    for (std::size_t i = 0; i < all.size(); ++i) {
+      auto const row = boundary_rows[i];
+      if (row < 0 || static_cast<std::size_t>(row) >= found.size()) {
+        throw internal_exception("Sort partition boundary names a row its boundary keys lack");
+      }
+      all[i] = found[static_cast<std::size_t>(row)];
+    }
+    return all;
+  };
   if (!fractions.empty() &&
       boundaries.num_columns() < static_cast<cudf::size_type>(orders.size())) {
     throw internal_exception("Sort partition cannot split equal keys with incomplete boundaries");
@@ -157,15 +171,18 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
                                                  stream,
                                                  space->get_default_allocator());
 
-    // Copy split positions to host (only P-1 values)
-    size_t num_splits = static_cast<size_t>(split_positions_col->size());
-    std::vector<int32_t> splits_host(num_splits);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(splits_host.data(),
+    // Copy the positions to host: one for each boundary key, then one for each of the P-1
+    // boundaries.
+    size_t const num_keys = static_cast<size_t>(split_positions_col->size());
+    std::vector<int32_t> found(num_keys);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(found.data(),
                                   split_positions_col->view().data<int32_t>(),
-                                  num_splits * sizeof(int32_t),
+                                  num_keys * sizeof(int32_t),
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    auto splits_host        = per_boundary(std::move(found));
+    size_t const num_splits = splits_host.size();
 
     if (!fractions.empty() && fractions.size() != num_splits) {
       throw internal_exception("Sort partition fraction count does not match boundaries");
@@ -177,13 +194,14 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
                                                    null_precedence,
                                                    stream,
                                                    space->get_default_allocator());
-      std::vector<int32_t> upper_host(num_splits);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(upper_host.data(),
+      std::vector<int32_t> upper_found(num_keys);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(upper_found.data(),
                                     upper_positions_col->view().data<int32_t>(),
-                                    num_splits * sizeof(int32_t),
+                                    num_keys * sizeof(int32_t),
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+      auto const upper_host = per_boundary(std::move(upper_found));
       cut_within_equal_keys(
         splits_host, upper_host, fractions, batch_cut_offset(batch.get_batch_id()));
     }

@@ -117,7 +117,7 @@ class transport {
     std::function<void(
       stream_id, worker_t from, std::uint64_t batch, std::shared_ptr<cucascade::data_batch>)>
       on_batch;
-    std::function<void(stream_id, worker_t from)> on_end;
+    std::function<void(stream_id, worker_t from, input_estimate)> on_end;
     std::function<void(std::exception_ptr)> on_error;
     /// Worker @p from's run of query @p query failed with @p what.
     std::function<void(distributed_query_id query, worker_t from, std::string what)> on_abort;
@@ -207,7 +207,8 @@ class transport {
   /// send(): a second close, or a send after it, fails the transport on the peer. The stream's
   /// count of batches sent to @p to goes with it.
   /// @throws the transport's error once it has failed.
-  void close(stream_id stream, worker_t to);
+  /// @param input Size represented by a collective contribution. Ordinary streams leave it empty.
+  void close(stream_id stream, worker_t to, input_estimate input = {});
 
   /// Tells every peer that this worker's run of @p query failed with @p what. Does nothing once the
   /// transport has failed: its peers have heard of that.

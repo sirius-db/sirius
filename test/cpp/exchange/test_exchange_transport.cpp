@@ -205,7 +205,7 @@ TEST_CASE("a sender's own batch numbers reach the receiver, and its end still co
           }
           g->changed.notify_all();
         },
-        [g](stream_id, worker_t from) {
+        [g](stream_id, worker_t from, sirius::exchange::input_estimate) {
           std::lock_guard lock{g->mutex};
           g->ended.insert(from);
           g->changed.notify_all();
@@ -759,6 +759,7 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
                                  credit_message{{1, 2, 3}},
                                  credit_message{},
                                  end_message{7, 12},
+                                 end_message{7, 12, {{9, 1ULL << 34}, {13, 17}}},
                                  error_message{"out of memory"},
                                  abort_message{3, "worker 1: out of memory"}};
   for (auto const& m : all) {
@@ -785,6 +786,9 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
   auto credit = encode(credit_message{{1, 2, 3}});
   credit.pop_back();
   CHECK_THROWS_AS(decode(credit), sirius::invalid_input_exception);
+  auto sized_end = encode(end_message{7, 12, {{15, 3}, {}}});
+  sized_end.resize(encode(end_message{7, 12}).size());
+  CHECK_THROWS_AS(decode(sized_end), sirius::invalid_input_exception);
   auto ended = encode(end_message{7, 12});
   ended.push_back('\0');
   CHECK_THROWS_AS(decode(ended), sirius::invalid_input_exception);
