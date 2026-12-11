@@ -221,9 +221,15 @@ query failures are returned by `sirius_execution_wait()`, which consumes the exe
 returns row and batch counts on success. The execution retains the engine after its context
 handle is destroyed.
 
-The reader output is NULL in this version. The query runs and releases each output batch
-after counting it. To abandon an execution, call `sirius_execution_destroy()` to request
-cancellation and wait for retirement.
+Start returns one reader for the materialized host result across the admitted GPUs. Use
+`sirius_batch_reader_get_schema()` to export the schema and `sirius_batch_reader_next()` to
+read one batch after retirement. A successful read with a NULL release callback marks the
+end of output. Release each exported Arrow schema and batch through its release callback.
+They can outlive both handles.
+
+`sirius_batch_reader_destroy()` frees unread batches and stops output conversion while the
+query continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
+The host result is buffered in memory until read or released.
 
 ## Ownership and errors
 

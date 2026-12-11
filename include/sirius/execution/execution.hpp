@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sirius {
@@ -52,9 +55,80 @@ class Execution {
   friend class PreparedPlan;
 };
 
-/// Reserved for output delivery. The current start API returns an empty output list.
-class OutputReader {
-  OutputReader() = delete;
+/// An owned host Arrow batch. Its buffers can outlive the reader and execution handles.
+class RecordBatch {
+ public:
+  RecordBatch(RecordBatch&& other) noexcept : array_(other.release()) {}
+  RecordBatch& operator=(RecordBatch&& other) noexcept
+  {
+    if (this != &other) {
+      if (array_.release) array_.release(&array_);
+      array_ = other.release();
+    }
+    return *this;
+  }
+  ~RecordBatch()
+  {
+    if (array_.release) array_.release(&array_);
+  }
+
+  /// Borrow the Arrow array until this object is moved, released or destroyed.
+  [[nodiscard]] const ArrowArray& array() const noexcept { return array_; }
+
+  /// Transfer ownership to an Arrow consumer. The consumer must release the returned array.
+  [[nodiscard]] ArrowArray release() noexcept { return std::exchange(array_, ArrowArray{}); }
+
+ private:
+  explicit RecordBatch(ArrowArray array) noexcept : array_(array) {}
+  ArrowArray array_;
+  friend class BatchReader;
+};
+
+/// One materialized host result. Move-only. Use from one thread at a time.
+class BatchReader {
+ public:
+  BatchReader(BatchReader&&) noexcept            = default;
+  BatchReader& operator=(BatchReader&&) noexcept = default;
+
+  /// Drop unread batches and stop output materialization. The execution continues.
+  ~BatchReader() = default;
+
+  /// Export an owned Arrow schema. Release it through out.release.
+  [[nodiscard]] std::expected<void, Error> get_schema(ArrowSchema& out) const noexcept
+  {
+    sirius_error* error = nullptr;
+    const auto status   = sirius_batch_reader_get_schema(handle_.get(), &out, &error);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
+    return {};
+  }
+
+  /// Wait for retirement and return the next batch, or an empty optional at end of output.
+  [[nodiscard]] std::expected<std::optional<RecordBatch>, Error> next() noexcept
+  {
+    ArrowArray array{};
+    sirius_error* error = nullptr;
+    const auto status   = sirius_batch_reader_next(handle_.get(), &array, &error);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
+    if (!array.release) return std::nullopt;
+    return RecordBatch(array);
+  }
+
+ private:
+  explicit BatchReader(sirius_batch_reader* handle) noexcept : handle_(handle) {}
+
+  struct Release {
+    void operator()(sirius_batch_reader* handle) const noexcept
+    {
+      sirius_batch_reader_destroy(handle);
+    }
+  };
+  std::unique_ptr<sirius_batch_reader, Release> handle_;
+  friend class PreparedPlan;
+};
+
+struct OutputReader {
+  std::string_view name;
+  BatchReader reader;
 };
 
 struct StartedExecution {

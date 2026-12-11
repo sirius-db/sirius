@@ -113,8 +113,8 @@ class PreparedPlan {
   }
 
   /// Consume the prepared plan, lower it synchronously and dispatch execution.
-  /// Query failures are returned by Execution::wait(). The outputs list is empty in this
-  /// version, and the execution discards its batches.
+  /// Return one materialized host result across the GPUs admitted to this local execution.
+  /// Query failures are returned by BatchReader::next() and Execution::wait().
   [[nodiscard]] std::expected<StartedExecution, Error> start() && noexcept
   {
     auto* prepared              = handle_.release();
@@ -124,7 +124,14 @@ class PreparedPlan {
     const auto status = sirius_prepared_plan_start(&prepared, &execution, &reader, &error);
     handle_.reset(prepared);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
-    return StartedExecution{Execution(execution), {}};
+    StartedExecution started{Execution(execution), {}};
+    OutputReader output{"result", BatchReader(reader)};
+    try {
+      started.outputs.push_back(std::move(output));
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    }
+    return started;
   }
 
  private:
