@@ -17,6 +17,7 @@
 #include "op/dynamic_filter/detail/union_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -27,9 +28,53 @@ namespace sirius::op::detail {
 std::vector<std::uint8_t> union_plan::island::sources_for(std::uint8_t member) const
 {
   std::vector<std::uint8_t> sources;
-  sources.reserve(contributors.size());
-  for (auto const contributor : contributors) {
-    if (contributor != member) { sources.push_back(contributor); }
+  if (contributors.empty()) { return sources; }
+
+  // Order contributors by their position in `members` so the dense case (`contributors.size() ==
+  // members.size()`) matches the cyclic `members` ring verbatim.
+  std::array<std::uint8_t, std::numeric_limits<std::uint8_t>::max()> ring{};
+  std::size_t ring_size              = 0;
+  std::size_t member_contrib_rank    = 0;
+  std::size_t member_noncontrib_rank = 0;
+  std::size_t noncontrib_count       = 0;
+  bool found_member                  = false;
+  bool member_contributes            = false;
+  for (auto const candidate : members) {
+    bool const is_contrib = std::ranges::find(contributors, candidate) != contributors.end();
+    if (candidate == member) {
+      found_member       = true;
+      member_contributes = is_contrib;
+      if (is_contrib) {
+        member_contrib_rank = ring_size;
+      } else {
+        member_noncontrib_rank = noncontrib_count;
+      }
+    }
+    if (is_contrib) {
+      if (ring_size < ring.size()) { ring[ring_size++] = candidate; }
+    } else {
+      ++noncontrib_count;
+    }
+  }
+
+  if (!found_member || ring_size != contributors.size()) {
+    sources.reserve(contributors.size());
+    for (auto const contributor : contributors) {
+      if (contributor != member) { sources.push_back(contributor); }
+    }
+    return sources;
+  }
+
+  if (member_contributes) {
+    sources.reserve(ring_size - 1);
+    for (std::size_t step = 1; step < ring_size; ++step) {
+      sources.push_back(ring[(member_contrib_rank + step) % ring_size]);
+    }
+  } else {
+    sources.reserve(ring_size);
+    for (std::size_t step = 0; step < ring_size; ++step) {
+      sources.push_back(ring[(member_noncontrib_rank + step) % ring_size]);
+    }
   }
   return sources;
 }
@@ -105,6 +150,19 @@ bool union_plan::crosses_host() const noexcept { return islands.size() >= 2 && i
 bool union_plan::moves_nothing() const noexcept
 {
   return inputs() == 0 || (islands.size() == 1 && islands.front().members.size() == 1);
+}
+
+std::optional<std::uint8_t> union_plan::sole_contributor() const noexcept
+{
+  std::optional<std::uint8_t> sole;
+  for (auto const& entry : islands) {
+    if (entry.contributors.size() > 1) { return std::nullopt; }
+    if (entry.contributors.size() == 1) {
+      if (sole) { return std::nullopt; }
+      sole = entry.contributors.front();
+    }
+  }
+  return sole;
 }
 
 }  // namespace sirius::op::detail

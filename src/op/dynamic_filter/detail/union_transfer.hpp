@@ -24,17 +24,18 @@
  * members to `members[s % M]`:
  *
  * 1. Reduce-scatter: inside an island, each contributing member other than the chunk's owner copies
- *    chunk `s` device to device into the owner's scratch, and the owner ORs those slots into its
- *    chunk on the GPU. When the whole call stays within one island and a single member contributes,
- *    the other chunk owners copy directly from that contributor into their destination chunk
- *    without scratch or an OR kernel.
+ *    chunk `s` device to device into the owner's scratch in rotated ring order, and the owner ORs
+ *    those slots into its chunk on the GPU. When a single member of an island contributes, the
+ *    other chunk owners copy directly from that contributor into their destination chunk without
+ *    scratch or an OR kernel.
  * 2. Cross: between islands, each contributing island's chunk owner copies chunk `s` into its
  *    pinned host slot. When several islands contribute, each island's chunk owner copies the remote
  *    contributing slots from pinned host memory into its device scratch and ORs them into its chunk
  *    on the GPU; when a single island contributes, the other islands' chunk owners copy that slot
  *    directly into their chunk.
- * 3. All-gather: inside an island, every member other than the chunk's owner copies the finished
- *    chunk device to device from the owner.
+ * 3. All-gather: inside an island, every member other than the chunk's owner (and other than a sole
+ *    global contributor, which already holds the union) copies the finished chunk device to device
+ *    from the owner in rotated ring order.
  *
  * Staging the three phases sequentially avoids contending peer-to-peer transfers with host DMA on
  * the same root complexes and lets Stages 1 and 2 share one double-buffered scratch allocation per
@@ -104,7 +105,7 @@ struct union_report {
   std::uint8_t islands          = 0;  ///< Islands after any split
   std::uint8_t host_inputs      = 0;  ///< Islands that copied to the host; 0 without a cross stage
   std::uint8_t window_chunks    = 0;  ///< Chunks in flight per host slot; 0 without a cross stage
-  bool degraded                 = false;  ///< Device scratch was refused or the window was halved
+  bool degraded                 = false;  ///< Device scratch was refused or the window stepped down
   std::size_t host_window_bytes = 0;      ///< Pinned bytes held
   double host_or_ms             = 0;      ///< Time the calling thread spent in fallback host ORs
   double host_wait_ms           = 0;  ///< Time it waited for the transfers fallback host ORs read
@@ -118,9 +119,11 @@ struct union_report {
  * Workspace is acquired before anything is submitted, and what is refused is replaced rather than
  * failing the call. When any member's device scratch is refused, its multi-member island is split
  * into single-member islands and the cross stage combines contributing chunks on the calling thread
- * into one extra pinned output slot instead of using device scratch. A pinned window refused at two
- * chunks in flight is retried at one. Each replacement is logged and reported as `degraded`. When
- * nothing was contributed, or there is one member, nothing is copied.
+ * into one extra pinned output slot instead of using device scratch. A pinned window sized for
+ * full-duplex overlap (two chunks in flight per member of the largest island, capped at the chunk
+ * count and at 16) steps down by one chunk at a time if refused, down to one. Each replacement is
+ * logged and reported as `degraded`. When nothing was contributed, or there is one member, nothing
+ * is copied.
  *
  * On return, and on every exception but `unjoined_gpu_work`, nothing the call submitted is pending
  * and its workspace is released.

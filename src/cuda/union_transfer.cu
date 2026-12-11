@@ -14,6 +14,11 @@
  * limitations under the License.
  */
 
+/**
+ * @file union_transfer.cu
+ * @brief Implements @c sirius::op::detail::unite for multi-GPU array bitwise-OR exchange.
+ */
+
 #include "cuda/device_copy_batch.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
@@ -36,10 +41,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -54,16 +63,28 @@ namespace {
 
 using stream_lease = sirius::memory::runtime_stream_pool::lease;
 
-// ORs the scratch slot of every source into the chunk owner's destination chunk. Slot i of the
-// scratch holds source i's copy of the chunk.
-__global__ void or_chunk_slots(uint4* destination,
-                               uint4 const* scratch,
+/**
+ * @brief ORs every source scratch slot into the chunk owner's destination chunk
+ *
+ * Slot `i` of @p scratch holds source `i`'s copy of the chunk, starting at `i * slot_stride`
+ * @c uint4 elements from @p scratch.
+ *
+ * @param[in,out] destination  The chunk owner's destination chunk
+ * @param[in]     scratch      First source slot; slot `i` starts at `i * slot_stride` @c uint4
+ *                             elements
+ * @param[in]     slot_stride  Stride between consecutive source slots, in @c uint4 elements
+ * @param[in]     source_count Number of filled source slots
+ * @param[in]     word_count   Number of @c uint4 words to OR
+ */
+__global__ void or_chunk_slots(uint4* __restrict__ destination,
+                               uint4 const* __restrict__ scratch,
                                std::size_t slot_stride,
                                int source_count,
-                               std::size_t count)
+                               std::size_t word_count)
 {
   auto const stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  for (auto index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; index < count;
+  for (auto index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < word_count;
        index += stride) {
     uint4 value = destination[index];
     for (int source = 0; source < source_count; ++source) {
@@ -78,14 +99,16 @@ __global__ void or_chunk_slots(uint4* destination,
 }
 
 /**
- * @brief Launches `or_chunk_slots` over one chunk of @p bytes, a whole number of 16-byte words.
+ * @brief Launches @c or_chunk_slots over one chunk of 16-byte words
  *
- * @param chunk The chunk owner's destination chunk, which receives the union
- * @param scratch The first source slot; slot i starts at `i * slot_bytes`
- * @param slot_bytes Distance between source slots
- * @param sources Number of filled source slots
- * @param bytes Bytes of the chunk
- * @param stream The chunk owner's stream
+ * @pre @p bytes and @p slot_bytes are multiples of `sizeof(uint4)`.
+ *
+ * @param[in,out] chunk      The chunk owner's destination chunk, which receives the union
+ * @param[in]     scratch    First source slot; slot `i` starts at `i * slot_bytes` bytes
+ * @param[in]     slot_bytes Stride between consecutive source slots, in bytes
+ * @param[in]     sources    Number of filled source slots
+ * @param[in]     bytes      Size of @p chunk in bytes
+ * @param[in]     stream     CUDA stream of the chunk owner
  */
 void enqueue_or_chunk(std::byte* chunk,
                       std::byte const* scratch,
@@ -104,9 +127,18 @@ void enqueue_or_chunk(std::byte* chunk,
                                                  slot_bytes / sizeof(uint4),
                                                  static_cast<int>(sources),
                                                  words);
-  check_cuda(cudaGetLastError(), "or_chunk_slots", true);
+  check_cuda(cudaGetLastError(), "or_chunk_slots", /*kernel_launch=*/true);
 }
 
+/**
+ * @brief Multiplies two sizes with overflow checking
+ *
+ * @throw accumulation_invariant_error if `left * right` overflows @c std::size_t
+ *
+ * @param[in] left  First factor
+ * @param[in] right Second factor
+ * @return Product of @p left and @p right
+ */
 [[nodiscard]] std::size_t checked_multiply(std::size_t left, std::size_t right)
 {
   if (right != 0 && left > std::numeric_limits<std::size_t>::max() / right) {
@@ -116,8 +148,15 @@ void enqueue_or_chunk(std::byte* chunk,
 }
 
 /**
- * @brief Combines @p inputs equal-sized host byte spans into @p output using 16 KiB L1-resident
- * tiles so every pass stays in L1 cache and writes @p output once.
+ * @brief Combines equal-sized host byte spans into @p output via bitwise OR
+ *
+ * Processes data in 16 KiB L1-resident tiles so every input pass stays in L1 cache and writes
+ * @p output once.
+ *
+ * @pre `!inputs.empty()` and every span in @p inputs has size `output.size()`.
+ *
+ * @param[in]  inputs Equal-sized host input byte spans to combine
+ * @param[out] output Destination host byte span receiving the bitwise OR
  */
 void or_host_spans(std::span<std::span<std::byte const> const> inputs,
                    std::span<std::byte> output) noexcept
@@ -153,55 +192,160 @@ void or_host_spans(std::span<std::span<std::byte const> const> inputs,
   }
 }
 
-/// Direction of a batched copy between device memory and pinned host blocks.
-enum class copy_direction : std::uint8_t { device_to_host, host_to_device };
-
-/// Whether Stage 2 downloads wait on device events from previous remote uploads before reusing a
-/// window slot, or rely on host-side synchronization in the degraded host-OR loop.
-enum class window_reuse_wait : std::uint8_t { none, remote_uploads };
-
-/// One chunk of one array.
-struct chunk {
-  std::size_t array;
-  std::size_t offset;
-  std::size_t bytes;
+/**
+ * @brief Direction of a batched copy between device memory and pinned host blocks
+ */
+enum class copy_direction : std::uint8_t {
+  DEVICE_TO_HOST,  ///< Copy from device memory into pinned host blocks
+  HOST_TO_DEVICE   ///< Copy from pinned host blocks into device memory
 };
 
 /**
- * @brief One member's workspace inside an island: its scratch, streams, and events on its own GPU.
+ * @brief Synchronization policy before a Stage 2 download reuses a host window slot
+ */
+enum class window_reuse_wait : std::uint8_t {
+  NONE,           ///< Rely on calling-thread synchronization in the degraded host-OR loop
+  REMOTE_UPLOADS  ///< Wait on device events from previous remote uploads before reusing the slot
+};
+
+/**
+ * @brief One contiguous chunk of one input array
+ */
+struct chunk {
+  std::size_t array;   ///< Index into @c union_request::shapes and each member's array span
+  std::size_t offset;  ///< Byte offset of this chunk within @c array
+  std::size_t bytes;   ///< Size of this chunk in bytes
+};
+
+/**
+ * @brief Raw and reservation-tracked scratch byte counts for one member
+ */
+struct scratch_size {
+  std::size_t raw_bytes;  ///< Unaligned scratch allocation size in bytes
+  std::size_t charge;     ///< Reservation-tracked allocation charge in bytes
+};
+
+/**
+ * @brief Per-GPU streams and scratch allocation for one @c member_state
+ *
+ * Destroyed with @c device selected as the current CUDA device and in buffer-before-reservation
+ * order so @c scratch is freed before @c scratch_lease releases its reservation.
+ */
+struct device_workspace {
+  int device;                                 ///< CUDA device ID owning these resources
+  std::optional<stream_lease> ingress_lease;  ///< Absent for root, which uses the caller's stream
+  cudaStream_t ingress = nullptr;             ///< Carries Stage 1 peer copies into @c scratch
+  std::optional<stream_lease> download;       ///< Owner-to-host transfer stream
+  std::optional<stream_lease> upload;         ///< Host-to-owner transfer stream
+  std::optional<scoped_replica_reservation> scratch_lease;  ///< Absent for root
+  std::unique_ptr<rmm::device_buffer> scratch;  ///< Shared by Stage 1 and Stage 2 GPU-OR
+
+  explicit device_workspace(int gpu) noexcept : device{gpu} {}
+
+  device_workspace(device_workspace const&)            = delete;
+  device_workspace& operator=(device_workspace const&) = delete;
+
+  device_workspace(device_workspace&& other) noexcept
+    : device{other.device},
+      ingress_lease{std::move(other.ingress_lease)},
+      ingress{std::exchange(other.ingress, nullptr)},
+      download{std::move(other.download)},
+      upload{std::move(other.upload)},
+      scratch_lease{std::move(other.scratch_lease)},
+      scratch{std::move(other.scratch)}
+  {
+    // Disengage moved-from optionals so ~device_workspace() skips switching CUDA devices.
+    other.scratch_lease.reset();
+    other.upload.reset();
+    other.download.reset();
+    other.ingress_lease.reset();
+  }
+
+  device_workspace& operator=(device_workspace&&) noexcept = delete;
+
+  ~device_workspace() noexcept
+  {
+    if (!scratch && !scratch_lease && !upload && !download && !ingress_lease) { return; }
+    scoped_device_noexcept guard{device};
+    scratch.reset();
+    // The reservation is detached only after the scratch it accounts for is freed.
+    scratch_lease.reset();
+    upload.reset();
+    download.reset();
+    ingress_lease.reset();
+  }
+
+  /**
+   * @brief Frees @c scratch and detaches @c scratch_lease with @c device current
+   */
+  void release_scratch() noexcept
+  {
+    if (!scratch && !scratch_lease) { return; }
+    scoped_device_noexcept guard{device};
+    scratch.reset();
+    scratch_lease.reset();
+  }
+
+  /**
+   * @brief Returns the raw CUDA stream handle for @c download
+   *
+   * @pre `download.has_value()`
+   *
+   * @return Raw @c cudaStream_t handle of @c download
+   */
+  [[nodiscard]] cudaStream_t download_stream() const noexcept
+  {
+    assert(download.has_value());
+    return download->get().get();
+  }
+
+  /**
+   * @brief Returns the raw CUDA stream handle for @c upload
+   *
+   * @pre `upload.has_value()`
+   *
+   * @return Raw @c cudaStream_t handle of @c upload
+   */
+  [[nodiscard]] cudaStream_t upload_stream() const noexcept
+  {
+    assert(upload.has_value());
+    return upload->get().get();
+  }
+};
+
+/**
+ * @brief One member's workspace inside an @c island_state
+ *
+ * Holds the member's @c device_workspace, transfer roles, synchronization events, and monotonic
+ * turn counters on its own GPU.
  */
 struct member_state {
-  int device;
-  std::uint8_t member;
-  std::size_t owned_chunks;
-  std::vector<std::uint8_t> sources;          // Stage 1 contributing peers ORed through scratch
-  std::optional<std::uint8_t> direct_source;  // Single-contributor K=1 direct peer source
-  std::size_t remote_slots = 0;               // Stage 2 remote contributing islands ORed on GPU
-  std::size_t charge       = 0;               // Tracked device scratch bytes held
+  int device;                                 ///< CUDA device ID for this member
+  std::uint8_t member;                        ///< Member index in @c union_request::members
+  std::size_t owned_chunks;                   ///< Number of chunks owned by this member
+  std::vector<std::uint8_t> sources;          ///< Stage 1 contributing peers ORed through scratch
+  std::optional<std::uint8_t> direct_source;  ///< Stage 1 direct peer when this island has 1 input
+  std::size_t remote_slots = 0;               ///< Stage 2 remote contributing islands ORed on GPU
+  std::size_t charge       = 0;               ///< Tracked device scratch bytes held
 
-  std::optional<stream_lease> ingress_lease;  // Absent for root, which uses the caller's stream
-  cudaStream_t ingress = nullptr;             // Carries Stage 1 peer copies into scratch
-  std::optional<stream_lease> download;       // Owner to host
-  std::optional<stream_lease> upload;         // Host to owner
-  std::optional<scoped_replica_reservation> scratch_lease;  // Absent for root
-  std::unique_ptr<rmm::device_buffer> scratch;              // Shared by Stage 1 and Stage 2 GPU-OR
+  device_workspace ws;  ///< Per-GPU streams and scratch allocation
 
-  std::optional<device_event> ready;               // Caller's writes on this member are complete
-  std::optional<device_event> root_scratch_ready;  // Root's Stage-2-only scratch allocation landed
-  std::vector<device_event> s1_ingress_done;       // Per scratch buffer: Stage 1 peer copies landed
-  std::vector<device_event> s1_merged;             // Per scratch buffer: Stage 1 OR read the buffer
-  std::optional<device_event> stage1_done;  // Stage 1 (and caller writes) finished on this owner
-  std::vector<device_event> down_done;      // Per owner ring slot: chunk landed on the host
-  std::vector<device_event> up_done;        // Per owner ring slot: host slot(s) landed on GPU
-  std::vector<device_event> s2_merged;      // Per scratch buffer: Stage 2 OR read the buffer
-  std::optional<device_event> download_settled;  // Stage 2 downloads finished on `download`
-  std::optional<device_event> upload_settled;    // Direct Stage 2 uploads finished on `upload`
-  std::optional<device_event> settled;           // Owner's chunks hold the final union for Stage 3
+  std::optional<device_event> ready;               ///< Caller's writes on this member are complete
+  std::optional<device_event> root_scratch_ready;  ///< Root Stage-2-only scratch allocation landed
+  std::vector<device_event> s1_ingress_done;  ///< Per scratch buffer: Stage 1 peer copies landed
+  std::vector<device_event> s1_merged;        ///< Per scratch buffer: Stage 1 OR read the buffer
+  std::optional<device_event> stage1_done;    ///< Stage 1 (and caller writes) finished on owner
+  std::vector<device_event> down_done;        ///< Per owner ring slot: chunk landed on host
+  std::vector<device_event> up_done;          ///< Per owner ring slot: host slot(s) landed on GPU
+  std::vector<device_event> s2_merged;        ///< Per scratch buffer: Stage 2 OR read the buffer
+  std::optional<device_event> download_settled;  ///< Stage 2 downloads finished on @c download
+  std::optional<device_event> upload_settled;    ///< Direct Stage 2 uploads finished on @c upload
+  std::optional<device_event> settled;           ///< Owner's chunks hold final union for Stage 3
 
-  std::size_t s1_count   = 0;
-  std::size_t s2_count   = 0;
-  std::size_t down_count = 0;
-  std::size_t up_count   = 0;
+  std::size_t s1_count   = 0;  ///< Monotonic Stage 1 turn counter for double-buffered scratch slots
+  std::size_t s2_count   = 0;  ///< Monotonic Stage 2 turn counter for double-buffered scratch slots
+  std::size_t down_count = 0;  ///< Monotonic download turn counter indexing @c down_done
+  std::size_t up_count   = 0;  ///< Monotonic upload turn counter indexing @c up_done
 
   member_state(int member_device,
                std::uint8_t member_index,
@@ -214,74 +358,27 @@ struct member_state {
       owned_chunks{owned},
       sources{std::move(stage1_sources)},
       direct_source{single_source},
-      remote_slots{stage2_remote_slots}
+      remote_slots{stage2_remote_slots},
+      ws{member_device}
   {
   }
 
-  member_state(member_state const&)            = delete;
-  member_state& operator=(member_state const&) = delete;
-
-  member_state(member_state&& other) noexcept
-    : device{other.device},
-      member{other.member},
-      owned_chunks{other.owned_chunks},
-      sources{std::move(other.sources)},
-      direct_source{other.direct_source},
-      remote_slots{other.remote_slots},
-      charge{std::exchange(other.charge, 0)},
-      ingress_lease{std::move(other.ingress_lease)},
-      ingress{std::exchange(other.ingress, nullptr)},
-      download{std::move(other.download)},
-      upload{std::move(other.upload)},
-      scratch_lease{std::move(other.scratch_lease)},
-      scratch{std::move(other.scratch)},
-      ready{std::move(other.ready)},
-      root_scratch_ready{std::move(other.root_scratch_ready)},
-      s1_ingress_done{std::move(other.s1_ingress_done)},
-      s1_merged{std::move(other.s1_merged)},
-      stage1_done{std::move(other.stage1_done)},
-      down_done{std::move(other.down_done)},
-      up_done{std::move(other.up_done)},
-      s2_merged{std::move(other.s2_merged)},
-      download_settled{std::move(other.download_settled)},
-      upload_settled{std::move(other.upload_settled)},
-      settled{std::move(other.settled)},
-      s1_count{other.s1_count},
-      s2_count{other.s2_count},
-      down_count{other.down_count},
-      up_count{other.up_count}
-  {
-    // Disengage moved-from optionals so ~member_state() skips switching CUDA devices.
-    other.scratch_lease.reset();
-    other.upload.reset();
-    other.download.reset();
-    other.ingress_lease.reset();
-  }
-
+  member_state(member_state const&)                = delete;
+  member_state& operator=(member_state const&)     = delete;
+  member_state(member_state&&) noexcept            = default;
   member_state& operator=(member_state&&) noexcept = delete;
-
-  ~member_state() noexcept
-  {
-    if (!scratch && !scratch_lease && !upload && !download && !ingress_lease) { return; }
-    scoped_device_noexcept guard{device};
-    scratch.reset();
-    // The reservation is detached only after the scratch it accounts for is freed.
-    scratch_lease.reset();
-    upload.reset();
-    download.reset();
-    ingress_lease.reset();
-  }
+  ~member_state() noexcept                         = default;
 };
 
 /**
- * @brief One island's members and cross-island transfer role.
+ * @brief One island's members and cross-island transfer role
  */
 struct island_state {
-  std::vector<member_state> members;
-  bool contributes        = false;
-  bool input              = false;  // Copies its chunks to the host
-  bool uploads            = false;  // Receives chunks from the host
-  std::size_t input_index = 0;      // Position among contributing islands
+  std::vector<member_state> members;  ///< Members in @c union_plan::island order
+  bool contributes        = false;    ///< Whether any member of this island contributed data
+  bool input              = false;  ///< Whether this island copies its chunks to pinned host memory
+  bool uploads            = false;  ///< Whether this island receives chunks from pinned host memory
+  std::size_t input_index = 0;      ///< Position among islands with @c input set
 
   island_state()                                   = default;
   island_state(island_state const&)                = delete;
@@ -289,73 +386,99 @@ struct island_state {
   island_state(island_state&&) noexcept            = default;
   island_state& operator=(island_state&&) noexcept = delete;
 
+  /**
+   * @brief Reports whether this island requires Stage 3 intra-island all-gather
+   *
+   * @param[in] crosses_host Whether Stage 2 exchanges chunks across islands through host memory
+   * @return True if this island has at least two members and receives or contributes data
+   */
   [[nodiscard]] bool needs_allgather(bool crosses_host) const noexcept
-  {
-    return members.size() >= 2 && (crosses_host || contributes);
-  }
+  { return members.size() >= 2 && (crosses_host || contributes); }
 
+  /**
+   * @brief Returns the member that owns global chunk @p sequence
+   *
+   * @pre `!members.empty()`
+   *
+   * @param[in] sequence Global chunk sequence index
+   * @return Mutable reference to the owning @c member_state
+   */
   [[nodiscard]] member_state& owner_of(std::size_t sequence) noexcept
-  {
-    return members[sequence % members.size()];
-  }
+  { return members[sequence % members.size()]; }
 
+  /**
+   * @brief Returns the member that owns global chunk @p sequence
+   *
+   * @pre `!members.empty()`
+   *
+   * @param[in] sequence Global chunk sequence index
+   * @return Const reference to the owning @c member_state
+   */
   [[nodiscard]] member_state const& owner_of(std::size_t sequence) const noexcept
-  {
-    return members[sequence % members.size()];
-  }
-};
-
-/// One non-root stream that `wait()` joins back into the caller's stream via a completion event.
-struct completion_target {
-  ::cuda::stream_ref stream;
-  int device;
-  std::optional<device_event> completed;
+  { return members[sequence % members.size()]; }
 };
 
 /**
- * @brief One `unite` call: its plan, its workspace, and the three-stage submission sequence.
+ * @brief A CUDA stream paired with its owning GPU
+ *
+ * Pairing each stream with @c device allows @c join_on_failure_on_devices to select the owning GPU
+ * before synchronizing device-relative streams.
+ */
+struct device_stream {
+  ::cuda::stream_ref stream;  ///< Stream to which work may have been submitted
+  int device;                 ///< CUDA device ID owning @c stream
+};
+
+/**
+ * @brief One non-root stream joined into @c union_request::root_stream by @c union_run::wait
+ */
+struct completion_target {
+  ::cuda::stream_ref stream;              ///< Non-root stream to wait on
+  int device;                             ///< CUDA device ID owning @c stream
+  std::optional<device_event> completed;  ///< Event recorded on @c stream during @c union_run::wait
+};
+
+/**
+ * @brief Execution state and three-stage submission sequence for one @c unite call
  *
  * Ordering rules across global chunk index `s`, per-owner turn `k`, `buf = k % 2`, and
- * `win = s % window`:
- * - Stage 1 (intra-island reduce-scatter): owner `u = I[s % |I|]` refills `u.scratch[buf]` on
- *   `u.ingress` only after `u.s1_merged[buf]` from `u`'s previous turn `k - 2`, and `u`'s stream
- *   ORs `u.scratch[buf]` into `u`'s chunk after `u.s1_ingress_done[buf]`.
+ * `win = s % _window`:
+ * - Stage 1 (intra-island reduce-scatter): owner `u = I[s % |I|]` refills `u.ws.scratch[buf]` on
+ *   `u.ws.ingress` only after `u.s1_merged[buf]` from `u`'s previous turn `k - 2`, and `u`'s
+ *   stream ORs `u.ws.scratch[buf]` into `u`'s chunk after `u.s1_ingress_done[buf]`.
  * - Stage 2 (cross-island exchange): ordered after Stage 1 (and caller zero-fills/writes) via
- *   `u.stage1_done`, which also ensures `u.scratch` is idle before Stage 2 reuses it.
+ *   `u.stage1_done`, which also ensures `u.ws.scratch` is idle before Stage 2 reuses it.
  *   - Normal GPU-OR path (`!_host_combine`): contributing owner `u_q` refills host slot `(win, q)`
- *     only after `last_up[p][win]` of every uploading island `p != q` from `s - window`. Uploading
- *     owner `u_p` copies remote slots into `u_p.scratch[buf]` after `u_p.s2_merged[buf]` and each
- *     `last_down[r][win]`, then ORs them into `u_p`'s chunk on `u_p`'s stream after
- * `last_up[p][win]` and (when `I_p` contributes) `last_down[p][win]`.
- *   - Degraded host-OR path (`_host_combine`): the calling thread synchronizes `last_down[q][win]`
- *     and (for `s >= window`) `last_up[p][win]`, ORs slots `0 .. inputs - 1` into slot `inputs`,
- *     and uploads slot `inputs` into `u_p`'s chunk on `u_p.upload`.
+ *     only after `_last_up.at(p, win)` of every uploading island `p != q` from `s - _window`.
+ *     Uploading owner `u_p` copies remote slots into `u_p.ws.scratch[buf]` after
+ *     `u_p.s2_merged[buf]` and each `_last_down.at(r, win)`, then ORs them into `u_p`'s chunk on
+ *     `u_p`'s stream after `_last_up.at(p, win)` and (when `I_p` contributes)
+ *     `_last_down.at(p, win)`.
+ *   - Degraded host-OR path (`_host_combine`): the calling thread synchronizes
+ *     `_last_down.at(q, win)` and (for `s >= _window`) `_last_up.at(p, win)`, ORs slots
+ *     `0 .. _inputs - 1` into slot @c _inputs, and uploads slot @c _inputs into `u_p`'s chunk on
+ *     `u_p.ws.upload`.
  * - Stage 3 (intra-island all-gather): every non-owner `v != u` in `I` waits once on `u.settled`
  *   recorded on `u`'s stream, then peer-copies each chunk `s` owned by `u`.
  */
 class union_run {
  public:
+  /**
+   * @brief Constructs a @c union_run bound to @p request
+   *
+   * @param[in] request Borrowed union request describing members, islands, shapes, and streams
+   */
   explicit union_run(union_request const& request) : _request{request}
-  {
-    _report.device_scratch_bytes.assign(request.members.size(), 0);
-    for (std::size_t array = 0; array < request.shapes.size(); ++array) {
-      auto const& shape = request.shapes[array];
-      for (std::size_t offset = 0; offset < shape.bytes;) {
-        auto const piece_bytes = std::min(shape.chunk_bytes, shape.bytes - offset);
-        _chunks.push_back({array, offset, piece_bytes});
-        offset += piece_bytes;
-      }
-      if (shape.bytes != 0) { _slot_bytes = std::max(_slot_bytes, shape.chunk_bytes); }
-    }
-  }
+  { _report.device_scratch_bytes.assign(request.members.size(), 0); }
 
   /**
-   * @brief Plans the roles and acquires all workspace; submits nothing.
+   * @brief Plans transfer roles and acquires all workspace without submitting GPU work
    *
    * Non-root islands (and non-root members of the root's island) acquire scratch before the root so
-   * `request.root_scratch` is queried at most once even if another GPU triggers degradation.
+   * @c union_request::root_scratch is queried at most once even if another GPU triggers
+   * degradation.
    *
-   * @return false iff the smallest pinned window was refused
+   * @return False if the smallest pinned host window was refused; true otherwise
    */
   [[nodiscard]] bool prepare()
   {
@@ -363,15 +486,18 @@ class union_run {
     auto const contrib = std::make_unique<bool[]>(members);
     std::ranges::transform(_request.members, contrib.get(), &union_member::contributed);
     auto plan = union_plan::make(_request.island_ids, {contrib.get(), members}, _request.root);
-    _joined.push_back(_request.root_stream);
+    _joined.push_back({_request.root_stream, device_of(_request.root)});
     for (std::size_t member = 0; member < members; ++member) {
       join(_request.members[member].stream, device_of(member));
     }
-    if (plan.moves_nothing() || _chunks.empty()) {
+    bool const has_bytes = std::ranges::any_of(
+      _request.shapes, [](union_shape const& shape) { return shape.bytes != 0; });
+    if (plan.moves_nothing() || !has_bytes) {
       _report.islands = static_cast<std::uint8_t>(plan.islands.size());
       create_completion_events();
       return true;
     }
+    build_chunks();
 
     std::vector<island_state> non_root_islands;
     for (std::size_t index = 1; index < plan.islands.size();) {
@@ -407,8 +533,9 @@ class union_run {
       }
     }
 
-    _inputs       = plan.inputs();
-    _crosses_host = plan.crosses_host();
+    _inputs           = plan.inputs();
+    _crosses_host     = plan.crosses_host();
+    _sole_contributor = plan.sole_contributor();
     if (_crosses_host && !acquire_window(stage2_host_slots(plan))) { return false; }
     acquire_streams_and_events(plan);
     create_completion_events();
@@ -418,10 +545,17 @@ class union_run {
     return true;
   }
 
-  /// Every stream the call may have submitted work to.
-  [[nodiscard]] std::span<::cuda::stream_ref const> streams() const noexcept { return _joined; }
+  /**
+   * @brief Returns every stream to which this @c union_run may have submitted work
+   *
+   * @return Span of @c device_stream entries paired with their owning GPU IDs
+   */
+  [[nodiscard]] std::span<device_stream const> streams() const noexcept { return _joined; }
 
-  /// Submits Stage 1 (reduce-scatter), Stage 2 (cross-island exchange), and Stage 3 (all-gather).
+  /**
+   * @brief Submits Stage 1 (reduce-scatter), Stage 2 (cross-island exchange), and Stage 3
+   *        (all-gather)
+   */
   void submit()
   {
     if (_islands.empty()) { return; }
@@ -431,8 +565,12 @@ class union_run {
   }
 
   /**
-   * @brief Makes the caller's stream wait for every other stream of `streams()` and waits for it on
-   * the host: the call's only blocking wait unless degraded onto host ORs.
+   * @brief Joins all non-root streams into @c union_request::root_stream and synchronizes it
+   *
+   * Records a completion event on every stream in @c _completion_targets, makes
+   * @c union_request::root_stream wait on each event, and calls @c cudaStreamSynchronize on
+   * @c union_request::root_stream. This is the only host-blocking wait unless Stage 2 degrades onto
+   * calling-thread host ORs.
    */
   void wait() const
   {
@@ -450,17 +588,57 @@ class union_run {
                "cudaStreamSynchronize(array union)");
   }
 
+  /**
+   * @brief Moves out the completed @c union_report
+   *
+   * @return Report summarizing islands, workspace sizes, degradation, and host-OR timings
+   */
   [[nodiscard]] union_report take_report() noexcept { return std::move(_report); }
 
  private:
-  /// Registers a stream the call submits work to.
+  /**
+   * @brief Registers a non-root stream to which this @c union_run submits work
+   *
+   * @param[in] stream CUDA stream to track for completion and failure cleanup
+   * @param[in] device CUDA device ID owning @p stream
+   */
   void join(::cuda::stream_ref stream, int device)
   {
-    _joined.push_back(stream);
+    _joined.push_back({stream, device});
     _completion_targets.push_back({stream, device, std::nullopt});
   }
 
-  /// One event per registered stream after the caller's, for the final wait.
+  /**
+   * @brief Enumerates every non-empty array's chunks and computes @c _slot_bytes
+   *
+   * @throw std::bad_alloc if the total chunk count overflows @c std::size_t
+   */
+  void build_chunks()
+  {
+    std::size_t total_chunks = 0;
+    for (auto const& shape : _request.shapes) {
+      if (shape.bytes == 0) { continue; }
+      _slot_bytes      = std::max(_slot_bytes, std::min(shape.bytes, shape.chunk_bytes));
+      auto const count = ::cuda::ceil_div(shape.bytes, shape.chunk_bytes);
+      if (count > std::numeric_limits<std::size_t>::max() - total_chunks) {
+        throw std::bad_alloc{};
+      }
+      total_chunks += count;
+    }
+    _chunks.reserve(total_chunks);
+    for (std::size_t array = 0; array < _request.shapes.size(); ++array) {
+      auto const& shape = _request.shapes[array];
+      for (std::size_t offset = 0; offset < shape.bytes;) {
+        auto const piece_bytes = std::min(shape.chunk_bytes, shape.bytes - offset);
+        _chunks.push_back({array, offset, piece_bytes});
+        offset += piece_bytes;
+      }
+    }
+  }
+
+  /**
+   * @brief Allocates one @c device_event per entry in @c _completion_targets for @c wait
+   */
   void create_completion_events()
   {
     for (auto& target : _completion_targets) {
@@ -468,14 +646,25 @@ class union_run {
     }
   }
 
-  /// Whether chunk owners of @p roles upload data from the host during Stage 2.
+  /**
+   * @brief Reports whether chunk owners of @p roles upload data from pinned host memory in Stage 2
+   *
+   * @param[in] plan  Active @c union_plan
+   * @param[in] roles Island descriptor within @p plan
+   * @return True if chunk owners of @p roles receive Stage 2 uploads from host memory
+   */
   [[nodiscard]] static bool island_uploads(union_plan const& plan,
                                            union_plan::island const& roles) noexcept
-  {
-    return plan.crosses_host() && (plan.inputs() >= 2 || !roles.contributes());
-  }
+  { return plan.crosses_host() && (plan.inputs() >= 2 || !roles.contributes()); }
 
-  /// Remote contributing islands ORed on GPU during Stage 2 by chunk owners of @p roles.
+  /**
+   * @brief Computes how many remote contributing islands chunk owners of @p roles OR on GPU
+   *
+   * @param[in] plan  Active @c union_plan
+   * @param[in] roles Island descriptor within @p plan
+   * @return Number of Stage 2 remote input slots needed on GPU, or 0 when host-combining or single
+   *         input
+   */
   [[nodiscard]] std::size_t island_remote_inputs(union_plan const& plan,
                                                  union_plan::island const& roles) const noexcept
   {
@@ -485,7 +674,13 @@ class union_run {
     return count - (roles.contributes() ? 1 : 0);
   }
 
-  /// Pinned chunk slots held per chunk in flight during Stage 2.
+  /**
+   * @brief Computes the number of pinned host slots held per chunk in flight during Stage 2
+   *
+   * @param[in] plan Active @c union_plan
+   * @return Host slot count per window position (including the output slot when @c _host_combine is
+   *         active)
+   */
   [[nodiscard]] std::size_t stage2_host_slots(union_plan const& plan) const noexcept
   {
     if (!plan.crosses_host()) { return 0; }
@@ -494,9 +689,16 @@ class union_run {
     return _host_combine ? count + 1 : count;
   }
 
-  /// Raw and reservation-tracked scratch bytes for a member owning @p owned_chunks with @p slots.
-  [[nodiscard]] std::pair<std::size_t, std::size_t> scratch_budget(std::size_t owned_chunks,
-                                                                   std::size_t slots) const
+  /**
+   * @brief Computes raw and reservation-tracked scratch bytes for a member
+   *
+   * @throw accumulation_invariant_error if aligning the scratch size overflows @c std::size_t
+   *
+   * @param[in] owned_chunks Number of chunks owned by the member
+   * @param[in] slots        Maximum simultaneous scratch slots required per double buffer
+   * @return Raw allocation bytes and reservation-tracked charge in a @c scratch_size
+   */
+  [[nodiscard]] scratch_size scratch_budget(std::size_t owned_chunks, std::size_t slots) const
   {
     auto const buffers = std::min<std::size_t>(2, owned_chunks);
     auto const bytes   = checked_multiply(checked_multiply(buffers, slots), _slot_bytes);
@@ -506,35 +708,53 @@ class union_run {
     return {bytes, tracked_replica_allocation_bytes(bytes)};
   }
 
+  /**
+   * @brief Returns the CUDA device ID of @p member
+   *
+   * @param[in] member Member index in @c union_request::members
+   * @return CUDA device ID for @p member
+   */
   [[nodiscard]] int device_of(std::size_t member) const
-  {
-    return _request.members[member].space->get_device_id();
-  }
-
-  [[nodiscard]] std::byte* chunk_of(std::size_t member, chunk const& piece) const noexcept
-  {
-    return _request.members[member].arrays[piece.array] + piece.offset;
-  }
-
-  [[nodiscard]] cudaStream_t stream_of(std::size_t member) const noexcept
-  {
-    return _request.members[member].stream.get();
-  }
+  { return _request.members[member].space->get_device_id(); }
 
   /**
-   * @brief Allocates `buffers * slots * _slot_bytes` on @p m's GPU.
+   * @brief Returns the device pointer to @p piece inside @p member's array
    *
-   * @return false iff the reservation or buffer allocation was refused
+   * @param[in] member Member index in @c union_request::members
+   * @param[in] piece  Chunk descriptor giving array index and byte offset
+   * @return Pointer to the first byte of @p piece on @p member's GPU
+   */
+  [[nodiscard]] std::byte* chunk_of(std::size_t member, chunk const& piece) const noexcept
+  { return _request.members[member].arrays[piece.array] + piece.offset; }
+
+  /**
+   * @brief Returns the caller-provided CUDA stream of @p member
+   *
+   * @param[in] member Member index in @c union_request::members
+   * @return Raw @c cudaStream_t handle of @p member
+   */
+  [[nodiscard]] cudaStream_t stream_of(std::size_t member) const noexcept
+  { return _request.members[member].stream.get(); }
+
+  /**
+   * @brief Allocates `min(2, m.owned_chunks) * slots * _slot_bytes` of scratch on @p m's GPU
+   *
+   * Also acquires @p m's ingress stream (when @p m has Stage 1 sources) or upload stream (when
+   * allocating Stage-2-only scratch for a non-root member).
+   *
+   * @param[in,out] m     Member state receiving the scratch allocation and charge
+   * @param[in]     slots Number of source slots per double buffer
+   * @return False if the reservation or device buffer allocation was refused; true otherwise
    */
   [[nodiscard]] bool allocate_member_scratch(member_state& m, std::size_t slots)
   {
-    if (!m.sources.empty() && m.ingress == nullptr) {
+    if (!m.sources.empty() && m.ws.ingress == nullptr) {
       if (m.member == _request.root) {
-        m.ingress = _request.root_stream.get();
+        m.ws.ingress = _request.root_stream.get();
       } else {
-        m.ingress_lease.emplace(
+        m.ws.ingress_lease.emplace(
           sirius::memory::runtime_stream_pool::acquire(*_request.members[m.member].space));
-        m.ingress = m.ingress_lease->get().get();
+        m.ws.ingress = m.ws.ingress_lease->get().get();
       }
     }
     if (slots == 0 || m.owned_chunks == 0) {
@@ -546,22 +766,24 @@ class union_run {
     bool refused = false;
     try {
       if (m.member == _request.root) {
-        m.scratch =
+        m.ws.scratch =
           std::make_unique<rmm::device_buffer>(bytes, _request.root_stream, _request.root_scratch);
       } else {
         auto& space = *_request.members[m.member].space;
         ::cuda::stream_ref alloc_stream{cudaStream_t{}};
         if (!m.sources.empty()) {
-          alloc_stream = ::cuda::stream_ref{m.ingress};
+          alloc_stream = ::cuda::stream_ref{m.ws.ingress};
         } else {
-          if (!m.upload) { m.upload.emplace(sirius::memory::runtime_stream_pool::acquire(space)); }
-          alloc_stream = m.upload->get();
+          if (!m.ws.upload) {
+            m.ws.upload.emplace(sirius::memory::runtime_stream_pool::acquire(space));
+          }
+          alloc_stream = m.ws.upload->get();
         }
         auto lease = scoped_replica_reservation::try_acquire(space, charge, alloc_stream);
         if (lease) {
-          m.scratch_lease.emplace(std::move(*lease));
-          m.scratch =
-            std::make_unique<rmm::device_buffer>(bytes, alloc_stream, m.scratch_lease->allocator());
+          m.ws.scratch_lease.emplace(std::move(*lease));
+          m.ws.scratch = std::make_unique<rmm::device_buffer>(
+            bytes, alloc_stream, m.ws.scratch_lease->allocator());
         } else {
           refused = true;
         }
@@ -575,19 +797,23 @@ class union_run {
   }
 
   /**
-   * @brief Builds one island and acquires scratch for all of its chunk owners, visiting non-root
-   * members before the root.
+   * @brief Builds one @c island_state and acquires device scratch for all of its chunk owners
    *
-   * @return The built island, or `std::nullopt` (releasing any partial scratch) if a member refused
+   * Visits non-root members before the root so @c union_request::root_scratch is not queried if a
+   * peer refuses scratch first.
+   *
+   * @param[in] plan  Active @c union_plan
+   * @param[in] roles Island descriptor within @p plan
+   * @return Built @c island_state, or @c std::nullopt (releasing any partial scratch) if any member
+   *         refused scratch
    */
   [[nodiscard]] std::optional<island_state> try_build_island(union_plan const& plan,
                                                              union_plan::island const& roles)
   {
     island_state entry;
     entry.members.reserve(roles.members.size());
-    auto const remote = island_remote_inputs(plan, roles);
-    bool const direct_broadcast =
-      !plan.crosses_host() && roles.contributors.size() == 1 && roles.members.size() >= 2;
+    auto const remote           = island_remote_inputs(plan, roles);
+    bool const direct_broadcast = roles.contributors.size() == 1 && roles.members.size() >= 2;
     for (std::size_t pos = 0; pos < roles.members.size(); ++pos) {
       auto const member = roles.members[pos];
       auto const owned  = roles.owned_chunks(pos, _chunks.size());
@@ -612,13 +838,11 @@ class union_run {
       auto& m          = entry.members[pos];
       auto const slots = std::max(m.sources.size(), m.remote_slots);
       if (allocate_member_scratch(m, slots)) { return true; }
-      auto const [raw_bytes, charge] = scratch_budget(m.owned_chunks, slots);
-      (void)raw_bytes;
       SIRIUS_LOG_INFO(
         "[unite] GPU {} refused {} bytes of device scratch: its island of {} GPU(s) combines "
         "through pinned HOST memory instead.",
         m.device,
-        charge,
+        scratch_budget(m.owned_chunks, slots).charge,
         roles.members.size());
       return false;
     };
@@ -631,7 +855,18 @@ class union_run {
     return entry;
   }
 
-  /// Builds @p count already-split single-member islands starting at @p start in @p plan.
+  /**
+   * @brief Builds @p count single-member islands starting at @p start in @p plan and appends them
+   *        to @p out
+   *
+   * @throw accumulation_invariant_error if a zero-scratch single-member island unexpectedly refuses
+   *        construction
+   *
+   * @param[in]     plan  Active @c union_plan containing the split single-member islands
+   * @param[in]     start First island index in @p plan to build
+   * @param[in]     count Number of consecutive single-member islands to build
+   * @param[in,out] out   Destination vector receiving the constructed @c island_state entries
+   */
   void append_split_islands(union_plan const& plan,
                             std::size_t start,
                             std::size_t count,
@@ -647,8 +882,14 @@ class union_run {
   }
 
   /**
-   * @brief Switches Stage 2 onto calling-thread host ORs and releases any Stage-2-only scratch
-   * held on already-built non-root islands.
+   * @brief Switches Stage 2 onto calling-thread host ORs and shrinks Stage-2-only device scratch
+   *
+   * Releases Stage-2-only scratch held on already-built non-root islands in @p built_non_root. If
+   * re-acquiring smaller Stage 1 scratch fails under contention, splits the affected island in
+   * @p plan into zero-scratch single-member islands.
+   *
+   * @param[in,out] plan           Active @c union_plan, updated if an already-built island splits
+   * @param[in,out] built_non_root Already-built non-root islands whose scratch may be shrunk
    */
   void enable_host_combine(union_plan& plan, std::vector<island_state>& built_non_root)
   {
@@ -663,12 +904,8 @@ class union_run {
           continue;
         }
         m.remote_slots = 0;
-        {
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
-          m.scratch.reset();
-          m.scratch_lease.reset();
-          m.charge = 0;
-        }
+        m.ws.release_scratch();
+        m.charge = 0;
         if (!m.sources.empty() && !allocate_member_scratch(m, m.sources.size())) {
           shrunk_ok = false;
           break;
@@ -698,10 +935,17 @@ class union_run {
   }
 
   /**
-   * @brief Takes the pinned window: @p slots chunk slots for each chunk in flight, two chunks in
-   * flight when the pool allows it, else one.
+   * @brief Acquires the pinned host window for Stage 2 cross-island exchange
    *
-   * @return false iff one chunk in flight was refused too
+   * Requests @p slots chunk slots for each chunk in flight, up to
+   * `min(16, 2 * max_island_members, _chunks.size())` chunks in flight, stepping down by one chunk
+   * at a time if the host pool refuses, down to one chunk in flight.
+   *
+   * @throw accumulation_invariant_error if @c union_request::host is null, has zero block size, or
+   *        returns fewer bytes than requested
+   *
+   * @param[in] slots Number of pinned chunk slots required per chunk in flight
+   * @return False if even one chunk in flight was refused by the host pool; true otherwise
    */
   [[nodiscard]] bool acquire_window(std::size_t slots)
   {
@@ -710,10 +954,17 @@ class union_run {
       throw accumulation_invariant_error{
         "an array union across islands requires fixed HOST blocks"};
     }
-    _block_bytes      = host->get_block_size();
-    _slot_blocks      = ::cuda::ceil_div(_slot_bytes, _block_bytes);
-    _window_slots     = slots;
-    auto const wanted = std::min<std::size_t>(2, _chunks.size());
+    _block_bytes  = host->get_block_size();
+    _slot_blocks  = ::cuda::ceil_div(_slot_bytes, _block_bytes);
+    _window_slots = slots;
+    // Give each member of the largest island two window positions so its D2H and H2D streams can
+    // overlap full-duplex without waiting on its own earlier chunk's slot.
+    constexpr std::size_t k_max_window_chunks = 16;
+    std::size_t max_island_members            = 1;
+    for (auto const& entry : _islands) {
+      max_island_members = std::max(max_island_members, entry.members.size());
+    }
+    auto const wanted = std::min({k_max_window_chunks, 2 * max_island_members, _chunks.size()});
     for (_window = wanted; _window != 0; --_window) {
       auto const bytes = checked_multiply(
         checked_multiply(checked_multiply(_window, slots), _slot_blocks), _block_bytes);
@@ -735,11 +986,18 @@ class union_run {
       _report.degraded          = _report.degraded || _window != wanted;
       _copies.reserve(_slot_blocks);
       if (_host_combine && _inputs >= 2) { _or_inputs.resize(_inputs); }
+      _last_down.allocate(_islands.size(), _window);
+      _last_up.allocate(_islands.size(), _window);
       return true;
     }
     return false;
   }
 
+  /**
+   * @brief Assigns island Stage 2 roles and acquires all remaining streams and CUDA events
+   *
+   * @param[in] plan Active @c union_plan after any scratch-refusal splits
+   */
   void acquire_streams_and_events(union_plan const& plan)
   {
     auto const member_count = _request.members.size();
@@ -768,7 +1026,7 @@ class union_run {
         rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
         auto const& space  = *_request.members[m.member].space;
         auto const buffers = std::min<std::size_t>(2, m.owned_chunks);
-        if (m.ingress_lease) { join(m.ingress_lease->get(), m.device); }
+        if (m.ws.ingress_lease) { join(m.ws.ingress_lease->get(), m.device); }
         if (needs_ready[m.member]) {
           m.ready.emplace(m.device);
           _ready_by_member[m.member] = &*m.ready;
@@ -788,19 +1046,25 @@ class union_run {
           m.stage1_done.emplace(m.device);
         }
         if (entry.input && m.owned_chunks != 0) {
-          m.download.emplace(sirius::memory::runtime_stream_pool::acquire(space));
-          join(m.download->get(), m.device);
-          m.down_done.reserve(buffers);
-          for (std::size_t buf = 0; buf < buffers; ++buf) {
+          m.ws.download.emplace(sirius::memory::runtime_stream_pool::acquire(space));
+          join(m.ws.download->get(), m.device);
+          auto const ring =
+            std::min(m.owned_chunks, ::cuda::ceil_div(_window, entry.members.size()));
+          m.down_done.reserve(ring);
+          for (std::size_t buf = 0; buf < ring; ++buf) {
             m.down_done.emplace_back(m.device);
           }
           if (has_allgather && m.remote_slots == 0) { m.download_settled.emplace(m.device); }
         }
         if (entry.uploads && m.owned_chunks != 0) {
-          if (!m.upload) { m.upload.emplace(sirius::memory::runtime_stream_pool::acquire(space)); }
-          join(m.upload->get(), m.device);
-          m.up_done.reserve(buffers);
-          for (std::size_t buf = 0; buf < buffers; ++buf) {
+          if (!m.ws.upload) {
+            m.ws.upload.emplace(sirius::memory::runtime_stream_pool::acquire(space));
+          }
+          join(m.ws.upload->get(), m.device);
+          auto const ring =
+            std::min(m.owned_chunks, ::cuda::ceil_div(_window, entry.members.size()));
+          m.up_done.reserve(ring);
+          for (std::size_t buf = 0; buf < ring; ++buf) {
             m.up_done.emplace_back(m.device);
           }
           if (m.remote_slots != 0) {
@@ -817,7 +1081,9 @@ class union_run {
     }
   }
 
-  /// Stage 1: intra-island reduce-scatter onto each chunk's owner `members[s % M]`.
+  /**
+   * @brief Submits Stage 1: intra-island reduce-scatter onto each chunk's owner `members[s % M]`
+   */
   void submit_stage1()
   {
     for (auto& entry : _islands) {
@@ -844,7 +1110,7 @@ class union_run {
         if (m.sources.empty()) { continue; }
         rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
         for (auto const src : m.sources) {
-          check_cuda(cudaStreamWaitEvent(m.ingress, _ready_by_member[src]->get(), 0),
+          check_cuda(cudaStreamWaitEvent(m.ws.ingress, _ready_by_member[src]->get(), 0),
                      "cudaStreamWaitEvent(source ready)");
         }
       }
@@ -871,10 +1137,10 @@ class union_run {
         auto const turn   = owner.s1_count++;
         auto const buffer = turn % owner.s1_merged.size();
         if (turn >= 2) {
-          check_cuda(cudaStreamWaitEvent(owner.ingress, owner.s1_merged[buffer].get(), 0),
+          check_cuda(cudaStreamWaitEvent(owner.ws.ingress, owner.s1_merged[buffer].get(), 0),
                      "cudaStreamWaitEvent(stage1 scratch reuse)");
         }
-        auto* const slots = static_cast<std::byte*>(owner.scratch->data()) +
+        auto* const slots = static_cast<std::byte*>(owner.ws.scratch->data()) +
                             buffer * owner.sources.size() * _slot_bytes;
         for (std::size_t idx = 0; idx < owner.sources.size(); ++idx) {
           auto const source = owner.sources[idx];
@@ -883,10 +1149,10 @@ class union_run {
                                          chunk_of(source, piece),
                                          device_of(source),
                                          piece.bytes,
-                                         owner.ingress),
+                                         owner.ws.ingress),
                      "cudaMemcpyPeerAsync(reduce-scatter)");
         }
-        check_cuda(cudaEventRecord(owner.s1_ingress_done[buffer].get(), owner.ingress),
+        check_cuda(cudaEventRecord(owner.s1_ingress_done[buffer].get(), owner.ws.ingress),
                    "cudaEventRecord(reduce-scatter ingress)");
         auto const owner_stream = stream_of(owner.member);
         check_cuda(cudaStreamWaitEvent(owner_stream, owner.s1_ingress_done[buffer].get(), 0),
@@ -903,13 +1169,26 @@ class union_run {
     }
   }
 
-  /// The first pinned block of host slot @p slot at window parity @p position.
+  /**
+   * @brief Returns the first pinned block index for @p slot at window @p position
+   *
+   * @param[in] position Window position in `[0, _window)`
+   * @param[in] slot     Host slot index in `[0, _window_slots)`
+   * @return Index of the first pinned block in @c _window_blocks for (@p position, @p slot)
+   */
   [[nodiscard]] std::size_t first_block(std::size_t position, std::size_t slot) const noexcept
-  {
-    return (position * _window_slots + slot) * _slot_blocks;
-  }
+  { return (position * _window_slots + slot) * _slot_blocks; }
 
-  /// Submits one batch of copies between device memory and the blocks of a host slot.
+  /**
+   * @brief Submits one batched copy between device memory and the pinned blocks of a host slot
+   *
+   * @param[in]     stream       CUDA stream on which to enqueue the batched copy
+   * @param[in,out] device_bytes Base device pointer (source for @c copy_direction::DEVICE_TO_HOST,
+   *                             destination for @c copy_direction::HOST_TO_DEVICE)
+   * @param[in]     bytes        Number of bytes to copy
+   * @param[in]     block        Index of the first pinned block in @c _window_blocks
+   * @param[in]     direction    Transfer direction between device and host memory
+   */
   void submit_host_copy(cudaStream_t stream,
                         std::byte* device_bytes,
                         std::size_t bytes,
@@ -920,7 +1199,7 @@ class union_run {
     for (std::size_t offset = 0; offset < bytes; ++block) {
       auto* const host_bytes = _window_blocks->at(block).data();
       auto const count       = std::min(_block_bytes, bytes - offset);
-      if (direction == copy_direction::device_to_host) {
+      if (direction == copy_direction::DEVICE_TO_HOST) {
         _copies.add(host_bytes, device_bytes + offset, count);
       } else {
         _copies.add(device_bytes + offset, host_bytes, count);
@@ -931,13 +1210,53 @@ class union_run {
                "device_copy_batch::enqueue(array union)");
   }
 
-  using window_events = std::vector<std::array<device_event const*, 2>>;
+  /**
+   * @brief Two-dimensional lookup table of most-recent Stage 2 transfer events per `(island, win)`
+   */
+  class window_events {
+   public:
+    /**
+     * @brief Allocates storage for @p islands rows by @p window columns, initialized to null
+     *
+     * @param[in] islands Number of islands
+     * @param[in] window  Number of chunks in flight in the pinned host window
+     */
+    void allocate(std::size_t islands, std::size_t window)
+    {
+      _slots.assign(checked_multiply(islands, window), nullptr);
+      _width = window;
+    }
 
-  /// Enqueues downloads of chunk @p sequence from every contributing island's chunk owner.
-  void submit_download_step(std::size_t sequence,
-                            window_events& last_down,
-                            window_events const& last_up,
-                            window_reuse_wait reuse_wait)
+    /**
+     * @brief Returns a mutable reference to the event pointer for (@p island, @p win)
+     *
+     * @pre `win < _width` and `island * _width + win < _slots.size()`
+     *
+     * @param[in] island Island index
+     * @param[in] win    Window position index
+     * @return Reference to the stored @c device_event pointer
+     */
+    [[nodiscard]] device_event const*& at(std::size_t island, std::size_t win) noexcept
+    {
+      assert(win < _width);
+      auto const index = island * _width + win;
+      assert(index < _slots.size());
+      return _slots[index];
+    }
+
+   private:
+    std::vector<device_event const*> _slots;  ///< Row-major `[island * _width + win]` event table
+    std::size_t _width = 0;                   ///< Number of window positions per island
+  };
+
+  /**
+   * @brief Enqueues downloads of chunk @p sequence from every contributing island's chunk owner
+   *
+   * @param[in] sequence   Global chunk sequence index to download
+   * @param[in] reuse_wait Whether each download waits on remote upload events before reusing the
+   *                       window slot
+   */
+  void submit_download_step(std::size_t sequence, window_reuse_wait reuse_wait)
   {
     auto const& piece = _chunks[sequence];
     auto const win    = sequence % _window;
@@ -946,11 +1265,11 @@ class union_run {
       if (!island_q.input) { continue; }
       auto& owner_q = island_q.owner_of(sequence);
       rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_q.device}};
-      auto const dstream = owner_q.download->get().get();
-      if (reuse_wait == window_reuse_wait::remote_uploads && sequence >= _window) {
+      auto const dstream = owner_q.ws.download_stream();
+      if (reuse_wait == window_reuse_wait::REMOTE_UPLOADS && sequence >= _window) {
         for (std::size_t p = 0; p < _islands.size(); ++p) {
           if (p != q && _islands[p].uploads) {
-            check_cuda(cudaStreamWaitEvent(dstream, last_up[p][win]->get(), 0),
+            check_cuda(cudaStreamWaitEvent(dstream, _last_up.at(p, win)->get(), 0),
                        "cudaStreamWaitEvent(window reuse)");
           }
         }
@@ -959,18 +1278,23 @@ class union_run {
                        chunk_of(owner_q.member, piece),
                        piece.bytes,
                        first_block(win, island_q.input_index),
-                       copy_direction::device_to_host);
+                       copy_direction::DEVICE_TO_HOST);
       auto const& down_ev = owner_q.down_done[owner_q.down_count++ % owner_q.down_done.size()];
       check_cuda(cudaEventRecord(down_ev.get(), dstream), "cudaEventRecord(download)");
-      last_down[q][win] = &down_ev;
+      _last_down.at(q, win) = &down_ev;
     }
   }
 
-  /// Degraded fallback: synchronizes chunk @p sequence's downloads and ORs them into slot
-  /// `_inputs`.
-  void combine_on_host(std::size_t sequence,
-                       window_events const& last_down,
-                       window_events const& last_up)
+  /**
+   * @brief Synchronizes chunk @p sequence's downloads on the calling thread and ORs them into host
+   *        slot @c _inputs
+   *
+   * Used only in the degraded host-combine Stage 2 path when device scratch was refused. Also
+   * synchronizes prior uploads from `sequence - _window` before overwriting slot @c _inputs.
+   *
+   * @param[in] sequence Global chunk sequence index to combine on the host
+   */
+  void combine_on_host(std::size_t sequence)
   {
     using clock        = std::chrono::steady_clock;
     using milliseconds = std::chrono::duration<double, std::milli>;
@@ -981,13 +1305,14 @@ class union_run {
       if (entry.input) {
         auto const& owner = entry.owner_of(sequence);
         rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner.device}};
-        check_cuda(cudaEventSynchronize(last_down[idx][win]->get()),
+        check_cuda(cudaEventSynchronize(_last_down.at(idx, win)->get()),
                    "cudaEventSynchronize(download)");
       }
       if (entry.uploads && sequence >= _window) {
         auto const& prev_owner = entry.owner_of(sequence - _window);
         rmm::cuda_set_device_raii guard{rmm::cuda_device_id{prev_owner.device}};
-        check_cuda(cudaEventSynchronize(last_up[idx][win]->get()), "cudaEventSynchronize(upload)");
+        check_cuda(cudaEventSynchronize(_last_up.at(idx, win)->get()),
+                   "cudaEventSynchronize(upload)");
       }
     }
     auto const started = clock::now();
@@ -1009,20 +1334,136 @@ class union_run {
     _report.host_or_ms += milliseconds{clock::now() - started}.count();
   }
 
-  /// Records completion of an upload turn on @p owner's upload stream into `last_up[island][win]`.
-  [[nodiscard]] device_event const& record_upload_done(member_state& owner,
-                                                       cudaStream_t ustream,
-                                                       window_events& last_up,
-                                                       std::size_t island,
-                                                       std::size_t win)
+  /**
+   * @brief Records completion of an upload turn on @p ustream into `_last_up.at(island, win)`
+   *
+   * @param[in,out] owner   Chunk owner whose @c member_state::up_done ring provides the event
+   * @param[in]     ustream Upload stream on which to record the event
+   * @param[in]     island  Island index in @c _islands
+   * @param[in]     win     Window position in `[0, _window)`
+   * @return Const reference to the recorded @c device_event
+   */
+  device_event const& record_upload_done(member_state& owner,
+                                         cudaStream_t ustream,
+                                         std::size_t island,
+                                         std::size_t win)
   {
     auto const& up_ev = owner.up_done[owner.up_count++ % owner.up_done.size()];
     check_cuda(cudaEventRecord(up_ev.get(), ustream), "cudaEventRecord(upload)");
-    last_up[island][win] = &up_ev;
+    _last_up.at(island, win) = &up_ev;
     return up_ev;
   }
 
-  /// Stage 2: cross-island exchange through pinned host memory.
+  /**
+   * @brief Runs the degraded Stage 2 loop using calling-thread host ORs
+   *
+   * Keeps up to @c _window chunks downloading ahead, synchronizes and ORs each chunk into host slot
+   * @c _inputs via @c combine_on_host, and uploads the combined slot directly into each uploading
+   * island's chunk.
+   */
+  void submit_stage2_host_combine()
+  {
+    auto const count       = _chunks.size();
+    std::size_t downloaded = 0;
+    for (std::size_t sequence = 0; sequence < count; ++sequence) {
+      for (; downloaded < std::min(sequence + _window, count); ++downloaded) {
+        submit_download_step(downloaded, window_reuse_wait::NONE);
+      }
+      combine_on_host(sequence);
+      auto const& piece = _chunks[sequence];
+      auto const win    = sequence % _window;
+      for (std::size_t p = 0; p < _islands.size(); ++p) {
+        auto& island_p = _islands[p];
+        if (!island_p.uploads) { continue; }
+        auto& owner_p = island_p.owner_of(sequence);
+        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_p.device}};
+        auto const ustream = owner_p.ws.upload_stream();
+        submit_host_copy(ustream,
+                         chunk_of(owner_p.member, piece),
+                         piece.bytes,
+                         first_block(win, _inputs),
+                         copy_direction::HOST_TO_DEVICE);
+        record_upload_done(owner_p, ustream, p, win);
+      }
+    }
+  }
+
+  /**
+   * @brief Runs the normal Stage 2 loop using asynchronous device events and GPU ORs
+   *
+   * Streams downloads and uploads through device events without host blocking, merging remote
+   * contributing islands via @c enqueue_or_chunk (or copying directly when `_inputs == 1`).
+   */
+  void submit_stage2_gpu_combine()
+  {
+    auto const count = _chunks.size();
+    auto const single_src =
+      _inputs == 1 ? static_cast<std::size_t>(std::ranges::find_if(_islands, &island_state::input) -
+                                              _islands.begin())
+                   : 0;
+    for (std::size_t sequence = 0; sequence < count; ++sequence) {
+      submit_download_step(sequence, window_reuse_wait::REMOTE_UPLOADS);
+      auto const& piece = _chunks[sequence];
+      auto const win    = sequence % _window;
+      for (std::size_t p = 0; p < _islands.size(); ++p) {
+        auto& island_p = _islands[p];
+        if (!island_p.uploads) { continue; }
+        auto& owner_p = island_p.owner_of(sequence);
+        rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_p.device}};
+        auto const ustream = owner_p.ws.upload_stream();
+        if (_inputs == 1) {
+          check_cuda(cudaStreamWaitEvent(ustream, _last_down.at(single_src, win)->get(), 0),
+                     "cudaStreamWaitEvent(download)");
+          submit_host_copy(ustream,
+                           chunk_of(owner_p.member, piece),
+                           piece.bytes,
+                           first_block(win, 0),
+                           copy_direction::HOST_TO_DEVICE);
+          record_upload_done(owner_p, ustream, p, win);
+          continue;
+        }
+        auto const turn = owner_p.s2_count++;
+        auto const buf  = turn % owner_p.s2_merged.size();
+        if (turn >= 2) {
+          check_cuda(cudaStreamWaitEvent(ustream, owner_p.s2_merged[buf].get(), 0),
+                     "cudaStreamWaitEvent(stage2 scratch reuse)");
+        }
+        auto* const slots    = static_cast<std::byte*>(owner_p.ws.scratch->data()) +
+                               buf * owner_p.remote_slots * _slot_bytes;
+        std::size_t slot_idx = 0;
+        for (std::size_t r = 0; r < _islands.size(); ++r) {
+          if (r == p || !_islands[r].input) { continue; }
+          check_cuda(cudaStreamWaitEvent(ustream, _last_down.at(r, win)->get(), 0),
+                     "cudaStreamWaitEvent(download)");
+          submit_host_copy(ustream,
+                           slots + slot_idx * _slot_bytes,
+                           piece.bytes,
+                           first_block(win, _islands[r].input_index),
+                           copy_direction::HOST_TO_DEVICE);
+          ++slot_idx;
+        }
+        auto const& up_ev  = record_upload_done(owner_p, ustream, p, win);
+        auto const mstream = stream_of(owner_p.member);
+        check_cuda(cudaStreamWaitEvent(mstream, up_ev.get(), 0), "cudaStreamWaitEvent(upload)");
+        if (island_p.input) {
+          check_cuda(cudaStreamWaitEvent(mstream, _last_down.at(p, win)->get(), 0),
+                     "cudaStreamWaitEvent(own download)");
+        }
+        enqueue_or_chunk(chunk_of(owner_p.member, piece),
+                         slots,
+                         _slot_bytes,
+                         owner_p.remote_slots,
+                         piece.bytes,
+                         mstream);
+        check_cuda(cudaEventRecord(owner_p.s2_merged[buf].get(), mstream),
+                   "cudaEventRecord(stage2 merged)");
+      }
+    }
+  }
+
+  /**
+   * @brief Submits Stage 2: cross-island exchange through pinned host memory
+   */
   void submit_stage2()
   {
     for (auto& entry : _islands) {
@@ -1035,116 +1476,30 @@ class union_run {
       // Island-wide Stage 1 -> Stage 2 barrier so no GPU starts PCIe Host DMA while an island peer
       // is still copying from it over P2P.
       for (auto& m : entry.members) {
-        if (!m.download && !m.upload) { continue; }
+        if (!m.ws.download && !m.ws.upload) { continue; }
         rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
         for (auto const& peer : entry.members) {
           if (!peer.stage1_done) { continue; }
-          if (m.download) {
-            check_cuda(cudaStreamWaitEvent(m.download->get().get(), peer.stage1_done->get(), 0),
+          if (m.ws.download) {
+            check_cuda(cudaStreamWaitEvent(m.ws.download_stream(), peer.stage1_done->get(), 0),
                        "cudaStreamWaitEvent(stage1 done)");
           }
-          if (m.upload) {
-            check_cuda(cudaStreamWaitEvent(m.upload->get().get(), peer.stage1_done->get(), 0),
+          if (m.ws.upload) {
+            check_cuda(cudaStreamWaitEvent(m.ws.upload_stream(), peer.stage1_done->get(), 0),
                        "cudaStreamWaitEvent(stage1 done)");
           }
         }
-        if (m.upload && m.root_scratch_ready) {
-          check_cuda(cudaStreamWaitEvent(m.upload->get().get(), m.root_scratch_ready->get(), 0),
+        if (m.ws.upload && m.root_scratch_ready) {
+          check_cuda(cudaStreamWaitEvent(m.ws.upload_stream(), m.root_scratch_ready->get(), 0),
                      "cudaStreamWaitEvent(root scratch ready)");
         }
       }
     }
 
-    window_events last_down(_islands.size(), {nullptr, nullptr});
-    window_events last_up(_islands.size(), {nullptr, nullptr});
-    auto const count = _chunks.size();
-
     if (_host_combine && _inputs >= 2) {
-      std::size_t downloaded = 0;
-      for (std::size_t sequence = 0; sequence < count; ++sequence) {
-        for (; downloaded < std::min(sequence + _window, count); ++downloaded) {
-          submit_download_step(downloaded, last_down, last_up, window_reuse_wait::none);
-        }
-        combine_on_host(sequence, last_down, last_up);
-        auto const& piece = _chunks[sequence];
-        auto const win    = sequence % _window;
-        for (std::size_t p = 0; p < _islands.size(); ++p) {
-          auto& island_p = _islands[p];
-          if (!island_p.uploads) { continue; }
-          auto& owner_p = island_p.owner_of(sequence);
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_p.device}};
-          auto const ustream = owner_p.upload->get().get();
-          submit_host_copy(ustream,
-                           chunk_of(owner_p.member, piece),
-                           piece.bytes,
-                           first_block(win, _inputs),
-                           copy_direction::host_to_device);
-          (void)record_upload_done(owner_p, ustream, last_up, p, win);
-        }
-      }
+      submit_stage2_host_combine();
     } else {
-      auto const single_src =
-        _inputs == 1 ? static_cast<std::size_t>(
-                         std::ranges::find_if(_islands, &island_state::input) - _islands.begin())
-                     : 0;
-      for (std::size_t sequence = 0; sequence < count; ++sequence) {
-        submit_download_step(sequence, last_down, last_up, window_reuse_wait::remote_uploads);
-        auto const& piece = _chunks[sequence];
-        auto const win    = sequence % _window;
-        for (std::size_t p = 0; p < _islands.size(); ++p) {
-          auto& island_p = _islands[p];
-          if (!island_p.uploads) { continue; }
-          auto& owner_p = island_p.owner_of(sequence);
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{owner_p.device}};
-          auto const ustream = owner_p.upload->get().get();
-          if (_inputs == 1) {
-            check_cuda(cudaStreamWaitEvent(ustream, last_down[single_src][win]->get(), 0),
-                       "cudaStreamWaitEvent(download)");
-            submit_host_copy(ustream,
-                             chunk_of(owner_p.member, piece),
-                             piece.bytes,
-                             first_block(win, 0),
-                             copy_direction::host_to_device);
-            (void)record_upload_done(owner_p, ustream, last_up, p, win);
-            continue;
-          }
-          auto const turn = owner_p.s2_count++;
-          auto const buf  = turn % owner_p.s2_merged.size();
-          if (turn >= 2) {
-            check_cuda(cudaStreamWaitEvent(ustream, owner_p.s2_merged[buf].get(), 0),
-                       "cudaStreamWaitEvent(stage2 scratch reuse)");
-          }
-          auto* const slots = static_cast<std::byte*>(owner_p.scratch->data()) +
-                              buf * owner_p.remote_slots * _slot_bytes;
-          std::size_t slot_idx = 0;
-          for (std::size_t r = 0; r < _islands.size(); ++r) {
-            if (r == p || !_islands[r].input) { continue; }
-            check_cuda(cudaStreamWaitEvent(ustream, last_down[r][win]->get(), 0),
-                       "cudaStreamWaitEvent(download)");
-            submit_host_copy(ustream,
-                             slots + slot_idx * _slot_bytes,
-                             piece.bytes,
-                             first_block(win, _islands[r].input_index),
-                             copy_direction::host_to_device);
-            ++slot_idx;
-          }
-          auto const& up_ev  = record_upload_done(owner_p, ustream, last_up, p, win);
-          auto const mstream = stream_of(owner_p.member);
-          check_cuda(cudaStreamWaitEvent(mstream, up_ev.get(), 0), "cudaStreamWaitEvent(upload)");
-          if (island_p.input) {
-            check_cuda(cudaStreamWaitEvent(mstream, last_down[p][win]->get(), 0),
-                       "cudaStreamWaitEvent(own download)");
-          }
-          enqueue_or_chunk(chunk_of(owner_p.member, piece),
-                           slots,
-                           _slot_bytes,
-                           owner_p.remote_slots,
-                           piece.bytes,
-                           mstream);
-          check_cuda(cudaEventRecord(owner_p.s2_merged[buf].get(), mstream),
-                     "cudaEventRecord(stage2 merged)");
-        }
-      }
+      submit_stage2_gpu_combine();
     }
 
     for (auto& entry : _islands) {
@@ -1152,13 +1507,13 @@ class union_run {
         if (!m.download_settled && !m.upload_settled) { continue; }
         rmm::cuda_set_device_raii guard{rmm::cuda_device_id{m.device}};
         if (m.download_settled) {
-          check_cuda(cudaEventRecord(m.download_settled->get(), m.download->get().get()),
+          check_cuda(cudaEventRecord(m.download_settled->get(), m.ws.download_stream()),
                      "cudaEventRecord(download settled)");
           check_cuda(cudaStreamWaitEvent(stream_of(m.member), m.download_settled->get(), 0),
                      "cudaStreamWaitEvent(download settled)");
         }
         if (m.upload_settled) {
-          check_cuda(cudaEventRecord(m.upload_settled->get(), m.upload->get().get()),
+          check_cuda(cudaEventRecord(m.upload_settled->get(), m.ws.upload_stream()),
                      "cudaEventRecord(upload settled)");
           check_cuda(cudaStreamWaitEvent(stream_of(m.member), m.upload_settled->get(), 0),
                      "cudaStreamWaitEvent(upload settled)");
@@ -1167,7 +1522,9 @@ class union_run {
     }
   }
 
-  /// Stage 3: intra-island all-gather from each chunk's owner to its island peers.
+  /**
+   * @brief Submits Stage 3: intra-island all-gather from each chunk's owner to its island peers
+   */
   void submit_stage3()
   {
     for (auto& entry : _islands) {
@@ -1181,6 +1538,7 @@ class union_run {
         }
         for (auto const& peer : entry.members) {
           if (peer.member == owner.member) { continue; }
+          if (_sole_contributor && peer.member == *_sole_contributor) { continue; }
           rmm::cuda_set_device_raii guard{rmm::cuda_device_id{peer.device}};
           check_cuda(cudaStreamWaitEvent(stream_of(peer.member), owner.settled->get(), 0),
                      "cudaStreamWaitEvent(all-gather)");
@@ -1188,47 +1546,128 @@ class union_run {
       }
     }
 
-    for (std::size_t sequence = 0; sequence < _chunks.size(); ++sequence) {
-      auto const& piece = _chunks[sequence];
-      for (auto const& entry : _islands) {
-        if (!entry.needs_allgather(_crosses_host)) { continue; }
-        auto const& owner = entry.owner_of(sequence);
-        for (auto const& peer : entry.members) {
-          if (peer.member == owner.member) { continue; }
-          rmm::cuda_set_device_raii guard{rmm::cuda_device_id{peer.device}};
-          check_cuda(cudaMemcpyPeerAsync(chunk_of(peer.member, piece),
-                                         peer.device,
-                                         chunk_of(owner.member, piece),
-                                         owner.device,
-                                         piece.bytes,
-                                         stream_of(peer.member)),
-                     "cudaMemcpyPeerAsync(all-gather)");
+    // Group chunks in strides of M and rotate peers by step so every wave sends at most once from
+    // each owner and receives at most once on each peer (conflict-free ring schedule).
+    for (auto const& entry : _islands) {
+      if (!entry.needs_allgather(_crosses_host)) { continue; }
+      auto const count = entry.members.size();
+      for (std::size_t base = 0; base < _chunks.size(); base += count) {
+        for (std::size_t step = 1; step < count; ++step) {
+          for (std::size_t pos = 0; pos < count && base + pos < _chunks.size(); ++pos) {
+            auto const& piece = _chunks[base + pos];
+            auto const& owner = entry.members[pos];
+            auto const& peer  = entry.members[(pos + step) % count];
+            if (_sole_contributor && peer.member == *_sole_contributor) { continue; }
+            rmm::cuda_set_device_raii guard{rmm::cuda_device_id{peer.device}};
+            check_cuda(cudaMemcpyPeerAsync(chunk_of(peer.member, piece),
+                                           peer.device,
+                                           chunk_of(owner.member, piece),
+                                           owner.device,
+                                           piece.bytes,
+                                           stream_of(peer.member)),
+                       "cudaMemcpyPeerAsync(all-gather)");
+          }
         }
       }
     }
   }
 
-  union_request const& _request;
-  union_report _report;
-  std::vector<chunk> _chunks;     // Every chunk of every array, in submission order
-  std::size_t _slot_bytes   = 0;  // The largest chunk: the size of one scratch or host slot
-  std::size_t _inputs       = 0;  // Contributing islands
-  bool _crosses_host        = false;
-  bool _host_combine        = false;  // Degraded OOM mode: Stage 2 combines on the host
-  std::size_t _window       = 0;      // Chunks in flight per host slot
-  std::size_t _window_slots = 0;      // Host slots per chunk in flight
-  std::size_t _block_bytes  = 0;      // Size of one pinned block
-  std::size_t _slot_blocks  = 0;      // Pinned blocks per host slot
-  std::vector<std::span<std::byte const>> _or_inputs;
-  std::vector<device_event const*> _ready_by_member;
-  sirius::cuda::device_copy_batch _copies;
-  std::vector<::cuda::stream_ref> _joined;  // The caller's stream, then every other stream used
-  std::vector<completion_target> _completion_targets;  // Non-root streams joined in wait()
-  // Released after the islands, whose streams read and write it.
+  union_request const& _request;                  ///< Borrowed caller request
+  union_report _report;                           ///< Accumulated execution report
+  std::vector<chunk> _chunks;                     ///< Every chunk of every array in submit order
+  std::size_t _slot_bytes = 0;                    ///< Largest chunk size: one scratch/host slot
+  std::size_t _inputs     = 0;                    ///< Number of contributing islands
+  bool _crosses_host      = false;                ///< Whether Stage 2 crosses pinned host memory
+  bool _host_combine      = false;                ///< Degraded OOM mode: Stage 2 combines on host
+  std::optional<std::uint8_t> _sole_contributor;  ///< Sole global contributor, if any
+  std::size_t _window       = 0;                  ///< Chunks in flight per host slot
+  std::size_t _window_slots = 0;                  ///< Host slots per chunk in flight
+  std::size_t _block_bytes  = 0;                  ///< Size of one pinned host block in bytes
+  std::size_t _slot_blocks  = 0;                  ///< Number of pinned blocks per host slot
+  std::vector<std::span<std::byte const>> _or_inputs;  ///< Scratch span table for @c or_host_spans
+  std::vector<device_event const*> _ready_by_member;   ///< Stage 1 source-ready event per member
+  sirius::cuda::device_copy_batch _copies;             ///< Reusable host/device copy batch builder
+  window_events _last_down;            ///< Latest download event per `(island, win)`
+  window_events _last_up;              ///< Latest upload event per `(island, win)`
+  std::vector<device_stream> _joined;  ///< Root stream followed by all used streams
+  std::vector<completion_target> _completion_targets;  ///< Non-root streams joined in @c wait
+  /**
+   * @brief Pinned host window blocks
+   *
+   * Declared before @c _islands so island streams finish and release before host blocks are freed.
+   */
   cucascade::memory::fixed_multiple_blocks_allocation _window_blocks;
-  std::vector<island_state> _islands;  // The root's island first
+  std::vector<island_state> _islands;  ///< Island workspaces, with the root's island first
 };
 
+/**
+ * @brief Runs @p body and host-synchronizes every stream in @p streams on failure
+ *
+ * If @p body throws, selects each stream's owning GPU before calling @c cudaStreamSynchronize so
+ * device-relative streams (the default or per-thread default stream) synchronize on the member's
+ * GPU rather than the root GPU.
+ *
+ * @throw unjoined_gpu_work nested around the original exception if any stream could not be joined
+ * @throw accumulation_cuda_error nested around the original exception if synchronization returned
+ *        a CUDA error after all streams drained
+ *
+ * @tparam Body Invocable callable type
+ *
+ * @param[in] streams Streams paired with their owning GPU IDs to synchronize on failure
+ * @param[in] body    Callable to execute
+ * @return Return value of invoking @p body
+ */
+template <std::invocable Body>
+decltype(auto) join_on_failure_on_devices(std::span<device_stream const> streams, Body&& body)
+{
+  try {
+    return std::invoke(std::forward<Body>(body));
+  } catch (...) {
+    bool unjoined           = false;
+    cudaError_t failed_join = cudaSuccess;
+    for (auto const& [stream, device] : streams) {
+      scoped_device_noexcept guard{device};
+      if (guard.status() != cudaSuccess) {
+        failed_join = guard.status();
+        (void)cudaGetLastError();
+        unjoined = true;
+        sirius::log::log_noexcept([&] {
+          SIRIUS_LOG_ERROR(
+            "[join_on_failure] failed to select GPU {} for host join after a failure: {}",
+            device,
+            cudaGetErrorString(guard.status()));
+        });
+        continue;
+      }
+      auto const synced = cudaStreamSynchronize(stream.get());
+      if (synced == cudaSuccess) { continue; }
+      failed_join = synced;
+      (void)cudaGetLastError();
+      unjoined = unjoined || cudaStreamQuery(stream.get()) == cudaErrorNotReady;
+      (void)cudaGetLastError();
+      sirius::log::log_noexcept([&] {
+        SIRIUS_LOG_ERROR("[join_on_failure] host join after a failure failed on GPU {}: {}",
+                         device,
+                         cudaGetErrorString(synced));
+      });
+    }
+    if (unjoined) { std::throw_with_nested(unjoined_gpu_work{}); }
+    if (failed_join != cudaSuccess) {
+      std::throw_with_nested(accumulation_cuda_error{
+        failed_join, false, "cudaStreamSynchronize during accumulation failure cleanup"});
+    }
+    throw;
+  }
+}
+
+/**
+ * @brief Validates structural, size, and alignment preconditions of @p request
+ *
+ * @throw accumulation_invariant_error if member counts, island IDs, shapes, or array pointers are
+ *        inconsistent or not 16-byte aligned
+ *
+ * @param[in] request Union request to validate
+ */
 void validate(union_request const& request)
 {
   auto const members = request.members.size();
@@ -1265,7 +1704,7 @@ std::optional<union_report> unite(union_request const& request)
     return std::nullopt;
   }
   try {
-    join_on_failure(run->streams(), [&] {
+    join_on_failure_on_devices(run->streams(), [&] {
       run->submit();
       run->wait();
     });
