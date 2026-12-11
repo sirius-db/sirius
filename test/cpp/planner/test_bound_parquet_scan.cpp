@@ -681,10 +681,27 @@ TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: opening a file enforces declared nullability",
                  "[bound_scan][prepare][integration]")
 {
-  const auto path          = write("optional_no_nulls", "SELECT 17::BIGINT AS id");
+  const bool required = GENERATE(false, true);
+  CAPTURE(required);
+  const auto path = [&] {
+    // DuckDB propagates a constant's nonnull statistics into REQUIRED Parquet fields.
+    std::optional<sirius::test::scoped_sirius_setting> statistics;
+    if (!required) {
+      statistics.emplace(*con, "disabled_optimizers", std::string_view{"statistics_propagation"});
+    }
+    return write(required ? "required" : "optional_no_nulls", "SELECT 17::BIGINT AS id");
+  }();
+  auto footer =
+    ok("SELECT repetition_type FROM parquet_schema(" + sql_literal(path) + ") WHERE name = 'id'");
+  REQUIRE(cpu_rows(*footer) == rows{{required ? "REQUIRED" : "OPTIONAL"}});
+
   auto desc                = ids(path);
   desc.columns[0].nullable = false;
-  schema_refused(std::move(desc));
+  if (required) {
+    matches(std::move(desc), {{"17"}});
+  } else {
+    schema_refused(std::move(desc));
+  }
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,
