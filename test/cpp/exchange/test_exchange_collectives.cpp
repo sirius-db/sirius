@@ -1864,28 +1864,56 @@ TEST_CASE("sort sizing counts the planner once and rounds the worker share up",
   CHECK(mean_sort_input(estimates) == input_size{max, max});
 }
 
-TEST_CASE("sort sizing weighs a planner estimate by the rows each sender had read",
+TEST_CASE("sort sizing takes each sender's unread rows at its own row width",
           "[exchange][collectives]")
 {
   using sirius::exchange::input_estimate;
   using sirius::exchange::input_size;
-  // Four senders had each read 1,000 rows, of 1,024, 16, 16 and 16 bytes a row, when they scaled
-  // them to the planner's 4,000,000 rows. The rows read are 268 bytes wide together, and an even
-  // exchange sends each worker 1,000,000 rows of that width.
-  constexpr std::uint64_t read    = 1'000;
   constexpr std::uint64_t planned = 4'000'000;
-  std::vector<input_estimate> estimates;
-  for (std::uint64_t const width : {1'024, 16, 16, 16}) {
-    estimates.push_back({{width * read, read}, {width * planned, planned}});
+  constexpr std::size_t target    = std::size_t{16} << 20;
+  // Four senders with rows of 1,024, 16, 16 and 16 bytes, a million rows each, all still
+  // reading. An even exchange sends each worker a million rows of 268 bytes on average.
+  SECTION("senders that had read as many rows")
+  {
+    constexpr std::uint64_t read = 1'000;
+    std::vector<input_estimate> estimates;
+    for (std::uint64_t const width : {1'024, 16, 16, 16}) {
+      estimates.push_back({{width * read, read}, {width * planned, planned}});
+    }
+    auto const shares = sirius::op::share_sort_input(estimates);
+    CHECK(shares.mean == input_size{268 * planned / 4, planned / 4});
+    // 16 ranges of 16 MiB hold a worker's share. Sized by the widest sender they would be 62.
+    CHECK(sirius::op::received_sort_range_count(shares.mean, target, 1) == 16);
+    // A worker that gets its own rows back is sized at its own width: the wide sender's million
+    // rows need 62 ranges, a narrow sender's one.
+    auto const wide = sirius::op::own_sort_input(estimates[0], shares);
+    CHECK(wide == input_size{1'024 * planned / 4, planned / 4});
+    CHECK(sirius::op::sort_range_count_for(wide, target) == 62);
+    auto const narrow = sirius::op::own_sort_input(estimates[1], shares);
+    CHECK(narrow == input_size{16 * planned / 4, planned / 4});
+    CHECK(sirius::op::sort_range_count_for(narrow, target) == 1);
   }
-  auto const mean = sirius::op::mean_sort_input(estimates);
-  CHECK(mean == input_size{268 * planned / 4, planned / 4});
-  // 16 ranges of 16 MiB hold them. Sized by the widest sender alone they would be 62.
-  CHECK(sirius::op::received_sort_range_count(mean, std::size_t{16} << 20, 1) == 16);
-
-  // A sender that had read no row has nothing to weigh its estimate by: it counts as it is.
-  estimates.assign(2, input_estimate{{}, {800, 100}});
-  CHECK(sirius::op::mean_sort_input(estimates) == input_size{400, 50});
+  SECTION("senders that had read as many bytes")
+  {
+    // A sample is cut off by bytes. Of 1 MiB the wide sender had read 1,024 rows and each narrow
+    // sender 65,536. Weighed by the rows read, the narrow rows would stand for nearly all the
+    // input: 21 MB for each worker, in two ranges.
+    constexpr std::uint64_t read_bytes = std::uint64_t{1} << 20;
+    std::vector<input_estimate> estimates;
+    for (std::uint64_t const width : {1'024, 16, 16, 16}) {
+      estimates.push_back({{read_bytes, read_bytes / width}, {width * planned, planned}});
+    }
+    auto const shares = sirius::op::share_sort_input(estimates);
+    // The 3,802,368 rows not read yet, a quarter to each sender at its width, and the 4 MiB read.
+    CHECK(shares.mean == input_size{255'807'232, planned / 4});
+    CHECK(sirius::op::received_sort_range_count(shares.mean, target, 1) == 16);
+  }
+  SECTION("senders that had read no row")
+  {
+    // Each is taken at the width of its own estimate.
+    std::vector<input_estimate> const estimates(2, input_estimate{{}, {800, 100}});
+    CHECK(sirius::op::mean_sort_input(estimates) == input_size{400, 50});
+  }
 }
 
 TEST_CASE("sort sizing gives the rows no worker has counted to the workers still reading",
@@ -1912,12 +1940,12 @@ TEST_CASE("sort sizing gives the rows no worker has counted to the workers still
   estimates[1]   = {{2'048 * width, 2'048}, {3'600'000'000ULL * width, 3'600'000'000ULL}};
   auto const two = sirius::op::share_sort_input(estimates);
   // 3.6 billion less the 400,003,072 rows counted, halved.
-  CHECK(two.unread.rows == 1'599'998'464ULL);
+  CHECK(two.unread_rows == 1'599'998'464ULL);
   CHECK(sirius::op::own_sort_input(estimates[0], two).rows == 1'599'999'488ULL);
   CHECK(sirius::op::own_sort_input(estimates[1], two).rows == 1'600'000'512ULL);
 }
 
-TEST_CASE("sort sizing holds a worker's boundaries to the bytes of one range",
+TEST_CASE("sort sizing holds a worker's boundaries to its part of the sample",
           "[exchange][collectives]")
 {
   using sirius::exchange::input_estimate;
@@ -1946,13 +1974,29 @@ TEST_CASE("sort sizing holds a worker's boundaries to the bytes of one range",
     CHECK(kept.parts == 3);
     CHECK(kept.copies == 2);
   }
-  // So are the ranges a worker chose from input it had read to the end: its own sample bounds
-  // them.
+  // A worker that had read all of its input is held to its part of the sample as well. One of
+  // two workers measured 64 GiB of 1 MiB keys: 16,384 ranges of 4 MiB. Its summary is 128 of
+  // the keys. Each worker's part of that is 64 rows, which give 64 ranges with every boundary
+  // another row. 16,383 boundaries would be 16 GiB of keys.
   {
-    std::vector<input_estimate> const estimates(2, input_estimate{{4'096 * MiB, 4'096}, {}});
-    auto const kept =
-      sirius::op::size_own_sort_ranges(estimates, estimates[0], 64, 64 * MiB, 2 * MiB, 2, 2);
-    CHECK(kept.parts == 64);
+    constexpr std::uint64_t rows = 65'536;
+    std::vector<input_estimate> const estimates{{}, {{rows * MiB, rows}, {}}};
+    auto const sender =
+      sirius::op::size_own_sort_ranges(estimates, estimates[1], 16'384, 4 * MiB, 128 * MiB, 128, 2);
+    CHECK(sender.parts == 64);
+    // Reserved for with room for one row twice, since a cut can shorten the worker's part.
+    CHECK(sender.copies == 2);
+    auto const receiver =
+      sirius::op::size_own_sort_ranges(estimates, estimates[0], 1, 4 * MiB, 128 * MiB, 128, 2);
+    CHECK(receiver.parts == 64);
+  }
+  // Its rows still decide: 3 billion measured rows keep the three ranges they need, with one
+  // sampled key between two workers.
+  {
+    constexpr std::uint64_t rows = 3'000'000'000ULL;
+    std::vector<input_estimate> const estimates{{}, {{rows * MiB, rows}, {}}};
+    auto const kept = sirius::op::size_own_sort_ranges(estimates, estimates[1], 3, 0, MiB, 1, 2);
+    CHECK(kept.parts == 3);
   }
 }
 
@@ -2230,6 +2274,51 @@ TEST_CASE("a planner estimate far above the input does not multiply a worker's b
     // Each is this worker's one sampled key, cut by its fraction.
     CHECK(keys_of(*made.table) == std::vector<std::int64_t>(boundaries, std::int64_t{r}));
     CHECK(made.equal_key_fractions.size() == boundaries);
+  }
+}
+
+TEST_CASE("the ranges a worker chose from measured bytes do not multiply its boundaries",
+          "[exchange][collectives]")
+{
+  // Worker 1 has read all of its input, and its own sizing asks for 16,384 ranges from its bytes
+  // alone. Its summary is 128 keys, and worker 0 has no input. Each worker's part of the global
+  // sample is 64 rows, so each keeps 64 ranges, with every boundary another row of the sample.
+  worker_t const world = 2;
+  workers c(world);
+  constexpr std::size_t target = 64;
+  constexpr int sampled        = 128;
+  constexpr std::size_t asked  = 16'384;
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      53,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](auto, auto) {}));
+  }
+  auto const keys      = keys_table(0, 1, sampled);
+  auto const key_bytes = sampled * sizeof(std::int64_t);
+  hooks[0]->share({{}, 0, 1 << 20, 1, {}, true, {}, target}, utils::default_stream());
+  hooks[1]->share(
+    {keys->view(), 1 << 20, 1 << 20, asked, {}, true, {{asked * target, 65'536}}, target},
+    utils::default_stream());
+  wait_until([&] { return hooks[0]->ready() && hooks[1]->ready(); });
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    // 16,383 boundaries would take a row of the sample 261 times.
+    CHECK(hooks[r]->make_peak_bytes() < 8 * key_bytes);
+    auto const made = hooks[r]->make(utils::default_stream());
+    REQUIRE(made.num_partitions == 64);
+    REQUIRE(made.table != nullptr);
+    // Worker 0's part is rows 0 to 63 and worker 1's rows 64 to 127: the 63 rows after the first.
+    std::vector<std::int64_t> expected;
+    for (std::int64_t key = std::int64_t{r} * 64 + 1; key < (std::int64_t{r} + 1) * 64; ++key) {
+      expected.push_back(key);
+    }
+    CHECK(keys_of(*made.table) == expected);
+    CHECK(made.equal_key_fractions == std::vector<double>(63, 0.0));
   }
 }
 
