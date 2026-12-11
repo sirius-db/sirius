@@ -20,13 +20,18 @@
 #include "vss/kmeans_functions.hpp"
 #include "vss/pinned_column.hpp"
 
+#include <raft/core/resources.hpp>
+
 #include <rmm/device_buffer.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cuvs/preprocessing/quantize/rabitq.hpp>
+#include <cuvs/preprocessing/quantize/scalar.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -148,24 +153,42 @@ struct cluster_lists {
   /// Built with metric => 'cosine': every row (and its kept FP32 copy) divided by its norm, so a
   /// cosine join searches them as L2 over unit vectors, where |q - x|^2 = 2 (1 - cos).
   bool unit_rows{false};
-  /// INT8 lists only: FP32 [dim] offset and the one scale the codes were made with, on the
-  /// device, and the largest |x - (offset + scale * code)| over all rows.
-  std::unique_ptr<rmm::device_buffer> code_offset;
-  float code_scale{0};
+  /// INT8 lists only: the cuVS scalar quantizer the codes were made with -- a lower bound per
+  /// component and one width shared by all, so every component has the same scale and code
+  /// distances are that scale times the distances between decoded rows -- and the largest
+  /// |x - decode(code(x))| over all rows.
+  std::optional<cuvs::preprocessing::quantize::scalar::quantizer> code_quantizer;
   float code_error{0};
-  /// INT8 lists only, when set: the FP32 [dim x dim] orthogonal matrix every row (and every probe)
-  /// is rotated by before it is coded. One scale serves all components, so a component far wider
-  /// than the rest would leave the others a code or two each; a random rotation spreads the width
-  /// over all of them. Distances are unchanged, so the bounds and the FP32 re-score are too.
-  std::unique_ptr<rmm::device_buffer> code_rotation;
+  /// INT8 lists only, when set: the cuVS random rotation (make_code_rotator) every row (and every
+  /// probe) is zero-padded to code_dim() components and rotated by before it is coded. One scale
+  /// serves all components, so a component far wider than the rest would leave the others a code
+  /// or two each; a random rotation spreads the width over all of them. Distances are unchanged, so
+  /// the bounds and the FP32 re-score are too, up to code_rotation_slack: rotation_slack of
+  /// code_rotator, 0 without one.
+  std::optional<cuvs::preprocessing::quantize::rabitq::rotator<float>> code_rotator;
+  float code_rotation_slack{0};
   /// INT32 [chunk_rows + 1] offsets 0, dim, 2 dim, ... A LIST view of any chunk borrows a
   /// prefix of these, since every list in the column has the same width.
   std::unique_ptr<rmm::device_buffer> list_offsets;
 
+  /// INT8 lists only: the scale code_quantizer shares across components, width / 255, in FP32
+  /// for the bound kernels. Its rounding (2^-24 relative) is far inside their 1e-6 margins.
+  [[nodiscard]] float code_scale() const
+  {
+    using shared_scale =
+      cuvs::preprocessing::quantize::scalar::quantizer::per_dim_shared_scale_type;
+    return static_cast<float>(std::get<shared_scale>(code_quantizer->value).width / 255.0);
+  }
+
+  /// Stored components per row: dim, or the rotation's padded width for rotated INT8 codes.
+  [[nodiscard]] std::int64_t code_dim() const
+  {
+    return code_rotator ? code_rotator->padded_dim : dim;
+  }
   /// Stored bytes per row, in the list encoding.
   [[nodiscard]] std::size_t row_bytes() const
   {
-    return static_cast<std::size_t>(dim) * list_encoding_bytes(encoding);
+    return static_cast<std::size_t>(code_dim()) * list_encoding_bytes(encoding);
   }
   [[nodiscard]] std::int64_t num_chunks() const
   {
@@ -328,52 +351,51 @@ void column_min_max(float const* x,
 /// The float an order-preserving encoding from column_min_max stands for.
 float decode_ordered_float(unsigned int bits);
 
-/// A random orthogonal @p d x @p d matrix, row-major, the same for the same @p d and @p seed:
-/// Gram-Schmidt over Gaussian rows, in double precision.
-[[nodiscard]] std::vector<float> random_rotation(std::int64_t d, std::uint64_t seed);
+/// The random rotation INT8 codes of @p d-wide rows use, its state allocated on @p res's stream:
+/// cuVS's fht_kac, except where its padded width is at most 64 -- there it has no warp-per-row
+/// kernel and cuVS's dense matmul is faster (H100, 4 GB of rows: d = 64 takes 4.9 ms with matmul
+/// against 9.6 ms with fht_kac; d = 96 takes 3.6 ms with fht_kac against 7.3 ms with matmul).
+[[nodiscard]] cuvs::preprocessing::quantize::rabitq::rotator<float> make_code_rotator(
+  raft::resources const& res, std::int64_t d, std::uint64_t seed);
 
-/// out[i] = rotation x[i] for @p rows rows of @p d floats (@p rotation row-major, d x d, on the
-/// device). @p out must not alias @p x.
-void rotate_rows(float const* x,
+/// out = @p rotator's rotation of @p rows rows of @p d floats, each zero-padded to the rotator's
+/// padded_dim (a multiple of 32) first, on @p res's stream. @p out is [rows x padded_dim] and must
+/// not alias @p x. fht_kac rotates the padded rows in place in @p out; matmul cannot, so its padded
+/// rows are staged in a buffer from @p mr.
+void rotate_rows(raft::resources const& res,
+                 cuvs::preprocessing::quantize::rabitq::rotator<float> const& rotator,
+                 float const* x,
                  std::int64_t rows,
                  std::int64_t d,
-                 float const* rotation,
                  float* out,
-                 ::cuda::stream_ref stream);
+                 rmm::device_async_resource_ref mr);
 
-/// column_min_max over the rows rotate_rows would write, without writing them: false (nothing
-/// done) when that path does not apply (a width not a multiple of 16, or unaligned pointers).
-[[nodiscard]] bool rotate_rows_min_max(float const* x,
-                                       std::int64_t rows,
-                                       std::int64_t d,
-                                       float const* rotation,
-                                       unsigned int* min_bits,
-                                       unsigned int* max_bits,
-                                       ::cuda::stream_ref stream);
+/// How far rotate_rows' result for a row x may sit from an exact rotation, as a multiple of |x|
+/// (u = 2^-24 below):
+///   - fht_kac: four rounds of exact sign flips, a fast Hadamard transform over at most p padded
+///     components (log2 levels of FP32 adds, each orthogonal up to a power-of-two scale, so each
+///     adds at most u |x|), its 1/sqrt scale (rounded, then applied) and one more add level (Kac's
+///     walk): at most 4 ceil(log2 p) + 12 such errors in all.
+///   - matmul: an FP32 GEMM with the p x p matrix Q, each output a p-term dot product within
+///     gamma_p |Q_i| |x| of exact (gamma_p = p u / (1 - p u)), so gamma_p |Q|_F |x| over all, plus
+///     how far Q itself is from orthogonal: the nearest orthogonal matrix is within |Q Q^T - I|_F,
+///     measured here in double.
+[[nodiscard]] float rotation_slack(
+  raft::resources const& res, cuvs::preprocessing::quantize::rabitq::rotator<float> const& rotator);
 
-/// How far rotate_rows' result for a row x may sit from the exact rotation, as a multiple of |x|:
-/// each component is a d-term FP32 dot product with an orthonormal row (error at most about
-/// d u |x|, u = 2^-24), with the rotation itself rounded to FP32, over sqrt(d) components.
-[[nodiscard]] inline float rotation_slack(std::int64_t d)
-{
-  double const u = 1.0 / 16777216.0;
-  return static_cast<float>(std::sqrt(static_cast<double>(d)) * (static_cast<double>(d) + 2.0) * u *
-                            1.01);
-}
-
-/// out = clamp(round((x - offset) / scale), -127, 127) per component. Each row's error
-/// |x - (offset + scale * out)| + norm_slack |x| goes to row_error[i] when it is given, and raises
-/// *max_error_bits (a non-negative float's bits) when that is given; norm_slack carries an error
-/// x itself already has, such as rotation_slack for rows from rotate_rows.
-void quantize_rows_int8(float const* x,
+/// out = @p quantizer's int8 codes of the [rows x d] rows @p x, on @p res's stream. Each row's
+/// error bound |x - decode(out)| + norm_slack |x|, rounded up to FP32, goes to row_error[i] when
+/// it is given, and raises *max_error (start it at 0) when that is given; norm_slack carries an
+/// error x itself already has, such as code_rotation_slack for rotated rows.
+void quantize_rows_int8(raft::resources const& res,
+                        cuvs::preprocessing::quantize::scalar::quantizer const& quantizer,
+                        float const* x,
                         std::int64_t rows,
                         std::int64_t d,
-                        float const* offset,
-                        float scale,
                         std::int8_t* out,
                         float* row_error,
-                        unsigned int* max_error_bits,
-                        ::cuda::stream_ref stream,
+                        float* max_error,
+                        rmm::device_async_resource_ref mr,
                         float norm_slack = 0.f);
 
 /// The code-space bound an int8 search filters with: a pair within squared distance bound[r] in

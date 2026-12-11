@@ -2392,9 +2392,12 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     // INT8 codes are only ever answered by the bounded search below, which filters with them and
     // re-scores what passes in FP32; decoded on their own they would give approximate distances.
     bool const codes_int8 = _lists != nullptr && _lists->encoding == vss::list_encoding::int8;
+    // The width of the stored rows and of the probe's int8 codes: dim, or the rotation's padded
+    // width for rotated INT8 codes. The FP32 rows and probes stay dim wide.
+    auto const code_dim = _lists != nullptr ? _lists->code_dim() : dim;
     if (codes_int8 &&
         !(gemm_search_enabled() && bound_gemm_enabled && l2 && _lists->has_exact_rows() &&
-          _lists->row_sq != nullptr && vss::bound_filter_int8_supports(dim))) {
+          _lists->row_sq != nullptr && vss::bound_filter_int8_supports(code_dim))) {
       throw std::runtime_error(
         "[sirius_physical_vector_join_stream] int8 cluster lists answer only l2 joins through the "
         "bounded search (vector width a multiple of 16, at most 256, and the FP32 rows kept); "
@@ -2402,9 +2405,9 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     }
     bool int8_search =
       gemm_search_enabled() && _lists != nullptr &&
-      (!radius_join || (bound_gemm_enabled && vss::bound_filter_int8_supports(dim))) &&
+      (!radius_join || (bound_gemm_enabled && vss::bound_filter_int8_supports(code_dim))) &&
       (_lists->encoding == vss::list_encoding::uint8 || codes_int8) && _lists->row_sq != nullptr &&
-      l2 && dim % 4 == 0;
+      l2 && code_dim % 4 == 0;
     std::optional<rmm::device_uvector<std::int8_t>> probe_i8, routed_i8;
     std::optional<rmm::device_uvector<std::int32_t>> probe_sq, routed_sq;
     // The rotated probe lives as long as its codes: freed while the quantize reading it is still
@@ -2424,39 +2427,40 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
       int8_search = non_bytes_host == 0;
     }
     if (int8_search) {
-      probe_i8.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
+      probe_i8.emplace(static_cast<std::size_t>(n_left * code_dim), stream, mr);
       probe_sq.emplace(static_cast<std::size_t>(n_left), stream, mr);
-      routed_i8.emplace(static_cast<std::size_t>(max_routed * dim), stream, mr);
+      routed_i8.emplace(static_cast<std::size_t>(max_routed * code_dim), stream, mr);
       routed_sq.emplace(static_cast<std::size_t>(max_routed), stream, mr);
       if (codes_int8) {
         // The probe gets the lists' codes too, and its own exact coding error per row -- rotated
         // first, like the rows, when the lists were (the FP32 re-score keeps the unrotated probe).
         probe_code_error.emplace(static_cast<std::size_t>(n_left), stream, mr);
-        if (_lists->code_rotation) {
-          rotated_probe.emplace(static_cast<std::size_t>(n_left * dim), stream, mr);
-          vss::rotate_rows(search_queries.data_handle(),
+        if (_lists->code_rotator) {
+          rotated_probe.emplace(static_cast<std::size_t>(n_left * code_dim), stream, mr);
+          vss::rotate_rows(res,
+                           *_lists->code_rotator,
+                           search_queries.data_handle(),
                            n_left,
                            dim,
-                           static_cast<float const*>(_lists->code_rotation->data()),
                            rotated_probe->data(),
-                           stream);
+                           mr);
         }
         vss::quantize_rows_int8(
+          res,
+          *_lists->code_quantizer,
           rotated_probe ? rotated_probe->data() : search_queries.data_handle(),
           n_left,
-          dim,
-          static_cast<float const*>(_lists->code_offset->data()),
-          _lists->code_scale,
+          code_dim,
           probe_i8->data(),
           probe_code_error->data(),
           nullptr,
-          stream,
-          _lists->code_rotation ? vss::rotation_slack(dim) : 0.f);
+          mr,
+          _lists->code_rotation_slack);
       } else {
         vss::narrow_to_shifted_int8(
           search_queries.data_handle(), n_left * dim, probe_i8->data(), stream);
       }
-      vss::int8_row_sq_norms(probe_i8->data(), n_left, dim, probe_sq->data(), stream);
+      vss::int8_row_sq_norms(probe_i8->data(), n_left, code_dim, probe_sq->data(), stream);
     }
 
     // Bounded search: sweep 0 searches each row's nearest cluster and folds as usual, which gives
@@ -2519,7 +2523,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
       (_lists->tier == cucascade::memory::Tier::GPU || running_bound_rows > 0) && k_join <= 64 &&
       seed_enabled && (!codes_int8 || (small_clusters && small_batch) || running_bound_rows > 0);
     bool const bounded = int8_search && (n_probes > 1 || radius_join || codes_int8 || seedable) &&
-                         vss::bound_filter_int8_supports(dim) && bound_gemm_enabled;
+                         vss::bound_filter_int8_supports(code_dim) && bound_gemm_enabled;
     // FLOAT16 lists that kept their FP32 rows get the same two sweeps with the half-precision
     // GEMM, and an exact answer: sweep 0's nearest-cluster answers are re-scored in FP32 only to
     // give each row a bound (their largest distance) and then dropped, and sweep 1 searches every
@@ -2567,7 +2571,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
         vss::int8_code_limit(bound_rows,
                              probe_code_error->data(),
                              _lists->code_error,
-                             _lists->code_scale,
+                             _lists->code_scale(),
                              n_left,
                              limit,
                              stream,
@@ -2894,7 +2898,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                              probe_sq->data(),
                              sl.rows,
                              sl.m,
-                             dim,
+                             code_dim,
                              codes_int8 ? code_limit->data() : bound->data(),
                              *candidates,
                              stream);
@@ -2920,7 +2924,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                             : static_cast<void const*>(probe_i8->data()),
                                 f16_bounded ? static_cast<void const*>(probe_sqf->data())
                                             : static_cast<void const*>(probe_sq->data()),
-                                dim,
+                                code_dim,
                                 f16_bounded || codes_int8 ? code_limit->data() : bound->data(),
                                 *candidates,
                                 stream,
@@ -3145,7 +3149,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                count_d.data(),
                                order_d.data(),
                                n_left,
-                               dim,
+                               code_dim,
                                static_cast<int>(k_join),
                                bound->data(),
                                stream);
@@ -3164,7 +3168,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
         vss::int8_seed_upper_bound(bound->data(),
                                    probe_code_error->data(),
                                    _lists->code_error,
-                                   _lists->code_scale,
+                                   _lists->code_scale(),
                                    n_left,
                                    stream);
       }
@@ -3492,18 +3496,20 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                 nullptr,
                                 rows_c,
                                 m}
-                : bounded_slice{reinterpret_cast<std::int8_t const*>(compact) + slice.begin * dim,
-                                reinterpret_cast<std::int32_t const*>(chunk_norms) + slice.begin,
-                                slice_rows,
-                                id_base,
-                                rescore ? nullptr : id_map,
-                                rows_c,
-                                m};
+                : bounded_slice{
+                    reinterpret_cast<std::int8_t const*>(compact) + slice.begin * code_dim,
+                    reinterpret_cast<std::int32_t const*>(chunk_norms) + slice.begin,
+                    slice_rows,
+                    id_base,
+                    rescore ? nullptr : id_map,
+                    rows_c,
+                    m};
             if (running_bound_rows > 0) {
               for (std::int64_t o = 0; o < slice_rows;) {
                 auto const n = std::min(slice_rows - o, running_piece - since_merge);
                 auto piece   = sl;
-                piece.x    = static_cast<std::byte const*>(sl.x) + o * dim * (f16_bounded ? 2 : 1);
+                piece.x =
+                  static_cast<std::byte const*>(sl.x) + o * code_dim * (f16_bounded ? 2 : 1);
                 piece.x_sq = static_cast<std::byte const*>(sl.x_sq) + o * 4;
                 piece.n    = n;
                 piece.id_base += o;
@@ -3613,17 +3619,17 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                 mr);
             }
             if (int8_search) {
-              vss::gather_bytes(probe_i8->data(), dim, rows_c, m, routed_i8->data(), stream);
+              vss::gather_bytes(probe_i8->data(), code_dim, rows_c, m, routed_i8->data(), stream);
               vss::gather_int32(probe_sq->data(), rows_c, m, routed_sq->data(), stream);
               return vss::gemm_int8_topk(
                 res,
-                reinterpret_cast<std::int8_t const*>(compact) + slice.begin * dim,
+                reinterpret_cast<std::int8_t const*>(compact) + slice.begin * code_dim,
                 reinterpret_cast<std::int32_t const*>(chunk_norms) + slice.begin,
                 slice_rows,
                 routed_i8->data(),
                 routed_sq->data(),
                 m,
-                dim,
+                code_dim,
                 k_eff,
                 search_metric == cuvs::distance::DistanceType::L2SqrtExpanded && !bounded,
                 mr);

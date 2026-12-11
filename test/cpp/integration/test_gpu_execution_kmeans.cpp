@@ -1114,17 +1114,20 @@ TEST_CASE_METHOD(KMeansFixture,
                  "int8 lists over a component 300x wider than the rest give the exact answer",
                  "[integration][gpu_execution][array][vss][kmeans][lists][running_bound]")
 {
-  // One shared scale sized by component 0 leaves the other 63 components a code or two: the codes
+  // One shared scale sized by component 0 leaves the other components a code or two: the codes
   // filter little, and the answer must still be exact, whether the rows were rotated before coding
-  // (spreading component 0 over all of them) or not. Over host lists one task per probe chunk, so
+  // (spreading component 0 over all of them) or not. Rotated rows of widths 48 (a dense rotation)
+  // and 80 (fht_kac) are padded to 64 and 96 codes. Over host lists one task per probe chunk, so
   // chunks are searched concurrently.
   auto const rotate = GENERATE(std::string("1"), std::string("0"));
   auto const tier   = GENERATE(std::string("gpu"), std::string("host"));
-  auto const gen    = [](const std::string& seed) {
-    return "list_transform(range(64), lambda d: ((hash(i * 1000 + d + " + seed +
-           ") % 1000)::FLOAT / 1000.0 * CASE WHEN d = 0 THEN 300 ELSE 1 END))::FLOAT[64]";
+  auto const width  = GENERATE(std::string("48"), std::string("64"), std::string("80"));
+  auto const gen    = [&](const std::string& seed) {
+    return "list_transform(range(" + width + "), lambda d: ((hash(i * 1000 + d + " + seed +
+           ") % 1000)::FLOAT / 1000.0 * CASE WHEN d = 0 THEN 300 ELSE 1 END))::FLOAT[" + width +
+           "]";
   };
-  auto const prefix = "kmo_" + rotate + "_" + tier;
+  auto const prefix = "kmo_" + rotate + "_" + tier + "_" + width;
   run_ok("CREATE TABLE " + prefix + "_corpus AS SELECT i::INTEGER AS id, " + gen("0") +
          " AS vec FROM range(20000) t(i);");
   run_ok("CREATE TABLE " + prefix + "_probe AS SELECT i::INTEGER AS id, " + gen("5555555") +
