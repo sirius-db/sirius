@@ -112,29 +112,26 @@ class Context {
 
   /// Bind a physical plan and apply the selected Parquet footer verification policy.
   [[nodiscard]] std::expected<PreparedPlan, Error> prepare_with(
-    const Plan& plan, Bindings, PrepareOptions options) const noexcept
+    const Plan& plan, Bindings bindings, PrepareOptions options) const noexcept
   {
+    static_cast<void>(bindings);  // Bindings::local() is the only placement.
     sirius_error* diagnostic         = nullptr;
     sirius_bindings* bindings_handle = nullptr;
     auto status                      = sirius_bindings_local(&bindings_handle, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    std::unique_ptr<sirius_bindings, decltype(&sirius_bindings_destroy)> bindings{
+    std::unique_ptr<sirius_bindings, decltype(&sirius_bindings_destroy)> owned_bindings{
       bindings_handle, sirius_bindings_destroy};
 
+    sirius_prepare_options* options_handle = nullptr;
+    status                                 = sirius_prepare_options_create(
+      static_cast<sirius_source_check>(options.check_), &options_handle, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    std::unique_ptr<sirius_prepare_options, decltype(&sirius_prepare_options_destroy)>
+      owned_options{options_handle, sirius_prepare_options_destroy};
+
     sirius_prepared_plan* prepared = nullptr;
-    if (options.check_ == SourceCheck::at_open) {
-      status =
-        sirius_context_prepare(handle_, plan.handle_, bindings.get(), &prepared, &diagnostic);
-    } else {
-      sirius_prepare_options* options_handle = nullptr;
-      status                                 = sirius_prepare_options_create(
-        static_cast<sirius_source_check>(options.check_), &options_handle, &diagnostic);
-      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-      std::unique_ptr<sirius_prepare_options, decltype(&sirius_prepare_options_destroy)> owned{
-        options_handle, sirius_prepare_options_destroy};
-      status = sirius_context_prepare_with(
-        handle_, plan.handle_, bindings.get(), owned.get(), &prepared, &diagnostic);
-    }
+    status                         = sirius_context_prepare_with(
+      handle_, plan.handle_, owned_bindings.get(), owned_options.get(), &prepared, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PreparedPlan(prepared);
   }
