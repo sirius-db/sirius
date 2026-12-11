@@ -258,6 +258,34 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
 }
 
 TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a range on an integer wider than 64 bits keeps DuckDB's "
+                 "estimate",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // A Parquet file holds no 128-bit integer, so the scan's schema option gives id its type. The
+  // file, the supplied bounds and the two-row range are the same for every type.
+  run_ok("COPY (SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id FROM range(2000) t(i)) TO " +
+         dir.file_literal("typed.parquet") + " (FORMAT PARQUET, FIELD_IDS {k: 1, id: 2});");
+  auto const query = [&](std::string const& id_type) {
+    return "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+           dir.file_literal("typed.parquet") +
+           ", schema = MAP {1: {name: 'k', type: 'INTEGER', default_value: NULL}, "
+           "2: {name: 'id', type: '" +
+           id_type +
+           "', default_value: NULL}}, "
+           "column_statistics := MAP {'id': MAP {'min': '0', 'max': '1999'}}) "
+           "WHERE id >= 100 AND id < 102) s SEMI JOIN big ON s.k = big.k";
+  };
+  // Two rows fit this budget; DuckDB's estimate of the range does not.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  REQUIRE(kept_build_joins(*con, query("UBIGINT")) == 1);
+  // rows_in_value_range() multiplies in 128 bits, which holds the product only for 64-bit bounds.
+  REQUIRE(kept_build_joins(*con, query("HUGEINT")) == 0);
+  REQUIRE(kept_build_joins(*con, query("UHUGEINT")) == 0);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
                  "semi_build_left - semi / anti with and without residual match the CPU",
                  "[integration][gpu_execution][join][semi_build_left]")
 {
