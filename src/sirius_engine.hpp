@@ -71,9 +71,8 @@ class sirius_engine {
                 const std::optional<std::string>& session_label = std::nullopt);
   struct execution_inputs {
     std::shared_ptr<const operator_params> operator_options;
-    bool fuse_merges                = true;
-    bool meld_units                 = false;
-    std::optional<int> bound_device = std::nullopt;
+    bool fuse_merges = true;
+    bool meld_units  = false;
   };
   /// The active window must outlive the engine and all its operations.
   sirius_engine(const duckdb::SiriusContext::ActiveQuery& window,

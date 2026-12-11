@@ -130,9 +130,12 @@ void verify_sources(const prepared_node& node,
 {
   if (const auto* scan = std::get_if<planner::bound_parquet_scan>(&node.binding)) {
     verify_parquet_files(*scan, manager, source_check);
-    return;
+  } else if (const auto* filter = std::get_if<prepared_filter>(&node.binding)) {
+    verify_sources(*filter->input, manager, source_check);
+  } else {
+    throw prepare_failure(SIRIUS_UNSUPPORTED,
+                          "Source verification does not support this plan node");
   }
-  verify_sources(*std::get<prepared_filter>(node.binding).input, manager, source_check);
 }
 
 }  // namespace

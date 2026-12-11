@@ -23,5 +23,4 @@ struct sirius_prepared_plan {
   std::shared_ptr<duckdb::SiriusContext> engine;
   sirius::c_api::plan::owner<sirius_plan> plan;
   std::unique_ptr<const sirius::planner::prepared_node> root;
-  int device_id;
 };
