@@ -238,6 +238,26 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
 }
 
 TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a DATE range with an infinite bound keeps DuckDB's estimate",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // 7,999 rows spread over eight days and one 'infinity': a range estimated from that maximum
+  // would keep almost nothing, where a day keeps an eighth of the rows.
+  run_ok(
+    "COPY (SELECT (2 * i)::INTEGER AS k, CASE WHEN i = 7999 THEN DATE 'infinity' ELSE "
+    "DATE '2026-01-01' + (i % 8)::INTEGER END AS d FROM range(8000) t(i)) TO " +
+    dir.file_literal("dates.parquet") + " (FORMAT PARQUET);");
+  auto const query = "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+                     dir.file_literal("dates.parquet") +
+                     ") WHERE d < DATE '2026-01-02') s SEMI JOIN big ON s.k = big.k";
+  // No estimate of the 1,000 rows the range keeps fits this budget.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  REQUIRE(kept_build_joins(*con, query) == 0);
+  compare_gpu_vs_cpu(query);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
                  "semi_build_left - semi / anti with and without residual match the CPU",
                  "[integration][gpu_execution][join][semi_build_left]")
 {

@@ -541,8 +541,16 @@ static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext
         !duckdb::NumericStats::HasMinMax(*statistics)) {
       return std::nullopt;
     }
-    auto const min = transparent::integer_of(duckdb::NumericStats::Min(*statistics));
-    auto const max = transparent::integer_of(duckdb::NumericStats::Max(*statistics));
+    auto const min_value = duckdb::NumericStats::Min(*statistics);
+    auto const max_value = duckdb::NumericStats::Max(*statistics);
+    // A DATE bound of infinity is a sentinel day number, not a value the rows are spread up to.
+    if (type.id() == duckdb::LogicalTypeId::DATE &&
+        (!duckdb::Value::IsFinite(duckdb::DateValue::Get(min_value)) ||
+         !duckdb::Value::IsFinite(duckdb::DateValue::Get(max_value)))) {
+      return std::nullopt;
+    }
+    auto const min = transparent::integer_of(min_value);
+    auto const max = transparent::integer_of(max_value);
     if (!min || !max || *max < *min) { return std::nullopt; }
     auto low  = *min;
     auto high = *max;
