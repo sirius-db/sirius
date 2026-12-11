@@ -79,7 +79,6 @@
 #include <regex>
 #include <string>
 #include <tuple>
-#include <utility>
 #include <vector>
 
 namespace sirius {
@@ -312,35 +311,42 @@ bool holds_signed_minimum(cudf::column_view const& column,
 }
 
 /**
- * @brief Throws not_implemented_exception, requesting runtime CPU replay, when a valid row of
+ * @brief Throws invalid_input_exception, an overflow error as DuckDB raises, when a valid row of
  * @p exact lies outside @p type, an 8- or 16-bit integer type. Synchronizes the stream.
  *
- * DuckDB raises an overflow error there, where a cuDF kernel writing @p type wraps. Replay lets
- * DuckDB decide, since it may not evaluate the row, as when another condition of an AND excludes
- * it. NULL rows are ignored.
+ * @p exact holds the exact results of @p op, which a cuDF kernel writing @p type would wrap. With
+ * fallback enabled, runtime CPU replay then lets DuckDB raise its own error, or none for a row it
+ * does not evaluate. NULL rows are ignored.
  */
 void require_in_promoted_integer_range(cudf::column_view const& exact,
                                        logical_type const& type,
+                                       cudf::binary_operator op,
                                        ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
-  auto const [minimum, maximum] = [&]() -> std::pair<__int128_t, __int128_t> {
+  struct bounds {
+    __int128_t minimum;
+    __int128_t maximum;
+    char const* name;  ///< DuckDB's name in its overflow error
+  };
+  auto const [minimum, maximum, name] = [&]() -> bounds {
     switch (type.id()) {
       case type_id::TINYINT:
-        return {std::numeric_limits<int8_t>::min(), std::numeric_limits<int8_t>::max()};
+        return {std::numeric_limits<int8_t>::min(), std::numeric_limits<int8_t>::max(), "INT8"};
       case type_id::SMALLINT:
-        return {std::numeric_limits<int16_t>::min(), std::numeric_limits<int16_t>::max()};
-      case type_id::UTINYINT: return {0, std::numeric_limits<uint8_t>::max()};
-      case type_id::USMALLINT: return {0, std::numeric_limits<uint16_t>::max()};
+        return {std::numeric_limits<int16_t>::min(), std::numeric_limits<int16_t>::max(), "INT16"};
+      case type_id::UTINYINT: return {0, std::numeric_limits<uint8_t>::max(), "UINT8"};
+      case type_id::USMALLINT: return {0, std::numeric_limits<uint16_t>::max(), "UINT16"};
       default: throw internal_exception("expected an 8- or 16-bit integer type");
     }
   }();
   // nullopt: no valid row.
   auto const range = compute_exact_numeric_range(exact, stream, mr);
   if (!range || (range->minimum >= minimum && range->maximum <= maximum)) { return; }
-  throw not_implemented_exception(
-    "[expression_evaluator:function] Integer arithmetic overflows its 8- or 16-bit type; "
-    "falling back to DuckDB");
+  auto const operation = op == cudf::binary_operator::ADD   ? "addition"
+                         : op == cudf::binary_operator::SUB ? "subtraction"
+                                                            : "multiplication";
+  throw invalid_input_exception("Overflow in {} of {}", operation, name);
 }
 
 }  // namespace
@@ -761,7 +767,7 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
         (op == cudf::binary_operator::ADD || op == cudf::binary_operator::SUB ||
          op == cudf::binary_operator::MUL)) {
       auto const exact = apply(cudf::data_type{cudf::type_id::INT64});
-      require_in_promoted_integer_range(exact->view(), alt.return_type(), _stream, _mr);
+      require_in_promoted_integer_range(exact->view(), alt.return_type(), op, _stream, _mr);
       return evaluate_result(cudf::cast(exact->view(), output_type, _stream, _mr));
     }
     return evaluate_result(apply(output_type));

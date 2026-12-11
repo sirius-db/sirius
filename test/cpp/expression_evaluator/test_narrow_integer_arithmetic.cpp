@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -155,6 +156,20 @@ limit_case<T> limit_case_for(function_id function)
               {static_cast<T>(limits::max() / 2), static_cast<T>(limits::min() / 2)},
               static_cast<T>(limits::max() / 2 + 1)};
   }
+}
+
+/// The GPU's overflow error for @p function on T, named as DuckDB names them.
+template <typename T>
+std::string overflow_message(function_id function)
+{
+  auto const operation = function == function_id::add   ? "addition"
+                         : function == function_id::sub ? "subtraction"
+                                                        : "multiplication";
+  auto const type      = std::is_same_v<T, int8_t>    ? "INT8"
+                         : std::is_same_v<T, int16_t> ? "INT16"
+                         : std::is_same_v<T, uint8_t> ? "UINT8"
+                                                      : "UINT16";
+  return std::string("Overflow in ") + operation + " of " + type;
 }
 
 }  // namespace
@@ -299,7 +314,7 @@ TEMPLATE_TEST_CASE("narrow integer arithmetic - a result at a limit of its type 
   CHECK(copy_bool_column_to_host(compared->view().column(0)) == expected_mask);
 }
 
-TEMPLATE_TEST_CASE("narrow integer arithmetic - a result past a limit of its type falls back",
+TEMPLATE_TEST_CASE("narrow integer arithmetic - a result past a limit of its type overflows",
                    "[expression_evaluator][narrow_integer_arithmetic]",
                    int8_t,
                    int16_t,
@@ -312,20 +327,22 @@ TEMPLATE_TEST_CASE("narrow integer arithmetic - a result past a limit of its typ
   auto const function = GENERATE(function_id::add, function_id::sub, function_id::mul);
   CAPTURE(strategy, function);
 
-  // DuckDB raises an overflow error on the last row. Writing the result in the declared type would
-  // wrap it instead; runtime CPU replay lets DuckDB raise the error.
+  // DuckDB raises an overflow error on the last row, which writing the result in the declared type
+  // would wrap instead.
   auto const limit = limit_case_for<TestType>(function);
   auto values      = limit.in_range;
   values.push_back(limit.overflowing);
   auto const input   = table_of(values);
   auto const wrapped = apply(function, limit.overflowing, limit.operand);
+  auto const project = [&] {
+    return evaluate(*arithmetic<TestType>(function, reference<TestType>(), literal(limit.operand)),
+                    input->view(),
+                    strategy);
+  };
 
   // #0 <function> <operand>
-  CHECK_THROWS_AS(
-    evaluate(*arithmetic<TestType>(function, reference<TestType>(), literal(limit.operand)),
-             input->view(),
-             strategy),
-    sirius::not_implemented_exception);
+  CHECK_THROWS_AS(project(), sirius::invalid_input_exception);
+  CHECK_THROWS_WITH(project(), overflow_message<TestType>(function));
   // (#0 <function> <operand>) = <the wrapped result>, which wrapping would make true.
   CHECK_THROWS_AS(evaluate(*make_cmp(comparison_type::equal,
                                      arithmetic<TestType>(
@@ -333,7 +350,7 @@ TEMPLATE_TEST_CASE("narrow integer arithmetic - a result past a limit of its typ
                                      literal(wrapped)),
                            input->view(),
                            strategy),
-                  sirius::not_implemented_exception);
+                  sirius::invalid_input_exception);
 }
 
 TEMPLATE_TEST_CASE("narrow integer arithmetic - a NULL row does not overflow",
