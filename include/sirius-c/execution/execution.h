@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <sirius-c/arrow.h>
 #include <sirius-c/error.h>
 
 #ifdef __cplusplus
@@ -15,8 +16,37 @@ extern "C" {
  */
 typedef struct sirius_execution sirius_execution;
 
-/** Reserved for the output reader returned by a future version of start. */
+/** The single host result of a local execution. A reader may move between threads and must be
+ * used by one thread at a time. It can be used independently of the execution handle.
+ * The reader combines output from all admitted GPUs without guaranteeing row order.
+ */
 typedef struct sirius_batch_reader sirius_batch_reader;
+
+/** Export the result schema, available as soon as start succeeds. The caller owns the
+ * returned schema and releases it through out_schema->release. Its lifetime is independent
+ * of the reader. out_schema must be writable and must not hold an unreleased schema.
+ */
+SIRIUS_EXPORT sirius_status sirius_batch_reader_get_schema(const sirius_batch_reader* reader,
+                                                           struct ArrowSchema* out_schema,
+                                                           sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+
+/** Read one materialized batch, blocking until the execution retires.
+ *
+ * On success, a NULL out_array->release marks end of output. Otherwise, the caller owns
+ * the batch and releases it through out_array->release. A batch can outlive the reader and
+ * execution handles. Subsequent reads after end of output return end of output. A query
+ * failure is returned on every read, with the same status as sirius_execution_wait().
+ * out_array must be writable and must not hold an unreleased batch.
+ */
+SIRIUS_EXPORT sirius_status sirius_batch_reader_next(sirius_batch_reader* reader,
+                                                     struct ArrowArray* out_array,
+                                                     sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+
+/** Release the reader, discarding unread batches and stopping further materialization.
+ * The execution continues and can still be waited on. A NULL handle is allowed.
+ */
+SIRIUS_EXPORT void sirius_batch_reader_destroy(sirius_batch_reader* reader) SIRIUS_C_NOEXCEPT;
 
 /** Counts of batches and rows that reached the end of a successful execution. */
 typedef struct sirius_execution_report {

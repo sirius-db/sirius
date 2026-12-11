@@ -194,7 +194,7 @@ TEST_CASE("public execution can be destroyed while queued for admission",
   const auto status           = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
   prepared.reset(slot);
   execution.reset(started);
-  CHECK(reader == nullptr);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
   REQUIRE(status == SIRIUS_SUCCESS);
 
   const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -243,8 +243,8 @@ TEST_CASE("public execution cancels a running query when destroyed",
   const auto status =
     sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
   prepared.reset(slot);
-  auto execution = own<sirius_execution_destroy>(started);
-  CHECK(reader == nullptr);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
   REQUIRE(status == SIRIUS_SUCCESS);
   REQUIRE(running.wait_for(10s) == std::future_status::ready);
   CHECK(context->engine->admission_counts().active_queries == 1);
@@ -288,8 +288,8 @@ TEST_CASE("public execution filters the expected values",
   const auto status =
     sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
   prepared.reset(slot);
-  auto execution = own<sirius_execution_destroy>(started);
-  CHECK(reader == nullptr);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
   REQUIRE(status == SIRIUS_SUCCESS);
   started = execution.release();
   sirius_execution_report report{};
