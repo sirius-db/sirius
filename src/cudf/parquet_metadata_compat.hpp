@@ -23,7 +23,7 @@
 
 namespace sirius::cudf_compat {
 
-// cuDF returns a metadata value in 26.10 and shared ownership in newer builds.
+// cuDF 26.12 returns a metadata value and newer builds return shared ownership.
 inline std::shared_ptr<cudf::io::parquet::FileMetaData const> share_parquet_metadata(
   cudf::io::parquet::FileMetaData metadata)
 {

@@ -13,7 +13,6 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
-#include <cudf/version_config.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
@@ -83,12 +82,8 @@ inline rmm::device_buffer copy_bitmask_as_data(cudf::column_view const& source,
                                                rmm::device_async_resource_ref mr)
 {
   auto mask = cudf::copy_bitmask(source, stream, mr);
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12)
   // CUDA mask buffers count elements, while the sidecar and column data count bytes.
   return rmm::device_buffer(mask.data(), mask.size() * sizeof(*mask.data()), stream, mr);
-#else
-  return mask;
-#endif
 }
 
 struct compressible_output {
