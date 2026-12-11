@@ -23,7 +23,6 @@
 #include <duckdb/function/table_function.hpp>
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -309,10 +308,13 @@ inline uint64_t rows_in_value_range(
   low  = std::max(low, min);
   high = std::min(high, max);
   if (high < low) { return 0; }
-  // Both widths are exact; only their ratio is rounded.
-  return static_cast<uint64_t>(
-    std::ceil(static_cast<double>(scan_rows) * static_cast<double>(high - low + 1) /
-              static_cast<double>(max - min + 1)));
+  // Exact ceiling division. The bounds come from columns of at most 64 bits, so each width is at
+  // most 2^64 and the product fits in 128 bits; the kept width is at most the whole, so the result
+  // is at most scan_rows. A double would round a count near 2^64 up to a value no uint64_t holds.
+  auto const kept  = static_cast<unsigned __int128>(high - low + 1);
+  auto const whole = static_cast<unsigned __int128>(max - min + 1);
+  return static_cast<uint64_t>((static_cast<unsigned __int128>(scan_rows) * kept + whole - 1) /
+                               whole);
 }
 
 /// Size of one input of the plan, a GPU scan or a streaming source: a row count and per-row

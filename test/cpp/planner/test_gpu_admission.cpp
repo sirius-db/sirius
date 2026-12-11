@@ -899,4 +899,9 @@ TEST_CASE("rows_in_value_range keeps the range's share of an evenly spread colum
   // Bounds past 2^53 stay exact: one of eight values keeps an eighth of the rows.
   constexpr int64_t base = int64_t{1} << 53;
   CHECK(rows_in_value_range(8000, base, base + 7, base, base) == 1000);
+  // A count near 2^64 stays exact and within uint64_t, where a double rounds it up to 2^64.
+  constexpr uint64_t all = std::numeric_limits<uint64_t>::max();
+  constexpr __int128 top = __int128{1} << 63;
+  CHECK(rows_in_value_range(all, 0, top, 1, top) == all - 1);
+  CHECK(rows_in_value_range(all, 0, all, 0, all) == all);
 }
