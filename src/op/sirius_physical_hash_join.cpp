@@ -2548,6 +2548,22 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         // after the sync, so a throw (an OOM retry) leaves no half-built table in the slot.
         std::unique_ptr<cudf::filtered_join> filtered_table;
         std::unique_ptr<correlated_mark_build> correlated_mark;
+        // A streamed RIGHT join's counts or flags, allocated before its hash table is stored: an
+        // OOM here then leaves no table in the slot for the retry to build a second one beside.
+        std::unique_ptr<rmm::device_uvector<std::int64_t>> match_counts;
+        std::unique_ptr<rmm::device_uvector<std::uint8_t>> matched;
+        if (streams_right_join()) {
+          auto const build_rows =
+            static_cast<std::size_t>(get_cudf_table_view(input_batches[1]).num_rows());
+          if (_build_counts) {
+            match_counts = std::make_unique<rmm::device_uvector<std::int64_t>>(build_rows, stream);
+            CUDF_CUDA_TRY(cudaMemsetAsync(
+              match_counts->data(), 0, build_rows * sizeof(std::int64_t), stream.get()));
+          } else {
+            matched = std::make_unique<rmm::device_uvector<std::uint8_t>>(build_rows, stream);
+            CUDF_CUDA_TRY(cudaMemsetAsync(matched->data(), 0, build_rows, stream.get()));
+          }
+        }
         if (join_type == duckdb::JoinType::MARK || join_type == duckdb::JoinType::SEMI ||
             join_type == duckdb::JoinType::ANTI) {
           // MARK/SEMI/ANTI: build a reusable filtered_join on the right (filter) keys; each probe
@@ -2582,20 +2598,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         } else {
           slot.hash_table = std::make_unique<cudf::hash_join>(build_keys, compare_nulls(), stream);
         }
-        if (streams_right_join()) {
-          auto const build_rows =
-            static_cast<std::size_t>(get_cudf_table_view(input_batches[1]).num_rows());
-          if (_build_counts) {
-            slot.build_match_counts =
-              std::make_unique<rmm::device_uvector<std::int64_t>>(build_rows, stream);
-            CUDF_CUDA_TRY(cudaMemsetAsync(
-              slot.build_match_counts->data(), 0, build_rows * sizeof(std::int64_t), stream.get()));
-          } else {
-            slot.build_matched =
-              std::make_unique<rmm::device_uvector<std::uint8_t>>(build_rows, stream);
-            CUDF_CUDA_TRY(cudaMemsetAsync(slot.build_matched->data(), 0, build_rows, stream.get()));
-          }
-        }
+        slot.build_match_counts = std::move(match_counts);
+        slot.build_matched      = std::move(matched);
         stream.sync();  // Ensure the hash table is fully built before we allow any probe
                         // batches to proceed.
         if (filtered_table) {

@@ -648,3 +648,51 @@ TEST_CASE("hash_join streamed RIGHT: two partitions, each key counted in its own
   std::ranges::sort(out.counts);
   CHECK(out.counts == want);
 }
+
+TEST_CASE("hash_join streamed RIGHT: a build attempt that runs out of memory keeps no hash table",
+          "[hash_join][streamed_right]")
+{
+  auto const spec =
+    GENERATE(std::optional<count_spec>{count_spec{0, 1, 0}}, std::optional<count_spec>{});
+
+  // The device bytes the join still holds after the first attempt of its build task, and whether
+  // that attempt ran to its end. The attempt fails its fail_at-th allocation, if it gets that far.
+  auto const held_after = [&](std::optional<std::size_t> fail_at) {
+    failing_allocator allocator;
+    auto h      = make_harness(spec);
+    auto& space = *gpu_space();
+    size_as_build_probe(*h, 1);
+    h->hash_join->push_data_batch_partitioned("build", make_batch({k_build}, space), 0);
+    h->hash_join->push_data_batch_partitioned("default", probe_batch(k_probe[0], space), 0);
+    h->build_src_pipeline->finished = true;
+    h->probe_src_pipeline->finished = true;
+
+    auto tasks = create_tasks(*h);
+    REQUIRE(tasks.size() == 1);
+    auto const stream = default_stream();
+    tasks[0]->prepare_for_processing(gpu_space(), stream);
+    auto const before = allocator.resource.state->live;
+    if (fail_at) { allocator.fail_next(*fail_at); }
+    bool ended = true;
+    try {
+      (void)h->hash_join->execute(*tasks[0], stream);
+    } catch (rmm::out_of_memory const&) {
+      ended = false;
+    }
+    allocator.disarm();
+    stream.sync();
+    return std::pair{allocator.resource.state->live - before, ended};
+  };
+
+  // A finished build keeps its hash table and one count or flag per build row.
+  auto const [built, built_ended] = held_after(std::nullopt);
+  REQUIRE(built_ended);
+  REQUIRE(built > 0);
+  for (std::size_t fail_at = 0;; ++fail_at) {
+    auto const [held, ended] = held_after(fail_at);
+    if (ended) { break; }
+    INFO("allocation " << fail_at << ": " << held << " bytes held, " << built << " when built");
+    // Nothing while the build has to run again, all of it once only the probe has to.
+    CHECK((held == 0 || held == built));
+  }
+}
