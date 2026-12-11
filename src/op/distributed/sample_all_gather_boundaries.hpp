@@ -18,6 +18,7 @@
 
 #include "exchange/transport.hpp"
 #include "op/cross_worker_sort_boundaries.hpp"
+#include "op/distributed/sort_range_sizing.hpp"
 
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -128,8 +129,8 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! - the merged sample, when more than one worker sent a summary.
   //! - the range exchange's boundaries. It takes world - 1 rows, so a sample with fewer rows
   //!   gives a row more than once.
-  //! - this worker's own boundaries, when it keeps more than one partition.
-  //! The incoming size may require multiple boundary copies of a sample row.
+  //! - this worker's own boundaries, when it keeps more than one partition. With the split a
+  //!   sample row can be several of them: see size_own_sort_ranges() for the count and its limit.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
 
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.
@@ -140,11 +141,15 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   [[nodiscard]] bool holds_gathered_samples() const;
 
  private:
+  //! The ranges this worker keeps of a sort that splits equal keys, from every worker's estimate
+  //! and the summaries @p gather holds.
+  [[nodiscard]] own_sort_ranges own_ranges(exchange::pending_all_gather const& gather) const;
+
   //! What make() does with the summaries: sets the range exchange's boundaries and returns this
-  //! worker's, from @p gathered.
+  //! worker's @p num_parts ranges, from @p gathered.
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
-    exchange::input_size expected_input,
+    std::size_t num_parts,
     telemetry::batch_telemetry_info const& telemetry,
     ::cuda::stream_ref stream);
 
@@ -156,8 +161,10 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   set_exchange_boundaries_fn _set_exchange_boundaries;
   std::chrono::milliseconds _timeout;
   std::function<void()> _wake;
-  //! From share()'s request, for make().
-  std::size_t _num_parts          = 1;
+  //! From share()'s request, for make(). _num_parts is the count this worker's own sizing chose
+  //! and _input its estimate of its input, empty for a sort that keeps equal keys together.
+  std::size_t _num_parts = 1;
+  exchange::input_estimate _input{};
   bool _split_equal_keys          = false;
   std::size_t _target_range_bytes = 0;
   telemetry::batch_telemetry_info _telemetry;
