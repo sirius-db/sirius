@@ -28,6 +28,7 @@
 #include <helper/type_conversions.hpp>
 #include <op/scan/parquet_scan_types.hpp>
 #include <planner/distributed_plan.hpp>
+#include <planner/key_range_split.hpp>
 #include <planner/sirius_physical_plan_generator.hpp>
 #include <planner/substrait_scan_ranges.hpp>
 #include <sirius/exception.hpp>
@@ -241,6 +242,10 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
   ranged.key_columns     = {1, 4};
   ranged.column_order    = {cudf::order::DESCENDING, cudf::order::ASCENDING};
   ranged.null_precedence = {cudf::null_order::AFTER, cudf::null_order::BEFORE};
+  exchange_spec key_ranged;
+  key_ranged.routing        = exchange_spec::mode::key_range;
+  key_ranged.key_columns    = {3};
+  key_ranged.key_boundaries = {-5, 1'000'000'000'000};
   exchange_spec gathered;
   gathered.routing      = exchange_spec::mode::gather;
   gathered.target       = 3;
@@ -248,8 +253,14 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
   description.exchanges = {{hashed, false},
                            {exchange_spec{.routing = exchange_spec::mode::broadcast}, false},
                            {ranged, false},
+                           {key_ranged, false},
                            {gathered, true}};
   description.joins     = {{.broadcast = true},
+                           {.key_range = plan_description::join::key_range_join::both},
+                           {.key_range      = plan_description::join::key_range_join::build,
+                            .filters        = plan_description::join::filter_publication::merged,
+                            .bloom_keys     = 1024,
+                            .filter_streams = 1},
                            {.filters = plan_description::join::filter_publication::cancelled},
                            {.filters        = plan_description::join::filter_publication::merged,
                             .bloom_keys     = std::uint64_t{1} << 20,
@@ -266,7 +277,7 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
   CHECK(decode(encode(plan_description{})) == plan_description{});
   // What differs in one record differs in the bytes: the workers compare them.
   auto other = description;
-  other.joins[2].bloom_keys += 1;
+  other.joins[4].bloom_keys += 1;
   CHECK(encode(other) != bytes);
 
   SECTION("bytes that are not a whole description are refused")
@@ -285,8 +296,8 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
     CHECK_THROWS_AS(decode(many), sirius::invalid_input_exception);
     // Another layout.
     auto later = bytes;
-    later[0]   = '\x03';
-    CHECK_THROWS_WITH(decode(later), Catch::Matchers::ContainsSubstring("layout 3"));
+    later[0]   = '\x04';
+    CHECK_THROWS_WITH(decode(later), Catch::Matchers::ContainsSubstring("layout 4"));
   }
 
   SECTION("decode refuses invalid enum values and inconsistent scan records")
@@ -306,12 +317,13 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
     plan_description one_exchange;
     one_exchange.exchanges = {{one_key, false}};
     REQUIRE(decode(encode(one_exchange)) == one_exchange);
-    refused(one_exchange, 3, 4);   // the routing
-    refused(one_exchange, 10, 2);  // the key's order
-    refused(one_exchange, 12, 2);  // its NULL order
+    refused(one_exchange, 3, 5);   // the routing
+    refused(one_exchange, 11, 2);  // the key's order
+    refused(one_exchange, 13, 2);  // its NULL order
     plan_description one_join;
     one_join.joins.emplace_back();
-    refused(one_join, 5, 3);  // what becomes of the join's filters
+    refused(one_join, 4, 4);  // which side stays by key range
+    refused(one_join, 6, 3);  // what becomes of the join's filters
     // A scan has the size of each of its files, or of none.
     plan_description one_scan;
     one_scan.scans = {{.files = {"/data/a", "/data/b"}, .bytes = {7}}};
@@ -457,6 +469,51 @@ TEST_CASE("assign_files_to_worker takes this worker's share of a table's files",
     CHECK(same.resolved_file_ranges == info.resolved_file_ranges);
     CHECK(follower.bound == 1);
     CHECK(follower.made.empty());
+  }
+
+  SECTION(
+    "a scan split by key range reads its share's row groups, and the record holds every share")
+  {
+    using sirius::planner::file_byte_range;
+    using sirius::planner::plan_scans;
+    as_worker(1, 2);
+    // A byte at each row group's start: worker 1 reads two row groups of /a and one of /b.
+    sirius::planner::key_range_split split;
+    split.worker = 1;
+    split.shares = {{{0, {{4, 1}}}}, {{0, {{4, 1}, {40, 1}}}, {1, {{4, 1}}}}};
+    std::vector<std::string> const files{"/no/such/a", "/no/such/b"};
+    plan_scans own;
+    sirius::op::scan::parquet_ingestible_table_info info;
+    assign_files_to_worker(info, files, params, {{64}, {32}}, &own, &split);
+    CHECK(info.resolved_file_paths == files);
+    using ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    CHECK(info.resolved_file_ranges == std::vector<ranges>{{{4, 1}, {40, 1}}, {{4, 1}}});
+    CHECK(info.resolved_file_bytes == std::vector<std::uint64_t>{64, 32});
+    REQUIRE(own.made.size() == 1);
+    CHECK(own.made[0].shards == std::vector<std::vector<file_byte_range>>{
+                                  {{0, 4, 1}}, {{0, 4, 1}, {0, 40, 1}, {1, 4, 1}}});
+    // A follower that split its table on other boundaries made another record, which is refused.
+    plan_scans follower;
+    follower.given = &own.made;
+    auto other     = split;
+    other.shares[0].push_back({1, {{4, 1}}});
+    sirius::op::scan::parquet_ingestible_table_info theirs;
+    CHECK_THROWS_AS(assign_files_to_worker(theirs, files, params, {{64}, {32}}, &follower, &other),
+                    sirius::invalid_input_exception);
+  }
+
+  SECTION("a remote table split by key range needs no file per worker, and reads its row groups")
+  {
+    as_worker(2, 3);
+    sirius::planner::key_range_split split;
+    split.worker = 2;
+    split.shares = {{{0, {{4, 1}}}}, {{0, {{8, 1}}}}, {{1, {{4, 1}}}}};
+    sirius::op::scan::parquet_ingestible_table_info info;
+    assign_files_to_worker(info, {"s3://b/0", "s3://b/1"}, params, {}, nullptr, &split);
+    CHECK(info.resolved_file_paths == std::vector<std::string>{"s3://b/1"});
+    CHECK(info.resolved_file_ranges ==
+          std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>>{{{4, 1}}});
+    CHECK(info.resolved_file_bytes.empty());
   }
 
   SECTION("a file that the file system cannot size is refused as a list of other files is")

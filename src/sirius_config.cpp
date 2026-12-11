@@ -678,6 +678,7 @@ try {
   ops.enable_low_cardinality_groupby      = op.enable_low_cardinality_groupby.get();
   ops.enable_batch_properties             = op.enable_batch_properties.get();
   ops.batch_properties_verify             = op.batch_properties_verify.get();
+  ops.distributed_key_range_splits        = op.distributed_key_range_splits.get();
   ops.late_materialization_min_boundaries = op.late_materialization_min_boundaries.get();
   ops.late_materialization_min_value_x_boundaries =
     op.late_materialization_min_value_x_boundaries.get();

@@ -34,6 +34,7 @@ class gpu_ingestible;
 }  // namespace sirius::op::scan
 
 namespace sirius::planner {
+struct key_range_split;
 struct scan_key_order;
 struct scan_column_bounds;
 }  // namespace sirius::planner
@@ -198,6 +199,8 @@ class sirius_physical_table_scan : public sirius_physical_operator {
   uint64_t contract_finalize_generation = 0;
   bool host_export_available            = true;
   std::optional<scan::pre_decline> pre_declined;
+  /// Distributed: this worker's share of the table by key range, which replaces its byte range.
+  std::shared_ptr<sirius::planner::key_range_split const> key_range;
   /// The key column its batches are checked ascending on (enable_batch_properties).
   std::shared_ptr<sirius::planner::scan_key_order const> key_order;
   /// Bounds on its output columns from the files\' statistics (enable_batch_properties).

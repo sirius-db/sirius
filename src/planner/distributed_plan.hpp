@@ -66,6 +66,7 @@ struct operator_params;
 namespace sirius::planner {
 
 struct connector;
+struct key_range_split;
 class plan_scans;
 
 /// A split, the unit of scan work: bytes `[start, start + length)` of file `file` (an index into
@@ -102,6 +103,14 @@ struct plan_description {
       cancelled,  ///< Too small a build, or a join type whose filter cannot wait for a merge.
       merged,     ///< Every worker's Bloom filter is merged.
     };
+    /// Where a side split by key range (planner/key_range_split.hpp) on a join key stays.
+    enum class key_range_join : std::uint8_t {
+      none,   ///< Neither does.
+      both,   ///< Both sides, split on the same boundaries: their rows meet where they are.
+      probe,  ///< The probe side; the build side is exchanged by the probe's key ranges.
+      build,  ///< The build side; the probe side is exchanged by the build's key ranges.
+    };
+    key_range_join key_range = key_range_join::none;
     /// The build side goes whole to every worker, and the probe side stays where it is.
     bool broadcast             = false;
     filter_publication filters = filter_publication::none;
@@ -320,16 +329,20 @@ class plan_scans : public duckdb::ClientContextState {
  * @param listed_bytes The size of each of @p files where the listing that found them gave one
  *        (a glob's does), in the order of @p files. A file without one, and every file when this
  *        is empty, is asked of the file system: one call per file.
+ * @param split The key-range split of the scan, or null. With one, the record's shards are the
+ *        split's shares, by row group, instead of byte ranges.
  *
- * @throws sirius::not_implemented_exception for a remote table of fewer files than workers, or a
- *         scan that reads `filename` or `file_index`, which each worker would number from 0.
+ * @throws sirius::not_implemented_exception for a remote table of fewer files than workers that
+ *         is not split by key range, or a scan that reads `filename` or `file_index`, which each
+ *         worker would number from 0.
  * @throws sirius::invalid_input_exception as build_shards and plan_scans::bind do.
  */
 void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
                             std::vector<std::string> files,
                             operator_params const& op_params,
                             std::vector<std::optional<std::uint64_t>> const& listed_bytes = {},
-                            plan_scans* scans = nullptr);
+                            plan_scans* scans                                             = nullptr,
+                            key_range_split const* split = nullptr);
 
 /**
  * @brief Refuses, in distributed mode, a scan that @p source would lower to a read no worker split:

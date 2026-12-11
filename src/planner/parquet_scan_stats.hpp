@@ -44,9 +44,11 @@ namespace sirius::planner {
 
 /// A row group's statistics on a key column.
 struct key_row_group {
-  std::int64_t min  = 0;
-  std::int64_t max  = 0;
-  std::int64_t rows = 0;
+  std::int64_t min          = 0;
+  std::int64_t max          = 0;
+  std::int64_t rows         = 0;
+  bool may_have_nulls       = true;
+  std::int64_t start_offset = 0;
 };
 
 /**
@@ -139,8 +141,10 @@ struct scan_key_order {
 
 /**
  * @brief Sets `key_order` on each Parquet scan of @p root that has a key column (scan_keys) whose
- * row groups are ascending on it: the key of the most rows. The scan's batches take the key's
- * bounds over the whole scan from plan_scan_column_bounds.
+ * row groups are ascending on it. A scan split by key range (planner/key_range_split.hpp) gets
+ * its split's column, ordering the row groups of its share; otherwise the key of the most rows. The
+ * scan's batches take the key's bounds over the whole scan from plan_scan_column_bounds. Call after
+ * plan_key_range_splits.
  *
  * @return The number of scans given a key order.
  */
@@ -156,7 +160,8 @@ struct scan_column_bounds {
 
 /**
  * @brief Sets `column_bounds` on each Parquet scan of @p root with a signed integer, DATE or
- * DECIMAL output column whose row groups all have exact statistics.
+ * DECIMAL output column whose row groups all have exact statistics. A scan split by key range is
+ * bounded by the row groups of its share. Call after plan_key_range_splits.
  *
  * @return The number of scans given column bounds.
  */
