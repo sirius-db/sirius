@@ -604,24 +604,39 @@ TEST_CASE("hash_join streamed RIGHT: two partitions, each key counted in its own
 
   // The hint claims partition 1's build while partition 0's task is in flight, and that task
   // ends before the creator asks for input: partition 0 can emit by then.
-  auto const hint = h->hash_join->get_next_task_hint();
+  auto hint = h->hash_join->get_next_task_hint();
   REQUIRE(hint.has_value());
   REQUIRE(hint->hint == TaskCreationHint::READY);
   run(first[0]);
 
-  // The creator's worker asks until the join has no input: partition 0's emit task and the
-  // claimed build of partition 1 both come out of this one request.
-  std::vector<std::unique_ptr<operator_data>> tasks;
-  while (auto input = h->hash_join->get_next_task_input_data()) {
-    tasks.push_back(std::move(input));
-  }
-  REQUIRE(tasks.size() == 2);
-  for (auto& task : tasks) {
-    run(task);
-  }
-  for (auto more = create_tasks(*h); !more.empty(); more = create_tasks(*h)) {
-    for (auto& task : more) {
+  SECTION("a request that asks until the join has no input")
+  {
+    // The creator's worker: partition 0's emit task and the claimed build of partition 1 both
+    // come out of this one request.
+    std::vector<std::unique_ptr<operator_data>> tasks;
+    while (auto input = h->hash_join->get_next_task_input_data()) {
+      tasks.push_back(std::move(input));
+    }
+    REQUIRE(tasks.size() == 2);
+    for (auto& task : tasks) {
       run(task);
+    }
+    for (auto more = create_tasks(*h); !more.empty(); more = create_tasks(*h)) {
+      for (auto& task : more) {
+        run(task);
+      }
+    }
+  }
+  SECTION("a request that stops after one task")
+  {
+    // A lookahead request. Both inputs are closed and no task is in flight between two hints, so
+    // a hint that waits for input would wait forever: the claimed build has to come out.
+    while (hint) {
+      REQUIRE(hint->hint == TaskCreationHint::READY);
+      auto input = h->hash_join->get_next_task_input_data();
+      REQUIRE(input != nullptr);
+      run(input);
+      hint = h->hash_join->get_next_task_hint();
     }
   }
   require_finished(*h);

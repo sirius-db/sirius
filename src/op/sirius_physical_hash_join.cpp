@@ -1285,6 +1285,43 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::get_next_task_input_da
   // p's device from the placement, so it lands on the GPU holding p's hash table.
   auto const placement = this->placement();
 
+  // Prefer a partition awaiting its build (SCHEDULING, claimed by get_next_task_hint): issue a task
+  // carrying that partition's single folded build batch plus its first probe batch. Concurrent
+  // input-data calls each claim a distinct SCHEDULING slot because we advance it to SCHEDULED here
+  // under op_state_mutex.
+  for (std::size_t p = 0; p < _partition_build_states.size(); ++p) {
+    if (_partition_build_states[p].build_state.load(std::memory_order_acquire) !=
+        BUILD_HASH_TABLE_STATE::SCHEDULING) {
+      continue;
+    }
+    if (build_port->repo->size(p) != 1) {
+      throw std::runtime_error(
+        "In sirius_physical_hash_join:get_next_task_input_data_for_build_probe: expected exactly 1 "
+        "(concat-folded) build batch for partition " +
+        std::to_string(p) + " in operator " + std::to_string(this->get_operator_id()));
+    }
+    std::vector<std::shared_ptr<cucascade::data_batch>> input_batch;
+    input_batch.push_back(probe_port->repo->pop_next_data_batch(p));
+    input_batch.push_back(build_port->repo->pop_next_data_batch(p));
+    if (streams_right_join()) {
+      _partition_build_states[p].build_batch = input_batch.back();
+      _partition_build_states[p].probes_in_flight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    // Count in execute() with a blocking accessor because this batch is not observed after pop.
+    if (kept_build_streaming()) {
+      _partition_build_states[p].kept_build_batch = input_batch.back();
+      _partition_build_states[p].probes_in_flight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    _partition_build_states[p].build_state.store(BUILD_HASH_TABLE_STATE::SCHEDULED,
+                                                 std::memory_order_release);
+    // Every task of partition p (this build+first-probe and all later probe-only tasks) is stamped
+    // with the same device, so they land on the same GPU as p's hash table.
+    return std::make_unique<partitioned_operator_data>(std::move(input_batch), p, *placement);
+  }
+
+  // After the claimed builds: a hint that claimed a build expects this call to issue it. Were an
+  // emit task issued in its place, a creator that makes one task per request would leave that
+  // partition SCHEDULING and every later hint waiting.
   if (streams_right_join()) {
     bool const probe_finished =
       probe_port->src_pipeline && probe_port->src_pipeline->is_pipeline_finished();
@@ -1328,40 +1365,6 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::get_next_task_input_da
       input_batch.push_back(std::move(build));
       return std::make_unique<partitioned_operator_data>(std::move(input_batch), *p, *placement);
     }
-  }
-
-  // Prefer a partition awaiting its build (SCHEDULING, claimed by get_next_task_hint): issue a task
-  // carrying that partition's single folded build batch plus its first probe batch. Concurrent
-  // input-data calls each claim a distinct SCHEDULING slot because we advance it to SCHEDULED here
-  // under op_state_mutex.
-  for (std::size_t p = 0; p < _partition_build_states.size(); ++p) {
-    if (_partition_build_states[p].build_state.load(std::memory_order_acquire) !=
-        BUILD_HASH_TABLE_STATE::SCHEDULING) {
-      continue;
-    }
-    if (build_port->repo->size(p) != 1) {
-      throw std::runtime_error(
-        "In sirius_physical_hash_join:get_next_task_input_data_for_build_probe: expected exactly 1 "
-        "(concat-folded) build batch for partition " +
-        std::to_string(p) + " in operator " + std::to_string(this->get_operator_id()));
-    }
-    std::vector<std::shared_ptr<cucascade::data_batch>> input_batch;
-    input_batch.push_back(probe_port->repo->pop_next_data_batch(p));
-    input_batch.push_back(build_port->repo->pop_next_data_batch(p));
-    if (streams_right_join()) {
-      _partition_build_states[p].build_batch = input_batch.back();
-      _partition_build_states[p].probes_in_flight.fetch_add(1, std::memory_order_acq_rel);
-    }
-    // Count in execute() with a blocking accessor because this batch is not observed after pop.
-    if (kept_build_streaming()) {
-      _partition_build_states[p].kept_build_batch = input_batch.back();
-      _partition_build_states[p].probes_in_flight.fetch_add(1, std::memory_order_acq_rel);
-    }
-    _partition_build_states[p].build_state.store(BUILD_HASH_TABLE_STATE::SCHEDULED,
-                                                 std::memory_order_release);
-    // Every task of partition p (this build+first-probe and all later probe-only tasks) is stamped
-    // with the same device, so they land on the same GPU as p's hash table.
-    return std::make_unique<partitioned_operator_data>(std::move(input_batch), p, *placement);
   }
 
   // Otherwise issue a probe-only task for a built partition that still has probe data.
