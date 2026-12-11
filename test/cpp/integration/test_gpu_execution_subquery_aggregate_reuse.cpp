@@ -38,6 +38,10 @@ namespace {
 /// not cover it), or may do either (the answer is the same both ways).
 enum class reuse { FIRES, DECLINES, EITHER };
 
+/// How a query's group keys compare with DuckDB's. `FLOATING` is for a floating-point key:
+/// `-0.0` and `0.0` are one group, and either may be the key an engine returns.
+enum class group_keys { EXACT, FLOATING };
+
 /// TPC-H Q18 without its ORDER BY and LIMIT (ties would make the kept rows engine-dependent), with
 /// its tables, aggregates and predicates as parameters. An empty `groups` gives an ungrouped outer
 /// aggregate.
@@ -176,16 +180,26 @@ class SubqueryAggregateReuseFixture : public sirius::test::GpuExecutionFixture {
 
   /// The GPU plans with and without the rewrite against the CPU. The rewrite must fire exactly
   /// @p times times, or not, as @p expected says when enabled, and never when disabled.
-  void compare_reused_and_not(std::string const& query, reuse expected, std::uint64_t times = 1)
+  void compare_reused_and_not(std::string const& query,
+                              reuse expected,
+                              std::uint64_t times = 1,
+                              group_keys keys     = group_keys::EXACT)
   {
     INFO(query);
+    auto const compare = [&] {
+      if (keys == group_keys::FLOATING) {
+        compare_gpu_vs_cpu_canonical(query);
+      } else {
+        compare_gpu_vs_cpu(query);
+      }
+    };
     auto const before = rewrites();
-    compare_gpu_vs_cpu(query);
+    compare();
     auto const after = rewrites();
     if (expected == reuse::FIRES) { CHECK(after - before == times); }
     if (expected == reuse::DECLINES) { CHECK(after == before); }
     sirius::test::scoped_sirius_setting off{*con, "enable_subquery_aggregate_reuse", false};
-    compare_gpu_vs_cpu(query);
+    compare();
     CHECK(rewrites() == after);
   }
 
@@ -538,9 +552,11 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
            group;
   };
   compare_reused_and_not(by("syn.orders", "syn.lineitem", "l_orderkey"), reuse::FIRES);
-  // -0.0 = 0.0, yet they are different groups.
+  // -0.0 = 0.0, yet they are different values.
   compare_reused_and_not(by("syn.orders_double", "syn.lineitem_double", "l_orderkey"),
-                         reuse::DECLINES);
+                         reuse::DECLINES,
+                         1,
+                         group_keys::FLOATING);
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,

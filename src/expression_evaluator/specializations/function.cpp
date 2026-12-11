@@ -310,6 +310,45 @@ bool holds_signed_minimum(cudf::column_view const& column,
   return cudf::contains(column, *lowest, stream);
 }
 
+/**
+ * @brief Throws invalid_input_exception, an overflow error as DuckDB raises, when a valid row of
+ * @p exact lies outside @p type, an 8- or 16-bit integer type. Synchronizes the stream.
+ *
+ * @p exact holds the exact results of @p op, which a cuDF kernel writing @p type would wrap. With
+ * fallback enabled, runtime CPU replay then lets DuckDB raise its own error, or none for a row it
+ * does not evaluate. NULL rows are ignored.
+ */
+void require_in_promoted_integer_range(cudf::column_view const& exact,
+                                       logical_type const& type,
+                                       cudf::binary_operator op,
+                                       ::cuda::stream_ref stream,
+                                       rmm::device_async_resource_ref mr)
+{
+  struct bounds {
+    __int128_t minimum;
+    __int128_t maximum;
+    char const* name;  ///< DuckDB's name in its overflow error
+  };
+  auto const [minimum, maximum, name] = [&]() -> bounds {
+    switch (type.id()) {
+      case type_id::TINYINT:
+        return {std::numeric_limits<int8_t>::min(), std::numeric_limits<int8_t>::max(), "INT8"};
+      case type_id::SMALLINT:
+        return {std::numeric_limits<int16_t>::min(), std::numeric_limits<int16_t>::max(), "INT16"};
+      case type_id::UTINYINT: return {0, std::numeric_limits<uint8_t>::max(), "UINT8"};
+      case type_id::USMALLINT: return {0, std::numeric_limits<uint16_t>::max(), "UINT16"};
+      default: throw internal_exception("expected an 8- or 16-bit integer type");
+    }
+  }();
+  // nullopt: no valid row.
+  auto const range = compute_exact_numeric_range(exact, stream, mr);
+  if (!range || (range->minimum >= minimum && range->maximum <= maximum)) { return; }
+  auto const operation = op == cudf::binary_operator::ADD   ? "addition"
+                         : op == cudf::binary_operator::SUB ? "subtraction"
+                                                            : "multiplication";
+  throw invalid_input_exception("Overflow in {} of {}", operation, name);
+}
+
 }  // namespace
 
 std::optional<unsigned __int128> expression_evaluator::hugeint_magnitude_bound(
@@ -710,16 +749,28 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
          op == cudf::binary_operator::MUL)) {
       require_hugeint_arithmetic_in_range(alt, left, right);
     }
-    if (left.is_scalar()) {
-      return evaluate_result(cudf::binary_operation(
-        left.get_scalar(), right.get_column_view(), op, output_type, _stream, _mr));
+    auto const apply = [&](cudf::data_type type) {
+      if (left.is_scalar()) {
+        return cudf::binary_operation(
+          left.get_scalar(), right.get_column_view(), op, type, _stream, _mr);
+      }
+      if (right.is_scalar()) {
+        return cudf::binary_operation(
+          left.get_column_view(), right.get_scalar(), op, type, _stream, _mr);
+      }
+      return cudf::binary_operation(
+        left.get_column_view(), right.get_column_view(), op, type, _stream, _mr);
+    };
+    // cuDF computes in the common type of the operands and the output, so an INT64 output holds
+    // the exact result of + - * on 8- and 16-bit integers.
+    if (is_promoted_integer_type(alt.return_type()) &&
+        (op == cudf::binary_operator::ADD || op == cudf::binary_operator::SUB ||
+         op == cudf::binary_operator::MUL)) {
+      auto const exact = apply(cudf::data_type{cudf::type_id::INT64});
+      require_in_promoted_integer_range(exact->view(), alt.return_type(), op, _stream, _mr);
+      return evaluate_result(cudf::cast(exact->view(), output_type, _stream, _mr));
     }
-    if (right.is_scalar()) {
-      return evaluate_result(cudf::binary_operation(
-        left.get_column_view(), right.get_scalar(), op, output_type, _stream, _mr));
-    }
-    return evaluate_result(cudf::binary_operation(
-      left.get_column_view(), right.get_column_view(), op, output_type, _stream, _mr));
+    return evaluate_result(apply(output_type));
   };
   if (resolved_id == function_id::add) {
     return execute_numeric_binary_func(cudf::binary_operator::ADD);

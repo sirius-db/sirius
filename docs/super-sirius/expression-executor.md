@@ -678,6 +678,18 @@ The following translate directly into cuDF AST nodes:
 
 Anything outside this set is an AST breaker and forces materialization at that node.
 
+Arithmetic on TINYINT, SMALLINT, UTINYINT or USMALLINT is an AST breaker too
+(`has_promoted_integer_operand`). cuDF AST arithmetic follows C++ integral promotion and returns
+INT32 for such operands, so the result would no longer match a sibling operand of the declared
+type, as in `k % 8 = 0`. cuDF's interpreter rejects an operation whose operands differ in type.
+Its JIT accepts one, but the rule is the same under every strategy. The materialized kernel
+returns the declared type. For `+ - *` it computes in INT64 and checks the result's range first
+(`require_in_promoted_integer_range`): where a row overflows, cuDF would wrap, so it raises an
+overflow error as DuckDB does (`invalid_input_exception`). With fallback enabled, runtime CPU
+replay then lets DuckDB raise its own error. The standalone translator declines these
+expressions as well; a scan then applies the predicate after decode. Tests are tagged
+`[narrow_integer_arithmetic]`.
+
 ## GPU Expression Translator
 
 **File:** `src/expression_evaluator/gpu_expression_translator_internal.hpp`
