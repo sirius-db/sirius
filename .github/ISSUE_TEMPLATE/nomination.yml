@@ -71,7 +71,7 @@ body:
     attributes:
       label: Representative work
       description: Links to PRs, reviews, design discussions, or other contributions that support this nomination. For Maintainer nominations, favor reviews and design input over authored PRs alone.
-      placeholder: "..."
+      placeholder: "https://github.com/sirius-db/sirius/issues?q=involves%3A%40me"
     validations:
       required: true
 
