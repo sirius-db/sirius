@@ -207,30 +207,10 @@ construction operations return SIRIUS_INVALID_ARGUMENT.
 
 ## Prepare a plan
 
-Create a local binding with sirius_bindings_local() and pass it with a context and
-plan to sirius_context_prepare(). The current preparation API supports a local
-Parquet scan and optional filters. The prepared plan owns references to the
-original plan and engine. Use sirius_prepared_plan_plan() to retain the plan and
-sirius_prepared_plan_local_workers() to inspect the logical worker placement
-(`local#0` for this plan vocabulary). Preparation binds resources without
-creating operators or admitting a query.
-
-For an early schema check, create options with sirius_prepare_options_create()
-and call sirius_context_prepare_with(). The first-file and all-files policies
-select files per scan, in bound-file order. A scan created by today's builder
-has one file, so the two policies check the same file. The check only reads
-footer metadata. A required plan field must be marked REQUIRED in the footer.
-An unreadable file or schema mismatch returns SIRIUS_SOURCE_MISMATCH. At execution,
-the scan checks each file at open again.
-
-In C++, call `context.prepare(plan, sirius::Bindings::local())` for the default
-policy. To verify the first file when preparing:
-
-```cpp
-auto options = sirius::PrepareOptions::defaults().with_source_check(
-  sirius::SourceCheck::first_file_at_prepare);
-auto prepared = context.prepare_with(plan, sirius::Bindings::local(), options);
-```
+sirius_context_prepare() checks that a context can run a plan and binds it, using
+bindings from sirius_bindings_local(). It opens no files unless
+sirius_context_prepare_with() asks for an early source check.
+`<sirius-c/plan/prepare.h>` documents each function.
 
 ## Ownership and errors
 
