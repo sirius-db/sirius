@@ -361,7 +361,10 @@ It is used three ways:
   filter passes more of them, and the exchange can send it all of its rows back.
 
   A worker always keeps the partitions that the rows alone need, for an equal share of all
-  rows and for its own rows in full: a range above cuDF's row limit cannot be merged. Beyond
+  rows and for its own rows in full: a range above cuDF's row limit cannot be merged. While
+  a worker is still reading, that equal share is taken of the most rows any estimate gives:
+  what the workers come to, the largest of their estimates, or the plan's own rows, which
+  every worker knows from its plan (`request::plan_rows`). Beyond
   that it keeps at most one partition for each row of its part of the global sample, as a
   sort without the split does, and two when its part is shorter than that
   (`size_own_sort_ranges()`). A sampled key can therefore be the key of several boundaries,

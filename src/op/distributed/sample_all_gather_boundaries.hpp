@@ -162,10 +162,12 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   set_exchange_boundaries_fn _set_exchange_boundaries;
   std::chrono::milliseconds _timeout;
   std::function<void()> _wake;
-  //! From share()'s request, for make(). _num_parts is the count this worker's own sizing chose
-  //! and _input its estimate of its input, empty for a sort that keeps equal keys together.
+  //! From share()'s request, for make(). _num_parts is the count this worker's own sizing chose,
+  //! _input its estimate of its input and _plan_rows the plan's rows for every worker. The last
+  //! two are empty for a sort that keeps equal keys together.
   std::size_t _num_parts = 1;
   exchange::input_estimate _input{};
+  std::uint64_t _plan_rows        = 0;
   bool _split_equal_keys          = false;
   std::size_t _target_range_bytes = 0;
   telemetry::batch_telemetry_info _telemetry;

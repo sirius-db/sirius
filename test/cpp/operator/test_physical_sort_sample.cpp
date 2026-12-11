@@ -146,7 +146,8 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
   {
     key_columns.push_back(request.sample_keys.num_columns());
     num_parts.push_back(request.num_parts);
-    input = request.input;
+    input     = request.input;
+    plan_rows = request.plan_rows;
   }
   [[nodiscard]] bool ready() const override { return !key_columns.empty() && others_shared; }
   void on_ready(std::function<void()> wake_up) override { wake = std::move(wake_up); }
@@ -164,6 +165,7 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
   std::vector<cudf::size_type> key_columns;
   std::vector<std::size_t> num_parts;
   sirius::exchange::input_estimate input{};
+  std::uint64_t plan_rows = 0;
   //! Whether the other processes' samples are in.
   bool others_shared = true;
   //! What the sharing failed with, if it did.
@@ -1020,6 +1022,8 @@ TEST_CASE("a distributed sort shares a planner-derived scan projection as a quer
   CHECK(sample.get_range_sample_stats().est_source == "projected");
   CHECK(hook->input.local == sirius::exchange::input_size{1'024, 256});
   CHECK(hook->input.planner == sirius::exchange::input_size{16'384, 4'096});
+  // The plan's own rows go with it, as the planner gave them.
+  CHECK(hook->plan_rows == 1'000);
 }
 
 TEST_CASE("sirius_physical_sort_sample records key-row stride", "[physical_sort_sample]")

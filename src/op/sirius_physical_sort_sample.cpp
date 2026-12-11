@@ -680,7 +680,8 @@ void sirius_physical_sort_sample::share_sample(sample_summary const& summary,
                                                 .telemetry           = batch_telemetry(),
                                                 .split_equal_keys   = equal_key_fractions_enabled(),
                                                 .input              = input,
-                                                .target_range_bytes = sizing.target_range_bytes};
+                                                .target_range_bytes = sizing.target_range_bytes,
+                                                .plan_rows          = estimated_cardinality};
   auto const merged_keys = merged_key_rows(
     key_tables, keys.column_order, keys.null_precedence, stream, space.get_default_allocator());
   if (!key_tables.empty()) {

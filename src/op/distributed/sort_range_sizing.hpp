@@ -62,6 +62,8 @@ struct sort_input_shares {
   __uint128_t planned_rows = 0;
   //! The rows of all workers together: those counted and the unread ones.
   __uint128_t total_rows = 0;
+  //! The most rows any worker's planner estimate gives for all workers.
+  std::uint64_t most_planned_rows = 0;
 };
 
 //! Of the rows no worker has counted yet, those of the worker that sent @p own, rounded up.
@@ -104,6 +106,7 @@ inline sort_input_shares share_sort_input(std::span<exchange::input_estimate con
     if (estimate.planner.rows > 0) {
       ++planners;
       shares.planned_rows += estimate.planner.rows;
+      shares.most_planned_rows = std::max(shares.most_planned_rows, estimate.planner.rows);
     } else {
       rowless_bytes = std::max(rowless_bytes, estimate.planner.bytes);
     }
@@ -184,7 +187,8 @@ inline std::size_t received_sort_range_count(exchange::input_size input,
  *
  * What the rows alone need is always kept: a range above cuDF's row limit cannot be merged. The
  * range exchange can send all of a worker's own input back to it, so its own rows count in
- * full, whatever its own sizing chose from a sample of a few rows.
+ * full, whatever its own sizing chose from a sample of a few rows. It can also send every
+ * worker an equal share, which is taken of the most rows any estimate gives for all workers.
  *
  * Beyond that, a worker keeps at most one range for each row of its part of the global sample,
  * as a sort without the split does, and two when its part is shorter than that: a cut can lie
@@ -199,13 +203,16 @@ inline std::size_t received_sort_range_count(exchange::input_size input,
  * @param target_bytes The bytes this worker wants in one range, 0 for no limit.
  * @param sample_rows The rows of the global sample.
  * @param world The workers of the sort.
+ * @param plan_rows The rows the plan estimates for every worker, as this worker's own plan
+ * gives them; 0 for none.
  */
 inline std::size_t size_own_sort_ranges(std::span<exchange::input_estimate const> inputs,
                                         exchange::input_estimate const& own,
                                         std::size_t local_parts,
                                         std::size_t target_bytes,
                                         std::size_t sample_rows,
-                                        std::size_t world)
+                                        std::size_t world,
+                                        std::uint64_t plan_rows = 0)
 {
   constexpr auto max_parts = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
   auto const shares        = share_sort_input(inputs);
@@ -218,7 +225,20 @@ inline std::size_t size_own_sort_ranges(std::span<exchange::input_estimate const
     return rows == 0 ? std::size_t{0}
                      : 1 + static_cast<std::size_t>((rows - 1) / max_sort_rows_per_range);
   };
-  auto const needed = std::max(by_rows(shares.mean.rows), by_rows(own_input.rows));
+  // What a worker may receive, for cuDF's row limit. The mean of the workers' estimates can
+  // fall below one of them that is right, and the range exchange can send every worker an
+  // equal share of the rows there really are. So while a worker is still reading, the rows of
+  // all workers are taken as the most that any estimate gives: what the workers come to, the
+  // largest of their estimates, or the plan's own rows.
+  auto const workers   = std::max<std::size_t>(1, world);
+  auto const most_rows = shares.planned_rows == 0
+                           ? shares.total_rows
+                           : std::max({shares.total_rows,
+                                       static_cast<__uint128_t>(shares.most_planned_rows),
+                                       static_cast<__uint128_t>(plan_rows)});
+  auto const received  = static_cast<std::uint64_t>(std::min<__uint128_t>(
+    (most_rows + workers - 1) / workers, std::numeric_limits<std::uint64_t>::max()));
+  auto const needed    = std::max(by_rows(received), by_rows(own_input.rows));
 
   // This worker's part of the global sample is its equal share of it.
   auto const most_parts = std::max<std::size_t>(2, sample_rows / std::max<std::size_t>(1, world));
