@@ -637,14 +637,16 @@ void check_footer_cache_consumers(bool bypass,
   }
 
   fixture.con.BeginTransaction();
-  std::vector<int64_t> positions;
-  auto read = [&](bool replace) {
+  std::atomic<uint64_t> delivered = 0;
+  auto read                       = [&](bool replace) {
+    std::vector<int64_t> positions;
     sirius::op::scan::read_parquet_delete_batches(
       *fixture.con.context,
       duckdb::OpenFileInfo{uri},
       {},
       [&](auto const&, uint64_t rows) {
         REQUIRE(rows == 1200);
+        positions.resize(rows);
         if (replace) {
           auto replacement = bytes;
           replacement[4] ^= 1;
@@ -652,23 +654,25 @@ void check_footer_cache_consumers(bool bypass,
         }
         return std::vector<uint64_t>{1};
       },
-      [&] {
-        return [&](duckdb::DataChunk& chunk) {
+      [&](bool) {
+        return [&](uint64_t offset, duckdb::DataChunk& chunk) {
+          delivered.fetch_add(chunk.size(), std::memory_order_relaxed);
           for (duckdb::idx_t row = 0; row < chunk.size(); ++row) {
-            positions.push_back(chunk.GetValue(0, row).GetValue<int64_t>());
+            positions[offset + row] = chunk.GetValue(0, row).GetValue<int64_t>();
           }
         };
       });
+    return positions;
   };
-  read(false);
+  auto positions = read(false);
   REQUIRE(positions.size() == 1200);
   for (int64_t i = 0; i < 1200; ++i) {
     REQUIRE(positions[i] == i);
   }
   CHECK(httpfs_cached_bytes(fixture.con, uri) == (bypass ? 0 : int64_t(bytes.size())));
-  positions.clear();
+  delivered.store(0, std::memory_order_relaxed);
   REQUIRE_THROWS_WITH(read(true), Catch::Matchers::ContainsSubstring("object changed"));
-  CHECK(positions.empty());
+  CHECK(delivered.load(std::memory_order_relaxed) == 0);
   fixture.con.Rollback();
 }
 
@@ -1122,8 +1126,8 @@ TEST_CASE("Sirius S3 Parquet position delete reader preserves results and admiss
         if (!replace_during_batches) replace_object();
         return std::vector<uint64_t>{1};
       },
-      [&] {
-        return [&](duckdb::DataChunk& chunk) {
+      [&](bool) {
+        return [&](uint64_t, duckdb::DataChunk& chunk) {
           std::lock_guard lock(consume_mutex);
           for (duckdb::idx_t i = 0; i < chunk.size(); ++i)
             pending.push_back(chunk.GetValue(0, i).GetValue<int64_t>());

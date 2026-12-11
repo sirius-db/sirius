@@ -209,12 +209,12 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
   auto const& p = sm.preparation;
   if (in_effect) {
     auto const r = p.resolve(sm.thread_pool.num_threads);
-    d("prep.meta", r.max_inflight_metadata_jobs)("prep.dv", r.max_inflight_dv_jobs)(
+    d("prep.meta", r.max_inflight_metadata_jobs)("prep.permits", r.max_permits)(
       "prep.lookahead", r.lookahead_batches)("prep.control", r.max_control_work)(
       "prep.drain", r.drain_quantum)("prep.coordinators", p.resolved_coordinator_workers())(
       "prep.workers", p.resolved_native_workers())("prep.readers", p.resolved_native_readers());
   } else {
-    d("prep.meta", p.max_inflight_metadata_jobs)("prep.dv", p.max_inflight_dv_jobs)(
+    d("prep.meta", p.max_inflight_metadata_jobs)("prep.permits", p.max_permits)(
       "prep.lookahead", p.lookahead_batches)("prep.control", p.max_control_work)(
       "prep.drain", p.drain_quantum)("prep.coordinators", p.coordinator_workers)(
       "prep.workers", p.native_reader_workers)("prep.readers", p.max_native_readers);
@@ -562,7 +562,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
 
   auto const& p = sm.preparation;
   CHECK(p.max_inflight_metadata_jobs == 128);
-  CHECK(p.max_inflight_dv_jobs == 8);
+  CHECK(p.max_permits == 8);
   CHECK(p.lookahead_batches == 3);
   CHECK(p.max_control_work == 5);
   CHECK(p.drain_quantum == 6);

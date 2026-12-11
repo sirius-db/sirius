@@ -108,6 +108,22 @@ TEST_CASE("Arrow decimal scale is preserved independently of precision",
   CHECK(types.front() == cudf::data_type(cudf::type_id::DECIMAL128, scale));
 }
 
+TEST_CASE("Arrow host validates narrow decimals without enabling them for qualified sources",
+          "[arrow_profile][materialization]")
+{
+  using T = cudf::type_id;
+  auto [format, id] =
+    GENERATE(table<char const*, T>({{"d:9,2,32", T::DECIMAL32}, {"d:9,2,64", T::DECIMAL64}}));
+  CAPTURE(format);
+  flat_input input(format);
+  auto types = validate_arrow_host_flat(input.schema, input.array);
+  REQUIRE(types == std::vector<cudf::data_type>{cudf::data_type{id, -2}});
+  materialization_program program;
+  program.input_types = types;
+  arrow_bound_schema bound{{{"value", format, types.front(), true}}};
+  CHECK_THROWS_AS(validate_arrow_binding(bound, program), std::invalid_argument);
+}
+
 TEST_CASE("Arrow decimal rejects unrepresentable scale and malformed type parameters",
           "[arrow_profile][materialization]")
 {
@@ -116,7 +132,7 @@ TEST_CASE("Arrow decimal rejects unrepresentable scale and malformed type parame
                          "d:9,-2147483648",
                          "d:9,2147483648",
                          "d:9,2,256",
-                         "d:9,2,64",
+                         "d:19,2,64",
                          "d:9,2x",
                          "d:9,",
                          "d:,2");
