@@ -269,13 +269,14 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     });
   };
 
-  // One batch holds one aggregate's partials, whose keys are distinct: nothing to merge. Not so
-  // behind a PARTITION that hashed several input batches into one output, where the partials of
-  // each input meet in one batch.
+  // One batch of a PARTITION that took one input batch per task holds one aggregate's partials,
+  // whose keys are distinct: nothing to merge. Not so behind a PARTITION that hashed several input
+  // batches into one output, where the partials of each input meet in one batch. A batch from any
+  // other child is merged too: nothing says its keys are distinct.
   auto const* partition =
     children.empty() ? nullptr : dynamic_cast<sirius_physical_partition const*>(children[0].get());
   bool const distinct_keys =
-    input_batches.size() == 1 && !(partition != nullptr && partition->groups_input_batches());
+    input_batches.size() == 1 && partition != nullptr && !partition->groups_input_batches();
 
   // Fast path: single batch with no post-processing needed
   if (distinct_keys && partials_are_output() &&
