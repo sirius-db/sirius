@@ -195,7 +195,10 @@ struct rewriter {
     spec.key_columns             = partition.partition_keys();
     spec.key_cast_types          = partition.specification().key_cast_types;
     spec.null_keys_to_every_rank = null_keys_to_every_rank;
-    insert(partition.children[0], std::move(spec), false);
+    auto& sink                   = insert(partition.children[0], std::move(spec), false);
+    // What the producer still holds when its input ends (a table aggregation's groups) has to
+    // cross the exchange like its other output: the sink drains it, not this rank's PARTITION.
+    sink.set_pending_state_source(partition.take_pending_state_source());
     return placement::spread;
   }
 
