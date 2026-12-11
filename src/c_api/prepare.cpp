@@ -69,9 +69,11 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
   }
   // All filter expressions representable by the current builder are supported:
   // scoped columns, Boolean and INT64 literals, and typed comparisons.
-  const auto& filter = std::get<plan::filter>(node.value);
-  return std::make_unique<prepared_node>(
-    prepared_node{node, prepared_filter{bind_node(*filter.input)}});
+  if (const auto* filter = std::get_if<plan::filter>(&node.value)) {
+    return std::make_unique<prepared_node>(
+      prepared_node{node, prepared_filter{bind_node(*filter->input)}});
+  }
+  throw prepare_failure(SIRIUS_UNSUPPORTED, "Preparation does not support this plan node");
 }
 
 }  // namespace
