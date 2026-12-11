@@ -14,13 +14,6 @@ typedef struct sirius_bindings sirius_bindings;
 typedef struct sirius_prepare_options sirius_prepare_options;
 typedef struct sirius_prepared_plan sirius_prepared_plan;
 
-/** Preparation-specific sirius_status values. */
-enum {
-  SIRIUS_UNSUPPORTED      = 8, /**< The context cannot support the requested plan. */
-  SIRIUS_BINDING_MISMATCH = 9, /**< A plan resource could not be bound. */
-  SIRIUS_SOURCE_MISMATCH  = 10 /**< A bound source could not be verified against the plan. */
-};
-
 /** When to verify a bound Parquet file against the declared schema. */
 typedef uint32_t sirius_source_check;
 enum {

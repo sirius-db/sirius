@@ -20,6 +20,12 @@ pub const SIRIUS_INVALID_ARGUMENT: _bindgen_ty_1 = 5;
 pub const SIRIUS_INTERNAL_ERROR: _bindgen_ty_1 = 6;
 /// Hardware resolution or engine initialization failed.
 pub const SIRIUS_CONTEXT_INITIALIZATION: _bindgen_ty_1 = 7;
+/// The engine or its devices cannot run the plan.
+pub const SIRIUS_UNSUPPORTED: _bindgen_ty_1 = 8;
+/// A plan resource could not be bound.
+pub const SIRIUS_BINDING_MISMATCH: _bindgen_ty_1 = 9;
+/// A bound source is unreadable or mismatches the plan.
+pub const SIRIUS_SOURCE_MISMATCH: _bindgen_ty_1 = 10;
 pub type _bindgen_ty_1 = ::core::ffi::c_uint;
 /// Fixed-width primitive type identifier. Unknown identifiers are rejected by construction.
 pub type sirius_data_type = u32;
@@ -227,8 +233,9 @@ unsafe extern "C" {
  construction accepts: the current object-store prefix matcher cannot serve a key containing
  `%`, an empty segment, a `.` or `..` segment, or a trailing slash.
 
- No source is opened or schema inferred; preparation must bind the source
- and check its schema and engine support. schema and out_node must not be NULL.
+ Construction opens no source and infers no schema. Preparation binds the source
+ and checks engine support. The file schema is checked at open and optionally
+ during preparation. schema and out_node must not be NULL.
  ```c
  sirius_plan_node *scan = NULL;
  sirius_status status = sirius_plan_scan_parquet("data.parquet", 12, schema, &scan, NULL);

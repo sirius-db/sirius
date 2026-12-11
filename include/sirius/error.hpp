@@ -17,7 +17,6 @@
 #pragma once
 
 #include <sirius-c/error.h>
-#include <sirius-c/plan/prepare.h>
 
 #include <memory>
 #include <new>
@@ -42,11 +41,11 @@ enum class ErrorCode {
   internal_error,
   /// Hardware resolution or engine initialization failed.
   context_initialization,
-  /// The context cannot support the requested plan.
+  /// The engine or its devices cannot run the plan.
   unsupported,
   /// A plan resource could not be bound.
   binding_mismatch,
-  /// A bound source could not be verified against the plan.
+  /// A bound source is unreadable or mismatches the plan.
   source_mismatch,
 };
 
