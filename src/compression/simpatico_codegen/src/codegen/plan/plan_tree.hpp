@@ -76,6 +76,15 @@ struct op_attrs {
   // A Bitpack from `bitpack_gcd`: its encoder detects the per-chunk divisor. Encode-only,
   // so it is not persisted; a divisor-free Bitpack decodes the same either way.
   bool bitpack_gcd = false;
+  // A Dictionary from `dictionary_lowcard`: the caller asserts few distinct values, so the
+  // encoder skips its cardinality check. Encode-only, like bitpack_gcd.
+  bool dictionary_lowcard = false;
+  // A Dictionary from `(keys=<token>)`: its STRING encoder starts from the keys cached under the
+  // token and caches the keys it encodes with. Encode-only, like bitpack_gcd.
+  std::optional<std::uint64_t> dictionary_keys;
+  // An OnPair from `(dict=<token>)`: its encoder uses the dictionary cached under the token
+  // as is. Encode-only, like bitpack_gcd.
+  std::optional<std::uint64_t> onpair_dictionary;
 };
 
 struct PlanNode {
@@ -115,22 +124,29 @@ struct PlanNode {
   leaf_meta_v meta{leaf_meta::none{}};
 
   // Byte width of a `dictionary` node's keys: > 0 when every key has that uniform width, 0 when the
-  // keys are variable-width or empty, -1 when unknown. Written only before the tree is published
-  // and never serialized: the compress walk (plan/compress.cpp) copies the representation's
-  // prepared width, and the reader (api/compressed_table_io.cpp) derives it from the self-stored
-  // representation or a supported identity `keys_offsets` leaf. Loading leaves the hint unknown for
-  // offsets it cannot inspect, including large arrays and INT64 offsets. A `keys_offsets` output
-  // consumed by another node stays -1 on both. Consumed by reconstruct_decode_representation
+  // keys are variable-width or empty, -1 when unknown. Written only before the tree is published:
+  // the compress walk (plan/compress.cpp) copies the representation's prepared width, and the
+  // header (api/compressed_table_io.cpp) stores it. Consumed by reconstruct_decode_representation
   // (plan/representation_factory.cpp), which publishes it on the decode-local representation and
   // checks that a positive width matches the total key character size, and by the dict_codes gather
   // specialization (plan/decompress.cpp), which declines a value <= 0. A positive hint must
   // describe every key; decode does not recheck each offset.
   std::int64_t dictionary_key_width_hint = -1;
 
+  // A `dictionary` node's longest key in bytes and its decoded column's total chars, -1 when
+  // unknown. Recorded and stored like dictionary_key_width_hint, and published on the decode-local
+  // representation, whose decode sizes its output from them without reading the keys back.
+  std::int64_t dictionary_max_key_bytes = -1;
+  std::int64_t dictionary_total_chars   = -1;
+
   // Bytes allocated to a `dictionary` node's keys, -1 when unknown. Written by the
   // compress walk (plan/compress.cpp) before the tree is published and never serialized, so a
   // deserialized tree leaves it unknown. Consumed by probe_column.
   std::int64_t dictionary_keys_bytes = -1;
+
+  // Keys of a `dictionary` node, -1 when unknown. Recorded and consumed like
+  // dictionary_keys_bytes.
+  std::int64_t dictionary_key_count = -1;
 };
 
 struct PlanTree {

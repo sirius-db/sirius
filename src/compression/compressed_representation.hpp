@@ -18,6 +18,7 @@
 
 #include "compressed_scan.hpp"
 #include "compression/simpatico_compressed_representation.hpp"
+#include "cuda/device_copy_batch.hpp"
 
 #include <rmm/device_buffer.hpp>
 
@@ -29,6 +30,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -57,9 +59,28 @@ struct compressed_device_blob;  // defined in device_compressed_blob.hpp
 /// the pool when the last owner drops.
 struct pinned_compressed_blob {
   std::vector<std::uint8_t> header;
+  /// The payload, or its first part when it is held in several.
   cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation payload;
   std::uint64_t payload_bytes = 0;
+  /// The payload's later parts, in order, each holding the payload's bytes from its offset on.
+  std::vector<
+    std::pair<std::uint64_t,
+              cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation>>
+    more_payload;
 };
+
+/// Add to @p batch the copies of @p size bytes of @p blob's payload at logical byte offset
+/// @p offset into @p dst_device.
+void add_pinned_payload_to_device(cuda::device_copy_batch& batch,
+                                  pinned_compressed_blob const& blob,
+                                  std::uint64_t offset,
+                                  void* dst_device,
+                                  std::size_t size);
+
+/// Call @p fn(data, size) for the spans of @p blob's payload in order.
+void for_each_pinned_payload_span(
+  pinned_compressed_blob const& blob,
+  std::function<void(std::byte const* data, std::size_t size)> const& fn);
 
 /// Per-column byte footprints recorded at pin time, one entry per column of the
 /// chunk, so a projection can report exact sizes instead of scaling the totals.
@@ -82,6 +103,24 @@ void copy_device_to_pinned_blocks(
   std::uint64_t dst_offset,
   std::size_t size,
   ::cuda::stream_ref stream);
+
+/// Add to @p batch the copies of @p size bytes from @p src_device into the pinned payload
+/// @p dst at logical byte offset @p dst_offset, one per block they touch.
+void add_device_to_pinned_blocks(
+  cuda::device_copy_batch& batch,
+  const void* src_device,
+  cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& dst,
+  std::uint64_t dst_offset,
+  std::size_t size);
+
+/// Add to @p batch the copies of @p size bytes from the pinned payload @p src at logical byte
+/// offset @p src_offset into @p dst_device, one per block they touch.
+void add_pinned_blocks_to_device(
+  cuda::device_copy_batch& batch,
+  const cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& src,
+  std::uint64_t src_offset,
+  void* dst_device,
+  std::size_t size);
 
 /// Copy @p size bytes from the pinned payload at logical byte offset @p src_offset
 /// into device @p dst_device, enqueued on @p stream (host→device).
@@ -171,13 +210,16 @@ class compressed_host_representation : public simpatico_compressed_representatio
   /// The structural header bytes (fed to read_compressed_table_from_memory).
   [[nodiscard]] std::span<const std::uint8_t> header() const noexcept { return _blob->header; }
 
-  /// The pinned payload holding every compressed leaf buffer, concatenated.
+  /// The pinned payload holding every compressed leaf buffer, concatenated, or its first part.
   [[nodiscard]] const cucascade::memory::fixed_size_host_memory_resource::
     multiple_blocks_allocation&
     payload() const noexcept
   {
     return *_blob->payload;
   }
+
+  /// The pinned chunk: its header and payload.
+  [[nodiscard]] pinned_compressed_blob const& blob() const noexcept { return *_blob; }
 
   [[nodiscard]] const std::vector<std::string>& column_names() const noexcept
   {

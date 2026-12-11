@@ -25,9 +25,12 @@
 #include "operators/onpair_representation.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 
 #include <cuda_runtime.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -128,6 +131,27 @@ cudf::column_view const* find_named_channel(std::vector<compressible_output> con
   return nullptr;
 }
 
+// str_split's {offsets, chars} as views into a compact, non-empty STRING @p column, or an empty
+// map when it needs the copying compressor (sliced, empty, or chars beyond a UINT8 column).
+std::unordered_map<std::string, cudf::column_view> borrow_str_split_channels(
+  cudf::column_view column, ::cuda::stream_ref stream)
+{
+  if (column.type().id() != cudf::type_id::STRING || column.size() == 0 || column.offset() != 0) {
+    return {};
+  }
+  cudf::strings_column_view const scv(column);
+  if (scv.offsets().size() != column.size() + 1) return {};
+  std::int64_t const chars_bytes = scv.chars_size(stream);
+  if (chars_bytes <= 0 || chars_bytes > std::numeric_limits<cudf::size_type>::max()) return {};
+  return {{"offsets", scv.offsets()},
+          {"chars",
+           cudf::column_view(cudf::data_type{cudf::type_id::UINT8},
+                             static_cast<cudf::size_type>(chars_bytes),
+                             column.head<char>(),
+                             nullptr,
+                             0)}};
+}
+
 // Forward, pre-order recursion over the PlanTree keyed by column path. The
 // structural mirror of decode_node (which is post-order): given a path whose
 // column view is live in `columns`, find the node consuming it and run that op,
@@ -165,6 +189,8 @@ struct CompressWalk {
   // downstream op's key.
   std::unordered_map<ValueId, ValueId, ValueIdHash> col_to_repr_key;
   std::unordered_map<ValueId, size_t, ValueIdHash> repr_pending;
+  // The offsets a str_split on the walk's input lent its consumers, by its node.
+  std::unordered_map<NodeId, cudf::column_view> borrowed_str_split_offsets;
 
   void set_error(std::string msg)
   {
@@ -213,14 +239,11 @@ struct CompressWalk {
   void emit_bitjoin_node(NodeId n);
   bool emit_fused_node(NodeId n, cudf::column_view col);
   void emit_generic_node(NodeId n, cudf::column_view col);
-  void publish_dictionary_key_width_hint(NodeId n, compressed_representation const& repr);
+  void publish_dictionary_key_metadata(NodeId n, compressed_representation const& repr);
 };
 
-// The reader recovers the width only from a self-stored representation or a terminal `keys_offsets`
-// output (stored as an identity leaf); a consumed `keys_offsets` output is compressed further and
-// must stay unknown here too so in-memory and deserialized tables take the same decode routes.
-void CompressWalk::publish_dictionary_key_width_hint(NodeId n,
-                                                     compressed_representation const& repr)
+// Copies the dictionary's key metadata onto its node, where the header stores it for decode.
+void CompressWalk::publish_dictionary_key_metadata(NodeId n, compressed_representation const& repr)
 {
   auto const* dictionary = dynamic_cast<dictionary_compressed_representation const*>(&repr);
   if (!dictionary) return;
@@ -228,14 +251,14 @@ void CompressWalk::publish_dictionary_key_width_hint(NodeId n,
   if (dictionary->dict_column) {
     node.dictionary_keys_bytes =
       static_cast<std::int64_t>(dictionary_keys_bytes(*dictionary->dict_column));
-  }
-  for (size_t idx = 0; idx < node.output_names.size(); ++idx) {
-    if (node.output_names[idx] == "keys_offsets" &&
-        consumer_by_input.count(ValueId{n, static_cast<ChannelId>(idx)})) {
-      return;
-    }
+    node.dictionary_key_count =
+      dictionary->dict_column->num_children() > cudf::dictionary_column_view::keys_column_index
+        ? dictionary->dict_column->child(cudf::dictionary_column_view::keys_column_index).size()
+        : 0;
   }
   node.dictionary_key_width_hint = dictionary->constant_key_width;
+  node.dictionary_max_key_bytes  = dictionary->max_key_bytes;
+  node.dictionary_total_chars    = dictionary->total_chars;
 }
 
 void CompressWalk::emit_path(ValueId v)
@@ -489,73 +512,101 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
   PlanNode const& node    = tree.nodes[n];
   ValueId const input_val = node.input_sources[0];
   std::string const path  = path_for_value(tree, input_val);
-  auto compressor         = make_compressor(node.op);
+  std::unique_ptr<compressor> compressor;
+  if (node.op == "dictionary") {
+    compressor = std::make_unique<dictionary_compressor>(node.attrs.dictionary_lowcard,
+                                                         node.attrs.dictionary_keys);
+  } else {
+    compressor = make_compressor(node.op);
+  }
   if (!compressor) {
     set_error("unknown compressor '" + node.op + "'");
     return;
   }
 
-  // For identity compressor on keys_chars, convert to UINT8 first.
-  cudf::column_view col_to_compress = col;
-  std::unique_ptr<cudf::column> temp_col;
-  if (node.op == "identity" && is_keys_chars_path(path)) {
-    temp_col = copy_column_view_as_uint8(col, stream, mr);
-    if (!temp_col) {
-      set_error("failed to convert keys_chars to UINT8");
-      return;
-    }
-    col_to_compress = temp_col->view();
-  }
-
-  // A string-aligned OnPair parse reads the strings' offsets from str_split's offsets
-  // channel: the str_split rep stays alive until its chars, being compressed here, are.
-  std::vector<compressible_output> parent_channels;
-  if (auto* onpair = dynamic_cast<onpair_compressor*>(compressor.get());
-      onpair && onpair->config.string_aligned) {
-    PlanNode const& parent           = tree.nodes[input_val.node];
-    auto const rep_it                = reprs_by_input.find(ValueId{input_val.node, 0});
-    cudf::column_view const* offsets = nullptr;
-    if (parent.op == "str_split" && input_val.channel < parent.output_names.size() &&
-        parent.output_names[input_val.channel] == "chars" && rep_it != reprs_by_input.end()) {
-      parent_channels = rep_it->second->named_channels(stream);
-      offsets         = find_named_channel(parent_channels, "offsets");
-    }
-    if (!offsets) {
-      set_error("compressor '" + node.op + "' needs str_split's chars as its input");
-      return;
-    }
-    onpair->string_offsets = *offsets;
-  }
-
-  auto repr = compressor->compress(col_to_compress, stream, mr);
-  // Single-stream mode: sync so async compressors complete before we read
-  // output column views/sizes.
-  cudaStreamSynchronize(stream.get());
-  if (!repr) {
-    set_error("compressor '" + node.op + "' returned null representation");
-    return;
-  }
-  // Capture decode metadata now, before the rep is moved or dropped.
-  // This is the only safe window — for ops like ANS/Bitcomp the repr is
-  // NOT placed onto the tree node; it stays in reprs_by_input until its
-  // consumers release it and then is freed. node.meta persists and carries
-  // uncompressed_size / original_type_id / algorithm to the decode path.
-  tree.nodes[n].meta = repr->describe_meta();
-  publish_dictionary_key_width_hint(n, *repr);
-
-  if (node.output_names.empty()) {
-    release_column(input_val);
-    // No declared output: the whole rep becomes this node's own rep (place sees
-    // the node consuming input_val and stores it on tree.nodes[n].rep).
-    place(n, input_val, path, std::move(repr));
-    return;
-  }
-
-  auto outputs = repr->named_channels(stream);
+  // The column input outlives the walk, so str_split on it can hand its consumers views of the
+  // input's own buffers instead of copying them into a rep.
+  std::unique_ptr<compressed_representation> repr;
   std::unordered_map<std::string, cudf::column_view> output_by_name;
-  output_by_name.reserve(outputs.size());
-  for (auto const& output : outputs)
-    output_by_name.emplace(output.name, output.view);
+  if (node.op == "str_split" && input_val == ValueId{0, 0} && !node.output_names.empty()) {
+    output_by_name = borrow_str_split_channels(col, stream);
+    if (auto const it = output_by_name.find("offsets"); it != output_by_name.end()) {
+      borrowed_str_split_offsets.emplace(n, it->second);
+    }
+  }
+  if (!output_by_name.empty()) {
+    tree.nodes[n].meta = leaf_meta::none{};
+  } else {
+    // For identity compressor on keys_chars, convert to UINT8 first.
+    cudf::column_view col_to_compress = col;
+    std::unique_ptr<cudf::column> temp_col;
+    if (node.op == "identity" && is_keys_chars_path(path)) {
+      temp_col = copy_column_view_as_uint8(col, stream, mr);
+      if (!temp_col) {
+        set_error("failed to convert keys_chars to UINT8");
+        return;
+      }
+      col_to_compress = temp_col->view();
+    }
+
+    // A string-aligned OnPair parse reads the strings' offsets from str_split's offsets
+    // channel: the str_split rep stays alive until its chars, being compressed here, are,
+    // and borrowed offsets are views of the walk's input.
+    std::vector<compressible_output> parent_channels;
+    auto* onpair = dynamic_cast<onpair_compressor*>(compressor.get());
+    if (onpair && node.attrs.onpair_dictionary) {
+      onpair->config.dictionary = find_onpair_dictionary(*node.attrs.onpair_dictionary);
+      if (!onpair->config.dictionary) {
+        set_error("no OnPair dictionary is cached under token " +
+                  std::to_string(*node.attrs.onpair_dictionary));
+        return;
+      }
+    }
+    if (onpair && onpair->config.string_aligned) {
+      PlanNode const& parent           = tree.nodes[input_val.node];
+      auto const rep_it                = reprs_by_input.find(ValueId{input_val.node, 0});
+      auto const borrowed_it           = borrowed_str_split_offsets.find(input_val.node);
+      cudf::column_view const* offsets = nullptr;
+      if (parent.op == "str_split" && input_val.channel < parent.output_names.size() &&
+          parent.output_names[input_val.channel] == "chars") {
+        if (rep_it != reprs_by_input.end()) {
+          parent_channels = rep_it->second->named_channels(stream);
+          offsets         = find_named_channel(parent_channels, "offsets");
+        } else if (borrowed_it != borrowed_str_split_offsets.end()) {
+          offsets = &borrowed_it->second;
+        }
+      }
+      if (!offsets) {
+        set_error("compressor '" + node.op + "' needs str_split's chars as its input");
+        return;
+      }
+      onpair->string_offsets = *offsets;
+    }
+
+    repr = compressor->compress(col_to_compress, stream, mr);
+    if (!repr) {
+      set_error("compressor '" + node.op + "' returned null representation");
+      return;
+    }
+    // Capture decode metadata now, before the rep is moved or dropped.
+    // This is the only safe window — for ops like ANS/Bitcomp the repr is
+    // NOT placed onto the tree node; it stays in reprs_by_input until its
+    // consumers release it and then is freed. node.meta persists and carries
+    // uncompressed_size / original_type_id / algorithm to the decode path.
+    tree.nodes[n].meta = repr->describe_meta();
+    publish_dictionary_key_metadata(n, *repr);
+
+    if (node.output_names.empty()) {
+      release_column(input_val);
+      // No declared output: the whole rep becomes this node's own rep (place sees
+      // the node consuming input_val and stores it on tree.nodes[n].rep).
+      place(n, input_val, path, std::move(repr));
+      return;
+    }
+
+    for (auto const& output : repr->named_channels(stream))
+      output_by_name.emplace(output.name, output.view);
+  }
 
   size_t pending = 0;
   std::vector<ValueId> to_recurse;
@@ -586,8 +637,10 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
             output_path,
             std::make_unique<identity_compressed_representation>(std::move(leaf_col)));
     } else {
-      ++pending;
-      col_to_repr_key[output_val] = repr_key;
+      if (repr) {
+        ++pending;
+        col_to_repr_key[output_val] = repr_key;
+      }
       to_recurse.push_back(output_val);
     }
   }
@@ -599,9 +652,10 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     reprs_by_input.emplace(repr_key, std::move(repr));
     repr_pending[repr_key] = pending;
   }
-  // The input column is fully consumed (compress already ran + synced and all
-  // output views derive from `repr`, not the input); release it now so an
-  // upstream rep it backed can be freed before we descend.
+  // The input column is fully consumed (compress is queued on `stream` and all
+  // output views derive from `repr`, or from the walk's input, which outlives
+  // the walk); release it now, in stream order, so an upstream rep it backed can
+  // be freed before we descend.
   release_column(input_val);
   for (auto const& output_val : to_recurse) {
     if (failed) return;
@@ -621,6 +675,12 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
   // Single-stream per column: all work runs on `stream`. Cross-column
   // parallelism is the caller's job (one column per worker thread, each on its
   // own stream). Intermediate device buffers are freed eagerly by the walk.
+  // Operators wait only to read device values; the column waits once here, on
+  // every exit, so the caller may free `input` (on any stream) once this returns.
+  struct stream_wait {
+    ::cuda::stream_ref stream;
+    ~stream_wait() { (void)cudaStreamSynchronize(stream.get()); }
+  } const wait_on_exit{stream};
 
   auto plan_tree = std::make_unique<PlanTree>();
   {

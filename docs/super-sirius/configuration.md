@@ -348,8 +348,9 @@ the process-wide SQL `spill_compression` semantics.
 |-----|----------------|------|---------|-------------|
 | `enable_spill_compression` | `spill_compression` | bool | false | Compress spilled batches. The setting applies to the whole process. |
 | `spill_min_batch_bytes` | — | bytes | 64Mi | Spill batches smaller than this uncompressed. |
-| `spill_max_compressed_fraction` | — | finite double >= 0 | 0.75 | A spilled batch stays compressed only at or below this fraction of its device size. Independent of the input-table `max_compressed_fraction`. |
-| `spill_encode_reserve_fraction` | — | double in [0, 1] | 0.5 | Encode only when this fraction of the batch's size could be reserved in its GPU memory space; otherwise the batch spills uncompressed. `0` skips the check. |
+| `spill_max_compressed_fraction` | — | finite double >= 0 | 0.75 | A spilled batch stays compressed only at or below this fraction of its device size. A batch whose columns are freed as they encode (under per-thread tracking, one that owns its table) stays compressed regardless. Independent of the input-table `max_compressed_fraction`. |
+| `spill_onpair_strings` | — | bool | true | Encode a spilled string column with an OnPair dictionary trained in the background for its query-graph edge and column, from a sample of its first batch that takes the ans plan. Columns that take a dictionary plan, and one-byte strings, keep their plan. A batch that compresses to more than 1.25x the first OnPair batch's ratio drops the dictionary, and the column trains anew. |
+| `spill_encode_reserve_fraction` | — | double ≥ 0 | 1.5 | Encode only when this fraction of the batch's size could be reserved in its GPU memory space, as headroom beyond the batch itself; otherwise the batch spills uncompressed. Multi-column batches peak at about 0.7–1.1x of their size, a batch of one string column at up to about 2.9x. `0` skips the check. |
 
 ### How Downgrade Thresholds Work
 

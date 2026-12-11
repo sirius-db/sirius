@@ -233,6 +233,9 @@ struct column_decode_caps {
   /// The bytes of the keys of the `dictionary` value root, when the compress walk recorded them;
   /// see PlanNode::dictionary_keys_bytes.
   std::optional<std::size_t> dictionary_keys_bytes;
+  /// The distinct values of the `dictionary` value root, when the compress walk recorded them;
+  /// see PlanNode::dictionary_key_count.
+  std::optional<std::size_t> dictionary_key_count;
 
   /// The root decodes into a lane of at most 64 bits. The range ballot compares in int64, so a
   /// wider lane (DECIMAL128) can decode compacted but cannot ballot a range.
@@ -268,8 +271,10 @@ bool decompress_column_selection_mask(PlanTree const& tree,
 /// and types for the compressor name (or the ``bitextract_<spec>`` prefix) and adopt the columns.
 /// ``meta`` carries per-node decode metadata (e.g. ``leaf_meta::ans`` / ``leaf_meta::bitcomp`` with
 /// ``uncompressed_size`` and ``original_type_id``) that cannot be recovered from the channel
-/// buffers alone. A dictionary measures and publishes its key width before returning, waiting for
-/// @p stream. Used when loading stored representations; the decoder rebuilds representations with
+/// buffers alone. A dictionary publishes @p dictionary_keys, or without it measures its key
+/// metadata before returning, waiting for @p stream. A positive width that disagrees with the
+/// total key character size is rejected. Used when loading stored representations; the decoder
+/// rebuilds representations with
 /// reconstruct_decode_representation (`decode/decode_session.hpp`), which shares this validation.
 /// Returns nullptr with @p error_out set when the channels do not describe the compressor.
 std::unique_ptr<compressed_representation> reconstruct_representation(
@@ -279,6 +284,7 @@ std::unique_ptr<compressed_representation> reconstruct_representation(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   std::string* error_out,
-  leaf_meta_v const& meta = leaf_meta::none{});
+  leaf_meta_v const& meta                                = leaf_meta::none{},
+  std::optional<dictionary_key_metadata> dictionary_keys = std::nullopt);
 
 }  // namespace simpatico

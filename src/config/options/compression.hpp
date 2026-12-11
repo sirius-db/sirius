@@ -77,9 +77,14 @@ struct compression_options : block_base<compression_options> {
   /// 0 skips the headroom check.
   config_option<double> spill_encode_reserve_fraction =
     option<double>("spill_encode_reserve_fraction")
-      .validate(fraction{})
+      .validate(non_negative_finite{})
       .fallback(defaults().spill_encode_reserve_fraction)
       .describe("GPU headroom, as a share of the batch, needed to encode a spill")
+      .build();
+  config_option<bool> spill_onpair_strings =
+    option<bool>("spill_onpair_strings")
+      .fallback(defaults().spill_onpair_strings)
+      .describe("encode spilled strings with OnPair dictionaries trained per column")
       .build();
 
   auto fields()
@@ -92,7 +97,8 @@ struct compression_options : block_base<compression_options> {
                       enable_spill_compression,
                       spill_min_batch_bytes,
                       spill_max_compressed_fraction,
-                      spill_encode_reserve_fraction);
+                      spill_encode_reserve_fraction,
+                      spill_onpair_strings);
   }
 };
 

@@ -9,7 +9,6 @@
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
 #include "codegen/util/nvtx.hpp"
-#include "util/host_observation.hpp"
 #include "util/nvcomp_payload_format.hpp"
 
 #include <cudf/column/column.hpp>
@@ -25,6 +24,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -256,7 +256,7 @@ using leaf_buffer_fill =
 // is sized to the DECODED element count (num_rows) times the element width — NOT the
 // compressed byte count. Every buffer that a decode kernel over-reads carries the
 // reachable tail inside its own num_rows, so this stays a plain product. Must stay in
-// lockstep with make_col below; build_compressed_table_header records this so a slab
+// lockstep with make_leaf_columns below; build_compressed_table_header records this so a slab
 // caller reserves the right slice size (a decode kernel reaches the whole column).
 static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
 {
@@ -265,22 +265,20 @@ static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_r
   return num_rows * width;
 }
 
-static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
+// The device columns of @p ld's buffers, allocated from @p leaf_mr (the enumerated leaf
+// buffers, which a caller may want placed in a dedicated arena/slab) and filled from the
+// payload. Any codec decode scratch allocated below the leaf level goes through the decode's
+// own resource instead, so leaf placement stays exact.
+static std::vector<std::unique_ptr<cudf::column>> make_leaf_columns(
   leaf_desc const& ld,
   leaf_buffer_fill const& fill,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  rmm::device_async_resource_ref leaf_mr,
-  std::string* err)
+  rmm::device_async_resource_ref leaf_mr)
 {
-  auto const& bufs = ld.buffers;
-
-  // Helper: allocate a device column (from @p leaf_mr — the enumerated leaf
-  // buffers, which a caller may want placed in a dedicated arena/slab) and fill it
-  // from the i-th payload buffer. Any codec decode scratch allocated below the
-  // leaf level goes through @p mr instead, so leaf placement stays exact.
-  auto make_col = [&](std::size_t i) -> std::unique_ptr<cudf::column> {
-    auto const& bd     = bufs[i];
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.reserve(ld.buffers.size());
+  for (std::size_t i = 0; i < ld.buffers.size(); ++i) {
+    auto const& bd     = ld.buffers[i];
     cudf::data_type dt = tag_to_dtype(bd.type_tag);
     // Fixed-width, not numeric: an identity leaf keeps its column's type, which may
     // be a decimal or chrono type that make_numeric_column rejects.
@@ -292,8 +290,23 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     if (bd.size_bytes > 0) {
       fill(i, col->mutable_view().head<void>(), static_cast<std::size_t>(bd.size_bytes), stream);
     }
-    return col;
-  };
+    cols.push_back(std::move(col));
+  }
+  return cols;
+}
+
+// The rep of @p ld over @p cols, its buffers' columns from make_leaf_columns, whose fills
+// must already be ordered before @p stream's work: a codec's rep may read its buffers while
+// it is built. A dictionary rep publishes @p dictionary_keys.
+static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
+  leaf_desc const& ld,
+  std::vector<std::unique_ptr<cudf::column>> cols,
+  std::optional<dictionary_key_metadata> dictionary_keys,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  std::string* err)
+{
+  auto const& bufs = ld.buffers;
 
   // Delta, Rle, For, Zigzag and Bitpack are codegen-only operators: encode always
   // produces a JIT codegen_fused_representation carrying the fused region's
@@ -306,7 +319,7 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     auto rep =
       std::make_unique<codegen_fused_representation>(op_id, tag_to_dtype(ld.type_tag), node_rows);
     for (std::size_t i = 0; i < bufs.size(); ++i) {
-      rep->buffers.emplace_back(bufs[i].name, make_col(i));
+      rep->buffers.emplace_back(bufs[i].name, std::move(cols[i]));
     }
     return std::unique_ptr<compressed_representation>(std::move(rep));
   };
@@ -332,15 +345,12 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     return nullptr;
   }
   std::vector<std::string> names;
-  std::vector<std::unique_ptr<cudf::column>> cols;
   names.reserve(bufs.size());
-  cols.reserve(bufs.size());
-  for (std::size_t i = 0; i < bufs.size(); ++i) {
-    names.push_back(bufs[i].name);
-    cols.push_back(make_col(i));
+  for (auto const& buf : bufs) {
+    names.push_back(buf.name);
   }
   return reconstruct_representation(
-    std::string(cname), names, std::move(cols), stream, mr, err, ld.meta);
+    std::string(cname), names, std::move(cols), stream, mr, err, ld.meta, dictionary_keys);
 }
 
 // Payload layout identifier. A reader accepts only an exact match (parse_hpln_header),
@@ -374,7 +384,11 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 // 17: an OnPair leaf (META_ONPAIR) records its uncompressed size, original type and
 //     decimal scale, code count and width, dictionary plane layout and whether it is
 //     string-aligned.
-static constexpr std::uint8_t kVersion = 17;
+// 18: a column dtype may be DICTIONARY32 (type tag 25), a dictionary-encoded string
+//     column whose plan is rooted at `dictionary`; it decodes back to DICTIONARY32. A
+//     `dictionary` node carries its key width, longest key and decoded chars (three int64),
+//     so decode sizes its output without reading the key offsets back.
+static constexpr std::uint8_t kVersion = 18;
 
 // Per-column validity record, written right after num_rows:
 //
@@ -386,27 +400,8 @@ static constexpr std::uint8_t kVersion = 17;
 // with no payload at all -- only a genuinely mixed column pays for a bitmask.
 // The mask is appended to the payload region like any leaf buffer, so callers
 // that stage the payload themselves need no special case for it.
-static void push_validity(std::vector<std::uint8_t>& hdr,
-                          validity_sidecar const& v,
-                          std::uint64_t column_index,
-                          std::vector<payload_buffer_ref>& out_buffers,
-                          std::uint64_t& payload_offset)
-{
-  push_le(hdr, static_cast<std::uint8_t>(v.kind));
-  if (v.kind == validity_kind::all_valid) return;
 
-  push_le(hdr, v.null_count);
-  if (v.kind != validity_kind::mask) return;
-
-  auto const size_bytes = static_cast<std::uint64_t>(v.mask.size());
-  push_le(hdr, size_bytes);
-  push_le(hdr, payload_offset);
-  out_buffers.push_back(
-    payload_buffer_ref{payload_offset, v.mask.data(), size_bytes, size_bytes, column_index});
-  payload_offset += size_bytes;
-}
-
-// Parsed form of the record above; the mask bytes are pulled from the payload
+// Parsed form of a column record's validity; the mask bytes are pulled from the payload
 // later (reconstruct_from_records), like every leaf buffer.
 struct ValidityRecord {
   validity_kind kind           = validity_kind::all_valid;
@@ -430,8 +425,8 @@ static bool read_validity(Reader& r, ValidityRecord& v)
   return r.read_le(v.size_bytes) && r.read_le(v.payload_offset);
 }
 
-// Serialize one node's structure (op, bitjoin params, edges, output names).
-// Other ops carry their params in the op name, so only bitjoin needs attrs.
+// Serialize one node's structure (op, bitjoin params, edges, output names, and a dictionary's key
+// metadata). Other ops carry their params in the op name.
 static void push_node(std::vector<std::uint8_t>& hdr, PlanNode const& node)
 {
   push_str16(hdr, node.op);
@@ -463,6 +458,11 @@ static void push_node(std::vector<std::uint8_t>& hdr, PlanNode const& node)
   push_le(hdr, static_cast<std::uint16_t>(node.output_names.size()));
   for (auto const& n : node.output_names)
     push_str16(hdr, n);
+  if (op_id_from_name(node.op) == OpId::Dictionary) {
+    push_le(hdr, node.dictionary_key_width_hint);
+    push_le(hdr, node.dictionary_max_key_bytes);
+    push_le(hdr, node.dictionary_total_chars);
+  }
 }
 
 // Inverse of push_node. output_paths mirror output_names as the node-local
@@ -507,6 +507,10 @@ static bool read_node(Reader& r, PlanNode& node)
   for (std::uint16_t i = 0; i < no; ++i) {
     if (!r.read_str16(node.output_names[i])) return false;
     node.output_paths[i] = node.output_names[i];
+  }
+  if (op_id_from_name(node.op) == OpId::Dictionary) {
+    return r.read_le(node.dictionary_key_width_hint) && r.read_le(node.dictionary_max_key_bytes) &&
+           r.read_le(node.dictionary_total_chars);
   }
   return true;
 }
@@ -628,71 +632,12 @@ static bool parse_hpln_header(Reader& r, std::vector<ColRecord>& out, std::strin
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// PlanNode::dictionary_key_width_hint derivation
-// ---------------------------------------------------------------------------
-
-// Bounds the host derivation; a larger key set leaves the hint unknown and decode measures the
-// width as before. TPC-H dictionary key sets hold a few keys.
-static constexpr std::size_t kMaxHintOffsets = std::size_t{1} << 16;
-
-// -1 when the offsets do not start at zero, since the decoders assume the key chars begin at
-// offsets[0] == 0.
-static std::int64_t constant_key_width_from_offsets(std::span<std::int32_t const> offsets)
-{
-  if (offsets.size() < 2) return 0;
-  if (offsets.front() != 0) return -1;
-  auto const width = static_cast<std::int64_t>(offsets[1]) - offsets[0];
-  if (width <= 0) return 0;
-  for (std::size_t i = 2; i < offsets.size(); ++i) {
-    if (static_cast<std::int64_t>(offsets[i]) - offsets[i - 1] != width) return 0;
-  }
-  return width;
-}
-
-// Sets the hint on every `dictionary` node of `tree` before the tree is published: from the
-// self-stored representation, or from a terminal identity INT32 `keys_offsets` leaf whose offsets
-// are read back on `stream`, the stream the leaf fetches were enqueued on (one staged read per such
-// column, host memory only). INT64 offsets and a consumed `keys_offsets` stay unknown. Returns an
-// error message, or empty on success.
-static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::stream_ref stream)
-{
-  for (auto& node : tree.nodes) {
-    if (op_id_from_name(node.op) != OpId::Dictionary) continue;
-    if (node.rep) {
-      if (auto const* dictionary =
-            dynamic_cast<dictionary_compressed_representation const*>(node.rep.get())) {
-        node.dictionary_key_width_hint = dictionary->constant_key_width;
-      }
-      continue;
-    }
-    auto const* stored = terminal_identity_channel(node, "keys_offsets");
-    if (!stored) continue;
-    cudf::column_view const offsets = stored->view();
-    if (offsets.type().id() != cudf::type_id::INT32 || offsets.null_count() != 0) continue;
-    auto const count = static_cast<std::size_t>(offsets.size());
-    if (count < 2) {
-      node.dictionary_key_width_hint = 0;
-      continue;
-    }
-    if (count > kMaxHintOffsets) continue;
-    std::vector<std::int32_t> host(count);
-    try {
-      read_device_bytes_completed(
-        host.data(), offsets.data<std::int32_t>(), count * sizeof(std::int32_t), stream);
-    } catch (std::exception const& error) {
-      return std::string("dictionary key width readback: ") + error.what();
-    }
-    node.dictionary_key_width_hint = constant_key_width_from_offsets(host);
-  }
-  return {};
-}
-
 // Reconstruct a compressed_table from parsed column records, pulling each leaf
 // buffer's bytes into device memory via `fetch(offset, size, dst_device, stream)`.
 // `recs` is consumed (plan trees are moved into the result).
 static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
                                                  payload_fetch_fn const& fetch,
+                                                 payload_flush_fn const& flush_fetches,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr,
                                                  rmm::device_async_resource_ref leaf_mr,
@@ -704,8 +649,15 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
     return {};
   };
 
+  std::function<void()> const flush = [&] {
+    if (flush_fetches) flush_fetches(stream);
+  };
   compressed_table result;
   result.columns.resize(recs.size());
+  // Every column's leaves are allocated and their fetches enqueued before any rep is built,
+  // so the fetches flush once rather than before each rep that reads its buffers.
+  std::vector<std::unique_ptr<PlanTree>> plan_trees(recs.size());
+  std::vector<std::vector<std::vector<std::unique_ptr<cudf::column>>>> leaf_cols(recs.size());
 
   for (std::size_t ci = 0; ci < recs.size(); ++ci) {
     auto& cr      = recs[ci];
@@ -721,9 +673,9 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
 
     if (cr.tree.nodes.empty()) continue;  // column stored without a plan
 
-    auto plan_tree = std::make_unique<PlanTree>();
-    *plan_tree     = std::move(cr.tree);
-    auto& nodes    = plan_tree->nodes;
+    auto& plan_tree = plan_trees[ci];
+    plan_tree       = std::make_unique<PlanTree>();
+    *plan_tree      = std::move(cr.tree);
 
     // Rebuild the validity sidecar. all_valid and all_null carry no payload, so
     // only a mixed column costs a fetch here.
@@ -740,21 +692,39 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
       if (sz > 0) fetch(cr.validity.payload_offset, sz, validity.mask.data(), stream);
     }
 
+    leaf_cols[ci].reserve(cr.leaf_descs.size());
     for (std::size_t li = 0; li < cr.leaf_descs.size(); ++li) {
-      auto const& ld    = cr.leaf_descs[li];
       auto const& boffs = cr.buf_offsets[li];
+      auto fill         = [&](std::size_t bi, void* dst, std::size_t sz, ::cuda::stream_ref s) {
+        fetch(boffs[bi], sz, dst, s);
+      };
+      leaf_cols[ci].push_back(make_leaf_columns(cr.leaf_descs[li], fill, stream, leaf_mr));
+    }
+  }
+  flush();
+
+  for (std::size_t ci = 0; ci < recs.size(); ++ci) {
+    auto& cr        = recs[ci];
+    auto& plan_tree = plan_trees[ci];
+    if (!plan_tree) continue;
+    auto& nodes = plan_tree->nodes;
+    for (std::size_t li = 0; li < cr.leaf_descs.size(); ++li) {
+      auto const& ld = cr.leaf_descs[li];
       if (ld.node_index >= nodes.size())
         return fail("leaf node_index out of range in col " + std::to_string(ci));
 
-      auto fill = [&](std::size_t bi, void* dst, std::size_t sz, ::cuda::stream_ref s) {
-        fetch(boffs[bi], sz, dst, s);
-      };
-
+      PlanNode& node = nodes[ld.node_index];
       std::string rep_err;
-      auto rep = rep_from_leaf_desc(ld, fill, stream, mr, leaf_mr, &rep_err);
+      auto rep = rep_from_leaf_desc(ld,
+                                    std::move(leaf_cols[ci][li]),
+                                    dictionary_key_metadata{node.dictionary_key_width_hint,
+                                                            node.dictionary_max_key_bytes,
+                                                            node.dictionary_total_chars},
+                                    stream,
+                                    mr,
+                                    &rep_err);
       if (!rep) return fail("rep_from_leaf_desc (col " + std::to_string(ci) + "): " + rep_err);
 
-      PlanNode& node = nodes[ld.node_index];
       if (ld.slot == kSelfRepSlot) {
         node.meta = rep->describe_meta();
         node.rep  = std::move(rep);
@@ -770,12 +740,8 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
     } catch (std::invalid_argument const& error) {
       return fail(std::string{error.what()} + " in col " + std::to_string(ci));
     }
-    if (auto message = derive_dictionary_key_width_hints(*plan_tree, stream); !message.empty()) {
-      return fail(message + " in col " + std::to_string(ci));
-    }
-    out_col.plan_tree = std::move(plan_tree);
+    result.columns[ci].plan_tree = std::move(plan_tree);
   }
-
   return result;
 }
 
@@ -872,7 +838,7 @@ compressed_table read_compressed_table(std::string const& path,
     cudaMemcpyAsync(dst, payload_base + off, sz, cudaMemcpyHostToDevice, s.get());
   };
 
-  return reconstruct_from_records(col_records, fetch, stream, mr, /*leaf_mr=*/mr, error_out);
+  return reconstruct_from_records(col_records, fetch, {}, stream, mr, /*leaf_mr=*/mr, error_out);
 }
 
 // ---------------------------------------------------------------------------
@@ -918,16 +884,12 @@ leaf_desc make_leaf_desc(std::uint32_t node_index,
 // rep->kind() is used for all rep types including codegen_fused_representation,
 // which maps its fused op tag to a leaf kind (delta->Delta, rle->Rle,
 // bitpack->Bitpack, for->For, zigzag->Zigzag, RawFused->Identity).
-std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_ref stream) const
+namespace {
+
+std::vector<leaf_desc> describe_column(compressed_column const& col, ::cuda::stream_ref stream)
 {
-  std::vector<std::vector<leaf_desc>> result;
-  result.reserve(columns.size());
-  for (auto const& col : columns) {
-    std::vector<leaf_desc> descs;
-    if (!col.plan_tree) {
-      result.push_back({});
-      continue;
-    }
+  std::vector<leaf_desc> descs;
+  if (col.plan_tree) {
     auto const& nodes = col.plan_tree->nodes;
     for (std::uint32_t ni = 0; ni < nodes.size(); ++ni) {
       auto const& node = nodes[ni];
@@ -942,12 +904,145 @@ std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_re
         }
       }
     }
-    result.push_back(std::move(descs));
+  }
+  return descs;
+}
+
+}  // namespace
+
+std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_ref stream) const
+{
+  std::vector<std::vector<leaf_desc>> result;
+  result.reserve(columns.size());
+  for (auto const& col : columns) {
+    result.push_back(describe_column(col, stream));
   }
   return result;
 }
 
 // ─── In-memory (pinned host) serialization ──────────────────────────────────
+
+std::string build_compressed_column_record(compressed_column const& col,
+                                           compressed_column_record& out,
+                                           ::cuda::stream_ref stream)
+{
+  auto const descs = describe_column(col, stream);
+  out              = compressed_column_record{};
+  auto& hdr        = out.bytes;
+  // Offsets count from the column's first buffer; their positions let the assembly rebase them.
+  std::uint64_t payload_offset = 0;
+  auto const push_offset       = [&] {
+    out.offset_fields.push_back(hdr.size());
+    push_le(hdr, payload_offset);
+  };
+
+  push_str16(hdr, col.name.value_or(std::string{}));
+  if (dtype_to_tag(col.dtype) == 255) {
+    return "write: column '" + col.name.value_or(std::string{}) +
+           "' has an unsupported dtype (id " + std::to_string(static_cast<int>(col.dtype.id())) +
+           ") with no serialization tag";
+  }
+  push_le(hdr, dtype_to_tag(col.dtype));
+  push_le(hdr, col.dtype.scale());  // fixed-point scale (0 for non-decimal)
+  push_le(hdr, col.num_rows);
+
+  // Structural plan tree (identical layout to the file header, so the same
+  // parser reconstructs it): the node array is the source of truth on read.
+  static const PlanTree kEmptyTree;
+  PlanTree const& tree = col.plan_tree ? *col.plan_tree : kEmptyTree;
+
+  // Validity rides beside the tree, not inside it: it is not a leaf and has no
+  // node, so it is written here rather than through describe().
+  auto const& v = tree.validity;
+  push_le(hdr, static_cast<std::uint8_t>(v.kind));
+  if (v.kind != validity_kind::all_valid) {
+    push_le(hdr, v.null_count);
+    if (v.kind == validity_kind::mask) {
+      auto const size_bytes = static_cast<std::uint64_t>(v.mask.size());
+      push_le(hdr, size_bytes);
+      push_offset();
+      out.buffers.push_back(
+        payload_buffer_ref{payload_offset, v.mask.data(), size_bytes, size_bytes, 0});
+      payload_offset += size_bytes;
+    }
+  }
+  push_le(hdr, static_cast<std::uint16_t>(tree.nodes.size()));
+  for (auto const& node : tree.nodes)
+    push_node(hdr, node);
+
+  push_le(hdr, static_cast<std::uint16_t>(descs.size()));
+  for (auto const& ld : descs) {
+    if (ld.type_tag == 255) {
+      return "write: leaf node " + std::to_string(ld.node_index) +
+             " has an unsupported dtype with no serialization tag";
+    }
+    push_le(hdr, ld.node_index);
+    push_le(hdr, ld.slot);
+    push_le(hdr, static_cast<std::uint8_t>(ld.kind));
+    push_le(hdr, ld.type_tag);
+    push_le(hdr, ld.num_rows);
+    push_meta(hdr, ld.meta);
+    push_le(hdr, static_cast<std::uint8_t>(ld.buffers.size()));
+
+    for (auto const& bd : ld.buffers) {
+      if (bd.type_tag == 255) {
+        return "write: leaf buffer '" + bd.name +
+               "' has an unsupported dtype with no serialization tag";
+      }
+      push_str16(hdr, bd.name);
+      push_le(hdr, bd.type_tag);
+      push_le(hdr, bd.size_bytes);
+      push_offset();
+
+      // Record the buffer for the caller to stage out of device memory; no
+      // bytes are copied here.
+      out.buffers.push_back(payload_buffer_ref{payload_offset,
+                                               bd.device_ptr,
+                                               bd.size_bytes,
+                                               leaf_alloc_bytes(bd.type_tag, bd.num_rows),
+                                               0});
+      payload_offset += bd.size_bytes;
+    }
+  }
+  out.payload_bytes = payload_offset;
+  return {};
+}
+
+std::vector<std::uint8_t> assemble_compressed_table_header(
+  std::span<compressed_column_record const> records,
+  std::vector<payload_buffer_ref>& out_buffers,
+  std::uint64_t& out_payload_bytes)
+{
+  std::vector<std::uint8_t> hdr;
+  hdr.push_back('H');
+  hdr.push_back('P');
+  hdr.push_back('L');
+  hdr.push_back('N');
+  push_le(hdr, kVersion);
+  push_le(hdr, static_cast<std::uint16_t>(records.size()));
+
+  out_buffers.clear();
+  std::uint64_t base = 0;
+  for (std::size_t ci = 0; ci < records.size(); ++ci) {
+    auto const& record = records[ci];
+    auto const start   = hdr.size();
+    hdr.insert(hdr.end(), record.bytes.begin(), record.bytes.end());
+    for (auto const field : record.offset_fields) {
+      std::uint64_t offset = 0;
+      std::memcpy(&offset, hdr.data() + start + field, sizeof offset);
+      offset += base;
+      std::memcpy(hdr.data() + start + field, &offset, sizeof offset);
+    }
+    for (auto buffer : record.buffers) {
+      buffer.offset += base;
+      buffer.column_index = ci;
+      out_buffers.push_back(buffer);
+    }
+    base += record.payload_bytes;
+  }
+  out_payload_bytes = base;
+  return hdr;
+}
 
 std::string build_compressed_table_header(compressed_table const& table,
                                           std::vector<std::uint8_t>& out_header,
@@ -956,84 +1051,15 @@ std::string build_compressed_table_header(compressed_table const& table,
                                           ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::build_header"};
-  auto const all_descs = table.describe(stream);
-
-  out_header.clear();
-  out_buffers.clear();
-
-  auto& hdr = out_header;
-  hdr.push_back('H');
-  hdr.push_back('P');
-  hdr.push_back('L');
-  hdr.push_back('N');
-  push_le(hdr, kVersion);
-  push_le(hdr, static_cast<std::uint16_t>(table.columns.size()));
-
-  std::uint64_t payload_offset = 0;
-
-  static const PlanTree kEmptyTree;
+  std::vector<compressed_column_record> records(table.columns.size());
   for (std::size_t ci = 0; ci < table.columns.size(); ++ci) {
-    auto const& col   = table.columns[ci];
-    auto const& descs = all_descs[ci];
-
-    push_str16(hdr, col.name.value_or(std::string{}));
-    if (dtype_to_tag(col.dtype) == 255) {
-      return "write: column '" + col.name.value_or(std::to_string(ci)) +
-             "' has an unsupported dtype (id " + std::to_string(static_cast<int>(col.dtype.id())) +
-             ") with no serialization tag";
-    }
-    push_le(hdr, dtype_to_tag(col.dtype));
-    push_le(hdr, col.dtype.scale());  // fixed-point scale (0 for non-decimal)
-    push_le(hdr, col.num_rows);
-
-    // Structural plan tree (identical layout to the file header, so the same
-    // parser reconstructs it): the node array is the source of truth on read.
-    PlanTree const& tree = col.plan_tree ? *col.plan_tree : kEmptyTree;
-
-    // Validity rides beside the tree, not inside it: it is not a leaf and has no
-    // node, so it is written here rather than through describe().
-    push_validity(hdr, tree.validity, ci, out_buffers, payload_offset);
-    push_le(hdr, static_cast<std::uint16_t>(tree.nodes.size()));
-    for (auto const& node : tree.nodes)
-      push_node(hdr, node);
-
-    push_le(hdr, static_cast<std::uint16_t>(descs.size()));
-    for (auto const& ld : descs) {
-      if (ld.type_tag == 255) {
-        return "write: leaf node " + std::to_string(ld.node_index) +
-               " has an unsupported dtype with no serialization tag";
-      }
-      push_le(hdr, ld.node_index);
-      push_le(hdr, ld.slot);
-      push_le(hdr, static_cast<std::uint8_t>(ld.kind));
-      push_le(hdr, ld.type_tag);
-      push_le(hdr, ld.num_rows);
-      push_meta(hdr, ld.meta);
-      push_le(hdr, static_cast<std::uint8_t>(ld.buffers.size()));
-
-      for (auto const& bd : ld.buffers) {
-        if (bd.type_tag == 255) {
-          return "write: leaf buffer '" + bd.name +
-                 "' has an unsupported dtype with no serialization tag";
-        }
-        push_str16(hdr, bd.name);
-        push_le(hdr, bd.type_tag);
-        push_le(hdr, bd.size_bytes);
-        push_le(hdr, payload_offset);
-
-        // Record the buffer for the caller to stage out of device memory; no
-        // bytes are copied here.
-        out_buffers.push_back(payload_buffer_ref{payload_offset,
-                                                 bd.device_ptr,
-                                                 bd.size_bytes,
-                                                 leaf_alloc_bytes(bd.type_tag, bd.num_rows),
-                                                 ci});
-        payload_offset += bd.size_bytes;
-      }
+    if (auto error = build_compressed_column_record(table.columns[ci], records[ci], stream);
+        !error.empty()) {
+      if (!table.columns[ci].name) { error += " (column " + std::to_string(ci) + ")"; }
+      return error;
     }
   }
-
-  out_payload_bytes = payload_offset;
+  out_header = assemble_compressed_table_header(records, out_buffers, out_payload_bytes);
   return {};
 }
 
@@ -1043,7 +1069,8 @@ compressed_table read_compressed_table_from_memory(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   std::string* error_out,
-  std::optional<rmm::device_async_resource_ref> leaf_mr)
+  std::optional<rmm::device_async_resource_ref> leaf_mr,
+  payload_flush_fn const& flush)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory]"};
   Reader r{header.data(), header.size()};
@@ -1051,7 +1078,8 @@ compressed_table read_compressed_table_from_memory(
   if (!parse_hpln_header(r, col_records, error_out)) return {};
   // Leaf (enumerated) buffers come from leaf_mr when supplied, so a caller can place
   // them in a dedicated slab/arena; codec decode scratch always comes from mr.
-  return reconstruct_from_records(col_records, fetch, stream, mr, leaf_mr.value_or(mr), error_out);
+  return reconstruct_from_records(
+    col_records, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
 }
 
 compressed_table read_compressed_table_subset_from_memory(
@@ -1060,7 +1088,9 @@ compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::size_t> selected_columns,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
-  std::string* error_out)
+  std::string* error_out,
+  payload_flush_fn const& flush,
+  std::optional<rmm::device_async_resource_ref> leaf_mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory,subset]"};
   Reader r{header.data(), header.size()};
@@ -1094,7 +1124,8 @@ compressed_table read_compressed_table_subset_from_memory(
     if (!parse_hpln_header(duplicate_reader, duplicate_records, error_out)) return {};
     selected.push_back(std::move(duplicate_records[idx]));
   }
-  return reconstruct_from_records(selected, fetch, stream, mr, /*leaf_mr=*/mr, error_out);
+  return reconstruct_from_records(
+    selected, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
 }
 
 }  // namespace simpatico

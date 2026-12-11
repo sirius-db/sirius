@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "query_id.hpp"
+
 #include <cudf/column/column_view.hpp>
 
 #include <cuda/stream>
@@ -23,6 +25,7 @@
 #include <cucascade/data/representation_converter.hpp>
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -32,9 +35,11 @@
  * to the GPU.
  *
  * Every column gets a plan chosen from its type and a prefix sample
- * (default_spill_plan). The compressed form is kept only when it saves enough
- * (spill_max_compressed_fraction); otherwise, and on any failure, the batch spills
- * uncompressed exactly as it would with the feature off. See
+ * (default_spill_plan). Under per-thread allocation tracking, a batch that owns its table
+ * frees each column as soon as it is encoded, so it stays compressed whatever its ratio and
+ * a column whose encode fails is stored as is. Any other batch keeps the compressed form only
+ * when it saves enough (spill_max_compressed_fraction); otherwise, and on any failure, it
+ * spills uncompressed exactly as it would with the feature off. See
  * convertible_data_batch::convert for the hook.
  */
 namespace sirius {
@@ -50,13 +55,54 @@ struct spill_compression_settings {
   /// worth paying for them (compression.spill_min_batch_bytes).
   std::size_t min_batch_bytes{64ULL * 1024 * 1024};
   /// Keep the compressed form only when header + payload is at most this fraction of
-  /// the batch's device size (compression.spill_max_compressed_fraction).
+  /// the batch's device size, for a batch whose columns are not released as they encode
+  /// (compression.spill_max_compressed_fraction).
   double max_compressed_fraction{0.75};
   /// Encode only when this fraction of the batch's size could be reserved in its GPU
-  /// memory space -- the headroom the encoder needs. Not grantable means the batch
-  /// spills uncompressed. 0 skips the check (compression.spill_encode_reserve_fraction).
-  double encode_reserve_fraction{0.5};
+  /// memory space -- the headroom the encoder needs beyond the batch. Not grantable
+  /// means the batch spills uncompressed. 0 skips the check
+  /// (compression.spill_encode_reserve_fraction).
+  double encode_reserve_fraction{1.5};
+  /// Encode the strings of a batch with a known source (spill_source) with an OnPair
+  /// dictionary trained per column in the background; until one is ready, and for
+  /// one-byte and low-cardinality strings, the column takes its default plan
+  /// (compression.spill_onpair_strings).
+  bool onpair_strings{true};
 };
+
+/// The query-graph edge a spilled batch came from: the repository holding it, within
+/// its query. Keys the per-column state the spill path keeps across batches.
+struct spill_source {
+  query_id_t query{};
+  void const* repository{nullptr};
+};
+
+/// The source of the batch the calling thread is spilling, if any.
+[[nodiscard]] std::optional<spill_source> current_spill_source() noexcept;
+
+/// Makes @p source the calling thread's current_spill_source() for its lifetime. The
+/// converter signature has no room for it, and a convert runs on the calling thread.
+class scoped_spill_source {
+ public:
+  explicit scoped_spill_source(std::optional<spill_source> source) noexcept;
+  ~scoped_spill_source();
+  scoped_spill_source(scoped_spill_source const&)            = delete;
+  scoped_spill_source& operator=(scoped_spill_source const&) = delete;
+
+ private:
+  std::optional<spill_source> _previous;
+};
+
+/// Drop the per-column state kept for the batches @p query spilled, and their OnPair
+/// dictionaries, including any still training.
+void erase_spill_query_state(query_id_t query);
+
+namespace detail {
+/// Block until no OnPair dictionary is training.
+void wait_for_spill_onpair_training();
+/// OnPair dictionaries trained for spilled columns and still held.
+[[nodiscard]] std::size_t spill_onpair_dictionaries();
+}  // namespace detail
 
 /// Install the process-wide settings. The converters run on downgrade threads with no
 /// client context, so they read these rather than a session setting.
@@ -80,8 +126,9 @@ void apply_spill_compression_config(compression_config const& config);
  * or delta -> rle -> bitpack when a size estimate on a prefix sample says that saves at
  * least 10%. A string
  * column of at least 4096 rows is dictionary-encoded, with bitpacked indices, when a
- * sample of it has few distinct values; otherwise it is split into ans-coded chars and
- * delta-bitpacked offsets. Shorter string columns and every other type are stored as is.
+ * sample of it has few distinct values and its values average more than one byte;
+ * otherwise it is split into ans-coded chars and delta-bitpacked offsets. Shorter string columns
+ * and every other type are stored as is.
  */
 [[nodiscard]] std::string default_spill_plan(cudf::column_view const& column,
                                              ::cuda::stream_ref stream);
@@ -101,6 +148,13 @@ void apply_spill_compression_config(compression_config const& config);
 /// Thrown by a spill converter that chose not to compress (too small a saving, no
 /// encode headroom). The caller spills the batch uncompressed instead.
 class spill_compression_declined : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+/// Thrown by a spill converter that failed after it took the batch's columns to free each
+/// as soon as it encoded: the batch cannot be spilled uncompressed instead.
+class spill_source_released : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };

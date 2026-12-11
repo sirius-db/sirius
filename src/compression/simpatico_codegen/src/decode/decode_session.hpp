@@ -313,7 +313,7 @@ class unsupported_nullable_selection final : public std::invalid_argument {
 
 /**
  * @brief Rebuild @p node's codec representation from channels decoded on the frame's stream,
- * publishing `PlanNode::dictionary_key_width_hint` on a dictionary.
+ * publishing the `PlanNode` dictionary key metadata on a dictionary.
  *
  * Consumes @p channels. The result owns them and releases them on that stream, so it may be
  * destroyed as soon as the work that decodes from it has been queued.

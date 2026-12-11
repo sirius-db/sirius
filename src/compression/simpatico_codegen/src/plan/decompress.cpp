@@ -16,6 +16,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -128,7 +129,8 @@ class DecodeWalk {
              decode_frame& frame,
              decode_predicate const* pred,
              decode_selection const* sel,
-             bool dictionary_output = false);
+             bool dictionary_output    = false,
+             bool unbounded_dictionary = false);
   // Materialize `consumer` and return the decoded `value` it consumes, for a fused region to bind.
   cudf::column const* bind(NodeId consumer, ValueId value);
   std::unique_ptr<cudf::column> run();
@@ -179,6 +181,8 @@ class DecodeWalk {
   NodeId sel_target;
   /// Return a string dictionary root as its DICTIONARY32 column instead of gathering its keys.
   bool dictionary_output = false;
+  /// Return that dictionary whatever the size of its keys: the column was stored as one.
+  bool unbounded_dictionary = false;
   /// Set once a rep has answered `pred`, so run() knows not to compare again.
   bool predicate_resolved = false;
   // A present entry holding no column was consumed; requesting it again is an error.
@@ -883,7 +887,11 @@ void DecodeWalk::materialize(NodeId nid)
       channels.push_back(std::move(terminal_entry(value, *channel->second)));
     }
   }
-  auto rep        = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  auto rep = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  if (auto* const split = dynamic_cast<str_split_compressed_representation*>(rep.get())) {
+    store(key, split->release_strings(frame));
+    return;
+  }
   auto dictionary = dictionary_output_of(*rep, nid, /*owned=*/true);
   store(key, dictionary ? std::move(dictionary) : decode_leaf(*rep, nid));
 }
@@ -901,7 +909,7 @@ std::unique_ptr<cudf::column> DecodeWalk::dictionary_output_of(compressed_repres
   auto const recorded   = tree.nodes[nid].dictionary_keys_bytes;
   auto const keys_bytes = recorded >= 0 ? static_cast<std::size_t>(recorded)
                                         : dictionary_keys_bytes(*dictionary->dict_column);
-  if (keys_bytes > dictionary_output_max_keys_bytes) { return nullptr; }
+  if (!unbounded_dictionary && keys_bytes > dictionary_output_max_keys_bytes) { return nullptr; }
   if (owned) { return std::move(dictionary->dict_column); }
   return std::make_unique<cudf::column>(
     dictionary->dict_column->view(), frame.stream(), frame.mr());
@@ -911,13 +919,15 @@ DecodeWalk::DecodeWalk(PlanTree const& tree,
                        decode_frame& frame,
                        decode_predicate const* pred,
                        decode_selection const* sel,
-                       bool dictionary_output)
+                       bool dictionary_output,
+                       bool unbounded_dictionary)
   : tree(tree),
     frame(frame),
     pred(pred && pred->active() ? pred : nullptr),
     sel(sel && sel->active() ? sel : nullptr),
     sel_target(static_cast<NodeId>(tree.nodes.size())),
-    dictionary_output(dictionary_output)
+    dictionary_output(dictionary_output),
+    unbounded_dictionary(unbounded_dictionary)
 {
   for (auto const& node : tree.nodes)
     for (auto const& source : node.input_sources)
@@ -1343,8 +1353,11 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
   auto const& tree   = std::get<std::reference_wrapper<PlanTree const>>(request.source).get();
   namespace sc       = sirius::codegen;
   auto const* values = std::get_if<value_result>(&request.result);
-  bool const dictionary_output = values != nullptr && values->dictionary_output;
-  DecodeWalk walk{tree, frame, pred, selection, dictionary_output};
+  bool const stored_dictionary = values != nullptr && values->stored_type &&
+                                 values->stored_type->id() == cudf::type_id::DICTIONARY32;
+  bool const dictionary_output =
+    values != nullptr && (values->dictionary_output || stored_dictionary);
+  DecodeWalk walk{tree, frame, pred, selection, dictionary_output, stored_dictionary};
   std::unique_ptr<cudf::column> output;
   if (selection && selection->route == sc::decode_route::str_split) {
     output = decode_str_split_selected(tree, *selection, walk, frame);
@@ -1374,6 +1387,12 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
   // or the caller compacts the sidecar itself against the selection it supplied.
   if (!selection || !selection->caller_reattaches_validity)
     attach_validity(*output, tree.validity, frame.stream(), frame.mr());
+  // A stored DICTIONARY32 column whose walk could not hand back its dictionary (for example keys
+  // over the dictionary-output bound) is encoded again, so its type still round-trips.
+  if (stored_dictionary && output->type().id() == cudf::type_id::STRING) {
+    output = cudf::dictionary::encode(
+      output->view(), cudf::data_type{cudf::type_id::INT32}, frame.stream(), frame.mr());
+  }
   if (selection && (output->size() != selection->survivor_count || output->null_count() != 0)) {
     throw std::runtime_error("decode: selected output has wrong size or unsupported nulls");
   }
@@ -1581,6 +1600,8 @@ column_decode_caps probe_column(PlanTree const& tree)
   if (caps.can_answer_equality) {
     auto const bytes = tree.nodes[root_value_producer(tree)].dictionary_keys_bytes;
     if (bytes >= 0) { caps.dictionary_keys_bytes = static_cast<std::size_t>(bytes); }
+    auto const keys = tree.nodes[root_value_producer(tree)].dictionary_key_count;
+    if (keys >= 0) { caps.dictionary_key_count = static_cast<std::size_t>(keys); }
   }
   caps.can_answer_equality =
     caps.can_answer_equality || string_aligned_chars(tree, root_value_producer(tree)) != nullptr;

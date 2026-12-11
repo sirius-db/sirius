@@ -546,22 +546,32 @@ struct compression_config {
 
   /// Store batches the downgrade executor spills to the host or disk tier
   /// Simpatico-compressed, with per-type default plans, and decode them on their way
-  /// back to the GPU. A batch whose compressed form saves too little (see
-  /// spill_max_compressed_fraction) or fails to encode spills uncompressed.
+  /// back to the GPU. Under per-thread allocation tracking, a batch that owns its table frees
+  /// each column as it encodes and stays compressed; any other batch whose compressed form
+  /// saves too little (see spill_max_compressed_fraction) or fails to encode spills
+  /// uncompressed.
   bool enable_spill_compression{false};
 
   /// Batches smaller than this spill uncompressed.
   std::size_t spill_min_batch_bytes{64ULL * 1024 * 1024};  // 64 MiB
 
   /// Keep a spilled batch compressed only when its header + payload is at most this
-  /// fraction of the batch's device size. Finite and non-negative; values above 1
+  /// fraction of the batch's device size. Batches whose columns are freed as they encode
+  /// stay compressed regardless. Finite and non-negative; values above 1
   /// allow compressed forms that expand relative to the original batch.
   double spill_max_compressed_fraction{0.75};
 
   /// Encode a spilled batch only when this fraction of its size could be reserved in
-  /// its GPU memory space (the encoder's headroom); otherwise it spills uncompressed.
-  /// In [0, 1]; 0 skips the check.
-  double spill_encode_reserve_fraction{0.5};
+  /// its GPU memory space (the encoder's headroom, beyond the batch itself); otherwise
+  /// it spills uncompressed. Finite and non-negative; 0 skips the check. Multi-column
+  /// batches peak at about 0.7-1.1x of their size, a batch of one string column at up
+  /// to about 2.9x.
+  double spill_encode_reserve_fraction{1.5};
+
+  /// Encode a spilled string column with an OnPair dictionary trained for it in the
+  /// background from its first spilled batch, which takes the default plan. One-byte and
+  /// low-cardinality strings keep their default plan.
+  bool spill_onpair_strings{true};
 };
 
 class configuration_input_error : public std::runtime_error {

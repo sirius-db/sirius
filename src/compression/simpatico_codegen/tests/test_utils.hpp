@@ -4,6 +4,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
@@ -429,6 +430,12 @@ inline bool columns_equal_any(cudf::column_view a, cudf::column_view b, ::cuda::
 {
   if (a.type() != b.type() || a.size() != b.size()) return false;
   if (a.type().id() == cudf::type_id::STRING) return strings_equal(a, b, stream);
+  if (a.type().id() == cudf::type_id::DICTIONARY32) {
+    // Equal values, whatever the key order or the codes under null rows.
+    auto const da = cudf::dictionary::decode(a, stream);
+    auto const db = cudf::dictionary::decode(b, stream);
+    return strings_equal(da->view(), db->view(), stream);
+  }
   return columns_equal(a, b);
 }
 
