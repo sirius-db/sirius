@@ -202,7 +202,7 @@ graph LR
     PC -->|"PARTIAL, 'default'"| J
 ```
 
-- The side that sizes the shared partition count reaches its `PARTITION` through `FULL`, so its total input is known before partitioning; the other side streams in through `PARTIAL`. The build side sizes the join, except for a right-family join that is not a kept-build `RIGHT_SEMI` / `RIGHT_ANTI`, which is sized from its probe side and so takes both inputs through `FULL` (`bind_partition_inputs`). A `NESTED_LOOP_JOIN` gets the same feeders, with single-partition `PARTITION`s, a `FULL` build and a `PARTIAL` probe.
+- The side that sizes the shared partition count reaches its `PARTITION` through `FULL`, so its total input is known before partitioning; the other side streams in through `PARTIAL`. The build side sizes the join, except for a right-family join that is neither a kept-build `RIGHT_SEMI` / `RIGHT_ANTI` nor a `RIGHT` join on equalities with `stream_right_joins` on, which is sized from its probe side and so takes both inputs through `FULL` (`bind_partition_inputs`). A `NESTED_LOOP_JOIN` gets the same feeders, with single-partition `PARTITION`s, a `FULL` build and a `PARTIAL` probe.
 - `PARTITION → CONCAT` is `PARTIAL`: `CONCAT` releases a group as soon as one is complete, or waits for its whole input when it must concatenate everything (`concat_all`).
 - `CONCAT → join` is `PARTIAL` on both ports: the join's own task hint decides when a partition's build is ready to probe.
 - The plan binds both inputs to one exchange decision; routers receive compatible layouts before either claims input.

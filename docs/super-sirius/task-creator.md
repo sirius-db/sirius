@@ -137,7 +137,8 @@ for task creation; hints do not select a consumer algorithm. Consumer-specific b
 routing modes, placement, and any concat-all requirement. The decision is serialized once for all
 bound inputs; the routers do not acquire each other's operator locks.
 
-Hash-join bindings normally size from build; right-family joins size from probe. Dense-count
+Hash-join bindings normally size from build; right-family joins size from probe, except
+kept-build RIGHT_SEMI / RIGHT_ANTI joins and, with `stream_right_joins` on, RIGHT joins on equalities. Dense-count
 bindings wait for both producers before measuring the combined input. Grouped-merge bindings may
 use a projected size. A completed empty sizing input preserves the one-partition fallback. After resolution, normal port barriers determine readiness.
 
