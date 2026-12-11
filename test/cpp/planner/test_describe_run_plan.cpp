@@ -128,4 +128,12 @@ TEST_CASE("sirius_worker_describe describes the plan that the statement runs",
                   ->GetValue(0, 0)
                   .GetValue<bool>());
   }
+
+  // DuckDB plans a statement with a parameter that has no value only once it has the value: the
+  // describe gives an ordinary error, and the session goes on.
+  auto const unset =
+    con.Query("SELECT description FROM sirius_worker_describe('SELECT length(?) FROM customer')");
+  REQUIRE(unset->HasError());
+  CHECK_THAT(unset->GetError(), Catch::Matchers::ContainsSubstring("a parameter without a value"));
+  run_ok(con, "SELECT 1");
 }

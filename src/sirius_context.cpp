@@ -418,6 +418,8 @@ void SiriusContext::QueryEnd(ClientContext& context, optional_ptr<ErrorData> err
       auto const query = session ? session->held(context.GetConnectionId()) : std::nullopt;
       if (auto const service = query ? session->service() : nullptr) {
         service->abort(*query, error->RawMessage());
+        // The query may have no window here to retire it, as when its plan was refused.
+        service->forget(*query);
       }
     } catch (...) {  // best effort: the statement ends anyway
     }
@@ -1593,6 +1595,11 @@ std::string SiriusContext::describe_distributed_plan(ClientContext& context, std
     }
     Planner planner(context);
     planner.CreatePlan(std::move(parser.statements[0]));
+    // DuckDB plans a statement with a parameter that has no value only once the value is given.
+    if (!planner.plan) {
+      throw InvalidInputException(
+        "sirius_worker_describe: the statement has a parameter without a value");
+    }
     Optimizer optimizer(*planner.binder, context);
     return optimizer.Optimize(std::move(planner.plan));
   };
