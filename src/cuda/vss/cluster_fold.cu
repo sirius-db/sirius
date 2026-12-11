@@ -802,31 +802,26 @@ void quantize_rows_int8(raft::resources const& res,
     scalar::transform(res, quantizer.view(), input, codes);
     return;
   }
-  // cuVS bounds each row's coding error in double, already rounded up.
-  rmm::device_uvector<double> coding(static_cast<std::size_t>(rows), stream, mr);
-  scalar::transform(res,
-                    quantizer.view(),
-                    input,
-                    codes,
-                    raft::make_device_vector_view<double, int64_t>(coding.data(), rows));
-  rmm::device_uvector<float> norms(
-    norm_slack > 0.f ? static_cast<std::size_t>(rows) : 0, stream, mr);
+  rmm::device_uvector<float> own_errors(
+    row_error == nullptr ? static_cast<std::size_t>(rows) : 0, stream, mr);
+  auto const errors = raft::make_device_vector_view<float, int64_t>(
+    row_error != nullptr ? row_error : own_errors.data(), rows);
+  // cuVS rounds each row's coding error up, so the slack is added rounding up too.
+  scalar::transform(res, quantizer.view(), input, codes, errors);
   if (norm_slack > 0.f) {
+    rmm::device_uvector<float> norms(static_cast<std::size_t>(rows), stream, mr);
     raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
       res,
       input,
       raft::make_device_vector_view<float, int64_t>(norms.data(), rows),
       raft::sqrt_op{});
+    raft::linalg::map_offset(
+      res,
+      errors,
+      [coded = errors.data_handle(), norm = norms.data(), norm_slack] __device__(int64_t i) {
+        return __fadd_ru(coded[i], __fmul_ru(norm_slack, norm[i]));
+      });
   }
-  rmm::device_uvector<float> own_errors(
-    row_error == nullptr ? static_cast<std::size_t>(rows) : 0, stream, mr);
-  auto const errors = raft::make_device_vector_view<float, int64_t>(
-    row_error != nullptr ? row_error : own_errors.data(), rows);
-  raft::linalg::map_offset(
-    res, errors, [coded = coding.data(), norm = norms.data(), norm_slack] __device__(int64_t i) {
-      double const slack = norm_slack > 0.f ? static_cast<double>(norm_slack) * norm[i] : 0.0;
-      return __double2float_ru(coded[i] + slack);
-    });
   if (max_error != nullptr) {
     raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
       res,
