@@ -1,0 +1,452 @@
+# name: test/sql/gpu/cross_product.test
+# description: cross products and INNER ANY joins run on the GPU and equal DuckDB on the CPU; an outer ANY join is left to DuckDB
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/cross_product.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# A LOGICAL_CROSS_PRODUCT is planned as a nested loop join without conditions. A pair of input batches
+# whose cross join exceeds the task budget or the row limit of a cuDF column is split into tasks over
+# row ranges of the left batch. A slice whose cross join exceeds the GPU memory limit fails at runtime
+# before allocating its output. An INNER ANY join runs as a cross product followed by a filter.
+
+# The small tables that most cases use (create_cross_tables in the C++ file).
+statement ok
+CREATE TABLE cp_a AS SELECT i::INTEGER x FROM range(4) r(i);
+
+statement ok
+CREATE TABLE cp_b AS SELECT i::BIGINT y, (i * 1.5)::DOUBLE z, 'b' || i::VARCHAR s FROM range(3) r(i);
+
+# Tables of "sides split into several batches".
+statement ok
+CREATE TABLE cp_big AS SELECT i::INTEGER x FROM range(200000) r(i);
+
+statement ok
+CREATE TABLE cp_small AS SELECT i::INTEGER y FROM range(50) r(i);
+
+# Tables of "a large batch pair is split over the left rows".
+statement ok
+CREATE TABLE cp_left AS SELECT i::INTEGER x, CASE WHEN i % 7 = 0 THEN NULL ELSE 'l' || i::VARCHAR END s FROM range(3000) r(i);
+
+statement ok
+CREATE TABLE cp_right AS SELECT i::BIGINT y FROM range(500) r(i);
+
+# Files of "pairs of several batches on both sides are split".
+statement ok
+COPY (SELECT i::INTEGER x FROM range(20000) r(i)) TO '{TEST_DIR}/cross_product_l.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 4096);
+
+statement ok
+COPY (SELECT i::INTEGER y FROM range(17000) r(i)) TO '{TEST_DIR}/cross_product_r.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 4096);
+
+# Tables of "an output beyond the cuDF row limit runs as several tasks".
+statement ok
+CREATE TABLE cp_l AS SELECT i::INTEGER x FROM range(50000) r(i);
+
+statement ok
+CREATE TABLE cp_r AS SELECT i::INTEGER y FROM range(50000) r(i);
+
+# Tables of "grouped aggregates with a large estimate run on the GPU". The C++ test names them cp_l and
+# cp_r as well, with 100000 rows; one database for the file needs other names.
+statement ok
+CREATE TABLE estimate_cp_l AS SELECT i::INTEGER x FROM range(100000) r(i);
+
+statement ok
+CREATE TABLE estimate_cp_r AS SELECT i::INTEGER y FROM range(100000) r(i);
+
+# Tables of "an output beyond GPU memory fails without retrying".
+statement ok
+CREATE TABLE cp_wide_l AS SELECT i::BIGINT a1, i::BIGINT a2, i::BIGINT a3, i::BIGINT a4 FROM range(100000) r(i);
+
+statement ok
+CREATE TABLE cp_wide_r AS SELECT i::BIGINT b1, i::BIGINT b2, i::BIGINT b3, i::BIGINT b4 FROM range(100000) r(i);
+
+# Tables of "NaN equals NaN in the condition, as on the CPU".
+statement ok
+CREATE TABLE nan_l AS SELECT * FROM (VALUES ('NaN'::DOUBLE, 1), (1.0, 2)) t(x, k);
+
+statement ok
+CREATE TABLE nan_r AS SELECT * FROM (VALUES ('NaN'::DOUBLE, 2), (1.0, 1)) t(x, k);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: cross product - two tables run on the GPU
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# CROSS JOIN
+query IIII rowsort two_1
+SELECT * FROM cp_a CROSS JOIN cp_b;
+----
+
+# comma join
+query II rowsort two_2
+SELECT x, s FROM cp_a, cp_b;
+----
+
+# JOIN ON true
+query II rowsort two_3
+SELECT y, x FROM cp_a JOIN cp_b ON true;
+----
+
+endloop
+
+# ---- case: cross product - scalar aggregate subqueries run on the GPU
+
+# The shape of TPC-DS Q88 and Q90: single-row aggregates combined by a cross product.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort scalar_1
+SELECT * FROM (SELECT count(*) c1 FROM cp_a WHERE x < 2) s1, (SELECT sum(y) c2 FROM cp_b WHERE y >= 1) s2, (SELECT max(z) c3 FROM cp_b) s3;
+----
+
+endloop
+
+# ---- case: cross product - count(*) without projected columns runs on the GPU
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort count_1
+SELECT count(*) FROM cp_a, cp_b;
+----
+
+endloop
+
+# ---- case: cross product - an empty side yields no rows
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort empty_1
+SELECT * FROM cp_a, (SELECT * FROM cp_b WHERE y > 100) e;
+----
+
+endloop
+
+# ---- case: cross product - uncorrelated EXISTS runs on the GPU
+
+# DuckDB plans an uncorrelated EXISTS as a cross product with a count over LIMIT 1.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# EXISTS, rows
+query I rowsort exists_1
+SELECT * FROM cp_a WHERE EXISTS (SELECT 1 FROM cp_b);
+----
+
+# EXISTS, no rows
+query I rowsort exists_2
+SELECT * FROM cp_a WHERE EXISTS (SELECT 1 FROM cp_b WHERE y > 100);
+----
+
+# NOT EXISTS, rows
+query I rowsort exists_3
+SELECT * FROM cp_a WHERE NOT EXISTS (SELECT 1 FROM cp_b);
+----
+
+# NOT EXISTS, no rows
+query I rowsort exists_4
+SELECT * FROM cp_a WHERE NOT EXISTS (SELECT 1 FROM cp_b WHERE y > 100);
+----
+
+endloop
+
+# ---- case: cross product - feeds a grouped aggregate
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort grouped_1
+SELECT x, sum(y) s, count(*) c FROM cp_a, cp_b GROUP BY x;
+----
+
+endloop
+
+# ---- case: cross product - sides split into several batches
+
+statement ok
+SET scan_task_batch_size = 65536;
+
+statement ok
+SET concat_batch_bytes = 65536;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort batches_1
+SELECT count(*) c, sum(x + y) s, min(x - y) m FROM cp_big, cp_small;
+----
+
+endloop
+
+statement ok
+RESET concat_batch_bytes;
+
+statement ok
+RESET scan_task_batch_size;
+
+# ---- case: cross product - a large batch pair is split over the left rows
+
+# Each side is one batch. With a 64 KiB task budget, their cross join of about 20 MB runs as hundreds of
+# tasks over row ranges of the left batch.
+
+statement ok
+SET cross_join_task_bytes = 65536;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort split_1
+SELECT count(*) c, count(s) cs, sum(x * y) xy, min(s) mn, max(s) mx FROM cp_left, cp_right;
+----
+
+endloop
+
+statement ok
+RESET cross_join_task_bytes;
+
+# ---- case: cross product - pairs of several batches on both sides are split
+
+# Both sides span several batches, and each batch pair runs as several tasks over row ranges of its left
+# batch. Every pair must contribute exactly once, after which its batches are released.
+
+statement ok
+SET scan_task_batch_size = 16384;
+
+statement ok
+SET concat_batch_bytes = 16384;
+
+statement ok
+SET cross_join_task_bytes = 67108864;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort pairs_1
+SELECT count(*) c, sum(x) sx, sum(y) sy, sum(x::BIGINT * y) xy FROM read_parquet('{TEST_DIR}/cross_product_l.parquet'), read_parquet('{TEST_DIR}/cross_product_r.parquet');
+----
+
+endloop
+
+statement ok
+RESET cross_join_task_bytes;
+
+statement ok
+RESET concat_batch_bytes;
+
+statement ok
+RESET scan_task_batch_size;
+
+# ---- case: cross product - an output beyond the cuDF row limit runs as several tasks
+
+# 50000 x 50000 output rows exceed cudf::size_type, so the pair is split over the left rows. The values
+# are the ones the C++ test asserts, since the CPU would take long to produce 2.5e9 rows: each value of
+# 0..49999 appears 50000 times. Only the GPU runs this query.
+
+statement ok
+SET gpu_execution = true;
+
+query III
+SELECT count(*), sum(x), sum(y) FROM cp_l, cp_r;
+----
+2500000000	62498750000000	62498750000000
+
+# ---- case: cross product - grouped aggregates with a large estimate run on the GPU
+
+# The shape of TPC-DS Q77. DuckDB estimates a grouped aggregate near its input size, so this cross
+# product of 10 x 7 rows is estimated at about 1e10 rows. The C++ test names the tables cp_l and cp_r.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort estimate_1
+SELECT * FROM (SELECT x % 10 g, count(*) c FROM estimate_cp_l GROUP BY g) l, (SELECT y % 7 h, sum(y) s FROM estimate_cp_r GROUP BY h) r;
+----
+
+endloop
+
+# ---- case: cross product - an output beyond GPU memory fails without retrying
+
+# A task budget this large leaves the pair split only by the cuDF row limit, into 5 tasks of
+# 20000 x 100000 rows. With eight BIGINT columns each task needs far more than any GPU memory space holds.
+
+statement ok
+SET cross_join_task_bytes = 1125899906842624;
+
+statement ok
+SET gpu_execution = true;
+
+# path: gpu_error
+statement error
+SELECT max(a1 + a2 + a3 + a4 + b1 + b2 + b3 + b4) FROM cp_wide_l, cp_wide_r;
+----
+Cross join of 20000 x 100000 rows needs
+
+statement ok
+RESET cross_join_task_bytes;
+
+# ---- case: cross product - correlated count(*) runs on the GPU
+
+# The shape of TPC-DS Q41. DuckDB flattens a correlated scalar count(*) into a SINGLE join over a LEFT
+# join with no conditions, which arrives as a LogicalComparisonJoin rather than a LogicalCrossProduct
+# and glues a one-row `count(*) = 0` default onto every row.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# count > 0 as a predicate
+query I rowsort corr_1
+SELECT x FROM cp_a a WHERE (SELECT count(*) FROM cp_b b WHERE b.y = a.x AND (b.s = 'b0' OR b.s = 'b2')) > 0;
+----
+
+# count as a column, unmatched rows read 0
+query II rowsort corr_2
+SELECT x, (SELECT count(*) FROM cp_b b WHERE b.y = a.x) c FROM cp_a a;
+----
+
+endloop
+
+# ---- case: any join - an INNER condition over both sides runs on the GPU
+
+# DuckDB keeps a condition it cannot split into comparisons as one expression and plans an ANY join,
+# which Sirius runs as a cross product filtered by the condition.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# scalar subquery compared inside a CASE (TPC-Havoc Q15_V10)
+query I rowsort any_1
+SELECT x FROM cp_a WHERE CASE WHEN x = (SELECT max(y) FROM cp_b) THEN 1 ELSE 0 END = 1;
+----
+
+# inequality against a scalar subquery inside a CASE
+query I rowsort any_2
+SELECT x FROM cp_a WHERE CASE WHEN x > (SELECT avg(z) FROM cp_b) THEN 'hi' ELSE 'lo' END = 'hi';
+----
+
+# OR across both sides
+query III rowsort any_3
+SELECT x, y, s FROM cp_a JOIN cp_b ON x + y = 3 OR s = 'b1';
+----
+
+# no row matches
+query II rowsort any_4
+SELECT x, y FROM cp_a JOIN cp_b ON x + y = 100 OR s = 'none';
+----
+
+endloop
+
+# ---- case: any join - NaN equals NaN in the condition, as on the CPU
+
+# DuckDB treats NaN = NaN as true, so the (NaN, 1) and (NaN, 2) rows match through x although their keys
+# differ. Every left row matches every right row, through x or through k.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort nan_1
+SELECT l.k AS lk, r.k AS rk FROM nan_l l JOIN nan_r r ON l.x = r.x OR l.k = r.k;
+----
+
+endloop
+
+# ---- case: any join - outer joins fall back to the CPU at plan time
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT x, y FROM cp_a LEFT JOIN cp_b ON x + y = 3 OR s = 'b1' ORDER BY x, y;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort outer_1
+SELECT x, y FROM cp_a LEFT JOIN cp_b ON x + y = 3 OR s = 'b1' ORDER BY x, y;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort outer_1
+SELECT x, y FROM cp_a LEFT JOIN cp_b ON x + y = 3 OR s = 'b1' ORDER BY x, y;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# What this file must do to the execution counters, counted from its statements: 24
+# GPU executions with 24 rebinds, 1 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+24	24	1	0	0	0	0	0	0	0	0

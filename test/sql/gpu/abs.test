@@ -1,0 +1,334 @@
+# name: test/sql/gpu/abs.test
+# description: abs() of FLOAT, DOUBLE, DECIMAL, signed and unsigned integers on the GPU equals DuckDB on the CPU; the smallest integer raises DuckDB's error and HUGEINT falls back at plan time
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/abs.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Negative and positive values, signed zeros, infinities, NaN, NULL, then 2000 generated rows.
+# Six cases of the C++ file create this table with this statement.
+statement ok
+CREATE TABLE abs_t AS SELECT id, d, TRY_CAST(d AS FLOAT) AS f, CAST(id AS INTEGER) - 20 AS i,
+CAST((id % 200) - 100 AS TINYINT) AS i8, CAST((id * 31) % 60000 - 30000 AS SMALLINT) AS i16,
+CAST(id * 1000003 - 1000000000 AS BIGINT) AS i64, CAST(id % 256 AS UTINYINT) AS u8,
+CAST((id * 31) % 65536 AS USMALLINT) AS u16, CAST(id * 100003 AS UINTEGER) AS u32,
+CAST(id AS UBIGINT) * 8000000000000000 AS u64,
+CAST(((id * 7919) % 200000 - 100000) / 100.0 AS DECIMAL(9, 2)) AS dec9,
+CAST(((id * 7919) % 200000 - 100000) / 100.0 AS DECIMAL(18, 4)) AS dec18 FROM (
+SELECT row_number() OVER () AS id, d FROM (VALUES
+(2.675::DOUBLE), (-2.675), (1.005), (-0.285), (0.0), (-0.0), (123456.789), (-98765.4321),
+(1e300), (-1e300), (5e-324), (-5e-324), ('inf'::DOUBLE), ('-inf'::DOUBLE), ('nan'::DOUBLE),
+(NULL)) v(d)
+UNION ALL SELECT 100 + i, ((i * 7919) % 100003 - 50000) / ((i % 977) + 3.0)
+FROM range(2000) t(i));
+
+# The table of the overflow case.
+statement ok
+CREATE TABLE abs_min AS SELECT * FROM (VALUES (CAST(-128 AS TINYINT), CAST(-32768 AS SMALLINT),
+CAST(-2147483648 AS INTEGER), CAST(-9223372036854775808 AS BIGINT)),
+(CAST(5 AS TINYINT), CAST(7 AS SMALLINT), CAST(9 AS INTEGER), CAST(11 AS BIGINT)),
+(NULL, NULL, NULL, NULL)) v(i8, i16, i32, i64);
+
+# The table of the unsigned case.
+statement ok
+CREATE TABLE abs_max AS SELECT * FROM (VALUES (CAST(255 AS UTINYINT), CAST(65535 AS USMALLINT),
+CAST(4294967295 AS UINTEGER), CAST(18446744073709551615 AS UBIGINT)),
+(CAST(0 AS UTINYINT), CAST(0 AS USMALLINT), CAST(0 AS UINTEGER), CAST(0 AS UBIGINT)),
+(NULL, NULL, NULL, NULL)) v(u8, u16, u32, u64);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution abs of DOUBLE and FLOAT matches DuckDB
+
+foreach col d f
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort fp_1
+SELECT id, abs({col}) AS a FROM abs_t
+----
+
+query II rowsort fp_2
+SELECT id, abs({col} - 1.5) AS a FROM abs_t
+----
+
+endloop
+
+reset label fp_1
+
+reset label fp_2
+
+endloop
+
+# ---- case: gpu_execution abs composes in filters and quotients
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort comp_1
+SELECT id FROM abs_t WHERE id >= 100 AND abs(d) > 3
+----
+
+# The TPC-DS Q47 shape: a relative difference to a running average.
+query I rowsort comp_2
+SELECT id FROM abs_t WHERE id >= 100 AND CASE WHEN d > 0 THEN abs(d - 2.0) / d ELSE NULL END > 0.1
+----
+
+endloop
+
+# ---- case: gpu_execution abs of DECIMAL matches DuckDB
+
+foreach col dec9 dec18
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort dec_1
+SELECT id, abs({col}) AS a FROM abs_t
+----
+
+query I rowsort dec_2
+SELECT id FROM abs_t WHERE abs({col}) > 100
+----
+
+endloop
+
+reset label dec_1
+
+reset label dec_2
+
+endloop
+
+# DECIMAL128 columns of a native table do not scan on the GPU, so that width comes from a cast.
+# It is the third value of the C++ loop, written out because a loop value cannot hold spaces.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort dec_3
+SELECT id, abs(CAST(dec18 AS DECIMAL(38, 4))) AS a FROM abs_t
+----
+
+query I rowsort dec_4
+SELECT id FROM abs_t WHERE abs(CAST(dec18 AS DECIMAL(38, 4))) > 100
+----
+
+query II rowsort dec_5
+SELECT id, abs(dec18 - dec9) AS a FROM abs_t
+----
+
+endloop
+
+# ---- case: gpu_execution abs of signed integers matches DuckDB
+
+foreach col i8 i16 i i64
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort int_1
+SELECT id, abs({col}) AS a FROM abs_t
+----
+
+query I rowsort int_2
+SELECT id FROM abs_t WHERE abs({col}) > 50
+----
+
+endloop
+
+reset label int_1
+
+reset label int_2
+
+endloop
+
+# ---- case: gpu_execution abs overflow of the smallest integer raises DuckDB's error
+
+# The C++ case runs once for each strategy.
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach col i8 i16 i32 i64
+
+# cuDF wraps abs of a signed minimum, so the GPU fails while it runs the statement and DuckDB runs it
+# again (the session defaults of the C++ test: GPU on and fallback on). The error is the error of the
+# CPU run, with exactly one GPU execution and one runtime fallback. The counters are read with
+# gpu_execution off, so that the read itself is not a GPU statement.
+# The C++ test requires the error text of the replay to equal the error text of the CPU run. A
+# <REGEX>: line has to match the whole error text, so the two blocks below require DuckDB's
+# "Overflow on abs" error (AbsOperator) with nothing that Sirius adds around it. The value in the
+# text is the minimum of the column's type. The runner does not put a loop variable into this line,
+# so the pattern lists the four minima; each column has one, so the two runs give the same text.
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT abs({col}) FROM abs_min;
+----
+<REGEX>:Out of Range Error: Overflow on abs\(-(128|32768|2147483648|9223372036854775808)\)\s*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT abs({col}) FROM abs_min;
+----
+<REGEX>:Out of Range Error: Overflow on abs\(-(128|32768|2147483648|9223372036854775808)\)\s*
+
+statement ok
+SET gpu_execution = false;
+
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+1	0	1	1
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Rows that are filtered out do not raise, and NULL is not an overflow.
+query I rowsort min_1
+SELECT abs({col}) AS a FROM abs_min WHERE {col} IS NULL OR {col} > 0
+----
+
+# CASE excludes the smallest value from abs.
+query I rowsort min_2
+SELECT CASE WHEN {col} > 0 THEN abs({col}) ELSE 0 END AS a FROM abs_min
+----
+
+endloop
+
+reset label min_1
+
+reset label min_2
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: gpu_execution abs of unsigned integers returns the input
+
+foreach col u8 u16 u32 u64
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort uns_1
+SELECT id, abs({col}) AS a FROM abs_t
+----
+
+endloop
+
+reset label uns_1
+
+endloop
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort uns_2
+SELECT abs(u8), abs(u16), abs(u32), abs(u64) FROM abs_max
+----
+
+endloop
+
+# ---- case: gpu_execution abs of HUGEINT falls back during planning
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, abs(CAST(i AS HUGEINT)) AS a FROM abs_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort huge_1
+SELECT id, abs(CAST(i AS HUGEINT)) AS a FROM abs_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort huge_1
+SELECT id, abs(CAST(i AS HUGEINT)) AS a FROM abs_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# What this file must do to the execution counters, counted from its statements: 74
+# GPU executions with 74 rebinds, 1 plan-time fallbacks and 16 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+74	74	1	16	0	0	0	0	0	0	0

@@ -1,0 +1,1050 @@
+# name: test/sql/gpu/aggregate_nulls.test
+# description: NULL handling in aggregates, list aggregates and stddev_samp on the GPU equals DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/aggregate_nulls.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# The table that AggNullFixture creates for every case (issue #1095). g is the group key and has a
+# NULL group; v, d, f are nullable value columns; allnull is entirely NULL. Group 3 has only NULL
+# values (an all-NULL group).
+statement ok
+CREATE TABLE agg_n (
+  g       INTEGER,
+  v       INTEGER,
+  d       DECIMAL(10,2),
+  f       DOUBLE,
+  allnull INTEGER);
+
+statement ok
+INSERT INTO agg_n VALUES
+(1,    10,   1.00,  1.5,  NULL),
+(1,    20,   2.00,  NULL, NULL),
+(1,    NULL, NULL,  2.5,  NULL),
+(2,    5,    5.00,  5.0,  NULL),
+(2,    NULL, NULL,  NULL, NULL),
+(NULL, 100,  10.00, 10.0, NULL),
+(NULL, 200,  NULL,  NULL, NULL),
+(3,    NULL, NULL,  NULL, NULL);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution COUNT(*) vs COUNT(col) with NULLs
+
+# COUNT(*) counts rows; COUNT(col) skips NULLs.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort count_1
+SELECT COUNT(*), COUNT(v), COUNT(d), COUNT(f) FROM agg_n
+----
+
+endloop
+
+# ---- case: gpu_execution partition-wide COUNT(*) counts NULL rows
+
+# DuckDB rewrites this partition-wide window to a grouped aggregate whose COUNT(*) is named count
+# and has no arguments (#2291). The NULL partition key and all-NULL values must not make that row
+# count skip any rows.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIII rowsort cwin_1
+SELECT g, v, COUNT(*) OVER w, COUNT(v) OVER w, COUNT(allnull) OVER w, COUNT(DISTINCT v) OVER w FROM agg_n WINDOW w AS (PARTITION BY g)
+----
+
+endloop
+
+# ---- case: gpu_execution QUALIFY uses partition-wide COUNT(*)
+
+# Keep the NULL-key partition and discard the singleton all-NULL group.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort qual_1
+SELECT g, v, COUNT(*) OVER w FROM agg_n WINDOW w AS (PARTITION BY g) QUALIFY COUNT(*) OVER w > 1
+----
+
+endloop
+
+# ---- case: gpu_execution COUNT over empty input
+
+# An ungrouped count emits one row of zeros; a grouped count emits no rows.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort cempty_1
+SELECT COUNT(*), COUNT(v), COUNT(DISTINCT v) FROM agg_n WHERE g = 999
+----
+
+query III rowsort cempty_2
+SELECT g, COUNT(*), COUNT(v) FROM agg_n WHERE g = 999 GROUP BY g
+----
+
+endloop
+
+# ---- case: gpu_execution ungrouped SUM/MIN/MAX skip NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort smm_1
+SELECT SUM(v), MIN(v), MAX(v) FROM agg_n
+----
+
+query III rowsort smm_2
+SELECT SUM(d), MIN(d), MAX(d) FROM agg_n
+----
+
+query III rowsort smm_3
+SELECT SUM(f), MIN(f), MAX(f) FROM agg_n
+----
+
+endloop
+
+# ---- case: gpu_execution GROUP BY groups NULL keys together
+
+# The NULL group key forms its own group; the all-NULL group (g=3) yields COUNT(v)=0 and
+# SUM/AVG/MIN/MAX = NULL.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIIII rowsort nullkey_1
+SELECT g, COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) FROM agg_n GROUP BY g
+----
+
+endloop
+
+# ---- case: gpu_execution grouped SUM/AVG over NULL values
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort gsum_1
+SELECT g, SUM(d), AVG(d) FROM agg_n GROUP BY g
+----
+
+endloop
+
+# ---- case: gpu_execution grouped COUNT(DISTINCT) ignores NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort gcd_1
+SELECT g, COUNT(DISTINCT v) FROM agg_n GROUP BY g
+----
+
+endloop
+
+# ---- case: gpu_execution grouped list retains values and NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort glist_1
+SELECT g, list(v), list(d) FROM agg_n GROUP BY g
+----
+
+endloop
+
+# ---- case: gpu_execution ungrouped list retains values and NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort ulist_1
+SELECT list(v), list(d) FROM agg_n
+----
+
+query I rowsort ulist_2
+SELECT list(allnull) FROM agg_n
+----
+
+endloop
+
+# ---- case: gpu_execution list scalar reductions and length
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort lred_1
+WITH groups AS (SELECT g, list(v) AS vals FROM agg_n GROUP BY g) SELECT g, list_sum(vals), list_avg(vals), len(vals) FROM groups
+----
+
+query III rowsort lred_2
+WITH empty_input AS (SELECT list(v) AS vals FROM agg_n WHERE g = 999) SELECT list_sum(vals), list_avg(vals), len(vals) FROM empty_input
+----
+
+endloop
+
+# ---- case: gpu_execution list reductions preserve wide integer and decimal values
+
+statement ok
+CREATE TABLE list_wide(v BIGINT, x BIGINT, d DECIMAL(18,0));
+
+statement ok
+INSERT INTO list_wide VALUES
+(9223372036854775807, 9007199254740993, 9007199254740993),
+(9223372036854775807, -9007199254740992, -9007199254740992),
+(NULL, NULL, NULL);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort lwide_1
+SELECT list_sum(list(v)) FROM list_wide
+----
+
+query II rowsort lwide_2
+SELECT list_avg(list(x)), list_avg(list(d)) FROM list_wide
+----
+
+endloop
+
+# ---- case: gpu_execution list averages match DuckDB at a rounding boundary
+
+statement ok
+CREATE TABLE list_midpoint AS SELECT 4611686018427388416::BIGINT + (i = 4)::BIGINT AS v FROM range(5) t(i);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort lmid_1
+SELECT list_avg(list(v))::BIGINT, list_avg(list(-v::DECIMAL(20,1)))::BIGINT FROM list_midpoint
+----
+
+endloop
+
+# ---- case: gpu_execution list averages use the bound decimal precision
+
+# The C++ test writes the Parquet file with GPU execution off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+COPY (SELECT list((CASE WHEN i < 128 THEN 1 ELSE 2 END)::DECIMAL(4,0)) AS l FROM range(4095) r(i)) TO '{TEST_DIR}/aggregate_nulls_list_avg.parquet' (FORMAT PARQUET);
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort lprec_1
+SELECT list_avg(l), list_avg(l) = 8062::DOUBLE / 4095::DOUBLE FROM read_parquet('{TEST_DIR}/aggregate_nulls_list_avg.parquet')
+----
+
+endloop
+
+# ---- case: gpu_execution list zip transform and sum
+
+statement ok
+SET lambda_syntax = 'ENABLE_SINGLE_ARROW';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort lzip_1
+WITH groups AS (SELECT g, list(v) AS vals, list(d) AS decimals FROM agg_n GROUP BY g) SELECT g, list_sum(list_transform(list_zip(vals, decimals), x -> x[1] * (1 - x[2]))) FROM groups
+----
+
+query II rowsort lzip_2
+WITH groups AS (SELECT g, list(v) AS vals, list(d) AS decimals FROM agg_n WHERE g = 999 GROUP BY g) SELECT g, list_sum(list_transform(list_zip(vals, decimals), x -> x[1] * (1 - x[2]))) FROM groups
+----
+
+endloop
+
+statement ok
+RESET lambda_syntax;
+
+# ---- case: gpu_execution list zip pads unequal and missing lists with NULL
+
+statement ok
+SET lambda_syntax = 'ENABLE_SINGLE_ARROW';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort lpad_1
+WITH all_values AS (SELECT g, list(v) AS vals FROM agg_n GROUP BY g), small_values AS (SELECT g, list(v) AS small FROM agg_n WHERE v < 20 GROUP BY g) SELECT a.g, len(list_zip(vals, small)), list_sum(list_transform(list_zip(vals, small), x -> x[2])) FROM all_values a LEFT JOIN small_values b USING (g)
+----
+
+endloop
+
+statement ok
+RESET lambda_syntax;
+
+# ---- case: gpu_execution list distinguishes empty input from zero groups
+
+# Ungrouped aggregation returns one NULL list; GROUP BY produces no rows.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort lempty_1
+SELECT list(v) FROM agg_n WHERE g = 999
+----
+
+query II rowsort lempty_2
+SELECT g, list(v) FROM agg_n WHERE g = 999 GROUP BY g
+----
+
+endloop
+
+# ---- case: gpu_execution zipped lists stay aligned within each group
+
+statement ok
+CREATE TABLE list_many AS SELECT i % 2 AS g, i AS v FROM range(5000) t(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET lambda_syntax = 'ENABLE_SINGLE_ARROW';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort lalign_1
+WITH groups AS (SELECT g, list(v) AS vals, list(v * 2) AS doubled FROM list_many GROUP BY g) SELECT g, list_sum(list_transform(list_zip(vals, doubled), x -> abs(x[2] - 2 * x[1]))) FROM groups
+----
+
+endloop
+
+statement ok
+RESET lambda_syntax;
+
+# ---- case: ordered list uses CPU until the GPU can preserve its order
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, list(v ORDER BY v DESC) FROM agg_n GROUP BY g
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort lord_1
+SELECT g, list(v ORDER BY v DESC) FROM agg_n GROUP BY g
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort lord_1
+SELECT g, list(v ORDER BY v DESC) FROM agg_n GROUP BY g
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: unsupported list forms fall back during GPU planning
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT list(DISTINCT allnull) FROM agg_n
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort lunsup_1
+SELECT list(DISTINCT allnull) FROM agg_n
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort lunsup_1
+SELECT list(DISTINCT allnull) FROM agg_n
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT list(allnull) FILTER (WHERE v < 20) FROM agg_n
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort lunsup_2
+SELECT list(allnull) FILTER (WHERE v < 20) FROM agg_n
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort lunsup_2
+SELECT list(allnull) FILTER (WHERE v < 20) FROM agg_n
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT list([v]) FROM agg_n WHERE g = 3
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort lunsup_3
+SELECT list([v]) FROM agg_n WHERE g = 3
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort lunsup_3
+SELECT list([v]) FROM agg_n WHERE g = 3
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT list_avg(list(v::DECIMAL(29,0))) FROM agg_n
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort lunsup_4
+SELECT list_avg(list(v::DECIMAL(29,0))) FROM agg_n
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort lunsup_4
+SELECT list_avg(list(v::DECIMAL(29,0))) FROM agg_n
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT list_zip(list(v), NULL::INTEGER[]) FROM agg_n
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort lunsup_5
+SELECT list_zip(list(v), NULL::INTEGER[]) FROM agg_n
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort lunsup_5
+SELECT list_zip(list(v), NULL::INTEGER[]) FROM agg_n
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, list(v) FROM agg_n GROUP BY ROLLUP(g)
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort lunsup_6
+SELECT g, list(v) FROM agg_n GROUP BY ROLLUP(g)
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort lunsup_6
+SELECT g, list(v) FROM agg_n GROUP BY ROLLUP(g)
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: gpu_execution list reductions widen TINYINT and FLOAT elements
+
+statement ok
+CREATE TABLE list_casts(t TINYINT, f FLOAT);
+
+statement ok
+INSERT INTO list_casts VALUES (1, 1.5), (2, 2.5);
+
+statement ok
+CHECKPOINT;
+
+# The C++ test turns the fallback off here. This file has it off since the header.
+statement ok
+SET enable_duckdb_fallback = false;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort lcast_1
+SELECT list_sum(list(t)) FROM list_casts
+----
+
+query I rowsort lcast_2
+SELECT list_avg(list(t)) FROM list_casts
+----
+
+query I rowsort lcast_3
+SELECT list_sum(list(f)) FROM list_casts
+----
+
+query I rowsort lcast_4
+SELECT list_avg(list(f)) FROM list_casts
+----
+
+endloop
+
+statement ok
+INSERT INTO list_casts VALUES (NULL, NULL);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort lcast_5
+SELECT CAST(list(t) AS BIGINT[]), CAST(list(f) AS DOUBLE[]) FROM list_casts
+----
+
+endloop
+
+# The C++ test turns the fallback back on for this last check. The block does it after the plan error.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT CAST(list(t) AS SMALLINT[]) FROM list_casts
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort lcast_6
+SELECT CAST(list(t) AS SMALLINT[]) FROM list_casts
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort lcast_6
+SELECT CAST(list(t) AS SMALLINT[]) FROM list_casts
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: gpu_execution list returns NULL over an empty VARCHAR column
+
+statement ok
+CREATE TABLE list_empty_text(g INTEGER, v VARCHAR);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort ltext_1
+SELECT list(v) FROM list_empty_text
+----
+
+endloop
+
+# ---- case: gpu_execution transfers decimal lists larger than a DuckDB vector
+
+statement ok
+CREATE TABLE list_fetch AS SELECT ((i + 1)::DECIMAL(10,2) / 100)::DECIMAL(10,2) AS d FROM range(4097) r(i);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort lfetch_1
+SELECT list(d) FROM list_fetch
+----
+
+endloop
+
+# ---- case: gpu_execution ungrouped COUNT(DISTINCT) ignores NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort ucd_1
+SELECT COUNT(DISTINCT v), COUNT(DISTINCT allnull) FROM agg_n
+----
+
+endloop
+
+# ---- case: gpu_execution ungrouped AVG skips NULLs (non-null denominator)
+
+# AVG divides SUM by the count of non-null values, not the row count: AVG(v) = 335/5 = 67.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort uavg_1
+SELECT AVG(v), AVG(d), AVG(f) FROM agg_n
+----
+
+endloop
+
+# ---- case: gpu_execution ungrouped aggregates over a wholly-NULL column
+
+# A wholly-NULL column checkpoints to CONSTANT all-null validity; the native scan synthesizes its
+# null mask, so aggregates must see NULLs rather than sentinel values.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort unull_1
+SELECT SUM(allnull), AVG(allnull), MIN(allnull), MAX(allnull), COUNT(allnull) FROM agg_n
+----
+
+endloop
+
+# ---- case: gpu_execution grouped aggregates over a wholly-NULL column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort gnull_1
+SELECT g, SUM(allnull), COUNT(allnull) FROM agg_n GROUP BY g
+----
+
+endloop
+
+# ---- case: gpu_execution stddev_samp NULL and numeric semantics
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on columns 0 to 4 (0-based). Rounded to 6 decimals.
+query IIIIII rowsort sd_1
+SELECT round(stddev_samp(v), 6), round(stddev_samp(d), 6), round(stddev_samp(f), 6), round(stddev_samp(allnull), 6), round(avg(v), 6), count(v) FROM agg_n
+----
+
+# C++: compare_gpu_vs_cpu_approx, tolerance 1e-6 on columns 1 to 4 (0-based). Rounded to 6 decimals, avg(v) to 5.
+query IIIIII rowsort sd_2
+SELECT g, round(stddev_samp(v), 6), round(stddev_samp(d), 6), round(stddev_samp(f), 6), round(avg(v), 5), count(v) FROM agg_n GROUP BY g
+----
+
+# A singleton.
+query I rowsort sd_3
+SELECT stddev_samp(v) FROM agg_n WHERE g = 2
+----
+
+# An empty input.
+query I rowsort sd_4
+SELECT stddev_samp(v) FROM agg_n WHERE g = 999
+----
+
+query II rowsort sd_5
+SELECT g, stddev_samp(v) FROM agg_n WHERE g = 999 GROUP BY g
+----
+
+# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on column 1 (0-based). Rounded to 6 decimals.
+query II rowsort sd_6
+SELECT g, round(stddev_samp(v)/avg(v), 6) FROM agg_n GROUP BY g HAVING stddev_samp(v) > 0
+----
+
+endloop
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, stddev_samp(DISTINCT v) FROM agg_n GROUP BY g
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort sd_7
+SELECT g, stddev_samp(DISTINCT v) FROM agg_n GROUP BY g
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort sd_7
+SELECT g, stddev_samp(DISTINCT v) FROM agg_n GROUP BY g
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: gpu_execution stddev_samp over joined measures
+
+# Q17's relevant shape: join several measures before grouping, with COUNT/AVG/STDDEV and
+# coefficient-of-variation projections on each measure. The data is small and has constant,
+# singleton and wholly-NULL measures in nonempty result groups.
+statement ok
+CREATE TABLE products (id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO products VALUES (1, 'widget'), (2, 'gadget');
+
+statement ok
+CREATE TABLE purchases (event INTEGER, product INTEGER, region VARCHAR, units INTEGER);
+
+statement ok
+INSERT INTO purchases VALUES (1, 1, 'east', 2), (2, 1, 'east', 4),
+(3, 1, 'east', NULL), (4, 1, 'west', 9), (5, 1, 'west', 9),
+(6, 2, NULL, 6), (7, 1, 'unmatched', 100);
+
+statement ok
+CREATE TABLE refunds (event INTEGER, product INTEGER, units INTEGER);
+
+statement ok
+INSERT INTO refunds VALUES (1, 1, 1), (2, 1, 3), (3, 1, 5),
+(4, 1, 1), (5, 1, 1), (6, 2, NULL);
+
+statement ok
+CREATE TABLE deliveries (event INTEGER, product INTEGER, units INTEGER);
+
+statement ok
+INSERT INTO deliveries VALUES (1, 1, 4), (2, 1, NULL), (3, 1, 8),
+(4, 1, NULL), (5, 1, NULL), (6, 2, 0);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET gpu_execution = false;
+
+# The C++ test requires that DuckDB on the CPU returns 3 rows for the query below. A .test file
+# cannot assert a row count without the rows, so the same query is counted in a subquery.
+query I
+SELECT count(*) FROM (
+SELECT p.name, s.region,
+       count(s.units), avg(s.units), stddev_samp(s.units), stddev_samp(s.units)/avg(s.units),
+       count(r.units), avg(r.units), stddev_samp(r.units), stddev_samp(r.units)/avg(r.units),
+       count(d.units), avg(d.units), stddev_samp(d.units), stddev_samp(d.units)/avg(d.units)
+FROM purchases s
+JOIN products p ON s.product = p.id
+JOIN refunds r ON s.event = r.event AND s.product = r.product
+JOIN deliveries d ON s.event = d.event AND s.product = d.product
+GROUP BY p.name, s.region
+ORDER BY p.name, s.region NULLS FIRST
+LIMIT 10
+) AS expected
+----
+3
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# C++: compare_gpu_vs_cpu_approx (rows sorted), relative tolerance 1e-6 on columns 3, 4, 5, 7, 8, 9,
+# 11, 12, 13 (0-based). Rounded to 6 decimals.
+query IIIIIIIIIIIIII rowsort sdjoin_1
+SELECT p.name, s.region,
+       count(s.units), round(avg(s.units), 6), round(stddev_samp(s.units), 6), round(stddev_samp(s.units)/avg(s.units), 6),
+       count(r.units), round(avg(r.units), 6), round(stddev_samp(r.units), 6), round(stddev_samp(r.units)/avg(r.units), 6),
+       count(d.units), round(avg(d.units), 6), round(stddev_samp(d.units), 6), round(stddev_samp(d.units)/avg(d.units), 6)
+FROM purchases s
+JOIN products p ON s.product = p.id
+JOIN refunds r ON s.event = r.event AND s.product = r.product
+JOIN deliveries d ON s.event = d.event AND s.product = d.product
+GROUP BY p.name, s.region
+ORDER BY p.name, s.region NULLS FIRST
+LIMIT 10
+----
+
+endloop
+
+# ---- case: gpu_execution stddev_samp filtered aggregate CTE self join
+
+statement ok
+CREATE TABLE inv_sample (warehouse INTEGER, item INTEGER, month INTEGER, quantity INTEGER);
+
+statement ok
+INSERT INTO inv_sample VALUES (1, 1, 1, 0), (1, 1, 1, 0), (1, 1, 1, 90),
+(1, 1, 2, 0), (1, 1, 2, 0), (1, 1, 2, 60),
+(1, 2, 1, NULL), (1, 2, 2, NULL),
+(1, 3, 1, 0), (1, 3, 1, 0), (1, 3, 2, 0), (1, 3, 2, 0),
+(1, 4, 1, 10), (1, 4, 1, 10), (1, 4, 2, 10), (1, 4, 2, 10);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET gpu_execution = false;
+
+# The C++ test requires that DuckDB on the CPU returns 1 row for the query below. Counted in a
+# subquery, as in the case above.
+query I
+SELECT count(*) FROM (
+WITH statistics AS (
+  SELECT warehouse, item, month, stddev_samp(quantity) spread, avg(quantity) mean
+  FROM inv_sample GROUP BY warehouse, item, month
+), variable_stock AS (
+  SELECT warehouse, item, month, mean, spread/nullif(mean, 0) relative_spread
+  FROM statistics WHERE mean > 0 AND spread > mean
+)
+SELECT a.warehouse, a.item, a.mean, a.relative_spread, b.mean, b.relative_spread
+FROM variable_stock a JOIN variable_stock b
+  ON a.item = b.item AND a.warehouse = b.warehouse
+WHERE a.month = 1 AND b.month = 2
+) AS expected
+----
+1
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# C++: compare_gpu_vs_cpu_approx, tolerance 1e-6 on columns 2 to 5 (0-based). Rounded to 6 decimals at the output.
+query IIIIII rowsort sdcte_1
+WITH statistics AS (
+  SELECT warehouse, item, month, stddev_samp(quantity) spread, avg(quantity) mean
+  FROM inv_sample GROUP BY warehouse, item, month
+), variable_stock AS (
+  SELECT warehouse, item, month, mean, spread/nullif(mean, 0) relative_spread
+  FROM statistics WHERE mean > 0 AND spread > mean
+)
+SELECT a.warehouse, a.item, round(a.mean, 6), round(a.relative_spread, 6), round(b.mean, 6), round(b.relative_spread, 6)
+FROM variable_stock a JOIN variable_stock b
+  ON a.item = b.item AND a.warehouse = b.warehouse
+WHERE a.month = 1 AND b.month = 2
+----
+
+endloop
+
+# What this file must do to the execution counters, counted from its statements: 45
+# GPU executions with 45 rebinds, 9 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+45	45	9	0	0	0	0	0	0	0	0

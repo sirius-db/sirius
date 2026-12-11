@@ -240,10 +240,13 @@ void require_cached_gpu_matches_cpu(duckdb::Connection& con, std::string const& 
     before, sirius::test::get_transparent_execution_stats(con), 1, 0, 1);
   REQUIRE(actual->ColumnCount() == expected->ColumnCount());
   REQUIRE(actual->RowCount() == expected->RowCount());
+  // ColumnDataCollection::GetValue materializes the whole result on every call.
+  auto const actual_rows   = actual->Collection().GetRows();
+  auto const expected_rows = expected->Collection().GetRows();
   for (duckdb::idx_t row = 0; row < expected->RowCount(); ++row) {
     for (duckdb::idx_t column = 0; column < expected->ColumnCount(); ++column) {
-      CHECK(duckdb::Value::NotDistinctFrom(actual->Collection().GetValue(column, row),
-                                           expected->Collection().GetValue(column, row)));
+      CHECK(duckdb::Value::NotDistinctFrom(actual_rows.GetValue(column, row),
+                                           expected_rows.GetValue(column, row)));
     }
   }
 }

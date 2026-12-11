@@ -25,7 +25,6 @@ set(TEST_SOURCES
     test/cpp/scan/test_split_certificates.cpp
     test/cpp/transparent/test_late_failure.cpp
     test/cpp/transparent/test_plan_source_policy.cpp
-    test/cpp/transparent/test_pre_optimizer_hook.cpp
     test/cpp/transparent/test_parquet_footer_statistics.cpp
     test/cpp/scan/test_scan_contracts.cpp
     test/cpp/scan/test_scan_verdicts.cpp
@@ -147,87 +146,49 @@ set(TEST_SOURCES
     test/cpp/integration/test_compressed_materialization_gate.cpp
     test/cpp/integration/test_compressed_materialization_partition.cpp
     test/cpp/integration/test_dictionary_carrier_sources.cpp
-    test/cpp/integration/test_gpu_execution_aggregate_filter.cpp
-    test/cpp/integration/test_gpu_execution_aggregate_nulls.cpp
-    test/cpp/integration/test_gpu_execution_allnull_scan.cpp
-    test/cpp/integration/test_gpu_execution_array.cpp
     test/cpp/integration/test_gpu_execution_cast_date_predicates.cpp
     test/cpp/integration/test_gpu_execution_conditional_errors.cpp
-    test/cpp/integration/test_gpu_execution_constant_or_null.cpp
-    test/cpp/integration/test_gpu_execution_cross_product.cpp
-    test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
     test/cpp/integration/test_gpu_execution_string_constants.cpp
-    test/cpp/integration/test_gpu_execution_cte.cpp
-    test/cpp/integration/test_gpu_execution_decimal_avg.cpp
-    test/cpp/integration/test_gpu_execution_decimal_sum_overflow.cpp
-    test/cpp/integration/test_gpu_execution_decimal_integer_cast.cpp
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
-    test/cpp/integration/test_gpu_execution_delim_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
     test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
     test/cpp/integration/test_gpu_execution_subquery_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
-    test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_key_range.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_native.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_sip.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_multi_partition.cpp
     test/cpp/integration/test_gpu_execution_date_arithmetic.cpp
-    test/cpp/integration/test_gpu_execution_expression_fallback.cpp
-    test/cpp/integration/test_gpu_execution_filter_nulls.cpp
     test/cpp/integration/test_gpu_execution_grouping_sets.cpp
-    test/cpp/integration/test_gpu_execution_division.cpp
-    test/cpp/integration/test_gpu_execution_hugeint.cpp
-    test/cpp/integration/test_gpu_execution_integer_sum_overflow.cpp
-    test/cpp/integration/test_gpu_execution_join_nulls.cpp
     test/cpp/integration/test_gpu_execution_semi_build_left.cpp
-    test/cpp/integration/test_gpu_execution_single_join.cpp
-    test/cpp/integration/test_gpu_execution_unsigned_narrowing.cpp
     test/cpp/integration/test_gpu_execution_locality.cpp
     test/cpp/integration/test_gpu_execution_multi_format.cpp
-    test/cpp/integration/test_gpu_execution_nested_loop_join_batches.cpp
-    test/cpp/integration/test_gpu_execution_null_safe_join.cpp
-    test/cpp/integration/test_gpu_execution_order_nulls.cpp
-    test/cpp/integration/test_gpu_execution_regexp_replace.cpp
-    test/cpp/integration/test_gpu_execution_size_estimation.cpp
-    test/cpp/integration/test_gpu_execution_parquet_nulls.cpp
     test/cpp/integration/test_gpu_execution_parquet_nan.cpp
     test/cpp/integration/test_gpu_execution_semantic_cast_fallback.cpp
-    test/cpp/integration/test_gpu_execution_integer_varchar_cast.cpp
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
-    test/cpp/integration/test_gpu_execution_abs.cpp
     test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
-    test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
     test/cpp/integration/test_gpu_execution_sql_errors.cpp
-    test/cpp/integration/test_gpu_execution_round.cpp
-    test/cpp/integration/test_gpu_execution_substring.cpp
     test/cpp/integration/test_gpu_execution_table_function.cpp
-    test/cpp/integration/test_parquet_bloom_filter_pushdown.cpp
-    test/cpp/integration/test_parquet_null_predicate_pushdown.cpp
     test/cpp/integration/test_required_null_scan.cpp
     test/cpp/integration/test_query_lifecycle_slot.cpp
-    test/cpp/integration/test_reset_sirius_cache.cpp
-    test/cpp/integration/test_gpu_execution_tpcds_nulls.cpp
     test/cpp/integration/test_gpu_execution_tpch.cpp
     test/cpp/integration/test_gpu_execution_tpch_havoc.cpp
     test/cpp/integration/test_gpu_execution_tpch_mgpu_audit.cpp
-    test/cpp/integration/test_gpu_execution_unique_join.cpp
     test/cpp/integration/test_gpu_execution_setop_all.cpp
     test/cpp/integration/test_gpu_execution_union.cpp
-    test/cpp/integration/test_gpu_execution_unfolded_constants.cpp
     test/cpp/integration/test_gpu_execution_vector_search.cpp
     test/cpp/integration/test_gpu_execution_window.cpp
+    test/cpp/integration/test_gpu_result_types.cpp
     test/cpp/integration/test_pin_registry_epoch.cpp
     test/cpp/integration/test_pin_table_host_streaming.cpp
     test/cpp/integration/test_pin_table_merge_columns.cpp
     test/cpp/integration/test_pin_table_column_order.cpp
-    test/cpp/integration/test_pin_table_mvcc_delete.cpp
     test/cpp/integration/test_pin_table_mvcc_foundation.cpp
     test/cpp/integration/test_pin_table_mvcc_insert.cpp
     test/cpp/integration/test_pin_table_mvcc_update.cpp
@@ -238,7 +199,6 @@ set(TEST_SOURCES
     test/cpp/integration/test_transparent_plan_estimates.cpp
     test/cpp/integration/test_transparent_provider_isolation.cpp
     test/cpp/integration/test_transparent_result_drain.cpp
-    test/cpp/integration/test_timestamp_extraction.cpp
     test/cpp/integration/test_transparent_runtime_fallback.cpp
     test/cpp/late_mat/test_column_origin.cpp
     test/cpp/late_mat/test_prepared_selection.cpp
@@ -295,7 +255,6 @@ set(TEST_SOURCES
     test/cpp/operator/test_build_probe_scheduling.cpp
     test/cpp/operator/test_build_probe_reclaim.cpp
     test/cpp/operator/test_ungrouped_aggregate_empty_input.cpp
-    test/cpp/integration/test_gpu_execution_join_empty_sides.cpp
     test/cpp/operator/test_partition_placement.cpp
     test/cpp/operator/test_partition_exchange.cpp
     test/cpp/operator/test_nested_loop_join_schedule.cpp

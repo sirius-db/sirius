@@ -10,9 +10,9 @@ These files are intentionally large and are therefore exempt from `.gitignore`'s
 ## `tpcds.duckdb`
 
 TPC-DS at **scale factor 0.01** (~12 MB). Used by
-`test_gpu_execution_tpcds_nulls.cpp` — the GPU-vs-CPU NULL differential suite.
-Attached via `get_tpcds_db_path()`; override the path with the
-`SIRIUS_TPCDS_TEST_DB_PATH` environment variable.
+`test/sql/gpu/tpcds_nulls.test` — the GPU-vs-CPU NULL differential suite.
+Attached read-only as `{SIRIUS_TPCDS_TEST_DB_PATH}`; `scripts/run_sql_tests.py` sets it to this file
+unless the `SIRIUS_TPCDS_TEST_DB_PATH` environment variable names another one.
 
 ### Regenerating
 
@@ -29,8 +29,8 @@ TPCDS_SF=0.01 pixi run bash test/cpp/integration/data/duckdb/generate_tpcds_duck
 Then commit the regenerated file. A precondition case in the test asserts the data
 still contains NULLs in every column under test, so a bad regeneration fails loudly.
 
-The original TPC-DS queries Q12, Q20, Q36, Q47, Q53, Q57, Q63, Q67, Q70, Q86, Q89 and Q98 that `test_gpu_execution_window.cpp`
-runs against this database are in `../tpcds_queries/`, copied from DuckDB's
+The original TPC-DS queries Q12, Q20, Q36, Q47, Q51, Q53, Q57, Q63, Q67, Q70, Q86, Q89 and Q98 that
+`test/sql/gpu/window.test` runs against this database are written out in that file, copied from DuckDB's
 `extension/tpcds/dsdgen/queries/`.
 
 ## `integration.duckdb`

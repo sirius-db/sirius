@@ -1,0 +1,505 @@
+# name: test/sql/gpu/hugeint.test
+# description: HUGEINT results (sums past BIGINT, DECIMAL128 with scale 0 on the GPU) flow through the operators and expressions that consume them and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/hugeint.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# DuckDB returns HUGEINT for SUM over INTEGER and BIGINT. Every table here holds groups whose sums
+# leave BIGINT, so each query only matches DuckDB if the 128-bit value survives end to end.
+
+# Groups 0-2 sum to 4e19 and group 3 to -4e19, all past BIGINT; y and u stay small.
+statement ok
+CREATE TABLE h AS SELECT (i % 4)::INTEGER k, CASE WHEN i % 4 = 3 THEN -4000000000000000000 ELSE 4000000000000000000 END::BIGINT x, (i % 7)::BIGINT y, (i % 5)::UBIGINT * 4000000000000000000::UBIGINT u FROM range(40) t(i);
+
+statement ok
+CREATE TABLE small AS SELECT (i * 3)::BIGINT v FROM range(20) t(i);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: hugeint - sorting, top-N and HAVING over sums past BIGINT
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II nosort sort_1
+SELECT k, SUM(x) s FROM h GROUP BY k ORDER BY s DESC, k;
+----
+
+query II nosort sort_2
+SELECT k, SUM(x) s FROM h GROUP BY k ORDER BY s, k LIMIT 2;
+----
+
+query II rowsort sort_3
+SELECT k, SUM(x) s FROM h GROUP BY k HAVING SUM(x) > 9223372036854775807;
+----
+
+query II rowsort sort_4
+SELECT k, SUM(x) s FROM h GROUP BY k HAVING SUM(x) = 40000000000000000000;
+----
+
+endloop
+
+# ---- case: hugeint - arithmetic, casts and conditional expressions
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort arith_1
+SELECT k, SUM(x) + SUM(y) a, SUM(x) - SUM(y) b FROM h GROUP BY k;
+----
+
+query II rowsort arith_2
+SELECT k, s * 2 FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+# The C++ test compares column d with a relative tolerance of 1e-15. d is an exact integer sum (HUGEINT) and
+# one conversion to DOUBLE. Equal bits are not guaranteed, but with this data the two engines print the same
+# text on a GB200 and on the CI runners, so the label compares the text exactly.
+query II rowsort arith_3
+SELECT k, s::DOUBLE d FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query II rowsort arith_4
+SELECT k, s::VARCHAR v FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query III rowsort arith_5
+SELECT k, COALESCE(s, 0) c, CASE WHEN s > 0 THEN s ELSE t END e FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query II rowsort arith_6
+SELECT k, s IN (40000000000000000000, 1) i FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query III rowsort arith_7
+SELECT k, s // 3 q, s % 3 r FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+endloop
+
+# ---- case: hugeint - implicit DECIMAL casts stay on the GPU
+
+# DuckDB casts the sum to DECIMAL(38, s) to meet a decimal.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort dec_1
+SELECT k, s * 1.5 m FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query I rowsort dec_2
+SELECT s FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k) UNION ALL SELECT 1.5;
+----
+
+query II rowsort dec_3
+SELECT k, COALESCE(s, 2.25) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+endloop
+
+# ---- case: hugeint - narrowing casts check the range
+
+# In range: the GPU narrows.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort narrow_1
+SELECT k, t::BIGINT a, t::INTEGER b, t::DECIMAL(10, 2) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+endloop
+
+# Out of range: the GPU must not wrap. CAST raises DuckDB's error and TRY_CAST returns NULL.
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
+statement error
+SELECT s::BIGINT FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+out of range
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement error
+SELECT k, TRY_CAST(s AS BIGINT) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort narrow_2
+SELECT k, TRY_CAST(s AS BIGINT) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+query II rowsort narrow_2
+SELECT k, TRY_CAST(s AS BIGINT) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT k, TRY_CAST(s AS DECIMAL(18, 2)) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort narrow_3
+SELECT k, TRY_CAST(s AS DECIMAL(18, 2)) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+query II rowsort narrow_3
+SELECT k, TRY_CAST(s AS DECIMAL(18, 2)) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: hugeint - arithmetic and sums that could pass 2^127 fall back
+
+# |s| = 4e19, so s * 4e18 = 1.6e38 stays below 2^127 (about 1.7e38) on the GPU.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort ovf_1
+SELECT k, s * 4000000000000000000 p FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query I rowsort ovf_2
+SELECT SUM(s * 1000) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+endloop
+
+# cuDF wraps past 2^127; DuckDB raises an overflow error. The C++ test loops over these four queries
+# with the GPU and fallback on; the queries have spaces, so the blocks are written out.
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
+statement error
+SELECT k, s * s p FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+Overflow
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
+statement error
+SELECT k, s * 5000000000000000000 p FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+Overflow
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
+statement error
+SELECT SUM(s * 4000000000000000000) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+Overflow
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
+statement error
+SELECT AVG(s * 4000000000000000000) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+Overflow
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# 1.2e38 fits HUGEINT but not DECIMAL(38, 0).
+
+statement error
+SELECT k, TRY_CAST(s * 3000000000000000000 AS DECIMAL(38, 0)) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort ovf_3
+SELECT k, TRY_CAST(s * 3000000000000000000 AS DECIMAL(38, 0)) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+query II rowsort ovf_3
+SELECT k, TRY_CAST(s * 3000000000000000000 AS DECIMAL(38, 0)) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# These sums are not HUGEINT_MIN, so dividing by -1 is safe on the GPU.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort ovf_4
+SELECT k, s // -1 q, s % -1 r FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+endloop
+
+# ---- case: hugeint - division by a column stays on the GPU
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort div_1
+SELECT k, SUM(x) // COUNT(*) a FROM h GROUP BY k;
+----
+
+query II rowsort div_2
+SELECT k, SUM(x) % COUNT(*) a FROM h GROUP BY k;
+----
+
+endloop
+
+# ---- case: hugeint - joins, DISTINCT, UNION ALL and grouping on sums
+
+# HUGEINT = HUGEINT, and HUGEINT = BIGINT through DuckDB's cast.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort join_1
+SELECT a.k, b.k FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k) a JOIN (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k) b ON a.s = b.s;
+----
+
+query II rowsort join_2
+SELECT a.k, small.v FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k) a JOIN small ON a.t = small.v;
+----
+
+query I rowsort join_3
+SELECT DISTINCT s FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query I rowsort join_4
+SELECT SUM(x) FROM h WHERE k < 2 UNION ALL SELECT SUM(x) FROM h;
+----
+
+query I rowsort join_5
+SELECT SUM(x) FROM h WHERE k < 2 UNION SELECT SUM(x) FROM h WHERE k = 1;
+----
+
+query II rowsort join_6
+SELECT s, COUNT(*) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k) GROUP BY s;
+----
+
+query II rowsort join_7
+SELECT k, SUM(x) s FROM h GROUP BY ROLLUP(k);
+----
+
+endloop
+
+# ---- case: hugeint - aggregates over a HUGEINT column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort agg_1
+SELECT MIN(s), MAX(s), COUNT(DISTINCT s), SUM(s) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+query IIII rowsort agg_2
+SELECT s > 0 p, MIN(s), MAX(s), SUM(s) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k) GROUP BY p;
+----
+
+# The C++ test compares this column with a relative tolerance of 1e-12. It is an AVG over integer sums: one
+# exact sum and one division. DuckDB divides in long double and the GPU in double, so equal bits are not
+# guaranteed. With this data the two engines print the same text on a GB200 and on the CI runners, so the
+# label compares the text exactly.
+query I rowsort agg_3
+SELECT AVG(s) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
+----
+
+# SUM over UBIGINT is HUGEINT too, and its values need all 64 unsigned bits.
+query II rowsort agg_4
+SELECT k, SUM(u) s FROM h GROUP BY k;
+----
+
+query I rowsort agg_5
+SELECT SUM(u) s FROM h;
+----
+
+endloop
+
+# What this file must do to the execution counters, counted from its statements: 43
+# GPU executions with 43 rebinds, 0 plan-time fallbacks and 8 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+43	43	0	8	0	0	0	0	0	0	0

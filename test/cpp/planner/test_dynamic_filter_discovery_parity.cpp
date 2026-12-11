@@ -36,6 +36,7 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
+#include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
@@ -430,34 +431,53 @@ std::vector<sirius_scan_binding> scan_bindings_of(sirius::op::sirius_physical_ha
   return bindings;
 }
 
+// The three tables behind one Sirius database, kept for the consecutive cases of this file
+// (sirius::test::keep_for_file). Sharing rule: cases only plan (SELECT, BEGIN, COMMIT, ROLLBACK).
+// A case that changes the catalog, pins a table or leaves a database-level setting changed needs
+// its own database.
+struct parity_database {
+  parity_database()
+    : db(sirius::test::open_sirius_db(_db_path.path().c_str(),
+                                      std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" /
+                                        "config" / "data" / "minimal.yaml"))
+  {
+    Connection con(*db);
+    // big_left is larger so the syntactic build sides the held-back optimizers preserve are also
+    // the plausible ones.
+    for (auto const* statement :
+         {"CREATE TABLE big_left (id INTEGER, val INTEGER)",
+          "INSERT INTO big_left VALUES (0,0),(1,3),(2,6),(3,9),(4,12),(5,15),(6,18),(7,21),(8,24),"
+          "(9,27),(10,30),(11,33),(12,36),(13,39),(14,42),(15,45),(16,48),(17,51),(18,54),(19,57)",
+          "CREATE TABLE small_right (rid INTEGER, other INTEGER)",
+          "INSERT INTO small_right VALUES (0, 0), (1, 1)",
+          "CREATE TABLE small_c (ckey INTEGER, cother INTEGER)",
+          "INSERT INTO small_c VALUES (0, 0), (1, 1)"}) {
+      CAPTURE(statement);
+      REQUIRE_FALSE(con.Query(statement)->HasError());
+    }
+  }
+
+  // Declared before db so the backing file outlives the database.
+  scoped_temp_db_path _db_path;
+  std::unique_ptr<DuckDB> db;
+};
+
+std::unique_ptr<parity_database> file_database;
+
 struct discovery_parity_fixture {
   discovery_parity_fixture()
   {
-    auto cfg = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "config" / "data" /
-               "minimal.yaml";
-    setenv("SIRIUS_CONFIG_FILE", cfg.string().c_str(), 1);
-    unsetenv("SIRIUS_DISABLE");
-    db = std::make_unique<DuckDB>(_db_path.path());
-    setenv("SIRIUS_DISABLE", "1", 1);
-    con = std::make_unique<Connection>(*db);
-
-    // big_left is larger so the syntactic build sides the held-back optimizers preserve are also
-    // the plausible ones.
-    con->Query("CREATE TABLE big_left (id INTEGER, val INTEGER)");
-    con->Query(
-      "INSERT INTO big_left VALUES (0,0),(1,3),(2,6),(3,9),(4,12),(5,15),(6,18),(7,21),(8,24),"
-      "(9,27),(10,30),(11,33),(12,36),(13,39),(14,42),(15,45),(16,48),(17,51),(18,54),(19,57)");
-    con->Query("CREATE TABLE small_right (rid INTEGER, other INTEGER)");
-    con->Query("INSERT INTO small_right VALUES (0, 0), (1, 1)");
-    con->Query("CREATE TABLE small_c (ckey INTEGER, cother INTEGER)");
-    con->Query("INSERT INTO small_c VALUES (0, 0), (1, 1)");
+    if (!file_database) {
+      sirius::test::keep_for_file(__FILE__, [] { file_database.reset(); });
+      file_database = std::make_unique<parity_database>();
+    }
+    con = std::make_unique<Connection>(*file_database->db);
   }
 
-  ~discovery_parity_fixture() { unsetenv("SIRIUS_CONFIG_FILE"); }
-
-  // Declared before db/con so the backing file outlives the database.
-  scoped_temp_db_path _db_path;
-  std::unique_ptr<DuckDB> db;
+  // Each leaf run opens its own connection and runs no statement on it before the body's
+  // dynamic_filter_on_guard. Operator options are copied per connection on first use, so a
+  // connection that had planned before would not see the guard, and every "refuse" assertion
+  // passes vacuously with dynamic filtering off.
   std::unique_ptr<Connection> con;
 };
 

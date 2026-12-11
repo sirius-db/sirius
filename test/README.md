@@ -3,7 +3,9 @@ This directory contains all the tests for this extension. The `cpp` directory ho
 
 ## C++ unit tests
 
-CI and `make test` run the C++ unit tests with `scripts/run_unit_tests.py`. `make test` builds the release library and wrapper first, and sets `SIRIUS_EXTENSION_PATH`
+CI and `make test` run the C++ unit tests with `scripts/run_unit_tests.py` and then the GPU SQL tests in
+`test/sql/gpu` with `scripts/run_sql_tests.py` (see "GPU SQL tests" in [docs/DEVELOPMENT.md](../docs/DEVELOPMENT.md));
+with `UNITTEST_ARGS`, `make test` runs the C++ tests only. `make test` builds the release library and wrapper first, and sets `SIRIUS_EXTENSION_PATH`
 to include extension-loading checks. `make test_debug` builds the debug library and tests;
 set `SIRIUS_EXTENSION_PATH` explicitly to test a compatible wrapper with that build:
 ```bash
@@ -21,7 +23,7 @@ The script runs three steps:
 
 | Step | What runs |
 |---|---|
-| `shards` | Two Catch2 shards per visible GPU in parallel. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
+| `shards` | Six Catch2 shards per visible GPU, two at a time on each GPU; a free slot takes the next shard. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
 | `multi_gpu` | The `[multi_gpu]` tests with all GPUs visible. Skipped with fewer than two GPUs. |
 | `late_mat` | The `[late_mat]`, `[deferred_query]` and `[native_filter]` tests; late materialization is enabled by default. |
 

@@ -1,0 +1,205 @@
+# name: test/sql/gpu/join_empty_sides.test
+# description: MARK and INNER joins whose build side is empty, emptied by a filter or NULL-bearing run on the GPU and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/join_empty_sides.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Empty-side SQL regressions: they preserve the MARK semantics and the pre-sizing behavior.
+
+# t: 100k ints. marks: a NULL-bearing 3-value IN-list. probe_n: 10 ints and one NULL.
+# b100: 0..99, a filter can empty it. empty_t: an empty on-disk table, which scans as one 0-row batch.
+statement ok
+CREATE TABLE t AS SELECT CAST((range * 7) % 1000 AS INTEGER) x FROM range(100000);
+
+statement ok
+CREATE TABLE marks(y INTEGER);
+
+statement ok
+INSERT INTO marks VALUES (1), (2), (NULL);
+
+statement ok
+CREATE TABLE probe_n(x INTEGER);
+
+statement ok
+INSERT INTO probe_n SELECT CAST(range AS INTEGER) FROM range(10);
+
+statement ok
+INSERT INTO probe_n VALUES (NULL);
+
+statement ok
+CREATE TABLE b100(y INTEGER);
+
+statement ok
+INSERT INTO b100 SELECT CAST(range AS INTEGER) FROM range(100);
+
+statement ok
+CREATE TABLE empty_t(y INTEGER);
+
+statement ok
+CHECKPOINT;
+
+# The last two cases replace the list of disabled optimizers, as their C++ guard does. The list as it
+# is after LOAD (Sirius disables several optimizers at load) is saved here once, and each of the two
+# cases sets it again at its end.
+# SET VARIABLE is planned as a query, so it runs with the GPU off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE disabled_optimizers_at_load = current_setting('disabled_optimizers');
+
+# ---- case: gpu_execution stacked MARK joins schedule through a pre-sizing hint walk
+
+# Two IN-subquery MARK joins over ordinary non-empty tables: the outer join's probe chain forwards a
+# task-creation hint into the inner join before the inner join has been sized.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort stacked_1
+SELECT sum(CASE WHEN x IN (SELECT y FROM marks) THEN 1 END) s1, sum(CASE WHEN x IN (SELECT y FROM marks) THEN x END) s2 FROM t
+----
+
+endloop
+
+# ---- case: gpu_execution MARK join against a filter-emptied build set
+
+# The predicate empties the build at runtime (a 0-row batch still flows), so the mark must be a
+# definite FALSE for every probe row, the NULL probe key included, and NOT IN keeps all 11.
+# The second query projects the same emptied set as a mark column: all FALSE, no NULLs.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort filtered_1
+SELECT count(*) FROM probe_n WHERE x NOT IN (SELECT y FROM b100 WHERE y > 1000)
+----
+
+query II rowsort filtered_2
+SELECT x, x IN (SELECT y FROM b100 WHERE y > 1000) AS m FROM probe_n
+----
+
+endloop
+
+# ---- case: gpu_execution MARK join three-valued marks over non-empty build sets
+
+# threeval_1, threeval_2: NULL-bearing build over a NULL-bearing probe: matches are TRUE, everything else is NULL.
+# threeval_3, threeval_4: NULL-free build: unmatched non-NULL probes are FALSE; the NULL probe key stays NULL.
+# threeval_5, threeval_6: NULL-free probe against both build shapes.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort threeval_1
+SELECT x, x IN (SELECT y FROM marks) AS m FROM probe_n
+----
+
+query II rowsort threeval_2
+SELECT x, x NOT IN (SELECT y FROM marks) AS m FROM probe_n
+----
+
+query II rowsort threeval_3
+SELECT x, x IN (SELECT y FROM marks WHERE y IS NOT NULL) AS m FROM probe_n
+----
+
+query II rowsort threeval_4
+SELECT x, x NOT IN (SELECT y FROM marks WHERE y IS NOT NULL) AS m FROM probe_n
+----
+
+query II rowsort threeval_5
+SELECT y, y IN (SELECT m.y FROM marks m) AS mk FROM b100
+----
+
+query II rowsort threeval_6
+SELECT y, y IN (SELECT m.y FROM marks m WHERE m.y IS NOT NULL) AS mk FROM b100
+----
+
+endloop
+
+# ---- case: gpu_execution MARK join against an empty native table (one 0-row batch)
+
+# An empty on-disk table scans as ONE 0-row batch (not zero batches), so the join schedules normally.
+# Statistics propagation is disabled so the empty build is not folded away at plan time. The empty set
+# makes every mark a definite FALSE, the NULL probe key included.
+# As in the C++ guard, the SET replaces the whole list (the entries Sirius adds at load too) and the
+# guard ends with the empty list. The list saved after LOAD is then set again, so the case leaves the
+# setting as it found it.
+statement ok
+SET disabled_optimizers='statistics_propagation';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort empty_mark_1
+SELECT x, x IN (SELECT y FROM empty_t) AS m FROM probe_n
+----
+
+query I rowsort empty_mark_2
+SELECT count(*) FROM probe_n WHERE x NOT IN (SELECT y FROM empty_t)
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers='';
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution INNER join against an empty native table completes with zero rows
+
+# The same guard as in the case before: statistics propagation alone is disabled for the query.
+statement ok
+SET disabled_optimizers='statistics_propagation';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort empty_inner_1
+SELECT count(*) FROM t JOIN empty_t e ON t.x = e.y
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers='';
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# What this file must do to the execution counters, counted from its statements: 12
+# GPU executions with 12 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+12	12	0	0	0	0	0	0	0	0	0

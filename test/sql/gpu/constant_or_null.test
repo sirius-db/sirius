@@ -1,0 +1,159 @@
+# name: test/sql/gpu/constant_or_null.test
+# description: queries that DuckDB's optimizer rewrites to constant_or_null run on the GPU and equal DuckDB on the CPU, NULL rows included
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/constant_or_null.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# DuckDB's optimizer rewrites expressions into constant_or_null(c, a1, ..., an) when column
+# statistics decide them, for example `x <= 200` on a column whose max is 99. The rewritten queries
+# must run on the GPU and match the CPU, including rows where an argument is NULL.
+
+# x is in [0, 99] and d in [0.25, 199.25], both with NULLs.
+statement ok
+CREATE TABLE t AS SELECT i::INTEGER AS i, CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 100)::INTEGER END AS x, CASE WHEN i % 11 = 0 THEN NULL ELSE ((i % 200) + 0.25)::DECIMAL(7, 2) END AS d FROM range(3000) r(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+COPY t TO '{TEST_DIR}/constant_or_null_t.parquet' (FORMAT PARQUET);
+
+statement ok
+CREATE VIEW p AS SELECT * FROM read_parquet('{TEST_DIR}/constant_or_null_t.parquet');
+
+# ---- case: statistics-simplified scan filters preserve NULL semantics
+
+# DuckDB removes the redundant upper bound without retaining constant_or_null.
+foreach table t p
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort stats_1
+SELECT i FROM {table} WHERE (d BETWEEN 10 AND 20) OR (d BETWEEN 150 AND 250);
+----
+
+endloop
+
+reset label stats_1
+
+endloop
+
+# ---- case: constant_or_null in a filter over several columns
+
+foreach table t p
+
+# DuckDB's physical plan of each query has constant_or_null, so the comparisons below exercise it.
+# The pattern has the opening parenthesis of the call: the plan of every query on t also has the
+# database name ("Table: constant_or_null.main.t"), which a bare constant_or_null would match.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET explain_output = 'physical_only';
+
+query II
+EXPLAIN SELECT i FROM {table} WHERE x > 500 OR i < 5;
+----
+physical_plan	<REGEX>:.*constant_or_null\(.*
+
+query II
+EXPLAIN SELECT i FROM {table} WHERE x <= 200 OR i < 5;
+----
+physical_plan	<REGEX>:.*constant_or_null\(.*
+
+statement ok
+RESET explain_output;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort filter_1
+SELECT i FROM {table} WHERE x > 500 OR i < 5;
+----
+
+query I rowsort filter_2
+SELECT i FROM {table} WHERE x <= 200 OR i < 5;
+----
+
+endloop
+
+reset label filter_1
+
+reset label filter_2
+
+endloop
+
+# ---- case: constant_or_null in a projection keeps NULL rows
+
+# DuckDB's physical plan of each query has the constant_or_null call, so the comparisons below
+# exercise it.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET explain_output = 'physical_only';
+
+query II
+EXPLAIN SELECT i, x <= 200 FROM t;
+----
+physical_plan	<REGEX>:.*constant_or_null\(.*
+
+query II
+EXPLAIN SELECT i, x * 0 FROM t;
+----
+physical_plan	<REGEX>:.*constant_or_null\(.*
+
+statement ok
+RESET explain_output;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort proj_1
+SELECT i, x <= 200 FROM t;
+----
+
+query II rowsort proj_2
+SELECT i, x * 0 FROM t;
+----
+
+endloop
+
+# What this file must do to the execution counters, counted from its statements: 8
+# GPU executions with 8 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+8	8	0	0	0	0	0	0	0	0	0

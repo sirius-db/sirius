@@ -114,6 +114,55 @@ pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
 ```
 
+### GPU SQL tests
+
+A test that only sends SQL and compares the GPU with DuckDB on the CPU is a
+[sqllogictest](https://duckdb.org/docs/stable/dev/sqllogictest/overview) file in `test/sql/gpu`, not
+a C++ file. DuckDB's test runner, which the `sirius-duckdb` build produces, runs these files, so a
+changed or new file needs no compile:
+
+```bash
+pixi run test-sql                                # every file, two runner processes on each GPU
+pixi run test-sql -- test/sql/gpu/cte.test       # one file
+```
+
+Every file follows one pattern (`test/sql/gpu/cte.test` is a short example):
+
+- `load {TEST_DIR}/<name>.duckdb`, because the native GPU scan reads the blocks of a database file,
+  and `CHECKPOINT` after the data is loaded.
+- `SET enable_duckdb_fallback = false`, so a statement that Sirius cannot plan or run on the GPU
+  fails instead of running on the CPU. That alone does not prove a GPU execution: Sirius can also
+  leave a statement to DuckDB without an error. The footer of the file does (see below).
+- Each query runs inside `foreach gpu false true` with `SET gpu_execution = {gpu}` under one result
+  label (`query II rowsort my_label`). The runner fails the file when the CPU and the GPU results
+  differ. A label does not take a loop variable: use `reset label` when the query text changes in a
+  loop.
+- An expected fallback is a `statement error` with `GPU plan generation failed` (plan time) or
+  `Sirius GPU execution failed` (run time), followed by the same query with fallback on. A snapshot
+  of the counters around that query checks its path: one fallback and no execution at plan time,
+  one execution and one replay at run time.
+- The footer of each file states what the whole file does to the counters: the number of GPU
+  executions and rebinds, of plan-time fallbacks and of replays, and zero for the skip and mismatch
+  counters. A new GPU query adds one execution and one rebind; the failing footer prints the
+  numbers it measured. A comment `# path: <name>` above a statement names its path where the
+  statement alone does not show it (`gpu`, `gpu_error`, `plan_time_fallback`, `cpu_replay`).
+- A label compares the printed values. Round a float aggregate whose last bits depend on the
+  reduction order (`round(avg(v), 6)`), and keep a check of result column types in C++
+  (`test/cpp/integration/test_gpu_result_types.cpp`).
+- A file that runs once for each expression evaluator strategy names the strategies in its
+  `foreach strategy` line. A line that lists every strategy stands for the C++
+  `each_expression_evaluator_strategy()`: when a strategy is added, add it to those lines
+  (`grep -n "foreach strategy.*nvrtc_jit" test/sql/gpu`). The lines with three strategies in
+  `division.test` and `timestamp_extraction.test` keep the list that their C++ cases name; do
+  not add a strategy there.
+- `sirius_execution_stats()` returns the execution counters (rebinds, executions, fallbacks,
+  mismatches) as one row. It exists only with `SIRIUS_ENABLE_TEST_OPTIONS=1`, which the runner
+  script sets. Read it into a table (`CREATE TEMP TABLE s AS SELECT * FROM sirius_execution_stats()`)
+  or with `gpu_execution = false`: a plain `SELECT` from it is itself a GPU candidate.
+
+Keep a test in C++ when it asserts on state that no SQL statement can show: operators, plans,
+scans, memory, logs, injected faults, threads.
+
 ## Using CLion for development
 
 CLion does not natively support pixi environments. One way to circumvent that is to create a custom

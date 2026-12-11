@@ -1,0 +1,271 @@
+# name: test/sql/gpu/cte.test
+# description: materialized CTEs on the GPU, and a plan with a delim join that is left to DuckDB
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/cte.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+CREATE TABLE ct AS SELECT range::BIGINT AS k, (range % 5)::BIGINT AS g FROM range(50);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution materialized CTE with every reference folded away
+# Regression: statistics propagation removes every CTE reference, which previously hung.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort folded_1
+WITH c AS MATERIALIZED (SELECT g AS c0, max(k) AS c1 FROM ct WHERE (673 IS NULL) GROUP BY g HAVING max(k) < 188) SELECT c1, count(*) FROM c WHERE c1 IS NULL GROUP BY c1
+----
+
+# The outer CTE is read only from inside the unread one.
+query II rowsort folded_2
+WITH o AS MATERIALIZED (SELECT k FROM ct), c AS MATERIALIZED (SELECT k AS c0, max(k) AS c1 FROM o WHERE (673 IS NULL) GROUP BY k HAVING max(k) < 188) SELECT c1, count(*) FROM c WHERE c1 IS NULL GROUP BY c1
+----
+
+# Control: the same CTE read normally.
+query II rowsort folded_3
+WITH c AS MATERIALIZED (SELECT g AS c0, max(k) AS c1 FROM ct GROUP BY g) SELECT c1, count(*) FROM c GROUP BY c1
+----
+
+endloop
+
+# ---- case: gpu_execution materialized CTE whose skipped definition scans a table
+# The consumer folds to an empty result but DuckDB keeps the definition's scan, which the GPU plan
+# drops. Read-view validation must accept that scan rather than reject the GPU plan.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort skipped_1
+WITH c AS MATERIALIZED (SELECT k FROM ct) SELECT min(k) AS m FROM c HAVING min(k) > 100
+----
+
+# The outer CTE's scan is reachable only through the unread inner CTE.
+query I rowsort skipped_2
+WITH o AS MATERIALIZED (SELECT k FROM ct), c AS MATERIALIZED (SELECT k FROM o) SELECT min(k) AS m FROM c HAVING min(k) > 100
+----
+
+# A planned scan of the same table still corresponds to its own original.
+query I rowsort skipped_3
+WITH c AS MATERIALIZED (SELECT k FROM ct) SELECT min(k) AS m FROM c HAVING min(k) > 100 UNION ALL SELECT max(g) FROM ct
+----
+
+endloop
+
+# ---- case: gpu_execution keeps side effects of an unread CTE
+# An unreferenced modifying CTE must still execute. If Sirius cannot plan its write, the statement
+# must fall back to DuckDB rather than silently discarding the CTE definition. The C++ case runs
+# with the defaults: GPU execution on, fallback on.
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE TABLE cte_write_target (k INTEGER);
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: plan_time_fallback
+statement ok
+WITH ins AS (INSERT INTO cte_write_target VALUES (42) RETURNING k) SELECT 1;
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+statement ok
+SET gpu_execution = true;
+
+# path: gpu
+query II
+SELECT count(*), min(k) FROM cte_write_target;
+----
+1	42
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# ---- case: gpu_execution leaves a plan with a delim join to DuckDB
+# With delim_join_as_cte off (deprecated in DuckDB), a correlated subquery DuckDB cannot flatten
+# stays a delim join, which Sirius has no operators for. Only a plan that has one is left to
+# DuckDB; the setting does not matter to any other plan.
+# The correlated query below is correlated on an inequality, which keeps the delim join through
+# DuckDB's optimizer. It has one label (delim_3) under both values of the setting.
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+PREPARE under_default AS SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g);
+
+statement ok
+EXECUTE under_default;
+
+statement ok
+SET delim_join_as_cte = false;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort delim_1
+SELECT count(*) FROM ct WHERE k > 10
+----
+
+# A correlated subquery DuckDB flattens into an ordinary join has no delim join either.
+query I rowsort delim_2
+SELECT count(*) FROM ct o WHERE EXISTS (SELECT 1 FROM ct i WHERE i.g = o.g AND i.k <> o.k)
+----
+
+endloop
+
+# The correlated query falls back at plan time and gives the CPU answer.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort delim_3
+SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort delim_3
+SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# A statement prepared under the default is planned again when it runs: it falls back at plan time
+# like the plain statement (the C++ case reads the counters: one more fallback, no execution), and
+# with fallback on it runs.
+statement error
+EXECUTE under_default;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+EXECUTE under_default;
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# Without a CPU fallback, the error names the setting.
+# path: none
+statement error
+SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
+----
+delim_join_as_cte = true
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort delim_1
+SELECT count(*) FROM ct WHERE k > 10
+----
+
+endloop
+
+statement ok
+RESET delim_join_as_cte;
+
+# Under the default the subquery is a CTE, and the query runs on the GPU.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort delim_3
+SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
+----
+
+endloop
+
+# What this file must do to the execution counters, counted from its statements: 12
+# GPU executions with 12 rebinds, 3 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+12	12	3	0	0	0	0	0	0	0	0

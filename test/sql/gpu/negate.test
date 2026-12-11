@@ -1,0 +1,395 @@
+# name: test/sql/gpu/negate.test
+# description: unary minus of signed integers, FLOAT, DOUBLE and DECIMAL on the GPU equals DuckDB on the CPU; a signed minimum raises DuckDB's error, and HUGEINT and unsigned operands fall back at plan time
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/negate.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# DuckDB binds `-x` as a one-argument "-" function. The GPU used to read a second argument that does
+# not exist and crashed the process. The cases run unary minus on every type the GPU negates (signed
+# integers, FLOAT, DOUBLE, DECIMAL of every width), with NULLs, in projections, filters, aggregate
+# arguments and nested expressions.
+
+# Four cases of the C++ file create this table with this statement: six hand-written rows (signed
+# zeros, NULLs, extremes, infinities), then 5000 generated rows with id >= 100.
+statement ok
+CREATE TABLE neg_t AS SELECT id, t::TINYINT AS t, s::SMALLINT AS s, i::INTEGER AS i,
+b::BIGINT AS b, f::FLOAT AS f, d::DOUBLE AS d,
+d9::DECIMAL(9, 2) AS d9, d18::DECIMAL(18, 4) AS d18, k::INTEGER AS k FROM (
+SELECT * FROM (VALUES
+(1, 5, 300, 7, -5, 2.5, 2.5, 1234.56, 12345678901234.5678, 3),
+(2, -7, -300, -3, 9, '-0.0', '-0.0', -0.01, -0.0001, -4),
+(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(4, 0, 0, 0, 0, 0.0, 0.0, 0.00, 0.0000, 2),
+(5, 127, 32767, 2147483647, 9223372036854775807, 3.4e38, 1e300, 9999999.99,
+99999999999999.9999, -1),
+(6, -127, -32767, -2147483647, -9223372036854775807, 'inf', '-inf', -9999999.99,
+-99999999999999.9999, 1)
+) v(id, t, s, i, b, f, d, d9, d18, k)
+UNION ALL SELECT 100 + n, n % 100 - 50, n % 20000 - 10000, n * 7919 % 100003 - 50000,
+n * 104729 - 2000000, n / 7.0 - 300, n / 3.0 - 1000,
+(n * 13 % 200001 - 100000) * 0.01, (n * 104729 - 2000000) * 0.0001, n % 7 - 3
+FROM range(5000) r(n));
+
+# The table of the signed-minimum case.
+statement ok
+CREATE TABLE neg_min AS SELECT * FROM (VALUES (1, 1::INTEGER, 1::BIGINT),
+(2, (-2147483648)::INTEGER, (-9223372036854775808)::BIGINT)) v(id, i, b);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution unary minus in a projection matches DuckDB
+
+foreach col t s i b f d d9 d18
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort proj_1
+SELECT id, -{col} AS n FROM neg_t
+----
+
+endloop
+
+reset label proj_1
+
+endloop
+
+# ---- case: gpu_execution unary minus on DECIMAL128 matches DuckDB
+
+# The native scan does not decode DECIMAL128 storage, so these rows come from parquet.
+statement ok
+COPY (SELECT id, (d18 * 1000000000000)::DECIMAL(38, 9) AS d38 FROM neg_t) TO '{TEST_DIR}/negate_d38.parquet' (FORMAT PARQUET);
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort d128_1
+SELECT id, -d38 AS n FROM read_parquet('{TEST_DIR}/negate_d38.parquet')
+----
+
+query I rowsort d128_2
+SELECT id FROM read_parquet('{TEST_DIR}/negate_d38.parquet') WHERE -d38 > 0
+----
+
+endloop
+
+# ---- case: gpu_execution unary minus in filters, aggregates and nested expressions matches DuckDB
+
+# DuckDB v2 moves a unary minus compared with a constant onto the constant, adding an isnan guard
+# for floating point that the GPU does not run. Comparing a negation with a column keeps the
+# negation in the filter.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort expr_1
+SELECT id FROM neg_t WHERE -i > 0
+----
+
+query I rowsort expr_2
+SELECT id FROM neg_t WHERE -i > k
+----
+
+query I rowsort expr_3
+SELECT id FROM neg_t WHERE -d18 < -1 AND -d >= k - 500
+----
+
+query I rowsort expr_4
+SELECT id FROM neg_t WHERE -t = 7 OR -d9 = 0.01
+----
+
+# The extreme rows would overflow a BIGINT sum, so the aggregates read the generated rows.
+query IIIIII rowsort expr_5
+SELECT sum(-i), sum(-b), sum(-d18), min(-d), max(-s), count(-t) FROM neg_t WHERE id >= 100
+----
+
+query III rowsort expr_6
+SELECT k, sum(-i), sum(-d9) FROM neg_t WHERE id >= 100 GROUP BY k
+----
+
+query IIIII rowsort expr_7
+SELECT id, -(i * k) AS a, - -i AS b, -(-d18) AS c, -d9 + d9 AS z FROM neg_t
+----
+
+query III rowsort expr_8
+SELECT id, -(d / 2) AS a, -(i + k) * 2 AS b FROM neg_t WHERE id >= 100
+----
+
+query III rowsort expr_9
+SELECT id, +i AS a, +d18 AS b FROM neg_t
+----
+
+endloop
+
+# ---- case: gpu_execution unary minus of a signed integer minimum raises like DuckDB
+
+# The C++ test runs the GPU statement with enable_duckdb_fallback = false, which is the state of
+# this file: the error of the second pass is the GPU's error.
+
+foreach col i b
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# path: gpu_error
+statement error
+SELECT id, -{col} FROM neg_min
+----
+Overflow in negation
+
+endloop
+
+endloop
+
+# The next case creates neg_min with one more row.
+statement ok
+DROP TABLE neg_min;
+
+# ---- case: gpu_execution unary minus of a signed integer minimum matches DuckDB through CPU Replay
+
+statement ok
+CREATE TABLE neg_min AS SELECT * FROM (VALUES (1, 1::INTEGER, 1::BIGINT),
+(2, (-2147483648)::INTEGER, (-9223372036854775808)::BIGINT), (3, NULL, NULL)) v(id, i, b);
+
+statement ok
+CHECKPOINT;
+
+# The C++ case runs once for each strategy.
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach col i b
+
+# With the fallback on, the GPU fails while it runs the statement and DuckDB runs it again: the error
+# is the error of the CPU run, with exactly one GPU execution and one runtime fallback. The counters
+# are read with gpu_execution off, so that the read itself is not a GPU statement. The C++ test requires
+# the error text of the replay to equal the error text of the CPU run: the two <REGEX>: lines below
+# have to match the whole text of DuckDB's error.
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, -{col} FROM neg_min
+----
+<REGEX>:Out of Range Error: Overflow in negation of numeric value!\s*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT id, -{col} FROM neg_min
+----
+<REGEX>:Out of Range Error: Overflow in negation of numeric value!\s*
+
+statement ok
+SET gpu_execution = false;
+
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+1	0	1	1
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# CASE excludes the smallest value from the negation.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort replay_1
+SELECT id, CASE WHEN id = 2 THEN 0 ELSE -{col} END FROM neg_min
+----
+
+endloop
+
+reset label replay_1
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: gpu_execution unary minus on a type the GPU does not negate falls back at plan time
+
+# HUGEINT rides an INT64 carrier on the GPU, and DuckDB rejects negating a nonzero unsigned value.
+# The operands themselves run on the GPU, so the negation is what falls back.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort fb_1
+SELECT id, i::HUGEINT AS h, (k + 3)::UTINYINT AS u FROM neg_t WHERE id >= 100
+----
+
+endloop
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, -(i::HUGEINT) AS n FROM neg_t WHERE id >= 100
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_2
+SELECT id, -(i::HUGEINT) AS n FROM neg_t WHERE id >= 100
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_2
+SELECT id, -(i::HUGEINT) AS n FROM neg_t WHERE id >= 100
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# k + 3 is zero only where k = -3, and DuckDB negates an unsigned zero to zero.
+statement error
+SELECT id, -((k + 3)::UTINYINT) AS n FROM neg_t WHERE id >= 100 AND k = -3
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_3
+SELECT id, -((k + 3)::UTINYINT) AS n FROM neg_t WHERE id >= 100 AND k = -3
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_3
+SELECT id, -((k + 3)::UTINYINT) AS n FROM neg_t WHERE id >= 100 AND k = -3
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# Other unsigned values raise on the CPU after the plan-time fallback, as without the GPU. With
+# fallback off the statement fails at plan time (the C++ test reads this from the counters: one
+# fallback, no execution). With fallback on, and on the CPU, DuckDB raises its error.
+statement error
+SELECT id, -((k + 3)::UTINYINT) AS n FROM neg_t WHERE id >= 100
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# The C++ test requires the error text with the GPU on to equal the error text of the CPU run. A
+# <REGEX>: line has to match the whole error text, so the two blocks below require the same text:
+# DuckDB's "Overflow in negation" error (NegateOperator), with nothing that Sirius adds around it.
+# path: plan_time_fallback
+statement error
+SELECT id, -((k + 3)::UTINYINT) AS n FROM neg_t WHERE id >= 100
+----
+<REGEX>:Out of Range Error: Overflow in negation of numeric value!\s*
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+statement error
+SELECT id, -((k + 3)::UTINYINT) AS n FROM neg_t WHERE id >= 100
+----
+<REGEX>:Out of Range Error: Overflow in negation of numeric value!\s*
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# What this file must do to the execution counters, counted from its statements: 38
+# GPU executions with 38 rebinds, 3 plan-time fallbacks and 8 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+38	38	3	8	0	0	0	0	0	0	0

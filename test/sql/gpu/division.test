@@ -1,0 +1,702 @@
+# name: test/sql/gpu/division.test
+# description: checked // and % on the GPU: safe pairs run on the GPU; a zero divisor or a signed minimum over -1 gives DuckDB's result or error
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/division.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# The C++ fixture sets this for every case.
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE div_t AS SELECT id::INTEGER id, a::BIGINT a, b::BIGINT b, u::BIGINT u, v::BIGINT v FROM (VALUES (0, 12, 3, 12, 3), (1, -12, 5, 12, 5), (2, 7, -3, 7, 3), (3, NULL, 0, NULL, 0), (4, 9, NULL, 9, NULL), (5, 0, -1, 0, 1)) t(id, a, b, u, v);
+
+statement ok
+CREATE TABLE div_zero AS SELECT id::INTEGER id, a::BIGINT a, b::BIGINT b FROM (VALUES (0, 12, 3), (1, 9, 0), (2, NULL, 0)) t(id, a, b);
+
+# The table of the case "signed minima overflow by minus one with remainder zero".
+statement ok
+CREATE TABLE div_min AS SELECT id::INTEGER id, a::BIGINT a, b::BIGINT b FROM (VALUES (0, -128, -1), (1, -32768, -1), (2, -2147483648, -1), (3, -9223372036854775808, -1)) t(id, a, b);
+
+# The table of the case "a zero divisor beside a signed minimum by minus one": each group g holds one
+# type's minimum over -1 and a zero divisor.
+statement ok
+CREATE TABLE div_mixed AS SELECT id::INTEGER id, g::INTEGER g, a::BIGINT a, b::BIGINT b FROM (VALUES (0, 0, -128, -1), (1, 0, 9, 0), (2, 1, -32768, -1), (3, 1, 9, 0), (4, 2, -2147483648, -1), (5, 2, 9, 0), (6, 3, -9223372036854775808, -1), (7, 3, 9, 0)) t(id, g, a, b);
+
+statement ok
+CHECKPOINT;
+
+# expect_error(q, message) of the C++ file is one block here: q fails with the message on the CPU; on
+# the GPU with fallback on it fails with the same message, and the counters show no plan-time fallback
+# and one runtime fallback: the GPU started q and the error is the one of DuckDB's replay. The counters
+# are read with gpu_execution off, where a statement does not move them. The block leaves
+# gpu_execution and enable_duckdb_fallback on, as the C++ helper does.
+
+# ---- case: checked division - safe numeric column pairs stay on the GPU
+
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+foreach type TINYINT SMALLINT INTEGER BIGINT HUGEINT FLOAT DOUBLE
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort safe_signed
+SELECT id, a::{type} // b::{type} q, a::{type} % b::{type} r FROM div_t
+----
+
+endloop
+
+reset label safe_signed
+
+endloop
+
+foreach type UTINYINT USMALLINT UINTEGER UBIGINT
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort safe_unsigned
+SELECT id, u::{type} // v::{type} q, u::{type} % v::{type} r FROM div_t
+----
+
+endloop
+
+reset label safe_unsigned
+
+endloop
+
+foreach type DECIMAL(9,2) DECIMAL(18,2) DECIMAL(38,2)
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort safe_decimal
+SELECT id, a::{type} % b::{type} r FROM div_t
+----
+
+endloop
+
+reset label safe_decimal
+
+endloop
+
+# Checked arithmetic inside an AST parent, a filter, an aggregate and a join key. The labels are not
+# reset: every strategy gives the same rows.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort safe_1
+SELECT id, (a // b) + 2, 100 % b FROM div_t WHERE id <> 3
+----
+
+query I rowsort safe_2
+SELECT id FROM div_t WHERE a % b = 2
+----
+
+query I rowsort safe_3
+SELECT sum(a // b) FROM div_t
+----
+
+query II rowsort safe_4
+SELECT x.id, y.id FROM div_t x JOIN div_t y ON x.a // x.b = y.a
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: checked division - zero divisors use DuckDB error semantics
+
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+statement ok
+SET error_on_division_by_zero = true;
+
+statement ok
+SET ieee_floating_point_ops = false;
+
+foreach op // %
+
+foreach type BIGINT HUGEINT UBIGINT DOUBLE
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT a::{type}{op}b::{type} FROM div_zero
+----
+Division by zero
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT a::{type}{op}b::{type} FROM div_zero
+----
+Division by zero
+
+statement ok
+SET gpu_execution = false;
+
+# No plan-time fallback, one runtime fallback.
+query II
+SELECT s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	1
+
+statement ok
+SET gpu_execution = true;
+
+endloop
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT a {op} 0 FROM div_zero
+----
+Division by zero
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT a {op} 0 FROM div_zero
+----
+Division by zero
+
+statement ok
+SET gpu_execution = false;
+
+# No plan-time fallback, one runtime fallback.
+query II
+SELECT s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	1
+
+statement ok
+SET gpu_execution = true;
+
+# With fallback off the statement fails on the GPU, and the error names the division by zero.
+statement ok
+SET enable_duckdb_fallback = false;
+
+# path: gpu_error
+statement error
+SELECT a {op} b FROM div_zero
+----
+Division by zero
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+endloop
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT a::DECIMAL(18,2) % b::DECIMAL(18,2) FROM div_zero
+----
+Division by zero
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT a::DECIMAL(18,2) % b::DECIMAL(18,2) FROM div_zero
+----
+Division by zero
+
+statement ok
+SET gpu_execution = false;
+
+# No plan-time fallback, one runtime fallback.
+query II
+SELECT s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	1
+
+statement ok
+SET gpu_execution = true;
+
+endloop
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+RESET ieee_floating_point_ops;
+
+statement ok
+RESET error_on_division_by_zero;
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: checked division - NULL setting TRY and guarded CASE preserve CPU results
+
+# The C++ case runs with fallback on and reads the counters. Here fallback stays off, except in the
+# two fallback blocks, so that a result without an error is a GPU result.
+
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach op // %
+
+statement ok
+SET error_on_division_by_zero = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, a {op} b FROM div_zero
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort null_rt
+SELECT id, a {op} b FROM div_zero
+----
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+query II rowsort null_rt
+SELECT id, a {op} b FROM div_zero
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET error_on_division_by_zero = true;
+
+# The zero divisors select THEN, so the GPU evaluates the division only on other rows.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort null_case
+SELECT id, CASE WHEN b = 0 THEN NULL ELSE a {op} b END FROM div_zero
+----
+
+endloop
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, TRY(a {op} b) FROM div_zero
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort null_try
+SELECT id, TRY(a {op} b) FROM div_zero
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort null_try
+SELECT id, TRY(a {op} b) FROM div_zero
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+reset label null_rt
+
+reset label null_case
+
+reset label null_try
+
+endloop
+
+endloop
+
+statement ok
+RESET error_on_division_by_zero;
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: checked division - signed minima overflow by minus one with remainder zero
+
+# Only the quotient overflows: // raises DuckDB's error through CPU replay, while % returns DuckDB's 0
+# on the GPU for a column divisor and for a constant one. The loop variable is a pair, as in the C++
+# loop: a type, and the row id of div_min that holds this type's minimum.
+
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach type,id TINYINT,0 SMALLINT,1 INTEGER,2 BIGINT,3
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT a::{type} // b::{type} FROM div_min WHERE id = {id}
+----
+Overflow in division
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT a::{type} // b::{type} FROM div_min WHERE id = {id}
+----
+Overflow in division
+
+statement ok
+SET gpu_execution = false;
+
+# No plan-time fallback, one runtime fallback.
+query II
+SELECT s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort min_column
+SELECT a::{type} % b::{type} FROM div_min WHERE id = {id}
+----
+
+query I rowsort min_constant
+SELECT a::{type} % -1 FROM div_min WHERE id = {id}
+----
+
+endloop
+
+reset label min_column
+
+reset label min_constant
+
+endloop
+
+# The GPU cannot scan a HUGEINT column, so the HUGEINT minimum is a constant numerator.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT (-170141183460469231731687303715884105728)::HUGEINT // b::HUGEINT FROM div_min WHERE id = 0
+----
+Overflow in division
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT (-170141183460469231731687303715884105728)::HUGEINT // b::HUGEINT FROM div_min WHERE id = 0
+----
+Overflow in division
+
+statement ok
+SET gpu_execution = false;
+
+# No plan-time fallback, one runtime fallback.
+query II
+SELECT s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# This label is not reset: every strategy gives the same row.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort min_hugeint
+SELECT (-170141183460469231731687303715884105728)::HUGEINT % b::HUGEINT FROM div_min WHERE id = 0
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: checked division - a zero divisor beside a signed minimum by minus one
+
+# The zero divisor sends an unguarded % to CPU replay, which returns NULL for it and 0 for the minimum.
+# Under a CASE that excludes it, % is retried on the other row and stays on the GPU. The loop variable
+# is a pair, as in the C++ loop: a type, and the group of div_mixed that holds this type's minimum.
+
+# The C++ case names these three strategies, not every strategy: keep the list as it is.
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach type,group TINYINT,0 SMALLINT,1 INTEGER,2 BIGINT,3
+
+statement ok
+SET error_on_division_by_zero = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, a::{type} % b::{type} FROM div_mixed WHERE g = {group}
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort mixed_replay
+SELECT id, a::{type} % b::{type} FROM div_mixed WHERE g = {group}
+----
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+query II rowsort mixed_replay
+SELECT id, a::{type} % b::{type} FROM div_mixed WHERE g = {group}
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET error_on_division_by_zero = true;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mixed_case
+SELECT id, CASE WHEN b = 0 THEN NULL ELSE a::{type} % b::{type} END FROM div_mixed WHERE g = {group}
+----
+
+endloop
+
+reset label mixed_replay
+
+reset label mixed_case
+
+endloop
+
+# The GPU cannot scan a HUGEINT column, so the HUGEINT minimum is a constant numerator. These labels
+# are not reset: every strategy gives the same rows.
+
+statement ok
+SET error_on_division_by_zero = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, (-170141183460469231731687303715884105728)::HUGEINT % b::HUGEINT FROM div_mixed WHERE g = 0
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort mixed_hugeint_replay
+SELECT id, (-170141183460469231731687303715884105728)::HUGEINT % b::HUGEINT FROM div_mixed WHERE g = 0
+----
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+query II rowsort mixed_hugeint_replay
+SELECT id, (-170141183460469231731687303715884105728)::HUGEINT % b::HUGEINT FROM div_mixed WHERE g = 0
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET error_on_division_by_zero = true;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mixed_hugeint_case
+SELECT id, CASE WHEN b = 0 THEN NULL ELSE (-170141183460469231731687303715884105728)::HUGEINT % b::HUGEINT END FROM div_mixed WHERE g = 0
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET error_on_division_by_zero;
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# What this file must do to the execution counters, counted from its statements: 198
+# GPU executions with 198 rebinds, 6 plan-time fallbacks and 69 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+198	198	6	69	0	0	0	0	0	0	0

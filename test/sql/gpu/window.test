@@ -1,0 +1,2030 @@
+# name: test/sql/gpu/window.test
+# description: SQL window functions on the GPU equal DuckDB on the CPU (whole-partition, running and framed aggregates, ranking, several stages, the original TPC-DS window queries), and unsupported window forms fall back at plan time
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The TPC-DS database; scripts/run_sql_tests.py sets it to the checked-in one
+# (test/cpp/integration/data/duckdb/tpcds.duckdb) unless the caller sets it.
+require-env SIRIUS_TPCDS_TEST_DB_PATH
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/window.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# compare_window of the C++ fixture first requires that DuckDB's plan of the query, with the GPU off, has a
+# window operator (the text WINDOW or Window), and then compares the GPU with the CPU. Here every case checks
+# these plans first and compares the results after that. A query that the C++ test compares without that
+# requirement (compare_gpu_vs_cpu) has no plan check.
+# Where the C++ file allows a relative difference in a column (1e-6 in the fixture cases, 1e-9 in the TPC-DS
+# probes), a comment above the query names the column. The label compares every column as text.
+
+# The table of the C++ fixture. Every case reads it.
+statement ok
+CREATE TABLE w AS SELECT i::INTEGER id, (i%7)::INTEGER p, CASE WHEN i%11=0 THEN NULL ELSE (i%3)::INTEGER END q, CASE WHEN i%5=0 OR i%7=3 THEN NULL ELSE (i%17)::INTEGER END v, CASE WHEN i%5=0 THEN NULL ELSE (i%13*0.25)::DECIMAL(18,2) END d, (i%19*0.5)::DOUBLE f, (CASE WHEN i%3=0 THEN NULL ELSE 'key' END)::VARCHAR s FROM range(3000) r(i)
+
+# The tables of single cases. In the C++ file every case has its own database, with w and its own tables.
+
+# window_types: "whole-partition count and extrema execute on GPU".
+statement ok
+CREATE TABLE window_types(id INTEGER,q INTEGER,d DATE,b BOOLEAN)
+
+statement ok
+INSERT INTO window_types VALUES (0,0,DATE '2000-01-01',true),(1,0,DATE '1999-01-01',false),(2,NULL,NULL,NULL),(3,NULL,DATE '2001-01-01',NULL)
+
+# wide: "whole-partition SQL windows preserve wide integer and decimal sums".
+statement ok
+CREATE TABLE wide(v BIGINT, d DECIMAL(38,2))
+
+statement ok
+INSERT INTO wide VALUES (9223372036854775807,123456789012345678901234567890.12), (9223372036854775807,0.03), (NULL,NULL)
+
+# overflow_values: "decimal window SUM rejects precision overflow".
+statement ok
+CREATE TABLE overflow_values(v DECIMAL(38,0))
+
+statement ok
+INSERT INTO overflow_values VALUES (60000000000000000000000000000000000000), (60000000000000000000000000000000000000)
+
+# eq: "whole-partition DECIMAL AVG of equal values is one value". Partition g holds g copies of one value.
+statement ok
+CREATE TABLE eq AS SELECT g::INTEGER g, 626554.3479::DECIMAL(18,4) v FROM range(1, 21) a(g), range(20) b(i) WHERE i < g
+
+statement ok
+CHECKPOINT
+
+# The fixture keeps a real window operator in the plans of these cases: it adds window_self_join to the
+# disabled optimizers (the optimizers that Sirius disables at load stay disabled), and it sets a small hash
+# partition size. Both go back at the end of the file. The TPC-DS case also runs with the original value.
+# SET VARIABLE is planned as a query, so it runs with the GPU off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE original_optimizers = current_setting('disabled_optimizers');
+
+statement ok
+SET VARIABLE window_optimizers = CASE WHEN getvariable('original_optimizers') = '' THEN 'window_self_join' ELSE getvariable('original_optimizers') || ',window_self_join' END;
+
+statement ok
+SET disabled_optimizers = getvariable('window_optimizers');
+
+statement ok
+SET hash_partition_bytes = 1024;
+
+statement ok
+SET gpu_execution = true;
+
+# Native DuckDB scans do not decode DECIMAL128 yet, so three cases read their wide columns through Parquet.
+# The files are input data. The C++ test writes them with its defaults, GPU execution on and fallback
+# allowed, so fallback is allowed for these three statements.
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+COPY (SELECT id,(p*1000000000000000000000.01)::DECIMAL(38,2) k FROM w) TO '{TEST_DIR}/window_wide_keys.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY wide TO '{TEST_DIR}/window_wide.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY overflow_values TO '{TEST_DIR}/window_overflow.parquet' (FORMAT PARQUET)
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE VIEW wide_keys AS SELECT * FROM read_parquet('{TEST_DIR}/window_wide_keys.parquet')
+
+statement ok
+CREATE VIEW wide_p AS SELECT * FROM read_parquet('{TEST_DIR}/window_wide.parquet')
+
+statement ok
+CREATE VIEW overflow_p AS SELECT * FROM read_parquet('{TEST_DIR}/window_overflow.parquet')
+
+# ---- case: whole-partition SQL windows retain row association and nulls
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,p,q,v,sum(v) OVER (PARTITION BY p,q), avg(v) OVER (PARTITION BY q,p),sum(d) OVER (PARTITION BY p,q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (),avg(d) OVER (),sum(f) OVER () FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v+1) OVER (PARTITION BY p+1), avg(v+1) OVER (PARTITION BY p+1) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY s,q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# C++ tolerance 1e-6: avg(v) OVER (PARTITION BY q,p), rounded to 6 decimals
+query IIIIIII rowsort assoc_1
+SELECT id,p,q,v,sum(v) OVER (PARTITION BY p,q), round(avg(v) OVER (PARTITION BY q,p), 6),sum(d) OVER (PARTITION BY p,q) FROM w
+----
+
+# C++ tolerance 1e-6: avg(d) OVER (), rounded to 6 decimals; sum(f) OVER () (13491.5), rounded to 3
+query IIII rowsort assoc_2
+SELECT id,sum(v) OVER (),round(avg(d) OVER (), 6),round(sum(f) OVER (), 3) FROM w
+----
+
+# C++ tolerance 1e-6: avg(v+1) OVER (PARTITION BY p+1), rounded to 6 decimals
+query III rowsort assoc_3
+SELECT id,sum(v+1) OVER (PARTITION BY p+1), round(avg(v+1) OVER (PARTITION BY p+1), 6) FROM w
+----
+
+query II rowsort assoc_4
+SELECT id,sum(v) OVER (PARTITION BY s,q) FROM w
+----
+
+query II rowsort assoc_5
+SELECT id,sum(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w
+----
+
+endloop
+
+# ---- case: whole-partition count and extrema execute on GPU
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,p,q,count(*) OVER (PARTITION BY p,q),count(v) OVER (PARTITION BY q,p),min(v) OVER (PARTITION BY p,q),max(v) OVER (PARTITION BY p,q),sum(v) OVER (PARTITION BY p,q),avg(v) OVER (PARTITION BY p,q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(s) OVER (PARTITION BY p),min(s) OVER (PARTITION BY p),max(s) OVER (PARTITION BY p),min(d) OVER (PARTITION BY p),max(f) OVER (PARTITION BY p) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(*) OVER (),count(v) OVER (),min(v) OVER (),max(v) OVER () FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,min(x) OVER (PARTITION BY p),max(x) OVER (PARTITION BY p),min(x) OVER (PARTITION BY p) FROM (SELECT id,p,CASE WHEN p=0 THEN 'NaN'::DOUBLE WHEN p=1 THEN NULL::DOUBLE WHEN id%5=0 THEN 'NaN'::DOUBLE ELSE f END x FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,min(x) OVER (),max(x) OVER (),count(x) OVER () FROM (SELECT id,CASE WHEN id%5=0 THEN 'NaN'::FLOAT ELSE f::FLOAT END x FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(s) OVER (),min(s) OVER (),max(s) OVER () FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT count(*) OVER () FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT count(*) OVER (PARTITION BY p) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(NULL::INTEGER) OVER (PARTITION BY p),min(NULL::INTEGER) OVER (PARTITION BY p),max(NULL::INTEGER) OVER (PARTITION BY p) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(v) OVER (PARTITION BY p,q),min(v) OVER (PARTITION BY p,q),max(v) OVER (PARTITION BY p,q) FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,q,min(d) OVER (PARTITION BY q),max(d) OVER (PARTITION BY q),min(b) OVER (PARTITION BY q),max(b) OVER (PARTITION BY q),count(d) OVER (PARTITION BY q) FROM window_types
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# C++ tolerance 1e-6: avg(v) OVER (PARTITION BY p,q), rounded to 6 decimals
+query IIIIIIIII rowsort extrema_1
+SELECT id,p,q,count(*) OVER (PARTITION BY p,q),count(v) OVER (PARTITION BY q,p),min(v) OVER (PARTITION BY p,q),max(v) OVER (PARTITION BY p,q),sum(v) OVER (PARTITION BY p,q),round(avg(v) OVER (PARTITION BY p,q), 6) FROM w
+----
+
+query IIIIII rowsort extrema_2
+SELECT id,count(s) OVER (PARTITION BY p),min(s) OVER (PARTITION BY p),max(s) OVER (PARTITION BY p),min(d) OVER (PARTITION BY p),max(f) OVER (PARTITION BY p) FROM w
+----
+
+query IIIII rowsort extrema_3
+SELECT id,count(*) OVER (),count(v) OVER (),min(v) OVER (),max(v) OVER () FROM w
+----
+
+query IIII rowsort extrema_4
+SELECT id,min(x) OVER (PARTITION BY p),max(x) OVER (PARTITION BY p),min(x) OVER (PARTITION BY p) FROM (SELECT id,p,CASE WHEN p=0 THEN 'NaN'::DOUBLE WHEN p=1 THEN NULL::DOUBLE WHEN id%5=0 THEN 'NaN'::DOUBLE ELSE f END x FROM w) t
+----
+
+query IIII rowsort extrema_5
+SELECT id,min(x) OVER (),max(x) OVER (),count(x) OVER () FROM (SELECT id,CASE WHEN id%5=0 THEN 'NaN'::FLOAT ELSE f::FLOAT END x FROM w) t
+----
+
+query IIII rowsort extrema_6
+SELECT id,count(s) OVER (),min(s) OVER (),max(s) OVER () FROM w
+----
+
+# No payload columns remain, and COUNT(*) must still count the complete input.
+query I rowsort extrema_7
+SELECT count(*) OVER () FROM w
+----
+
+query I rowsort extrema_8
+SELECT count(*) OVER (PARTITION BY p) FROM w
+----
+
+query IIII rowsort extrema_9
+SELECT id,count(NULL::INTEGER) OVER (PARTITION BY p),min(NULL::INTEGER) OVER (PARTITION BY p),max(NULL::INTEGER) OVER (PARTITION BY p) FROM w
+----
+
+query IIII rowsort extrema_10
+SELECT id,count(v) OVER (PARTITION BY p,q),min(v) OVER (PARTITION BY p,q),max(v) OVER (PARTITION BY p,q) FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+
+query IIIIIII rowsort extrema_11
+SELECT id,q,min(d) OVER (PARTITION BY q),max(d) OVER (PARTITION BY q),min(b) OVER (PARTITION BY q),max(b) OVER (PARTITION BY q),count(d) OVER (PARTITION BY q) FROM window_types
+----
+
+query IIII rowsort extrema_12
+SELECT count(*) OVER (),count(v) OVER (),min(v) OVER (),max(v) OVER () FROM w WHERE id<0
+----
+
+endloop
+
+# ---- case: whole-partition SQL windows assemble fragmented input and buckets
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,p,sum(v) OVER (PARTITION BY p),avg(d) OVER (PARTITION BY p) FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (),avg(d) OVER () FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# C++ tolerance 1e-6: avg(d) OVER (PARTITION BY p), rounded to 6 decimals
+query IIII rowsort frag_1
+SELECT id,p,sum(v) OVER (PARTITION BY p),round(avg(d) OVER (PARTITION BY p), 6) FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+
+# C++ tolerance 1e-6: avg(d) OVER (), rounded to 6 decimals
+query III rowsort frag_2
+SELECT id,sum(v) OVER (),round(avg(d) OVER (), 6) FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+
+endloop
+
+# ---- case: SQL windows with DECIMAL and HUGEINT keys
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY d),count(*) OVER (PARTITION BY d) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY d ORDER BY id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(*) OVER (PARTITION BY k) FROM wide_keys
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY k ORDER BY id) FROM wide_keys
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(*) OVER (PARTITION BY p::HUGEINT) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v::HUGEINT, id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,min(v::HUGEINT) OVER (PARTITION BY p) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort keys_1
+SELECT id,sum(v) OVER (PARTITION BY d),count(*) OVER (PARTITION BY d) FROM w
+----
+
+query II rowsort keys_2
+SELECT id,rank() OVER (PARTITION BY d ORDER BY id) FROM w
+----
+
+# wide_keys has a DECIMAL(38,2) key, read through Parquet.
+query II rowsort keys_3
+SELECT id,count(*) OVER (PARTITION BY k) FROM wide_keys
+----
+
+query II rowsort keys_4
+SELECT id,rank() OVER (PARTITION BY k ORDER BY id) FROM wide_keys
+----
+
+query II rowsort keys_5
+SELECT id,count(*) OVER (PARTITION BY p::HUGEINT) FROM w
+----
+
+query II rowsort keys_6
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v::HUGEINT, id) FROM w
+----
+
+query II rowsort keys_7
+SELECT id,min(v::HUGEINT) OVER (PARTITION BY p) FROM w
+----
+
+endloop
+
+# ---- case: whole-partition SQL windows preserve wide integer and decimal sums
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT v,d,sum(v) OVER (),sum(d) OVER (),avg(d) OVER () FROM wide_p
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT p,q,sum(sum(d)) OVER (PARTITION BY p), avg(sum(d)) OVER (PARTITION BY p) FROM w GROUP BY p,q
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# wide_p has the DECIMAL(38,2) column, read through Parquet.
+# C++ tolerance 1e-6: avg(d) OVER (), about 6.2e28: round(.., -21) keeps 8 digits
+query IIIII rowsort wide_1
+SELECT v,d,sum(v) OVER (),sum(d) OVER (),round(avg(d) OVER (), -21) FROM wide_p
+----
+
+# The same wide input through a grouped SUM.
+# C++ tolerance 1e-6: avg(sum(d)) OVER (PARTITION BY p), about 129, rounded to 5 decimals
+query IIII rowsort wide_2
+SELECT p,q,sum(sum(d)) OVER (PARTITION BY p), round(avg(sum(d)) OVER (PARTITION BY p), 5) FROM w GROUP BY p,q
+----
+
+endloop
+
+# ---- case: decimal window SUM rejects precision overflow
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT v,count(v) OVER (),min(v) OVER (),max(v) OVER () FROM overflow_p
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT v,avg(v) OVER () FROM overflow_p
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort ovf_1
+SELECT v,count(v) OVER (),min(v) OVER (),max(v) OVER () FROM overflow_p
+----
+
+# AVG may use a sum beyond DECIMAL(38), provided its 128-bit accumulator still fits.
+# C++ tolerance 1e-6: avg(v) OVER (), 6e37: round(.., -30) keeps 8 digits
+query II rowsort ovf_2
+SELECT v,round(avg(v) OVER (), -30) FROM overflow_p
+----
+
+endloop
+
+# The sum of the two values does not fit DECIMAL(38), so the statement fails on the CPU. The C++ test checks
+# only that it fails there; the text is the one it checks for the GPU session below.
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT sum(v) OVER () FROM overflow_p
+----
+DECIMAL(38)
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+# With fallback allowed, as in the C++ test: the GPU fails while it runs, DuckDB runs the statement again on
+# the CPU, and that raises the precision overflow too.
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: cpu_replay
+statement error
+SELECT sum(v) OVER () FROM overflow_p
+----
+DECIMAL(38)
+
+statement ok
+SET gpu_execution = false;
+
+# No plan-time fallback, one runtime fallback.
+query II
+SELECT s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	1
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: whole-partition DECIMAL AVG of equal values is one value
+
+# Partition g holds g copies of one value, so every partition's average is that value. The DISTINCT catches a
+# last-bit difference that a tolerant comparison would accept. The C++ test also asserts that the fallback
+# counter did not move: with fallback off a fallback is an error.
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT DISTINCT a FROM (SELECT avg(v) OVER (PARTITION BY g) a FROM eq)
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort eqavg_1
+SELECT DISTINCT a FROM (SELECT avg(v) OVER (PARTITION BY g) a FROM eq)
+----
+
+endloop
+
+# ---- case: empty whole-partition SQL windows return zero rows
+
+# DuckDB may eliminate this window entirely, so its plan is not checked.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort empty_1
+SELECT id,sum(v) OVER (),avg(d) OVER () FROM w WHERE id<0
+----
+
+endloop
+
+# ---- case: whole-partition SQL windows compose with downstream expressions
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,d/total AS ratio FROM (SELECT id,d,sum(d) OVER (PARTITION BY p) total FROM w) t WHERE total>0
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,total FROM (SELECT id,sum(v) OVER (PARTITION BY p) total FROM w) t ORDER BY total,id LIMIT 25
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER () + 1 FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT s,count(*) FROM (SELECT sum(v) OVER () s FROM w) t GROUP BY s
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id FROM (SELECT id,sum(v) OVER () s FROM w) t WHERE s>0
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort compose_1
+SELECT id,d/total AS ratio FROM (SELECT id,d,sum(d) OVER (PARTITION BY p) total FROM w) t WHERE total>0
+----
+
+query II rowsort compose_2
+SELECT id,total FROM (SELECT id,sum(v) OVER (PARTITION BY p) total FROM w) t ORDER BY total,id LIMIT 25
+----
+
+query II rowsort compose_3
+SELECT id,sum(v) OVER () + 1 FROM w
+----
+
+query II rowsort compose_4
+SELECT s,count(*) FROM (SELECT sum(v) OVER () s FROM w) t GROUP BY s
+----
+
+query I rowsort compose_5
+SELECT id FROM (SELECT id,sum(v) OVER () s FROM w) t WHERE s>0
+----
+
+endloop
+
+# ---- case: ranking SQL windows execute on GPU
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v),dense_rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST),dense_rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST),dense_rank() OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST),dense_rank() OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v,q DESC),dense_rank() OVER (PARTITION BY p ORDER BY v,q DESC) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST),dense_rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (ORDER BY v),dense_rank() OVER (ORDER BY v) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST),dense_rank() OVER (ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,row_number() OVER (ORDER BY v,id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (ORDER BY s,d,id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT p,total,rnk FROM (SELECT p,total,rank() OVER (ORDER BY total DESC) rnk FROM (SELECT p,sum(v) total FROM w GROUP BY p) t) u WHERE rnk<4
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,row_number() OVER (PARTITION BY p ORDER BY v,id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,row_number() OVER (PARTITION BY p,q ORDER BY d DESC,id DESC) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p,q ORDER BY v,d),dense_rank() OVER (PARTITION BY p,q ORDER BY v,d) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p+1 ORDER BY v*2),dense_rank() OVER (PARTITION BY p+1 ORDER BY v*2) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,row_number() OVER (PARTITION BY p+1 ORDER BY v*2,id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY s ORDER BY d DESC) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY s,id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,dense_rank() OVER (PARTITION BY p ORDER BY f DESC) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY x),dense_rank() OVER (PARTITION BY p ORDER BY x) FROM (SELECT id,p,CASE WHEN id%5=0 THEN 'NaN'::DOUBLE WHEN id%7=0 THEN NULL WHEN id%11=0 THEN '-inf'::DOUBLE WHEN id%13=0 THEN -0.0 WHEN id%17=0 THEN 0.0 ELSE f END x FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v),dense_rank() OVER (PARTITION BY p ORDER BY v) FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort rank_1
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v),dense_rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+
+query III rowsort rank_2
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST),dense_rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST) FROM w
+----
+
+query III rowsort rank_3
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST),dense_rank() OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST) FROM w
+----
+
+query III rowsort rank_4
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST),dense_rank() OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST) FROM w
+----
+
+# Peers are numbered in a determined order only when id breaks the ties.
+query III rowsort rank_5
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v,q DESC),dense_rank() OVER (PARTITION BY p ORDER BY v,q DESC) FROM w
+----
+
+query III rowsort rank_6
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST),dense_rank() OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST) FROM w
+----
+
+query III rowsort rank_7
+SELECT id,rank() OVER (ORDER BY v),dense_rank() OVER (ORDER BY v) FROM w
+----
+
+query III rowsort rank_8
+SELECT id,rank() OVER (ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST),dense_rank() OVER (ORDER BY v DESC NULLS LAST,q ASC NULLS FIRST) FROM w
+----
+
+query II rowsort rank_9
+SELECT id,row_number() OVER (ORDER BY v,id) FROM w
+----
+
+query II rowsort rank_10
+SELECT id,rank() OVER (ORDER BY s,d,id) FROM w
+----
+
+query III rowsort rank_11
+SELECT p,total,rnk FROM (SELECT p,total,rank() OVER (ORDER BY total DESC) rnk FROM (SELECT p,sum(v) total FROM w GROUP BY p) t) u WHERE rnk<4
+----
+
+query II rowsort rank_12
+SELECT id,rank() OVER (ORDER BY v) FROM w WHERE id<0
+----
+
+query II rowsort rank_13
+SELECT id,row_number() OVER (PARTITION BY p ORDER BY v,id) FROM w
+----
+
+query II rowsort rank_14
+SELECT id,row_number() OVER (PARTITION BY p,q ORDER BY d DESC,id DESC) FROM w
+----
+
+query III rowsort rank_15
+SELECT id,rank() OVER (PARTITION BY p,q ORDER BY v,d),dense_rank() OVER (PARTITION BY p,q ORDER BY v,d) FROM w
+----
+
+query III rowsort rank_16
+SELECT id,rank() OVER (PARTITION BY p+1 ORDER BY v*2),dense_rank() OVER (PARTITION BY p+1 ORDER BY v*2) FROM w
+----
+
+query II rowsort rank_17
+SELECT id,row_number() OVER (PARTITION BY p+1 ORDER BY v*2,id) FROM w
+----
+
+query II rowsort rank_18
+SELECT id,rank() OVER (PARTITION BY s ORDER BY d DESC) FROM w
+----
+
+query II rowsort rank_19
+SELECT id,rank() OVER (PARTITION BY p ORDER BY s,id) FROM w
+----
+
+query II rowsort rank_20
+SELECT id,dense_rank() OVER (PARTITION BY p ORDER BY f DESC) FROM w
+----
+
+query III rowsort rank_21
+SELECT id,rank() OVER (PARTITION BY p ORDER BY x),dense_rank() OVER (PARTITION BY p ORDER BY x) FROM (SELECT id,p,CASE WHEN id%5=0 THEN 'NaN'::DOUBLE WHEN id%7=0 THEN NULL WHEN id%11=0 THEN '-inf'::DOUBLE WHEN id%13=0 THEN -0.0 WHEN id%17=0 THEN 0.0 ELSE f END x FROM w) t
+----
+
+query III rowsort rank_22
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v),dense_rank() OVER (PARTITION BY p ORDER BY v) FROM (SELECT * FROM w UNION ALL SELECT * FROM w) t
+----
+
+# The filter may become a per-partition top-N, so only the result is compared.
+query III rowsort rank_23
+SELECT id,p,rk FROM (SELECT id,p,rank() OVER (PARTITION BY p ORDER BY v DESC) rk FROM w) t WHERE rk<=3
+----
+
+query III rowsort rank_24
+SELECT p,q,rank() OVER (PARTITION BY p ORDER BY sum(d) DESC) FROM w GROUP BY p,q
+----
+
+query III rowsort rank_25
+SELECT p,q,rank() OVER (PARTITION BY p ORDER BY sum(v) DESC) FROM w GROUP BY p,q
+----
+
+query II rowsort rank_26
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v) FROM w WHERE id<0
+----
+
+endloop
+
+# ---- case: several window stages execute on GPU
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v),sum(v) OVER (PARTITION BY p),dense_rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,avg(d) OVER (PARTITION BY p,q),rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v),rank() OVER (PARTITION BY p ORDER BY q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p),sum(v) OVER (PARTITION BY q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p+1),rank() OVER (PARTITION BY q%2 ORDER BY v*2) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v),rank() OVER (PARTITION BY p ORDER BY q),sum(v) OVER (PARTITION BY p) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT sum(s) OVER (PARTITION BY p) FROM (SELECT p,sum(d) OVER (PARTITION BY q) s FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY r) FROM (SELECT id,p,rank() OVER (PARTITION BY q ORDER BY v) r FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (ORDER BY v),sum(v) OVER () FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (ORDER BY v),rank() OVER (ORDER BY q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# An aggregate and a ranking function of one window node run as two stacked stages. The middle expression
+# is an aggregate, so the stages append their results in a different order.
+query IIII rowsort stages_1
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v),sum(v) OVER (PARTITION BY p),dense_rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+
+# C++ tolerance 1e-6: avg(d) OVER (PARTITION BY p,q), rounded to 6 decimals
+query III rowsort stages_2
+SELECT id,round(avg(d) OVER (PARTITION BY p,q), 6),rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+
+query III rowsort stages_3
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v),rank() OVER (PARTITION BY p ORDER BY q) FROM w
+----
+
+# Aggregates that differ only in their partitions, and hidden key columns in two stages.
+query III rowsort stages_4
+SELECT id,sum(v) OVER (PARTITION BY p),sum(v) OVER (PARTITION BY q) FROM w
+----
+
+query III rowsort stages_5
+SELECT id,sum(v) OVER (PARTITION BY p+1),rank() OVER (PARTITION BY q%2 ORDER BY v*2) FROM w
+----
+
+# Three stages, with the results restored to the order of the expressions.
+query IIII rowsort stages_6
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v),rank() OVER (PARTITION BY p ORDER BY q),sum(v) OVER (PARTITION BY p) FROM w
+----
+
+query I rowsort stages_7
+SELECT sum(s) OVER (PARTITION BY p) FROM (SELECT p,sum(d) OVER (PARTITION BY q) s FROM w) t
+----
+
+query II rowsort stages_8
+SELECT id,rank() OVER (PARTITION BY p ORDER BY r) FROM (SELECT id,p,rank() OVER (PARTITION BY q ORDER BY v) r FROM w) t
+----
+
+# Ranking without PARTITION BY next to an aggregate or another ORDER BY.
+query III rowsort stages_9
+SELECT id,rank() OVER (ORDER BY v),sum(v) OVER () FROM w
+----
+
+query III rowsort stages_10
+SELECT id,rank() OVER (ORDER BY v),rank() OVER (ORDER BY q) FROM w
+----
+
+endloop
+
+# ---- case: running window aggregates execute on GPU
+
+# Every ORDER BY identifies a row within its partition, so the result does not depend on the order of peers.
+# The C++ test loops over six window definitions. They have spaces, so the six queries are written out
+# (running_1 to running_6).
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(f) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,min(f) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(f::FLOAT) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,min(x) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(x) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT id,p,CASE WHEN id%11=0 THEN 'nan'::DOUBLE WHEN id%13=0 THEN NULL ELSE f END x FROM w)
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT p,q,max(r) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT p,q,sum(sum(f)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) r FROM w WHERE q IS NOT NULL GROUP BY p,q)
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,min(DATE '2020-01-01'+v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(DATE '2020-01-01'+v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v::BIGINT) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),sum(v::SMALLINT) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(s) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),rank() OVER (PARTITION BY p ORDER BY id),sum(v) OVER (PARTITION BY p) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY q ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT p,q,sum(sum(d)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT p,q,d FROM w WHERE q IS NOT NULL) GROUP BY p,q
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT p,q,max(a) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(b) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT coalesce(x.p,y.p) p,coalesce(x.q,y.q) q,x.s a,y.s b FROM (SELECT p,q,sum(d) s FROM w WHERE q IS NOT NULL AND id%2=0 GROUP BY p,q) x FULL OUTER JOIN (SELECT p,q,sum(d) s FROM w WHERE q IS NOT NULL AND id%3=0 GROUP BY p,q) y ON x.p=y.p AND x.q=y.q)
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIII rowsort running_1
+SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query IIIIII rowsort running_2
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query IIIIII rowsort running_3
+SELECT id,sum(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p,q ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query IIIIII rowsort running_4
+SELECT id,sum(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY s ORDER BY q NULLS FIRST,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query IIIIII rowsort running_5
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST,id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query IIIIII rowsort running_6
+SELECT id,sum(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(v) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),count(*) OVER (PARTITION BY p+1 ORDER BY v*2,id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+# Decimal, floating point and date arguments.
+query IIII rowsort running_7
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),min(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query II rowsort running_8
+SELECT id,sum(f) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort running_9
+SELECT id,min(f) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(f::FLOAT) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+# NaN orders above every other value, and NULL rows keep the running value.
+query III rowsort running_10
+SELECT id,min(x) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(x) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT id,p,CASE WHEN id%11=0 THEN 'nan'::DOUBLE WHEN id%13=0 THEN NULL ELSE f END x FROM w)
+----
+
+# Q51 over floating point sales: a running max of a running sum.
+query III rowsort running_11
+SELECT p,q,max(r) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT p,q,sum(sum(f)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) r FROM w WHERE q IS NOT NULL GROUP BY p,q)
+----
+
+query III rowsort running_12
+SELECT id,min(DATE '2020-01-01'+v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(DATE '2020-01-01'+v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort running_13
+SELECT id,sum(v::BIGINT) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),sum(v::SMALLINT) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query II rowsort running_14
+SELECT id,count(s) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+# Several stages: a running aggregate next to a ranking function and a whole partition aggregate.
+query IIII rowsort running_15
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),rank() OVER (PARTITION BY p ORDER BY id),sum(v) OVER (PARTITION BY p) FROM w
+----
+
+query III rowsort running_16
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(v) OVER (PARTITION BY q ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+# A running aggregate of an aggregate, over a join, the shape of TPC-DS Q51.
+query III rowsort running_17
+SELECT p,q,sum(sum(d)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT p,q,d FROM w WHERE q IS NOT NULL) GROUP BY p,q
+----
+
+query IIII rowsort running_18
+SELECT p,q,max(a) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(b) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT coalesce(x.p,y.p) p,coalesce(x.q,y.q) q,x.s a,y.s b FROM (SELECT p,q,sum(d) s FROM w WHERE q IS NOT NULL AND id%2=0 GROUP BY p,q) x FULL OUTER JOIN (SELECT p,q,sum(d) s FROM w WHERE q IS NOT NULL AND id%3=0 GROUP BY p,q) y ON x.p=y.p AND x.q=y.q)
+----
+
+endloop
+
+# ---- case: framed SQL windows execute on GPU
+
+# ROWS frames order by id, which is unique, so every frame is determined. RANGE frames are determined by
+# their peers, so they may order by keys with ties. ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW is a
+# running aggregate and is tested with those.
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,p,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),count(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),max(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),count(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 7 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q),sum(d) OVER (PARTITION BY p ORDER BY q),count(*) OVER (PARTITION BY p ORDER BY q),min(v) OVER (PARTITION BY p ORDER BY q),max(s) OVER (PARTITION BY p ORDER BY q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(v) OVER (PARTITION BY p ORDER BY q,v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,round(avg(v) OVER (PARTITION BY p ORDER BY id ROWS 4 PRECEDING), 6) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,round(avg(d) OVER (PARTITION BY p ORDER BY q), 6),round(avg(f) OVER (PARTITION BY p ORDER BY q), 6) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort frame_1
+SELECT id,p,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+
+query IIIII rowsort frame_2
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),count(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),max(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING) FROM w
+----
+
+query III rowsort frame_3
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),count(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 7 FOLLOWING) FROM w
+----
+
+query IIIIII rowsort frame_4
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q),sum(d) OVER (PARTITION BY p ORDER BY q),count(*) OVER (PARTITION BY p ORDER BY q),min(v) OVER (PARTITION BY p ORDER BY q),max(s) OVER (PARTITION BY p ORDER BY q) FROM w
+----
+
+query II rowsort frame_5
+SELECT id,count(v) OVER (PARTITION BY p ORDER BY q,v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w
+----
+
+# C++ tolerance 1e-6: avg(v) OVER (.. ROWS 4 PRECEDING), rounded to 6 decimals
+query II rowsort frame_6
+SELECT id,round(avg(v) OVER (PARTITION BY p ORDER BY id ROWS 4 PRECEDING), 6) FROM w
+----
+
+# C++ tolerance 1e-6: avg(d) and avg(f) OVER (PARTITION BY p ORDER BY q), rounded to 6 decimals
+query III rowsort frame_7
+SELECT id,round(avg(d) OVER (PARTITION BY p ORDER BY q), 6),round(avg(f) OVER (PARTITION BY p ORDER BY q), 6) FROM w
+----
+
+endloop
+
+# ---- case: framed SQL windows order NULLs and descending keys like DuckDB
+
+# The first query has NULL partition keys, which form one partition. The C++ case loops over the four
+# ORDER BY forms; here each one is written out.
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY q ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY q,s ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort frord_1
+SELECT id,sum(v) OVER (PARTITION BY q ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_2
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST) FROM w
+----
+
+query II rowsort frord_3
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_4
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST) FROM w
+----
+
+query II rowsort frord_5
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_6
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST) FROM w
+----
+
+query II rowsort frord_7
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_8
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST) FROM w
+----
+
+query II rowsort frord_9
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query II rowsort frord_10
+SELECT id,sum(v) OVER (PARTITION BY q,s ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+
+endloop
+
+# ---- case: framed SQL windows stack with other window stages
+
+# Expression keys and arguments, several frames over one ORDER BY, framed with whole-partition, ranking and
+# running stages, a frame over a framed result (the shape of TPC-DS Q51; its DOUBLE values are multiples of
+# 0.5, so the sums are exact in any order), and a frame over the whole partition.
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v+1) OVER (PARTITION BY p+1 ORDER BY id*2 ROWS 2 PRECEDING),max(v+1) OVER (PARTITION BY p+1 ORDER BY id*2) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v),sum(v) OVER (PARTITION BY p ORDER BY id ROWS 3 PRECEDING),sum(v) OVER (PARTITION BY p),max(v) OVER (PARTITION BY q ORDER BY id ROWS UNBOUNDED PRECEDING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT p,q,c,max(c) OVER (PARTITION BY p ORDER BY q ROWS 2 PRECEDING) FROM (SELECT p,q,sum(sum(f)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) c FROM w GROUP BY p,q) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort frstk_1
+SELECT id,sum(v+1) OVER (PARTITION BY p+1 ORDER BY id*2 ROWS 2 PRECEDING),max(v+1) OVER (PARTITION BY p+1 ORDER BY id*2) FROM w
+----
+
+query IIII rowsort frstk_2
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id) FROM w
+----
+
+query IIIII rowsort frstk_3
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v),sum(v) OVER (PARTITION BY p ORDER BY id ROWS 3 PRECEDING),sum(v) OVER (PARTITION BY p),max(v) OVER (PARTITION BY q ORDER BY id ROWS UNBOUNDED PRECEDING) FROM w
+----
+
+query IIII rowsort frstk_4
+SELECT p,q,c,max(c) OVER (PARTITION BY p ORDER BY q ROWS 2 PRECEDING) FROM (SELECT p,q,sum(sum(f)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) c FROM w GROUP BY p,q) t
+----
+
+query II rowsort frstk_5
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w
+----
+
+endloop
+
+# ---- case: framed SQL windows never split a partition between sort ranges
+
+# Tiny ranges cut the input into many, so a partition split between two would give wrong running totals.
+
+statement ok
+SET max_sort_partition_bytes=1024
+
+statement ok
+SET sort_sample_bytes=1024
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id%101 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING),count(*) OVER (PARTITION BY id%101 ORDER BY id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM (SELECT * FROM w UNION ALL SELECT id+3000,p,q,v,d,f,s FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id<10,id
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort frsplit_1
+SELECT id,sum(v) OVER (PARTITION BY id%101 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING),count(*) OVER (PARTITION BY id%101 ORDER BY id) FROM w
+----
+
+query II rowsort frsplit_2
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM (SELECT * FROM w UNION ALL SELECT id+3000,p,q,v,d,f,s FROM w) t
+----
+
+query II rowsort frsplit_3
+SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+
+query II rowsort frsplit_4
+SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id<10,id
+----
+
+endloop
+
+statement ok
+RESET max_sort_partition_bytes
+
+statement ok
+RESET sort_sample_bytes
+
+# ---- case: unsupported SQL window semantics retain CPU fallback
+
+# Window forms that Sirius leaves to DuckDB at plan time. With fallback off the statement fails, with fallback
+# on it gives the CPU rows.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,sum(v) OVER (ORDER BY id) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_1
+SELECT id,sum(v) OVER (ORDER BY id) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_1
+SELECT id,sum(v) OVER (ORDER BY id) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_2
+SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_2
+SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_3
+SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_3
+SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_4
+SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_4
+SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_groups
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_groups
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,percent_rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_5
+SELECT id,percent_rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_5
+SELECT id,percent_rank() OVER (PARTITION BY p ORDER BY v) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,sum(DISTINCT v) OVER () FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_6
+SELECT id,sum(DISTINCT v) OVER () FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_6
+SELECT id,sum(DISTINCT v) OVER () FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT sum(v::DECIMAL(4,0)) OVER () FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort fb_7
+SELECT sum(v::DECIMAL(4,0)) OVER () FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort fb_7
+SELECT sum(v::DECIMAL(4,0)) OVER () FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: original TPC-DS window query probes
+
+# The original TPC-DS queries 12, 20, 36, 47, 51, 53, 57, 63, 67, 70, 86, 89 and 98 on the checked-in database
+# at scale factor 0.01. Each text is written out on one line, copied from DuckDB's
+# extension/tpcds/dsdgen/queries/<n>.sql.
+# Q47 and Q57 keep the first 100 rows of an order by the difference of two aggregates. As in the C++ test they
+# run without their LIMIT 100 and all of their rows are compared, so that the cutoff does not depend on a
+# rounding difference.
+# The C++ test sorts the rows of every query before it compares them, and allows a relative difference of
+# 1e-9 in the DOUBLE and FLOAT columns. The comment above each query names the columns that DuckDB types
+# as DOUBLE (an AVG, or a division of DECIMAL sums).
+
+statement ok
+ATTACH '{SIRIUS_TPCDS_TEST_DB_PATH}' AS tpcds (READ_ONLY);
+
+statement ok
+USE tpcds;
+
+# The C++ test runs EXPLAIN on the CPU under both optimizer settings.
+statement ok
+SET gpu_execution = false;
+
+# As DuckDB plans the query (the original optimizers), EXPLAIN only has to succeed: DuckDB may replace the
+# window with a self join there.
+statement ok
+SET disabled_optimizers = getvariable('original_optimizers');
+
+# TPC-DS Q12
+statement ok
+EXPLAIN SELECT i_item_id, i_item_desc, i_category, i_class, i_current_price, sum(ws_ext_sales_price) AS itemrevenue, sum(ws_ext_sales_price)*100.0000/sum(sum(ws_ext_sales_price)) OVER (PARTITION BY i_class) AS revenueratio FROM web_sales, item, date_dim WHERE ws_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND ws_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id, i_item_desc, i_category, i_class, i_current_price ORDER BY i_category, i_class, i_item_id, i_item_desc, revenueratio LIMIT 100;
+
+# TPC-DS Q20
+statement ok
+EXPLAIN SELECT i_item_id , i_item_desc, i_category, i_class, i_current_price , sum(cs_ext_sales_price) AS itemrevenue, sum(cs_ext_sales_price)*100.0000/sum(sum(cs_ext_sales_price)) OVER (PARTITION BY i_class) AS revenueratio FROM catalog_sales , item, date_dim WHERE cs_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND cs_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id , i_item_desc, i_category , i_class , i_current_price ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_item_id NULLS FIRST, i_item_desc NULLS FIRST, revenueratio NULLS FIRST LIMIT 100;
+
+# TPC-DS Q36
+statement ok
+EXPLAIN WITH results AS (SELECT sum(ss_net_profit) AS ss_net_profit, sum(ss_ext_sales_price) AS ss_ext_sales_price, (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin , i_category , i_class , 0 AS g_category, 0 AS g_class FROM store_sales , date_dim d1 , item , store WHERE d1.d_year = 2001 AND d1.d_date_sk = ss_sold_date_sk AND i_item_sk = ss_item_sk AND s_store_sk = ss_store_sk AND s_state ='TN' GROUP BY i_category, i_class) , results_rollup AS (SELECT gross_margin, i_category, i_class, 0 AS t_category, 0 AS t_class, 0 AS lochierarchy FROM results UNION SELECT (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin, i_category, NULL AS i_class, 0 AS t_category, 1 AS t_class, 1 AS lochierarchy FROM results GROUP BY i_category UNION SELECT (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin, NULL AS i_category, NULL AS i_class, 1 AS t_category, 1 AS t_class, 2 AS lochierarchy FROM results) SELECT gross_margin, i_category, i_class, lochierarchy, rank() OVER ( PARTITION BY lochierarchy, CASE WHEN t_class = 0 THEN i_category END ORDER BY gross_margin ASC) AS rank_within_parent FROM results_rollup ORDER BY lochierarchy DESC NULLS FIRST, CASE WHEN lochierarchy = 0 THEN i_category END NULLS FIRST, rank_within_parent NULLS FIRST LIMIT 100;
+
+# TPC-DS Q47
+statement ok
+EXPLAIN WITH v1 AS (SELECT i_category, i_brand, s_store_name, s_company_name, d_year, d_moy, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name, d_year) avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name ORDER BY d_year, d_moy) rn FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND (d_year = 1999 OR (d_year = 1999-1 AND d_moy =12) OR (d_year = 1999+1 AND d_moy =1)) GROUP BY i_category, i_brand, s_store_name, s_company_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.s_store_name, v1.s_company_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales psum, v1_lead.sum_sales nsum FROM v1, v1 v1_lag, v1 v1_lead WHERE v1.i_category = v1_lag.i_category AND v1.i_category = v1_lead.i_category AND v1.i_brand = v1_lag.i_brand AND v1.i_brand = v1_lead.i_brand AND v1.s_store_name = v1_lag.s_store_name AND v1.s_store_name = v1_lead.s_store_name AND v1.s_company_name = v1_lag.s_company_name AND v1.s_company_name = v1_lead.s_company_name AND v1.rn = v1_lag.rn + 1 AND v1.rn = v1_lead.rn - 1) SELECT * FROM v2 WHERE d_year = 1999 AND avg_monthly_sales > 0 AND CASE WHEN avg_monthly_sales > 0 THEN abs(sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10;
+
+# TPC-DS Q51
+statement ok
+EXPLAIN WITH web_v1 AS (SELECT ws_item_sk item_sk, d_date, sum(sum(ws_sales_price)) OVER (PARTITION BY ws_item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) cume_sales FROM web_sales, date_dim WHERE ws_sold_date_sk=d_date_sk AND d_month_seq BETWEEN 1200 AND 1200+11 AND ws_item_sk IS NOT NULL GROUP BY ws_item_sk, d_date), store_v1 AS (SELECT ss_item_sk item_sk, d_date, sum(sum(ss_sales_price)) OVER (PARTITION BY ss_item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) cume_sales FROM store_sales, date_dim WHERE ss_sold_date_sk=d_date_sk AND d_month_seq BETWEEN 1200 AND 1200+11 AND ss_item_sk IS NOT NULL GROUP BY ss_item_sk, d_date) SELECT * FROM (SELECT item_sk, d_date, web_sales, store_sales, max(web_sales) OVER (PARTITION BY item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) web_cumulative, max(store_sales) OVER (PARTITION BY item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) store_cumulative FROM (SELECT CASE WHEN web.item_sk IS NOT NULL THEN web.item_sk ELSE store.item_sk END item_sk, CASE WHEN web.d_date IS NOT NULL THEN web.d_date ELSE store.d_date END d_date, web.cume_sales web_sales, store.cume_sales store_sales FROM web_v1 web FULL OUTER JOIN store_v1 store ON (web.item_sk = store.item_sk AND web.d_date = store.d_date))x)y WHERE web_cumulative > store_cumulative ORDER BY item_sk NULLS FIRST, d_date NULLS FIRST LIMIT 100;
+
+# TPC-DS Q53
+statement ok
+EXPLAIN SELECT * FROM (SELECT i_manufact_id, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_manufact_id) avg_quarterly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_month_seq IN (1200, 1200+1, 1200+2, 1200+3, 1200+4, 1200+5, 1200+6, 1200+7, 1200+8, 1200+9, 1200+10, 1200+11) AND ((i_category IN ('Books', 'Children', 'Electronics') AND i_class IN ('personal', 'portable', 'reference', 'self-help') AND i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) or(i_category IN ('Women','Music','Men') AND i_class IN ('accessories','classical','fragrances','pants') AND i_brand IN ('amalgimporto #1','edu packscholar #1','exportiimporto #1', 'importoamalg #1'))) GROUP BY i_manufact_id, d_qoy) tmp1 WHERE CASE WHEN avg_quarterly_sales > 0 THEN ABS (sum_sales - avg_quarterly_sales)/ avg_quarterly_sales ELSE NULL END > 0.1 ORDER BY avg_quarterly_sales, sum_sales, i_manufact_id LIMIT 100;
+
+# TPC-DS Q57
+statement ok
+EXPLAIN WITH v1 AS (SELECT i_category, i_brand, cc_name, d_year, d_moy, sum(cs_sales_price) sum_sales, avg(sum(cs_sales_price)) OVER (PARTITION BY i_category, i_brand, cc_name, d_year) avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, cc_name ORDER BY d_year, d_moy) rn FROM item, catalog_sales, date_dim, call_center WHERE cs_item_sk = i_item_sk AND cs_sold_date_sk = d_date_sk AND cc_call_center_sk= cs_call_center_sk AND (d_year = 1999 OR (d_year = 1999-1 AND d_moy =12) OR (d_year = 1999+1 AND d_moy =1)) GROUP BY i_category, i_brand, cc_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.cc_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales psum, v1_lead.sum_sales nsum FROM v1, v1 v1_lag, v1 v1_lead WHERE v1.i_category = v1_lag.i_category AND v1.i_category = v1_lead.i_category AND v1.i_brand = v1_lag.i_brand AND v1.i_brand = v1_lead.i_brand AND v1. cc_name = v1_lag. cc_name AND v1. cc_name = v1_lead. cc_name AND v1.rn = v1_lag.rn + 1 AND v1.rn = v1_lead.rn - 1) SELECT * FROM v2 WHERE d_year = 1999 AND avg_monthly_sales > 0 AND CASE WHEN avg_monthly_sales > 0 THEN abs(sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales NULLS FIRST, 1, 2, 3, 4, 5, 6, 7, 8, 9;
+
+# TPC-DS Q63
+statement ok
+EXPLAIN SELECT * FROM (SELECT i_manager_id, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_manager_id) avg_monthly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_month_seq IN (1200, 1200+1, 1200+2, 1200+3, 1200+4, 1200+5, 1200+6, 1200+7, 1200+8, 1200+9, 1200+10, 1200+11) AND ((i_category IN ('Books', 'Children', 'Electronics') AND i_class IN ('personal', 'portable', 'reference', 'self-help') AND i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) or(i_category IN ('Women','Music','Men') AND i_class IN ('accessories','classical','fragrances','pants') AND i_brand IN ('amalgimporto #1','edu packscholar #1','exportiimporto #1', 'importoamalg #1'))) GROUP BY i_manager_id, d_moy) tmp1 WHERE CASE WHEN avg_monthly_sales > 0 THEN ABS (sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY i_manager_id, avg_monthly_sales, sum_sales LIMIT 100;
+
+# TPC-DS Q67
+statement ok
+EXPLAIN SELECT * FROM (SELECT i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, sumsales, rank() OVER (PARTITION BY i_category ORDER BY sumsales DESC) rk FROM (SELECT i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, sum(coalesce(ss_sales_price*ss_quantity,0)) sumsales FROM store_sales, date_dim, store, item WHERE ss_sold_date_sk=d_date_sk AND ss_item_sk=i_item_sk AND ss_store_sk = s_store_sk AND d_month_seq BETWEEN 1200 AND 1200+11 GROUP BY rollup(i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy,s_store_id))dw1) dw2 WHERE rk <= 100 ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_brand NULLS FIRST, i_product_name NULLS FIRST, d_year NULLS FIRST, d_qoy NULLS FIRST, d_moy NULLS FIRST, s_store_id NULLS FIRST, sumsales NULLS FIRST, rk NULLS FIRST LIMIT 100;
+
+# TPC-DS Q70
+statement ok
+EXPLAIN SELECT sum(ss_net_profit) AS total_sum, s_state, s_county, grouping(s_state)+grouping(s_county) AS lochierarchy, rank() OVER (PARTITION BY grouping(s_state)+grouping(s_county), CASE WHEN grouping(s_county) = 0 THEN s_state END ORDER BY sum(ss_net_profit) DESC) AS rank_within_parent FROM store_sales, date_dim d1, store WHERE d1.d_month_seq BETWEEN 1200 AND 1200+11 AND d1.d_date_sk = ss_sold_date_sk AND s_store_sk = ss_store_sk AND s_state IN (SELECT s_state FROM (SELECT s_state AS s_state, rank() OVER (PARTITION BY s_state ORDER BY sum(ss_net_profit) DESC) AS ranking FROM store_sales, store, date_dim WHERE d_month_seq BETWEEN 1200 AND 1200+11 AND d_date_sk = ss_sold_date_sk AND s_store_sk = ss_store_sk GROUP BY s_state) tmp1 WHERE ranking <= 5 ) GROUP BY rollup(s_state,s_county) ORDER BY lochierarchy DESC , CASE WHEN grouping(s_state)+grouping(s_county) = 0 THEN s_state END , rank_within_parent LIMIT 100;
+
+# TPC-DS Q86
+statement ok
+EXPLAIN SELECT sum(ws_net_paid) AS total_sum , i_category , i_class , grouping(i_category)+grouping(i_class) AS lochierarchy , rank() OVER ( PARTITION BY grouping(i_category)+grouping(i_class), CASE WHEN grouping(i_class) = 0 THEN i_category END ORDER BY sum(ws_net_paid) DESC) AS rank_within_parent FROM web_sales , date_dim d1 , item WHERE d1.d_month_seq BETWEEN 1200 AND 1200+11 AND d1.d_date_sk = ws_sold_date_sk AND i_item_sk = ws_item_sk GROUP BY rollup(i_category,i_class) ORDER BY lochierarchy DESC NULLS FIRST, CASE WHEN grouping(i_category)+grouping(i_class) = 0 THEN i_category END NULLS FIRST, rank_within_parent NULLS FIRST LIMIT 100;
+
+# TPC-DS Q89
+statement ok
+EXPLAIN SELECT * from (SELECT i_category, i_class, i_brand, s_store_name, s_company_name, d_moy, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name) avg_monthly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_year = 1999 AND ((i_category IN ('Books','Electronics','Sports') AND i_class IN ('computers','stereo','football') ) OR (i_category IN ('Men','Jewelry','Women') AND i_class IN ('shirts','birdal','dresses'))) GROUP BY i_category, i_class, i_brand, s_store_name, s_company_name, d_moy) tmp1 WHERE CASE WHEN (avg_monthly_sales <> 0) THEN (abs(sum_sales - avg_monthly_sales) / avg_monthly_sales) ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, s_store_name, 1, 2, 3, 5, 6, 7, 8 LIMIT 100;
+
+# TPC-DS Q98
+statement ok
+EXPLAIN SELECT i_item_id , i_item_desc, i_category, i_class, i_current_price , sum(ss_ext_sales_price) AS itemrevenue, sum(ss_ext_sales_price)*100.0000/sum(sum(ss_ext_sales_price)) OVER (PARTITION BY i_class) AS revenueratio FROM store_sales , item, date_dim WHERE ss_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND ss_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id , i_item_desc, i_category , i_class , i_current_price ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_item_id NULLS FIRST, i_item_desc NULLS FIRST, revenueratio NULLS FIRST;
+
+# With the window kept in the plan (window_self_join disabled), DuckDB's plan of every query has a window
+# operator.
+statement ok
+SET disabled_optimizers = getvariable('window_optimizers');
+
+# TPC-DS Q12
+query II
+EXPLAIN SELECT i_item_id, i_item_desc, i_category, i_class, i_current_price, sum(ws_ext_sales_price) AS itemrevenue, sum(ws_ext_sales_price)*100.0000/sum(sum(ws_ext_sales_price)) OVER (PARTITION BY i_class) AS revenueratio FROM web_sales, item, date_dim WHERE ws_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND ws_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id, i_item_desc, i_category, i_class, i_current_price ORDER BY i_category, i_class, i_item_id, i_item_desc, revenueratio LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q20
+query II
+EXPLAIN SELECT i_item_id , i_item_desc, i_category, i_class, i_current_price , sum(cs_ext_sales_price) AS itemrevenue, sum(cs_ext_sales_price)*100.0000/sum(sum(cs_ext_sales_price)) OVER (PARTITION BY i_class) AS revenueratio FROM catalog_sales , item, date_dim WHERE cs_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND cs_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id , i_item_desc, i_category , i_class , i_current_price ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_item_id NULLS FIRST, i_item_desc NULLS FIRST, revenueratio NULLS FIRST LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q36
+query II
+EXPLAIN WITH results AS (SELECT sum(ss_net_profit) AS ss_net_profit, sum(ss_ext_sales_price) AS ss_ext_sales_price, (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin , i_category , i_class , 0 AS g_category, 0 AS g_class FROM store_sales , date_dim d1 , item , store WHERE d1.d_year = 2001 AND d1.d_date_sk = ss_sold_date_sk AND i_item_sk = ss_item_sk AND s_store_sk = ss_store_sk AND s_state ='TN' GROUP BY i_category, i_class) , results_rollup AS (SELECT gross_margin, i_category, i_class, 0 AS t_category, 0 AS t_class, 0 AS lochierarchy FROM results UNION SELECT (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin, i_category, NULL AS i_class, 0 AS t_category, 1 AS t_class, 1 AS lochierarchy FROM results GROUP BY i_category UNION SELECT (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin, NULL AS i_category, NULL AS i_class, 1 AS t_category, 1 AS t_class, 2 AS lochierarchy FROM results) SELECT gross_margin, i_category, i_class, lochierarchy, rank() OVER ( PARTITION BY lochierarchy, CASE WHEN t_class = 0 THEN i_category END ORDER BY gross_margin ASC) AS rank_within_parent FROM results_rollup ORDER BY lochierarchy DESC NULLS FIRST, CASE WHEN lochierarchy = 0 THEN i_category END NULLS FIRST, rank_within_parent NULLS FIRST LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q47
+query II
+EXPLAIN WITH v1 AS (SELECT i_category, i_brand, s_store_name, s_company_name, d_year, d_moy, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name, d_year) avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name ORDER BY d_year, d_moy) rn FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND (d_year = 1999 OR (d_year = 1999-1 AND d_moy =12) OR (d_year = 1999+1 AND d_moy =1)) GROUP BY i_category, i_brand, s_store_name, s_company_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.s_store_name, v1.s_company_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales psum, v1_lead.sum_sales nsum FROM v1, v1 v1_lag, v1 v1_lead WHERE v1.i_category = v1_lag.i_category AND v1.i_category = v1_lead.i_category AND v1.i_brand = v1_lag.i_brand AND v1.i_brand = v1_lead.i_brand AND v1.s_store_name = v1_lag.s_store_name AND v1.s_store_name = v1_lead.s_store_name AND v1.s_company_name = v1_lag.s_company_name AND v1.s_company_name = v1_lead.s_company_name AND v1.rn = v1_lag.rn + 1 AND v1.rn = v1_lead.rn - 1) SELECT * FROM v2 WHERE d_year = 1999 AND avg_monthly_sales > 0 AND CASE WHEN avg_monthly_sales > 0 THEN abs(sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q51
+query II
+EXPLAIN WITH web_v1 AS (SELECT ws_item_sk item_sk, d_date, sum(sum(ws_sales_price)) OVER (PARTITION BY ws_item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) cume_sales FROM web_sales, date_dim WHERE ws_sold_date_sk=d_date_sk AND d_month_seq BETWEEN 1200 AND 1200+11 AND ws_item_sk IS NOT NULL GROUP BY ws_item_sk, d_date), store_v1 AS (SELECT ss_item_sk item_sk, d_date, sum(sum(ss_sales_price)) OVER (PARTITION BY ss_item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) cume_sales FROM store_sales, date_dim WHERE ss_sold_date_sk=d_date_sk AND d_month_seq BETWEEN 1200 AND 1200+11 AND ss_item_sk IS NOT NULL GROUP BY ss_item_sk, d_date) SELECT * FROM (SELECT item_sk, d_date, web_sales, store_sales, max(web_sales) OVER (PARTITION BY item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) web_cumulative, max(store_sales) OVER (PARTITION BY item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) store_cumulative FROM (SELECT CASE WHEN web.item_sk IS NOT NULL THEN web.item_sk ELSE store.item_sk END item_sk, CASE WHEN web.d_date IS NOT NULL THEN web.d_date ELSE store.d_date END d_date, web.cume_sales web_sales, store.cume_sales store_sales FROM web_v1 web FULL OUTER JOIN store_v1 store ON (web.item_sk = store.item_sk AND web.d_date = store.d_date))x)y WHERE web_cumulative > store_cumulative ORDER BY item_sk NULLS FIRST, d_date NULLS FIRST LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q53
+query II
+EXPLAIN SELECT * FROM (SELECT i_manufact_id, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_manufact_id) avg_quarterly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_month_seq IN (1200, 1200+1, 1200+2, 1200+3, 1200+4, 1200+5, 1200+6, 1200+7, 1200+8, 1200+9, 1200+10, 1200+11) AND ((i_category IN ('Books', 'Children', 'Electronics') AND i_class IN ('personal', 'portable', 'reference', 'self-help') AND i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) or(i_category IN ('Women','Music','Men') AND i_class IN ('accessories','classical','fragrances','pants') AND i_brand IN ('amalgimporto #1','edu packscholar #1','exportiimporto #1', 'importoamalg #1'))) GROUP BY i_manufact_id, d_qoy) tmp1 WHERE CASE WHEN avg_quarterly_sales > 0 THEN ABS (sum_sales - avg_quarterly_sales)/ avg_quarterly_sales ELSE NULL END > 0.1 ORDER BY avg_quarterly_sales, sum_sales, i_manufact_id LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q57
+query II
+EXPLAIN WITH v1 AS (SELECT i_category, i_brand, cc_name, d_year, d_moy, sum(cs_sales_price) sum_sales, avg(sum(cs_sales_price)) OVER (PARTITION BY i_category, i_brand, cc_name, d_year) avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, cc_name ORDER BY d_year, d_moy) rn FROM item, catalog_sales, date_dim, call_center WHERE cs_item_sk = i_item_sk AND cs_sold_date_sk = d_date_sk AND cc_call_center_sk= cs_call_center_sk AND (d_year = 1999 OR (d_year = 1999-1 AND d_moy =12) OR (d_year = 1999+1 AND d_moy =1)) GROUP BY i_category, i_brand, cc_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.cc_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales psum, v1_lead.sum_sales nsum FROM v1, v1 v1_lag, v1 v1_lead WHERE v1.i_category = v1_lag.i_category AND v1.i_category = v1_lead.i_category AND v1.i_brand = v1_lag.i_brand AND v1.i_brand = v1_lead.i_brand AND v1. cc_name = v1_lag. cc_name AND v1. cc_name = v1_lead. cc_name AND v1.rn = v1_lag.rn + 1 AND v1.rn = v1_lead.rn - 1) SELECT * FROM v2 WHERE d_year = 1999 AND avg_monthly_sales > 0 AND CASE WHEN avg_monthly_sales > 0 THEN abs(sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales NULLS FIRST, 1, 2, 3, 4, 5, 6, 7, 8, 9;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q63
+query II
+EXPLAIN SELECT * FROM (SELECT i_manager_id, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_manager_id) avg_monthly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_month_seq IN (1200, 1200+1, 1200+2, 1200+3, 1200+4, 1200+5, 1200+6, 1200+7, 1200+8, 1200+9, 1200+10, 1200+11) AND ((i_category IN ('Books', 'Children', 'Electronics') AND i_class IN ('personal', 'portable', 'reference', 'self-help') AND i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) or(i_category IN ('Women','Music','Men') AND i_class IN ('accessories','classical','fragrances','pants') AND i_brand IN ('amalgimporto #1','edu packscholar #1','exportiimporto #1', 'importoamalg #1'))) GROUP BY i_manager_id, d_moy) tmp1 WHERE CASE WHEN avg_monthly_sales > 0 THEN ABS (sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY i_manager_id, avg_monthly_sales, sum_sales LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q67
+query II
+EXPLAIN SELECT * FROM (SELECT i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, sumsales, rank() OVER (PARTITION BY i_category ORDER BY sumsales DESC) rk FROM (SELECT i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, sum(coalesce(ss_sales_price*ss_quantity,0)) sumsales FROM store_sales, date_dim, store, item WHERE ss_sold_date_sk=d_date_sk AND ss_item_sk=i_item_sk AND ss_store_sk = s_store_sk AND d_month_seq BETWEEN 1200 AND 1200+11 GROUP BY rollup(i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy,s_store_id))dw1) dw2 WHERE rk <= 100 ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_brand NULLS FIRST, i_product_name NULLS FIRST, d_year NULLS FIRST, d_qoy NULLS FIRST, d_moy NULLS FIRST, s_store_id NULLS FIRST, sumsales NULLS FIRST, rk NULLS FIRST LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q70
+query II
+EXPLAIN SELECT sum(ss_net_profit) AS total_sum, s_state, s_county, grouping(s_state)+grouping(s_county) AS lochierarchy, rank() OVER (PARTITION BY grouping(s_state)+grouping(s_county), CASE WHEN grouping(s_county) = 0 THEN s_state END ORDER BY sum(ss_net_profit) DESC) AS rank_within_parent FROM store_sales, date_dim d1, store WHERE d1.d_month_seq BETWEEN 1200 AND 1200+11 AND d1.d_date_sk = ss_sold_date_sk AND s_store_sk = ss_store_sk AND s_state IN (SELECT s_state FROM (SELECT s_state AS s_state, rank() OVER (PARTITION BY s_state ORDER BY sum(ss_net_profit) DESC) AS ranking FROM store_sales, store, date_dim WHERE d_month_seq BETWEEN 1200 AND 1200+11 AND d_date_sk = ss_sold_date_sk AND s_store_sk = ss_store_sk GROUP BY s_state) tmp1 WHERE ranking <= 5 ) GROUP BY rollup(s_state,s_county) ORDER BY lochierarchy DESC , CASE WHEN grouping(s_state)+grouping(s_county) = 0 THEN s_state END , rank_within_parent LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q86
+query II
+EXPLAIN SELECT sum(ws_net_paid) AS total_sum , i_category , i_class , grouping(i_category)+grouping(i_class) AS lochierarchy , rank() OVER ( PARTITION BY grouping(i_category)+grouping(i_class), CASE WHEN grouping(i_class) = 0 THEN i_category END ORDER BY sum(ws_net_paid) DESC) AS rank_within_parent FROM web_sales , date_dim d1 , item WHERE d1.d_month_seq BETWEEN 1200 AND 1200+11 AND d1.d_date_sk = ws_sold_date_sk AND i_item_sk = ws_item_sk GROUP BY rollup(i_category,i_class) ORDER BY lochierarchy DESC NULLS FIRST, CASE WHEN grouping(i_category)+grouping(i_class) = 0 THEN i_category END NULLS FIRST, rank_within_parent NULLS FIRST LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q89
+query II
+EXPLAIN SELECT * from (SELECT i_category, i_class, i_brand, s_store_name, s_company_name, d_moy, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name) avg_monthly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_year = 1999 AND ((i_category IN ('Books','Electronics','Sports') AND i_class IN ('computers','stereo','football') ) OR (i_category IN ('Men','Jewelry','Women') AND i_class IN ('shirts','birdal','dresses'))) GROUP BY i_category, i_class, i_brand, s_store_name, s_company_name, d_moy) tmp1 WHERE CASE WHEN (avg_monthly_sales <> 0) THEN (abs(sum_sales - avg_monthly_sales) / avg_monthly_sales) ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, s_store_name, 1, 2, 3, 5, 6, 7, 8 LIMIT 100;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# TPC-DS Q98
+query II
+EXPLAIN SELECT i_item_id , i_item_desc, i_category, i_class, i_current_price , sum(ss_ext_sales_price) AS itemrevenue, sum(ss_ext_sales_price)*100.0000/sum(sum(ss_ext_sales_price)) OVER (PARTITION BY i_class) AS revenueratio FROM store_sales , item, date_dim WHERE ss_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND ss_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id , i_item_desc, i_category , i_class , i_current_price ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_item_id NULLS FIRST, i_item_desc NULLS FIRST, revenueratio NULLS FIRST;
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+# Once as DuckDB plans the query, and once with the window kept in the plan. The CPU answer does not depend on
+# that, so one label serves both.
+# A column with a C++ tolerance that the query also filters or sorts on is rounded in the output only, with
+# * REPLACE, so the predicates keep the full value.
+foreach optimizers original_optimizers window_optimizers
+
+statement ok
+SET disabled_optimizers = getvariable('{optimizers}');
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# TPC-DS Q12. C++ tolerance 1e-9: revenueratio (up to 100), rounded to 8 decimals
+query IIIIIII rowsort tpcds_q12
+SELECT i_item_id, i_item_desc, i_category, i_class, i_current_price, sum(ws_ext_sales_price) AS itemrevenue, round(sum(ws_ext_sales_price)*100.0000/sum(sum(ws_ext_sales_price)) OVER (PARTITION BY i_class), 8) AS revenueratio FROM web_sales, item, date_dim WHERE ws_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND ws_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id, i_item_desc, i_category, i_class, i_current_price ORDER BY i_category, i_class, i_item_id, i_item_desc, revenueratio LIMIT 100;
+----
+
+# TPC-DS Q20. C++ tolerance 1e-9: revenueratio (up to 100), rounded to 8 decimals
+query IIIIIII rowsort tpcds_q20
+SELECT i_item_id , i_item_desc, i_category, i_class, i_current_price , sum(cs_ext_sales_price) AS itemrevenue, round(sum(cs_ext_sales_price)*100.0000/sum(sum(cs_ext_sales_price)) OVER (PARTITION BY i_class), 8) AS revenueratio FROM catalog_sales , item, date_dim WHERE cs_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND cs_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id , i_item_desc, i_category , i_class , i_current_price ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_item_id NULLS FIRST, i_item_desc NULLS FIRST, revenueratio NULLS FIRST LIMIT 100;
+----
+
+# TPC-DS Q36. C++ tolerance 1e-9: gross_margin (below 1), rounded to 9 decimals in the final SELECT
+query IIIII rowsort tpcds_q36
+WITH results AS (SELECT sum(ss_net_profit) AS ss_net_profit, sum(ss_ext_sales_price) AS ss_ext_sales_price, (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin , i_category , i_class , 0 AS g_category, 0 AS g_class FROM store_sales , date_dim d1 , item , store WHERE d1.d_year = 2001 AND d1.d_date_sk = ss_sold_date_sk AND i_item_sk = ss_item_sk AND s_store_sk = ss_store_sk AND s_state ='TN' GROUP BY i_category, i_class) , results_rollup AS (SELECT gross_margin, i_category, i_class, 0 AS t_category, 0 AS t_class, 0 AS lochierarchy FROM results UNION SELECT (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin, i_category, NULL AS i_class, 0 AS t_category, 1 AS t_class, 1 AS lochierarchy FROM results GROUP BY i_category UNION SELECT (sum(ss_net_profit)*1.0000)/sum(ss_ext_sales_price) AS gross_margin, NULL AS i_category, NULL AS i_class, 1 AS t_category, 1 AS t_class, 2 AS lochierarchy FROM results) SELECT round(gross_margin, 9), i_category, i_class, lochierarchy, rank() OVER ( PARTITION BY lochierarchy, CASE WHEN t_class = 0 THEN i_category END ORDER BY gross_margin ASC) AS rank_within_parent FROM results_rollup ORDER BY lochierarchy DESC NULLS FIRST, CASE WHEN lochierarchy = 0 THEN i_category END NULLS FIRST, rank_within_parent NULLS FIRST LIMIT 100;
+----
+
+# TPC-DS Q47 without its LIMIT 100. C++ tolerance 1e-9: avg_monthly_sales (hundreds), 8 decimals with * REPLACE
+query IIIIIIIIII rowsort tpcds_q47
+WITH v1 AS (SELECT i_category, i_brand, s_store_name, s_company_name, d_year, d_moy, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name, d_year) avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name ORDER BY d_year, d_moy) rn FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND (d_year = 1999 OR (d_year = 1999-1 AND d_moy =12) OR (d_year = 1999+1 AND d_moy =1)) GROUP BY i_category, i_brand, s_store_name, s_company_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.s_store_name, v1.s_company_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales psum, v1_lead.sum_sales nsum FROM v1, v1 v1_lag, v1 v1_lead WHERE v1.i_category = v1_lag.i_category AND v1.i_category = v1_lead.i_category AND v1.i_brand = v1_lag.i_brand AND v1.i_brand = v1_lead.i_brand AND v1.s_store_name = v1_lag.s_store_name AND v1.s_store_name = v1_lead.s_store_name AND v1.s_company_name = v1_lag.s_company_name AND v1.s_company_name = v1_lead.s_company_name AND v1.rn = v1_lag.rn + 1 AND v1.rn = v1_lead.rn - 1) SELECT * REPLACE (round(avg_monthly_sales, 8) AS avg_monthly_sales) FROM v2 WHERE d_year = 1999 AND avg_monthly_sales > 0 AND CASE WHEN avg_monthly_sales > 0 THEN abs(sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10;
+----
+
+# TPC-DS Q51. No DOUBLE column.
+query IIIIII rowsort tpcds_q51
+WITH web_v1 AS (SELECT ws_item_sk item_sk, d_date, sum(sum(ws_sales_price)) OVER (PARTITION BY ws_item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) cume_sales FROM web_sales, date_dim WHERE ws_sold_date_sk=d_date_sk AND d_month_seq BETWEEN 1200 AND 1200+11 AND ws_item_sk IS NOT NULL GROUP BY ws_item_sk, d_date), store_v1 AS (SELECT ss_item_sk item_sk, d_date, sum(sum(ss_sales_price)) OVER (PARTITION BY ss_item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) cume_sales FROM store_sales, date_dim WHERE ss_sold_date_sk=d_date_sk AND d_month_seq BETWEEN 1200 AND 1200+11 AND ss_item_sk IS NOT NULL GROUP BY ss_item_sk, d_date) SELECT * FROM (SELECT item_sk, d_date, web_sales, store_sales, max(web_sales) OVER (PARTITION BY item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) web_cumulative, max(store_sales) OVER (PARTITION BY item_sk ORDER BY d_date ROWS BETWEEN unbounded preceding AND CURRENT ROW) store_cumulative FROM (SELECT CASE WHEN web.item_sk IS NOT NULL THEN web.item_sk ELSE store.item_sk END item_sk, CASE WHEN web.d_date IS NOT NULL THEN web.d_date ELSE store.d_date END d_date, web.cume_sales web_sales, store.cume_sales store_sales FROM web_v1 web FULL OUTER JOIN store_v1 store ON (web.item_sk = store.item_sk AND web.d_date = store.d_date))x)y WHERE web_cumulative > store_cumulative ORDER BY item_sk NULLS FIRST, d_date NULLS FIRST LIMIT 100;
+----
+
+# TPC-DS Q53. C++ tolerance 1e-9: avg_quarterly_sales (hundreds), 8 decimals with * REPLACE
+query III rowsort tpcds_q53
+SELECT * REPLACE (round(avg_quarterly_sales, 8) AS avg_quarterly_sales) FROM (SELECT i_manufact_id, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_manufact_id) avg_quarterly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_month_seq IN (1200, 1200+1, 1200+2, 1200+3, 1200+4, 1200+5, 1200+6, 1200+7, 1200+8, 1200+9, 1200+10, 1200+11) AND ((i_category IN ('Books', 'Children', 'Electronics') AND i_class IN ('personal', 'portable', 'reference', 'self-help') AND i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) or(i_category IN ('Women','Music','Men') AND i_class IN ('accessories','classical','fragrances','pants') AND i_brand IN ('amalgimporto #1','edu packscholar #1','exportiimporto #1', 'importoamalg #1'))) GROUP BY i_manufact_id, d_qoy) tmp1 WHERE CASE WHEN avg_quarterly_sales > 0 THEN ABS (sum_sales - avg_quarterly_sales)/ avg_quarterly_sales ELSE NULL END > 0.1 ORDER BY avg_quarterly_sales, sum_sales, i_manufact_id LIMIT 100;
+----
+
+# TPC-DS Q57 without its LIMIT 100. C++ tolerance 1e-9: avg_monthly_sales (hundreds), 8 decimals with * REPLACE
+query IIIIIIIII rowsort tpcds_q57
+WITH v1 AS (SELECT i_category, i_brand, cc_name, d_year, d_moy, sum(cs_sales_price) sum_sales, avg(sum(cs_sales_price)) OVER (PARTITION BY i_category, i_brand, cc_name, d_year) avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, cc_name ORDER BY d_year, d_moy) rn FROM item, catalog_sales, date_dim, call_center WHERE cs_item_sk = i_item_sk AND cs_sold_date_sk = d_date_sk AND cc_call_center_sk= cs_call_center_sk AND (d_year = 1999 OR (d_year = 1999-1 AND d_moy =12) OR (d_year = 1999+1 AND d_moy =1)) GROUP BY i_category, i_brand, cc_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.cc_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales psum, v1_lead.sum_sales nsum FROM v1, v1 v1_lag, v1 v1_lead WHERE v1.i_category = v1_lag.i_category AND v1.i_category = v1_lead.i_category AND v1.i_brand = v1_lag.i_brand AND v1.i_brand = v1_lead.i_brand AND v1. cc_name = v1_lag. cc_name AND v1. cc_name = v1_lead. cc_name AND v1.rn = v1_lag.rn + 1 AND v1.rn = v1_lead.rn - 1) SELECT * REPLACE (round(avg_monthly_sales, 8) AS avg_monthly_sales) FROM v2 WHERE d_year = 1999 AND avg_monthly_sales > 0 AND CASE WHEN avg_monthly_sales > 0 THEN abs(sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales NULLS FIRST, 1, 2, 3, 4, 5, 6, 7, 8, 9;
+----
+
+# TPC-DS Q63. C++ tolerance 1e-9: avg_monthly_sales (hundreds), 8 decimals with * REPLACE
+query III rowsort tpcds_q63
+SELECT * REPLACE (round(avg_monthly_sales, 8) AS avg_monthly_sales) FROM (SELECT i_manager_id, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_manager_id) avg_monthly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_month_seq IN (1200, 1200+1, 1200+2, 1200+3, 1200+4, 1200+5, 1200+6, 1200+7, 1200+8, 1200+9, 1200+10, 1200+11) AND ((i_category IN ('Books', 'Children', 'Electronics') AND i_class IN ('personal', 'portable', 'reference', 'self-help') AND i_brand IN ('scholaramalgamalg #14', 'scholaramalgamalg #7', 'exportiunivamalg #9', 'scholaramalgamalg #9')) or(i_category IN ('Women','Music','Men') AND i_class IN ('accessories','classical','fragrances','pants') AND i_brand IN ('amalgimporto #1','edu packscholar #1','exportiimporto #1', 'importoamalg #1'))) GROUP BY i_manager_id, d_moy) tmp1 WHERE CASE WHEN avg_monthly_sales > 0 THEN ABS (sum_sales - avg_monthly_sales) / avg_monthly_sales ELSE NULL END > 0.1 ORDER BY i_manager_id, avg_monthly_sales, sum_sales LIMIT 100;
+----
+
+# TPC-DS Q67. No DOUBLE column.
+query IIIIIIIIII rowsort tpcds_q67
+SELECT * FROM (SELECT i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, sumsales, rank() OVER (PARTITION BY i_category ORDER BY sumsales DESC) rk FROM (SELECT i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, sum(coalesce(ss_sales_price*ss_quantity,0)) sumsales FROM store_sales, date_dim, store, item WHERE ss_sold_date_sk=d_date_sk AND ss_item_sk=i_item_sk AND ss_store_sk = s_store_sk AND d_month_seq BETWEEN 1200 AND 1200+11 GROUP BY rollup(i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy,s_store_id))dw1) dw2 WHERE rk <= 100 ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_brand NULLS FIRST, i_product_name NULLS FIRST, d_year NULLS FIRST, d_qoy NULLS FIRST, d_moy NULLS FIRST, s_store_id NULLS FIRST, sumsales NULLS FIRST, rk NULLS FIRST LIMIT 100;
+----
+
+# TPC-DS Q70. No DOUBLE column.
+query IIIII rowsort tpcds_q70
+SELECT sum(ss_net_profit) AS total_sum, s_state, s_county, grouping(s_state)+grouping(s_county) AS lochierarchy, rank() OVER (PARTITION BY grouping(s_state)+grouping(s_county), CASE WHEN grouping(s_county) = 0 THEN s_state END ORDER BY sum(ss_net_profit) DESC) AS rank_within_parent FROM store_sales, date_dim d1, store WHERE d1.d_month_seq BETWEEN 1200 AND 1200+11 AND d1.d_date_sk = ss_sold_date_sk AND s_store_sk = ss_store_sk AND s_state IN (SELECT s_state FROM (SELECT s_state AS s_state, rank() OVER (PARTITION BY s_state ORDER BY sum(ss_net_profit) DESC) AS ranking FROM store_sales, store, date_dim WHERE d_month_seq BETWEEN 1200 AND 1200+11 AND d_date_sk = ss_sold_date_sk AND s_store_sk = ss_store_sk GROUP BY s_state) tmp1 WHERE ranking <= 5 ) GROUP BY rollup(s_state,s_county) ORDER BY lochierarchy DESC , CASE WHEN grouping(s_state)+grouping(s_county) = 0 THEN s_state END , rank_within_parent LIMIT 100;
+----
+
+# TPC-DS Q86. No DOUBLE column.
+query IIIII rowsort tpcds_q86
+SELECT sum(ws_net_paid) AS total_sum , i_category , i_class , grouping(i_category)+grouping(i_class) AS lochierarchy , rank() OVER ( PARTITION BY grouping(i_category)+grouping(i_class), CASE WHEN grouping(i_class) = 0 THEN i_category END ORDER BY sum(ws_net_paid) DESC) AS rank_within_parent FROM web_sales , date_dim d1 , item WHERE d1.d_month_seq BETWEEN 1200 AND 1200+11 AND d1.d_date_sk = ws_sold_date_sk AND i_item_sk = ws_item_sk GROUP BY rollup(i_category,i_class) ORDER BY lochierarchy DESC NULLS FIRST, CASE WHEN grouping(i_category)+grouping(i_class) = 0 THEN i_category END NULLS FIRST, rank_within_parent NULLS FIRST LIMIT 100;
+----
+
+# TPC-DS Q89. C++ tolerance 1e-9: avg_monthly_sales (hundreds), 8 decimals with * REPLACE
+query IIIIIIII rowsort tpcds_q89
+SELECT * REPLACE (round(avg_monthly_sales, 8) AS avg_monthly_sales) from (SELECT i_category, i_class, i_brand, s_store_name, s_company_name, d_moy, sum(ss_sales_price) sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name) avg_monthly_sales FROM item, store_sales, date_dim, store WHERE ss_item_sk = i_item_sk AND ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND d_year = 1999 AND ((i_category IN ('Books','Electronics','Sports') AND i_class IN ('computers','stereo','football') ) OR (i_category IN ('Men','Jewelry','Women') AND i_class IN ('shirts','birdal','dresses'))) GROUP BY i_category, i_class, i_brand, s_store_name, s_company_name, d_moy) tmp1 WHERE CASE WHEN (avg_monthly_sales <> 0) THEN (abs(sum_sales - avg_monthly_sales) / avg_monthly_sales) ELSE NULL END > 0.1 ORDER BY sum_sales - avg_monthly_sales, s_store_name, 1, 2, 3, 5, 6, 7, 8 LIMIT 100;
+----
+
+# TPC-DS Q98. C++ tolerance 1e-9: revenueratio (up to 100), rounded to 8 decimals
+query IIIIIII rowsort tpcds_q98
+SELECT i_item_id , i_item_desc, i_category, i_class, i_current_price , sum(ss_ext_sales_price) AS itemrevenue, round(sum(ss_ext_sales_price)*100.0000/sum(sum(ss_ext_sales_price)) OVER (PARTITION BY i_class), 8) AS revenueratio FROM store_sales , item, date_dim WHERE ss_item_sk = i_item_sk AND i_category IN ('Sports', 'Books', 'Home') AND ss_sold_date_sk = d_date_sk AND d_date BETWEEN cast('1999-02-22' AS date) AND cast('1999-03-24' AS date) GROUP BY i_item_id , i_item_desc, i_category , i_class , i_current_price ORDER BY i_category NULLS FIRST, i_class NULLS FIRST, i_item_id NULLS FIRST, i_item_desc NULLS FIRST, revenueratio NULLS FIRST;
+----
+
+endloop
+
+endloop
+
+# Back to the database of this file. Its name is a reserved word.
+statement ok
+USE "window";
+
+# The C++ case "SQL windows on two GPUs" ([multi_gpu]) needs a configuration with two GPUs. It stays in C++.
+
+# The settings of the fixture go back.
+statement ok
+SET disabled_optimizers = getvariable('original_optimizers');
+
+statement ok
+RESET hash_partition_bytes;
+
+# What this file must do to the execution counters, counted from its statements: 144
+# GPU executions with 144 rebinds, 9 plan-time fallbacks and 1 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+144	144	9	1	0	0	0	0	0	0	0

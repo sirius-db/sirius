@@ -1,0 +1,154 @@
+# name: test/sql/gpu/scalar_subquery.test
+# description: a scalar subquery whose FIRST receives empty batches gives the value, a real NULL, or NULL for no row, on the GPU as on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/scalar_subquery.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# ---- case: scalar subquery FIRST ignores empty partials without discarding real NULLs
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET threads = 1;
+
+statement ok
+COPY (SELECT i::INTEGER AS id, CASE WHEN i = 8191 THEN NULL ELSE 42 END::BIGINT AS x FROM range(8192) r(i) ORDER BY i) TO '{TEST_DIR}/scalar_subquery_input.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+
+# The file must have four row groups of 2048 rows.
+query I
+SELECT row_group_num_rows FROM parquet_metadata('{TEST_DIR}/scalar_subquery_input.parquet') WHERE path_in_schema = 'id' ORDER BY row_group_id
+----
+2048
+2048
+2048
+2048
+
+statement ok
+CREATE VIEW scalar_first_input AS SELECT * FROM read_parquet('{TEST_DIR}/scalar_subquery_input.parquet');
+
+# Keep row groups in separate scan batches and the filter above the scan, so rejected rows reach
+# FIRST as empty batches instead of being pruned at IO.
+statement ok
+SET scan_task_batch_size = 1;
+
+statement ok
+SET concat_batch_bytes = 1;
+
+# disabled_optimizers_guard(filter_pushdown,statistics_propagation): as the guard does, the two are
+# added to the current value (the optimizers that Sirius disables at load stay disabled) and the old
+# value comes back at the end of the case. SET VARIABLE is planned as a query; the GPU is off here.
+statement ok
+SET VARIABLE disabled_optimizers_before = current_setting('disabled_optimizers');
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',filter_pushdown,statistics_propagation';
+
+# The C++ loop over id 4095, 8191, 8192, written out in its order because the expected oracle row
+# changes with the id. For each id: the SQL oracle, asserted on the CPU with its literal row, then the
+# GPU comparison. One value (4095), one actual NULL row (8191), and no matching rows (8192) all give
+# exactly one scalar result row.
+
+# id = 4095: one value.
+statement ok
+SET gpu_execution = false;
+
+query I
+SELECT (SELECT x FROM scalar_first_input WHERE id = 4095) AS scalar_value
+----
+42
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort first_1
+SELECT (SELECT x FROM scalar_first_input WHERE id = 4095) AS scalar_value
+----
+
+endloop
+
+# id = 8191: one actual NULL row.
+statement ok
+SET gpu_execution = false;
+
+query I
+SELECT (SELECT x FROM scalar_first_input WHERE id = 8191) AS scalar_value
+----
+NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort first_2
+SELECT (SELECT x FROM scalar_first_input WHERE id = 8191) AS scalar_value
+----
+
+endloop
+
+# id = 8192: no matching rows.
+statement ok
+SET gpu_execution = false;
+
+query I
+SELECT (SELECT x FROM scalar_first_input WHERE id = 8192) AS scalar_value
+----
+NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort first_3
+SELECT (SELECT x FROM scalar_first_input WHERE id = 8192) AS scalar_value
+----
+
+endloop
+
+statement ok
+RESET concat_batch_bytes;
+
+statement ok
+RESET scan_task_batch_size;
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before');
+
+statement ok
+RESET threads;
+
+# What this file must do to the execution counters, counted from its statements: 3
+# GPU executions with 3 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+3	3	0	0	0	0	0	0	0	0	0

@@ -7,9 +7,12 @@
 
 The run has five steps:
 
-  shards     Two Catch2 shards per visible GPU, run in parallel. Each shard sees
-             one GPU and uses integration-shard.yaml. [multi_gpu],
-             [public_context], [whole_gpu], and hidden tests are excluded.
+  shards     Six Catch2 shards per visible GPU, two of them at a time on each
+             GPU. A shard is one block of the test list, and the blocks differ
+             a lot in run time, so a free slot takes the next shard instead of
+             waiting for the longest one. Each shard sees one GPU and uses
+             integration-shard.yaml. [multi_gpu], [public_context],
+             [whole_gpu], and hidden tests are excluded.
   context    The [public_context] lifecycle tests run alone because default
              contexts reserve most of each GPU's memory, and so do the
              [whole_gpu] tests, which take or measure a GPU's free memory.
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -69,6 +73,8 @@ TIMEOUT_MIN = {
 SUMMARY_PREFIXES = ("All tests passed", "test cases:", "No tests ran")
 REPORT_NAME = "unittest.trs"
 FAILED_TEST_PREFIX = ":test-result: FAIL "
+SHARDS_PER_GPU = 6
+SHARD_PROCESSES_PER_GPU = 2
 
 _print_lock = threading.Lock()
 
@@ -231,7 +237,9 @@ def main() -> int:
         help=f"comma list of {', '.join(STEPS)} (default: all)",
     )
     parser.add_argument(
-        "--shards", type=int, help="number of shards (default: 2 per visible GPU)"
+        "--shards",
+        type=int,
+        help=f"number of shards (default: {SHARDS_PER_GPU} per visible GPU)",
     )
     parser.add_argument(
         "--require-gpus",
@@ -288,14 +296,15 @@ def main() -> int:
         cmd += [*defaults, *args.catch2_args, STEP_SPECS[step]]
         match step:
             case "shards":
-                count = args.shards or 2 * len(gpus)
+                count = args.shards or SHARDS_PER_GPU * len(gpus)
                 jobs = [
                     Job(
                         label=f"shard-{i}",
                         cmd=cmd
-                        + ["--shard-count", str(count), "--shard-index", str(i)],
+                        # A filter can match fewer cases than there are shards.
+                        + ["--shard-count", str(count), "--shard-index", str(i)]
+                        + ["--allow-running-no-tests"],
                         env={
-                            "CUDA_VISIBLE_DEVICES": gpus[i % len(gpus)],
                             "SIRIUS_TEST_SINGLE_GPU": "1",
                             "SIRIUS_TEST_INTEGRATION_CONFIG": str(SHARD_CONFIG),
                         },
@@ -352,9 +361,25 @@ def main() -> int:
                 )
                 for job in jobs
             ]
-        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        run, workers = run_job, len(jobs)
+        if step == "shards":
+            # A shard takes the GPU of the slot that is free when it starts.
+            slots: queue.SimpleQueue[str] = queue.SimpleQueue()
+            for gpu in gpus * SHARD_PROCESSES_PER_GPU:
+                slots.put(gpu)
+            workers = min(len(jobs), len(gpus) * SHARD_PROCESSES_PER_GPU)
+
+            def run(job: Job) -> Result:
+                gpu = slots.get()
+                try:
+                    env = {**job.env, "CUDA_VISIBLE_DEVICES": gpu}
+                    return run_job(job._replace(env=env))
+                finally:
+                    slots.put(gpu)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             try:
-                step_results = list(pool.map(run_job, jobs))
+                step_results = list(pool.map(run, jobs))
             except KeyboardInterrupt:
                 # Ctrl-C does not reach the tests in timeout's process group, but timeout
                 # passes SIGTERM on to them.
@@ -362,6 +387,12 @@ def main() -> int:
                 print("Interrupted", file=sys.stderr)
                 return 130
         results += step_results
+        if step == "shards" and all(
+            r.summary.startswith("No tests ran") for r in step_results
+        ):
+            print("No shard ran a test: the filter matches no test case", flush=True)
+            results.append(Result("shards", 1, 0.0, "No tests ran"))
+            break
         if any(r.status != 0 for r in step_results):
             print(f"Stopping after the failed {step} step", flush=True)
             break
