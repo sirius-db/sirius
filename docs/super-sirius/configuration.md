@@ -1174,7 +1174,11 @@ Load that config through the normal config resolution path, usually by setting
 `SIRIUS_CONFIG_FILE=/path/to/sirius.yaml`. Any Sirius query run with
 `enable_quent: true` writes Quent ndjson files into `output_directory` as NDJSON.
 
-For TPC-H Parquet runs, the helper script runs queries and labels each
+The standard Python harness (`test/performance/performance_test.py`) does the
+same for the queries it runs directly: on GPU runs it labels each `(query,
+iteration)` pair with `sirius_set_query_label` (for example `tpch_q1_iter1`)
+after GPU setup and immediately before the timed query, so the CALL is not part
+of `runtime_s`. For TPC-H Parquet runs, the helper script labels each
 `(query, iteration)` pair before executing it:
 
 ```bash
