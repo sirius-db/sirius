@@ -13,6 +13,11 @@
 #include <string_view>
 
 namespace sirius {
+class Bindings;
+class Context;
+class PrepareOptions;
+class PreparedPlan;
+
 /// Predicate operator for Expression::compare(). Values may be copied between threads.
 /// @code{.cpp}
 /// auto predicate = id->compare(sirius::Comparison::greater, *ten);
@@ -358,6 +363,24 @@ class Plan {
       return std::unexpected(Error{ErrorCode::allocation_failure, {}});
     }
   }
+
+  /// Prepare this plan on a context; the same as Context::prepare() with this plan, and
+  /// with the same errors. Defined in `<sirius/context/context.hpp>`.
+  /// @code{.cpp}
+  /// auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  /// if (!prepared) return std::unexpected(prepared.error());
+  /// @endcode
+  [[nodiscard]] inline std::expected<PreparedPlan, Error> prepare(const Context& context,
+                                                                  Bindings bindings) const noexcept;
+  /// Prepare this plan on a context with explicit options; the same as Context::prepare_with()
+  /// with this plan, and with the same errors. Defined in `<sirius/context/context.hpp>`.
+  /// @code{.cpp}
+  /// auto options = sirius::PrepareOptions::defaults().with_source_check(
+  ///   sirius::SourceCheck::at_prepare);
+  /// auto prepared = plan->prepare_with(**context, sirius::Bindings::local(), options);
+  /// @endcode
+  [[nodiscard]] inline std::expected<PreparedPlan, Error> prepare_with(
+    const Context& context, Bindings bindings, PrepareOptions options) const noexcept;
 
  private:
   friend class Context;

@@ -146,4 +146,17 @@ class Context {
   ::sirius_context* handle_ = nullptr;
 };
 
+inline std::expected<PreparedPlan, Error> Plan::prepare(const Context& context,
+                                                        Bindings bindings) const noexcept
+{
+  return context.prepare(*this, bindings);
+}
+
+inline std::expected<PreparedPlan, Error> Plan::prepare_with(const Context& context,
+                                                             Bindings bindings,
+                                                             PrepareOptions options) const noexcept
+{
+  return context.prepare_with(*this, bindings, options);
+}
+
 }  // namespace sirius

@@ -171,7 +171,7 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
     REQUIRE(plan);
 
     auto first  = (*context)->prepare(*plan, sirius::Bindings::local());
-    auto second = (*context)->prepare(*plan, sirius::Bindings::local());
+    auto second = plan->prepare(**context, sirius::Bindings::local());
     REQUIRE(first);
     REQUIRE(second);
     const auto description        = plan->describe();
@@ -241,6 +241,10 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
   auto verified = (*context)->prepare_with(valid, local, options);
   INFO((verified ? "" : verified.error().message));
   REQUIRE(verified);
+  CHECK(valid.prepare_with(**context, local, options));
+  auto through_plan = missing.prepare_with(**context, local, options);
+  REQUIRE_FALSE(through_plan);
+  CHECK(through_plan.error().code == sirius::ErrorCode::source_mismatch);
   for (const auto* plan : {&required, &wrong_type, &missing}) {
     auto failure = (*context)->prepare_with(*plan, local, options);
     REQUIRE_FALSE(failure);
