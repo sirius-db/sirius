@@ -60,6 +60,7 @@ class crypto_reader {
   {
     return original_logical_annotations_;
   }
+  std::vector<uint8_t> const& original_required_fields() const { return original_required_fields_; }
 
  private:
   uint8_t byte()
@@ -105,6 +106,11 @@ class crypto_reader {
                                                     : 0;
       if (context == 4 && field == 10 && !original_logical_annotations_.empty())
         original_logical_annotations_.back() = 1;
+      // SchemaElement.repetition_type is an i32 enum. Compact encodes REQUIRED (0) as 0.
+      if (context == 4 && field == 3 && type == 5 && !original_required_fields_.empty()) {
+        original_required_fields_.back() = varint() == 0;
+        continue;
+      }
       auto const value_start = offset_;
       skip(type, child, depth + 1, true);
       if (context == 1 && field == 2) {
@@ -133,7 +139,10 @@ class crypto_reader {
         if (count == 15) count = varint();
         if (count > bytes_.size() - offset_) throw std::runtime_error("invalid compact list");
         for (uint64_t i = 0; i < count; ++i) {
-          if (context == 4) original_logical_annotations_.push_back(0);
+          if (context == 4) {
+            original_logical_annotations_.push_back(0);
+            original_required_fields_.push_back(0);
+          }
           skip(header & 15, context, depth + 1, false);
         }
         return;
@@ -158,6 +167,7 @@ class crypto_reader {
   parquet_encryption_evidence result_;
   std::vector<uint8_t> original_schema_;
   std::vector<uint8_t> original_logical_annotations_;
+  std::vector<uint8_t> original_required_fields_;
 };
 }  // namespace
 parquet_encryption_evidence inspect_parquet_encryption(std::span<uint8_t const> footer)
@@ -253,7 +263,8 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
                                                      probe.original_schema(),
                                                      std::move(arrow_schema),
                                                      probe.original_logical_annotations(),
-                                                     observed_identity);
+                                                     observed_identity,
+                                                     probe.original_required_fields());
     return result;
   };
   auto metadata = use_cache && source.io_ctx()
@@ -644,7 +655,9 @@ physical_profile_result check_declared_parquet_schema(
   cudf::io::parquet::FileMetaData const& metadata,
   std::span<std::string const> declared_names,
   std::span<duckdb::LogicalType const> declared_types,
-  std::span<uint8_t const> original_annotations)
+  std::span<uint8_t const> original_annotations,
+  std::span<uint8_t const> declared_nullable,
+  std::span<uint8_t const> original_required_fields)
 {
   physical_profile_result result;
   auto refuse = [&](std::string text) {
@@ -654,6 +667,8 @@ physical_profile_result check_declared_parquet_schema(
   };
   if (declared_names.size() != declared_types.size())
     throw std::logic_error("declared Parquet schema has mismatched names and types");
+  if (!declared_nullable.empty() && declared_nullable.size() != declared_names.size())
+    throw std::logic_error("declared Parquet schema has mismatched nullability");
   std::unordered_map<std::string, std::vector<std::size_t>> fields_by_name;
   for (auto const index : io::parquet_helpers::root_children(metadata))
     fields_by_name[metadata.schema[index].name].push_back(index);
@@ -689,6 +704,12 @@ physical_profile_result check_declared_parquet_schema(
     if (!stores_declared_type(metadata.schema[found->second.front()], declared_types[d]))
       return refuse("Parquet column '" + declared_names[d] +
                     "' is not stored as the Parquet format stores " + declared_types[d].ToString());
+    if (!declared_nullable.empty() && !declared_nullable[d] &&
+        (original_required_fields.size() != metadata.schema.size() ||
+         !original_required_fields[found->second.front()])) {
+      return refuse("Parquet column '" + declared_names[d] +
+                    "' is declared required by the plan but the footer does not mark it REQUIRED");
+    }
   }
   result.approved   = true;
   result.validation = check_bit(later_check::schema_per_file);

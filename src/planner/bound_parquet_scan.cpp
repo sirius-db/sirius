@@ -107,7 +107,7 @@ void validate(bound_parquet_scan const& scan, bound_scan_planning const& plannin
     if (!paths.insert(file.path).second) {
       throw invalid_input_exception(which + " repeats the path of an earlier file");
     }
-    if (file.path.front() != '/' || file.path.find("://") != std::string::npos) {
+    if (file.path.front() != '/') {
       throw not_implemented_exception("bound scan reads absolute local paths only");
     }
     auto ranges = file.ranges;
@@ -202,6 +202,7 @@ std::unique_ptr<op::scan::parquet_ingestible_table_info> table_info_of(
   for (auto const& column : scan.columns) {
     info->names.push_back(column.name);
     info->returned_types.push_back(column.type);
+    info->declared_nullable.push_back(column.nullable);
   }
   for (auto const& file : scan.files) {
     info->resolved_file_paths.push_back(file.path);

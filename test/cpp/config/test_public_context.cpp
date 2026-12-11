@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <string_view>
 
 namespace {
 
@@ -142,4 +143,105 @@ TEST_CASE("public context rolls back late initialization failures before retry",
     REQUIRE(retry.has_value());
   }
   check_default_allocators();
+}
+
+TEST_CASE("public prepare retains and exposes an immutable filter plan",
+          "[public_context][isolated_context][prepare]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  auto make_prepared = [&] {
+    sirius::Field fields[] = {{"id", sirius::DataType::int64, true}};
+    auto schema            = sirius::Schema::create(fields);
+    REQUIRE(schema);
+    auto scan = sirius::PlanNode::scan_parquet("/missing/sirius-data.parquet", *schema);
+    REQUIRE(scan);
+    auto column  = scan->column(0);
+    auto literal = sirius::Expression::literal_int64(10);
+    REQUIRE(column);
+    REQUIRE(literal);
+    auto predicate = column->compare(sirius::Comparison::greater, *literal);
+    REQUIRE(predicate);
+    auto filter = scan->filter(*predicate);
+    REQUIRE(filter);
+    auto plan = sirius::Plan::from_root(*filter);
+    REQUIRE(plan);
+
+    auto first  = (*context)->prepare(*plan, sirius::Bindings::local());
+    auto second = (*context)->prepare(*plan, sirius::Bindings::local());
+    REQUIRE(first);
+    REQUIRE(second);
+    const auto description        = plan->describe();
+    const auto first_description  = first->plan().describe();
+    const auto second_description = second->plan().describe();
+    REQUIRE(description);
+    REQUIRE(first_description);
+    REQUIRE(second_description);
+    CHECK(*first_description == *description);
+    CHECK(*second_description == *description);
+    return std::move(*first);
+  };
+
+  auto retained = [&] {
+    auto prepared = make_prepared();
+    context->reset();
+    auto workers = prepared.local_workers();
+    REQUIRE(workers.size() == 1);
+    CHECK(std::string_view(workers.front().set) == "local");
+    CHECK(workers.front().index == 0);
+    return prepared.plan();
+  }();
+  CHECK(retained.root().kind() == sirius::PlanNodeKind::filter);
+  CHECK(sirius::Context::create(*config));
+}
+
+TEST_CASE("public prepare optionally checks the Parquet footer",
+          "[public_context][isolated_context][prepare]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                 "integration/data/iceberg_eq_seq_number/data/data2.parquet";
+  REQUIRE(std::filesystem::is_regular_file(fixture));
+  auto make_plan = [](std::string_view path, sirius::DataType type, bool nullable) {
+    sirius::Field fields[] = {{"count", type, nullable}};
+    auto schema            = sirius::Schema::create(fields);
+    REQUIRE(schema);
+    auto scan = sirius::PlanNode::scan_parquet(path, *schema);
+    REQUIRE(scan);
+    auto plan = sirius::Plan::from_root(*scan);
+    REQUIRE(plan);
+    return *plan;
+  };
+  auto local = sirius::Bindings::local();
+  auto valid =
+    make_plan(std::filesystem::relative(fixture).native(), sirius::DataType::int64, true);
+  auto required   = make_plan(fixture.native(), sirius::DataType::int64, false);
+  auto wrong_type = make_plan(fixture.native(), sirius::DataType::boolean, true);
+  auto missing    = make_plan("/missing/sirius-data.parquet", sirius::DataType::int64, true);
+  auto remote     = make_plan("s3://example/private", sirius::DataType::int64, true);
+
+  for (auto check :
+       {sirius::SourceCheck::first_file_at_prepare, sirius::SourceCheck::all_files_at_prepare}) {
+    auto options  = sirius::PrepareOptions::defaults().with_source_check(check);
+    auto verified = (*context)->prepare_with(valid, local, options);
+    INFO((verified ? "" : verified.error().message));
+    REQUIRE(verified);
+    for (const auto* plan : {&required, &wrong_type, &missing}) {
+      auto failure = (*context)->prepare_with(*plan, local, options);
+      REQUIRE_FALSE(failure);
+      CHECK(failure.error().code == sirius::ErrorCode::source_mismatch);
+    }
+  }
+  auto unsupported = (*context)->prepare(remote, local);
+  REQUIRE_FALSE(unsupported);
+  CHECK(unsupported.error().code == sirius::ErrorCode::unsupported);
+  CHECK(unsupported.error().message.find("private") == std::string::npos);
+  CHECK((*context)->prepare(missing, local));
 }

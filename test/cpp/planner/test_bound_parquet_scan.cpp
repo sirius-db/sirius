@@ -678,6 +678,16 @@ TEST_CASE_METHOD(bound_scan_fixture,
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: opening a file enforces declared nullability",
+                 "[bound_scan][prepare][integration]")
+{
+  const auto path          = write("optional_no_nulls", "SELECT 17::BIGINT AS id");
+  auto desc                = ids(path);
+  desc.columns[0].nullable = false;
+  schema_refused(std::move(desc));
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: an undeclared decimal256 does not hide declared rows",
                  "[bound_scan][integration]")
 {

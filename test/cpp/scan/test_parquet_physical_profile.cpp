@@ -15,6 +15,8 @@
  */
 
 #include "../operator/operator_test_utils.hpp"
+#include "c_api/plan_internal.hpp"
+#include "c_api/prepare_internal.hpp"
 #include "cudf/parquet_metadata_compat.hpp"
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
@@ -185,6 +187,30 @@ void check_root_profile(pq::FileMetaData const& meta,
   CHECK(actual == std::multiset<pq::Type>(expected));
 }
 }  // namespace
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Parquet prepare checks the selected files and raw field repetition",
+                 "[prepare][scan][parquet][profile][integration]")
+{
+  auto folder = corpus() / "schema_variants" / "prepare-nullability";
+  std::array files{(folder / "b.parquet").string(), (folder / "a.parquet").string()};
+  auto& manager = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  const sirius_schema required({{"id", SIRIUS_TYPE_INT64, false}});
+  const sirius_schema nullable({{"id", SIRIUS_TYPE_INT64, true}});
+  using sirius::c_api::verify_parquet_files;
+  CHECK_NOTHROW(verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_AT_OPEN));
+  CHECK_NOTHROW(
+    verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_FIRST_FILE_AT_PREPARE));
+  CHECK_THROWS_WITH(
+    verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE),
+    Catch::Matchers::ContainsSubstring("footer does not mark it REQUIRED"));
+  CHECK_NOTHROW(
+    verify_parquet_files(files, nullable, manager, SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE));
+  std::swap(files[0], files[1]);
+  CHECK_THROWS_WITH(
+    verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_FIRST_FILE_AT_PREPARE),
+    Catch::Matchers::ContainsSubstring("footer does not mark it REQUIRED"));
+}
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "Parquet declared schema rejects INTEGER for a stored Null logical type",

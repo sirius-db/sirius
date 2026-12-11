@@ -175,8 +175,8 @@ class PlanNode {
   ~PlanNode() noexcept { sirius_plan_node_release(handle_); }
 
   /// Describe a local Parquet file or an S3 object with an explicit schema.
-  /// Construction copies the location and retains the schema. Opening the source and
-  /// checking its schema and engine support are deferred to future preparation. Relative
+  /// Construction copies the location and retains the schema. Preparation checks engine
+  /// support. The file schema is checked at open and optionally during preparation. Relative
   /// paths use the working directory at preparation time. Plan descriptions redact S3 locations.
   /// See [sirius_plan_scan_parquet in the C reference](../c/plan_8h.html) for the URI grammar
   /// and preparation restrictions. Invalid locations return ErrorCode::invalid_argument.
@@ -360,6 +360,8 @@ class Plan {
   }
 
  private:
+  friend class Context;
+  friend class PreparedPlan;
   explicit Plan(sirius_plan* owned) noexcept : handle_(owned) {}
   sirius_plan* handle_;
 };

@@ -10,6 +10,7 @@ The public C API provides a C ABI for embedding Sirius. Include the headers unde
 - `<sirius-c/object_store/config_builder.h>` builds immutable object-store configurations.
 - `<sirius-c/object_store/registry.h>` maps URI prefixes to object-store configurations.
 - `<sirius-c/context/context.h>` creates and owns an engine context.
+- `<sirius-c/plan/prepare.h>` binds and inspects plans.
 - `<sirius-c/schema.h>` constructs and inspects immutable typed schemas.
 - `<sirius-c/plan/plan.h>` constructs and inspects immutable physical plans.
 - `<sirius-c/error.h>` defines fixed-width status codes and owned diagnostics.
@@ -139,8 +140,9 @@ Construct plans without a context, a GPU, or any file or network access. The ini
 supports Boolean and Int64 fields, a Parquet scan of a local file or an S3 object with an
 explicit schema, typed column references and literals, comparisons, and filters. Each factory
 returns a complete immutable object or an error. Schema names and column types are checked
-during construction. Field names are case-sensitive; file schemas and engine support
-belong to future preparation.
+during construction. Field names are case-sensitive. Preparation checks engine
+support. The scan verifies each file's schema at open. An opt-in mode also
+verifies it during preparation.
 
 ```text
 ParquetScan(schema, location) → Filter(predicate) → Plan
@@ -176,7 +178,7 @@ Borrowed inspection handles may be retained independently.
 A scan source is a nonempty byte string without NUL, denoting a local path or an S3
 location. Its bytes are stored as given and identify a single literal file or object; glob
 characters are never expanded. Relative local paths are resolved using the working
-directory at future preparation time; the same relative description can therefore refer to
+directory at preparation time; the same relative description can therefore refer to
 different files in different directories.
 
 For example, `s3//b/k`, a name consisting of a space followed by `s3://b/k`, and `"s3://b/k"`
@@ -201,9 +203,34 @@ not print that location's bucket or key.
 
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported
-construction operations return SIRIUS_INVALID_ARGUMENT. Plans do not yet have a
-public preparation or execution operation. C++ builders and Rust wrappers can use
-these same C primitives in subsequent additions.
+construction operations return SIRIUS_INVALID_ARGUMENT.
+
+## Prepare a plan
+
+Create a local binding with sirius_bindings_local() and pass it with a context and
+plan to sirius_context_prepare(). The current preparation API supports a local
+Parquet scan and optional filters. The prepared plan owns references to the
+original plan and engine. Use sirius_prepared_plan_plan() to retain the plan and
+sirius_prepared_plan_local_workers() to inspect the logical worker placement
+(`local#0` for this plan vocabulary). Preparation binds resources without
+creating operators or admitting a query.
+
+For an early schema check, create options with sirius_prepare_options_create()
+and call sirius_context_prepare_with(). The first-file and all-files policies
+select files per scan, in bound-file order. A scan created by today's builder
+has one file, so the two policies check the same file. The check only reads
+footer metadata. A required plan field must be marked REQUIRED in the footer.
+An unreadable file or schema mismatch returns SIRIUS_SOURCE_MISMATCH. At execution,
+the scan checks each file at open again.
+
+In C++, call `context.prepare(plan, sirius::Bindings::local())` for the default
+policy. To verify the first file when preparing:
+
+```cpp
+auto options = sirius::PrepareOptions::defaults().with_source_check(
+  sirius::SourceCheck::first_file_at_prepare);
+auto prepared = context.prepare_with(plan, sirius::Bindings::local(), options);
+```
 
 ## Ownership and errors
 
@@ -214,6 +241,8 @@ Status values 1–3 report configuration errors.
   release each owning reference exactly once. Inspection returns borrowed handles unless
   documented otherwise; retain one before using it independently of its owner.
 - Destroy engine context handles with sirius_context_destroy().
+- Destroy preparation handles with sirius_bindings_destroy(),
+  sirius_prepare_options_destroy(), and sirius_prepared_plan_destroy().
 - Destroy error diagnostics with sirius_error_destroy(). Never use `free()` on Sirius handles.
 - Fallible operations return a status, clear their output slots, and optionally provide
   an owned diagnostic. Release previous results before reusing their output slots.

@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <sirius-c/context/config_builder.h>
 #include <sirius-c/context/context.h>
+#include <sirius-c/plan/prepare.h>
 #include <sirius-c/version.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,29 @@ int main(void)
   CHECK(context == NULL);
   sirius_error_destroy(error);
   sirius_context_destroy(NULL);
+  sirius_bindings* bindings       = NULL;
+  sirius_prepare_options* options = NULL;
+  sirius_prepared_plan* prepared  = NULL;
+  CHECK(sirius_bindings_local(&bindings, &error) == SIRIUS_SUCCESS);
+  CHECK(bindings != NULL && error == NULL);
+  CHECK(sirius_prepare_options_create(99, &options, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(options == NULL && error != NULL);
+  sirius_error_destroy(error);
+  CHECK(sirius_prepare_options_create(SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE, &options, &error) ==
+        SIRIUS_SUCCESS);
+  CHECK(options != NULL && error == NULL);
+  CHECK(sirius_context_prepare(NULL, NULL, bindings, &prepared, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(prepared == NULL && error != NULL);
+  sirius_error_destroy(error);
+  CHECK(sirius_context_prepare_with(NULL, NULL, bindings, options, &prepared, NULL) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(prepared == NULL);
+  size_t workers = 1;
+  CHECK(sirius_prepared_plan_local_workers(NULL, &workers) == NULL && workers == 0);
+  CHECK(sirius_prepared_plan_plan(NULL) == NULL);
+  sirius_prepared_plan_destroy(NULL);
+  sirius_prepare_options_destroy(options);
+  sirius_bindings_destroy(bindings);
   CHECK(sirius_abi_version() == SIRIUS_ABI_VERSION);
   CHECK(sirius_context_config_builder_create(&builder, &error) == SIRIUS_SUCCESS);
   CHECK(builder != NULL && error == NULL);

@@ -37,6 +37,7 @@ namespace sirius::planner {
 struct bound_parquet_column {
   std::string name;  ///< Top-level column name in the files.
   sirius::logical_type type;
+  bool nullable = true;  ///< Required columns must be REQUIRED in the footer.
 };
 
 struct bound_parquet_file {

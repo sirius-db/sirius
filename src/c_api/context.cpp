@@ -1,13 +1,10 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "c_api/config_internal.hpp"
+#include "c_api/context_internal.hpp"
 #include "c_api/error_internal.hpp"
 #include "sirius_context.hpp"
 
 #include <sirius-c/context/context.h>
-
-struct sirius_context {
-  duckdb::SiriusContext engine;
-};
 
 sirius_status sirius_context_create(const sirius_context_config* config,
                                     sirius_context** out,
@@ -22,8 +19,9 @@ sirius_status sirius_context_create(const sirius_context_config* config,
           SIRIUS_INVALID_ARGUMENT, "Configuration or output pointer is NULL", error);
       }
       // Allocate all handle storage before committing engine initialization.
-      auto context = std::make_unique<sirius_context>();
-      context->engine.initialize(config->config);
+      auto context    = std::make_unique<sirius_context>();
+      context->engine = std::make_shared<duckdb::SiriusContext>();
+      context->engine->initialize(config->config);
       *out = context.release();
       return sirius_status{SIRIUS_SUCCESS};
     },

@@ -77,8 +77,9 @@ enum {
  * construction accepts: the current object-store prefix matcher cannot serve a key containing
  * `%`, an empty segment, a `.` or `..` segment, or a trailing slash.
  *
- * No source is opened or schema inferred; preparation must bind the source
- * and check its schema and engine support. schema and out_node must not be NULL.
+ * Construction opens no source and infers no schema. Preparation binds the source
+ * and checks engine support. The file schema is checked at open and optionally
+ * during preparation. schema and out_node must not be NULL.
  * @code{.c}
  * sirius_plan_node *scan = NULL;
  * sirius_status status = sirius_plan_scan_parquet("data.parquet", 12, schema, &scan, NULL);
