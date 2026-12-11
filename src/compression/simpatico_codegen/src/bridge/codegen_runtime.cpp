@@ -72,6 +72,7 @@
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/plan_tree.hpp"
 #include "codegen/plan/representation.hpp"
+#include "util/host_observation.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
@@ -1480,6 +1481,7 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
 
   // Per Bitpack node: its exact output, sized from its live-word count.
   struct packed_output {
+    std::size_t shards{0};  // the index of its lw_shards buffer
     std::size_t live_bytes{0};
     bool has_divisors{false};
     rmm::device_buffer offsets;
@@ -1491,27 +1493,8 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
   };
   std::map<std::int32_t, packed_output> outputs;
   for (std::size_t i = 0; i < measure.buffers.size(); ++i) {
-    if (measure.buffers[i].field != "lw_shards") continue;
-    std::vector<std::uint32_t> shards(measure.buffers[i].length, 0);
-    SIMPATICO_CUDA_CHECK(cudaMemcpyAsync(shards.data(),
-                                         bufs[i].data(),
-                                         shards.size() * sizeof(std::uint32_t),
-                                         cudaMemcpyDeviceToHost,
-                                         stream.get()),
-                         -1,
-                         "cpp encode: measure lw_shards DtoH failed");
-    cudaStreamSynchronize(stream.get());
-    auto& out        = outputs.try_emplace(measure.buffers[i].node_id, stream, mr).first->second;
-    out.has_divisors = shards[cc::kBitpackDivisorFlagWord] != 0;
-    for (std::size_t sh = 0; sh < cc::kBitpackLiveWordShards; ++sh)
-      out.live_bytes += static_cast<std::size_t>(shards[sh * cc::kBitpackLiveWordShardStride]) *
-                        sizeof(std::uint32_t);
-    // packed is addressed in uint32 words through int32 offsets.
-    if (out.live_bytes / sizeof(std::uint32_t) > static_cast<std::size_t>(INT32_MAX)) {
-      std::fprintf(stderr,
-                   "simpatico::codegen: cpp encode: bitpack packed too large (%zu bytes)\n",
-                   out.live_bytes);
-      return -1;
+    if (measure.buffers[i].field == "lw_shards") {
+      outputs.try_emplace(measure.buffers[i].node_id, stream, mr).first->second.shards = i;
     }
   }
   for (auto& [node_id, out] : outputs) {
@@ -1533,10 +1516,6 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
         stderr, "simpatico::codegen: cpp encode: measure offsets scan failed (%d)\n", rc);
       return -1;
     }
-    // Its words are OR-ed in, so the output starts zeroed (guard words included).
-    out.dense = simpatico::make_column_data_buffer(
-      out.live_bytes + kBitpackGuardWords * sizeof(std::uint32_t), stream, mr);
-    cudaMemsetAsync(out.dense.data(), 0, out.dense.size(), stream.get());
   }
   // Rle's run counts and each Raw leaf's chunk lengths become the exclusive-prefix offsets
   // the decoder reads, in place; the pack launch leaves them alone.
@@ -1572,20 +1551,56 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
   };
   std::map<std::int32_t, raw_output> raw_outputs;
   for (std::size_t i = 0; i < measure.buffers.size(); ++i) {
-    if (measure.buffers[i].field != "offsets") continue;
-    std::int32_t total = 0;
-    SIMPATICO_CUDA_CHECK(cudaMemcpyAsync(&total,
-                                         reinterpret_cast<std::int32_t const*>(bufs[i].data()) + nc,
-                                         sizeof(std::int32_t),
-                                         cudaMemcpyDeviceToHost,
-                                         stream.get()),
-                         -1,
-                         "cpp encode: raw offsets total DtoH failed");
-    cudaStreamSynchronize(stream.get());
-    auto const node_id = measure.buffers[i].node_id;
-    auto& out          = raw_outputs.try_emplace(node_id, stream, mr).first->second;
-    out.rows           = static_cast<std::size_t>(total);
-    out.data           = simpatico::make_column_data_buffer(
+    if (measure.buffers[i].field == "offsets") {
+      raw_outputs.try_emplace(measure.buffers[i].node_id, stream, mr);
+    }
+  }
+
+  // Every Bitpack's live-word shards and every Raw leaf's total, read back with one wait.
+  auto const shard_words = cc::kBitpackLiveWordShards * cc::kBitpackLiveWordShardStride;
+  std::vector<std::uint32_t> shards(outputs.size() * shard_words, 0);
+  std::vector<std::int32_t> totals(raw_outputs.size(), 0);
+  std::vector<simpatico::device_read> reads;
+  reads.reserve(outputs.size() + raw_outputs.size());
+  std::size_t k = 0;
+  for (auto const& [node_id, out] : outputs) {
+    reads.push_back({shards.data() + k++ * shard_words,
+                     bufs[out.shards].data(),
+                     shard_words * sizeof(std::uint32_t)});
+  }
+  k = 0;
+  for (auto const& [node_id, out] : raw_outputs) {
+    reads.push_back({totals.data() + k++,
+                     reinterpret_cast<std::int32_t const*>(
+                       bufs[find_buffer_idx(measure.buffers, node_id, "offsets")].data()) +
+                       nc,
+                     sizeof(std::int32_t)});
+  }
+  if (!reads.empty()) simpatico::read_device_bytes_completed(reads, stream);
+
+  k = 0;
+  for (auto& [node_id, out] : outputs) {
+    auto const* slab = shards.data() + k++ * shard_words;
+    out.has_divisors = slab[cc::kBitpackDivisorFlagWord] != 0;
+    for (std::size_t sh = 0; sh < cc::kBitpackLiveWordShards; ++sh)
+      out.live_bytes += static_cast<std::size_t>(slab[sh * cc::kBitpackLiveWordShardStride]) *
+                        sizeof(std::uint32_t);
+    // packed is addressed in uint32 words through int32 offsets.
+    if (out.live_bytes / sizeof(std::uint32_t) > static_cast<std::size_t>(INT32_MAX)) {
+      std::fprintf(stderr,
+                   "simpatico::codegen: cpp encode: bitpack packed too large (%zu bytes)\n",
+                   out.live_bytes);
+      return -1;
+    }
+    // Its words are OR-ed in, so the output starts zeroed (guard words included).
+    out.dense = simpatico::make_column_data_buffer(
+      out.live_bytes + kBitpackGuardWords * sizeof(std::uint32_t), stream, mr);
+    cudaMemsetAsync(out.dense.data(), 0, out.dense.size(), stream.get());
+  }
+  k = 0;
+  for (auto& [node_id, out] : raw_outputs) {
+    out.rows = static_cast<std::size_t>(totals[k++]);
+    out.data = simpatico::make_column_data_buffer(
       out.rows * measure.buffers[find_buffer_idx(measure.buffers, node_id, "data")].elem_size,
       stream,
       mr);
@@ -1602,16 +1617,11 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
     } else if (buffer.field == "data") {
       pack_ptrs[i] = reinterpret_cast<CUdeviceptr>(raw_outputs.at(buffer.node_id).data.data());
     } else {
-      auto const j = find_buffer_idx(measure.buffers, buffer.node_id, buffer.field);
-      if (buffer.field == "lw_shards") {
-        cudaMemsetAsync(bufs[j].data(), 0, bufs[j].size(), stream.get());
-      }
-      pack_ptrs[i] = reinterpret_cast<CUdeviceptr>(bufs[j].data());
+      pack_ptrs[i] = reinterpret_cast<CUdeviceptr>(
+        bufs[find_buffer_idx(measure.buffers, buffer.node_id, buffer.field)].data());
     }
   }
   launch(pack, pack_fn, pack_ptrs, "cpp encode: pack cuLaunchKernel");
-  SIMPATICO_CUDA_CHECK(
-    cudaStreamSynchronize(stream.get()), -1, "cpp encode: measure/pack encode sync failed");
 
   // Publish one rep per op that owns buffers, typed as the full path types them.
   auto const meta = [&](std::size_t i, cudf::data_type type, std::size_t rows) {
@@ -1718,6 +1728,84 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
   return 1;
 }
 
+// A measurable region's measure and pack kernels, without their sources. Their buffer lengths
+// are for kRenderedChunks chunks; measure_buffers() resizes them.
+struct measure_pack_kernels {
+  cje::EncodeKernelSpec measure;
+  cje::EncodeKernelSpec pack;
+  std::shared_ptr<jit::CompiledKernel const> measure_kernel;
+  std::shared_ptr<jit::CompiledKernel const> pack_kernel;
+};
+
+// Rendered for so many chunks that no fixed-size buffer passes measurable() as a per-chunk one.
+constexpr std::int32_t kRenderedChunks = 1 << 16;
+
+void append_encode_shape(std::string& key, jit::FusedTree const& node)
+{
+  key += std::to_string(static_cast<int>(node.op));
+  if (node.bitpack_gcd) key += 'g';
+  key += '(';
+  for (auto const& [port, child] : node.children) {
+    key += port;
+    key += '=';
+    append_encode_shape(key, *child);
+    key += ';';
+  }
+  key += ')';
+}
+
+// The measure and pack kernels of a tree shape and dtype, rendered and compiled once per process
+// and architecture; null when the shape is not measurable(). Throws cje::RenderError for a shape
+// the renderer cannot emit.
+std::shared_ptr<measure_pack_kernels const> cached_measure_pack(simpatico::CodegenHead const& head,
+                                                                char const* cxx_dtype)
+{
+  auto const arch = jit::arch_cc_for_current_device();
+  std::string key;
+  append_encode_shape(key, *head.tree);
+  key += '|';
+  key += cxx_dtype;
+  key += '|';
+  key += std::to_string(arch);
+
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::shared_ptr<measure_pack_kernels const>> kernels;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = kernels.find(key); it != kernels.end()) return it->second;
+  }
+  std::shared_ptr<measure_pack_kernels> entry;
+  if (measurable(head, cje::render(*head.tree, cxx_dtype, kRenderedChunks), kRenderedChunks)) {
+    entry = std::make_shared<measure_pack_kernels>();
+    entry->measure =
+      cje::render(*head.tree, cxx_dtype, kRenderedChunks, cje::EncodeRenderMode::measure);
+    entry->pack = cje::render(*head.tree, cxx_dtype, kRenderedChunks, cje::EncodeRenderMode::pack);
+    entry->measure_kernel = compile_rendered(
+      entry->measure.source, entry->measure.entry_symbol, "CODEGEN_JIT_DUMP_ENCODE_SOURCE");
+    entry->pack_kernel = compile_rendered(
+      entry->pack.source, entry->pack.entry_symbol, "CODEGEN_JIT_DUMP_ENCODE_SOURCE");
+    entry->measure.source.clear();
+    entry->pack.source.clear();
+  }
+  std::lock_guard<std::mutex> lock(mu);
+  return kernels.emplace(std::move(key), std::move(entry)).first->second;
+}
+
+// The measure spec's buffers for `num_chunks` chunks, under the contract measurable() checks.
+std::vector<cje::EncodeBufferSpec> measure_buffers(std::vector<cje::EncodeBufferSpec> buffers,
+                                                   std::int32_t num_chunks)
+{
+  auto const nc = static_cast<std::size_t>(num_chunks);
+  for (auto& buffer : buffers) {
+    if (buffer.field == "packed" || buffer.field == "lw_shards" || buffer.field == "data" ||
+        buffer.length == 0)
+      continue;
+    bool const offsets = buffer.field == "rle_runs_offsets" || buffer.field == "offsets";
+    buffer.length      = offsets ? nc + 1 : nc;
+  }
+  return buffers;
+}
+
 }  // namespace
 
 // Shared encode implementation. ``head`` is the already-extracted fusable
@@ -1740,30 +1828,26 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
     const std::int32_t num_chunks = static_cast<std::int32_t>(
       std::max<std::int64_t>(1, (num_rows + kChunkSize - 1) / kChunkSize));
 
-    // Render the kernel + buffer manifest.
+    // A tree with a Bitpack or an Rle (see measurable()) is measured first and then packed
+    // straight into outputs of their exact size, instead of into full-width slots compacted
+    // afterwards.
+    std::shared_ptr<measure_pack_kernels const> kernels;
     cje::EncodeKernelSpec spec;
     try {
-      spec = cje::render(*head.tree, cxx_dtype, num_chunks);
+      kernels = cached_measure_pack(head, cxx_dtype);
+      if (!kernels) spec = cje::render(*head.tree, cxx_dtype, num_chunks);
     } catch (const cje::RenderError& e) {
       std::fprintf(stderr, "simpatico::codegen: cpp encode: render rejected shape: %s\n", e.what());
       return 0;  // walker can't emit this shape — try legacy
     }
-    // A tree with a Bitpack or an Rle (see measurable()) is measured first and then packed
-    // straight into outputs of their exact size, instead of into full-width slots compacted
-    // afterwards.
-    if (measurable(head, spec, num_chunks)) {
-      auto const measure =
-        cje::render(*head.tree, cxx_dtype, num_chunks, cje::EncodeRenderMode::measure);
-      auto const pack = cje::render(*head.tree, cxx_dtype, num_chunks, cje::EncodeRenderMode::pack);
-      auto measure_kernel =
-        compile_rendered(measure.source, measure.entry_symbol, "CODEGEN_JIT_DUMP_ENCODE_SOURCE");
-      auto pack_kernel =
-        compile_rendered(pack.source, pack.entry_symbol, "CODEGEN_JIT_DUMP_ENCODE_SOURCE");
+    if (kernels) {
+      auto measure    = kernels->measure;
+      measure.buffers = measure_buffers(std::move(measure.buffers), num_chunks);
       return launch_encode_measure_pack(head,
                                         measure,
-                                        measure_kernel->func_for_current_device(),
-                                        pack,
-                                        pack_kernel->func_for_current_device(),
+                                        kernels->measure_kernel->func_for_current_device(),
+                                        kernels->pack,
+                                        kernels->pack_kernel->func_for_current_device(),
                                         original_type,
                                         num_rows,
                                         num_chunks,

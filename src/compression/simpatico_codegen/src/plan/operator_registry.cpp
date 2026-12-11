@@ -14,6 +14,7 @@
 
 #include <nvcomp/version.h>
 
+#include <charconv>
 #include <stdexcept>  // IWYU pragma: keep
 #include <string_view>
 
@@ -76,6 +77,28 @@ OperatorInfo const& op_info(OpId id)
   return operator_registry().front();
 }
 
+std::optional<dictionary_name> parse_dictionary_name(std::string_view name)
+{
+  dictionary_name out;
+  if (name.starts_with(kDictionaryLowcardName)) {
+    out.lowcard = true;
+    name.remove_prefix(kDictionaryLowcardName.size());
+  } else if (name.starts_with("dictionary")) {
+    name.remove_prefix(std::string_view("dictionary").size());
+  } else {
+    return std::nullopt;
+  }
+  if (name.empty()) return out;
+  constexpr std::string_view open = "(keys=";
+  if (!name.starts_with(open) || !name.ends_with(')')) return std::nullopt;
+  name                    = name.substr(open.size(), name.size() - open.size() - 1);
+  std::uint64_t token     = 0;
+  auto const [end, error] = std::from_chars(name.data(), name.data() + name.size(), token);
+  if (error != std::errc{} || end != name.data() + name.size()) return std::nullopt;
+  out.keys = token;
+  return out;
+}
+
 std::optional<OpId> op_id_from_name(std::string const& name)
 {
   // Parameterised bitextract family: any `bitextract_<spec>` (spec validity is
@@ -87,6 +110,7 @@ std::optional<OpId> op_id_from_name(std::string const& name)
   }
 
   if (name == kBitpackGcdName) return OpId::Bitpack;
+  if (parse_dictionary_name(name)) return OpId::Dictionary;
 
   // Parameterised suffix families sharing a bare-name entry above.
   if (after_prefix(name, "bitcomp")) return OpId::Bitcomp;
@@ -160,7 +184,10 @@ std::unique_ptr<compressor> make_compressor(std::string const& name)
   switch (*id) {
     case OpId::Unknown: return nullptr;
     case OpId::Identity: return std::make_unique<identity_compressor>();
-    case OpId::Dictionary: return std::make_unique<dictionary_compressor>();
+    case OpId::Dictionary: {
+      auto const dictionary = parse_dictionary_name(name);
+      return std::make_unique<dictionary_compressor>(dictionary->lowcard, dictionary->keys);
+    }
     case OpId::StrSplit: return std::make_unique<str_split_compressor>();
     case OpId::Alp: return std::make_unique<alp_compressor>();
     case OpId::AlpRd: return std::make_unique<alp_rd_compressor>();

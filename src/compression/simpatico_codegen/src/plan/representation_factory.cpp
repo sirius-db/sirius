@@ -94,11 +94,12 @@ std::unique_ptr<compressed_representation> make_simple_payload(
 
 // Assemble the dictionary by adopting its channels. cuDF's factories retag unsigned indices (for
 // example a narrow field a bitjoin decodes) as the signed type of the same width.
-std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::string> const& names,
-                                                           channel_columns& channels,
-                                                           std::optional<std::int64_t> key_width,
-                                                           ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+std::unique_ptr<compressed_representation> make_dictionary(
+  std::vector<std::string> const& names,
+  channel_columns& channels,
+  std::optional<dictionary_key_metadata> metadata,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
   require_channels("dictionary", names, {"keys_offsets", "keys_chars", "indices"});
   auto const offsets_type = channels[0]->type().id();
@@ -112,6 +113,7 @@ std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::stri
   auto const keys = channels[0]->size() - 1;
   // A positive width fixes the chars extent exactly; anything else is corrupt metadata, not a shape
   // to decline, because the gather addresses the chars with it.
+  auto const key_width = metadata ? std::optional{metadata->constant_width} : std::nullopt;
   if (key_width &&
       (*key_width < -1 || (*key_width > 0 && static_cast<std::int64_t>(channels[1]->size()) !=
                                                std::int64_t{keys} * *key_width))) {
@@ -125,25 +127,28 @@ std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::stri
                               cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
   auto dictionary =
     cudf::make_dictionary_column(std::move(key_strings), std::move(channels[2]), stream, mr);
-  if (!key_width) {
+  if (!metadata) {
     return dictionary_compressed_representation::from_encoded_column(
       std::move(dictionary), stream, mr);
   }
   auto rep = std::make_unique<dictionary_compressed_representation>(std::move(dictionary));
-  rep->constant_key_width = *key_width;
+  rep->constant_key_width = metadata->constant_width;
+  rep->max_key_bytes      = metadata->max_key_bytes;
+  rep->total_chars        = metadata->total_chars;
   return rep;
 }
 
 // Validate `channels` against the codec named `compressor_name` and adopt them into its
-// representation. `key_width` is the dictionary width to publish; when absent it is measured on
-// `stream`, which waits for the stream.
-std::unique_ptr<compressed_representation> reconstruct(std::string const& compressor_name,
-                                                       std::vector<std::string> const& names,
-                                                       channel_columns channels,
-                                                       leaf_meta_v const& meta,
-                                                       std::optional<std::int64_t> key_width,
-                                                       ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
+// representation. `dictionary_keys` is the dictionary metadata to publish; when absent it is
+// measured on `stream`, which waits for the stream.
+std::unique_ptr<compressed_representation> reconstruct(
+  std::string const& compressor_name,
+  std::vector<std::string> const& names,
+  channel_columns channels,
+  leaf_meta_v const& meta,
+  std::optional<dictionary_key_metadata> dictionary_keys,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
   if (names.size() != channels.size() ||
       std::any_of(channels.begin(), channels.end(), [](auto const& column) { return !column; })) {
@@ -155,7 +160,7 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
     case OpId::Identity:
       if (channels.size() != 1) reject("identity expects exactly one output column");
       return std::make_unique<identity_compressed_representation>(std::move(channels[0]));
-    case OpId::Dictionary: return make_dictionary(names, channels, key_width, stream, mr);
+    case OpId::Dictionary: return make_dictionary(names, channels, dictionary_keys, stream, mr);
     case OpId::Alp: {
       require_channels("alp", names, {"integers", "exceptions", "exception_positions", "metadata"});
       auto const integers   = channels[0]->type().id();
@@ -307,11 +312,12 @@ std::unique_ptr<compressed_representation> reconstruct_representation(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   std::string* error_out,
-  leaf_meta_v const& meta)
+  leaf_meta_v const& meta,
+  std::optional<dictionary_key_metadata> dictionary_keys)
 {
   try {
     return reconstruct(
-      compressor_name, output_names, std::move(outputs), meta, std::nullopt, stream, mr);
+      compressor_name, output_names, std::move(outputs), meta, dictionary_keys, stream, mr);
   } catch (std::invalid_argument const& error) {
     if (error_out) *error_out = error.what();
     return nullptr;
@@ -324,13 +330,15 @@ std::unique_ptr<compressed_representation> reconstruct_decode_representation(
   std::vector<std::unique_ptr<cudf::column>> channels,
   decode_frame& frame)
 {
-  return reconstruct(node.op,
-                     output_names,
-                     std::move(channels),
-                     node.meta,
-                     node.dictionary_key_width_hint,
-                     frame.stream(),
-                     frame.mr());
+  return reconstruct(
+    node.op,
+    output_names,
+    std::move(channels),
+    node.meta,
+    dictionary_key_metadata{
+      node.dictionary_key_width_hint, node.dictionary_max_key_bytes, node.dictionary_total_chars},
+    frame.stream(),
+    frame.mr());
 }
 
 std::unique_ptr<cudf::column> identity_compressed_representation::decompress(

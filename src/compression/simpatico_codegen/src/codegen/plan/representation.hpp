@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <cctype>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -228,6 +229,13 @@ struct identity_compressor : compressor {
                                                       rmm::device_async_resource_ref mr) override;
 };
 
+/// The key metadata dictionary_compressed_representation publishes; -1 marks a value unknown.
+struct dictionary_key_metadata {
+  std::int64_t constant_width = -1;
+  std::int64_t max_key_bytes  = -1;
+  std::int64_t total_chars    = -1;
+};
+
 /// Dictionary format: stores the encoded dictionary column and a copy of keys chars.
 /// In modern cuDF, chars are not accessible as a column_view, so we copy them into a UINT8 column.
 struct dictionary_compressed_representation : standalone_compressed_representation {
@@ -242,12 +250,16 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   // Set before publication: positive uniform key byte-width, 0 for variable/empty keys, or -1 when
   // unknown. Decode observes unknown widths locally without modifying the representation.
   std::int64_t constant_key_width = -1;
+  // Set with it: the longest key's bytes and the decoded column's total chars, -1 when unknown.
+  // Decode sizes its output from them; positive values must describe the keys and codes exactly.
+  std::int64_t max_key_bytes = -1;
+  std::int64_t total_chars   = -1;
 
   /**
-   * @brief Take ownership of an encoded dictionary and prepare its key-width metadata.
+   * @brief Take ownership of an encoded dictionary and measure its key metadata.
    *
-   * Waits for @p stream before returning. Decode can then read the prepared width without modifying
-   * the representation.
+   * Waits for @p stream before returning. Decode can then read the prepared metadata without
+   * modifying the representation.
    *
    * @throw std::invalid_argument if @p dict_col is null
    */
@@ -356,9 +368,23 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   OpId kind() const override { return OpId::Dictionary; }
 };
 
-/// Dictionary compressor: STRING column only. Encodes via cudf dictionary encode; stores the
-/// keys buffer + offsets + indices (keys_offsets/keys_chars/indices form).
+/// Dictionary compressor: a STRING column, encoded via cudf dictionary encode, or a DICTIONARY32
+/// column with STRING keys, taken as already encoded. Stores the keys buffer + offsets + indices
+/// (keys_offsets/keys_chars/indices form).
 struct dictionary_compressor : compressor {
+  /// Skip the distinct-count check that rejects high-cardinality STRING input, except on columns
+  /// long enough that a wrong claim would risk a faulting encode.
+  bool assume_low_cardinality = false;
+  /// Encode STRING input against the keys cached under this token, when there are any, and cache
+  /// the keys it is encoded with. A stale or foreign entry costs time, never correctness.
+  std::optional<std::uint64_t> keys_token;
+
+  explicit dictionary_compressor(bool assume_low_cardinality             = false,
+                                 std::optional<std::uint64_t> keys_token = std::nullopt)
+    : assume_low_cardinality(assume_low_cardinality), keys_token(keys_token)
+  {
+  }
+
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr) override;
@@ -385,6 +411,10 @@ struct str_split_compressed_representation : standalone_compressed_representatio
   }
 
   [[nodiscard]] std::unique_ptr<cudf::column> decompress(decode_frame& frame) const override;
+
+  /// decompress() for a rep nothing else reads: moves the channels into the strings column
+  /// instead of copying them, leaving channels_ empty.
+  [[nodiscard]] std::unique_ptr<cudf::column> release_strings(decode_frame& frame);
 
   OpId kind() const override { return OpId::StrSplit; }
 };
