@@ -68,6 +68,8 @@
 
 #include <cudf/table/table_view.hpp>
 
+#include <rmm/resource_ref.hpp>
+
 #include <cuda/stream>
 
 #include <cstddef>
@@ -206,7 +208,9 @@ auto retry_after_releasing_optional(Required&& required, ReleaseOptional&& relea
 /// column would exceed a cudf column) — undecidable stays UNKNOWN and must not
 /// be confused with a column shown to repeat.
 [[nodiscard]] std::optional<bool> exact_distinct_over_chunks(
-  std::span<cudf::column_view const> chunks, ::cuda::stream_ref stream);
+  std::span<cudf::column_view const> chunks,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
 
 /**
  * @brief Accumulates the per-chunk evidence behind a whole-table distinctness proof.
@@ -234,10 +238,11 @@ class unique_probe {
   /// repeats a value there is dropped without a sort of the chunk. @p try_reserve_sort_memory is
   /// asked for each sort's bytes first and is expected to reserve them until its next call; when it
   /// declines, or the sort fails for want of memory, the column is dropped without a proof and the
-  /// pin goes on. The reservation is a pledge only: cuDF's sort takes its temporary buffers from
-  /// the current device resource, so they cannot be allocated from it.
+  /// pin goes on. The reservation is a pledge only: the sort allocates its output and temporary
+  /// buffers through @p mr, rather than directly from the reservation.
   void observe(cudf::table_view const& chunk,
                ::cuda::stream_ref stream,
+               rmm::device_async_resource_ref mr,
                std::function<bool(std::size_t bytes)> const& try_reserve_sort_memory = {});
 
   /// Per-column verdicts, positional with the selection.

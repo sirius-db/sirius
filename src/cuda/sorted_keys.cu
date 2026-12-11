@@ -48,16 +48,16 @@ struct storage_of<T, std::enable_if_t<cudf::is_chrono<T>()>> {
 /// stops at the first descent.
 struct typed_ascending_fn {
   template <typename T>
-  bool operator()(cudf::column_view const& keys, ::cuda::stream_ref stream) const
+  bool operator()(cudf::column_view const& keys,
+                  ::cuda::stream_ref stream,
+                  rmm::device_async_resource_ref mr) const
   {
     if constexpr (cudf::is_fixed_width<T>() && !std::is_floating_point_v<T>) {
       // The integer the type stores its values in: the chrono or fixed-point representation, or
       // the type itself.
       using storage      = typename storage_of<T>::type;
       auto const* values = keys.data<storage>();
-      return thrust::is_sorted(rmm::exec_policy(stream, cudf::get_current_device_resource_ref()),
-                               values,
-                               values + keys.size());
+      return thrust::is_sorted(rmm::exec_policy(stream, mr), values, values + keys.size());
     } else {
       CUDF_FAIL("keys_ascending: the typed pass supports fixed-width, non-floating-point types");
     }
@@ -66,7 +66,9 @@ struct typed_ascending_fn {
 
 }  // namespace
 
-bool keys_ascending(cudf::column_view const& keys, ::cuda::stream_ref stream)
+bool keys_ascending(cudf::column_view const& keys,
+                    ::cuda::stream_ref stream,
+                    rmm::device_async_resource_ref mr)
 {
   if (keys.size() < 2) { return true; }
   // cuDF's comparator handles nulls, floating-point (NaN ordering) and the non-fixed-width types;
@@ -77,7 +79,7 @@ bool keys_ascending(cudf::column_view const& keys, ::cuda::stream_ref stream)
     return cudf::is_sorted(
       cudf::table_view({keys}), {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, stream);
   }
-  return cudf::type_dispatcher(keys.type(), typed_ascending_fn{}, keys, stream);
+  return cudf::type_dispatcher(keys.type(), typed_ascending_fn{}, keys, stream, mr);
 }
 
 }  // namespace sirius::op

@@ -89,7 +89,7 @@ std::unique_ptr<cudf::table> apply_positional_visibility(std::unique_ptr<cudf::t
                                                 static_cast<cudf::size_type>(num_rows),
                                                 cudf::mask_state::UNALLOCATED,
                                                 stream,
-                                                mr);
+                                                cudf::memory_resources{mr, mr});
   RMM_CUDA_TRY(cudaMemcpyAsync(bool_col->mutable_view().data<uint8_t>(),
                                keep.data(),
                                static_cast<size_t>(num_rows) * sizeof(uint8_t),

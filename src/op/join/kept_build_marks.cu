@@ -24,10 +24,11 @@ namespace sirius::op::kept_build {
 
 void mark_rows(cudf::device_span<std::uint8_t> flags,
                cudf::device_span<cudf::size_type const> indices,
-               ::cuda::stream_ref stream)
+               ::cuda::stream_ref stream,
+               rmm::device_async_resource_ref mr)
 {
   if (indices.empty()) { return; }
-  thrust::for_each(rmm::exec_policy_nosync(stream),
+  thrust::for_each(rmm::exec_policy_nosync(stream, mr),
                    indices.begin(),
                    indices.end(),
                    [flags = flags.data()] __device__(cudf::size_type row) { flags[row] = 1; });

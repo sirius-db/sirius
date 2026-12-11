@@ -59,10 +59,16 @@ knn_result brute_force_knn(raft::device_resources const& res,
   // Allocate flattened [n_queries * k] outputs through the caller's resource
   // (mr) so they are reserved against the owning memory space.
   auto const out_size = static_cast<cudf::size_type>(n_queries * k);
-  auto neighbors_col  = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT64}, out_size, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto distances_col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT32}, out_size, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto neighbors_col  = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                                 out_size,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 cudf::memory_resources{mr, mr});
+  auto distances_col  = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                                 out_size,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 cudf::memory_resources{mr, mr});
 
   auto neighbors_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
     neighbors_col->mutable_view().data<int64_t>(), n_queries, k);

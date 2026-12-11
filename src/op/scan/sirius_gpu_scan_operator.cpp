@@ -117,7 +117,7 @@ composed_survivors compose_survivors(cudf::column const* decoded,
                                residual->view(),
                                cudf::out_of_bounds_policy::DONT_CHECK,
                                stream,
-                               mr);
+                               cudf::memory_resources{mr, mr});
   auto columns  = gathered->release();
   return {std::move(columns.front()), std::nullopt};
 }
@@ -198,11 +198,18 @@ void substitute_deferred_columns(scan_assembly_state& state,
         // start + survivor position, in the agreed width. cudf::binary_operation
         // casts the INT32 positions into the output type, so the narrow case
         // stays narrow.
-        auto const base = cudf::numeric_scalar<std::uint64_t>(
-          static_cast<std::uint64_t>(origin.range.start), true, stream, mr);
+        auto const base =
+          cudf::numeric_scalar<std::uint64_t>(static_cast<std::uint64_t>(origin.range.start),
+                                              true,
+                                              stream,
+                                              cudf::memory_resources{mr, mr});
         auto const type = cudf::data_type{deferred.rowid_type};
-        columns[position] =
-          cudf::binary_operation(base, *survivors, cudf::binary_operator::ADD, type, stream, mr);
+        columns[position] = cudf::binary_operation(base,
+                                                   *survivors,
+                                                   cudf::binary_operator::ADD,
+                                                   type,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
         continue;
       }
       // The width the pair agreed on: a pinned table whose rows fit 32 bits
@@ -216,24 +223,35 @@ void substitute_deferred_columns(scan_assembly_state& state,
             "row " +
             std::to_string(last) + ", which does not fit 32 bits");
         }
-        auto const init = cudf::numeric_scalar<std::uint32_t>(
-          static_cast<std::uint32_t>(origin.range.start), true, stream, mr);
-        auto const step   = cudf::numeric_scalar<std::uint32_t>(1, true, stream, mr);
-        columns[position] = cudf::sequence(rows, init, step, stream, mr);
+        auto const init =
+          cudf::numeric_scalar<std::uint32_t>(static_cast<std::uint32_t>(origin.range.start),
+                                              true,
+                                              stream,
+                                              cudf::memory_resources{mr, mr});
+        auto const step =
+          cudf::numeric_scalar<std::uint32_t>(1, true, stream, cudf::memory_resources{mr, mr});
+        columns[position] =
+          cudf::sequence(rows, init, step, stream, cudf::memory_resources{mr, mr});
         continue;
       }
-      auto const init = cudf::numeric_scalar<std::uint64_t>(
-        static_cast<std::uint64_t>(origin.range.start), true, stream, mr);
-      auto const step   = cudf::numeric_scalar<std::uint64_t>(1, true, stream, mr);
-      columns[position] = cudf::sequence(rows, init, step, stream, mr);
+      auto const init =
+        cudf::numeric_scalar<std::uint64_t>(static_cast<std::uint64_t>(origin.range.start),
+                                            true,
+                                            stream,
+                                            cudf::memory_resources{mr, mr});
+      auto const step =
+        cudf::numeric_scalar<std::uint64_t>(1, true, stream, cudf::memory_resources{mr, mr});
+      columns[position] = cudf::sequence(rows, init, step, stream, cudf::memory_resources{mr, mr});
       continue;
     }
     // A placeholder only has to keep the position occupied and the arity
     // unchanged. Zeroed rather than left uninitialized: nothing between the two
     // halves reads it, but a byte nobody defines is a byte that makes an
     // otherwise deterministic run differ.
-    auto const zero   = cudf::numeric_scalar<std::int8_t>(0, true, stream, mr);
-    columns[position] = cudf::make_column_from_scalar(zero, rows, stream, mr);
+    auto const zero =
+      cudf::numeric_scalar<std::int8_t>(0, true, stream, cudf::memory_resources{mr, mr});
+    columns[position] =
+      cudf::make_column_from_scalar(zero, rows, stream, cudf::memory_resources{mr, mr});
   }
   output = std::make_unique<cudf::table>(std::move(columns));
 }

@@ -452,7 +452,7 @@ void scan_operator_input::prepare_for_processing(
             // The batch cannot hold null data and its size/view queries dereference the table, so
             // leave a valid empty placeholder.
             mut.set_data(std::make_unique<::cucascade::gpu_table_representation>(
-              std::make_unique<cudf::table>(), space, ::cuda::stream_ref{cudaStream_t{}}));
+              std::make_unique<cudf::table>(), space, stream));
           }
         }
       }
@@ -578,7 +578,7 @@ std::unique_ptr<cudf::table> scan_operator_input::transactionally_steal_converte
 
   auto& space    = gpu_rep->get_memory_space();
   auto empty_rep = std::make_unique<::cucascade::gpu_table_representation>(
-    std::make_unique<cudf::table>(), space, ::cuda::stream_ref{cudaStream_t{}});
+    std::make_unique<cudf::table>(), space, stream);
   auto replacements = builder(source_view);
   if (replacements.size() != output_width) {
     throw std::runtime_error(

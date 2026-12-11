@@ -57,7 +57,8 @@ std::unique_ptr<cudf::column> make_anti_join_mask(
 /// stays deleted. @p mask is a BOOL8 column no longer than @p build_indices.
 void clear_matched_rows(rmm::device_uvector<cudf::size_type> const& build_indices,
                         cudf::mutable_column_view mask,
-                        ::cuda::stream_ref stream);
+                        ::cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr);
 
 /// Number of rows the BOOL8 @p mask keeps.
 [[nodiscard]] cudf::size_type count_kept_rows(cudf::column_view const& mask,

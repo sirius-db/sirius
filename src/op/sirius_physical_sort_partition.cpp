@@ -150,12 +150,13 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
 
     // Use lower_bound: haystack=batch (sorted), needles=boundaries
     // Returns P-1 split positions in the batch
-    auto split_positions_col = cudf::lower_bound(batch_sort_keys,
-                                                 boundaries_view,
-                                                 column_order,
-                                                 null_precedence,
-                                                 stream,
-                                                 space->get_default_allocator());
+    auto split_positions_col = cudf::lower_bound(
+      batch_sort_keys,
+      boundaries_view,
+      column_order,
+      null_precedence,
+      stream,
+      cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
 
     // Copy split positions to host (only P-1 values)
     size_t num_splits = static_cast<size_t>(split_positions_col->size());
@@ -171,12 +172,13 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
       throw internal_exception("Sort partition fraction count does not match boundaries");
     }
     if (split_equal_keys) {
-      auto upper_positions_col = cudf::upper_bound(batch_sort_keys,
-                                                   boundaries_view,
-                                                   column_order,
-                                                   null_precedence,
-                                                   stream,
-                                                   space->get_default_allocator());
+      auto upper_positions_col = cudf::upper_bound(
+        batch_sort_keys,
+        boundaries_view,
+        column_order,
+        null_precedence,
+        stream,
+        cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
       std::vector<int32_t> upper_host(num_splits);
       CUDF_CUDA_TRY(cudaMemcpyAsync(upper_host.data(),
                                     upper_positions_col->view().data<int32_t>(),
@@ -207,8 +209,10 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     // Create data_batches for non-empty partitions
     for (size_t i = 0; i < partition_views.size(); i++) {
       if (partition_views[i].num_rows() == 0) { continue; }
-      auto partition_table =
-        std::make_unique<cudf::table>(partition_views[i], stream, space->get_default_allocator());
+      auto partition_table = std::make_unique<cudf::table>(
+        partition_views[i],
+        stream,
+        cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
       output_partitions.push_back(i);
       output_batches.push_back(
         make_data_batch(std::move(partition_table), *space, stream, batch_telemetry()));

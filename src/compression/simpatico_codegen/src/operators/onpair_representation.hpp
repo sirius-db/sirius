@@ -105,7 +105,8 @@ struct onpair_compressed_representation : standalone_compressed_representation {
   [[nodiscard]] std::unique_ptr<cudf::column> decompress(decode_frame& frame) const override;
 
   /// The stored channels: codes, sidecar, dict and lens.
-  std::vector<compressible_output> named_channels(::cuda::stream_ref) const override;
+  std::vector<compressible_output> named_channels(
+    ::cuda::stream_ref, std::optional<rmm::device_async_resource_ref>) const override;
   leaf_meta_v describe_meta() const override;
 
   /// Rebuilds a representation from its stored channels (in named_channels() order), checking

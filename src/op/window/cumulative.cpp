@@ -155,8 +155,9 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
   // constant column is already in sorted order, so it takes no part in the sort or the gather.
   std::unique_ptr<cudf::column> unpartitioned;
   if (partition_columns.empty()) {
-    cudf::numeric_scalar<int8_t> const zero(0, true, stream, mr);
-    unpartitioned = cudf::make_column_from_scalar(zero, input.num_rows(), stream, mr);
+    cudf::numeric_scalar<int8_t> const zero(0, true, stream, cudf::memory_resources{mr, mr});
+    unpartitioned =
+      cudf::make_column_from_scalar(zero, input.num_rows(), stream, cudf::memory_resources{mr, mr});
   }
   std::size_t const partition_count = partition_columns.size();
 
@@ -174,8 +175,8 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
   std::vector<cudf::null_order> nulls(partition_count, cudf::null_order::BEFORE);
   directions.insert(directions.end(), order.directions.begin(), order.directions.end());
   nulls.insert(nulls.end(), order.nulls.begin(), order.nulls.end());
-  auto row_order =
-    cudf::stable_sorted_order(cudf::table_view(key_views), directions, nulls, stream, mr);
+  auto row_order = cudf::stable_sorted_order(
+    cudf::table_view(key_views), directions, nulls, stream, cudf::memory_resources{mr, mr});
 
   // Gather the partition columns, then each distinct argument column, in sorted order.
   std::vector<cudf::column_view> gather_views(
@@ -195,7 +196,7 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
                              row_order->view(),
                              cudf::out_of_bounds_policy::DONT_CHECK,
                              stream,
-                             mr);
+                             cudf::memory_resources{mr, mr});
 
   cudf::table_view partition_view;
   if (unpartitioned) {
@@ -231,7 +232,7 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
     if (aggregates[i].function == aggregate_id::sum && !is_narrow_integer(values.type())) {
       auto const target = window_sum_type(values.type());
       if (values.type() != target) {
-        copies[i] = cudf::cast(values, target, stream, mr);
+        copies[i] = cudf::cast(values, target, stream, cudf::memory_resources{mr, mr});
         values    = copies[i]->view();
       }
     }
@@ -257,7 +258,7 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
     flag_request[arg] = requests.size();
     requests.push_back(std::move(request));
   }
-  auto [labels, scans] = groups.scan(requests, stream, mr);
+  auto [labels, scans] = groups.scan(requests, stream, cudf::memory_resources{mr, mr});
   labels.reset();
   requests.clear();
   copies.clear();
@@ -297,8 +298,8 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
     }
     std::vector<cudf::replace_policy> const policies(fill_indices.size(),
                                                      cudf::replace_policy::PRECEDING);
-    auto [fill_keys, filled] =
-      groups.replace_nulls(cudf::table_view(to_fill), policies, stream, mr);
+    auto [fill_keys, filled] = groups.replace_nulls(
+      cudf::table_view(to_fill), policies, stream, cudf::memory_resources{mr, mr});
     fill_keys.reset();
     auto filled_columns = filled->release();
     for (std::size_t j = 0; j < fill_indices.size(); ++j) {
@@ -323,7 +324,8 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
 
   // The scan results are in sorted order and need to be permuted back into the input row order.
   auto scanned   = std::make_unique<cudf::table>(std::move(scanned_columns));
-  auto scattered = cudf::scatter(scanned->view(), row_order->view(), scanned->view(), stream, mr);
+  auto scattered = cudf::scatter(
+    scanned->view(), row_order->view(), scanned->view(), stream, cudf::memory_resources{mr, mr});
   scanned.reset();
   row_order.reset();
   auto columns = scattered->release();
@@ -332,7 +334,7 @@ std::unique_ptr<cudf::table> evaluate_cumulative_window(
     auto const type =
       result_type(aggregates[i].function, input.column(aggregates[i].argument_column).type());
     if (columns[i]->type() != type) {
-      columns[i] = cudf::cast(columns[i]->view(), type, stream, mr);
+      columns[i] = cudf::cast(columns[i]->view(), type, stream, cudf::memory_resources{mr, mr});
     }
   }
   return std::make_unique<cudf::table>(std::move(columns));

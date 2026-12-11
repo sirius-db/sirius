@@ -1552,8 +1552,8 @@ static join_side_keys_result prepare_join_keys(const ::cucascade::read_only_data
       throw std::out_of_range("prepare_join_keys: key column is outside the input batch");
     }
     auto const column = table.column(idx);
-    auto restored =
-      restore_prepared_key(column, key_types[i], stream, cudf::get_current_device_resource_ref());
+    auto restored     = restore_prepared_key(
+      column, key_types[i], stream, input_batch.get_memory_space()->get_default_allocator());
     result.key_views.push_back(restored ? restored->view() : column);
     if (restored) { result.owned_cast_columns.push_back(std::move(restored)); }
   }
@@ -1608,7 +1608,8 @@ static std::unique_ptr<operator_data> gather_join_output_from_maps(
                                           right_cols,
                                           collect_right ? right_map : nullptr,
                                           max_batch_bytes,
-                                          stream);
+                                          stream,
+                                          memory_space.get_default_allocator());
     if (slice_ends.size() > 1) {
       SIRIUS_LOG_DEBUG(
         "HASH_JOIN: gathering {} output rows as {} batches", num_rows, slice_ends.size());
@@ -1631,8 +1632,8 @@ static std::unique_ptr<operator_data> gather_join_output_from_maps(
     cudf::size_type begin = 0;
     for (auto const end : slice_ends) {
       std::optional<cudf::column_view> left_slice, right_slice;
-      if (collect_left) { left_slice = cudf::slice(*left_map, {begin, end})[0]; }
-      if (collect_right) { right_slice = cudf::slice(*right_map, {begin, end})[0]; }
+      if (collect_left) { left_slice = cudf::slice(*left_map, {begin, end}, stream)[0]; }
+      if (collect_right) { right_slice = cudf::slice(*right_map, {begin, end}, stream)[0]; }
       gather_join_output_slice(join_type,
                                left_cols,
                                right_cols,
@@ -1671,13 +1672,21 @@ static void gather_join_output_slice(duckdb::JoinType join_type,
 
   std::vector<std::unique_ptr<cudf::column>> out_cols;
   if (left_map) {
-    auto left_result = cudf::gather(
-      left_cols_to_gather, *left_map, left_oob, stream, memory_space.get_default_allocator());
+    auto left_result = cudf::gather(left_cols_to_gather,
+                                    *left_map,
+                                    left_oob,
+                                    stream,
+                                    cudf::memory_resources{memory_space.get_default_allocator(),
+                                                           memory_space.get_default_allocator()});
     out_cols         = left_result->release();
   }
   if (right_map) {
-    auto right_result = cudf::gather(
-      right_cols_to_gather, *right_map, right_oob, stream, memory_space.get_default_allocator());
+    auto right_result   = cudf::gather(right_cols_to_gather,
+                                     *right_map,
+                                     right_oob,
+                                     stream,
+                                     cudf::memory_resources{memory_space.get_default_allocator(),
+                                                            memory_space.get_default_allocator()});
     auto right_out_cols = right_result->release();
     for (auto& col : right_out_cols) {
       out_cols.push_back(std::move(col));
@@ -1742,7 +1751,7 @@ static std::unique_ptr<cudf::table> keep_one_match_per_probe_row(
                                cudf::null_equality::EQUAL,
                                cudf::nan_equality::ALL_EQUAL,
                                stream,
-                               mr);
+                               cudf::memory_resources{mr, mr});
 }
 
 /// Assemble output for a distinct_hash_join left_join.
@@ -1763,8 +1772,11 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
   // Left (probe): all rows appear in order — copy selected columns directly.
   cudf::table_view left_cols = left_full.select(lhs_col_idxs);
   for (cudf::size_type i = 0; i < left_cols.num_columns(); i++) {
-    out_cols.push_back(std::make_unique<cudf::column>(
-      left_cols.column(i), stream, memory_space.get_default_allocator()));
+    out_cols.push_back(
+      std::make_unique<cudf::column>(left_cols.column(i),
+                                     stream,
+                                     cudf::memory_resources{memory_space.get_default_allocator(),
+                                                            memory_space.get_default_allocator()}));
   }
 
   // Right (build): gather using build_indices; unmatched entries are JoinNoneValue → NULLIFY.
@@ -1774,7 +1786,8 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
                                    right_map,
                                    cudf::out_of_bounds_policy::NULLIFY,
                                    stream,
-                                   memory_space.get_default_allocator());
+                                   cudf::memory_resources{memory_space.get_default_allocator(),
+                                                          memory_space.get_default_allocator()});
   for (auto& col : right_result->release()) {
     out_cols.push_back(std::move(col));
   }
@@ -1890,8 +1903,8 @@ static std::unique_ptr<cudf::column> make_bool_column(bool value,
                                                       ::cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr)
 {
-  cudf::numeric_scalar<bool> scalar(value, true, stream, mr);
-  return cudf::make_column_from_scalar(scalar, num_rows, stream, mr);
+  cudf::numeric_scalar<bool> scalar(value, true, stream, cudf::memory_resources{mr, mr});
+  return cudf::make_column_from_scalar(scalar, num_rows, stream, cudf::memory_resources{mr, mr});
 }
 
 /// @brief Writes @p value into the rows of @p column that @p indices names.
@@ -1903,13 +1916,13 @@ static std::unique_ptr<cudf::column> scatter_bool(
   rmm::device_async_resource_ref mr)
 {
   if (indices.size() == 0) { return column; }
-  cudf::numeric_scalar<bool> scalar(value, true, stream, mr);
+  cudf::numeric_scalar<bool> scalar(value, true, stream, cudf::memory_resources{mr, mr});
   // A row scatter over a one-column table: the scalar is broadcast to every row of the map.
   auto scattered = cudf::scatter({std::ref(static_cast<cudf::scalar const&>(scalar))},
                                  as_gather_map(indices),
                                  cudf::table_view({column->view()}),
                                  stream,
-                                 mr);
+                                 cudf::memory_resources{mr, mr});
   return std::move(scattered->release()[0]);
 }
 
@@ -1938,10 +1951,11 @@ static std::unique_ptr<operator_data> make_mark_join_output(
   cudf::table_view left_cols_to_output = left_full.select(lhs_output_col_idxs);
   std::vector<std::unique_ptr<cudf::column>> mark_out_cols;
   for (cudf::size_type i = 0; i < left_cols_to_output.num_columns(); i++) {
-    mark_out_cols.push_back(
-      std::make_unique<cudf::column>(left_cols_to_output.column(i),
-                                     stream,
-                                     left_batch.get_memory_space()->get_default_allocator()));
+    mark_out_cols.push_back(std::make_unique<cudf::column>(
+      left_cols_to_output.column(i),
+      stream,
+      cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                             left_batch.get_memory_space()->get_default_allocator()}));
   }
   mark_out_cols.push_back(std::move(mark_column));
   auto output_cudf_table = std::make_unique<cudf::table>(std::move(mark_out_cols));
@@ -2010,19 +2024,27 @@ static std::unique_ptr<operator_data> resolve_mark_join_result(
   // Apply SQL three-valued logic by attaching a null mask: unmatched rows become NULL when the
   // build side has a NULL key (valid == matched) or when the probe key is NULL (valid == probe key
   // validity). See the function doc comment for the derivation.
-  auto null_mask             = cudf::create_null_mask(0,
-                                          cudf::mask_state::UNALLOCATED,
-                                          stream,
-                                          left_batch.get_memory_space()->get_default_allocator());
+  auto null_mask = cudf::create_null_mask(
+    0,
+    cudf::mask_state::UNALLOCATED,
+    stream,
+    cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                           left_batch.get_memory_space()->get_default_allocator()});
   cudf::size_type null_count = 0;
   if (build_has_null) {
     auto [mask, count] = cudf::bools_to_mask(
-      mark_column->view(), stream, left_batch.get_memory_space()->get_default_allocator());
+      mark_column->view(),
+      stream,
+      cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                             left_batch.get_memory_space()->get_default_allocator()});
     null_mask          = std::move(*mask);
     null_count         = count;
   } else {
-    auto [mask, count] =
-      cudf::bitmask_and(probe_keys, stream, left_batch.get_memory_space()->get_default_allocator());
+    auto [mask, count] = cudf::bitmask_and(
+      probe_keys,
+      stream,
+      cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                             left_batch.get_memory_space()->get_default_allocator()});
     null_mask          = std::move(mask);
     null_count         = count;
   }
@@ -2057,9 +2079,9 @@ static std::unique_ptr<correlated_mark_build> make_correlated_mark_build(
   auto build        = std::make_unique<correlated_mark_build>();
   build->group_keys = group_keys;
   if (build_in_key.null_count() > 0) {
-    auto const in_key_is_null     = cudf::is_null(build_in_key, stream, mr);
-    build->null_in_key_group_keys = sirius::apply_retention_mask(
-      build->group_keys, in_key_is_null->view(), stream, cudf::get_current_device_resource_ref());
+    auto const in_key_is_null = cudf::is_null(build_in_key, stream, cudf::memory_resources{mr, mr});
+    build->null_in_key_group_keys =
+      sirius::apply_retention_mask(build->group_keys, in_key_is_null->view(), stream, mr);
     build->null_in_key_groups = make_right_filtered_join_ptr(
       build->null_in_key_group_keys->view(), cudf::null_equality::EQUAL, stream, mr);
   }
@@ -2093,7 +2115,7 @@ static std::unique_ptr<cudf::column> logical_and(cudf::column_view const& lhs,
                                 cudf::binary_operator::LOGICAL_AND,
                                 cudf::data_type{cudf::type_id::BOOL8},
                                 stream,
-                                mr);
+                                cudf::memory_resources{mr, mr});
 }
 
 /// @brief The MARK output of a correlated IN (see sirius_physical_hash_join::mark_is_correlated).
@@ -2134,7 +2156,10 @@ static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
       true, num_rows, stream, left_batch.get_memory_space()->get_default_allocator());
     if (build.null_in_key_groups) {
       auto const has_null_rows = build.null_in_key_groups->semi_join(
-        probe_groups, stream, left_batch.get_memory_space()->get_default_allocator());
+        probe_groups,
+        stream,
+        cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                               left_batch.get_memory_space()->get_default_allocator()});
       valid = scatter_bool(std::move(valid),
                            *has_null_rows,
                            false,
@@ -2148,7 +2173,10 @@ static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
     }
     if (probe_has_null) {
       auto key_valid = cudf::is_valid(
-        probe_in_key, stream, left_batch.get_memory_space()->get_default_allocator());
+        probe_in_key,
+        stream,
+        cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                               left_batch.get_memory_space()->get_default_allocator()});
       if (build.null_in_key_groups) {
         mark_column = logical_and(mark_column->view(),
                                   key_valid->view(),
@@ -2165,7 +2193,11 @@ static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
       auto const empty_rows =
         correlated_mark_groups(
           build, stream, left_batch.get_memory_space()->get_default_allocator())
-          .anti_join(probe_groups, stream, left_batch.get_memory_space()->get_default_allocator());
+          .anti_join(
+            probe_groups,
+            stream,
+            cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                                   left_batch.get_memory_space()->get_default_allocator()});
       valid = scatter_bool(std::move(valid),
                            *empty_rows,
                            true,
@@ -2173,7 +2205,10 @@ static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
                            left_batch.get_memory_space()->get_default_allocator());
     }
     auto [null_mask, null_count] = cudf::bools_to_mask(
-      valid->view(), stream, left_batch.get_memory_space()->get_default_allocator());
+      valid->view(),
+      stream,
+      cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
+                             left_batch.get_memory_space()->get_default_allocator()});
     if (null_count > 0) { mark_column->set_null_mask(std::move(*null_mask), null_count); }
   }
 
@@ -2212,7 +2247,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
       // Never probed: no build row matched.
       out = join_type == duckdb::JoinType::RIGHT_ANTI
               ? std::make_unique<cudf::table>(
-                  kept, stream, build_ro->get_memory_space()->get_default_allocator())
+                  kept,
+                  stream,
+                  cudf::memory_resources{build_ro->get_memory_space()->get_default_allocator(),
+                                         build_ro->get_memory_space()->get_default_allocator()})
               : cudf::empty_like(kept);
     } else {
       cudf::column_view const matched(cudf::data_type{cudf::type_id::BOOL8},
@@ -2222,15 +2260,24 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
                                       0);
       if (join_type == duckdb::JoinType::RIGHT_SEMI) {
         out = cudf::apply_boolean_mask(
-          kept, matched, stream, build_ro->get_memory_space()->get_default_allocator());
+          kept,
+          matched,
+          stream,
+          cudf::memory_resources{build_ro->get_memory_space()->get_default_allocator(),
+                                 build_ro->get_memory_space()->get_default_allocator()});
       } else {
-        auto const unmatched =
-          cudf::unary_operation(matched,
-                                cudf::unary_operator::NOT,
-                                stream,
-                                build_ro->get_memory_space()->get_default_allocator());
+        auto const unmatched = cudf::unary_operation(
+          matched,
+          cudf::unary_operator::NOT,
+          stream,
+          cudf::memory_resources{build_ro->get_memory_space()->get_default_allocator(),
+                                 build_ro->get_memory_space()->get_default_allocator()});
         out = cudf::apply_boolean_mask(
-          kept, unmatched->view(), stream, build_ro->get_memory_space()->get_default_allocator());
+          kept,
+          unmatched->view(),
+          stream,
+          cudf::memory_resources{build_ro->get_memory_space()->get_default_allocator(),
+                                 build_ro->get_memory_space()->get_default_allocator()});
       }
     }
     auto result = make_output(std::move(out), *build_ro->get_memory_space());
@@ -2313,7 +2360,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
                                  stream,
                                  input_batches[0].get_memory_space()->get_default_allocator());
       matched = probe_table.semi_join(
-        slot.kept_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        slot.kept_keys,
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
     } else {
       // Filtering the equality pairs is faster while they stay few; duplicate keys can multiply
       // them, so past that bound the existence-only mixed semi join runs instead.
@@ -2321,7 +2371,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
       bool const filter_pairs = pairs <= k_max_kept_build_pairs &&
                                 pairs <= k_max_kept_build_pairs_per_probe_row *
                                            static_cast<std::size_t>(probe_full.num_rows());
-      sirius::gpu_expression_translator translator(stream, cudf::get_current_device_resource_ref());
+      sirius::gpu_expression_translator translator(
+        stream, input_batches[0].get_memory_space()->get_default_allocator());
       // The mixed semi join takes the kept rows as its left table, swapping the residual's sides.
       auto const predicate = translator.translate_join_conditions(
         conditions, num_equality_conditions, conditions.size(), /*swap_sides=*/!filter_pairs);
@@ -2331,38 +2382,43 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
           "cuDF AST predicate");
       }
       if (filter_pairs) {
-        auto [probe_idx, build_idx] =
-          slot.hash_table->inner_join(probe_keys.keys,
-                                      pairs,
-                                      stream,
-                                      input_batches[0].get_memory_space()->get_default_allocator());
+        auto [probe_idx, build_idx] = slot.hash_table->inner_join(
+          probe_keys.keys,
+          pairs,
+          stream,
+          cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                 input_batches[0].get_memory_space()->get_default_allocator()});
         if (!probe_idx->is_empty()) {
           build_idx =
-            cudf::filter_join_indices(probe_full,
-                                      build_full,
-                                      *probe_idx,
-                                      *build_idx,
-                                      predicate->back(),
-                                      cudf::join_kind::INNER_JOIN,
-                                      std::nullopt,
-                                      stream,
-                                      input_batches[0].get_memory_space()->get_default_allocator())
+            cudf::filter_join_indices(
+              probe_full,
+              build_full,
+              *probe_idx,
+              *build_idx,
+              predicate->back(),
+              cudf::join_kind::INNER_JOIN,
+              std::nullopt,
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()})
               .second;
         }
         matched = std::move(build_idx);
       } else {
-        matched =
-          cudf::mixed_left_semi_join(slot.kept_keys,
-                                     probe_keys.keys,
-                                     build_full,
-                                     probe_full,
-                                     predicate->back(),
-                                     compare_nulls(),
-                                     stream,
-                                     input_batches[0].get_memory_space()->get_default_allocator());
+        matched = cudf::mixed_left_semi_join(
+          slot.kept_keys,
+          probe_keys.keys,
+          build_full,
+          probe_full,
+          predicate->back(),
+          compare_nulls(),
+          stream,
+          cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                 input_batches[0].get_memory_space()->get_default_allocator()});
       }
     }
-    kept_build::mark_rows(flags, *matched, stream);
+    kept_build::mark_rows(
+      flags, *matched, stream, input_batches[0].get_memory_space()->get_default_allocator());
   }
   // The emit task runs on another stream once every probe task has finished.
   stream.sync();
@@ -2577,7 +2633,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         // batch to get its matched left-row indices, then materialize all left rows + BOOL8 mark.
         // A zero-row build batch reaches this path rather than the no-batches fast path above.
         auto semi_indices = slot.filtered_table->semi_join(
-          probe_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+          probe_keys,
+          stream,
+          cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                 input_batches[0].get_memory_space()->get_default_allocator()});
         if (mark_is_correlated()) {
           return resolve_correlated_mark_join_result(*semi_indices,
                                                      *slot.correlated_mark,
@@ -2608,12 +2667,19 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         // batch to get the matched (SEMI) / unmatched (ANTI) left-row indices, then fall through to
         // gather_join_output, which collects the left side only (collect_right is false).
         // right_full stays default-constructed since it is never dereferenced for these join types.
-        left_indices =
-          (join_type == duckdb::JoinType::SEMI)
-            ? slot.filtered_table->semi_join(
-                probe_keys, stream, input_batches[0].get_memory_space()->get_default_allocator())
-            : slot.filtered_table->anti_join(
-                probe_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        left_indices = (join_type == duckdb::JoinType::SEMI)
+                         ? slot.filtered_table->semi_join(
+                             probe_keys,
+                             stream,
+                             cudf::memory_resources{
+                               input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()})
+                         : slot.filtered_table->anti_join(
+                             probe_keys,
+                             stream,
+                             cudf::memory_resources{
+                               input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       } else {
         right_full = slot.build_table.value()
                        .get_data()
@@ -2624,13 +2690,19 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           // Distinct hash join path (unique build keys, INNER or LEFT only).
           if (join_type == duckdb::JoinType::INNER) {
             auto result = slot.distinct_hash_table->inner_join(
-              probe_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+              probe_keys,
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()});
             left_indices  = std::move(result.first);
             right_indices = std::move(result.second);
           } else {
             // LEFT: returns only build indices; probe indices are implicit [0..N-1].
             auto build_indices = slot.distinct_hash_table->left_join(
-              probe_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+              probe_keys,
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()});
             return gather_distinct_left_join_output(left_full,
                                                     right_full,
                                                     lhs_output_columns.col_idxs,
@@ -2643,17 +2715,29 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         } else {
           if (join_type == duckdb::JoinType::INNER) {
             auto result = slot.hash_table->inner_join(
-              probe_keys, {}, stream, input_batches[0].get_memory_space()->get_default_allocator());
+              probe_keys,
+              {},
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()});
             left_indices  = std::move(result.first);
             right_indices = std::move(result.second);
           } else if (is_left_like(join_type)) {
             auto result = slot.hash_table->left_join(
-              probe_keys, {}, stream, input_batches[0].get_memory_space()->get_default_allocator());
+              probe_keys,
+              {},
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()});
             left_indices  = std::move(result.first);
             right_indices = std::move(result.second);
           } else if (join_type == duckdb::JoinType::OUTER) {
             auto result = slot.hash_table->full_join(
-              probe_keys, {}, stream, input_batches[0].get_memory_space()->get_default_allocator());
+              probe_keys,
+              {},
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()});
             left_indices  = std::move(result.first);
             right_indices = std::move(result.second);
           } else {
@@ -2688,7 +2772,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
     cudf::table_view left_eq  = left_keys_result.keys;
     cudf::table_view right_eq = right_keys_result.keys;
 
-    sirius::gpu_expression_translator translator(stream, cudf::get_current_device_resource_ref());
+    sirius::gpu_expression_translator translator(
+      stream, input_batches[0].get_memory_space()->get_default_allocator());
     auto pred =
       translator.translate_join_conditions(conditions, num_equality_conditions, conditions.size());
     if (!pred) {
@@ -2722,15 +2807,16 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
             "In sirius_physical_hash_join: failed to translate the correlated MARK join's IN key "
             "comparison to a cuDF AST predicate");
         }
-        auto semi_indices =
-          cudf::mixed_left_semi_join(left_eq,
-                                     right_eq,
-                                     cudf::table_view({left_in_key}),
-                                     cudf::table_view({right_in_key}),
-                                     in_key_pred->back(),
-                                     compare_nulls(),
-                                     stream,
-                                     input_batches[0].get_memory_space()->get_default_allocator());
+        auto semi_indices = cudf::mixed_left_semi_join(
+          left_eq,
+          right_eq,
+          cudf::table_view({left_in_key}),
+          cudf::table_view({right_in_key}),
+          in_key_pred->back(),
+          compare_nulls(),
+          stream,
+          cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                 input_batches[0].get_memory_space()->get_default_allocator()});
         auto const build =
           make_correlated_mark_build(right_eq,
                                      right_in_key,
@@ -2752,29 +2838,31 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         "operator " +
         std::to_string(this->get_operator_id()));
     } else if (join_type == duckdb::JoinType::INNER) {
-      auto result =
-        cudf::mixed_inner_join(left_eq,
-                               right_eq,
-                               left_full,
-                               right_full,
-                               pred->back(),
-                               compare_nulls(),
-                               {},
-                               stream,
-                               input_batches[0].get_memory_space()->get_default_allocator());
+      auto result = cudf::mixed_inner_join(
+        left_eq,
+        right_eq,
+        left_full,
+        right_full,
+        pred->back(),
+        compare_nulls(),
+        {},
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       left_indices  = std::move(result.first);
       right_indices = std::move(result.second);
     } else if (is_left_like(join_type)) {
-      auto result =
-        cudf::mixed_left_join(left_eq,
-                              right_eq,
-                              left_full,
-                              right_full,
-                              pred->back(),
-                              compare_nulls(),
-                              {},
-                              stream,
-                              input_batches[0].get_memory_space()->get_default_allocator());
+      auto result = cudf::mixed_left_join(
+        left_eq,
+        right_eq,
+        left_full,
+        right_full,
+        pred->back(),
+        compare_nulls(),
+        {},
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       left_indices  = std::move(result.first);
       right_indices = std::move(result.second);
     } else if (join_type == duckdb::JoinType::RIGHT) {
@@ -2787,42 +2875,46 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           "In sirius_physical_hash_join: failed to translate swapped predicate for RIGHT mixed "
           "join");
       }
-      auto result =
-        cudf::mixed_left_join(right_eq,
-                              left_eq,
-                              right_full,
-                              left_full,
-                              swapped_pred->back(),
-                              compare_nulls(),
-                              {},
-                              stream,
-                              input_batches[0].get_memory_space()->get_default_allocator());
+      auto result = cudf::mixed_left_join(
+        right_eq,
+        left_eq,
+        right_full,
+        left_full,
+        swapped_pred->back(),
+        compare_nulls(),
+        {},
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       right_indices = std::move(result.first);
       left_indices  = std::move(result.second);
     } else if (join_type == duckdb::JoinType::OUTER) {
-      auto result =
-        cudf::mixed_full_join(left_eq,
-                              right_eq,
-                              left_full,
-                              right_full,
-                              pred->back(),
-                              compare_nulls(),
-                              {},
-                              stream,
-                              input_batches[0].get_memory_space()->get_default_allocator());
+      auto result = cudf::mixed_full_join(
+        left_eq,
+        right_eq,
+        left_full,
+        right_full,
+        pred->back(),
+        compare_nulls(),
+        {},
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       left_indices  = std::move(result.first);
       right_indices = std::move(result.second);
     } else if (join_type == duckdb::JoinType::SEMI || join_type == duckdb::JoinType::ANTI) {
       left_indices =
         join_type == duckdb::JoinType::SEMI
-          ? cudf::mixed_left_semi_join(left_eq,
-                                       right_eq,
-                                       left_full,
-                                       right_full,
-                                       pred->back(),
-                                       compare_nulls(),
-                                       stream,
-                                       input_batches[0].get_memory_space()->get_default_allocator())
+          ? cudf::mixed_left_semi_join(
+              left_eq,
+              right_eq,
+              left_full,
+              right_full,
+              pred->back(),
+              compare_nulls(),
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()})
           : cudf::mixed_left_anti_join(
               left_eq,
               right_eq,
@@ -2831,7 +2923,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
               pred->back(),
               compare_nulls(),
               stream,
-              input_batches[0].get_memory_space()->get_default_allocator());
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()});
     } else if (join_type == duckdb::JoinType::RIGHT_SEMI ||
                join_type == duckdb::JoinType::RIGHT_ANTI) {
       auto swapped_pred = translator.translate_join_conditions(
@@ -2843,14 +2936,16 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       }
       right_indices =
         join_type == duckdb::JoinType::RIGHT_SEMI
-          ? cudf::mixed_left_semi_join(right_eq,
-                                       left_eq,
-                                       right_full,
-                                       left_full,
-                                       swapped_pred->back(),
-                                       compare_nulls(),
-                                       stream,
-                                       input_batches[0].get_memory_space()->get_default_allocator())
+          ? cudf::mixed_left_semi_join(
+              right_eq,
+              left_eq,
+              right_full,
+              left_full,
+              swapped_pred->back(),
+              compare_nulls(),
+              stream,
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()})
           : cudf::mixed_left_anti_join(
               right_eq,
               left_eq,
@@ -2859,7 +2954,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
               swapped_pred->back(),
               compare_nulls(),
               stream,
-              input_batches[0].get_memory_space()->get_default_allocator());
+              cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                     input_batches[0].get_memory_space()->get_default_allocator()});
     } else {
       throw std::runtime_error("Unsupported join type for mixed join: " +
                                duckdb::JoinTypeToString(join_type));
@@ -2891,13 +2987,19 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                        this->get_operator_id());
       if (join_type == duckdb::JoinType::INNER) {
         auto result = dht.inner_join(
-          left_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+          left_keys,
+          stream,
+          cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                 input_batches[0].get_memory_space()->get_default_allocator()});
         left_indices  = std::move(result.first);
         right_indices = std::move(result.second);
       } else {
         // LEFT: returns only build indices; probe indices are implicit.
         auto build_indices = dht.left_join(
-          left_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+          left_keys,
+          stream,
+          cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                 input_batches[0].get_memory_space()->get_default_allocator()});
         return gather_distinct_left_join_output(left_full,
                                                 right_full,
                                                 lhs_output_columns.col_idxs,
@@ -2908,30 +3010,33 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                 batch_telemetry());
       }
     } else if (join_type == duckdb::JoinType::INNER) {
-      auto join_result =
-        cudf::inner_join(left_keys,
-                         right_keys,
-                         compare_nulls(),
-                         stream,
-                         input_batches[0].get_memory_space()->get_default_allocator());
+      auto join_result = cudf::inner_join(
+        left_keys,
+        right_keys,
+        compare_nulls(),
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       left_indices     = std::move(join_result.first);
       right_indices    = std::move(join_result.second);
     } else if (is_left_like(join_type)) {
-      auto join_result =
-        cudf::left_join(left_keys,
-                        right_keys,
-                        compare_nulls(),
-                        stream,
-                        input_batches[0].get_memory_space()->get_default_allocator());
+      auto join_result = cudf::left_join(
+        left_keys,
+        right_keys,
+        compare_nulls(),
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       left_indices     = std::move(join_result.first);
       right_indices    = std::move(join_result.second);
     } else if (join_type == duckdb::JoinType::RIGHT) {
-      auto join_result =
-        cudf::left_join(right_keys,
-                        left_keys,
-                        compare_nulls(),
-                        stream,
-                        input_batches[0].get_memory_space()->get_default_allocator());
+      auto join_result = cudf::left_join(
+        right_keys,
+        left_keys,
+        compare_nulls(),
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       right_indices    = std::move(join_result.first);
       left_indices     = std::move(join_result.second);
     } else if (join_type == duckdb::JoinType::SEMI) {
@@ -2941,7 +3046,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                  stream,
                                  input_batches[0].get_memory_space()->get_default_allocator());
       left_indices = filtered_join_object.semi_join(
-        left_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        left_keys,
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
     } else if (join_type == duckdb::JoinType::RIGHT_SEMI) {
       auto filtered_join_object =
         make_right_filtered_join(left_keys,
@@ -2949,7 +3057,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                  stream,
                                  input_batches[0].get_memory_space()->get_default_allocator());
       right_indices = filtered_join_object.semi_join(
-        right_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        right_keys,
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
     } else if (join_type == duckdb::JoinType::ANTI) {
       auto filtered_join_object =
         make_right_filtered_join(right_keys,
@@ -2957,7 +3068,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                  stream,
                                  input_batches[0].get_memory_space()->get_default_allocator());
       left_indices = filtered_join_object.anti_join(
-        left_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        left_keys,
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
     } else if (join_type == duckdb::JoinType::RIGHT_ANTI) {
       auto filtered_join_object =
         make_right_filtered_join(left_keys,
@@ -2965,7 +3079,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                  stream,
                                  input_batches[0].get_memory_space()->get_default_allocator());
       right_indices = filtered_join_object.anti_join(
-        right_keys, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        right_keys,
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
     } else if (join_type == duckdb::JoinType::MARK) {
       // MARK join: output ALL left rows + a BOOL8 column indicating match presence.
       // Use a semi join to find which left rows have matches in the right table; both APIs
@@ -3019,7 +3136,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                               stream,
                               input_batches[0].get_memory_space()->get_default_allocator());
         return resolve_marks(*mark_join_object.semi_join(
-          right_keys, stream, input_batches[0].get_memory_space()->get_default_allocator()));
+          right_keys,
+          stream,
+          cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                                 input_batches[0].get_memory_space()->get_default_allocator()}));
       }
       auto filtered_join_object =
         make_right_filtered_join(right_keys,
@@ -3027,14 +3147,18 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                  stream,
                                  input_batches[0].get_memory_space()->get_default_allocator());
       return resolve_marks(*filtered_join_object.semi_join(
-        left_keys, stream, input_batches[0].get_memory_space()->get_default_allocator()));
+        left_keys,
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()}));
     } else if (join_type == duckdb::JoinType::OUTER) {
-      auto join_result =
-        cudf::full_join(left_keys,
-                        right_keys,
-                        compare_nulls(),
-                        stream,
-                        input_batches[0].get_memory_space()->get_default_allocator());
+      auto join_result = cudf::full_join(
+        left_keys,
+        right_keys,
+        compare_nulls(),
+        stream,
+        cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
+                               input_batches[0].get_memory_space()->get_default_allocator()});
       left_indices     = std::move(join_result.first);
       right_indices    = std::move(join_result.second);
     } else {

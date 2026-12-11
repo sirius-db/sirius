@@ -68,12 +68,12 @@ bool order_partials_by_first_key(std::vector<cudf::table_view>& views,
     if (view.num_rows() == 0 || view.column(0).has_nulls()) { return false; }
     first_rows.push_back(cudf::slice(view.column(0), {0, 1}, stream)[0]);
   }
-  auto const first_keys = cudf::concatenate(first_rows, stream, mr);
+  auto const first_keys = cudf::concatenate(first_rows, stream, cudf::memory_resources{mr, mr});
   auto const order      = cudf::stable_sorted_order(cudf::table_view({first_keys->view()}),
                                                     {cudf::order::ASCENDING},
                                                     {cudf::null_order::AFTER},
                                                stream,
-                                               mr);
+                                               cudf::memory_resources{mr, mr});
   std::vector<cudf::size_type> host_order(views.size());
   CUDF_CUDA_TRY(cudaMemcpyAsync(host_order.data(),
                                 order->view().data<cudf::size_type>(),
@@ -149,7 +149,10 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_ungrouped_aggregate
       "mismatch between num columns and num aggregates in `merge_ungrouped_aggregate()`");
   }
   auto concatenated =
-    cudf::concatenate(input_cudf_table_views, stream, memory_space.get_default_allocator());
+    cudf::concatenate(input_cudf_table_views,
+                      stream,
+                      cudf::memory_resources{memory_space.get_default_allocator(),
+                                             memory_space.get_default_allocator()});
 
   // Aggregate on the concatenated table
   std::vector<std::unique_ptr<cudf::column>> output_cudf_cols;
@@ -226,21 +229,36 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_ungrouped_aggregate
       if (aggregates[c] != cudf::aggregation::Kind::NTH_ELEMENT || count_index < 0 ||
           count_index >= concatenated->num_columns())
         throw std::invalid_argument("Invalid FIRST row-count column");
-      cudf::numeric_scalar<int64_t> zero(0, true, stream, memory_space.get_default_allocator());
-      auto keep         = cudf::binary_operation(concatenated->get_column(count_index).view(),
-                                         zero,
-                                         cudf::binary_operator::GREATER,
-                                         cudf::data_type{cudf::type_id::BOOL8},
-                                         stream,
-                                         memory_space.get_default_allocator());
+      cudf::numeric_scalar<int64_t> zero(
+        0,
+        true,
+        stream,
+        cudf::memory_resources{memory_space.get_default_allocator(),
+                               memory_space.get_default_allocator()});
+      auto keep =
+        cudf::binary_operation(concatenated->get_column(count_index).view(),
+                               zero,
+                               cudf::binary_operator::GREATER,
+                               cudf::data_type{cudf::type_id::BOOL8},
+                               stream,
+                               cudf::memory_resources{memory_space.get_default_allocator(),
+                                                      memory_space.get_default_allocator()});
       nonempty_partials = sirius::apply_retention_mask(
         cudf::table_view{{values}}, keep->view(), stream, memory_space.get_default_allocator());
       values = nonempty_partials->view().column(0);
     }
-    auto output_scalar = cudf::reduce(
-      values, *reduce_aggregation, output_type, stream, memory_space.get_default_allocator());
-    output_cudf_cols.push_back(cudf::make_column_from_scalar(
-      *output_scalar, 1, stream, memory_space.get_default_allocator()));
+    auto output_scalar = cudf::reduce(values,
+                                      *reduce_aggregation,
+                                      output_type,
+                                      stream,
+                                      cudf::memory_resources{memory_space.get_default_allocator(),
+                                                             memory_space.get_default_allocator()});
+    output_cudf_cols.push_back(
+      cudf::make_column_from_scalar(*output_scalar,
+                                    1,
+                                    stream,
+                                    cudf::memory_resources{memory_space.get_default_allocator(),
+                                                           memory_space.get_default_allocator()}));
   }
   auto output_cudf_table = std::make_unique<cudf::table>(std::move(output_cudf_cols));
 
@@ -315,14 +333,15 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
     if (std::ranges::none_of(input_cudf_table_views, has_wide)) { continue; }
     for (auto& view : input_cudf_table_views) {
       if (has_wide(view)) { continue; }
-      widened_partials.push_back(
-        cudf::cast(view.column(col_id), wide_integer_sum_type(), stream, mr));
+      widened_partials.push_back(cudf::cast(
+        view.column(col_id), wide_integer_sum_type(), stream, cudf::memory_resources{mr, mr}));
       std::vector<cudf::column_view> columns(view.begin(), view.end());
       columns[col_id] = widened_partials.back()->view();
       view            = cudf::table_view(columns);
     }
   }
-  auto concatenated = cudf::concatenate(input_cudf_table_views, stream, mr);
+  auto concatenated =
+    cudf::concatenate(input_cudf_table_views, stream, cudf::memory_resources{mr, mr});
   widened_partials.clear();
 
   // INT64 partials of a wide integer SUM are merged in INT64 only while their total magnitude
@@ -332,7 +351,7 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
     auto const col = concatenated->view().column(col_id);
     if (col.type().id() == cudf::type_id::INT64 && partial_sums_may_overflow(col, stream, mr)) {
       widened_inputs[col_id - num_group_cols] =
-        cudf::cast(col, wide_integer_sum_type(), stream, mr);
+        cudf::cast(col, wide_integer_sum_type(), stream, cudf::memory_resources{mr, mr});
     }
   }
 
@@ -375,8 +394,8 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
         auto ndv     = adc.estimate(stream);
         double ratio = static_cast<double>(ndv) / col.size();
         if (ratio < dict_encode_max_ratio) {
-          auto encoded =
-            cudf::dictionary::encode(col, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+          auto encoded = cudf::dictionary::encode(
+            col, cudf::data_type{cudf::type_id::INT32}, stream, cudf::memory_resources{mr, mr});
           group_cols.push_back(encoded->view());
           encoded_key_owners.push_back(std::move(encoded));
           SIRIUS_LOG_DEBUG(
@@ -408,7 +427,7 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
     }
   }
   bool const keys_sorted =
-    try_sorted_merge && group_cols.size() == 1 && keys_ascending(group_cols[0], stream);
+    try_sorted_merge && group_cols.size() == 1 && keys_ascending(group_cols[0], stream, mr);
   SIRIUS_LOG_DEBUG("merge_grouped_agg: sorted-key check tried={} rows={} batches={} sorted={}",
                    try_sorted_merge,
                    concatenated->num_rows(),
@@ -476,14 +495,14 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
   }
 
   // Call cudf groupby and populate output columns
-  auto groupby_result = grpby_obj.aggregate(requests, stream, mr);
+  auto groupby_result = grpby_obj.aggregate(requests, stream, cudf::memory_resources{mr, mr});
   auto output_cols    = groupby_result.first->release();
 
   // Decode dictionary-encoded group key columns back to STRING
   for (size_t i = 0; i < static_cast<size_t>(num_group_cols); i++) {
     if (output_cols[i]->type().id() == cudf::type_id::DICTIONARY32) {
       cudf::dictionary_column_view dict_view(output_cols[i]->view());
-      output_cols[i] = cudf::dictionary::decode(dict_view, stream, mr);
+      output_cols[i] = cudf::dictionary::decode(dict_view, stream, cudf::memory_resources{mr, mr});
     }
   }
 
@@ -551,7 +570,8 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_order_by(
                                   column_order,
                                   null_precedence,
                                   stream,
-                                  memory_space.get_default_allocator());
+                                  cudf::memory_resources{memory_space.get_default_allocator(),
+                                                         memory_space.get_default_allocator()});
 
   // Create the output data batch
   return make_data_batch(std::move(output_table), memory_space, stream, telemetry_info);

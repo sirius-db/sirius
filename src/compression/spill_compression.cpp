@@ -33,6 +33,7 @@
 #include <absl/cleanup/cleanup.h>
 #include <api/compressed_table_io.hpp>
 #include <api/simpatico_codegen.hpp>
+#include <codegen/plan/compressed_table_io_detail.hpp>
 #include <codegen/util/stream_pool.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/error.hpp>
@@ -463,8 +464,8 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
     out.table = simpatico::compress_with_plan(view, plan, stream, mr, {});
   }
 
-  auto const error = simpatico::build_compressed_table_header(
-    out.table, out.header, out.buffers, out.payload_bytes, stream);
+  auto const error = simpatico::detail::build_compressed_table_header(
+    out.table, out.header, out.buffers, out.payload_bytes, stream, mr);
   if (!error.empty()) { throw std::runtime_error("build_compressed_table_header: " + error); }
 
   auto const compressed_bytes = out.header.size() + out.payload_bytes;

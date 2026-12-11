@@ -515,10 +515,12 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
                                 stream.get()));
   cudf::column_view const gather_view(
     cudf::data_type{cudf::type_id::INT32}, num_groups, gather_map.data(), nullptr, 0);
-  auto output_columns =
-    cudf::gather(
-      cudf::table_view(key_views), gather_view, cudf::out_of_bounds_policy::DONT_CHECK, stream, mr)
-      ->release();
+  auto output_columns = cudf::gather(cudf::table_view(key_views),
+                                     gather_view,
+                                     cudf::out_of_bounds_policy::DONT_CHECK,
+                                     stream,
+                                     cudf::memory_resources{mr, mr})
+                          ->release();
 
   int const slot_stride = num_sum_columns + 1;
   for (std::size_t agg_idx = 0; agg_idx < aggregates.size(); ++agg_idx) {
@@ -528,11 +530,16 @@ std::unique_ptr<cudf::table> try_low_cardinality_groupby(
     cudf::data_type const output_type =
       is_decimal_sum ? cudf::data_type{cudf::type_id::DECIMAL128, input_type.scale()}
                      : cudf::data_type{cudf::type_id::INT64};
-    auto output              = is_decimal_sum
-                                 ? cudf::make_fixed_point_column(
-                        output_type, num_groups, cudf::mask_state::UNALLOCATED, stream, mr)
-                                 : cudf::make_numeric_column(
-                        output_type, num_groups, cudf::mask_state::UNALLOCATED, stream, mr);
+    auto output              = is_decimal_sum ? cudf::make_fixed_point_column(output_type,
+                                                                 num_groups,
+                                                                 cudf::mask_state::UNALLOCATED,
+                                                                 stream,
+                                                                 cudf::memory_resources{mr, mr})
+                                              : cudf::make_numeric_column(output_type,
+                                                             num_groups,
+                                                             cudf::mask_state::UNALLOCATED,
+                                                             stream,
+                                                             cudf::memory_resources{mr, mr});
     int const extract_blocks = (num_groups + block_size - 1) / block_size;
     if (is_decimal_sum) {
       extract_kernel<__int128_t>

@@ -98,13 +98,17 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
 {
   if (type.id() == cudf::type_id::DECIMAL128 && type.scale() == 0) {
     return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
-      value.template operator()<__int128_t>(), numeric::scale_type{0}, true, stream, mr);
+      value.template operator()<__int128_t>(),
+      numeric::scale_type{0},
+      true,
+      stream,
+      cudf::memory_resources{mr, mr});
   }
   if (!cudf::is_integral_not_bool(type) || cudf::is_unsigned(type)) { return nullptr; }
   return cudf::type_dispatcher(type, [&]<typename T>() -> std::unique_ptr<cudf::scalar> {
     if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
       return std::make_unique<cudf::numeric_scalar<T>>(
-        value.template operator()<T>(), true, stream, mr);
+        value.template operator()<T>(), true, stream, cudf::memory_resources{mr, mr});
     } else {
       throw internal_exception("expected a signed integer type");
     }
@@ -151,10 +155,12 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
   // Comparisons need a column on one side. Retain only one row for a scalar; the caller
   // keeps the original scalar for cuDF's scalar-column arithmetic overload.
   auto left_scalar        = left_result.is_scalar()
-                              ? cudf::make_column_from_scalar(left_result.get_scalar(), 1, stream, mr)
+                              ? cudf::make_column_from_scalar(
+                           left_result.get_scalar(), 1, stream, cudf::memory_resources{mr, mr})
                               : nullptr;
   auto right_scalar       = right_result.is_scalar()
-                              ? cudf::make_column_from_scalar(right_result.get_scalar(), 1, stream, mr)
+                              ? cudf::make_column_from_scalar(
+                            right_result.get_scalar(), 1, stream, cudf::memory_resources{mr, mr})
                               : nullptr;
   auto const left         = left_scalar ? left_scalar->view() : left_result.get_column_view();
   auto const right        = right_scalar ? right_scalar->view() : right_result.get_column_view();
@@ -163,15 +169,24 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
   // preserving its validity; scalar_column_view is supported by transform, not binary_operation.
   auto combine = [&](cudf::column_view lhs, cudf::column_view rhs, cudf::binary_operator op) {
     if (lhs.size() == rhs.size()) {
-      return cudf::binary_operation(lhs, rhs, op, boolean_type, stream, mr);
+      return cudf::binary_operation(
+        lhs, rhs, op, boolean_type, stream, cudf::memory_resources{mr, mr});
     }
-    auto const scalar = cudf::get_element(lhs.size() == 1 ? lhs : rhs, 0, stream, mr);
-    return lhs.size() == 1 ? cudf::binary_operation(*scalar, rhs, op, boolean_type, stream, mr)
-                           : cudf::binary_operation(lhs, *scalar, op, boolean_type, stream, mr);
+    auto const scalar =
+      cudf::get_element(lhs.size() == 1 ? lhs : rhs, 0, stream, cudf::memory_resources{mr, mr});
+    return lhs.size() == 1
+             ? cudf::binary_operation(
+                 *scalar, rhs, op, boolean_type, stream, cudf::memory_resources{mr, mr})
+             : cudf::binary_operation(
+                 lhs, *scalar, op, boolean_type, stream, cudf::memory_resources{mr, mr});
   };
-  auto const zero = cudf::numeric_scalar<int32_t>(0, true, stream, mr);
-  auto is_zero =
-    cudf::binary_operation(right, zero, cudf::binary_operator::EQUAL, boolean_type, stream, mr);
+  auto const zero = cudf::numeric_scalar<int32_t>(0, true, stream, cudf::memory_resources{mr, mr});
+  auto is_zero    = cudf::binary_operation(right,
+                                        zero,
+                                        cudf::binary_operator::EQUAL,
+                                        boolean_type,
+                                        stream,
+                                        cudf::memory_resources{mr, mr});
 
   // HUGEINT's DECIMAL128 carrier gets its minimum too; SQL DECIMAL(38, 0) cannot reach it.
   auto const minimum = make_signed_scalar(
@@ -181,19 +196,29 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
   std::unique_ptr<cudf::column> is_minus_one;
   std::unique_ptr<cudf::column> exceptional;
   if (minimum) {
-    auto const minus_one = cudf::numeric_scalar<int32_t>(-1, true, stream, mr);
-    auto is_minimum      = cudf::binary_operation(
-      left, *minimum, cudf::binary_operator::EQUAL, boolean_type, stream, mr);
-    is_minus_one = cudf::binary_operation(
-      right, minus_one, cudf::binary_operator::EQUAL, boolean_type, stream, mr);
+    auto const minus_one =
+      cudf::numeric_scalar<int32_t>(-1, true, stream, cudf::memory_resources{mr, mr});
+    auto is_minimum = cudf::binary_operation(left,
+                                             *minimum,
+                                             cudf::binary_operator::EQUAL,
+                                             boolean_type,
+                                             stream,
+                                             cudf::memory_resources{mr, mr});
+    is_minus_one    = cudf::binary_operation(right,
+                                          minus_one,
+                                          cudf::binary_operator::EQUAL,
+                                          boolean_type,
+                                          stream,
+                                          cudf::memory_resources{mr, mr});
     auto overflow =
       combine(is_minimum->view(), is_minus_one->view(), cudf::binary_operator::LOGICAL_AND);
     exceptional = combine(is_zero->view(), overflow->view(), cudf::binary_operator::LOGICAL_OR);
   }
   // A zero divisor is harmless when the numerator is NULL. Right-side NULLs have already
   // propagated through the comparisons; contains ignores every invalid predicate row.
-  auto left_valid       = cudf::is_valid(left, stream, mr);
-  auto const true_value = cudf::numeric_scalar<bool>(true, true, stream, mr);
+  auto left_valid = cudf::is_valid(left, stream, cudf::memory_resources{mr, mr});
+  auto const true_value =
+    cudf::numeric_scalar<bool>(true, true, stream, cudf::memory_resources{mr, mr});
   // Whether @p predicate is true on a row whose numerator is valid. Synchronizes the stream.
   auto const holds = [&](cudf::column_view predicate) {
     auto const on_valid_numerators =
@@ -207,7 +232,8 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
     if (auto one =
           make_signed_scalar(right.type(), []<typename T>() { return T{1}; }, stream, mr)) {
       if (right_result.is_scalar()) { return evaluate_result(std::move(one)); }
-      return evaluate_result(cudf::copy_if_else(*one, right, is_minus_one->view(), stream, mr));
+      return evaluate_result(cudf::copy_if_else(
+        *one, right, is_minus_one->view(), stream, cudf::memory_resources{mr, mr}));
     }
   }
   throw not_implemented_exception(
@@ -302,7 +328,7 @@ bool holds_signed_minimum(cudf::column_view const& column,
     cudf::type_dispatcher(column.type(), [&]<typename T>() -> std::unique_ptr<cudf::scalar> {
       if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
         return std::make_unique<cudf::numeric_scalar<T>>(
-          std::numeric_limits<T>::lowest(), true, stream, mr);
+          std::numeric_limits<T>::lowest(), true, stream, cudf::memory_resources{mr, mr});
       } else {
         throw internal_exception("holds_signed_minimum needs a signed integer type");
       }
@@ -369,7 +395,8 @@ void expression_evaluator::require_hugeint_arithmetic_in_range(
                                evaluate_result const& operand) -> std::optional<unsigned __int128> {
     if (auto const bound = hugeint_magnitude_bound(node)) { return bound; }
     if (operand.is_scalar()) {
-      auto const column = cudf::make_column_from_scalar(operand.get_scalar(), 1, _stream, _mr);
+      auto const column = cudf::make_column_from_scalar(
+        operand.get_scalar(), 1, _stream, cudf::memory_resources{_mr, _mr});
       return column_magnitude(column->view(), _stream, _mr);
     }
     return column_magnitude(operand.get_column_view(), _stream, _mr);
@@ -466,7 +493,8 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::function_call const&
       !cudf::is_numeric(declared_type)) {
     return result;
   }
-  return evaluate_result(cudf::cast(result.get_column_view(), declared_type, _stream, _mr));
+  return evaluate_result(
+    cudf::cast(result.get_column_view(), declared_type, _stream, cudf::memory_resources{_mr, _mr}));
 }
 
 evaluate_result expression_evaluator::evaluate_function_kernel(
@@ -482,9 +510,11 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       throw not_implemented_exception("array_extract struct index is out of range");
     }
     auto const child = struct_view.get_sliced_child(static_cast<int>(one_based - 1), _stream);
-    auto result      = std::make_unique<cudf::column>(child, _stream, _mr);
+    auto result = std::make_unique<cudf::column>(child, _stream, cudf::memory_resources{_mr, _mr});
     auto [mask, null_count] =
-      cudf::bitmask_and(cudf::table_view{{source.get_column_view(), result->view()}}, _stream, _mr);
+      cudf::bitmask_and(cudf::table_view{{source.get_column_view(), result->view()}},
+                        _stream,
+                        cudf::memory_resources{_mr, _mr});
     result->set_null_mask(std::move(mask), null_count);
     return evaluate_result(std::move(result));
   }
@@ -503,7 +533,7 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     std::unique_ptr<cudf::column> promoted;
     // Widen before summing: a wide output type alone can still accumulate in INT64.
     if (cudf::is_fixed_point(reduction_type) && input_type != reduction_type) {
-      promoted = cudf::cast(values, reduction_type, _stream, _mr);
+      promoted = cudf::cast(values, reduction_type, _stream, cudf::memory_resources{_mr, _mr});
       values   = promoted->view();
     }
     auto const offsets = cudf::device_span<cudf::size_type const>{
@@ -511,23 +541,30 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     auto const aggregation = exact_avg || operation == "sum"
                                ? cudf::make_sum_aggregation<cudf::segmented_reduce_aggregation>()
                                : cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>();
-    auto result            = cudf::segmented_reduce(
-      values, offsets, *aggregation, reduction_type, cudf::null_policy::EXCLUDE, _stream, _mr);
+    auto result            = cudf::segmented_reduce(values,
+                                         offsets,
+                                         *aggregation,
+                                         reduction_type,
+                                         cudf::null_policy::EXCLUDE,
+                                         _stream,
+                                         cudf::memory_resources{_mr, _mr});
     if (exact_avg) {
       // Count valid elements in each list and divide the exact sum before rounding to DOUBLE.
-      auto const valid = cudf::is_valid(values, _stream, _mr);
+      auto const valid = cudf::is_valid(values, _stream, cudf::memory_resources{_mr, _mr});
       auto const count = cudf::segmented_reduce(valid->view(),
                                                 offsets,
                                                 *aggregation,
                                                 cudf::data_type{cudf::type_id::INT64},
                                                 cudf::null_policy::EXCLUDE,
                                                 _stream,
-                                                _mr);
+                                                cudf::memory_resources{_mr, _mr});
       result           = op::list_average_as_double(
         result->view(), count->view(), alt.list_avg_uses_double(), _stream, _mr);
     }
     auto [mask, null_count] =
-      cudf::bitmask_and(cudf::table_view{{input.get_column_view(), result->view()}}, _stream, _mr);
+      cudf::bitmask_and(cudf::table_view{{input.get_column_view(), result->view()}},
+                        _stream,
+                        cudf::memory_resources{_mr, _mr});
     result->set_null_mask(std::move(mask), null_count);
     return evaluate_result(std::move(result));
   }
@@ -540,7 +577,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     if (!list_view.is_empty() &&
         (list_view.offset() != 0 ||
          cudf::lists_column_view{list_view}.offsets().size() - 1 != list_view.size())) {
-      normalized = std::make_unique<cudf::column>(list_view, _stream, _mr);
+      normalized =
+        std::make_unique<cudf::column>(list_view, _stream, cudf::memory_resources{_mr, _mr});
       list_view  = normalized->view();
     }
     auto const lists       = cudf::lists_column_view{list_view};
@@ -549,16 +587,21 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     expression_evaluator lambda{*args[1], _mr, _stream, _policy};
     auto result_table = lambda.evaluate(cudf::table_view{{child}});
     auto output       = result_table->release();
-    auto offsets =
-      lists.size() == 0
-        ? cudf::make_column_from_scalar(
-            cudf::numeric_scalar<cudf::size_type>{0, true, _stream, _mr}, 1, _stream, _mr)
-        : std::make_unique<cudf::column>(lists.offsets(), _stream, _mr);
-    return evaluate_result(cudf::make_lists_column(lists.size(),
-                                                   std::move(offsets),
-                                                   std::move(output[0]),
-                                                   lists.null_count(),
-                                                   cudf::copy_bitmask(list_view, _stream, _mr)));
+    auto offsets      = lists.size() == 0
+                          ? cudf::make_column_from_scalar(
+                         cudf::numeric_scalar<cudf::size_type>{
+                           0, true, _stream, cudf::memory_resources{_mr, _mr}},
+                         1,
+                         _stream,
+                         cudf::memory_resources{_mr, _mr})
+                          : std::make_unique<cudf::column>(
+                         lists.offsets(), _stream, cudf::memory_resources{_mr, _mr});
+    return evaluate_result(cudf::make_lists_column(
+      lists.size(),
+      std::move(offsets),
+      std::move(output[0]),
+      lists.null_count(),
+      cudf::copy_bitmask(list_view, _stream, cudf::memory_resources{_mr, _mr})));
   }
   if (resolved_id == function_id::list_zip) {
     std::vector<evaluate_result> inputs;
@@ -579,41 +622,54 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
         0,
         std::move(empty_fields),
         0,
-        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr),
+        cudf::create_null_mask(
+          0, cudf::mask_state::UNALLOCATED, _stream, cudf::memory_resources{_mr, _mr}),
         _stream,
-        _mr);
-      auto const zero = cudf::numeric_scalar<cudf::size_type>{0, true, _stream, _mr};
-      auto offsets    = cudf::make_column_from_scalar(zero, 1, _stream, _mr);
+        cudf::memory_resources{_mr, _mr});
+      auto const zero =
+        cudf::numeric_scalar<cudf::size_type>{0, true, _stream, cudf::memory_resources{_mr, _mr}};
+      auto offsets =
+        cudf::make_column_from_scalar(zero, 1, _stream, cudf::memory_resources{_mr, _mr});
       return evaluate_result(cudf::make_lists_column(
         0,
         std::move(offsets),
         std::move(empty_struct),
         0,
-        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr)));
+        cudf::create_null_mask(
+          0, cudf::mask_state::UNALLOCATED, _stream, cudf::memory_resources{_mr, _mr})));
     }
-    auto const zero = cudf::numeric_scalar<cudf::size_type>{0, true, _stream, _mr};
-    auto const one  = cudf::numeric_scalar<cudf::size_type>{1, true, _stream, _mr};
+    auto const zero =
+      cudf::numeric_scalar<cudf::size_type>{0, true, _stream, cudf::memory_resources{_mr, _mr}};
+    auto const one =
+      cudf::numeric_scalar<cudf::size_type>{1, true, _stream, cudf::memory_resources{_mr, _mr}};
     std::vector<std::unique_ptr<cudf::column>> counts;
     counts.reserve(lists.size());
     for (auto const& list : lists) {
-      auto count = cudf::lists::count_elements(list, _stream, _mr);
-      counts.push_back(cudf::replace_nulls(count->view(), zero, _stream, _mr));
+      auto count = cudf::lists::count_elements(list, _stream, cudf::memory_resources{_mr, _mr});
+      counts.push_back(
+        cudf::replace_nulls(count->view(), zero, _stream, cudf::memory_resources{_mr, _mr}));
     }
-    auto widths = std::make_unique<cudf::column>(counts.front()->view(), _stream, _mr);
+    auto widths = std::make_unique<cudf::column>(
+      counts.front()->view(), _stream, cudf::memory_resources{_mr, _mr});
     for (std::size_t i = 1; i < counts.size(); ++i) {
       widths = cudf::binary_operation(widths->view(),
                                       counts[i]->view(),
                                       cudf::binary_operator::NULL_MAX,
                                       cudf::data_type{cudf::type_id::INT32},
                                       _stream,
-                                      _mr);
+                                      cudf::memory_resources{_mr, _mr});
     }
     auto const sum = cudf::make_sum_aggregation<cudf::scan_aggregation>();
-    auto ends      = cudf::scan(
-      widths->view(), *sum, cudf::scan_type::INCLUSIVE, cudf::null_policy::EXCLUDE, _stream, _mr);
-    auto zero_column = cudf::make_column_from_scalar(zero, 1, _stream, _mr);
+    auto ends      = cudf::scan(widths->view(),
+                           *sum,
+                           cudf::scan_type::INCLUSIVE,
+                           cudf::null_policy::EXCLUDE,
+                           _stream,
+                           cudf::memory_resources{_mr, _mr});
+    auto zero_column =
+      cudf::make_column_from_scalar(zero, 1, _stream, cudf::memory_resources{_mr, _mr});
     std::array<cudf::column_view, 2> offset_parts{zero_column->view(), ends->view()};
-    auto offsets = cudf::concatenate(offset_parts, _stream, _mr);
+    auto offsets = cudf::concatenate(offset_parts, _stream, cudf::memory_resources{_mr, _mr});
     auto starts  = cudf::slice(offsets->view(), {0, rows}, _stream)[0];
 
     // Repeating row starts and each input's offsets/counts creates one row per
@@ -625,18 +681,20 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
         cudf::slice(lists[i].offsets(), {lists[i].offset(), lists[i].offset() + rows}, _stream)[0]);
       repeat_columns.push_back(counts[i]->view());
     }
-    auto repeated = cudf::repeat(cudf::table_view{repeat_columns}, widths->view(), _stream, _mr);
+    auto repeated = cudf::repeat(
+      cudf::table_view{repeat_columns}, widths->view(), _stream, cudf::memory_resources{_mr, _mr});
     auto const elements = repeated->num_rows();
-    auto positions      = cudf::sequence(elements, zero, one, _stream, _mr);
-    auto const flat     = cudf::binary_operation(positions->view(),
+    auto positions = cudf::sequence(elements, zero, one, _stream, cudf::memory_resources{_mr, _mr});
+    auto const flat = cudf::binary_operation(positions->view(),
                                              repeated->view().column(0),
                                              cudf::binary_operator::SUB,
                                              cudf::data_type{cudf::type_id::INT32},
                                              _stream,
-                                             _mr);
+                                             cudf::memory_resources{_mr, _mr});
     std::vector<std::unique_ptr<cudf::column>> fields;
     fields.reserve(lists.size());
-    auto const missing = cudf::numeric_scalar<cudf::size_type>{-1, true, _stream, _mr};
+    auto const missing =
+      cudf::numeric_scalar<cudf::size_type>{-1, true, _stream, cudf::memory_resources{_mr, _mr}};
     for (std::size_t i = 0; i < lists.size(); ++i) {
       auto const offsets_i = repeated->view().column(1 + 2 * i);
       auto const counts_i  = repeated->view().column(2 + 2 * i);
@@ -645,21 +703,21 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
                                                     cudf::binary_operator::ADD,
                                                     cudf::data_type{cudf::type_id::INT32},
                                                     _stream,
-                                                    _mr);
+                                                    cudf::memory_resources{_mr, _mr});
       auto const valid     = cudf::binary_operation(flat->view(),
                                                 counts_i,
                                                 cudf::binary_operator::LESS,
                                                 cudf::data_type{cudf::type_id::BOOL8},
                                                 _stream,
-                                                _mr);
-      auto const indices =
-        cudf::copy_if_else(candidate->view(), missing, valid->view(), _stream, _mr);
+                                                cudf::memory_resources{_mr, _mr});
+      auto const indices   = cudf::copy_if_else(
+        candidate->view(), missing, valid->view(), _stream, cudf::memory_resources{_mr, _mr});
       auto gathered         = cudf::gather(cudf::table_view{{lists[i].child()}},
                                    indices->view(),
                                    cudf::out_of_bounds_policy::NULLIFY,
                                    cudf::negative_index_policy::NOT_ALLOWED,
                                    _stream,
-                                   _mr);
+                                   cudf::memory_resources{_mr, _mr});
       auto gathered_columns = gathered->release();
       fields.push_back(std::move(gathered_columns.front()));
     }
@@ -667,15 +725,17 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       elements,
       std::move(fields),
       0,
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, _stream, cudf::memory_resources{_mr, _mr}),
       _stream,
-      _mr);
+      cudf::memory_resources{_mr, _mr});
     return evaluate_result(cudf::make_lists_column(
       rows,
       std::move(offsets),
       std::move(struct_values),
       0,
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr)));
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, _stream, cudf::memory_resources{_mr, _mr})));
   }
   auto const output_type = sirius::require_cudf_type(alt.return_type());
 
@@ -685,7 +745,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     auto as_transform_input = [&](evaluate_result& value) -> cudf::transform_input {
       if (!value.is_scalar()) { return value.get_column_view(); }
       // Retain the one-row column in the evaluation result while its view is broadcast.
-      value = evaluate_result(cudf::make_column_from_scalar(value.get_scalar(), 1, _stream, _mr));
+      value = evaluate_result(cudf::make_column_from_scalar(
+        value.get_scalar(), 1, _stream, cudf::memory_resources{_mr, _mr}));
       return cudf::scalar_column_view{value.get_column_view()};
     };
     auto const left_input  = as_transform_input(left);
@@ -711,15 +772,27 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       require_hugeint_arithmetic_in_range(alt, left, right);
     }
     if (left.is_scalar()) {
-      return evaluate_result(cudf::binary_operation(
-        left.get_scalar(), right.get_column_view(), op, output_type, _stream, _mr));
+      return evaluate_result(cudf::binary_operation(left.get_scalar(),
+                                                    right.get_column_view(),
+                                                    op,
+                                                    output_type,
+                                                    _stream,
+                                                    cudf::memory_resources{_mr, _mr}));
     }
     if (right.is_scalar()) {
-      return evaluate_result(cudf::binary_operation(
-        left.get_column_view(), right.get_scalar(), op, output_type, _stream, _mr));
+      return evaluate_result(cudf::binary_operation(left.get_column_view(),
+                                                    right.get_scalar(),
+                                                    op,
+                                                    output_type,
+                                                    _stream,
+                                                    cudf::memory_resources{_mr, _mr}));
     }
-    return evaluate_result(cudf::binary_operation(
-      left.get_column_view(), right.get_column_view(), op, output_type, _stream, _mr));
+    return evaluate_result(cudf::binary_operation(left.get_column_view(),
+                                                  right.get_column_view(),
+                                                  op,
+                                                  output_type,
+                                                  _stream,
+                                                  cudf::memory_resources{_mr, _mr}));
   };
   if (resolved_id == function_id::add) {
     return execute_numeric_binary_func(cudf::binary_operator::ADD);
@@ -741,15 +814,15 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
   if (resolved_id == function_id::negate) {
     auto input = evaluate(*args[0], evaluation_mode::MATERIALIZE);
     if (input.is_scalar()) {
-      input = evaluate_result(
-        cudf::make_column_from_scalar(input.get_scalar(), _input_table.num_rows(), _stream, _mr));
+      input = evaluate_result(cudf::make_column_from_scalar(
+        input.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr}));
     }
     auto const column = input.get_column_view();
     if (holds_signed_minimum(column, _stream, _mr)) {
       throw invalid_input_exception("Overflow in negation of numeric value!");
     }
-    return evaluate_result(
-      cudf::unary_operation(column, cudf::unary_operator::NEGATE, _stream, _mr));
+    return evaluate_result(cudf::unary_operation(
+      column, cudf::unary_operator::NEGATE, _stream, cudf::memory_resources{_mr, _mr}));
   }
 
   //----------Substring Function----------//
@@ -773,8 +846,12 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
 
     auto input               = evaluate_as_column(*args[0]);
     auto const input_strings = cudf::strings_column_view(input.get_column_view());
-    auto result_column       = cudf::strings::slice_strings(
-      input_strings, slice->start, slice->stop, std::optional<cudf::size_type>{1}, _stream, _mr);
+    auto result_column       = cudf::strings::slice_strings(input_strings,
+                                                      slice->start,
+                                                      slice->stop,
+                                                      std::optional<cudf::size_type>{1},
+                                                      _stream,
+                                                      cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
 
@@ -808,37 +885,40 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
                                              std::string_view(match_str),
                                              std::string_view(),
                                              _stream,
-                                             _mr);
+                                             cudf::memory_resources{_mr, _mr});
     if (invert) {
-      result_column =
-        cudf::unary_operation(result_column->view(), cudf::unary_operator::NOT, _stream, _mr);
+      result_column = cudf::unary_operation(result_column->view(),
+                                            cudf::unary_operator::NOT,
+                                            _stream,
+                                            cudf::memory_resources{_mr, _mr});
     }
     return evaluate_result(std::move(result_column));
   }
   if (resolved_id == function_id::contains) {
     auto [input, match_str] = setup_string_matching();
-    auto result_column = cudf::strings::contains(cudf::strings_column_view(input.get_column_view()),
-                                                 cudf::string_scalar(match_str, true, _stream, _mr),
-                                                 _stream,
-                                                 _mr);
+    auto result_column      = cudf::strings::contains(
+      cudf::strings_column_view(input.get_column_view()),
+      cudf::string_scalar(match_str, true, _stream, cudf::memory_resources{_mr, _mr}),
+      _stream,
+      cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
   if (resolved_id == function_id::prefix) {
     auto [input, match_str] = setup_string_matching();
-    auto result_column =
-      cudf::strings::starts_with(cudf::strings_column_view(input.get_column_view()),
-                                 cudf::string_scalar(match_str, true, _stream, _mr),
-                                 _stream,
-                                 _mr);
+    auto result_column      = cudf::strings::starts_with(
+      cudf::strings_column_view(input.get_column_view()),
+      cudf::string_scalar(match_str, true, _stream, cudf::memory_resources{_mr, _mr}),
+      _stream,
+      cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
   if (resolved_id == function_id::suffix) {
     auto [input, match_str] = setup_string_matching();
-    auto result_column =
-      cudf::strings::ends_with(cudf::strings_column_view(input.get_column_view()),
-                               cudf::string_scalar(match_str, true, _stream, _mr),
-                               _stream,
-                               _mr);
+    auto result_column      = cudf::strings::ends_with(
+      cudf::strings_column_view(input.get_column_view()),
+      cudf::string_scalar(match_str, true, _stream, cudf::memory_resources{_mr, _mr}),
+      _stream,
+      cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
 
@@ -847,12 +927,13 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     [&](cudf::datetime::datetime_component component) -> evaluate_result {
     D_ASSERT(args.size() == 1);
     auto input = evaluate_as_column(*args[0]);
-    auto result_column =
-      cudf::datetime::extract_datetime_component(input.get_column_view(), component, _stream, _mr);
+    auto result_column = cudf::datetime::extract_datetime_component(
+      input.get_column_view(), component, _stream, cudf::memory_resources{_mr, _mr});
     // cuDF returns INT16, while SQL extraction returns BIGINT. Restore the declared type before
     // a parent AST operation or CASE consumes this result; final-output reconciliation is too late.
     if (result_column->type() != output_type) {
-      result_column = cudf::cast(result_column->view(), output_type, _stream, _mr);
+      result_column =
+        cudf::cast(result_column->view(), output_type, _stream, cudf::memory_resources{_mr, _mr});
     }
     return evaluate_result(std::move(result_column));
   };
@@ -879,7 +960,7 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     auto input         = evaluate_as_column(*args[0]);
     auto const extract = [&](cudf::datetime::datetime_component component) {
       return cudf::datetime::extract_datetime_component(
-        input.get_column_view(), component, _stream, _mr);
+        input.get_column_view(), component, _stream, cudf::memory_resources{_mr, _mr});
     };
 
     // cuDF returns separate base-1000 components; DuckDB includes the seconds
@@ -887,23 +968,40 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     // cuDF's time-of-day decomposition also handles pre-epoch timestamps without
     // a signed epoch remainder. Widen before arithmetic: 59999 does not fit INT16.
     auto const output_type = cudf::data_type{cudf::type_id::INT64};
-    cudf::numeric_scalar<int64_t> thousand(1000, true, _stream, _mr);
+    cudf::numeric_scalar<int64_t> thousand(1000, true, _stream, cudf::memory_resources{_mr, _mr});
     auto seconds = extract(cudf::datetime::datetime_component::SECOND);
     auto millis  = extract(cudf::datetime::datetime_component::MILLISECOND);
-    auto scaled  = cudf::binary_operation(
-      seconds->view(), thousand, cudf::binary_operator::MUL, output_type, _stream, _mr);
-    auto result = cudf::binary_operation(
-      scaled->view(), millis->view(), cudf::binary_operator::ADD, output_type, _stream, _mr);
+    auto scaled  = cudf::binary_operation(seconds->view(),
+                                         thousand,
+                                         cudf::binary_operator::MUL,
+                                         output_type,
+                                         _stream,
+                                         cudf::memory_resources{_mr, _mr});
+    auto result  = cudf::binary_operation(scaled->view(),
+                                         millis->view(),
+                                         cudf::binary_operator::ADD,
+                                         output_type,
+                                         _stream,
+                                         cudf::memory_resources{_mr, _mr});
     if (resolved_id == function_id::microsecond) {
       auto micros = extract(cudf::datetime::datetime_component::MICROSECOND);
-      scaled      = cudf::binary_operation(
-        result->view(), thousand, cudf::binary_operator::MUL, output_type, _stream, _mr);
-      result = cudf::binary_operation(
-        scaled->view(), micros->view(), cudf::binary_operator::ADD, output_type, _stream, _mr);
+      scaled      = cudf::binary_operation(result->view(),
+                                      thousand,
+                                      cudf::binary_operator::MUL,
+                                      output_type,
+                                      _stream,
+                                      cudf::memory_resources{_mr, _mr});
+      result      = cudf::binary_operation(scaled->view(),
+                                      micros->view(),
+                                      cudf::binary_operator::ADD,
+                                      output_type,
+                                      _stream,
+                                      cudf::memory_resources{_mr, _mr});
     }
     auto finite = temporal::finite_mask(input.get_column_view(), _stream, _mr);
-    cudf::numeric_scalar<int64_t> null_result(0, false, _stream, _mr);
-    result = cudf::copy_if_else(result->view(), null_result, finite->view(), _stream, _mr);
+    cudf::numeric_scalar<int64_t> null_result(0, false, _stream, cudf::memory_resources{_mr, _mr});
+    result = cudf::copy_if_else(
+      result->view(), null_result, finite->view(), _stream, cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result));
   }
 
@@ -939,8 +1037,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       throw internal_exception("[expression_evaluator:function] unknown date_trunc unit");
     };
 
-    auto result_column =
-      cudf::datetime::floor_datetimes(input.get_column_view(), frequency(*unit), _stream, _mr);
+    auto result_column = cudf::datetime::floor_datetimes(
+      input.get_column_view(), frequency(*unit), _stream, cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
 
@@ -961,8 +1059,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     col_views.reserve(arg_results.size());
     for (auto const& res : arg_results) {
       if (res.is_scalar()) {
-        scalar_cols.push_back(
-          cudf::make_column_from_scalar(res.get_scalar(), num_rows, _stream, _mr));
+        scalar_cols.push_back(cudf::make_column_from_scalar(
+          res.get_scalar(), num_rows, _stream, cudf::memory_resources{_mr, _mr}));
         col_views.push_back(scalar_cols.back()->view());
       } else {
         col_views.push_back(res.get_column_view());
@@ -974,15 +1072,17 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     // selects the behaviour: a valid empty string replaces NULLs with "" (ignore),
     // an invalid narep short-circuits the whole row to NULL (propagate).
     bool const propagate_nulls = (resolved_id == function_id::concat_operator);
-    cudf::string_scalar narep("", /*is_valid=*/!propagate_nulls, _stream, _mr);
+    cudf::string_scalar narep(
+      "", /*is_valid=*/!propagate_nulls, _stream, cudf::memory_resources{_mr, _mr});
     cudf::table_view concat_table(col_views);
     auto result_column = cudf::strings::concatenate(
       concat_table,
-      cudf::string_scalar("", true, _stream, _mr),  // empty separator between parts
+      cudf::string_scalar(
+        "", true, _stream, cudf::memory_resources{_mr, _mr}),  // empty separator between parts
       narep,
       cudf::strings::separator_on_nulls::NO,
       _stream,
-      _mr);
+      cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
 
@@ -993,9 +1093,10 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     auto const strings = cudf::strings_column_view(input.get_column_view());
     // Use cuDF's Unicode mappings, including multi-character expansions. These can
     // differ from DuckDB's single-code-point mappings (e.g. upper('ß'), lower('İ')).
-    auto result_column = resolved_id == function_id::upper
-                           ? cudf::strings::to_upper(strings, _stream, _mr)
-                           : cudf::strings::to_lower(strings, _stream, _mr);
+    auto result_column =
+      resolved_id == function_id::upper
+        ? cudf::strings::to_upper(strings, _stream, cudf::memory_resources{_mr, _mr})
+        : cudf::strings::to_lower(strings, _stream, cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
   if (resolved_id == function_id::round) {
@@ -1014,8 +1115,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     D_ASSERT(args.size() == 1);
     auto input = evaluate(*args[0], evaluation_mode::MATERIALIZE);
     if (input.is_scalar()) {
-      input = evaluate_result(
-        cudf::make_column_from_scalar(input.get_scalar(), _input_table.num_rows(), _stream, _mr));
+      input = evaluate_result(cudf::make_column_from_scalar(
+        input.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr}));
     }
     // cuDF wraps abs of a signed minimum, where DuckDB raises an overflow error.
     auto const column = input.get_column_view();
@@ -1023,25 +1124,32 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       throw invalid_input_exception("Overflow on abs of signed integer minimum ({})",
                                     cudf::type_to_name(column.type()));
     }
-    return evaluate_result(cudf::unary_operation(column, cudf::unary_operator::ABS, _stream, _mr));
+    return evaluate_result(cudf::unary_operation(
+      column, cudf::unary_operator::ABS, _stream, cudf::memory_resources{_mr, _mr}));
   }
   if (resolved_id == function_id::strlen) {
     D_ASSERT(args.size() == 1);
     auto input = evaluate_as_column(*args[0]);
     auto result_column =
-      cudf::strings::count_bytes(cudf::strings_column_view(input.get_column_view()), _stream, _mr);
+      cudf::strings::count_bytes(cudf::strings_column_view(input.get_column_view()),
+                                 _stream,
+                                 cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
   if (resolved_id == function_id::length) {
     D_ASSERT(args.size() == 1);
     auto input = evaluate_as_column(*args[0]);
     if (input.get_column_view().type().id() == cudf::type_id::LIST) {
-      auto counts =
-        cudf::lists::count_elements(cudf::lists_column_view{input.get_column_view()}, _stream, _mr);
-      return evaluate_result(cudf::cast(counts->view(), output_type, _stream, _mr));
+      auto counts = cudf::lists::count_elements(cudf::lists_column_view{input.get_column_view()},
+                                                _stream,
+                                                cudf::memory_resources{_mr, _mr});
+      return evaluate_result(
+        cudf::cast(counts->view(), output_type, _stream, cudf::memory_resources{_mr, _mr}));
     }
-    auto result_column = cudf::strings::count_characters(
-      cudf::strings_column_view(input.get_column_view()), _stream, _mr);
+    auto result_column =
+      cudf::strings::count_characters(cudf::strings_column_view(input.get_column_view()),
+                                      _stream,
+                                      cudf::memory_resources{_mr, _mr});
     return evaluate_result(std::move(result_column));
   }
   if (resolved_id == function_id::regexp_replace) {
@@ -1087,15 +1195,16 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
         *regex_prog,
         first_replacement,
         _stream,
-        _mr);
+        cudf::memory_resources{_mr, _mr});
     } else {
       auto regex_prog = cudf::strings::regex_program::create(cudf_pattern);
-      return cudf::strings::replace_re(cudf::strings_column_view(input.get_column_view()),
-                                       *regex_prog,
-                                       cudf::string_scalar(replace_str, true, _stream, _mr),
-                                       1,
-                                       _stream,
-                                       _mr);
+      return cudf::strings::replace_re(
+        cudf::strings_column_view(input.get_column_view()),
+        *regex_prog,
+        cudf::string_scalar(replace_str, true, _stream, cudf::memory_resources{_mr, _mr}),
+        1,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
     }
   }
 
@@ -1109,10 +1218,10 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       auto result = evaluate(*a, evaluation_mode::MATERIALIZE);
       if (result.is_scalar()) {
         child_cols.push_back(cudf::make_column_from_scalar(
-          result.get_scalar(), _input_table.num_rows(), _stream, _mr));
+          result.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr}));
       } else {
-        child_cols.push_back(
-          std::make_unique<cudf::column>(result.get_column_view(), _stream, _mr));
+        child_cols.push_back(std::make_unique<cudf::column>(
+          result.get_column_view(), _stream, cudf::memory_resources{_mr, _mr}));
       }
     }
     auto const num_rows = child_cols[0]->size();
@@ -1120,9 +1229,10 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       num_rows,
       std::move(child_cols),
       0,
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, _stream, cudf::memory_resources{_mr, _mr}),
       _stream,
-      _mr);
+      cudf::memory_resources{_mr, _mr});
   }
 
   //----------constant_or_null----------//
@@ -1131,7 +1241,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
   if (resolved_id == function_id::constant_or_null) {
     D_ASSERT(args.size() >= 2);
     auto const num_rows = _input_table.num_rows();
-    auto null_mask      = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr);
+    auto null_mask      = cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, _stream, cudf::memory_resources{_mr, _mr});
     cudf::size_type null_count = 0;
     {
       bool any_null_scalar = false;
@@ -1149,22 +1260,25 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
         }
       }
       if (any_null_scalar) {
-        null_mask  = cudf::create_null_mask(num_rows, cudf::mask_state::ALL_NULL, _stream, _mr);
+        null_mask = cudf::create_null_mask(
+          num_rows, cudf::mask_state::ALL_NULL, _stream, cudf::memory_resources{_mr, _mr});
         null_count = num_rows;
       } else if (!column_views.empty()) {
-        std::tie(null_mask, null_count) =
-          cudf::bitmask_and(cudf::table_view(column_views), _stream, _mr);
+        std::tie(null_mask, null_count) = cudf::bitmask_and(
+          cudf::table_view(column_views), _stream, cudf::memory_resources{_mr, _mr});
       }
     }
 
     auto const value = evaluate(*args[0], evaluation_mode::MATERIALIZE);
     D_ASSERT(value.is_scalar());
-    auto result_column = cudf::make_column_from_scalar(value.get_scalar(), num_rows, _stream, _mr);
+    auto result_column = cudf::make_column_from_scalar(
+      value.get_scalar(), num_rows, _stream, cudf::memory_resources{_mr, _mr});
     if (null_count > 0) {
       result_column->set_null_mask(std::move(null_mask), null_count);
       if (!cudf::is_fixed_width(result_column->type())) {
         // Rows that become NULL still hold the constant's payload, which cuDF expects to be empty.
-        result_column = cudf::purge_nonempty_nulls(result_column->view(), _stream, _mr);
+        result_column = cudf::purge_nonempty_nulls(
+          result_column->view(), _stream, cudf::memory_resources{_mr, _mr});
       }
     }
     return evaluate_result(std::move(result_column));

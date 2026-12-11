@@ -195,8 +195,11 @@ std::optional<project_sink_result> evaluate_project_sink(
     std::vector<std::unique_ptr<cudf::column>> empty_cols;
     empty_cols.reserve(expressions.size());
     for (auto const* expr : expressions) {
-      empty_cols.push_back(cudf::make_fixed_width_column(
-        resolve_output_cudf_type(*expr, input), 0, cudf::mask_state::UNALLOCATED, stream, mr));
+      empty_cols.push_back(cudf::make_fixed_width_column(resolve_output_cudf_type(*expr, input),
+                                                         0,
+                                                         cudf::mask_state::UNALLOCATED,
+                                                         stream,
+                                                         cudf::memory_resources{mr, mr}));
     }
     return project_sink_result{std::make_unique<cudf::table>(std::move(empty_cols)), 0, {}};
   }
@@ -243,14 +246,20 @@ std::optional<project_sink_result> evaluate_project_sink(
   std::vector<output_column_staging> outputs;
   outputs.reserve(out_regs.size());
   for (auto const& reg : out_regs) {
-    output_column_staging stg{cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
-                              nullptr};
+    output_column_staging stg{
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
+      nullptr};
     if (!reg.is_statically_non_null) {
-      stg.null_mask = cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, stream, mr);
+      stg.null_mask = cudf::create_null_mask(
+        num_rows, cudf::mask_state::UNINITIALIZED, stream, cudf::memory_resources{mr, mr});
       stg.mask_ptr  = static_cast<std::uint32_t*>(stg.null_mask.data());
     }
-    stg.col = cudf::make_fixed_width_column(
-      reg.device_type, num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+    stg.col      = cudf::make_fixed_width_column(reg.device_type,
+                                            num_rows,
+                                            cudf::mask_state::UNALLOCATED,
+                                            stream,
+                                            cudf::memory_resources{mr, mr});
     stg.data_ptr = stg.col->mutable_view().head();
     outputs.push_back(std::move(stg));
   }
@@ -271,8 +280,8 @@ std::optional<project_sink_result> evaluate_project_sink(
   std::uint32_t* poison_ptr = nullptr;
   if (reports_poison) {
     // Uninitialized: the kernel writes every word that holds a row.
-    poison_bits.emplace(
-      cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, stream, mr));
+    poison_bits.emplace(cudf::create_null_mask(
+      num_rows, cudf::mask_state::UNINITIALIZED, stream, cudf::memory_resources{mr, mr}));
     poison_ptr = static_cast<std::uint32_t*>(poison_bits->data());
   }
 

@@ -773,8 +773,10 @@ void apply_deferred_keys(application_result_state& result,
       validate_selection_state(state, input.num_rows(), stream, result.validation_ids);
     }
   };
-  result.zero   = std::make_unique<cudf::numeric_scalar<cudf::size_type>>(0, true, stream, mr);
-  state.row_ids = cudf::sequence(input.num_rows(), *result.zero, stream, mr);
+  result.zero = std::make_unique<cudf::numeric_scalar<cudf::size_type>>(
+    0, true, stream, cudf::memory_resources{mr, mr});
+  state.row_ids =
+    cudf::sequence(input.num_rows(), *result.zero, stream, cudf::memory_resources{mr, mr});
   validate();
   if (result.ast_mask) {
     compact_row_ids(result, result.ast_mask->view(), stream, mr);
@@ -794,7 +796,7 @@ void apply_deferred_keys(application_result_state& result,
                                             state.row_ids->view(),
                                             cudf::out_of_bounds_policy::DONT_CHECK,
                                             stream,
-                                            mr);
+                                            cudf::memory_resources{mr, mr});
         result.columns       = result.scratch_table->release();
         state.aligned_key = detail::aligned_key_column{static_cast<std::size_t>(step.column_index),
                                                        std::move(result.columns.front())};
@@ -824,8 +826,11 @@ void apply_deferred_keys(application_result_state& result,
   }
   if (!any_contributed(result)) { return; }
   if (!state.aligned_key) {
-    result.output = cudf::gather(
-      input, state.row_ids->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+    result.output = cudf::gather(input,
+                                 state.row_ids->view(),
+                                 cudf::out_of_bounds_policy::DONT_CHECK,
+                                 stream,
+                                 cudf::memory_resources{mr, mr});
     return;
   }
   auto const key_index = state.aligned_key->index;
@@ -839,7 +844,7 @@ void apply_deferred_keys(application_result_state& result,
                                         state.row_ids->view(),
                                         cudf::out_of_bounds_policy::DONT_CHECK,
                                         stream,
-                                        mr);
+                                        cudf::memory_resources{mr, mr});
     result.columns       = result.scratch_table->release();
     for (std::size_t i = 0; i < payload_indices.size(); ++i) {
       result.output_columns[payload_indices[i]] = std::move(result.columns[i]);
@@ -938,7 +943,7 @@ void apply_gather_once(application_result_state& result,
                                                  input.num_rows(),
                                                  cudf::mask_state::UNALLOCATED,
                                                  stream,
-                                                 mr);
+                                                 cudf::memory_resources{mr, mr});
   if (result.ast_mask) {
     auto* const counts = result.counters ? result.counters->data() : nullptr;
     sirius::op::fold_dynamic_filter_mask(
@@ -1002,7 +1007,7 @@ void apply_cached(application_result_state& result,
                                                      input.num_rows(),
                                                      cudf::mask_state::UNALLOCATED,
                                                      stream,
-                                                     mr);
+                                                     cudf::memory_resources{mr, mr});
     }
     auto const values = result.conjunction->mutable_view();
     // running: the conjunction's values, with the residual's validity ignored
@@ -1050,8 +1055,10 @@ void apply_cached(application_result_state& result,
   auto const keep = single_mask ? result.mask->view() : result.conjunction->view();
   if (program.want_row_positions) {
     // The positions ride the payload's gather as one more column.
-    result.zero = std::make_unique<cudf::numeric_scalar<cudf::size_type>>(0, true, stream, mr);
-    result.deferred.row_ids = cudf::sequence(input.num_rows(), *result.zero, stream, mr);
+    result.zero = std::make_unique<cudf::numeric_scalar<cudf::size_type>>(
+      0, true, stream, cudf::memory_resources{mr, mr});
+    result.deferred.row_ids =
+      cudf::sequence(input.num_rows(), *result.zero, stream, cudf::memory_resources{mr, mr});
     std::vector<cudf::column_view> columns(projected.begin(), projected.end());
     columns.push_back(result.deferred.row_ids->view());
     result.scratch_table =
@@ -1132,7 +1139,7 @@ std::unique_ptr<application_result_state> execute_program(
     }
     if (root) {
       // Cross-column AST masks update only the scan-level gate.
-      result->ast_mask        = cudf::compute_column(input, *root, stream, mr);
+      result->ast_mask = cudf::compute_column(input, *root, stream, cudf::memory_resources{mr, mr});
       result->ast_contributed = result->ast_mask != nullptr;
     }
     if (program.cached) {

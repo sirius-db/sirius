@@ -73,7 +73,7 @@ std::unique_ptr<cudf::table> compute_enn_top_k(const vector_search_context& c,
   // in list_column_as_dataset_view.
   std::unique_ptr<cudf::table> compacted;
   if (auto const& vec = input.column(0); vec.offset() != 0 || vec.null_count() != 0) {
-    auto valid_mask = cudf::is_valid(vec, stream, mr);
+    auto valid_mask = cudf::is_valid(vec, stream, cudf::memory_resources{mr, mr});
     compacted       = sirius::apply_retention_mask(input, valid_mask->view(), stream, mr);
     input           = compacted->view();
     if (input.num_rows() == 0) { return make_empty_enn_output(input); }
@@ -90,8 +90,11 @@ std::unique_ptr<cudf::table> compute_enn_top_k(const vector_search_context& c,
   auto knn = brute_force_knn(
     res, dataset_view, query_view, keep, enn_distance_type_from_metric(c.req.metric), mr);
 
-  auto gathered =
-    cudf::gather(input, knn.neighbors->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  auto gathered = cudf::gather(input,
+                               knn.neighbors->view(),
+                               cudf::out_of_bounds_policy::DONT_CHECK,
+                               stream,
+                               cudf::memory_resources{mr, mr});
 
   // Output is the gathered passthroughs (columns 1..N) plus the cuVS distance.
   // Each output position maps to its own gathered column, so move them straight
@@ -122,16 +125,20 @@ std::unique_ptr<cudf::table> merge_enn_top_k(const vector_search_context& c,
   // Each candidate is already sorted ascending by distance (cuVS select_k), so a
   // k-way merge on the distance column yields one globally sorted table without
   // concatenating first.
-  auto merged = cudf::merge(
-    candidates, {distance_index}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}, stream, mr);
+  auto merged = cudf::merge(candidates,
+                            {distance_index},
+                            {cudf::order::ASCENDING},
+                            {cudf::null_order::AFTER},
+                            stream,
+                            cudf::memory_resources{mr, mr});
 
   auto const keep =
     std::min<cudf::size_type>(merged->num_rows(), static_cast<cudf::size_type>(limit));
   if (keep == merged->num_rows()) { return merged; }
 
   // Zero-copy view of the nearest `keep`; deep-copy into an owning table.
-  auto head = cudf::slice(merged->view(), {0, keep}).front();
-  return std::make_unique<cudf::table>(head, stream, mr);
+  auto head = cudf::slice(merged->view(), {0, keep}, stream).front();
+  return std::make_unique<cudf::table>(head, stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace sirius::vss

@@ -289,7 +289,7 @@ std::unique_ptr<cudf::table> materialize_bulk(
                                        chunks.spans.data(), chunks.spans.size()),
                                      options,
                                      stream,
-                                     mr);
+                                     cudf::memory_resources{mr, mr});
     return std::move(result.tbl);
   }
 
@@ -351,7 +351,7 @@ std::unique_ptr<cudf::table> materialize_bulk(
     cudf::host_span<cudf::device_span<std::uint8_t const> const>(spans.data(), spans.size()),
     options,
     stream,
-    mr);
+    cudf::memory_resources{mr, mr});
   return std::move(result.tbl);
 }
 
@@ -382,8 +382,8 @@ std::unique_ptr<cudf::table> materialize_general(std::span<parquet_source const>
     opts.set_row_groups(std::move(rg_per_src));
   }
 
-  auto [table, _] =
-    cudf::io::read_parquet(std::move(cudf_sources), std::move(metadatas), opts, stream, mr);
+  auto [table, _] = cudf::io::read_parquet(
+    std::move(cudf_sources), std::move(metadatas), opts, stream, cudf::memory_resources{mr, mr});
   return std::move(table);
 }
 

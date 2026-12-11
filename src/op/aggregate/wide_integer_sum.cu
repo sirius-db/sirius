@@ -132,13 +132,20 @@ std::unique_ptr<cudf::column> wide_integer_sum(cudf::column_view const& input,
                                      cudf::type_to_name(input.type()));
   }
   if (input.size() == 0 || input.null_count() == input.size()) {
-    return cudf::make_fixed_point_column(
-      wide_integer_sum_type(), 1, cudf::mask_state::ALL_NULL, stream, mr);
+    return cudf::make_fixed_point_column(wide_integer_sum_type(),
+                                         1,
+                                         cudf::mask_state::ALL_NULL,
+                                         stream,
+                                         cudf::memory_resources{mr, mr});
   }
-  auto result = cudf::make_fixed_point_column(
-    wide_integer_sum_type(), 1, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto result       = cudf::make_fixed_point_column(wide_integer_sum_type(),
+                                              1,
+                                              cudf::mask_state::UNALLOCATED,
+                                              stream,
+                                              cudf::memory_resources{mr, mr});
   auto* sum         = result->mutable_view().data<__int128_t>();
-  auto const device = cudf::column_device_view::create(input, stream, mr);
+  auto const device =
+    cudf::column_device_view::create(input, stream, cudf::memory_resources{mr, mr});
   if (type_id == cudf::type_id::INT32) {
     sum_rows_into(input, widened_value<int32_t>{*device}, sum, stream, mr);
   } else {
@@ -155,10 +162,20 @@ std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> split_in
                                      cudf::type_to_name(input.type()));
   }
   auto const int64 = cudf::data_type{cudf::type_id::INT64};
-  auto high        = cudf::make_numeric_column(
-    int64, input.size(), cudf::copy_bitmask(input, stream, mr), input.null_count(), stream, mr);
-  auto low = cudf::make_numeric_column(
-    int64, input.size(), cudf::copy_bitmask(input, stream, mr), input.null_count(), stream, mr);
+  auto high =
+    cudf::make_numeric_column(int64,
+                              input.size(),
+                              cudf::copy_bitmask(input, stream, cudf::memory_resources{mr, mr}),
+                              input.null_count(),
+                              stream,
+                              cudf::memory_resources{mr, mr});
+  auto low =
+    cudf::make_numeric_column(int64,
+                              input.size(),
+                              cudf::copy_bitmask(input, stream, cudf::memory_resources{mr, mr}),
+                              input.null_count(),
+                              stream,
+                              cudf::memory_resources{mr, mr});
   if (input.size() > 0) {
     split_halves_kernel<<<halves_grid_size(input.size()), halves_block_size, 0, stream.get()>>>(
       input.data<std::int64_t>(),
@@ -185,12 +202,13 @@ std::unique_ptr<cudf::column> combine_int64_halves(cudf::column_view const& high
       cudf::type_to_name(low.type()),
       low.size());
   }
-  auto result = cudf::make_fixed_point_column(wide_integer_sum_type(),
-                                              high.size(),
-                                              cudf::copy_bitmask(high, stream, mr),
-                                              high.null_count(),
-                                              stream,
-                                              mr);
+  auto result =
+    cudf::make_fixed_point_column(wide_integer_sum_type(),
+                                  high.size(),
+                                  cudf::copy_bitmask(high, stream, cudf::memory_resources{mr, mr}),
+                                  high.null_count(),
+                                  stream,
+                                  cudf::memory_resources{mr, mr});
   if (high.size() > 0) {
     combine_halves_kernel<<<halves_grid_size(high.size()), halves_block_size, 0, stream.get()>>>(
       high.data<std::int64_t>(),
@@ -212,7 +230,8 @@ double sum_of_magnitudes(cudf::column_view const& input,
   }
   if (input.size() == 0) { return 0.0; }
   rmm::device_scalar<double> total(stream, mr);
-  auto const device = cudf::column_device_view::create(input, stream, mr);
+  auto const device =
+    cudf::column_device_view::create(input, stream, cudf::memory_resources{mr, mr});
   sum_rows_into(input, value_magnitude{*device}, total.data(), stream, mr);
   return total.value(stream);
 }

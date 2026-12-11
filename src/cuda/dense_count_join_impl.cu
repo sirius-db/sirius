@@ -438,10 +438,12 @@ void write_null_group_row(cudf::column& key_col,
                                 key_bytes,
                                 stream.get()));
   cudf::numeric_scalar<int64_t> const fill_value{
-    semantics.null_group_value(null_group_rows), true, stream, mr};
-  cudf::fill_in_place(value_view, row_idx, row_idx + 1, fill_value, stream, mr);
+    semantics.null_group_value(null_group_rows), true, stream, cudf::memory_resources{mr, mr}};
+  cudf::fill_in_place(
+    value_view, row_idx, row_idx + 1, fill_value, stream, cudf::memory_resources{mr, mr});
 
-  auto mask = cudf::create_null_mask(key_col.size(), cudf::mask_state::ALL_VALID, stream, mr);
+  auto mask = cudf::create_null_mask(
+    key_col.size(), cudf::mask_state::ALL_VALID, stream, cudf::memory_resources{mr, mr});
   cudf::set_null_mask(
     reinterpret_cast<cudf::bitmask_type*>(mask.data()), row_idx, row_idx + 1, false, stream);
   key_col.set_null_mask(std::move(mask), 1);
@@ -471,10 +473,13 @@ template <group_row_writer Fn>
   auto const total_rows        = checked_output_rows(num_groups, append_null_group);
   auto const group_rows = static_cast<cudf::size_type>(total_rows - (append_null_group ? 1 : 0));
 
-  auto key_col =
-    cudf::make_fixed_width_column(key_type, total_rows, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto value_col = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT64}, total_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto key_col = cudf::make_fixed_width_column(
+    key_type, total_rows, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
+  auto value_col = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT64},
+                                                 total_rows,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 cudf::memory_resources{mr, mr});
 
   if (group_rows > 0) {
     auto key_view   = key_col->mutable_view();
@@ -525,7 +530,9 @@ std::unique_ptr<cudf::table> emit_impl(CountT const* presence,
                          cudf::mutable_column_view& value_view,
                          cudf::size_type group_rows) {
     std::optional<cudf::numeric_scalar<int32_t>> overflow_flag;
-    if (bounds.may_exceed_bigint()) { overflow_flag.emplace(0, true, stream, mr); }
+    if (bounds.may_exceed_bigint()) {
+      overflow_flag.emplace(0, true, stream, cudf::memory_resources{mr, mr});
+    }
 
     auto launch = [&](auto key_tag) {
       using KeyT      = decltype(key_tag);
@@ -588,7 +595,7 @@ std::optional<std::pair<int64_t, int64_t>> dense_count_global_minmax(
 
   for (auto const& column : keys) {
     if (column.size() == 0 || column.size() == column.null_count()) { continue; }
-    batch_extrema.push_back(cudf::minmax(column, stream, mr));
+    batch_extrema.push_back(cudf::minmax(column, stream, cudf::memory_resources{mr, mr}));
   }
 
   if (batch_extrema.empty()) { return std::nullopt; }
@@ -693,7 +700,7 @@ void throw_if_count_product_overflows(cudf::column_view const& lhs,
   }
   if (lhs.size() == 0) { return; }
 
-  cudf::numeric_scalar<int32_t> status(0, true, stream, mr);
+  cudf::numeric_scalar<int32_t> status(0, true, stream, cudf::memory_resources{mr, mr});
   validate_product_kernel<<<resident_grid_for(lhs.size(), validate_product_kernel),
                             k_block_size,
                             0,

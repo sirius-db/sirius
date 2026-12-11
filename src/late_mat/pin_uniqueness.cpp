@@ -99,7 +99,8 @@ std::size_t exact_uniqueness_byte_cap(std::uint64_t configured_bytes,
 }
 
 std::optional<bool> exact_distinct_over_chunks(std::span<cudf::column_view const> chunks,
-                                               ::cuda::stream_ref stream)
+                                               ::cuda::stream_ref stream,
+                                               rmm::device_async_resource_ref mr)
 {
   if (chunks.empty()) { return std::nullopt; }
 
@@ -120,12 +121,15 @@ std::optional<bool> exact_distinct_over_chunks(std::span<cudf::column_view const
   }
 
   std::vector<cudf::column_view> views{chunks.begin(), chunks.end()};
-  auto assembled = cudf::concatenate(views, stream);
+  auto assembled = cudf::concatenate(views, stream, cudf::memory_resources{mr, mr});
   // Sort first, then count consecutive runs: over sorted values that count IS
   // the exact distinct count, and it needs no hash table (which at these row
   // counts is the difference between a check that fits and one that does not).
-  auto sorted =
-    cudf::sort(cudf::table_view{{assembled->view()}}, {cudf::order::ASCENDING}, {}, stream);
+  auto sorted = cudf::sort(cudf::table_view{{assembled->view()}},
+                           {cudf::order::ASCENDING},
+                           {},
+                           stream,
+                           cudf::memory_resources{mr, mr});
   assembled.reset();
   auto const distinct = cudf::unique_count(
     sorted->view().column(0), cudf::null_policy::EXCLUDE, cudf::nan_policy::NAN_IS_VALID, stream);
@@ -161,6 +165,7 @@ void unique_probe::exact_unavailable(std::size_t column_pos)
 
 void unique_probe::observe(cudf::table_view const& chunk,
                            ::cuda::stream_ref stream,
+                           rmm::device_async_resource_ref mr,
                            std::function<bool(std::size_t bytes)> const& try_reserve_sort_memory)
 {
   if (_live_candidates == 0) { return; }
@@ -182,7 +187,7 @@ void unique_probe::observe(cudf::table_view const& chunk,
   // The chunk's value range, or nothing when it cannot be read (including for want of memory).
   auto const chunk_range = [&](cudf::column_view const& values) -> std::optional<range> {
     try {
-      auto const [min_s, max_s] = cudf::minmax(values, stream);
+      auto const [min_s, max_s] = cudf::minmax(values, stream, cudf::memory_resources{mr, mr});
       auto const lo             = integer_scalar_value(*min_s, stream);
       auto const hi             = integer_scalar_value(*max_s, stream);
       if (!lo || !hi) { return std::nullopt; }
@@ -201,8 +206,9 @@ void unique_probe::observe(cudf::table_view const& chunk,
     if (values.type().id() != cudf::type_id::STRING) { return std::nullopt; }
     auto const offsets = cudf::strings_column_view{values}.offsets();
     auto const offset  = [&](cudf::size_type row) {
-      return integer_scalar_value(*cudf::get_element(offsets, values.offset() + row, stream),
-                                  stream);
+      return integer_scalar_value(
+        *cudf::get_element(offsets, values.offset() + row, stream, cudf::memory_resources{mr, mr}),
+        stream);
     };
     auto const begin = offset(0);
     auto const end   = offset(values.size());
@@ -238,7 +244,11 @@ void unique_probe::observe(cudf::table_view const& chunk,
           drop(i, "no GPU memory reserved for sorting a chunk");
           return false;
         }
-        sorted_copy = cudf::sort(cudf::table_view{{values}}, {cudf::order::ASCENDING}, {}, stream);
+        sorted_copy = cudf::sort(cudf::table_view{{values}},
+                                 {cudf::order::ASCENDING},
+                                 {},
+                                 stream,
+                                 cudf::memory_resources{mr, mr});
         sorted      = sorted_copy->view().column(0);
       }
       distinct = cudf::unique_count(

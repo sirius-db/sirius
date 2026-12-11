@@ -311,10 +311,13 @@ std::unique_ptr<cudf::column> decode_strings_column(
   if (!needs_exact_total && cum_chars_upper <= HOST_UPPER_BOUND_LIMIT) {
     alloc_chars = cum_chars_upper;
   } else {
-    RMM_CUDA_TRY(cudaStreamSynchronize(stream.get()));
     uint32_t total_chars_u = 0;
-    RMM_CUDA_TRY(cudaMemcpy(
-      &total_chars_u, offsets_data + total_rows, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    RMM_CUDA_TRY(cudaMemcpyAsync(&total_chars_u,
+                                 offsets_data + total_rows,
+                                 sizeof(uint32_t),
+                                 cudaMemcpyDeviceToHost,
+                                 stream.get()));
+    RMM_CUDA_TRY(cudaStreamSynchronize(stream.get()));
     if (total_chars_u > static_cast<uint32_t>(INT32_MAX_SIZE)) {
       throw std::runtime_error("gpu_decode_strings_column: total_chars (" +
                                std::to_string(total_chars_u) + ") exceeds int32 max");
@@ -359,12 +362,15 @@ std::unique_ptr<cudf::column> decode_strings_column(
   }
 
   // All-valid → overlay UNCOMPRESSED validity → fold in DICT_FSST inline NULLs.
-  auto null_mask             = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto null_mask = cudf::create_null_mask(
+    0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   cudf::size_type null_count = 0;
   bool need_mask             = col.has_nulls || prep_dict_fsst.any_inline_nulls;
   if (need_mask) {
-    null_mask = cudf::create_null_mask(
-      static_cast<cudf::size_type>(total_rows), cudf::mask_state::ALL_VALID, stream, mr);
+    null_mask = cudf::create_null_mask(static_cast<cudf::size_type>(total_rows),
+                                       cudf::mask_state::ALL_VALID,
+                                       stream,
+                                       cudf::memory_resources{mr, mr});
     for (auto const& run : col.validity) {
       overlay_validity_run(run,
                            static_cast<cudf::bitmask_type*>(null_mask.data()),
@@ -383,14 +389,15 @@ std::unique_ptr<cudf::column> decode_strings_column(
                                   0,
                                   static_cast<cudf::size_type>(total_rows),
                                   stream,
-                                  mr);
+                                  cudf::memory_resources{mr, mr});
   }
 
   auto offsets_col = std::make_unique<cudf::column>(
     cudf::data_type{cudf::type_id::INT32},
     static_cast<cudf::size_type>(total_rows + 1u),
     std::move(d_offsets),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     0);
 
   RMM_CUDA_TRY(cudaPeekAtLastError());
@@ -494,9 +501,11 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
                                d_pairs.data(),
                                stream);
   auto stacked = cudf::make_strings_column(
-    cudf::device_span<dict_entry_pair const>(d_pairs.data(), d_pairs.size()), stream, mr);
-  auto encoded =
-    cudf::dictionary::encode(stacked->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+    cudf::device_span<dict_entry_pair const>(d_pairs.data(), d_pairs.size()),
+    stream,
+    cudf::memory_resources{mr, mr});
+  auto encoded = cudf::dictionary::encode(
+    stacked->view(), cudf::data_type{cudf::type_id::INT32}, stream, cudf::memory_resources{mr, mr});
   stacked.reset();
   auto contents = encoded->release();
   auto keys     = std::move(contents.children[cudf::dictionary_column_view::keys_column_index]);
@@ -522,11 +531,14 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
     throw std::runtime_error("DICT_FSST: dictionary index past the segment's dictionary");
   }
 
-  auto null_mask             = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto null_mask = cudf::create_null_mask(
+    0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   cudf::size_type null_count = 0;
   if (col.has_nulls || prep.any_inline_nulls) {
-    null_mask = cudf::create_null_mask(
-      static_cast<cudf::size_type>(total_rows), cudf::mask_state::ALL_VALID, stream, mr);
+    null_mask = cudf::create_null_mask(static_cast<cudf::size_type>(total_rows),
+                                       cudf::mask_state::ALL_VALID,
+                                       stream,
+                                       cudf::memory_resources{mr, mr});
     for (auto const& run : col.validity) {
       overlay_validity_run(run,
                            static_cast<cudf::bitmask_type*>(null_mask.data()),
@@ -543,7 +555,7 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
                                   0,
                                   static_cast<cudf::size_type>(total_rows),
                                   stream,
-                                  mr);
+                                  cudf::memory_resources{mr, mr});
   }
   auto indices = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                                 static_cast<cudf::size_type>(total_rows),
@@ -551,7 +563,8 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
                                                 std::move(null_mask),
                                                 null_count);
   RMM_CUDA_TRY(cudaPeekAtLastError());
-  return cudf::make_dictionary_column(std::move(keys), std::move(indices), stream, mr);
+  return cudf::make_dictionary_column(
+    std::move(keys), std::move(indices), stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace sirius::cuda::scan

@@ -20,6 +20,8 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/resource_ref.hpp>
+
 #include <cuda/stream_ref>
 
 #include <cstddef>
@@ -46,6 +48,7 @@ namespace sirius::op::join {
                                                               cudf::table_view const& right,
                                                               cudf::column_view const* right_map,
                                                               std::size_t max_bytes,
-                                                              ::cuda::stream_ref stream);
+                                                              ::cuda::stream_ref stream,
+                                                              rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op::join

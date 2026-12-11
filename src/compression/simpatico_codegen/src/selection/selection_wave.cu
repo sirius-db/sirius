@@ -377,23 +377,32 @@ void mask_from_bool8(uint8_t const* flags,
   throw_on_cuda(cudaPeekAtLastError(), "mask_from_bool8 launch");
 }
 
-int64_t count_touched_chunks(uint32_t const* chunk_offsets, int64_t num_chunks)
+int64_t count_touched_chunks(uint32_t const* chunk_offsets,
+                             int64_t num_chunks,
+                             ::cuda::stream_ref stream,
+                             rmm::device_async_resource_ref mr)
 {
   if (chunk_offsets == nullptr || num_chunks <= 0) { return -1; }
-  int32_t* counter = nullptr;
-  if (cudaMalloc(&counter, sizeof(int32_t)) != cudaSuccess) { return -1; }
-  int64_t touched = -1;
-  if (cudaMemset(counter, 0, sizeof(int32_t)) == cudaSuccess) {
-    count_touched_kernel<<<grid_for(num_chunks, kBlock), kBlock>>>(
-      chunk_offsets, num_chunks, counter);
-    int32_t host = 0;
-    if (cudaDeviceSynchronize() == cudaSuccess &&
-        cudaMemcpy(&host, counter, sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
-      touched = host;
+  try {
+    rmm::device_buffer counter_buf(sizeof(int32_t), stream, mr);
+    auto* counter = static_cast<int32_t*>(counter_buf.data());
+    try {
+      throw_on_cuda(cudaMemsetAsync(counter, 0, sizeof(int32_t), stream.get()),
+                    "touched chunks counter reset");
+      count_touched_kernel<<<grid_for(num_chunks, kBlock), kBlock, 0, stream.get()>>>(
+        chunk_offsets, num_chunks, counter);
+      throw_on_cuda(cudaPeekAtLastError(), "count_touched launch");
+      int32_t host = 0;
+      simpatico::read_device_bytes_completed(&host, counter, sizeof host, stream);
+      return host;
+    } catch (...) {
+      // Drain while the counter is still alive, even if reset/launch/readback failed.
+      (void)cudaStreamSynchronize(stream.get());
     }
+  } catch (...) {
+    // Diagnostics are best effort, including when the supplied allocator is exhausted.
   }
-  cudaFree(counter);
-  return touched;
+  return -1;
 }
 
 void mask_to_row_indices(selection_mask const& mask,

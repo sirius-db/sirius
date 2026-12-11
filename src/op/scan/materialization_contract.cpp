@@ -257,9 +257,10 @@ void ensure_row_count_carrier(materialized_batch& batch,
   if (batch.rows < 0 || batch.rows > std::numeric_limits<cudf::size_type>::max())
     throw std::invalid_argument("materialized row count exceeds batch limit");
   if (batch.table.view().num_columns() == 0 && batch.rows) {
-    cudf::numeric_scalar<int8_t> value(0, true, stream, mr);
+    cudf::numeric_scalar<int8_t> value(0, true, stream, cudf::memory_resources{mr, mr});
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(cudf::make_column_from_scalar(value, batch.rows, stream, mr));
+    columns.push_back(
+      cudf::make_column_from_scalar(value, batch.rows, stream, cudf::memory_resources{mr, mr}));
     batch.table             = owning_table_view(std::make_unique<cudf::table>(std::move(columns)));
     batch.row_count_carrier = true;
   }

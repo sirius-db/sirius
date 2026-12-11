@@ -73,7 +73,10 @@ std::unique_ptr<operator_data> execute_slice(const pipelineable_operator_data& i
                              static_cast<cudf::size_type>(slice_begin + slice_count)},
                             stream);
   auto table  = std::make_unique<cudf::table>(
-    slices.front(), stream, batch.get_memory_space()->get_default_allocator());
+    slices.front(),
+    stream,
+    cudf::memory_resources{batch.get_memory_space()->get_default_allocator(),
+                           batch.get_memory_space()->get_default_allocator()});
   auto output = sirius::make_data_batch(
     std::move(table), *batch.get_memory_space(), stream, op.batch_telemetry());
   return std::make_unique<pipelineable_operator_data>(std::vector{std::move(output)}, position);
@@ -191,7 +194,10 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
     auto const end   = static_cast<cudf::size_type>(claim.slice_begin() + claim.slice_count());
     auto slices      = cudf::slice(view, {begin, end}, stream);
     auto table       = std::make_unique<cudf::table>(
-      slices.front(), stream, batch.get_memory_space()->get_default_allocator());
+      slices.front(),
+      stream,
+      cudf::memory_resources{batch.get_memory_space()->get_default_allocator(),
+                             batch.get_memory_space()->get_default_allocator()});
     outputs.push_back(sirius::make_data_batch(
       std::move(table), *batch.get_memory_space(), stream, batch_telemetry()));
   }

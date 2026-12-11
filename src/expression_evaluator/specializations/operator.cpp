@@ -82,7 +82,7 @@ std::unique_ptr<cudf::column> execute_numeric_in_ast(in_list_values const& value
                                   nullptr,
                                   0,
                                   0);
-  return cudf::contains(children_view, input_view, stream, mr);
+  return cudf::contains(children_view, input_view, stream, cudf::memory_resources{mr, mr});
 }
 
 // For decimal (fixed_point) types. Reads the rep directly from sirius::decimal{32,64,128}.
@@ -120,7 +120,7 @@ std::unique_ptr<cudf::column> execute_decimal_in_ast(in_list_values const& value
                                   nullptr,
                                   0,
                                   0);
-  return cudf::contains(children_view, input_view, stream, mr);
+  return cudf::contains(children_view, input_view, stream, cudf::memory_resources{mr, mr});
 }
 
 // For timestamp types. Pulls the underlying integral count out of the matching sirius wrapper.
@@ -161,7 +161,7 @@ std::unique_ptr<cudf::column> execute_timestamp_in_ast(in_list_values const& val
                                   nullptr,
                                   0,
                                   0);
-  return cudf::contains(children_view, input_view, stream, mr);
+  return cudf::contains(children_view, input_view, stream, cudf::memory_resources{mr, mr});
 }
 
 // BOOL8 has the cudf storage type uint8_t but the AST constant payload variant
@@ -189,7 +189,7 @@ std::unique_ptr<cudf::column> execute_bool_in_ast(in_list_values const& values,
                                   nullptr,
                                   0,
                                   0);
-  return cudf::contains(children_view, input_view, stream, mr);
+  return cudf::contains(children_view, input_view, stream, cudf::memory_resources{mr, mr});
 }
 
 std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values,
@@ -229,7 +229,8 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
     cudf::data_type(cudf::type_id::INT32),
     num_offsets,
     std::move(offsets_buffer),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     0);
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(std::move(offsets_col));
@@ -237,11 +238,12 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
     cudf::data_type{cudf::type_id::STRING},
     num_strings,
     std::move(chars_buffer),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     0,
     std::move(children));
 
-  return cudf::contains(in_strings_col->view(), input_view, stream, mr);
+  return cudf::contains(in_strings_col->view(), input_view, stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace
@@ -320,14 +322,20 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::unary_op const& alt,
   auto child = evaluate_as_column(*alt.child);
   switch (alt.op) {
     case sirius::ast::unary_op::kind::op_not:
-      return evaluate_result(
-        cudf::unary_operation(child.get_column_view(), cudf::unary_operator::NOT, _stream, _mr));
+      return evaluate_result(cudf::unary_operation(child.get_column_view(),
+                                                   cudf::unary_operator::NOT,
+                                                   _stream,
+                                                   cudf::memory_resources{_mr, _mr}));
     case sirius::ast::unary_op::kind::op_is_null:
-      return evaluate_result(cudf::is_null(child.get_column_view(), _stream, _mr));
-    case sirius::ast::unary_op::kind::op_is_not_null: {
-      auto is_null_result = cudf::is_null(child.get_column_view(), _stream, _mr);
       return evaluate_result(
-        cudf::unary_operation(is_null_result->view(), cudf::unary_operator::NOT, _stream, _mr));
+        cudf::is_null(child.get_column_view(), _stream, cudf::memory_resources{_mr, _mr}));
+    case sirius::ast::unary_op::kind::op_is_not_null: {
+      auto is_null_result =
+        cudf::is_null(child.get_column_view(), _stream, cudf::memory_resources{_mr, _mr});
+      return evaluate_result(cudf::unary_operation(is_null_result->view(),
+                                                   cudf::unary_operator::NOT,
+                                                   _stream,
+                                                   cudf::memory_resources{_mr, _mr}));
     }
     default:
       throw internal_exception(
@@ -420,8 +428,8 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
   auto const output_type      = cudf::data_type{cudf::type_id::BOOL8};
   auto const negate_if_needed = [&](std::unique_ptr<cudf::column> in_result) {
     if (!alt.negated) { return evaluate_result(std::move(in_result)); }
-    return evaluate_result(
-      cudf::unary_operation(in_result->view(), cudf::unary_operator::NOT, _stream, _mr));
+    return evaluate_result(cudf::unary_operation(
+      in_result->view(), cudf::unary_operator::NOT, _stream, cudf::memory_resources{_mr, _mr}));
   };
 
   if (all_constants) {
@@ -439,8 +447,11 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
 
     if (haystack.empty()) {
       // All entries are NULL, so IN and NOT IN are both NULL on every row.
-      return evaluate_result(cudf::make_numeric_column(
-        output_type, test.get_column_view().size(), cudf::mask_state::ALL_NULL, _stream, _mr));
+      return evaluate_result(cudf::make_numeric_column(output_type,
+                                                       test.get_column_view().size(),
+                                                       cudf::mask_state::ALL_NULL,
+                                                       _stream,
+                                                       cudf::memory_resources{_mr, _mr}));
     }
 
     std::unique_ptr<cudf::column> contains_column;
@@ -529,13 +540,14 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
           static_cast<int>(test.get_column_view().type().id()));
     }
     if (has_null_value) {
-      cudf::numeric_scalar<bool> const null_bool(false, /*is_valid=*/false, _stream, _mr);
+      cudf::numeric_scalar<bool> const null_bool(
+        false, /*is_valid=*/false, _stream, cudf::memory_resources{_mr, _mr});
       contains_column = cudf::binary_operation(contains_column->view(),
                                                null_bool,
                                                cudf::binary_operator::NULL_LOGICAL_OR,
                                                output_type,
                                                _stream,
-                                               _mr);
+                                               cudf::memory_resources{_mr, _mr});
     }
     return negate_if_needed(std::move(contains_column));
   }
@@ -549,14 +561,14 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
                                     cudf::binary_operator::EQUAL,
                                     output_type,
                                     _stream,
-                                    _mr);
+                                    cudf::memory_resources{_mr, _mr});
     }
     return cudf::binary_operation(test.get_column_view(),
                                   comparator.get_column_view(),
                                   cudf::binary_operator::EQUAL,
                                   output_type,
                                   _stream,
-                                  _mr);
+                                  cudf::memory_resources{_mr, _mr});
   };
   auto output = equals(evaluate(*alt.values[0], evaluation_mode::MATERIALIZE));
   for (std::size_t value_idx = 1; value_idx < alt.values.size(); ++value_idx) {
@@ -566,7 +578,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
                                     cudf::binary_operator::NULL_LOGICAL_OR,
                                     output_type,
                                     _stream,
-                                    _mr);
+                                    cudf::memory_resources{_mr, _mr});
   }
   return negate_if_needed(std::move(output));
 }
@@ -595,8 +607,11 @@ evaluate_result expression_evaluator::evaluate_coalesce_eagerly(sirius::ast::coa
 {
   auto current_result = evaluate(*alt.children[0], evaluation_mode::MATERIALIZE);
   if (current_result.is_scalar()) {
-    current_result = evaluate_result(cudf::make_column_from_scalar(
-      current_result.get_scalar(), _input_table.num_rows(), _stream, _mr));
+    current_result =
+      evaluate_result(cudf::make_column_from_scalar(current_result.get_scalar(),
+                                                    _input_table.num_rows(),
+                                                    _stream,
+                                                    cudf::memory_resources{_mr, _mr}));
   }
 
   for (std::size_t child_idx = 1; child_idx < alt.children.size(); ++child_idx) {
@@ -606,11 +621,15 @@ evaluate_result expression_evaluator::evaluate_coalesce_eagerly(sirius::ast::coa
     // DuckDB evaluates this child only on the rows whose earlier children are all NULL.
     deliver_poison(select_poison(current_result, nvrtc::row_test::is_null, std::move(poison), {}));
     if (replacement.is_scalar()) {
-      current_result = evaluate_result(cudf::replace_nulls(
-        current_result.get_column_view(), replacement.get_scalar(), _stream, _mr));
+      current_result = evaluate_result(cudf::replace_nulls(current_result.get_column_view(),
+                                                           replacement.get_scalar(),
+                                                           _stream,
+                                                           cudf::memory_resources{_mr, _mr}));
     } else {
-      current_result = evaluate_result(cudf::replace_nulls(
-        current_result.get_column_view(), replacement.get_column_view(), _stream, _mr));
+      current_result = evaluate_result(cudf::replace_nulls(current_result.get_column_view(),
+                                                           replacement.get_column_view(),
+                                                           _stream,
+                                                           cudf::memory_resources{_mr, _mr}));
     }
   }
   return current_result;
@@ -624,7 +643,7 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_coalesce_selectivel
   auto result     = evaluate_on_selected_rows(*alt.children[0], nullptr, type);
   for (std::size_t child_idx = 1; child_idx < alt.children.size() && result->has_nulls();
        ++child_idx) {
-    auto const missing = cudf::is_null(result->view(), _stream, _mr);
+    auto const missing = cudf::is_null(result->view(), _stream, cudf::memory_resources{_mr, _mr});
     auto const rows    = missing->view();
     auto replacement   = evaluate_on_selected_rows(*alt.children[child_idx], &rows, type);
     if (!replacement) { break; }

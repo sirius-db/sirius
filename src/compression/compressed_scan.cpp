@@ -351,8 +351,11 @@ std::size_t requested_membership_probes(pushdown_request const& request) noexcep
 {
   if (result.survivor_count < 0) { return nullptr; }
   auto const count = static_cast<cudf::size_type>(result.survivor_count);
-  auto column      = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, count, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto column      = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                          count,
+                                          cudf::mask_state::UNALLOCATED,
+                                          stream,
+                                          cudf::memory_resources{mr, mr});
   if (count == 0) { return column; }
   auto* out       = column->mutable_view().data<std::int32_t>();
   auto const need = static_cast<std::size_t>(count) * sizeof(std::int32_t);

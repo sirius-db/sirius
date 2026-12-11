@@ -79,9 +79,10 @@ std::unique_ptr<cudf::column> rebind_column_stream(std::unique_ptr<cudf::column>
   const auto nc   = col->null_count();
   auto contents   = col->release();
   if (contents.data) { contents.data->set_stream(s); }
-  auto null_mask = contents.null_mask
-                     ? std::move(*contents.null_mask)
-                     : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, s, mr);
+  auto null_mask =
+    contents.null_mask
+      ? std::move(*contents.null_mask)
+      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, s, cudf::memory_resources{mr, mr});
   null_mask.set_stream(s);
   std::vector<std::unique_ptr<cudf::column>> children;
   children.reserve(contents.children.size());
@@ -161,27 +162,21 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   // pin does not pull every column's compressed bytes onto the GPU — that over-fetch
   // both wasted device memory and drove concurrent decode workers into the memory
   // adaptor's over-reservation path.
-  std::string read_error;
-  simpatico::compressed_table subset =
-    selected_indices.has_value()
-      ? simpatico::read_compressed_table_subset_from_memory(
-          header,
-          fetch,
-          *selected_indices,
-          stream,
-          rmm::mr::get_current_device_resource_ref(),
-          &read_error)
-      : simpatico::read_compressed_table_from_memory(
-          header, fetch, stream, rmm::mr::get_current_device_resource_ref(), &read_error);
-  if (!read_error.empty()) {
-    throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
-  }
-
   auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
   if (!gpu_mr) {
     throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
   }
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  std::string read_error;
+  simpatico::compressed_table subset =
+    selected_indices.has_value()
+      ? simpatico::read_compressed_table_subset_from_memory(
+          header, fetch, *selected_indices, stream, mr, &read_error)
+      : simpatico::read_compressed_table_from_memory(header, fetch, stream, mr, &read_error);
+  if (!read_error.empty()) {
+    throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
+  }
+
   // `subset` already holds only the projected columns, so the scan's request —
   // which is indexed by projected position — lines up with 0..num_columns.
   std::vector<std::size_t> selection(subset.num_columns());

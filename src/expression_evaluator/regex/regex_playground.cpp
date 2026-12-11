@@ -91,7 +91,7 @@ __device__ void extract_domain(cuda::std::optional<cudf::string_view>* out, cuda
                                 std::vector<std::unique_ptr<cudf::column>>{},
                                 std::nullopt,
                                 stream,
-                                mr);
+                                cudf::memory_resources{mr, mr});
   auto columns = result->release();
   return std::move(columns.front());
 }

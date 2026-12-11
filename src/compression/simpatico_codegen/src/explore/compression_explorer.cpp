@@ -431,7 +431,7 @@ operator_trial try_operator(std::string const& name,
       r.error_message = "compress_single_op (" + name + "): " + err;
       return r;
     }
-    r.outputs = rep->named_channels(stream);
+    r.outputs = rep->named_channels(stream, mr);
     r.repr    = std::shared_ptr<compressed_representation>(std::move(rep));
     for (auto const& o : r.outputs) {
       r.output_bytes += column_size_bytes_ex(o.view, stream);
@@ -554,7 +554,7 @@ exploration_result explore_column_compression(cudf::column_view input,
   // still views the parent's full offsets/chars, which the byte codecs reject.
   auto prefix = [&](cudf::size_type rows,
                     std::unique_ptr<cudf::column>& owned) -> cudf::column_view {
-    auto head = cudf::slice(input, {0, rows}).front();
+    auto head = cudf::slice(input, {0, rows}, stream).front();
     if (input.type().id() != cudf::type_id::STRING) return head;
     owned = copy_column_view(head, stream, mr);
     return owned->view();

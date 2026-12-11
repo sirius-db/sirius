@@ -85,7 +85,7 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
           static_cast<cudf::size_type>(header + bytes / sizeof(std::uint32_t)),
           cudf::mask_state::UNALLOCATED,
           stream,
-          mr);
+          cudf::memory_resources{mr, mr});
         auto* words = column->mutable_view().data<std::uint32_t>();
         RMM_CUDA_TRY(
           cudaMemcpyAsync(words, head.data(), sizeof(head), cudaMemcpyHostToDevice, stream.get()));

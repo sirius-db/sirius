@@ -226,15 +226,19 @@ std::unique_ptr<cudf::scalar> range_delta_scalar(__int128_t delta,
                                                  rmm::device_async_resource_ref mr)
 {
   auto const integer = [&]<typename T>() -> std::unique_ptr<cudf::scalar> {
-    return std::make_unique<cudf::numeric_scalar<T>>(static_cast<T>(delta), true, stream, mr);
+    return std::make_unique<cudf::numeric_scalar<T>>(
+      static_cast<T>(delta), true, stream, cudf::memory_resources{mr, mr});
   };
   auto const decimal = [&]<typename T>() -> std::unique_ptr<cudf::scalar> {
-    return std::make_unique<cudf::fixed_point_scalar<T>>(
-      static_cast<typename T::rep>(delta), numeric::scale_type{key.scale()}, true, stream, mr);
+    return std::make_unique<cudf::fixed_point_scalar<T>>(static_cast<typename T::rep>(delta),
+                                                         numeric::scale_type{key.scale()},
+                                                         true,
+                                                         stream,
+                                                         cudf::memory_resources{mr, mr});
   };
   auto const duration = [&]<typename D>() -> std::unique_ptr<cudf::scalar> {
     return std::make_unique<cudf::duration_scalar<D>>(
-      D{static_cast<typename D::rep>(delta)}, true, stream, mr);
+      D{static_cast<typename D::rep>(delta)}, true, stream, cudf::memory_resources{mr, mr});
   };
   using cudf::type_id;
   switch (key.id()) {
@@ -273,9 +277,9 @@ std::unique_ptr<cudf::column> all_null(cudf::data_type type,
                                        ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
-  auto scalar = cudf::make_default_constructed_scalar(type, stream, mr);
+  auto scalar = cudf::make_default_constructed_scalar(type, stream, cudf::memory_resources{mr, mr});
   scalar->set_valid_async(false, stream);
-  return cudf::make_column_from_scalar(*scalar, size, stream, mr);
+  return cudf::make_column_from_scalar(*scalar, size, stream, cudf::memory_resources{mr, mr});
 }
 
 // Runs the requests of one frame and stores their raw cuDF results in @p results.
@@ -329,7 +333,7 @@ class frame_runner {
                                                  1,
                                                  *make_rolling_aggregation(_plan.requests[r].kind),
                                                  _stream,
-                                                 _mr);
+                                                 cudf::memory_resources{_mr, _mr});
     }
   }
 
@@ -347,7 +351,7 @@ class frame_runner {
                                                     cudf_endpoint(range.end, nullptr),
                                                     requests,
                                                     _stream,
-                                                    _mr);
+                                                    cudf::memory_resources{_mr, _mr});
     auto columns = table->release();
     for (std::size_t m = 0; m < _members->size(); ++m) {
       _results[(*_members)[m]] = std::move(columns[m]);
@@ -370,16 +374,25 @@ class frame_runner {
                                                            cudf_endpoint(range.start, start_delta),
                                                            cudf_endpoint(range.end, end_delta),
                                                            _stream,
-                                                           _mr);
+                                                           cudf::memory_resources{_mr, _mr});
     if (range.clamp_reversed) {
       // Move the end of a window that ends before it starts up to its start. A window covers
       // rows [i - preceding + 1, i + following], so it is empty when following = -preceding.
       auto const i32  = cudf::data_type{cudf::type_id::INT32};
-      auto const zero = cudf::numeric_scalar<cudf::size_type>(0, true, _stream, _mr);
-      auto negated    = cudf::binary_operation(
-        zero, preceding->view(), cudf::binary_operator::SUB, i32, _stream, _mr);
-      following = cudf::binary_operation(
-        following->view(), negated->view(), cudf::binary_operator::NULL_MAX, i32, _stream, _mr);
+      auto const zero =
+        cudf::numeric_scalar<cudf::size_type>(0, true, _stream, cudf::memory_resources{_mr, _mr});
+      auto negated = cudf::binary_operation(zero,
+                                            preceding->view(),
+                                            cudf::binary_operator::SUB,
+                                            i32,
+                                            _stream,
+                                            cudf::memory_resources{_mr, _mr});
+      following    = cudf::binary_operation(following->view(),
+                                         negated->view(),
+                                         cudf::binary_operator::NULL_MAX,
+                                         i32,
+                                         _stream,
+                                         cudf::memory_resources{_mr, _mr});
     }
     for (auto r : *_members) {
       _results[r] = cudf::rolling_window(values(r),
@@ -388,7 +401,7 @@ class frame_runner {
                                          1,
                                          *make_rolling_aggregation(_plan.requests[r].kind),
                                          _stream,
-                                         _mr);
+                                         cudf::memory_resources{_mr, _mr});
     }
   }
 

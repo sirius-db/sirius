@@ -41,7 +41,7 @@ std::unique_ptr<cudf::table> aggregate_carried_columns_only(cudf::table_view inp
                         cudf::null_equality::EQUAL,
                         cudf::nan_equality::ALL_EQUAL,
                         stream,
-                        mr);
+                        cudf::memory_resources{mr, mr});
 }
 
 carried_row_selector append_carried_row_selector(
@@ -52,17 +52,25 @@ carried_row_selector append_carried_row_selector(
   rmm::device_async_resource_ref mr)
 {
   auto row_positions = cudf::sequence(
-    carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr), stream, mr);
+    carried.num_rows(),
+    cudf::numeric_scalar<cudf::size_type>(0, true, stream, cudf::memory_resources{mr, mr}),
+    stream,
+    cudf::memory_resources{mr, mr});
   carried_row_selector selector{};
   if (order.empty()) {
     selector.values = std::move(row_positions);
   } else {
-    selector.permutation = cudf::sorted_order(
-      carried.select(order.positions), order.column_order, order.null_precedence, stream, mr);
+    selector.permutation = cudf::sorted_order(carried.select(order.positions),
+                                              order.column_order,
+                                              order.null_precedence,
+                                              stream,
+                                              cudf::memory_resources{mr, mr});
     // rank[permutation[i]] = i: every row's sorted position, a permutation of the row positions.
     cudf::table_view const positions{{row_positions->view()}};
     selector.values = std::move(
-      cudf::scatter(positions, selector.permutation->view(), positions, stream, mr)->release()[0]);
+      cudf::scatter(
+        positions, selector.permutation->view(), positions, stream, cudf::memory_resources{mr, mr})
+        ->release()[0]);
   }
   cudf::groupby::aggregation_request request;
   request.values = selector.values->view();
@@ -87,11 +95,15 @@ std::vector<std::unique_ptr<cudf::column>> gather_carried_columns(
                                   selected,
                                   cudf::out_of_bounds_policy::DONT_CHECK,
                                   stream,
-                                  mr)
+                                  cudf::memory_resources{mr, mr})
                        ->release()[0]);
     selected = rows->view();
   }
-  return cudf::gather(carried, selected, cudf::out_of_bounds_policy::DONT_CHECK, stream, mr)
+  return cudf::gather(carried,
+                      selected,
+                      cudf::out_of_bounds_policy::DONT_CHECK,
+                      stream,
+                      cudf::memory_resources{mr, mr})
     ->release();
 }
 

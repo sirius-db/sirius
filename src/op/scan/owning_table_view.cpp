@@ -131,7 +131,8 @@ void owning_table_view::materialize(::cuda::stream_ref stream, rmm::device_async
     _state              = std::monostate{};
     detail::no_retirement_faults faults;
     try {
-      state->output = std::make_unique<cudf::table>(selected, stream, mr);
+      state->output =
+        std::make_unique<cudf::table>(selected, stream, cudf::memory_resources{mr, mr});
       detail::check_read_checkpoint(detail::read_checkpoint::COPY);
     } catch (...) {
       // The erased owner must survive even if the table constructor submitted only part of its

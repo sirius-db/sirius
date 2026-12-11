@@ -85,11 +85,14 @@ std::unique_ptr<compressed_representation> make_simple_payload(
   std::string const& codec,
   std::vector<std::string> const& names,
   channel_columns& channels,
-  leaf_meta_v const& metadata)
+  leaf_meta_v const& metadata,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
-  return make_payload<Meta>(codec, names, channels, metadata, [](Meta const&, auto&&... args) {
-    return std::make_unique<Rep>(std::forward<decltype(args)>(args)...);
-  });
+  return make_payload<Meta>(
+    codec, names, channels, metadata, [stream, mr](Meta const&, auto&&... args) {
+      return std::make_unique<Rep>(std::forward<decltype(args)>(args)..., stream, mr);
+    });
 }
 
 // Assemble the dictionary by adopting its channels. cuDF's factories retag unsigned indices (for
@@ -117,19 +120,20 @@ std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::stri
                                                std::int64_t{keys} * *key_width))) {
     reject("dictionary: key width hint does not describe the key channels");
   }
-  auto key_strings =
-    cudf::make_strings_column(keys,
-                              std::move(channels[0]),
-                              strings_data_buffer(std::move(*channels[1]->release().data)),
-                              0,
-                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
-  auto dictionary =
-    cudf::make_dictionary_column(std::move(key_strings), std::move(channels[2]), stream, mr);
+  auto key_strings = cudf::make_strings_column(
+    keys,
+    std::move(channels[0]),
+    strings_data_buffer(std::move(*channels[1]->release().data)),
+    0,
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
+  auto dictionary = cudf::make_dictionary_column(
+    std::move(key_strings), std::move(channels[2]), stream, cudf::memory_resources{mr, mr});
   if (!key_width) {
     return dictionary_compressed_representation::from_encoded_column(
       std::move(dictionary), stream, mr);
   }
-  auto rep = std::make_unique<dictionary_compressed_representation>(std::move(dictionary));
+  auto rep = std::make_unique<dictionary_compressed_representation>(std::move(dictionary), mr);
   rep->constant_key_width = *key_width;
   return rep;
 }
@@ -240,15 +244,15 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
     }
     case OpId::Ans:
       return make_payload<leaf_meta::ans>(
-        "ans", names, channels, meta, [](auto const& ans, auto&&... args) {
-          auto rep =
-            std::make_unique<ans_compressed_representation>(std::forward<decltype(args)>(args)...);
+        "ans", names, channels, meta, [stream, mr](auto const& ans, auto&&... args) {
+          auto rep = std::make_unique<ans_compressed_representation>(
+            std::forward<decltype(args)>(args)..., stream, mr);
           rep->payload_format = ans.payload_format;
           return rep;
         });
     case OpId::Snappy:
       return make_simple_payload<snappy_compressed_representation, leaf_meta::snappy>(
-        "snappy", names, channels, meta);
+        "snappy", names, channels, meta, stream, mr);
     case OpId::OnPair: {
       require_channels("onpair", names, {"codes", "sidecar", "dict", "lens"});
       if (channels[0]->type().id() != cudf::type_id::UINT32 ||
@@ -268,24 +272,30 @@ std::unique_ptr<compressed_representation> reconstruct(std::string const& compre
     }
     case OpId::Lz4:
       return make_simple_payload<lz4_compressed_representation, leaf_meta::lz4>(
-        "lz4", names, channels, meta);
+        "lz4", names, channels, meta, stream, mr);
     case OpId::Deflate:
       return make_simple_payload<deflate_compressed_representation, leaf_meta::deflate>(
-        "deflate", names, channels, meta);
+        "deflate", names, channels, meta, stream, mr);
     case OpId::Bitcomp:
       return make_payload<leaf_meta::bitcomp>(
-        "bitcomp", names, channels, meta, [](auto const& bitcomp, auto&&... args) {
+        "bitcomp", names, channels, meta, [stream, mr](auto const& bitcomp, auto&&... args) {
           return std::make_unique<bitcomp_compressed_representation>(
-            std::forward<decltype(args)>(args)..., bitcomp.algorithm);
+            std::forward<decltype(args)>(args)..., bitcomp.algorithm, stream, mr);
         });
     case OpId::NvcompCascaded:
       return make_payload<leaf_meta::nvcomp_cascaded>(
-        "nvcomp_cascaded", names, channels, meta, [](auto const& cascaded, auto&&... args) {
+        "nvcomp_cascaded",
+        names,
+        channels,
+        meta,
+        [stream, mr](auto const& cascaded, auto&&... args) {
           return std::make_unique<cascaded_compressed_representation>(
             std::forward<decltype(args)>(args)...,
             cascaded.num_deltas,
             cascaded.num_RLEs,
             cascaded.use_bp,
+            stream,
+            mr,
             cascaded.payload_format);
         });
     // The fused ops have no standalone reconstruction; the codegen decode path inverts them.
@@ -339,7 +349,8 @@ std::unique_ptr<cudf::column> identity_compressed_representation::decompress(
   if (channels_.size() != 1 || !channels_[0]) {
     throw std::invalid_argument("identity decode: missing stored column");
   }
-  return std::make_unique<cudf::column>(*channels_[0], frame.stream(), frame.mr());
+  return std::make_unique<cudf::column>(
+    *channels_[0], frame.stream(), cudf::memory_resources{frame.mr(), frame.mr()});
 }
 
 std::unique_ptr<cudf::column> decode_standalone(compressed_representation const& rep,

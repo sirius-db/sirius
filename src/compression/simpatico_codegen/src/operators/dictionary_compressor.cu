@@ -273,12 +273,13 @@ std::unique_ptr<cudf::column> try_decode_constant_width(cudf::strings_column_vie
 
   auto offsets = make_constant_width_offsets(n_rows, static_cast<std::int32_t>(width), stream, mr);
   auto chars   = make_column_data_buffer(nbytes, stream, mr);
-  auto output =
-    cudf::make_strings_column(n_rows,
-                              std::move(offsets),
-                              strings_data_buffer(std::move(chars)),
-                              0,
-                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+  auto output  = cudf::make_strings_column(
+    n_rows,
+    std::move(offsets),
+    strings_data_buffer(std::move(chars)),
+    0,
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
 
   auto* out      = output->mutable_view().head<char>();
   auto const* kc = keys.chars_begin(stream);
@@ -604,8 +605,11 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
   read_device_bytes_completed(
     &total_bytes, tile_base.data() + num_tiles, sizeof total_bytes, stream);
 
-  auto offsets = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto offsets = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT32},
+                                               n_rows + 1,
+                                               cudf::mask_state::UNALLOCATED,
+                                               stream,
+                                               cudf::memory_resources{mr, mr});
   auto chars = make_column_data_buffer(static_cast<std::size_t>(total_bytes), stream, mr);
   {
     auto const kernel = vec ? small_dict_gather<true> : small_dict_gather<false>;
@@ -629,7 +633,8 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
     std::move(offsets),
     strings_data_buffer(std::move(chars)),
     0,
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
 }
 
 std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
@@ -663,7 +668,8 @@ std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
     }
   }
 
-  auto dict_col = cudf::dictionary::encode(col, cudf::data_type(cudf::type_id::INT32), stream, mr);
+  auto dict_col = cudf::dictionary::encode(
+    col, cudf::data_type(cudf::type_id::INT32), stream, cudf::memory_resources{mr, mr});
   return dictionary_compressed_representation::from_encoded_column(std::move(dict_col), stream, mr);
 }
 
@@ -682,8 +688,11 @@ std::unique_ptr<cudf::column> make_constant_width_offsets(cudf::size_type rows,
     throw std::overflow_error(
       "constant-width offsets: offset count or total bytes exceed the INT32 range");
   }
-  auto offsets = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT32}, rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto offsets     = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT32},
+                                               rows + 1,
+                                               cudf::mask_state::UNALLOCATED,
+                                               stream,
+                                               cudf::memory_resources{mr, mr});
   auto* const data = offsets->mutable_view().data<std::int32_t>();
   thrust::tabulate(
     rmm::exec_policy_nosync(stream, mr), data, data + rows + 1, [=] __device__(int64_t i) {
@@ -698,7 +707,7 @@ dictionary_compressed_representation::from_encoded_column(std::unique_ptr<cudf::
                                                           rmm::device_async_resource_ref mr)
 {
   if (!dict_col) throw std::invalid_argument("dictionary construction: missing column");
-  auto result = std::make_unique<dictionary_compressed_representation>(std::move(dict_col));
+  auto result = std::make_unique<dictionary_compressed_representation>(std::move(dict_col), mr);
   try {
     auto const& column = *result->dict_column;
     result->constant_key_width =
@@ -728,7 +737,7 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress(
   // Validity lives on the dictionary parent, not its indices, so the fast paths would gather a
   // null row's code as a key. Plan-encoded columns are null-free; direct codec input may not be.
   if (dict_column->null_count() > 0)
-    return cudf::dictionary::decode(dict_column->view(), stream, mr);
+    return cudf::dictionary::decode(dict_column->view(), stream, cudf::memory_resources{mr, mr});
   cudf::dictionary_column_view dv(dict_column->view());
   if (auto output = try_decode_constant_width(
         cudf::strings_column_view(dv.keys()), dv.indices(), constant_key_width, frame))
@@ -736,7 +745,7 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress(
   if (auto output =
         try_decode_small_dictionary(cudf::strings_column_view(dv.keys()), dv.indices(), frame))
     return output;
-  return cudf::dictionary::decode(dict_column->view(), stream, mr);
+  return cudf::dictionary::decode(dict_column->view(), stream, cudf::memory_resources{mr, mr});
 }
 
 std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress_predicate(
@@ -774,8 +783,8 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress_p
   // gather. No cuDF scalar is constructed, so nothing here waits for the stream or borrows from the
   // process-global pinned pool; the needles and the table live until the row pass has been queued.
   auto const needles = upload_needles(pred.equals_any, frame);
-  auto lut =
-    cudf::make_fixed_width_column(bool_t, n_keys, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto lut           = cudf::make_fixed_width_column(
+    bool_t, n_keys, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   cudf::strings_column_view const key_strings(keys);
   thrust::tabulate(rmm::exec_policy_nosync(stream, mr),
                    lut->mutable_view().begin<bool>(),
@@ -787,8 +796,8 @@ std::unique_ptr<cudf::column> dictionary_compressed_representation::decompress_p
 
   // The dictionary column is null-free: row validity is reattached by the caller from the
   // plan tree's sidecar, so the result carries no mask of its own.
-  auto output =
-    cudf::make_fixed_width_column(bool_t, n_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto output = cudf::make_fixed_width_column(
+    bool_t, n_rows, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
 
   auto* d_out       = output->mutable_view().data<bool>();
   auto const* d_lut = lut->view().data<bool>();

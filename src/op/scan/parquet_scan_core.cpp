@@ -2336,7 +2336,8 @@ std::unique_ptr<cudf::column> metadata_column(std::vector<T> const& values,
     cudf::data_type{type},
     static_cast<cudf::size_type>(values.size()),
     upload_metadata(values.data(), values.size() * sizeof(T), stream, mr),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     0);
 }
 
@@ -2372,7 +2373,8 @@ std::unique_ptr<cudf::column> source_dictionary(std::vector<row_group_slice cons
     std::move(offsets_column),
     strings_data_buffer(upload_metadata(chars.data(), chars.size(), stream, mr)),
     0,
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
 }
 
 // No reader runs in this mode. Build constant identities for whole sources,
@@ -2429,8 +2431,9 @@ std::unique_ptr<cudf::table> synthesize_metadata_rows(scan_plan const& plan,
     if (rows == 0) {
       columns.push_back(cudf::make_empty_column(cudf::type_id::INT8));
     } else {
-      cudf::numeric_scalar<int8_t> zero(0, true, stream, mr);
-      columns.push_back(cudf::make_column_from_scalar(zero, rows, stream, mr));
+      cudf::numeric_scalar<int8_t> zero(0, true, stream, cudf::memory_resources{mr, mr});
+      columns.push_back(
+        cudf::make_column_from_scalar(zero, rows, stream, cudf::memory_resources{mr, mr}));
     }
   }
   std::unique_ptr<cudf::column> repetitions;
@@ -2447,28 +2450,38 @@ std::unique_ptr<cudf::table> synthesize_metadata_rows(scan_plan const& plan,
     } else if (column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER) {
       std::vector<std::unique_ptr<cudf::column>> pieces;
       std::vector<cudf::column_view> views;
-      cudf::numeric_scalar<int64_t> step(1, true, stream, mr);
+      cudf::numeric_scalar<int64_t> step(1, true, stream, cudf::memory_resources{mr, mr});
       for (auto const& [offset, count] : row_runs) {
-        cudf::numeric_scalar<int64_t> begin(offset, true, stream, mr);
-        pieces.push_back(
-          cudf::sequence(static_cast<cudf::size_type>(count), begin, step, stream, mr));
+        cudf::numeric_scalar<int64_t> begin(offset, true, stream, cudf::memory_resources{mr, mr});
+        pieces.push_back(cudf::sequence(static_cast<cudf::size_type>(count),
+                                        begin,
+                                        step,
+                                        stream,
+                                        cudf::memory_resources{mr, mr}));
         views.push_back(pieces.back()->view());
       }
-      columns.push_back(pieces.size() == 1 ? std::move(pieces.front())
-                                           : cudf::concatenate(views, stream, mr));
+      columns.push_back(pieces.size() == 1
+                          ? std::move(pieces.front())
+                          : cudf::concatenate(views, stream, cudf::memory_resources{mr, mr}));
     } else if (sources.size() == 1) {
       if (column.kind == scan_plan::parquet_virtual_column_kind::FILENAME) {
-        cudf::string_scalar value(sources.front()->file_path, true, stream, mr);
-        columns.push_back(cudf::make_column_from_scalar(value, rows, stream, mr));
+        cudf::string_scalar value(
+          sources.front()->file_path, true, stream, cudf::memory_resources{mr, mr});
+        columns.push_back(
+          cudf::make_column_from_scalar(value, rows, stream, cudf::memory_resources{mr, mr}));
       } else {
-        cudf::numeric_scalar<uint64_t> value(sources.front()->file_index, true, stream, mr);
-        columns.push_back(cudf::make_column_from_scalar(value, rows, stream, mr));
+        cudf::numeric_scalar<uint64_t> value(
+          sources.front()->file_index, true, stream, cudf::memory_resources{mr, mr});
+        columns.push_back(
+          cudf::make_column_from_scalar(value, rows, stream, cudf::memory_resources{mr, mr}));
       }
     } else {
       if (!repetitions) { repetitions = metadata_column(counts, cudf::type_id::INT32, stream, mr); }
       auto dictionary = source_dictionary(sources, column.kind, stream, mr);
-      auto repeated =
-        cudf::repeat(cudf::table_view{{dictionary->view()}}, repetitions->view(), stream, mr);
+      auto repeated         = cudf::repeat(cudf::table_view{{dictionary->view()}},
+                                   repetitions->view(),
+                                   stream,
+                                   cudf::memory_resources{mr, mr});
       auto repeated_columns = repeated->release();
       columns.push_back(std::move(repeated_columns.front()));
     }
@@ -2520,36 +2533,39 @@ std::unique_ptr<cudf::column> row_lineage_column(
       throw sirius::internal_exception(
         "parquet provenance: missing source index for multiple sources");
     }
-    cudf::numeric_scalar<int64_t> value(values.front(), known.front() != 0, stream, mr);
-    inherited = cudf::make_column_from_scalar(value, rows, stream, mr);
+    cudf::numeric_scalar<int64_t> value(
+      values.front(), known.front() != 0, stream, cudf::memory_resources{mr, mr});
+    inherited = cudf::make_column_from_scalar(value, rows, stream, cudf::memory_resources{mr, mr});
   } else {
     auto dictionary = metadata_column(values, cudf::type_id::INT64, stream, mr);
     if (std::find(known.begin(), known.end(), 0) != known.end()) {
       auto valid         = metadata_column(known, cudf::type_id::BOOL8, stream, mr);
-      auto [mask, nulls] = cudf::bools_to_mask(valid->view(), stream, mr);
+      auto [mask, nulls] =
+        cudf::bools_to_mask(valid->view(), stream, cudf::memory_resources{mr, mr});
       dictionary->set_null_mask(std::move(*mask), nulls);
     }
     auto gathered = cudf::gather(cudf::table_view{{dictionary->view()}},
                                  source->view(),
                                  cudf::out_of_bounds_policy::DONT_CHECK,
                                  stream,
-                                 mr);
+                                 cudf::memory_resources{mr, mr});
     inherited     = std::move(gathered->release().front());
   }
   if (row_id) {
-    auto const position =
-      cudf::cast(row->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+    auto const position = cudf::cast(
+      row->view(), cudf::data_type{cudf::type_id::INT64}, stream, cudf::memory_resources{mr, mr});
     inherited = cudf::binary_operation(inherited->view(),
                                        position->view(),
                                        cudf::binary_operator::ADD,
                                        cudf::data_type{cudf::type_id::INT64},
                                        stream,
-                                       mr);
+                                       cudf::memory_resources{mr, mr});
   }
   if (!stored) return inherited;
   if (stored->type().id() != cudf::type_id::INT64)
     throw sirius::internal_exception("parquet provenance: stored row lineage is not INT64");
-  return cudf::replace_nulls(stored->view(), inherited->view(), stream, mr);
+  return cudf::replace_nulls(
+    stored->view(), inherited->view(), stream, cudf::memory_resources{mr, mr});
 }
 
 /// R = [optional source, optional row, physical columns]. Move physical owners into M,
@@ -2606,8 +2622,9 @@ std::unique_ptr<cudf::table> normalize_provenance(
     if (rows == 0) {
       output.push_back(cudf::make_empty_column(cudf::type_id::INT8));
     } else {
-      cudf::numeric_scalar<int8_t> zero(0, true, stream, mr);
-      output.push_back(cudf::make_column_from_scalar(zero, rows, stream, mr));
+      cudf::numeric_scalar<int8_t> zero(0, true, stream, cudf::memory_resources{mr, mr});
+      output.push_back(
+        cudf::make_column_from_scalar(zero, rows, stream, cudf::memory_resources{mr, mr}));
     }
   } else {
     if (input.size() != plan.data_columns.size()) {
@@ -2624,7 +2641,10 @@ std::unique_ptr<cudf::table> normalize_provenance(
       continue;
     }
     if (column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER) {
-      output.push_back(cudf::cast(row->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr));
+      output.push_back(cudf::cast(row->view(),
+                                  cudf::data_type{cudf::type_id::INT64},
+                                  stream,
+                                  cudf::memory_resources{mr, mr}));
       continue;
     }
     if (scan_plan::is_row_lineage(column.kind)) {
@@ -2646,11 +2666,15 @@ std::unique_ptr<cudf::table> normalize_provenance(
           "parquet provenance: missing source index for multiple sources");
       }
       if (column.kind == scan_plan::parquet_virtual_column_kind::FILENAME) {
-        cudf::string_scalar value(sources.front()->file_path, true, stream, mr);
-        output.push_back(cudf::make_column_from_scalar(value, rows, stream, mr));
+        cudf::string_scalar value(
+          sources.front()->file_path, true, stream, cudf::memory_resources{mr, mr});
+        output.push_back(
+          cudf::make_column_from_scalar(value, rows, stream, cudf::memory_resources{mr, mr}));
       } else {
-        cudf::numeric_scalar<uint64_t> value(sources.front()->file_index, true, stream, mr);
-        output.push_back(cudf::make_column_from_scalar(value, rows, stream, mr));
+        cudf::numeric_scalar<uint64_t> value(
+          sources.front()->file_index, true, stream, cudf::memory_resources{mr, mr});
+        output.push_back(
+          cudf::make_column_from_scalar(value, rows, stream, cudf::memory_resources{mr, mr}));
       }
       continue;
     }
@@ -2659,7 +2683,7 @@ std::unique_ptr<cudf::table> normalize_provenance(
                                  source->view(),
                                  cudf::out_of_bounds_policy::DONT_CHECK,
                                  stream,
-                                 mr);
+                                 cudf::memory_resources{mr, mr});
     auto columns    = gathered->release();
     output.push_back(std::move(columns.front()));
   }
@@ -2940,7 +2964,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     auto name_resolver = [plan = split.plan](duckdb::idx_t ref_index) -> std::string {
       return plan->batch_column_name(ref_index);
     };
-    gpu_expression_translator translator(stream, cudf::get_current_device_resource_ref());
+    gpu_expression_translator translator(stream, mem_space.get_default_allocator());
     ast_expression = translator.translate_expression_with_names(*sirius_filter_ast, name_resolver);
     if (ast_expression) { reader_filter_root = &ast_expression->back(); }
   }
@@ -3027,8 +3051,11 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     if (_info->profiles->counters)
       for (auto const* slice : bindings)
         _info->profiles->counters->reader_call(slice->file_path);
-    auto result =
-      cudf::io::read_parquet(std::move(sources), std::move(metadatas), opts, stream, mr_ref);
+    auto result = cudf::io::read_parquet(std::move(sources),
+                                         std::move(metadatas),
+                                         opts,
+                                         stream,
+                                         cudf::memory_resources{mr_ref, mr_ref});
     table = normalize_provenance(std::move(result.tbl),
                                  *_plan,
                                  bindings,
@@ -3091,9 +3118,12 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
       // The general route reads as it decodes, so it needs the row-group selection
       // on the options; the hybrid readers take it as a call argument instead.
       if (!nothing_to_read) { opts.set_row_groups(std::move(rg_per_src)); }
-      table = std::move(
-        cudf::io::read_parquet(std::move(cudf_sources), std::move(metadatas), opts, stream, mr_ref)
-          .tbl);
+      table = std::move(cudf::io::read_parquet(std::move(cudf_sources),
+                                               std::move(metadatas),
+                                               opts,
+                                               stream,
+                                               cudf::memory_resources{mr_ref, mr_ref})
+                          .tbl);
     }
     if (split.field_mapping) {
       auto rows = table->num_rows();

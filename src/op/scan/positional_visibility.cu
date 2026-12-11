@@ -140,8 +140,11 @@ std::unique_ptr<cudf::table> apply_positional_visibility(
     work->device_ranges   = upload(work->ranges);
     work->device_deletes  = upload(work->deletes);
     work->invalid = std::make_unique<rmm::device_scalar<int>>(work->initial_invalid, stream, mr);
-    work->mask    = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::BOOL8}, rows, cudf::mask_state::UNALLOCATED, stream, mr);
+    work->mask    = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                           rows,
+                                           cudf::mask_state::UNALLOCATED,
+                                           stream,
+                                           cudf::memory_resources{mr, mr});
     position_mask<<<(static_cast<int64_t>(rows) + 255) / 256, 256, 0, stream.get()>>>(
       work->positions->rows->view().data<uint64_t>(),
       work->positions->source_indices ? work->positions->source_indices->view().data<int32_t>()

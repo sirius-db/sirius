@@ -108,10 +108,12 @@ std::unique_ptr<cudf::table> sparse_partial_count(cudf::column_view const& keys,
   requests[0].values = values;
   requests[0].aggregations.push_back(
     cudf::make_count_aggregation<cudf::groupby_aggregation>(value_policy));
-  auto [group_keys, results] = gb.aggregate(requests, stream, mr);
+  auto [group_keys, results] = gb.aggregate(requests, stream, cudf::memory_resources{mr, mr});
   // cuDF groupby COUNT emits size_type (INT32); widen so the partial merge sums in INT64.
-  auto count64 =
-    cudf::cast(results[0].results[0]->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+  auto count64  = cudf::cast(results[0].results[0]->view(),
+                            cudf::data_type{cudf::type_id::INT64},
+                            stream,
+                            cudf::memory_resources{mr, mr});
   auto key_cols = group_keys->release();
   return sirius::make_table(std::move(key_cols[0]), std::move(count64));
 }
@@ -122,7 +124,7 @@ std::unique_ptr<cudf::table> sparse_merge_pair(std::unique_ptr<cudf::table> lhs,
                                                rmm::device_async_resource_ref mr)
 {
   std::vector<cudf::table_view> views{lhs->view(), rhs->view()};
-  auto combined = cudf::concatenate(views, stream, mr);
+  auto combined = cudf::concatenate(views, stream, cudf::memory_resources{mr, mr});
   lhs.reset();
   rhs.reset();
 
@@ -132,7 +134,7 @@ std::unique_ptr<cudf::table> sparse_merge_pair(std::unique_ptr<cudf::table> lhs,
     std::vector<cudf::groupby::aggregation_request> requests(1);
     requests[0].values = combined->view().column(1);
     requests[0].aggregations.push_back(cudf::make_sum_aggregation<cudf::groupby_aggregation>());
-    auto [group_keys, results] = gb.aggregate(requests, stream, mr);
+    auto [group_keys, results] = gb.aggregate(requests, stream, cudf::memory_resources{mr, mr});
     auto key_cols              = group_keys->release();
     return sirius::make_table(std::move(key_cols[0]), std::move(results[0].results[0]));
   }();
@@ -683,8 +685,11 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
     auto const preserved_view          = preserved_agg->view();
     auto const preserved_key_view      = cudf::table_view({preserved_view.column(0)});
     auto const counted_key_view        = cudf::table_view({counted_agg->view().column(0)});
-    auto [left_indices, right_indices] = cudf::left_join(
-      preserved_key_view, counted_key_view, cudf::null_equality::UNEQUAL, stream, mr);
+    auto [left_indices, right_indices] = cudf::left_join(preserved_key_view,
+                                                         counted_key_view,
+                                                         cudf::null_equality::UNEQUAL,
+                                                         stream,
+                                                         cudf::memory_resources{mr, mr});
 
     // One gather over [group key, preserved multiplicity] keeps both columns row-aligned with the
     // join result.
@@ -692,12 +697,12 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
                                          gather_map_view(*left_indices),
                                          cudf::out_of_bounds_policy::DONT_CHECK,
                                          stream,
-                                         mr);
+                                         cudf::memory_resources{mr, mr});
     auto matched          = cudf::gather(cudf::table_view({counted_agg->view().column(1)}),
                                 gather_map_view(*right_indices),
                                 cudf::out_of_bounds_policy::NULLIFY,
                                 stream,
-                                mr);
+                                cudf::memory_resources{mr, mr});
     left_indices.reset();
     right_indices.reset();
     preserved_agg.reset();
@@ -712,9 +717,10 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
     // so COUNT(*) fills 1 and COUNT(col) fills 0. Matched groups need no floor: a counted group
     // exists only for a key with at least one counted row, and the COUNT(*) partials are taken
     // with null_policy::INCLUDE, so a matched COUNT(*) count is never below 1.
-    cudf::numeric_scalar<int64_t> const unmatched_fill(semantics.unmatched_fill, true, stream, mr);
-    auto matched_filled =
-      cudf::replace_nulls(matched->view().column(0), unmatched_fill, stream, mr);
+    cudf::numeric_scalar<int64_t> const unmatched_fill(
+      semantics.unmatched_fill, true, stream, cudf::memory_resources{mr, mr});
+    auto matched_filled = cudf::replace_nulls(
+      matched->view().column(0), unmatched_fill, stream, cudf::memory_resources{mr, mr});
     matched.reset();
     if (bounds.may_exceed_bigint()) {
       throw_if_count_product_overflows(presence->view(), matched_filled->view(), stream, mr);
@@ -724,7 +730,7 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
                                          cudf::binary_operator::MUL,
                                          cudf::data_type{cudf::type_id::INT64},
                                          stream,
-                                         mr);
+                                         cudf::memory_resources{mr, mr});
     presence.reset();
     matched_filled.reset();
 
@@ -734,7 +740,7 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
       // cudf::concatenate rejects a total row count beyond cudf::size_type.
       auto null_group = make_null_group_table(key_type, semantics, preserved_null_keys, stream, mr);
       std::vector<cudf::table_view> parts{output->view(), null_group->view()};
-      output = cudf::concatenate(parts, stream, mr);
+      output = cudf::concatenate(parts, stream, cudf::memory_resources{mr, mr});
     }
   }
 

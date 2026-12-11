@@ -168,7 +168,10 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_mask_on_selected_ro
   // A NULL predicate does not pass.
   if (mask->has_nulls()) {
     mask = cudf::replace_nulls(
-      mask->view(), cudf::numeric_scalar<bool>(false, true, _stream, _mr), _stream, _mr);
+      mask->view(),
+      cudf::numeric_scalar<bool>(false, true, _stream, cudf::memory_resources{_mr, _mr}),
+      _stream,
+      cudf::memory_resources{_mr, _mr});
   }
   if (!rows) { return mask; }
   auto const none =
@@ -180,10 +183,15 @@ std::unique_ptr<cudf::column> expression_evaluator::undecided_rows(cudf::column 
                                                                    cudf::column_view const& decided)
 {
   if (!candidates) {
-    return cudf::unary_operation(decided, cudf::unary_operator::NOT, _stream, _mr);
+    return cudf::unary_operation(
+      decided, cudf::unary_operator::NOT, _stream, cudf::memory_resources{_mr, _mr});
   }
   return cudf::copy_if_else(
-    cudf::numeric_scalar<bool>(false, true, _stream, _mr), *candidates, decided, _stream, _mr);
+    cudf::numeric_scalar<bool>(false, true, _stream, cudf::memory_resources{_mr, _mr}),
+    *candidates,
+    decided,
+    _stream,
+    cudf::memory_resources{_mr, _mr});
 }
 
 std::unique_ptr<cudf::column> expression_evaluator::scatter_selected(
@@ -191,8 +199,11 @@ std::unique_ptr<cudf::column> expression_evaluator::scatter_selected(
   cudf::column_view const& target,
   cudf::column_view const& selection)
 {
-  auto scattered = cudf::boolean_mask_scatter(
-    cudf::table_view{{value}}, cudf::table_view{{target}}, selection, _stream, _mr);
+  auto scattered = cudf::boolean_mask_scatter(cudf::table_view{{value}},
+                                              cudf::table_view{{target}},
+                                              selection,
+                                              _stream,
+                                              cudf::memory_resources{_mr, _mr});
   return std::move(scattered->release()[0]);
 }
 

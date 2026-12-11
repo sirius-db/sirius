@@ -101,55 +101,60 @@ std::unique_ptr<cudf::scalar> default_scalar(duckdb::Value const& value,
                                              rmm::device_async_resource_ref mr)
 {
   if (value.IsNull()) {
-    auto result = cudf::make_default_constructed_scalar(type, stream, mr);
+    auto result =
+      cudf::make_default_constructed_scalar(type, stream, cudf::memory_resources{mr, mr});
     result->set_valid_async(false, stream);
     return result;
   }
   switch (type.id()) {
     case cudf::type_id::BOOL8:
-      return std::make_unique<cudf::numeric_scalar<bool>>(value.GetValue<bool>(), true, stream, mr);
+      return std::make_unique<cudf::numeric_scalar<bool>>(
+        value.GetValue<bool>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::INT8:
       return std::make_unique<cudf::numeric_scalar<int8_t>>(
-        value.GetValue<int8_t>(), true, stream, mr);
+        value.GetValue<int8_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::INT16:
       return std::make_unique<cudf::numeric_scalar<int16_t>>(
-        value.GetValue<int16_t>(), true, stream, mr);
+        value.GetValue<int16_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::INT32:
       return std::make_unique<cudf::numeric_scalar<int32_t>>(
-        value.GetValue<int32_t>(), true, stream, mr);
+        value.GetValue<int32_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::INT64:
       return std::make_unique<cudf::numeric_scalar<int64_t>>(
-        value.GetValue<int64_t>(), true, stream, mr);
+        value.GetValue<int64_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::UINT8:
       return std::make_unique<cudf::numeric_scalar<uint8_t>>(
-        value.GetValue<uint8_t>(), true, stream, mr);
+        value.GetValue<uint8_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::UINT16:
       return std::make_unique<cudf::numeric_scalar<uint16_t>>(
-        value.GetValue<uint16_t>(), true, stream, mr);
+        value.GetValue<uint16_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::UINT32:
       return std::make_unique<cudf::numeric_scalar<uint32_t>>(
-        value.GetValue<uint32_t>(), true, stream, mr);
+        value.GetValue<uint32_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::UINT64:
       return std::make_unique<cudf::numeric_scalar<uint64_t>>(
-        value.GetValue<uint64_t>(), true, stream, mr);
+        value.GetValue<uint64_t>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::FLOAT32:
       return std::make_unique<cudf::numeric_scalar<float>>(
-        value.GetValue<float>(), true, stream, mr);
+        value.GetValue<float>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::FLOAT64:
       return std::make_unique<cudf::numeric_scalar<double>>(
-        value.GetValue<double>(), true, stream, mr);
+        value.GetValue<double>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::TIMESTAMP_DAYS:
       return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_D>>(
-        cudf::timestamp_D{cudf::duration_D{duckdb::DateValue::Get(value).days}}, true, stream, mr);
+        cudf::timestamp_D{cudf::duration_D{duckdb::DateValue::Get(value).days}},
+        true,
+        stream,
+        cudf::memory_resources{mr, mr});
     case cudf::type_id::TIMESTAMP_MICROSECONDS:
       return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_us>>(
         cudf::timestamp_us{cudf::duration_us{duckdb::TimestampValue::Get(value).value}},
         true,
         stream,
-        mr);
+        cudf::memory_resources{mr, mr});
     case cudf::type_id::STRING:
       return std::make_unique<cudf::string_scalar>(
-        duckdb::StringValue::Get(value), true, stream, mr);
+        duckdb::StringValue::Get(value), true, stream, cudf::memory_resources{mr, mr});
     default: throw std::invalid_argument("unsupported field default");
   }
 }
@@ -370,15 +375,18 @@ materialized_batch field_id_mapping::apply(owning_table_view decoded,
   for (auto const& op : operations_) {
     if (!op.physical_slot) {
       auto value = default_scalar(*op.field.missing_value, op.target_type, stream, mr);
-      output.push_back(cudf::make_column_from_scalar(*value, rows, stream, mr));
+      output.push_back(
+        cudf::make_column_from_scalar(*value, rows, stream, cudf::memory_resources{mr, mr}));
     } else {
       auto slot = *op.physical_slot;
       if (op.physical_type != op.target_type)
-        output.push_back(cudf::cast(columns[slot]->view(), op.target_type, stream, mr));
+        output.push_back(cudf::cast(
+          columns[slot]->view(), op.target_type, stream, cudf::memory_resources{mr, mr}));
       else if (uses[slot] == 1)
         output.push_back(std::move(columns[slot]));
       else
-        output.push_back(std::make_unique<cudf::column>(columns[slot]->view(), stream, mr));
+        output.push_back(std::make_unique<cudf::column>(
+          columns[slot]->view(), stream, cudf::memory_resources{mr, mr}));
       --uses[slot];
     }
   }

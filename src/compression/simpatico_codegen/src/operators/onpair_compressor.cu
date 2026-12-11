@@ -219,7 +219,8 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::equal_any(
     cudf::data_type{cudf::type_id::BOOL8},
     n_rows,
     rmm::device_buffer(n_rows, stream, mr),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     0);
   auto* out = result->mutable_view().data<std::uint8_t>();
   if (n_rows == 0) return result;
@@ -310,7 +311,8 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::decompress(
     original_type,
     num_rows,
     std::move(out),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     0);
 }
 
@@ -326,7 +328,7 @@ cudf::column_view buffer_view(cudf::type_id type, rmm::device_buffer const& b)
 }  // namespace
 
 std::vector<compressible_output> onpair_compressed_representation::named_channels(
-  ::cuda::stream_ref) const
+  ::cuda::stream_ref, std::optional<rmm::device_async_resource_ref>) const
 {
   auto const& names = op_info(OpId::OnPair).channels;
   return {{names[0], buffer_view(cudf::type_id::UINT32, codes_buf)},

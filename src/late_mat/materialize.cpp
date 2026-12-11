@@ -71,8 +71,11 @@ std::unique_ptr<cudf::column> gather_one(cudf::column_view const& source,
   // DONT_CHECK: ids are pin-order positions the caller is responsible for, the
   // same contract cudf::gather itself takes. Checking would cost a pass to
   // re-establish what the addressing already guarantees.
-  auto gathered = cudf::gather(
-    cudf::table_view{{source}}, map, cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  auto gathered = cudf::gather(cudf::table_view{{source}},
+                               map,
+                               cudf::out_of_bounds_policy::DONT_CHECK,
+                               stream,
+                               cudf::memory_resources{mr, mr});
   return std::move(gathered->release().front());
 }
 
@@ -149,7 +152,7 @@ std::unique_ptr<cudf::column> materialize_raw(pinned_column_view const& column,
     static_cast<cudf::size_type>(ids.count),
     any_nullable ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED,
     stream,
-    mr);
+    cudf::memory_resources{mr, mr});
 
   std::vector<void const*> host_bases;
   std::vector<std::int64_t> host_starts;
@@ -201,8 +204,11 @@ std::unique_ptr<cudf::column> materialize_raw(pinned_column_view const& column,
   // ordered on the same stream the gather was enqueued on, so the deallocation
   // is already ordered after it.
   if (any_nullable) {
-    out->set_null_count(cudf::null_count(
-      out->view().null_mask(), 0, static_cast<cudf::size_type>(ids.count), stream, mr));
+    out->set_null_count(cudf::null_count(out->view().null_mask(),
+                                         0,
+                                         static_cast<cudf::size_type>(ids.count),
+                                         stream,
+                                         cudf::memory_resources{mr, mr}));
   }
   return out;
 }
@@ -236,7 +242,9 @@ void attach_selected_validity(cudf::column& col,
       "for, so its validity cannot be aligned");
   }
   if (validity.kind == simpatico::validity_kind::all_null) {
-    col.set_null_mask(cudf::create_null_mask(count, cudf::mask_state::ALL_NULL, stream, mr), count);
+    col.set_null_mask(cudf::create_null_mask(
+                        count, cudf::mask_state::ALL_NULL, stream, cudf::memory_resources{mr, mr}),
+                      count);
     return;
   }
 
@@ -251,14 +259,18 @@ void attach_selected_validity(cudf::column& col,
       "late_mat::materialize: the selection carries no row list to gather validity by");
   }
 
-  auto out = cudf::create_null_mask(count, cudf::mask_state::UNINITIALIZED, stream, mr);
+  auto out = cudf::create_null_mask(
+    count, cudf::mask_state::UNINITIALIZED, stream, cudf::memory_resources{mr, mr});
   gather_validity_bits(static_cast<std::uint32_t const*>(validity.mask.data()),
                        static_cast<std::int32_t const*>(selection.local_indices.data()),
                        static_cast<std::int64_t>(count),
                        static_cast<std::uint32_t*>(out.data()),
                        stream);
-  auto const nulls =
-    cudf::null_count(static_cast<cudf::bitmask_type const*>(out.data()), 0, count, stream, mr);
+  auto const nulls = cudf::null_count(static_cast<cudf::bitmask_type const*>(out.data()),
+                                      0,
+                                      count,
+                                      stream,
+                                      cudf::memory_resources{mr, mr});
   col.set_null_mask(std::move(out), nulls);
 }
 
@@ -620,8 +632,8 @@ std::unique_ptr<cudf::column> materialize_remote_batch(batch_source const& sourc
       rmm::cuda_set_device_raii const owner_guard{rmm::cuda_device_id{owner_device}};
       selection_ready.wait(owner_stream);
       if (selection.dense) {
-        scratch.gathered =
-          std::make_unique<cudf::column>(source.uncompressed, owner_stream, owner_mr);
+        scratch.gathered = std::make_unique<cudf::column>(
+          source.uncompressed, owner_stream, cudf::memory_resources{owner_mr, owner_mr});
       } else {
         auto const map_bytes = static_cast<std::size_t>(selection.survivors) * sizeof(std::int32_t);
         scratch.map          = rmm::device_buffer(map_bytes, owner_stream, owner_mr);
@@ -680,8 +692,8 @@ std::unique_ptr<cudf::column> materialize_batch(batch_source const& source,
   }
   if (source.is_compressed()) { return materialize_compressed(source, selection, stream, mr); }
   if (selection.dense) {
-    auto copied =
-      std::make_unique<cudf::table>(cudf::table_view{{source.uncompressed}}, stream, mr);
+    auto copied = std::make_unique<cudf::table>(
+      cudf::table_view{{source.uncompressed}}, stream, cudf::memory_resources{mr, mr});
     return std::move(copied->release().front());
   }
   return gather_one(
@@ -753,7 +765,7 @@ std::unique_ptr<cudf::column> materialize(pinned_column_view const& column,
     for (auto const& p : pieces) {
       views.push_back(p->view());
     }
-    assembled = cudf::concatenate(views, stream, mr);
+    assembled = cudf::concatenate(views, stream, cudf::memory_resources{mr, mr});
   }
 
   if (!canonical.needs_restore()) { return assembled; }

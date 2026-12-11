@@ -56,8 +56,9 @@ std::unique_ptr<cudf::column> compute_column_jit(cudf::table_view const& input,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
-  return name_cached_jit_failure(
-    [&] { return cudf::compute_column_jit(input, expression, {}, stream, mr); });
+  return name_cached_jit_failure([&] {
+    return cudf::compute_column_jit(input, expression, {}, stream, cudf::memory_resources{mr, mr});
+  });
 }
 
 }  // namespace sirius::cudf_compat

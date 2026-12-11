@@ -149,8 +149,8 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
   auto const return_type = sirius::require_cudf_type(alt.target_type);
   auto child             = evaluate(*alt.child, evaluation_mode::MATERIALIZE);
   if (child.is_scalar()) {
-    child = evaluate_result(
-      cudf::make_column_from_scalar(child.get_scalar(), _input_table.num_rows(), _stream, _mr));
+    child = evaluate_result(cudf::make_column_from_scalar(
+      child.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr}));
   }
   auto const input = child.get_column_view();
   std::unique_ptr<cudf::column> result_column;
@@ -163,11 +163,12 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
     result_column = cast_decimal_to_integer(input, alt.target_type, alt.try_cast, _stream, _mr);
   } else if (return_type.id() == cudf::type_id::STRING &&
              cudf::is_integral_not_bool(input.type())) {
-    result_column = cudf::strings::from_integers(input, _stream, _mr);
+    result_column = cudf::strings::from_integers(input, _stream, cudf::memory_resources{_mr, _mr});
   } else if (return_type.id() == cudf::type_id::STRING &&
              alt.child->return_type().id() == type_id::HUGEINT) {
     // HUGEINT's carrier is DECIMAL128 with scale 0, which formats as a plain integer.
-    result_column = cudf::strings::from_fixed_point(input, _stream, _mr);
+    result_column =
+      cudf::strings::from_fixed_point(input, _stream, cudf::memory_resources{_mr, _mr});
   } else if (input.type().id() == cudf::type_id::TIMESTAMP_DAYS &&
              (return_type.id() == cudf::type_id::TIMESTAMP_SECONDS ||
               return_type.id() == cudf::type_id::TIMESTAMP_MILLISECONDS ||
@@ -181,13 +182,15 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
              !cudf::is_boolean(return_type)) {
     // DuckDB rounds FLOAT/DOUBLE to the nearest integer (ties to even) before the range check;
     // cudf::cast alone would truncate toward zero.
-    auto const rounded = cudf::round(input, 0, cudf::rounding_method::HALF_EVEN, _stream, _mr);
-    result_column      = cudf::cast(rounded->view(), return_type, _stream, _mr);
+    auto const rounded = cudf::round(
+      input, 0, cudf::rounding_method::HALF_EVEN, _stream, cudf::memory_resources{_mr, _mr});
+    result_column =
+      cudf::cast(rounded->view(), return_type, _stream, cudf::memory_resources{_mr, _mr});
   } else {
     if (alt.child->return_type().id() == type_id::HUGEINT) {
       require_hugeint_cast_in_range(input, alt.target_type, _stream, _mr);
     }
-    result_column = cudf::cast(input, return_type, _stream, _mr);
+    result_column = cudf::cast(input, return_type, _stream, cudf::memory_resources{_mr, _mr});
   }
   if (mode == evaluation_mode::AST) {
     // The parent is executing in AST mode, so add the materialized result to the AST tree.

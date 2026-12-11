@@ -15,6 +15,7 @@
  */
 
 #include "op/aggregate/aggregate_op_util.hpp"
+#include "operator/operator_test_utils.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -61,7 +62,8 @@ std::unique_ptr<cudf::column> make_column(cudf::data_type type,
 bool check(cudf::column_view const& column)
 {
   auto const stream  = cudf::get_default_stream();
-  bool const typed   = keys_ascending(column, stream);
+  bool const typed   = keys_ascending(
+    column, stream, sirius::test::operator_utils::get_default_gpu_space()->get_default_allocator());
   bool const generic = cudf::is_sorted(
     cudf::table_view({column}), {cudf::order::ASCENDING}, {cudf::null_order::AFTER});
   REQUIRE(typed == generic);

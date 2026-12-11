@@ -289,18 +289,20 @@ TEST_CASE("plan_output_slices sizes slices by the rows each output row gathers",
 
   SECTION("every wide row gets a slice of its own and the narrow rows share one")
   {
-    CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 4096, stream) ==
+    CHECK(sirius::op::join::plan_output_slices(
+            left, &left_map, right, &right_map, 4096, stream, get_resource_ref(space)) ==
           ends{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100});
   }
   SECTION("an output within the bound is one slice")
   {
     CHECK(sirius::op::join::plan_output_slices(
-            left, &left_map, right, &right_map, 1 << 20, stream) == ends{100});
+            left, &left_map, right, &right_map, 1 << 20, stream, get_resource_ref(space)) ==
+          ends{100});
   }
   SECTION("a side without a map adds no bytes")
   {
-    CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, nullptr, 4096, stream) ==
-          ends{100});
+    CHECK(sirius::op::join::plan_output_slices(
+            left, &left_map, right, nullptr, 4096, stream, get_resource_ref(space)) == ends{100});
   }
   SECTION("an unmatched row adds only a NULL row for its missing side")
   {
@@ -308,12 +310,13 @@ TEST_CASE("plan_output_slices sizes slices by the rows each output row gathers",
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> unmatched_storage;
     auto const unmatched_map = device_map(unmatched, unmatched_storage, get_resource_ref(space));
     CHECK(sirius::op::join::plan_output_slices(
-            left, &left_map, right, &unmatched_map, 4096, stream) == ends{100});
+            left, &left_map, right, &unmatched_map, 4096, stream, get_resource_ref(space)) ==
+          ends{100});
   }
   SECTION("a target below every row gives each row its own slice")
   {
-    auto const slices =
-      sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 1, stream);
+    auto const slices = sirius::op::join::plan_output_slices(
+      left, &left_map, right, &right_map, 1, stream, get_resource_ref(space));
     ends expected(100);
     std::iota(expected.begin(), expected.end(), 1);
     CHECK(slices == expected);
@@ -337,7 +340,8 @@ TEST_CASE("plan_output_slices measures each slice from the previous cut",
                                              sirius::get_cudf_table_view(*right_batch),
                                              &right_map,
                                              65'536,
-                                             default_stream()) ==
+                                             default_stream(),
+                                             get_resource_ref(space)) ==
         std::vector<cudf::size_type>{1, 2, 3});
 }
 
@@ -368,14 +372,15 @@ TEST_CASE("plan_output_slices sizes a dictionary column by its codes and its key
   using ends           = std::vector<cudf::size_type>;
 
   // The codes of all 100 rows fit in 1 KiB, so only the keys could split them.
-  CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 1 << 20, s) ==
-        ends{100});
+  CHECK(sirius::op::join::plan_output_slices(
+          left, &left_map, right, &right_map, 1 << 20, s, get_resource_ref(space)) == ends{100});
   // The keys exceed a 400-byte target, leaving half of it: 25 rows of 8 bytes.
-  CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 400, s) ==
+  CHECK(sirius::op::join::plan_output_slices(
+          left, &left_map, right, &right_map, 400, s, get_resource_ref(space)) ==
         ends{25, 50, 75, 100});
   // The 10,040 key bytes and a row fit in 10,440 bytes, so the rows get the 400 left: 50 rows.
-  CHECK(sirius::op::join::plan_output_slices(left, &left_map, right, &right_map, 10'440, s) ==
-        ends{50, 100});
+  CHECK(sirius::op::join::plan_output_slices(
+          left, &left_map, right, &right_map, 10'440, s, get_resource_ref(space)) == ends{50, 100});
 }
 
 TEST_CASE("plan_output_slices counts the NULL row an unmatched outer-join row gathers",
@@ -401,7 +406,8 @@ TEST_CASE("plan_output_slices counts the NULL row an unmatched outer-join row ga
                                          sirius::get_cudf_table_view(*right_batch),
                                          &right_map,
                                          4096,
-                                         s);
+                                         s,
+                                         get_resource_ref(space));
   REQUIRE(slices.size() == 7);
   CHECK(slices.front() == 315);
   CHECK(slices.back() == 2048);

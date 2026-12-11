@@ -32,7 +32,8 @@ std::unique_ptr<cudf::column> restore_type(std::unique_ptr<cudf::column> column,
   auto contents    = column->release();
   auto mask        = contents.null_mask
                        ? std::move(*contents.null_mask)
-                       : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+                       : cudf::create_null_mask(
+                    0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   return std::make_unique<cudf::column>(
     stored, rows, std::move(*contents.data), std::move(mask), nulls, std::move(contents.children));
 }

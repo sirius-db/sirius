@@ -349,8 +349,12 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
       bool is_decimal = cudf::is_fixed_point(slot.output_type);
       if (is_decimal) {
         // DECIMAL: divide directly in fixed-point to preserve precision
-        avg_col = cudf::binary_operation(
-          sum_view, count_view, cudf::binary_operator::DIV, slot.output_type, stream, mr);
+        avg_col = cudf::binary_operation(sum_view,
+                                         count_view,
+                                         cudf::binary_operator::DIV,
+                                         slot.output_type,
+                                         stream,
+                                         cudf::memory_resources{mr, mr});
       } else {
         avg_col = average_as_double(sum_view, count_view, stream, mr);
       }
@@ -365,8 +369,12 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
       // produce the final distinct count, then cast to INT64.
       auto list_view =
         cudf::lists_column_view(merged_cols[layout.partial_column(slot.partial_idx)]->view());
-      auto count_int32 = cudf::lists::count_elements(list_view, stream, mr);
-      return cudf::cast(count_int32->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+      auto count_int32 =
+        cudf::lists::count_elements(list_view, stream, cudf::memory_resources{mr, mr});
+      return cudf::cast(count_int32->view(),
+                        cudf::data_type{cudf::type_id::INT64},
+                        stream,
+                        cudf::memory_resources{mr, mr});
     },
     [&](first_slot const& slot) {
       return std::move(merged_cols[layout.carried_column(slot.carried_idx)]);

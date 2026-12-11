@@ -81,7 +81,7 @@ inline rmm::device_buffer copy_bitmask_as_data(cudf::column_view const& source,
                                                ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
-  auto mask = cudf::copy_bitmask(source, stream, mr);
+  auto mask = cudf::copy_bitmask(source, stream, cudf::memory_resources{mr, mr});
   // CUDA mask buffers count elements, while the sidecar and column data count bytes.
   return rmm::device_buffer(mask.data(), mask.size() * sizeof(*mask.data()), stream, mr);
 }
@@ -138,7 +138,8 @@ struct compressed_representation {
   /// Canonical channel enumeration: this rep's named output channels, in manifest/wire order.
   /// Generic implementation: driven by channels_ + op_info(kind()).channels from the registry.
   /// Subclasses with variable-arity or lazy synthesis (dictionary, bitextract) override this.
-  virtual std::vector<compressible_output> named_channels(::cuda::stream_ref) const
+  virtual std::vector<compressible_output> named_channels(
+    ::cuda::stream_ref, std::optional<rmm::device_async_resource_ref>) const
   {
     auto const& names = op_info(kind()).channels;
     std::vector<compressible_output> out;
@@ -158,7 +159,7 @@ struct compressed_representation {
   virtual size_t compressed_size_bytes(::cuda::stream_ref stream) const
   {
     size_t total = 0;
-    for (auto const& o : named_channels(stream)) {
+    for (auto const& o : named_channels(stream, std::nullopt)) {
       total +=
         static_cast<size_t>(o.view.size()) * static_cast<size_t>(cudf::size_of(o.view.type()));
     }
@@ -238,6 +239,7 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   // cudf::make_empty_column(DICTIONARY32)). See named_channels().
   mutable std::unique_ptr<cudf::column> keys_offsets_synth;
   mutable std::unique_ptr<cudf::column> indices_synth;
+  mutable cuda::mr::any_resource<cuda::mr::device_accessible> owner_mr_;
 
   // Set before publication: positive uniform key byte-width, 0 for variable/empty keys, or -1 when
   // unknown. Decode observes unknown widths locally without modifying the representation.
@@ -256,8 +258,9 @@ struct dictionary_compressed_representation : standalone_compressed_representati
     ::cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
-  explicit dictionary_compressed_representation(std::unique_ptr<cudf::column> dict_col)
-    : dict_column(std::move(dict_col)), keys_chars_copy(nullptr)
+  explicit dictionary_compressed_representation(std::unique_ptr<cudf::column> dict_col,
+                                                rmm::device_async_resource_ref owner_mr)
+    : dict_column(std::move(dict_col)), keys_chars_copy(nullptr), owner_mr_(owner_mr)
   {
     // Per the base-class contract these describe the RECONSTRUCTED column
     // (dictionary decode yields STRING), not the stored dictionary form.
@@ -282,8 +285,11 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   [[nodiscard]] std::unique_ptr<cudf::column> decompress_predicate(decode_predicate const& pred,
                                                                    decode_frame& frame) const;
 
-  std::vector<compressible_output> named_channels(::cuda::stream_ref stream) const override
+  std::vector<compressible_output> named_channels(
+    ::cuda::stream_ref stream, std::optional<rmm::device_async_resource_ref> mr) const override
   {
+    auto owner_mr  = rmm::device_async_resource_ref{owner_mr_};
+    auto resources = cudf::memory_resources{owner_mr, mr.value_or(owner_mr)};
     std::vector<compressible_output> outputs;
 
     // Expose keys_offsets, keys_chars and indices. Validity is never among them:
@@ -295,12 +301,11 @@ struct dictionary_compressed_representation : standalone_compressed_representati
     if (childless_dict) {
       if (!keys_offsets_synth) {
         // Canonical empty keys: a single zero offset.
-        keys_offsets_synth =
-          cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::INT32),
-                                        1,
-                                        cudf::mask_state::UNALLOCATED,
-                                        stream,
-                                        rmm::mr::get_current_device_resource_ref());
+        keys_offsets_synth = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::INT32),
+                                                           1,
+                                                           cudf::mask_state::UNALLOCATED,
+                                                           stream,
+                                                           resources);
         cudaMemsetAsync(
           keys_offsets_synth->mutable_view().head<void>(), 0, sizeof(std::int32_t), stream.get());
         cudaStreamSynchronize(stream.get());
@@ -320,7 +325,6 @@ struct dictionary_compressed_representation : standalone_compressed_representati
       // eventual deallocation, so the caller-supplied stream must stay valid
       // for the column's lifetime (a private stream destroyed at the end of
       // this scope would leave a dangling handle).
-      auto mr                      = rmm::mr::get_current_device_resource_ref();
       auto [chars_ptr, chars_size] = childless_dict
                                        ? std::pair<char const*, int64_t>{nullptr, 0}
                                        : get_dictionary_keys_chars_info(dict_view, stream);
@@ -328,7 +332,7 @@ struct dictionary_compressed_representation : standalone_compressed_representati
                                                       static_cast<cudf::size_type>(chars_size),
                                                       cudf::mask_state::UNALLOCATED,
                                                       stream,
-                                                      mr);
+                                                      resources);
       if (chars_ptr != nullptr && chars_size > 0) {
         cudaMemcpyAsync(keys_chars_copy->mutable_view().head<void>(),
                         chars_ptr,
@@ -405,7 +409,8 @@ inline std::unique_ptr<compressed_representation> identity_compressor::compress(
   if (column_to_compress.type().id() == cudf::type_id::STRING) {
     return str_split_compressor{}.compress(column_to_compress, stream, mr);
   }
-  auto col_copy = std::make_unique<cudf::column>(column_to_compress, stream, mr);
+  auto col_copy =
+    std::make_unique<cudf::column>(column_to_compress, stream, cudf::memory_resources{mr, mr});
   return std::make_unique<identity_compressed_representation>(std::move(col_copy));
 }
 
@@ -427,16 +432,17 @@ struct nvcomp_payload_rep : standalone_compressed_representation {
                      cudf::size_type n,
                      std::unique_ptr<column_data_buffer> data,
                      size_t comp_sz,
-                     size_t uncomp_sz)
+                     size_t uncomp_sz,
+                     ::cuda::stream_ref stream,
+                     rmm::device_async_resource_ref mr)
     : standalone_compressed_representation(t, n), uncompressed_size(uncomp_sz)
   {
     channels_.push_back(std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::UINT8},
       static_cast<cudf::size_type>(comp_sz),
-      data ? std::move(*data)
-           : make_column_data_buffer(
-               0, cudf::get_default_stream(), cudf::get_current_device_resource_ref()),
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+      data ? std::move(*data) : make_column_data_buffer(0, stream, mr),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
       0));
   }
 
@@ -507,8 +513,10 @@ struct bitcomp_compressed_representation : nvcomp_payload_rep {
                                     std::unique_ptr<column_data_buffer> data,
                                     size_t comp_size,
                                     size_t uncomp_size,
-                                    int algorithm = 0)
-    : nvcomp_payload_rep(t, n, std::move(data), comp_size, uncomp_size),
+                                    int algorithm,
+                                    ::cuda::stream_ref stream,
+                                    rmm::device_async_resource_ref mr)
+    : nvcomp_payload_rep(t, n, std::move(data), comp_size, uncomp_size, stream, mr),
       compress_algorithm(algorithm)
   {
   }
@@ -569,8 +577,10 @@ struct cascaded_compressed_representation : nvcomp_payload_rep {
                                      int num_deltas,
                                      int num_RLEs,
                                      int use_bp,
+                                     ::cuda::stream_ref stream,
+                                     rmm::device_async_resource_ref mr,
                                      std::uint8_t format = detail::kNvcompPayloadFormat)
-    : nvcomp_payload_rep(t, n, std::move(data), comp_size, uncomp_size),
+    : nvcomp_payload_rep(t, n, std::move(data), comp_size, uncomp_size, stream, mr),
       compress_num_deltas(num_deltas),
       compress_num_RLEs(num_RLEs),
       compress_use_bp(use_bp),
@@ -781,7 +791,8 @@ struct bitextract_compressed_representation : standalone_compressed_representati
   {
   }
 
-  std::vector<compressible_output> named_channels(::cuda::stream_ref) const override
+  std::vector<compressible_output> named_channels(
+    ::cuda::stream_ref, std::optional<rmm::device_async_resource_ref>) const override
   {
     std::vector<compressible_output> out;
     out.reserve(spec.fields.size());
@@ -838,7 +849,8 @@ struct codegen_fused_representation : compressed_representation {
   {
   }
 
-  std::vector<compressible_output> named_channels(::cuda::stream_ref) const override
+  std::vector<compressible_output> named_channels(
+    ::cuda::stream_ref, std::optional<rmm::device_async_resource_ref>) const override
   {
     std::vector<compressible_output> out;
     out.reserve(buffers.size());

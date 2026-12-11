@@ -35,6 +35,7 @@
 #include <cudf/types.hpp>
 
 #include <rmm/error.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 
 #include <cuda/stream>
 #include <cuda_runtime.h>
@@ -64,6 +65,11 @@ using sirius::scan_manager::sirius_scan_manager;
 
 namespace {
 
+struct unique_probe_resources {
+  rmm::mr::cuda_async_memory_resource resource;
+  rmm::device_async_resource_ref probe_mr{resource};
+};
+
 /// One INT64 device column holding exactly @p values.
 std::unique_ptr<cudf::column> int64_column(std::vector<std::int64_t> const& values,
                                            ::cuda::stream_ref stream)
@@ -83,14 +89,15 @@ std::unique_ptr<cudf::column> int64_column(std::vector<std::int64_t> const& valu
 
 /// Feed a one-column probe the given chunks and report whether it proved the column.
 bool proves_single_column(std::vector<std::vector<std::int64_t>> const& chunks,
-                          ::cuda::stream_ref stream)
+                          ::cuda::stream_ref stream,
+                          rmm::device_async_resource_ref mr)
 {
   unique_probe probe{std::vector<bool>{true}};
   std::vector<std::unique_ptr<cudf::column>> alive;
   for (auto const& values : chunks) {
     alive.push_back(int64_column(values, stream));
     std::vector<cudf::column_view> cols{alive.back()->view()};
-    probe.observe(cudf::table_view{cols}, stream);
+    probe.observe(cudf::table_view{cols}, stream, mr);
   }
   auto const proven = probe.proven();
   REQUIRE(proven.size() == 1);
@@ -99,13 +106,14 @@ bool proves_single_column(std::vector<std::vector<std::int64_t>> const& chunks,
 
 }  // namespace
 
-TEST_CASE("a key split across chunks in the wrong order is still proven",
-          "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a key split across chunks in the wrong order is still proven",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   // Emission order is [100..102] then [0..2]: strictly-increasing-boundaries
   // would refuse this, and it is exactly what a lexicographic file glob gives us.
-  REQUIRE(proves_single_column({{100, 101, 102}, {0, 1, 2}}, stream));
+  REQUIRE(proves_single_column({{100, 101, 102}, {0, 1, 2}}, stream, probe_mr));
 
   // Order WITHIN a chunk is a different matter, and the cheap stage does care:
   // it counts distinct values off sortedness rather than off a hash set,
@@ -117,46 +125,55 @@ TEST_CASE("a key split across chunks in the wrong order is still proven",
   auto const unsorted_b = int64_column({1, 3, 2}, stream);
   for (auto const* column : {&unsorted_a, &unsorted_b}) {
     std::vector<cudf::column_view> cols{(*column)->view()};
-    probe.observe(cudf::table_view{cols}, stream);
+    probe.observe(cudf::table_view{cols}, stream, probe_mr);
   }
   REQUIRE(probe.verdicts() ==
           std::vector<sirius::late_mat::unique_verdict>{sirius::late_mat::unique_verdict::proven});
   std::vector<cudf::column_view> both{unsorted_a->view(), unsorted_b->view()};
-  REQUIRE(sirius::late_mat::exact_distinct_over_chunks(both, stream) == std::optional<bool>{true});
+  REQUIRE(sirius::late_mat::exact_distinct_over_chunks(both, stream, probe_mr) ==
+          std::optional<bool>{true});
 }
 
-TEST_CASE("a duplicate inside one chunk is refused", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a duplicate inside one chunk is refused",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
-  REQUIRE_FALSE(proves_single_column({{1, 2, 2}}, stream));
+  REQUIRE_FALSE(proves_single_column({{1, 2, 2}}, stream, probe_mr));
 }
 
-TEST_CASE("chunks that could share a value are refused", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "chunks that could share a value are refused",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   // Each chunk is internally distinct, so only the range check can catch this.
-  REQUIRE_FALSE(proves_single_column({{1, 2, 3}, {3, 4, 5}}, stream));
+  REQUIRE_FALSE(proves_single_column({{1, 2, 3}, {3, 4, 5}}, stream, probe_mr));
   // Overlapping without a shared endpoint: [0,10] and [4,6] — the values happen
   // not to collide, but a range test cannot know that, and "unknown" must read
   // as not proven.
-  REQUIRE_FALSE(proves_single_column({{0, 10}, {4, 6}}, stream));
+  REQUIRE_FALSE(proves_single_column({{0, 10}, {4, 6}}, stream, probe_mr));
 }
 
-TEST_CASE("a single-row chunk repeated is refused", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a single-row chunk repeated is refused",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   // Degenerate ranges [5,5] and [5,5]: both chunks are trivially distinct on
   // their own, and the table is not.
-  REQUIRE_FALSE(proves_single_column({{5}, {5}}, stream));
+  REQUIRE_FALSE(proves_single_column({{5}, {5}}, stream, probe_mr));
 }
 
-TEST_CASE("an empty chunk carries no evidence either way", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "an empty chunk carries no evidence either way",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
-  REQUIRE(proves_single_column({{3, 4}, {}, {1, 2}}, stream));
+  REQUIRE(proves_single_column({{3, 4}, {}, {1, 2}}, stream, probe_mr));
 }
 
-TEST_CASE("nulls are refused", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources, "nulls are refused", "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   using sirius::late_mat::unique_verdict;
@@ -169,25 +186,29 @@ TEST_CASE("nulls are refused", "[late_mat][pin_uniqueness]")
     auto col = cudf::make_numeric_column(
       cudf::data_type{cudf::type_id::INT64}, 4, cudf::mask_state::ALL_NULL, stream);
     std::vector<cudf::column_view> cols{col->view()};
-    probe.observe(cudf::table_view{cols}, stream);
+    probe.observe(cudf::table_view{cols}, stream, probe_mr);
     REQUIRE(probe.verdicts() == std::vector<unique_verdict>{unique_verdict::refused});
   }
 }
 
-TEST_CASE("an unobserved column is never claimed", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "an unobserved column is never claimed",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   unique_probe probe{std::vector<bool>{true, false}};
   auto unique_col = int64_column({1, 2, 3}, stream);
   auto other_col  = int64_column({7, 8, 9}, stream);  // also unique, but not selected
   std::vector<cudf::column_view> cols{unique_col->view(), other_col->view()};
-  probe.observe(cudf::table_view{cols}, stream);
+  probe.observe(cudf::table_view{cols}, stream, probe_mr);
 
   REQUIRE(probe.proven() == std::vector<bool>{true, false});
   REQUIRE(probe.proven_names(std::vector<std::string>{"a", "b"}) == std::vector<std::string>{"a"});
 }
 
-TEST_CASE("undecided is told apart from refused", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "undecided is told apart from refused",
+                 "[late_mat][pin_uniqueness]")
 {
   // The exact check runs on the undecided ones only, so conflating the two
   // either wastes a sort of a column known to repeat or skips the column the
@@ -201,14 +222,14 @@ TEST_CASE("undecided is told apart from refused", "[late_mat][pin_uniqueness]")
   auto unobserved    = int64_column({1, 2}, stream);
   std::vector<cudf::column_view> first{
     overlapping_a->view(), repeating_a->view(), unobserved->view()};
-  probe.observe(cudf::table_view{first}, stream);
+  probe.observe(cudf::table_view{first}, stream, probe_mr);
 
   auto overlapping_b = int64_column({3, 9}, stream);
   auto repeating_b   = int64_column({7, 8}, stream);
   auto unobserved_b  = int64_column({3, 4}, stream);
   std::vector<cudf::column_view> second{
     overlapping_b->view(), repeating_b->view(), unobserved_b->view()};
-  probe.observe(cudf::table_view{second}, stream);
+  probe.observe(cudf::table_view{second}, stream, probe_mr);
 
   auto const verdicts = probe.verdicts();
   REQUIRE(verdicts[0] == unique_verdict::undecided);
@@ -216,7 +237,9 @@ TEST_CASE("undecided is told apart from refused", "[late_mat][pin_uniqueness]")
   REQUIRE(verdicts[2] == unique_verdict::not_observed);
 }
 
-TEST_CASE("the exact check decides what the range test could not", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "the exact check decides what the range test could not",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   using sirius::late_mat::exact_distinct_over_chunks;
@@ -226,22 +249,25 @@ TEST_CASE("the exact check decides what the range test could not", "[late_mat][p
   auto a = int64_column({1, 5, 9}, stream);
   auto b = int64_column({2, 6, 8}, stream);
   std::vector<cudf::column_view> disjoint_values{a->view(), b->view()};
-  REQUIRE(exact_distinct_over_chunks(disjoint_values, stream) == std::optional<bool>{true});
+  REQUIRE(exact_distinct_over_chunks(disjoint_values, stream, probe_mr) ==
+          std::optional<bool>{true});
 
   auto c = int64_column({1, 5, 9}, stream);
   auto d = int64_column({2, 5, 8}, stream);  // 5 appears in both chunks
   std::vector<cudf::column_view> shared_value{c->view(), d->view()};
-  REQUIRE(exact_distinct_over_chunks(shared_value, stream) == std::optional<bool>{false});
+  REQUIRE(exact_distinct_over_chunks(shared_value, stream, probe_mr) == std::optional<bool>{false});
 
   // Undecidable stays undecidable rather than becoming "not distinct": a
   // nullable column is a question the check does not answer.
   auto nullable = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::INT64}, 4, cudf::mask_state::ALL_NULL, stream);
   std::vector<cudf::column_view> with_nulls{nullable->view()};
-  REQUIRE_FALSE(exact_distinct_over_chunks(with_nulls, stream).has_value());
+  REQUIRE_FALSE(exact_distinct_over_chunks(with_nulls, stream, probe_mr).has_value());
 }
 
-TEST_CASE("a column is settled by its first chunk where it can be", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a column is settled by its first chunk where it can be",
+                 "[late_mat][pin_uniqueness]")
 {
   // Observing every column of a fact table must not hand each of them to the exact stage's sort,
   // so an unsorted chunk is sorted on the spot to find a repeat, and a column that is neither an
@@ -256,7 +282,7 @@ TEST_CASE("a column is settled by its first chunk where it can be", "[late_mat][
   auto unsorted_distinct = int64_column({12, 10, 11}, stream);
   std::vector<cudf::column_view> cols{
     unsorted_repeat->view(), sorted->view(), unsorted_distinct->view()};
-  probe.observe(cudf::table_view{cols}, stream);
+  probe.observe(cudf::table_view{cols}, stream, probe_mr);
 
   REQUIRE(probe.verdicts() == std::vector<unique_verdict>{unique_verdict::refused,
                                                           unique_verdict::proven,
@@ -282,7 +308,7 @@ TEST_CASE("a non-integer column stays in the running only for a small table",
   auto floats = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::FLOAT64}, 3, cudf::mask_state::UNALLOCATED, stream, mr);
   std::vector<cudf::column_view> cols{names->view(), floats->view()};
-  probe.observe(cudf::table_view{cols}, stream);
+  probe.observe(cudf::table_view{cols}, stream, mr);
 
   // The cheap stage cannot judge them: undecided, still candidates for the exact stage.
   REQUIRE(probe.verdicts() ==
@@ -299,9 +325,9 @@ TEST_CASE("a non-integer column stays in the running only for a small table",
                               mr);
   unique_probe big_probe{std::vector<bool>{true}};
   std::vector<cudf::column_view> big_cols{big_floats->view()};
-  big_probe.observe(cudf::table_view{big_cols}, stream);
+  big_probe.observe(cudf::table_view{big_cols}, stream, mr);
   REQUIRE(big_probe.candidate(0));
-  big_probe.observe(cudf::table_view{big_cols}, stream);
+  big_probe.observe(cudf::table_view{big_cols}, stream, mr);
   REQUIRE(big_probe.verdicts() == std::vector<unique_verdict>{unique_verdict::refused});
 }
 
@@ -346,7 +372,7 @@ TEST_CASE("a big table's string column stays in the running while its chunks hol
     std::vector<cudf::column_view> cols{distinct->view(), repeating->view(), floats->view()};
     unique_probe probe{std::vector<bool>{true, true, true}};
     std::vector<std::size_t> asked;
-    probe.observe(cudf::table_view{cols}, stream, [&](std::size_t bytes) {
+    probe.observe(cudf::table_view{cols}, stream, mr, [&](std::size_t bytes) {
       asked.push_back(bytes);
       return true;
     });
@@ -361,7 +387,7 @@ TEST_CASE("a big table's string column stays in the running while its chunks hol
   SECTION("without memory for the sort the column is dropped")
   {
     unique_probe probe{std::vector<bool>{true}};
-    probe.observe(cudf::table_view{only_distinct}, stream, [](std::size_t) { return false; });
+    probe.observe(cudf::table_view{only_distinct}, stream, mr, [](std::size_t) { return false; });
     REQUIRE(probe.verdicts()[0] == unique_verdict::refused);
   }
 
@@ -369,7 +395,7 @@ TEST_CASE("a big table's string column stays in the running while its chunks hol
   {
     unique_probe probe{std::vector<bool>{true}};
     probe.exact_unavailable(0);
-    probe.observe(cudf::table_view{only_distinct}, stream);
+    probe.observe(cudf::table_view{only_distinct}, stream, mr);
     REQUIRE(probe.verdicts()[0] == unique_verdict::refused);
   }
 
@@ -381,7 +407,7 @@ TEST_CASE("a big table's string column stays in the running while its chunks hol
     std::vector<cudf::column_view> const with_nulls{distinct->view()};
     unique_probe probe{std::vector<bool>{true}};
     std::vector<std::size_t> asked;
-    probe.observe(cudf::table_view{with_nulls}, stream, [&](std::size_t bytes) {
+    probe.observe(cudf::table_view{with_nulls}, stream, mr, [&](std::size_t bytes) {
       asked.push_back(bytes);
       return true;
     });
@@ -397,6 +423,7 @@ TEST_CASE("a big chunk's first rows are judged before the whole chunk",
   // rows or more those rows are judged first, so that such a column pays for a sort of them and
   // never for a sort of the chunk.
   ::cuda::stream_ref const stream{cudaStream_t{}};
+  auto const mr = cudf::get_current_device_resource_ref();
   using sirius::late_mat::chunk_screen_rows;
   using sirius::late_mat::sort_scratch_factor;
   using sirius::late_mat::unique_verdict;
@@ -420,7 +447,7 @@ TEST_CASE("a big chunk's first rows are judged before the whole chunk",
 
   unique_probe probe{std::vector<bool>{true, true, true}};
   std::vector<std::size_t> asked;
-  probe.observe(cudf::table_view{cols}, stream, [&](std::size_t bytes) {
+  probe.observe(cudf::table_view{cols}, stream, mr, [&](std::size_t bytes) {
     asked.push_back(bytes);
     return true;
   });
@@ -434,7 +461,6 @@ TEST_CASE("a big chunk's first rows are judged before the whole chunk",
   REQUIRE(asked == std::vector<std::size_t>{first_rows, whole, first_rows, first_rows, whole});
 
   // A string column's first rows are asked memory for their own characters, not the chunk's.
-  auto const mr = cudf::get_current_device_resource_ref();
   std::vector<std::string> ids;
   ids.reserve(rows);
   for (std::size_t i = 0; i < rows; ++i) {
@@ -449,7 +475,7 @@ TEST_CASE("a big chunk's first rows are judged before the whole chunk",
   std::vector<cudf::column_view> const name_cols{names->view()};
   unique_probe name_probe{std::vector<bool>{true}};
   std::vector<std::size_t> name_asked;
-  name_probe.observe(cudf::table_view{name_cols}, stream, [&](std::size_t bytes) {
+  name_probe.observe(cudf::table_view{name_cols}, stream, mr, [&](std::size_t bytes) {
     name_asked.push_back(bytes);
     return true;
   });
@@ -473,20 +499,21 @@ TEST_CASE("the exact check judges strings across chunks", "[late_mat][pin_unique
   auto first  = strings({"id_b", "id_d"});
   auto second = strings({"id_c", "id_a"});
   std::vector<cudf::column_view> const distinct{first->view(), second->view()};
-  REQUIRE(exact_distinct_over_chunks(distinct, stream) == std::optional<bool>{true});
+  REQUIRE(exact_distinct_over_chunks(distinct, stream, mr) == std::optional<bool>{true});
 
   auto shares_one = strings({"id_c", "id_b"});
   std::vector<cudf::column_view> const repeating{first->view(), shares_one->view()};
-  REQUIRE(exact_distinct_over_chunks(repeating, stream) == std::optional<bool>{false});
+  REQUIRE(exact_distinct_over_chunks(repeating, stream, mr) == std::optional<bool>{false});
 
   // A chunk with a NULL is a question the check does not answer.
   shares_one->set_null_mask(cudf::create_null_mask(2, cudf::mask_state::ALL_NULL, stream, mr), 2);
   std::vector<cudf::column_view> const with_nulls{first->view(), shares_one->view()};
-  REQUIRE_FALSE(exact_distinct_over_chunks(with_nulls, stream).has_value());
+  REQUIRE_FALSE(exact_distinct_over_chunks(with_nulls, stream, mr).has_value());
 }
 
-TEST_CASE("a column is dropped, not the pin, when its sort cannot be reserved",
-          "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a column is dropped, not the pin, when its sort cannot be reserved",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   using sirius::late_mat::unique_verdict;
@@ -501,7 +528,7 @@ TEST_CASE("a column is dropped, not the pin, when its sort cannot be reserved",
   {
     auto probe = make_probe();
     std::vector<std::size_t> asked;
-    probe.observe(cudf::table_view{cols}, stream, [&](std::size_t bytes) {
+    probe.observe(cudf::table_view{cols}, stream, probe_mr, [&](std::size_t bytes) {
       asked.push_back(bytes);
       return true;
     });
@@ -514,7 +541,7 @@ TEST_CASE("a column is dropped, not the pin, when its sort cannot be reserved",
   SECTION("a declined reservation drops only the column that needed the sort")
   {
     auto probe = make_probe();
-    probe.observe(cudf::table_view{cols}, stream, [](std::size_t) { return false; });
+    probe.observe(cudf::table_view{cols}, stream, probe_mr, [](std::size_t) { return false; });
     REQUIRE(probe.verdicts() ==
             std::vector<unique_verdict>{unique_verdict::refused, unique_verdict::proven});
     REQUIRE_FALSE(probe.candidate(0));
@@ -524,16 +551,18 @@ TEST_CASE("a column is dropped, not the pin, when its sort cannot be reserved",
   SECTION("a gate that throws costs the column its proof, never the observation")
   {
     auto probe = make_probe();
-    REQUIRE_NOTHROW(probe.observe(cudf::table_view{cols}, stream, [](std::size_t) -> bool {
-      throw std::runtime_error("out of memory");
-    }));
+    REQUIRE_NOTHROW(
+      probe.observe(cudf::table_view{cols}, stream, probe_mr, [](std::size_t) -> bool {
+        throw std::runtime_error("out of memory");
+      }));
     REQUIRE(probe.verdicts() ==
             std::vector<unique_verdict>{unique_verdict::refused, unique_verdict::proven});
   }
 }
 
-TEST_CASE("a column the exact stage cannot settle is not sorted again once chunks overlap",
-          "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a column the exact stage cannot settle is not sorted again once chunks overlap",
+                 "[late_mat][pin_uniqueness]")
 {
   // Unsorted, distinct chunks: each one costs a sort. Once the exact stage is out of reach only
   // chunks that never overlap in range can prove the column, so an overlapping chunk is dropped
@@ -552,12 +581,12 @@ TEST_CASE("a column the exact stage cannot settle is not sorted again once chunk
       auto second_chunk = int64_column(second, stream);
       {
         std::vector<cudf::column_view> cols{first_chunk->view()};
-        probe.observe(cudf::table_view{cols}, stream, count_sorts);
+        probe.observe(cudf::table_view{cols}, stream, probe_mr, count_sorts);
       }
       if (!exact_available) { probe.exact_unavailable(0); }
       {
         std::vector<cudf::column_view> cols{second_chunk->view()};
-        probe.observe(cudf::table_view{cols}, stream, count_sorts);
+        probe.observe(cudf::table_view{cols}, stream, probe_mr, count_sorts);
       }
       return probe;
     };
@@ -787,8 +816,9 @@ TEST_CASE("required work is retried once after the optional copies are given bac
   }
 }
 
-TEST_CASE("a column with sorted, overlapping chunks is left to the exact stage",
-          "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a column with sorted, overlapping chunks is left to the exact stage",
+                 "[late_mat][pin_uniqueness]")
 {
   // SF1000 `orders`: every chunk is sorted by o_orderkey, but the chunks overlap in range.
   ::cuda::stream_ref const stream{cudaStream_t{}};
@@ -798,7 +828,7 @@ TEST_CASE("a column with sorted, overlapping chunks is left to the exact stage",
   auto second = int64_column({2, 6, 8}, stream);
   for (auto const* column : {&first, &second}) {
     std::vector<cudf::column_view> cols{(*column)->view()};
-    probe.observe(cudf::table_view{cols}, stream);
+    probe.observe(cudf::table_view{cols}, stream, probe_mr);
   }
   REQUIRE(probe.verdicts() == std::vector<unique_verdict>{unique_verdict::undecided});
   REQUIRE(probe.candidate(0));
@@ -817,13 +847,15 @@ TEST_CASE("the exact-stage byte cap is a share of GPU memory unless set",
     static_cast<std::size_t>(100 * gib * sirius::config::PIN_TABLE_UNIQUE_EXACT_MEMORY_FRACTION));
 }
 
-TEST_CASE("a chunk of the wrong width abandons the proof", "[late_mat][pin_uniqueness]")
+TEST_CASE_METHOD(unique_probe_resources,
+                 "a chunk of the wrong width abandons the proof",
+                 "[late_mat][pin_uniqueness]")
 {
   ::cuda::stream_ref const stream{cudaStream_t{}};
   unique_probe probe{std::vector<bool>{true, true}};
   auto col = int64_column({1, 2, 3}, stream);
   std::vector<cudf::column_view> narrow{col->view()};  // one column, selection covers two
-  probe.observe(cudf::table_view{narrow}, stream);
+  probe.observe(cudf::table_view{narrow}, stream, probe_mr);
 
   REQUIRE_FALSE(probe.active());
   REQUIRE(probe.proven() == std::vector<bool>{false, false});

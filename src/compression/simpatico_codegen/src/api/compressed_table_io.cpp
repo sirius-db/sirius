@@ -5,6 +5,7 @@
 
 #include "api/compressed_table_io.hpp"
 
+#include "codegen/plan/compressed_table_io_detail.hpp"
 #include "codegen/plan/operator_registry.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
@@ -288,7 +289,7 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
                                              static_cast<cudf::size_type>(bd.num_rows),
                                              cudf::mask_state::UNALLOCATED,
                                              stream,
-                                             leaf_mr);
+                                             cudf::memory_resources{leaf_mr, leaf_mr});
     if (bd.size_bytes > 0) {
       fill(i, col->mutable_view().head<void>(), static_cast<std::size_t>(bd.size_bytes), stream);
     }
@@ -884,7 +885,8 @@ leaf_desc make_leaf_desc(std::uint32_t node_index,
                          std::int32_t slot,
                          OpId kind,
                          compressed_representation const* rep,
-                         ::cuda::stream_ref stream)
+                         ::cuda::stream_ref stream,
+                         std::optional<rmm::device_async_resource_ref> mr)
 {
   leaf_desc d;
   d.node_index = node_index;
@@ -896,7 +898,7 @@ leaf_desc make_leaf_desc(std::uint32_t node_index,
   // must round-trip its true length rather than inherit the column's.
   d.num_rows = rep->num_rows > 0 ? static_cast<std::uint64_t>(rep->num_rows) : 0;
   d.meta     = rep->describe_meta();
-  for (auto const& ch : rep->named_channels(stream)) {
+  for (auto const& ch : rep->named_channels(stream, mr)) {
     leaf_buffer_desc bd;
     bd.name       = ch.name;
     bd.type_tag   = dtype_to_tag(ch.view.type());
@@ -918,11 +920,14 @@ leaf_desc make_leaf_desc(std::uint32_t node_index,
 // rep->kind() is used for all rep types including codegen_fused_representation,
 // which maps its fused op tag to a leaf kind (delta->Delta, rle->Rle,
 // bitpack->Bitpack, for->For, zigzag->Zigzag, RawFused->Identity).
-std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_ref stream) const
+namespace {
+std::vector<std::vector<leaf_desc>> describe_impl(compressed_table const& table,
+                                                  ::cuda::stream_ref stream,
+                                                  std::optional<rmm::device_async_resource_ref> mr)
 {
   std::vector<std::vector<leaf_desc>> result;
-  result.reserve(columns.size());
-  for (auto const& col : columns) {
+  result.reserve(table.columns.size());
+  for (auto const& col : table.columns) {
     std::vector<leaf_desc> descs;
     if (!col.plan_tree) {
       result.push_back({});
@@ -932,13 +937,14 @@ std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_re
     for (std::uint32_t ni = 0; ni < nodes.size(); ++ni) {
       auto const& node = nodes[ni];
       if (node.rep) {
-        descs.push_back(make_leaf_desc(ni, kSelfRepSlot, node.rep->kind(), node.rep.get(), stream));
+        descs.push_back(
+          make_leaf_desc(ni, kSelfRepSlot, node.rep->kind(), node.rep.get(), stream, mr));
       }
       for (std::size_t k = 0; k < node.output_paths.size(); ++k) {
         auto it = node.channels.find(node.output_paths[k]);
         if (it != node.channels.end() && it->second) {
           descs.push_back(make_leaf_desc(
-            ni, static_cast<std::int32_t>(k), it->second->kind(), it->second.get(), stream));
+            ni, static_cast<std::int32_t>(k), it->second->kind(), it->second.get(), stream, mr));
         }
       }
     }
@@ -947,16 +953,24 @@ std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_re
   return result;
 }
 
+}  // namespace
+
+std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_ref stream) const
+{
+  return describe_impl(*this, stream, std::nullopt);
+}
+
 // ─── In-memory (pinned host) serialization ──────────────────────────────────
 
-std::string build_compressed_table_header(compressed_table const& table,
-                                          std::vector<std::uint8_t>& out_header,
-                                          std::vector<payload_buffer_ref>& out_buffers,
-                                          std::uint64_t& out_payload_bytes,
-                                          ::cuda::stream_ref stream)
+std::string detail::build_compressed_table_header(compressed_table const& table,
+                                                  std::vector<std::uint8_t>& out_header,
+                                                  std::vector<payload_buffer_ref>& out_buffers,
+                                                  std::uint64_t& out_payload_bytes,
+                                                  ::cuda::stream_ref stream,
+                                                  std::optional<rmm::device_async_resource_ref> mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::build_header"};
-  auto const all_descs = table.describe(stream);
+  auto const all_descs = describe_impl(table, stream, mr);
 
   out_header.clear();
   out_buffers.clear();
@@ -1035,6 +1049,16 @@ std::string build_compressed_table_header(compressed_table const& table,
 
   out_payload_bytes = payload_offset;
   return {};
+}
+
+std::string build_compressed_table_header(compressed_table const& table,
+                                          std::vector<std::uint8_t>& out_header,
+                                          std::vector<payload_buffer_ref>& out_buffers,
+                                          std::uint64_t& out_payload_bytes,
+                                          ::cuda::stream_ref stream)
+{
+  return detail::build_compressed_table_header(
+    table, out_header, out_buffers, out_payload_bytes, stream, std::nullopt);
 }
 
 compressed_table read_compressed_table_from_memory(

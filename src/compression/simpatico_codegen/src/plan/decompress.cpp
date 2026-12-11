@@ -236,10 +236,12 @@ std::size_t elem_size_for_slot(std::string const& slot, std::size_t element_size
 
 // name → view map of a rep's channels, for repeated per-slot lookups.
 std::unordered_map<std::string, cudf::column_view> channels_by_name(
-  compressed_representation const& rep, ::cuda::stream_ref stream)
+  compressed_representation const& rep,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
   std::unordered_map<std::string, cudf::column_view> by_name;
-  for (auto const& o : rep.named_channels(stream))
+  for (auto const& o : rep.named_channels(stream, mr))
     by_name.emplace(o.name, o.view);
   return by_name;
 }
@@ -267,6 +269,7 @@ void bind_raw_passthrough_buffers(std::int32_t node_id,
                                   PlanTree const& tree,
                                   std::size_t data_elem_size,
                                   ::cuda::stream_ref stream,
+                                  rmm::device_async_resource_ref mr,
                                   codegen::jit::LabeledBuffers& labeled,
                                   DecodeWalk& walk)
 {
@@ -293,7 +296,7 @@ void bind_raw_passthrough_buffers(std::int32_t node_id,
                              "')");
   }
 
-  auto by_name = channels_by_name(*rep, stream);
+  auto by_name = channels_by_name(*rep, stream, mr);
 
   for (auto const& slot : consumed_slots("RawFused")) {
     if (slot == "data" && by_name.find(slot) == by_name.end()) {
@@ -352,6 +355,7 @@ void bind_real_node_buffers(std::int32_t node_id,
                             PlanTree const& tree,
                             std::size_t element_size,
                             ::cuda::stream_ref stream,
+                            rmm::device_async_resource_ref mr,
                             codegen::jit::LabeledBuffers& labeled,
                             DecodeWalk& walk)
 {
@@ -367,7 +371,7 @@ void bind_real_node_buffers(std::int32_t node_id,
     throw std::runtime_error("codegen decode: missing rep at node " + std::to_string(plan_node));
   }
 
-  auto by_name = channels_by_name(*repr, stream);
+  auto by_name = channels_by_name(*repr, stream, mr);
 
   std::unordered_map<std::string, NodeId> edge_by_channel;
   edge_by_channel.reserve(node.children.size());
@@ -447,6 +451,7 @@ void bind_fused_subtree(BuiltFusedTree const& built,
                         PlanTree const& tree,
                         std::size_t element_size,
                         ::cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr,
                         codegen::jit::LabeledBuffers& labeled,
                         DecodeWalk& walk)
 {
@@ -466,10 +471,12 @@ void bind_fused_subtree(BuiltFusedTree const& built,
                                    tree,
                                    lane_sizes.at(origin.node),
                                    stream,
+                                   mr,
                                    labeled,
                                    walk);
     } else {
-      bind_real_node_buffers(node_id, origin.plan_node, tree, element_size, stream, labeled, walk);
+      bind_real_node_buffers(
+        node_id, origin.plan_node, tree, element_size, stream, mr, labeled, walk);
     }
   }
 }
@@ -495,7 +502,8 @@ struct bound_fused_region {
 bound_fused_region bind_fused_region(PlanTree const& tree,
                                      NodeId root_nid,
                                      DecodeWalk& walk,
-                                     ::cuda::stream_ref stream)
+                                     ::cuda::stream_ref stream,
+                                     rmm::device_async_resource_ref mr)
 {
   auto built = build_fused_tree(tree, root_nid);
   if (!built) {
@@ -540,7 +548,7 @@ bound_fused_region bind_fused_region(PlanTree const& tree,
   }
 
   const std::size_t element_size = static_cast<std::size_t>(cudf::size_of(region.root_type));
-  bind_fused_subtree(*built, tree, element_size, stream, region.labeled, walk);
+  bind_fused_subtree(*built, tree, element_size, stream, mr, region.labeled, walk);
   region.built = std::move(*built);
   return region;
 }
@@ -586,7 +594,7 @@ std::unique_ptr<cudf::column> decode_fused_subtree_impl(PlanTree const& tree,
                                                         decode_frame& frame,
                                                         decode_selection const* sel)
 {
-  auto region         = bind_fused_region(tree, root_nid, walk, frame.stream());
+  auto region         = bind_fused_region(tree, root_nid, walk, frame.stream(), frame.mr());
   auto const num_rows = region.num_rows;
   bool const masked   = sel && sel->active();
   if (masked && sel->survivor_count > num_rows) {
@@ -601,8 +609,11 @@ std::unique_ptr<cudf::column> decode_fused_subtree_impl(PlanTree const& tree,
                                      ? widened_element_dtype(region.root_type, *sel->output_type)
                                      : nullptr;
   cudf::data_type const out_type = out_dtype != nullptr ? *sel->output_type : region.root_type;
-  auto output                    = cudf::make_fixed_width_column(
-    out_type, out_rows, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr());
+  auto output                    = cudf::make_fixed_width_column(out_type,
+                                              out_rows,
+                                              cudf::mask_state::UNALLOCATED,
+                                              frame.stream(),
+                                              cudf::memory_resources{frame.mr(), frame.mr()});
   if (out_rows == 0) return output;
   auto const& built   = region.built;
   auto const& labeled = region.labeled;
@@ -687,7 +698,8 @@ std::unique_ptr<cudf::column> DecodeWalk::consume(ValueId value)
     throw std::runtime_error("decode: memo value has no remaining consumer " + value_label(value));
   }
   if (--count_it->second == 0) return std::move(found->second);
-  return std::make_unique<cudf::column>(found->second->view(), frame.stream(), frame.mr());
+  return std::make_unique<cudf::column>(
+    found->second->view(), frame.stream(), cudf::memory_resources{frame.mr(), frame.mr()});
 }
 
 std::unique_ptr<cudf::column>& DecodeWalk::terminal_entry(ValueId value,
@@ -805,7 +817,7 @@ void DecodeWalk::decode_bitjoin(NodeId nid)
                                                 packed_view.size(),
                                                 cudf::mask_state::UNALLOCATED,
                                                 frame.stream(),
-                                                frame.mr());
+                                                cudf::memory_resources{frame.mr(), frame.mr()});
     throw_if_cuda_error(
       cudaMemsetAsync(output->mutable_view().head<void>(),
                       0,
@@ -903,8 +915,9 @@ std::unique_ptr<cudf::column> DecodeWalk::dictionary_output_of(compressed_repres
                                         : dictionary_keys_bytes(*dictionary->dict_column);
   if (keys_bytes > dictionary_output_max_keys_bytes) { return nullptr; }
   if (owned) { return std::move(dictionary->dict_column); }
-  return std::make_unique<cudf::column>(
-    dictionary->dict_column->view(), frame.stream(), frame.mr());
+  return std::make_unique<cudf::column>(dictionary->dict_column->view(),
+                                        frame.stream(),
+                                        cudf::memory_resources{frame.mr(), frame.mr()});
 }
 
 DecodeWalk::DecodeWalk(PlanTree const& tree,
@@ -980,9 +993,14 @@ std::unique_ptr<cudf::column> DecodeWalk::run()
     for (auto const& text : pred->equals_any) {
       // Each needle waits for the stream while cuDF allocates its pinned validity buffer. Its
       // bytes upload from `text`, which the retained request copy owns.
-      cudf::string_scalar const needle(text, true, frame.stream(), frame.mr());
-      auto hit = cudf::binary_operation(
-        value->view(), needle, cudf::binary_operator::EQUAL, bool_type, frame.stream(), frame.mr());
+      cudf::string_scalar const needle(
+        text, true, frame.stream(), cudf::memory_resources{frame.mr(), frame.mr()});
+      auto hit = cudf::binary_operation(value->view(),
+                                        needle,
+                                        cudf::binary_operator::EQUAL,
+                                        bool_type,
+                                        frame.stream(),
+                                        cudf::memory_resources{frame.mr(), frame.mr()});
       if (!result) {
         result = std::move(hit);
       } else {
@@ -991,7 +1009,7 @@ std::unique_ptr<cudf::column> DecodeWalk::run()
                                         cudf::binary_operator::LOGICAL_OR,
                                         bool_type,
                                         frame.stream(),
-                                        frame.mr());
+                                        cudf::memory_resources{frame.mr(), frame.mr()});
       }
     }
     if (!result) throw std::runtime_error("decode: predicate has no values");
@@ -1104,7 +1122,7 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
   }
   // The analytic offsets are INT32; a larger output takes the general route.
   if (rows * width > std::numeric_limits<cudf::size_type>::max()) return nullptr;
-  auto const region    = bind_fused_region(tree, codes_nid, walk, frame.stream());
+  auto const region    = bind_fused_region(tree, codes_nid, walk, frame.stream(), frame.mr());
   auto const survivors = static_cast<cudf::size_type>(rows);
   std::vector<std::unique_ptr<cudf::column>> children;
   auto const key_width = static_cast<std::int32_t>(width);
@@ -1119,7 +1137,10 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
     cudf::data_type{cudf::type_id::STRING},
     survivors,
     std::move(out_chars),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr()),
+    cudf::create_null_mask(0,
+                           cudf::mask_state::UNALLOCATED,
+                           frame.stream(),
+                           cudf::memory_resources{frame.mr(), frame.mr()}),
     0,
     std::move(children));
   if (survivors != 0 && !sel) {
@@ -1171,13 +1192,13 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
     dynamic_cast<onpair_compressed_representation const*>(shape->chars_rep);
   cudf::column_view chars;
   if (onpair_chars == nullptr) {
-    auto const channels = shape->chars_rep->named_channels(frame.stream());
+    auto const channels = shape->chars_rep->named_channels(frame.stream(), frame.mr());
     if (channels.empty() || channels.front().view.type().id() != cudf::type_id::UINT8) {
       throw std::invalid_argument("decode: selected str_split requires raw UINT8 chars");
     }
     chars = channels.front().view;
   }
-  auto const region = bind_fused_region(tree, shape->offsets_nid, walk, frame.stream());
+  auto const region = bind_fused_region(tree, shape->offsets_nid, walk, frame.stream(), frame.mr());
   if (region.num_rows != sel.mask->num_rows + 1) {
     throw std::invalid_argument("decode: selected string mask does not match the row domain");
   }
@@ -1186,7 +1207,7 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
                                                survivors + 1,
                                                cudf::mask_state::UNALLOCATED,
                                                frame.stream(),
-                                               frame.mr());
+                                               cudf::memory_resources{frame.mr(), frame.mr()});
   rmm::device_buffer source_offsets(
     static_cast<std::size_t>(survivors) * sizeof(std::int64_t), frame.stream(), frame.mr());
   throw_if_cuda_error(cudaMemsetAsync(lengths->mutable_view().data<std::int32_t>() + survivors,
@@ -1210,7 +1231,7 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
                             cudf::scan_type::EXCLUSIVE,
                             cudf::null_policy::EXCLUDE,
                             frame.stream(),
-                            frame.mr());
+                            cudf::memory_resources{frame.mr(), frame.mr()});
   auto const total_chars = frame.read_scalar(offsets->view().data<std::int32_t>() + survivors);
   if (total_chars < 0) throw std::runtime_error("decode: selected string size overflow");
   auto const* offset_data = offsets->view().data<std::int32_t>();
@@ -1223,7 +1244,10 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
     std::move(offsets),
     strings_data_buffer(std::move(output_chars)),
     0,
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr()));
+    cudf::create_null_mask(0,
+                           cudf::mask_state::UNALLOCATED,
+                           frame.stream(),
+                           cudf::memory_resources{frame.mr(), frame.mr()}));
   if (survivors > 0 && total_chars > 0 && onpair_chars != nullptr) {
     onpair_chars->copy_ranges(static_cast<std::int64_t const*>(source_offsets.data()),
                               offset_data,
@@ -1363,7 +1387,7 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
                                    selection->survivor_indices,
                                    cudf::out_of_bounds_policy::DONT_CHECK,
                                    frame.stream(),
-                                   frame.mr());
+                                   cudf::memory_resources{frame.mr(), frame.mr()});
       output        = std::move(gathered->release().front());
     } else if (!output) {
       output = walk.run();
@@ -1599,8 +1623,8 @@ mask_source_status decode_request(mask_decode_request const& request, decode_fra
   auto const destination = request.destination;
   DecodeWalk walk{request.plan, frame, nullptr, nullptr};
   if (auto const* range = std::get_if<sirius::codegen::range_predicate>(&request.source)) {
-    auto const region =
-      bind_fused_region(request.plan, root_value_producer(request.plan), walk, frame.stream());
+    auto const region = bind_fused_region(
+      request.plan, root_value_producer(request.plan), walk, frame.stream(), frame.mr());
     if (destination.num_rows != region.num_rows)
       throw std::invalid_argument("decode: ballot row count mismatch");
     sirius::codegen::selection_mask mask{destination.words, destination.num_rows, -1, nullptr};

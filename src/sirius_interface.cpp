@@ -118,7 +118,7 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
         if (gpu_spaces.empty()) throw internal_exception("Parquet export has no configured GPU");
         duckdb::unique_ptr<duckdb::QueryResult> completion;
         sink->finish(
-          gpu_spaces.front()->get_device_id(), [&](output::parquet_export_result const& result) {
+          *gpu_spaces.front(), [&](output::parquet_export_result const& result) {
             auto collection =
               duckdb::make_uniq<duckdb::ColumnDataCollection>(context, prepared.prepared->types);
             duckdb::ColumnDataAppendState append;

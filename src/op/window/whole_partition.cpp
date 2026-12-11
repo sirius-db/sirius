@@ -87,7 +87,7 @@ std::unique_ptr<cudf::column> checked_sum(std::unique_ptr<cudf::column> result,
                                *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
                                cudf::data_type{cudf::type_id::BOOL8},
                                stream,
-                               mr);
+                               cudf::memory_resources{mr, mr});
   if (overflow->is_valid(stream) &&
       static_cast<cudf::numeric_scalar<bool> const&>(*overflow).value(stream)) {
     throw std::overflow_error("Whole-partition window sum exceeds its 128-bit accumulator");
@@ -133,9 +133,12 @@ std::unique_ptr<cudf::column> reduce_to_column(cudf::column_view values,
   } else if (kind == aggregation::sum && is_narrow_integer(type)) {
     output_type = cudf::data_type{cudf::type_id::INT64};
   }
-  auto scalar = cudf::reduce(
-    values, *make_aggregation<cudf::reduce_aggregation>(kind, type), output_type, stream, mr);
-  return cudf::make_column_from_scalar(*scalar, 1, stream, mr);
+  auto scalar = cudf::reduce(values,
+                             *make_aggregation<cudf::reduce_aggregation>(kind, type),
+                             output_type,
+                             stream,
+                             cudf::memory_resources{mr, mr});
+  return cudf::make_column_from_scalar(*scalar, 1, stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace
@@ -224,7 +227,7 @@ std::unique_ptr<cudf::table> evaluate_whole_partition_window(whole_partition_pla
         make_aggregation<cudf::groupby_aggregation>(request.kind, view.type()));
     }
     cudf::groupby::groupby groupby(input.select(plan.group_columns), cudf::null_policy::INCLUDE);
-    auto grouped = groupby.aggregate(requests, stream, mr);
+    auto grouped = groupby.aggregate(requests, stream, cudf::memory_resources{mr, mr});
     grouped_keys = std::move(grouped.first);
     for (std::size_t r = 0; r < plan.requests.size(); ++r) {
       if (!positions[r]) { continue; }
@@ -246,8 +249,9 @@ std::unique_ptr<cudf::table> evaluate_whole_partition_window(whole_partition_pla
   if (plan.group_columns.empty()) {
     std::vector<std::unique_ptr<cudf::column>> expanded;
     for (auto const& column : outputs) {
-      auto scalar = cudf::get_element(column->view(), 0, stream, mr);
-      expanded.push_back(cudf::make_column_from_scalar(*scalar, input.num_rows(), stream, mr));
+      auto scalar = cudf::get_element(column->view(), 0, stream, cudf::memory_resources{mr, mr});
+      expanded.push_back(cudf::make_column_from_scalar(
+        *scalar, input.num_rows(), stream, cudf::memory_resources{mr, mr}));
     }
     return std::make_unique<cudf::table>(std::move(expanded));
   }
@@ -255,14 +259,15 @@ std::unique_ptr<cudf::table> evaluate_whole_partition_window(whole_partition_pla
   // build index per input row, in input order.
   cudf::distinct_hash_join lookup(
     grouped_keys->view(), cudf::null_equality::EQUAL, 0.5, stream, mr);
-  auto indices = lookup.left_join(input.select(plan.group_columns), stream, mr);
+  auto indices =
+    lookup.left_join(input.select(plan.group_columns), stream, cudf::memory_resources{mr, mr});
   cudf::column_view map(
     cudf::data_type{cudf::type_id::INT32}, input.num_rows(), indices->data(), nullptr, 0);
   return cudf::gather(cudf::table(std::move(outputs)).view(),
                       map,
                       cudf::out_of_bounds_policy::DONT_CHECK,
                       stream,
-                      mr);
+                      cudf::memory_resources{mr, mr});
 }
 
 std::unique_ptr<cudf::table> evaluate_whole_partition_window(

@@ -435,7 +435,8 @@ auto decode_column_validity(gpu_column_decode_input const& col,
                             rmm::device_async_resource_ref mr)
 {
   if (!col.has_nulls || col.total_rows == 0 || col.validity.empty()) {
-    return cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+    return cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   }
   validate_segment_bounds(col.validity, col.total_rows, "validity");
 
@@ -443,8 +444,10 @@ auto decode_column_validity(gpu_column_decode_input const& col,
   // cudf's bitmask layout (Arrow-compatible 64-byte padding). Validity
   // segments overwrite their own row ranges below; rows no segment covers
   // remain implicitly valid.
-  auto null_mask = cudf::create_null_mask(
-    static_cast<cudf::size_type>(col.total_rows), cudf::mask_state::ALL_VALID, stream, mr);
+  auto null_mask = cudf::create_null_mask(static_cast<cudf::size_type>(col.total_rows),
+                                          cudf::mask_state::ALL_VALID,
+                                          stream,
+                                          cudf::memory_resources{mr, mr});
   for (auto const& run : col.validity) {
     overlay_validity_run(run,
                          static_cast<cudf::bitmask_type*>(null_mask.data()),
@@ -507,7 +510,11 @@ std::unique_ptr<cudf::table> gpu_decode_table(std::vector<gpu_column_decode_inpu
     mask_ptrs[ci] = reinterpret_cast<cudf::bitmask_type const*>(null_masks[ci].data());
   }
   std::vector<cudf::size_type> null_counts =
-    cudf::batch_null_count(mask_ptrs, 0, static_cast<cudf::size_type>(common_rows), stream, mr);
+    cudf::batch_null_count(mask_ptrs,
+                           0,
+                           static_cast<cudf::size_type>(common_rows),
+                           stream,
+                           cudf::memory_resources{mr, mr});
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.reserve(num_cols);

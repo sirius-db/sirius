@@ -239,7 +239,7 @@ std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
   for (auto const& input : batch.columns) {
     auto const mask_state =
       input.nulls ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED;
-    auto mask = cudf::create_null_mask(rows, mask_state, stream, mr);
+    auto mask = cudf::create_null_mask(rows, mask_state, stream, cudf::memory_resources{mr, mr});
     copy(mask.data(), input.validity.data(), input.validity.size());
     std::unique_ptr<cudf::column> column;
     if (input.type.id() == cudf::type_id::STRING) {
@@ -248,7 +248,7 @@ std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
                                       static_cast<cudf::size_type>(input.offsets.size()),
                                       cudf::mask_state::UNALLOCATED,
                                       stream,
-                                      mr);
+                                      cudf::memory_resources{mr, mr});
       copy(offsets->mutable_view().head<uint8_t>(),
            input.offsets.data(),
            input.offsets.size() * sizeof(int32_t));
@@ -261,8 +261,8 @@ std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
                                          input.nulls,
                                          std::move(mask));
     } else {
-      column =
-        cudf::make_fixed_width_column(input.type, rows, cudf::mask_state::UNALLOCATED, stream, mr);
+      column = cudf::make_fixed_width_column(
+        input.type, rows, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
       copy(column->mutable_view().head<uint8_t>(),
            input.values.empty() ? input.source : input.values.data(),
            static_cast<std::size_t>(rows) * cudf::size_of(input.type));

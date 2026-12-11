@@ -337,7 +337,8 @@ std::unique_ptr<cudf::column> compact_bitpack_packed(cudf::column const& chunk_c
     cudf::data_type(cudf::type_id::UINT32),
     static_cast<cudf::size_type>(live / 4 + kBitpackGuardWords),
     std::move(dense),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     0);
 }
 
@@ -363,7 +364,7 @@ std::vector<std::size_t> keep_bitpack_word_offsets(compressed_table& table,
         });
       if (routed) continue;
       cudf::column_view count, bits;
-      for (auto const& channel : rep->named_channels(stream)) {
+      for (auto const& channel : rep->named_channels(stream, mr)) {
         if (channel.name == "chunk_count") count = channel.view;
         if (channel.name == "chunk_bits") bits = channel.view;
       }
@@ -1067,7 +1068,8 @@ void report_enumeration(char const* what,
                         VariantLaunchArgs const& va,
                         std::int64_t num_rows,
                         std::int64_t survivors,
-                        bool diagnostics)
+                        bool diagnostics,
+                        decode_frame const& frame)
 {
   if (!diagnostics) { return; }
   auto const chunks = (num_rows + ::codegen::kChunkSize - 1) / ::codegen::kChunkSize;
@@ -1093,7 +1095,10 @@ void report_enumeration(char const* what,
   auto const touched = va.grid_blocks > 0
                          ? static_cast<std::int64_t>(va.grid_blocks)
                          : ::sirius::codegen::count_touched_chunks(
-                             reinterpret_cast<std::uint32_t const*>(va.chunk_offsets), chunks);
+                             reinterpret_cast<std::uint32_t const*>(va.chunk_offsets),
+                             chunks,
+                             frame.stream(),
+                             frame.mr());
   if (touched >= 0 && va.grid_blocks == 0) {
     std::fprintf(
       stderr,
@@ -1160,7 +1165,7 @@ void launch_decode_fused_tree_compacted(codegen::jit::FusedTree const& tree,
     va, cdj::kShapeMaskConsume, cdj::kShapeIndexConsume, cdj::kShapeSparseConsume, mask, rows);
   va.out_dtype         = out_dtype;
   auto const survivors = rows.by_row_set() ? rows.rows->num_survivors : mask.survivor_count;
-  report_enumeration("value decode", va, num_rows, survivors, rows.diagnostics);
+  report_enumeration("value decode", va, num_rows, survivors, rows.diagnostics, frame);
   // A row set carries its own geometry, so there is no mask to check it against
   // — the same exemption the str_split metadata launch already makes.
   launch_decode_fused_tree_impl(
@@ -1188,7 +1193,7 @@ void launch_decode_fused_tree_str_split_meta(codegen::jit::FusedTree const& tree
                    rows.by_index() ? row_enumeration{} : rows);
   va.len_out           = dev(lengths_out);
   auto const survivors = rows.by_row_set() ? rows.rows->num_survivors : mask.survivor_count;
-  report_enumeration("str_split metadata", va, num_string_rows, survivors, rows.diagnostics);
+  report_enumeration("str_split metadata", va, num_string_rows, survivors, rows.diagnostics, frame);
   launch_decode_fused_tree_impl(tree,
                                 labeled,
                                 dtype,
@@ -1221,7 +1226,7 @@ void launch_decode_fused_tree_dict_gather(codegen::jit::FusedTree const& tree,
   va.keys_chars        = dev(keys_chars);
   va.key_width         = key_width;
   auto const survivors = rows.by_row_set() ? rows.rows->num_survivors : mask.survivor_count;
-  report_enumeration("dictionary gather", va, num_rows, survivors, rows.diagnostics);
+  report_enumeration("dictionary gather", va, num_rows, survivors, rows.diagnostics, frame);
   launch_decode_fused_tree_impl(
     tree, labeled, dtype, num_rows, out_chars, va, rows.by_row_set() ? nullptr : &mask, frame);
 }
@@ -1619,7 +1624,8 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
       type,
       static_cast<cudf::size_type>(rows),
       std::move(bufs[i]),
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
       0);
   };
   // delta_first and references: the column's type at its width, else by width.
@@ -1658,7 +1664,8 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
             static_cast<cudf::size_type>(out.live_bytes / sizeof(std::uint32_t) +
                                          kBitpackGuardWords),
             std::move(out.dense),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0));
         auto const i_divs = find_buffer_idx(measure.buffers, node_id, "chunk_divisors");
         if (!out.has_divisors) { bufs[i_divs] = simpatico::make_column_data_buffer(0, stream, mr); }
@@ -1702,7 +1709,8 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
             column_width_type(measure.buffers[i_data].elem_size),
             static_cast<cudf::size_type>(out.rows),
             std::move(out.data),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0));
         rep->buffers.emplace_back("offsets",
                                   meta(find_buffer_idx(measure.buffers, node_id, "offsets"),
@@ -1924,32 +1932,37 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
             bp_elem_type,
             static_cast<cudf::size_type>(num_chunks),
             std::move(bufs[i_min]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
           if (!has_divisors) { bufs[i_divs] = simpatico::make_column_data_buffer(0, stream, mr); }
           auto divs_col = std::make_unique<cudf::column>(
             bp_elem_type,
             static_cast<cudf::size_type>(has_divisors ? num_chunks : 0),
             std::move(bufs[i_divs]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
           auto cnt_col = std::make_unique<cudf::column>(
             cudf::data_type(cudf::type_id::INT32),
             static_cast<cudf::size_type>(num_chunks),
             std::move(bufs[i_cnt]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
           auto bits_col = std::make_unique<cudf::column>(
             cudf::data_type(cudf::type_id::UINT8),
             static_cast<cudf::size_type>(num_chunks),
             std::move(bufs[i_bits]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
           auto pkd_overalloc = std::make_unique<cudf::column>(
             cudf::data_type(cudf::type_id::UINT32),
             static_cast<cudf::size_type>(spec.buffers[i_pkd].length),
             std::move(bufs[i_pkd]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
 
           // EAGERLY compact the OverAllocate ``packed`` so every fused subtree's
@@ -2007,7 +2020,8 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
             first_elem_type,
             static_cast<cudf::size_type>(num_chunks),
             std::move(bufs[i_first]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
           auto rep = std::make_unique<simpatico::codegen_fused_representation>(
             simpatico::OpId::Delta, original_type, static_cast<cudf::size_type>(num_rows));
@@ -2063,7 +2077,8 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
             cudf::data_type(cudf::type_id::INT32),
             static_cast<cudf::size_type>(off_count),
             std::move(bufs[i_off]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
           auto rep = std::make_unique<simpatico::codegen_fused_representation>(
             simpatico::OpId::Rle, original_type, static_cast<cudf::size_type>(num_rows));
@@ -2093,7 +2108,8 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
             refs_elem_type,
             static_cast<cudf::size_type>(num_chunks),
             std::move(bufs[i_refs]),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            cudf::create_null_mask(
+              0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
             0);
           auto rep = std::make_unique<simpatico::codegen_fused_representation>(
             simpatico::OpId::For, original_type, static_cast<cudf::size_type>(num_rows));
@@ -2156,13 +2172,15 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
               data_elem_type,
               static_cast<cudf::size_type>(num_chunks * kChunkSize),
               std::move(bufs[i_data]),
-              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+              cudf::create_null_mask(
+                0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
               0);
             auto offs_col = std::make_unique<cudf::column>(
               cudf::data_type(cudf::type_id::INT32),
               static_cast<cudf::size_type>(num_chunks + 1),
               std::move(bufs[i_offs]),
-              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+              cudf::create_null_mask(
+                0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
               0);
 
             auto rep = std::make_unique<simpatico::codegen_fused_representation>(
@@ -2242,7 +2260,8 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
               data_elem_type,
               static_cast<cudf::size_type>(total_runs),
               std::move(compact_buf),
-              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+              cudf::create_null_mask(
+                0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
               0);
 
             const std::size_t offs_bytes =
@@ -2261,7 +2280,8 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
               cudf::data_type(cudf::type_id::INT32),
               static_cast<cudf::size_type>(num_chunks + 1),
               std::move(offs_buf),
-              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+              cudf::create_null_mask(
+                0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
               0);
 
             auto rep = std::make_unique<simpatico::codegen_fused_representation>(

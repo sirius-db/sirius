@@ -60,23 +60,29 @@ std::optional<null_key_split> split_null_keys(cucascade::read_only_data_batch co
     throw sirius::internal_exception("exchange sink: the input batch is not resident");
   }
   auto const mr = space->get_default_allocator();
-  auto keyed    = cudf::is_valid(keys.column(0), stream, mr);
+  auto keyed    = cudf::is_valid(keys.column(0), stream, cudf::memory_resources{mr, mr});
   for (cudf::size_type k = 1; k < keys.num_columns(); ++k) {
-    auto const valid = cudf::is_valid(keys.column(k), stream, mr);
+    auto const valid = cudf::is_valid(keys.column(k), stream, cudf::memory_resources{mr, mr});
     keyed            = cudf::binary_operation(keyed->view(),
                                    valid->view(),
                                    cudf::binary_operator::LOGICAL_AND,
                                    cudf::data_type{cudf::type_id::BOOL8},
                                    stream,
-                                   mr);
+                                   cudf::memory_resources{mr, mr});
   }
-  auto const null_keys =
-    cudf::unary_operation(keyed->view(), cudf::unary_operator::NOT, stream, mr);
+  auto const null_keys = cudf::unary_operation(
+    keyed->view(), cudf::unary_operator::NOT, stream, cudf::memory_resources{mr, mr});
   return null_key_split{
     make_data_batch(
-      cudf::apply_boolean_mask(table, null_keys->view(), stream, mr), *space, stream, telemetry),
+      cudf::apply_boolean_mask(table, null_keys->view(), stream, cudf::memory_resources{mr, mr}),
+      *space,
+      stream,
+      telemetry),
     make_data_batch(
-      cudf::apply_boolean_mask(table, keyed->view(), stream, mr), *space, stream, telemetry)};
+      cudf::apply_boolean_mask(table, keyed->view(), stream, cudf::memory_resources{mr, mr}),
+      *space,
+      stream,
+      telemetry)};
 }
 
 }  // namespace
@@ -179,7 +185,10 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
       }
       auto const first = cudf::slice(get_cudf_table_view(batches[b]), {0, 1}, stream);
       auto row         = make_data_batch(
-        std::make_unique<cudf::table>(first.front(), stream, space->get_default_allocator()),
+        std::make_unique<cudf::table>(
+          first.front(),
+          stream,
+          cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()}),
         *space,
         stream,
         batch_telemetry());
@@ -242,7 +251,10 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
     auto const view = get_cudf_table_view(batch);
     if (!exchange::is_sliced(view)) { return handle; }
     auto* space = batch.get_memory_space();
-    auto owned  = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
+    auto owned  = std::make_unique<cudf::table>(
+      view,
+      stream,
+      cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
     return make_data_batch(std::move(owned), *space, stream, batch_telemetry());
   };
   if (_spec.routing == mode::gather) {
@@ -290,22 +302,24 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
   }
   auto const table  = get_cudf_table_view(batch);
   auto const keys   = table.select(_spec.key_columns);
-  auto const starts = cudf::lower_bound(keys,
-                                        boundaries->view(),
-                                        _spec.column_order,
-                                        _spec.null_precedence,
-                                        stream,
-                                        space->get_default_allocator());
+  auto const starts = cudf::lower_bound(
+    keys,
+    boundaries->view(),
+    _spec.column_order,
+    _spec.null_precedence,
+    stream,
+    cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
   // With a fraction, also where the rows equal to each boundary end. Both searches are read
   // back after one wait for the stream.
   std::unique_ptr<cudf::column> ends;
   if (splits_equal_keys(fractions)) {
-    ends = cudf::upper_bound(keys,
-                             boundaries->view(),
-                             _spec.column_order,
-                             _spec.null_precedence,
-                             stream,
-                             space->get_default_allocator());
+    ends = cudf::upper_bound(
+      keys,
+      boundaries->view(),
+      _spec.column_order,
+      _spec.null_precedence,
+      stream,
+      cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
   }
   std::vector<cudf::size_type> split(workers - 1);
   std::vector<cudf::size_type> past(ends ? workers - 1 : 0);
@@ -334,7 +348,10 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
   auto const pieces = cudf::slice(table, bounds, stream);
   for (std::size_t r = 0; r < workers; ++r) {
     if (pieces[r].num_rows() == 0) { continue; }
-    auto owned = std::make_unique<cudf::table>(pieces[r], stream, space->get_default_allocator());
+    auto owned = std::make_unique<cudf::table>(
+      pieces[r],
+      stream,
+      cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
     slices[r]  = make_data_batch(std::move(owned), *space, stream, batch_telemetry());
   }
   return slices;

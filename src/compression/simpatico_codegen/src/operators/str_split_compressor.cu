@@ -36,13 +36,15 @@ std::unique_ptr<cudf::column> str_split_compressed_representation::decompress(
                            static_cast<std::size_t>(cudf::size_of(chars->type()));
   auto chars_buf = copy_column_data_buffer(chars->view().head<void>(), chars_bytes, stream, mr);
 
-  auto offsets_copy = std::make_unique<cudf::column>(*offsets, stream, mr);
+  auto offsets_copy =
+    std::make_unique<cudf::column>(*offsets, stream, cudf::memory_resources{mr, mr});
   return cudf::make_strings_column(
     num_rows,
     std::move(offsets_copy),
     strings_data_buffer(std::move(chars_buf)),
     /*null_count=*/0,
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
 }
 
 std::unique_ptr<compressed_representation> str_split_compressor::compress(
@@ -59,11 +61,17 @@ std::unique_ptr<compressed_representation> str_split_compressor::compress(
     // Canonical empty rep: one zero offset and no chars, built directly rather
     // than copied from the input — the canonical empty STRING column,
     // cudf::make_empty_column(STRING), has no offsets child to copy from.
-    auto offsets = cudf::make_fixed_width_column(
-      cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::UNALLOCATED, stream, mr);
+    auto offsets = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT32},
+                                                 1,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 cudf::memory_resources{mr, mr});
     cudaMemsetAsync(offsets->mutable_view().head<void>(), 0, sizeof(std::int32_t), stream.get());
-    auto chars = cudf::make_fixed_width_column(
-      cudf::data_type{cudf::type_id::UINT8}, 0, cudf::mask_state::UNALLOCATED, stream, mr);
+    auto chars = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::UINT8},
+                                               0,
+                                               cudf::mask_state::UNALLOCATED,
+                                               stream,
+                                               cudf::memory_resources{mr, mr});
     cudaStreamSynchronize(stream.get());
     return std::make_unique<str_split_compressed_representation>(
       0, std::move(offsets), std::move(chars));
@@ -103,8 +111,11 @@ std::unique_ptr<compressed_representation> str_split_compressor::compress(
     throw std::runtime_error("str_split_compressor: chars > 16GB out of scope");
   }
   auto const nelem = static_cast<cudf::size_type>((chars_bytes + bpe - 1) / bpe);
-  auto chars       = cudf::make_fixed_width_column(
-    cudf::data_type(chars_tid), nelem, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto chars       = cudf::make_fixed_width_column(cudf::data_type(chars_tid),
+                                             nelem,
+                                             cudf::mask_state::UNALLOCATED,
+                                             stream,
+                                             cudf::memory_resources{mr, mr});
   if (chars_bytes > 0) {
     auto* dst = chars->mutable_view().head<std::uint8_t>();
     cudaMemcpyAsync(dst,

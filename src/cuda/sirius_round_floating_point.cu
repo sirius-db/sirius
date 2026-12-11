@@ -110,12 +110,13 @@ std::unique_ptr<cudf::column> round_floating_point(cudf::column_view const& inpu
     throw invalid_input_exception("[round_floating_point] unsupported input type {}",
                                   static_cast<int>(type_id));
   }
-  auto result = cudf::make_fixed_width_column(input.type(),
-                                              input.size(),
-                                              cudf::copy_bitmask(input, stream, mr),
-                                              input.null_count(),
-                                              stream,
-                                              mr);
+  auto result =
+    cudf::make_fixed_width_column(input.type(),
+                                  input.size(),
+                                  cudf::copy_bitmask(input, stream, cudf::memory_resources{mr, mr}),
+                                  input.null_count(),
+                                  stream,
+                                  cudf::memory_resources{mr, mr});
   if (input.is_empty()) { return result; }
   if (type_id == cudf::type_id::FLOAT32) {
     launch_round<float>(input, result->mutable_view(), precision, stream);

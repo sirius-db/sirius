@@ -135,7 +135,9 @@ std::unique_ptr<compressed_representation> bitcomp_compressor::compress(
       std::make_unique<column_data_buffer>(make_column_data_buffer(0, stream, mr)),
       /*comp_size=*/0,
       /*uncomp_size=*/0,
-      algorithm_);
+      algorithm_,
+      stream,
+      mr);
   }
 
   if (!cudf::is_fixed_width(dt)) {
@@ -149,7 +151,7 @@ std::unique_ptr<compressed_representation> bitcomp_compressor::compress(
     detail::nvcomp_compress_impl(make_bitcomp_ops(algorithm_), column_to_compress, stream, mr);
 
   return std::make_unique<bitcomp_compressed_representation>(
-    dt, n, std::move(comp_buf), actual_size, uncompressed_size, algorithm_);
+    dt, n, std::move(comp_buf), actual_size, uncompressed_size, algorithm_, stream, mr);
 }
 
 namespace detail {

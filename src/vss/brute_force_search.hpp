@@ -56,9 +56,9 @@ struct knn_result {
  * Output columns are allocated through @p mr (defaulting to cudf's current
  * device resource). In Sirius, pass the owning memory space's allocator so the
  * results are reserved against that exact space rather than the ambient default.
- * cuVS's internal scratch is separate: it draws from rmm's current device
- * resource (not @p mr), which Sirius installs as the cucascade allocator, so it
- * is still reserved, just against the ambient current space rather than @p mr.
+ * cuVS's internal scratch is separate: configure @p res's workspace and large
+ * workspace resources explicitly as well. Library-internal Thrust policies may
+ * still use rmm's current device resource rather than @p mr.
  *
  * The search is enqueued on @p res's stream and is not synchronized before returning.
  * Results are only valid to read on the host after the caller syncs that stream. The

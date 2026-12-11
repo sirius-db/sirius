@@ -24,6 +24,7 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
@@ -99,6 +100,8 @@ std::unique_ptr<any_cuvs_index> build_ivf_flat_index_from_batches(
     // Build on the caller's stream so the index's device buffers are bound to it
     // and so allocations charge the reservation attached to it.
     raft::device_resources res{stream};
+    raft::resource::set_workspace_resource(res, raft::mr::device_resource{index_mr});
+    raft::resource::set_large_workspace_resource(res, raft::mr::device_resource{index_mr});
 
     // Train centroids on the first batch that has at least n_lists rows.
     // NOTE: could improve recall if we do a cross-batch training sample
@@ -176,10 +179,16 @@ ann_result search_ivf_flat_index(any_cuvs_index const& index,
 
   // Allocate flattened [1 * k] outputs through `mr` so the reservation system tracks them
   auto const out_size = static_cast<cudf::size_type>(k);
-  auto neighbors_col  = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT64}, out_size, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto distances_col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT32}, out_size, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto neighbors_col  = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                                 out_size,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 cudf::memory_resources{mr, mr});
+  auto distances_col  = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                                 out_size,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 cudf::memory_resources{mr, mr});
 
   auto neighbors_view = raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(
     neighbors_col->mutable_view().data<int64_t>(), int64_t{1}, k);
@@ -187,6 +196,8 @@ ann_result search_ivf_flat_index(any_cuvs_index const& index,
     distances_col->mutable_view().data<float>(), int64_t{1}, k);
 
   raft::device_resources res{stream};
+  raft::resource::set_workspace_resource(res, raft::mr::device_resource{mr});
+  raft::resource::set_large_workspace_resource(res, raft::mr::device_resource{mr});
   cuvs::neighbors::ivf_flat::search_params search_params;
   search_params.n_probes = n_probes;
   cuvs::neighbors::ivf_flat::search(

@@ -327,12 +327,15 @@ int64_t run_selection_cnt(selection_mask& mask,
 // Requires run_selection_cnt to have filled chunk_offsets/survivor_count.
 // out_indices must hold >= mask.survivor_count entries.
 /// How many chunks hold at least one survivor, from the per-chunk offsets the
-/// CNT wave produced. DIAGNOSTIC ONLY: it synchronizes, and it exists because
+/// CNT wave produced. DIAGNOSTIC ONLY: it host-synchronizes `stream`, and it exists because
 /// the mask and index walks launch a block per chunk whether or not that chunk
 /// holds anything — so their own geometry cannot report how many blocks did
 /// work, which is the number that decides whether a sparse grid would pay.
 /// Returns -1 if it cannot be computed.
-[[nodiscard]] int64_t count_touched_chunks(uint32_t const* chunk_offsets, int64_t num_chunks);
+[[nodiscard]] int64_t count_touched_chunks(uint32_t const* chunk_offsets,
+                                           int64_t num_chunks,
+                                           ::cuda::stream_ref stream,
+                                           rmm::device_async_resource_ref mr);
 
 void mask_to_row_indices(selection_mask const& mask,
                          int32_t* out_indices,

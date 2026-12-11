@@ -202,14 +202,18 @@ plan plan_slices(cudf::table_view const& data,
   }
 
   auto const rows = data.num_rows();
-  auto row_prefix = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT64}, rows, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto row_prefix = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                              rows,
+                                              cudf::mask_state::UNALLOCATED,
+                                              stream,
+                                              cudf::memory_resources{mr, mr});
   if (rows == 0) { return {std::move(row_prefix), {}}; }
 
   std::unique_ptr<cudf::column> widened;
   if (counts.type().id() != cudf::type_id::INT64) {
     // EXCEPT/INTERSECT ALL carry INT64 count columns from the planner; this is for generality.
-    widened = cudf::cast(counts, cudf::data_type{cudf::type_id::INT64}, stream, mr);
+    widened = cudf::cast(
+      counts, cudf::data_type{cudf::type_id::INT64}, stream, cudf::memory_resources{mr, mr});
   }
   auto const* counts64 =
     widened ? widened->view().data<std::int64_t>() : counts.data<std::int64_t>();
@@ -224,7 +228,8 @@ plan plan_slices(cudf::table_view const& data,
   // Every row costs at least one byte, so a one-byte target is a one-row limit.
   auto const limit_bytes =
     caps.max_bytes != 1 && caps.max_bytes != std::numeric_limits<std::size_t>::max();
-  auto const bit_counts = limit_bytes ? cudf::row_bit_count(data, stream, mr) : nullptr;
+  auto const bit_counts =
+    limit_bytes ? cudf::row_bit_count(data, stream, cudf::memory_resources{mr, mr}) : nullptr;
   auto const* bits      = bit_counts ? bit_counts->view().data<std::int32_t>() : nullptr;
   rmm::device_uvector<std::int64_t> byte_prefix(limit_bytes ? rows : 0, stream, mr);
   if (limit_bytes) {
@@ -355,7 +360,7 @@ std::unique_ptr<cudf::table> materialize(cudf::table_view const& data,
                       cudf::out_of_bounds_policy::DONT_CHECK,
                       cudf::negative_index_policy::NOT_ALLOWED,
                       stream,
-                      mr);
+                      cudf::memory_resources{mr, mr});
 }
 
 }  // namespace sirius::op::gpu_replicate_impl

@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "late_mat/column_origin.hpp"
 #include "log/logging.hpp"
+#include "memory/runtime_stream_pool.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/sirius_physical_parquet_sink.hpp"
 #include "output/parquet_writer.hpp"
@@ -45,6 +46,31 @@ struct export_directory {
   ~export_directory() { std::filesystem::remove_all(path); }
 };
 std::string quote(std::filesystem::path const& path) { return "'" + path.string() + "'"; }
+cucascade::memory::memory_space const& export_space(duckdb::Connection& con, int device_id)
+{
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  auto spaces =
+    runtime->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  for (auto const* space : spaces) {
+    if (space->get_device_id() == device_id) return *space;
+  }
+  throw std::runtime_error("Parquet test has no configured export GPU");
+}
+rmm::device_async_resource_ref export_resource(duckdb::Connection& con)
+{
+  return export_space(con, rmm::get_current_cuda_device().value()).get_default_allocator();
+}
+void write_empty_parquet_for_test(duckdb::Connection& con,
+                                  sirius::output::parquet_export_spec const& spec,
+                                  std::filesystem::path const& path,
+                                  int device_id)
+{
+  auto const& space = export_space(con, device_id);
+  rmm::cuda_set_device_raii const device{rmm::cuda_device_id{device_id}};
+  auto stream = sirius::memory::runtime_stream_pool::acquire(space);
+  sirius::output::write_empty_parquet(
+    spec, path, device_id, stream.get(), space.get_default_allocator());
+}
 constexpr auto empty_nested_query = "SELECT ar FROM export_empty_nested";
 }  // namespace
 
@@ -280,14 +306,16 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     REQUIRE_NOTHROW(sirius::output::write_parquet_part(spec,
                                                        cudf::table_view({column->view()}),
                                                        root.path / "compatible.parquet",
-                                                       cudf::get_default_stream()));
+                                                       cudf::get_default_stream(),
+                                                       export_resource(*con)));
     REQUIRE(std::filesystem::exists(root.path / "compatible.parquet"));
     return;
   }
   REQUIRE_THROWS_WITH(sirius::output::write_parquet_part(spec,
                                                          cudf::table_view({column->view()}),
                                                          root.path / "invalid.parquet",
-                                                         cudf::get_default_stream()),
+                                                         cudf::get_default_stream(),
+                                                         export_resource(*con)),
                       Catch::Matchers::ContainsSubstring("physical type mismatch"));
   REQUIRE_FALSE(std::filesystem::exists(root.path / "invalid.parquet"));
 }
@@ -581,10 +609,10 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   list.children.push_back(decimal);
   spec.fields              = {nested, list};
   auto const caller_device = rmm::get_current_cuda_device();
-  output::write_empty_parquet(spec, root.path / "nested.parquet", caller_device.value());
+  write_empty_parquet_for_test(*con, spec, root.path / "nested.parquet", caller_device.value());
   REQUIRE(rmm::get_current_cuda_device() == caller_device);
-  REQUIRE_THROWS(
-    output::write_empty_parquet(spec, root.path / "missing/nested.parquet", caller_device.value()));
+  REQUIRE_THROWS(write_empty_parquet_for_test(
+    *con, spec, root.path / "missing/nested.parquet", caller_device.value()));
   REQUIRE(rmm::get_current_cuda_device() == caller_device);
   run_ok("SET gpu_execution=false");
   auto schema =
@@ -617,7 +645,8 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   sirius::output::write_parquet_part(spec,
                                      cudf::table_view({column->view()}),
                                      root.path / "decimal.parquet",
-                                     cudf::get_default_stream());
+                                     cudf::get_default_stream(),
+                                     export_resource(*con));
   run_ok("SET gpu_execution=false");
   auto rows =
     con->Query("SELECT * FROM read_parquet(" + quote(root.path / "decimal.parquet") + ")");
@@ -996,8 +1025,11 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   columns.push_back(list());
   columns.push_back(list());
   cudf::table table(std::move(columns));
-  output::write_parquet_part(
-    spec, table.view(), root.path / "nested.parquet", cudf::get_default_stream());
+  output::write_parquet_part(spec,
+                             table.view(),
+                             root.path / "nested.parquet",
+                             cudf::get_default_stream(),
+                             export_resource(*con));
   run_ok("SET gpu_execution=false");
   auto rows = con->Query(
     "SELECT t::VARCHAR, isinf(t), st.v::VARCHAR, li[1]::VARCHAR, "
@@ -1015,8 +1047,8 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                        "1970-01-01 00:02:03",
                        "false"},
                       {"NULL", "NULL", "NULL", "NULL", "NULL", "true"}});
-  output::write_empty_parquet(
-    spec, root.path / "empty.parquet", rmm::get_current_cuda_device().value());
+  write_empty_parquet_for_test(
+    *con, spec, root.path / "empty.parquet", rmm::get_current_cuda_device().value());
   auto empty =
     con->Query("SELECT count(*) FROM read_parquet(" + quote(root.path / "empty.parquet") + ")");
   REQUIRE_FALSE(empty->HasError());
@@ -1044,7 +1076,8 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     REQUIRE_THROWS_AS(sirius::output::write_parquet_part(spec,
                                                          cudf::table_view({column->view()}),
                                                          root.path / "overflow.parquet",
-                                                         cudf::get_default_stream()),
+                                                         cudf::get_default_stream(),
+                                                         export_resource(*con)),
                       sirius::invalid_input_exception);
     REQUIRE_FALSE(std::filesystem::exists(root.path / "overflow.parquet"));
   }
@@ -1215,8 +1248,11 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   columns.push_back(list());
   columns.push_back(list());
   cudf::table table(std::move(columns));
-  output::write_parquet_part(
-    spec, table.view(), root.path / "nested.parquet", cudf::get_default_stream());
+  output::write_parquet_part(spec,
+                             table.view(),
+                             root.path / "nested.parquet",
+                             cudf::get_default_stream(),
+                             export_resource(*con));
   run_ok("SET gpu_execution=false");
   auto rows = con->Query("SELECT d, st.v, li[1], ar[1] FROM read_parquet(" +
                          quote(root.path / "nested.parquet") + ")");
@@ -1355,7 +1391,7 @@ TEST_CASE("Empty nested COPY avoids an excluded ambient GPU and restores the cal
   list.children = {element};
   sirius::output::parquet_export_spec spec;
   spec.fields = {list};
-  REQUIRE_THROWS(sirius::output::write_empty_parquet(spec, root.path / "missing/part.parquet", 1));
+  REQUIRE_THROWS(write_empty_parquet_for_test(con, spec, root.path / "missing/part.parquet", 1));
   REQUIRE(excluded_allocations.load() == 0);
   REQUIRE(rmm::get_current_cuda_device() == rmm::cuda_device_id{0});
 }

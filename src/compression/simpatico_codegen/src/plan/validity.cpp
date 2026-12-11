@@ -71,18 +71,22 @@ void attach_validity(cudf::column& col,
     case validity_kind::all_valid: return;
 
     case validity_kind::all_null:
-      col.set_null_mask(cudf::create_null_mask(col.size(), cudf::mask_state::ALL_NULL, stream, mr),
-                        col.size());
+      col.set_null_mask(
+        cudf::create_null_mask(
+          col.size(), cudf::mask_state::ALL_NULL, stream, cudf::memory_resources{mr, mr}),
+        col.size());
       return;
 
     case validity_kind::mask:
       // Copied, not moved: decompress_column takes the tree by const reference
       // and the same tree may be decoded repeatedly (e.g. a pinned chunk served
       // to several queries).
-      col.set_null_mask(
-        cudf::copy_bitmask(
-          static_cast<cudf::bitmask_type const*>(v.mask.data()), 0, col.size(), stream, mr),
-        static_cast<cudf::size_type>(v.null_count));
+      col.set_null_mask(cudf::copy_bitmask(static_cast<cudf::bitmask_type const*>(v.mask.data()),
+                                           0,
+                                           col.size(),
+                                           stream,
+                                           cudf::memory_resources{mr, mr}),
+                        static_cast<cudf::size_type>(v.null_count));
       // The copy above is stream-ordered but v.mask belongs to the caller's tree, which it
       // may free as soon as decompress returns. Wait for the copy to land, as every other
       // decode route does before handing back.

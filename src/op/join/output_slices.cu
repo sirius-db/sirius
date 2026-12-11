@@ -73,12 +73,14 @@ struct widen {
 };
 
 //! Total bits of @p table's rows.
-int64_t total_bits(cudf::table_view const& table, ::cuda::stream_ref stream)
+int64_t total_bits(cudf::table_view const& table,
+                   ::cuda::stream_ref stream,
+                   rmm::device_async_resource_ref mr)
 {
   if (table.num_columns() == 0 || table.num_rows() == 0) { return 0; }
-  auto const row_bits = cudf::row_bit_count(table, stream, cudf::get_current_device_resource_ref());
+  auto const row_bits = cudf::row_bit_count(table, stream, cudf::memory_resources{mr, mr});
   auto const bits     = row_bits->view().begin<cudf::size_type>();
-  return thrust::transform_reduce(rmm::exec_policy(stream, cudf::get_current_device_resource_ref()),
+  return thrust::transform_reduce(rmm::exec_policy(stream, mr),
                                   bits,
                                   bits + row_bits->size(),
                                   widen{},
@@ -96,7 +98,8 @@ struct side_cost {
 //! Sizes @p table's rows, counting a DICTIONARY32 column by its codes and its keys once per slice.
 side_cost cost_of(cudf::table_view const& table,
                   cudf::column_view const* map,
-                  ::cuda::stream_ref stream)
+                  ::cuda::stream_ref stream,
+                  rmm::device_async_resource_ref mr)
 {
   side_cost cost;
   if (map == nullptr || table.num_columns() == 0) { return cost; }
@@ -109,16 +112,23 @@ side_cost cost_of(cudf::table_view const& table,
     }
     cudf::dictionary_column_view const dictionary(column);
     per_row.push_back(dictionary.get_indices_annotated());
-    cost.slice_bytes += (total_bits(cudf::table_view({dictionary.keys()}), stream) + 7) / 8;
+    cost.slice_bytes += (total_bits(cudf::table_view({dictionary.keys()}), stream, mr) + 7) / 8;
   }
-  auto const mr = cudf::get_current_device_resource_ref();
-  cost.row_bits = cudf::row_bit_count(cudf::table_view(per_row), stream, mr);
+  cost.row_bits =
+    cudf::row_bit_count(cudf::table_view(per_row), stream, cudf::memory_resources{mr, mr});
   // An unmatched outer-join row still takes fixed-width slots, offsets and validity on this side.
-  auto const outside = cudf::make_column_from_scalar(
-    cudf::numeric_scalar<cudf::size_type>(table.num_rows(), true, stream, mr), 1, stream, mr);
-  auto const null_row = cudf::gather(
-    cudf::table_view(per_row), outside->view(), cudf::out_of_bounds_policy::NULLIFY, stream, mr);
-  cost.null_row_bits = total_bits(null_row->view(), stream);
+  auto const outside =
+    cudf::make_column_from_scalar(cudf::numeric_scalar<cudf::size_type>(
+                                    table.num_rows(), true, stream, cudf::memory_resources{mr, mr}),
+                                  1,
+                                  stream,
+                                  cudf::memory_resources{mr, mr});
+  auto const null_row = cudf::gather(cudf::table_view(per_row),
+                                     outside->view(),
+                                     cudf::out_of_bounds_policy::NULLIFY,
+                                     stream,
+                                     cudf::memory_resources{mr, mr});
+  cost.null_row_bits  = total_bits(null_row->view(), stream, mr);
   return cost;
 }
 
@@ -170,19 +180,20 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
                                                 cudf::table_view const& right,
                                                 cudf::column_view const* right_map,
                                                 std::size_t max_bytes,
-                                                ::cuda::stream_ref stream)
+                                                ::cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr)
 {
   auto const* const any_map = left_map ? left_map : right_map;
   auto const num_rows       = any_map ? any_map->size() : cudf::size_type{0};
   if (num_rows == 0) { return {}; }
 
-  auto const left_cost  = cost_of(left, left_map, stream);
-  auto const right_cost = cost_of(right, right_map, stream);
+  auto const left_cost  = cost_of(left, left_map, stream, mr);
+  auto const right_cost = cost_of(right, right_map, stream, mr);
   auto const target     = static_cast<int64_t>(std::min<std::size_t>(
     std::max<std::size_t>(max_bytes, 1), std::numeric_limits<int64_t>::max()));
-  auto const policy     = rmm::exec_policy(stream, cudf::get_current_device_resource_ref());
+  auto const policy     = rmm::exec_policy(stream, mr);
 
-  rmm::device_uvector<int64_t> running_bytes(num_rows, stream);
+  rmm::device_uvector<int64_t> running_bytes(num_rows, stream, mr);
   thrust::transform_inclusive_scan(
     policy,
     thrust::counting_iterator<cudf::size_type>(0),
@@ -204,8 +215,8 @@ std::vector<cudf::size_type> plan_output_slices(cudf::table_view const& left,
   // 2 * total / per_slice + 2 of them, and never more than there are rows.
   auto const capacity =
     static_cast<cudf::size_type>(std::min<int64_t>(num_rows, 2 * (total / per_slice) + 2));
-  rmm::device_uvector<cudf::size_type> ends(capacity, stream);
-  rmm::device_scalar<cudf::size_type> num_ends(stream);
+  rmm::device_uvector<cudf::size_type> ends(capacity, stream, mr);
+  rmm::device_scalar<cudf::size_type> num_ends(stream, mr);
   greedy_slice_ends<<<1, 1, 0, stream.get()>>>(
     running_bytes.data(), num_rows, per_slice, capacity, ends.data(), num_ends.data());
   CUDF_CUDA_TRY(cudaGetLastError());

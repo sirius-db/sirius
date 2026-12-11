@@ -84,7 +84,8 @@ void restore_bundle(std::vector<std::size_t> const& output_positions,
   // which is the far, already-reduced end — the cheap place to pay it.
   std::unique_ptr<cudf::column> widened;
   if (rowids.type().id() == kNarrowRowidType) {
-    widened = cudf::cast(rowids, cudf::data_type{kRowidType}, stream, mr);
+    widened =
+      cudf::cast(rowids, cudf::data_type{kRowidType}, stream, cudf::memory_resources{mr, mr});
   }
   auto const ids = widened ? widened->view() : rowids;
 
@@ -191,7 +192,8 @@ std::unique_ptr<cudf::table> materialize_at_port(port_materialize_directive cons
       columns.push_back(std::move(found->second));
       continue;
     }
-    columns.push_back(std::make_unique<cudf::column>(batch.column(position), stream, mr));
+    columns.push_back(std::make_unique<cudf::column>(
+      batch.column(position), stream, cudf::memory_resources{mr, mr}));
   }
   return std::make_unique<cudf::table>(std::move(columns));
 }

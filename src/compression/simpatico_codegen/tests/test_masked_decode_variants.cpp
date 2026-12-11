@@ -1530,7 +1530,7 @@ bool selection_validation_checks()
     split_node.output_names.begin());
   REQUIRE_MSG(chars_index < split_node.output_paths.size(), "str_split chars fixture missing");
   auto& chars         = split_node.channels.at(split_node.output_paths[chars_index]);
-  auto const channels = chars->named_channels(stream);
+  auto const channels = chars->named_channels(stream, mr);
   REQUIRE_MSG(channels.size() == 1 && channels.front().view.type().id() == cudf::type_id::UINT8,
               "str_split chars fixture is not raw UINT8");
   chars = simpatico::bitcomp_compressor{}.compress(channels.front().view, stream, mr);

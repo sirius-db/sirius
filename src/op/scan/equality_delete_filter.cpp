@@ -79,11 +79,12 @@ std::unique_ptr<cudf::table> equality_delete_filter::apply(std::unique_ptr<cudf:
 
     // These allocations are part of this batch's footprint, so they come from the scan's
     // resource -- the default one is invisible to the accounting that drives downgrade decisions.
-    auto build_indices = group.hash_join->left_join(tbl->select(data_key_indices), stream, mr);
+    auto build_indices = group.hash_join->left_join(
+      tbl->select(data_key_indices), stream, cudf::memory_resources{mr, mr});
     if (!keep) {
       keep = make_anti_join_mask(*build_indices, n_rows, stream, mr);
     } else {
-      clear_matched_rows(*build_indices, keep->mutable_view(), stream);
+      clear_matched_rows(*build_indices, keep->mutable_view(), stream, mr);
     }
   }
 

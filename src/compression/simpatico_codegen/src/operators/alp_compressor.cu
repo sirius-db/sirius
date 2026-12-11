@@ -526,14 +526,26 @@ std::unique_ptr<alp_compressed_representation> alp_compress_impl(cudf::column_vi
 
   auto const n = col.size();
   if (n == 0) {
-    auto empty_int = cudf::make_fixed_width_column(
-      cudf::data_type(traits::int_type_id), 0, cudf::mask_state::UNALLOCATED, stream, mr);
-    auto empty_exc = cudf::make_fixed_width_column(
-      cudf::data_type(traits::value_type_id), 0, cudf::mask_state::UNALLOCATED, stream, mr);
-    auto empty_pos = cudf::make_fixed_width_column(
-      cudf::data_type(cudf::type_id::INT32), 0, cudf::mask_state::UNALLOCATED, stream, mr);
-    auto empty_md = cudf::make_fixed_width_column(
-      cudf::data_type(cudf::type_id::UINT16), 0, cudf::mask_state::UNALLOCATED, stream, mr);
+    auto empty_int = cudf::make_fixed_width_column(cudf::data_type(traits::int_type_id),
+                                                   0,
+                                                   cudf::mask_state::UNALLOCATED,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
+    auto empty_exc = cudf::make_fixed_width_column(cudf::data_type(traits::value_type_id),
+                                                   0,
+                                                   cudf::mask_state::UNALLOCATED,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
+    auto empty_pos = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::INT32),
+                                                   0,
+                                                   cudf::mask_state::UNALLOCATED,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
+    auto empty_md  = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT16),
+                                                  0,
+                                                  cudf::mask_state::UNALLOCATED,
+                                                  stream,
+                                                  cudf::memory_resources{mr, mr});
     return std::make_unique<alp_compressed_representation>(col.type(),
                                                            0,
                                                            0,
@@ -548,10 +560,16 @@ std::unique_ptr<alp_compressed_representation> alp_compress_impl(cudf::column_vi
   cudf::size_type num_vectors =
     static_cast<cudf::size_type>((static_cast<int64_t>(n) + kAlpVectorSize - 1) / kAlpVectorSize);
 
-  auto integers_col = cudf::make_fixed_width_column(
-    cudf::data_type(traits::int_type_id), n, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto metadata_col = cudf::make_fixed_width_column(
-    cudf::data_type(cudf::type_id::UINT16), num_vectors, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto integers_col = cudf::make_fixed_width_column(cudf::data_type(traits::int_type_id),
+                                                    n,
+                                                    cudf::mask_state::UNALLOCATED,
+                                                    stream,
+                                                    cudf::memory_resources{mr, mr});
+  auto metadata_col = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT16),
+                                                    num_vectors,
+                                                    cudf::mask_state::UNALLOCATED,
+                                                    stream,
+                                                    cudf::memory_resources{mr, mr});
 
   // Per-element exception flag buffer. Lives only inside compress().
   rmm::device_uvector<uint8_t> d_flags(n, stream, mr);
@@ -589,13 +607,16 @@ std::unique_ptr<cudf::column> alp_decompress_impl(alp_compressed_representation 
 
   if (repr.num_rows == 0) {
     return cudf::make_fixed_width_column(
-      repr.original_type, 0, cudf::mask_state::UNALLOCATED, stream, mr);
+      repr.original_type, 0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   }
 
   ensure_constants_initialized(stream);
 
-  auto out = cudf::make_fixed_width_column(
-    repr.original_type, repr.num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto out = cudf::make_fixed_width_column(repr.original_type,
+                                           repr.num_rows,
+                                           cudf::mask_state::UNALLOCATED,
+                                           stream,
+                                           cudf::memory_resources{mr, mr});
 
   const int block = 256;
   int grid        = (repr.num_rows + block - 1) / block;

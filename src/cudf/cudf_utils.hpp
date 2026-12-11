@@ -62,7 +62,7 @@ inline std::unique_ptr<cudf::table> apply_retention_mask(cudf::table_view const&
                                                          ::cuda::stream_ref stream,
                                                          rmm::device_async_resource_ref mr)
 {
-  return cudf::apply_retention_mask(input, retention_mask, stream, mr);
+  return cudf::apply_retention_mask(input, retention_mask, stream, cudf::memory_resources{mr, mr});
 }
 
 /**
@@ -82,7 +82,7 @@ inline std::unique_ptr<cudf::column> cast_if_needed(std::unique_ptr<cudf::column
                                                     rmm::device_async_resource_ref mr)
 {
   if (col->type() == type) { return col; }
-  return cudf::cast(col->view(), type, stream, mr);
+  return cudf::cast(col->view(), type, stream, cudf::memory_resources{mr, mr});
 }
 
 /**
@@ -105,13 +105,18 @@ inline std::unique_ptr<cudf::column> make_null_column(cudf::column_view const& l
 {
   if (cudf::is_fixed_width(like.type())) {
     return cudf::make_fixed_width_column(
-      like.type(), num_rows, cudf::mask_state::ALL_NULL, stream, mr);
+      like.type(), num_rows, cudf::mask_state::ALL_NULL, stream, cudf::memory_resources{mr, mr});
   }
   // Every index of the gather map is out of bounds, so NULLIFY makes every row NULL.
-  auto const out_of_bounds = cudf::numeric_scalar<cudf::size_type>(like.size(), true, stream, mr);
-  auto gather_map          = cudf::make_column_from_scalar(out_of_bounds, num_rows, stream, mr);
-  auto gathered            = cudf::gather(
-    cudf::table_view({like}), gather_map->view(), cudf::out_of_bounds_policy::NULLIFY, stream, mr);
+  auto const out_of_bounds = cudf::numeric_scalar<cudf::size_type>(
+    like.size(), true, stream, cudf::memory_resources{mr, mr});
+  auto gather_map =
+    cudf::make_column_from_scalar(out_of_bounds, num_rows, stream, cudf::memory_resources{mr, mr});
+  auto gathered = cudf::gather(cudf::table_view({like}),
+                               gather_map->view(),
+                               cudf::out_of_bounds_policy::NULLIFY,
+                               stream,
+                               cudf::memory_resources{mr, mr});
   return std::move(gathered->release()[0]);
 }
 
@@ -132,8 +137,8 @@ std::unique_ptr<cudf::column> make_constant_column(T value,
                                                    ::cuda::stream_ref stream,
                                                    rmm::device_async_resource_ref mr)
 {
-  auto const scalar = cudf::numeric_scalar<T>(value, true, stream, mr);
-  return cudf::make_column_from_scalar(scalar, num_rows, stream, mr);
+  auto const scalar = cudf::numeric_scalar<T>(value, true, stream, cudf::memory_resources{mr, mr});
+  return cudf::make_column_from_scalar(scalar, num_rows, stream, cudf::memory_resources{mr, mr});
 }
 
 /**
