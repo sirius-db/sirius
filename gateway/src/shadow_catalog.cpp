@@ -1,6 +1,8 @@
 #include "shadow_catalog.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/statement_iterator.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
@@ -15,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 
 namespace sirius_gateway {
 
@@ -73,15 +76,6 @@ log_position shadow_catalog::sync(gateway_state::log_view const& log)
 
 void shadow_catalog::apply(std::string const& sql)
 {
-  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
-  try {
-    parser.ParseQuery(sql);
-  } catch (std::exception& e) {
-    // Every entry parsed when it was routed, so another error is not the statement's: the copy
-    // starts over, and binds nothing until it has.
-    if (duckdb::ErrorData(e).Type() != duckdb::ExceptionType::PARSER) { started_ = false; }
-    return;
-  }
   auto const drop = [&](duckdb::CatalogType type, duckdb::QualifiedName name) {
     auto statement                = duckdb::make_uniq<duckdb::DropStatement>();
     statement->info->type         = type;
@@ -89,9 +83,23 @@ void shadow_catalog::apply(std::string const& sql)
     statement->info->SetQualifiedName(std::move(name));
     session_->Query(std::move(statement));
   };
-  for (auto& parsed : parser.statements) {
+  // Parsed with the copy's session, one statement after the other, as the workers' sessions do:
+  // a setting such as integer_division acts when a statement is parsed, also on the next
+  // statement of the same text.
+  std::optional<duckdb::StatementIterator> statements;
+  for (;;) {
+    duckdb::unique_ptr<duckdb::SQLStatement> statement;
+    try {
+      if (!statements) { statements.emplace(session_->context->IterateStatements(sql, false)); }
+      if (!statements->Peek()) { break; }
+      statement = statements->GetStatement();
+    } catch (std::exception& e) {
+      // Every entry parsed when it was routed, so another error is not the statement's: the
+      // copy starts over, and binds nothing until it has.
+      if (duckdb::ErrorData(e).Type() != duckdb::ExceptionType::PARSER) { started_ = false; }
+      return;
+    }
     // An EXPLAIN ANALYZE runs its inner statement on the workers. Any other EXPLAIN runs nothing.
-    auto statement = std::move(parsed);
     while (statement->type == duckdb::StatementType::EXPLAIN_STATEMENT) {
       auto& explain = statement->Cast<duckdb::ExplainStatement>();
       if (explain.explain_type != duckdb::ExplainType::EXPLAIN_ANALYZE) { break; }
@@ -170,10 +178,17 @@ void shadow_catalog::apply(std::string const& sql)
       default: continue;
     }
     // A definition or a value that names a table of the log is the workers' to make: here the
-    // name could mean a view.
+    // name could mean a view. A SET is searched in its value only: the name it sets is a variable
+    // or a setting, not a table.
     bool failed = false;
     try {
-      failed = names_a_table(statement->ToString()).has_value();
+      std::string text;
+      if (statement->type != duckdb::StatementType::SET_STATEMENT) {
+        text = statement->ToString();
+      } else if (statement->Cast<duckdb::SetStatement>().set_type == duckdb::SetType::SET) {
+        text = statement->Cast<duckdb::SetVariableStatement>().value->ToString();
+      }
+      failed = names_a_table(text).has_value();
     } catch (std::exception&) {  // a statement that cannot be written back
     }
     failed = failed || session_->Query(std::move(statement))->HasError();

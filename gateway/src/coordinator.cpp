@@ -444,6 +444,14 @@ class coordinator::accepted final : public statement, private chunk_sink {
 
 bind_result coordinator::bind(std::string const& sql, log_position& stood)
 {
+  // Before the first start the copy has neither the workers' init statement nor a saved DDL log,
+  // so it is not their catalog yet: the statement is theirs to bind.
+  if (gateway_.never_started()) {
+    bind_result out;
+    out.error = duckdb::ErrorData(duckdb::ExceptionType::IO,
+                                  "the gateway binds nothing before it has started its workers");
+    return out;
+  }
   std::lock_guard lock{shadow_mutex_};
   stood = shadow_.sync(gateway_.ddl_log_from(shadow_.at()));
   return shadow_.bind(sql);

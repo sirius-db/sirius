@@ -2138,4 +2138,11 @@ log_position gateway_state::ddl_log_end()
   return {log_generation_, ddl_log_.size()};
 }
 
+bool gateway_state::never_started()
+{
+  std::lock_guard lock{state_mutex_};
+  // read_settings always sets log_dir.
+  return options_.log_dir.empty();
+}
+
 }  // namespace sirius_gateway

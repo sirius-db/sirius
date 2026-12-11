@@ -162,15 +162,19 @@ the workers' hosts. Of the `SET` statements it applies only `SET VARIABLE` and t
 bind reads: `schema` (which `USE` sets), `search_path`, `default_collation`, `default_order`,
 `default_null_order`, `null_order`, `integer_division`, `lambda_syntax`, `max_expression_depth`,
 `old_implicit_casting`, `order_by_non_integer_literal` and `pivot_limit`. A `SET` that fails on
-the copy resets that name there. A plain `EXPLAIN` is not applied. A log entry that fails to
-parse with an error that is not the statement's (no memory) makes the copy start over. So:
+the copy resets that name there. It parses each entry with its own session's settings, one
+statement after the other, as the workers do, so a setting that acts at parse time
+(`integer_division`) gives a view or a macro the workers' meaning. A plain `EXPLAIN` is not
+applied. A log entry that fails to parse with an error that is not the statement's (no memory)
+makes the copy start over. So:
 
 - A statement over views that read neither a table nor a file, or over no table at all, is bound
   and planned.
 - A statement with an error of its own, in its syntax or against what it names (a column, a type),
   is **refused**: it gets no query number and reaches no worker. If a statement that may change
-  state is ahead of it in the queue, the refusal waits for the turn, and the statement is bound
-  again: the one ahead may define what it lacks.
+  state arrived before it and has not ended, the refusal is held, and the statement is bound
+  again when it gets its turn: that statement may define what it lacks. Turns go in the order
+  statements ask for them, so the one before may or may not have run by then.
 - A statement that names a table, a file, a view over either, or anything else the copy does not
   have, is **not bound**. It runs as it does without a coordinator, and its errors are the
   workers'. The copy remembers the names of the tables that the DDL log creates or renames to,
@@ -178,6 +182,9 @@ parse with an error that is not the statement's (no memory) makes the copy start
   stand in front of a view of its name (a temporary table, or one in a schema earlier in the
   search path). For the same reason the copy drops its view of such a name, and does not make a
   view, a macro or a variable whose statement holds one.
+- Before the gateway first starts its workers it binds nothing: it learns their init statement
+  (`sirius_gateway_worker_init`) and a saved DDL log only then. The first statement after a
+  launch with registered workers runs as without a coordinator, and starts them.
 - If the DDL log changed while a bound statement waited, it is bound again when it gets the turn.
   A read that is passed on (below) then fails with "the catalog changed while the statement
   waited", unless the new bind gives the column names and types that the client was told.

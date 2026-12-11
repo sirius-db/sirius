@@ -180,6 +180,50 @@ SELECT phase, failure FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT no_su
 ----
 failed	statement_error
 
+# A setting that acts when a statement is parsed acts in the copy as on the workers: with
+# integer_division, x / 2 in a macro or a view is an integer division on both.
+statement ok
+FROM sirius_gateway_run('SET integer_division = true');
+
+statement ok
+FROM sirius_gateway_run('CREATE MACRO half(x) AS x / 2');
+
+query I
+FROM sirius_gateway_run('SELECT * FROM range(half(4))');
+----
+0
+1
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW halves AS SELECT 7 / 2 AS d');
+
+query I
+FROM sirius_gateway_run('SELECT d FROM halves');
+----
+3
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT d FROM halves';
+----
+done	NULL
+
+statement ok
+FROM sirius_gateway_run('SET integer_division = false');
+
+# A SET is searched for table names in its value only: a variable may have a table's name.
+statement ok
+FROM sirius_gateway_run('CREATE TABLE tv AS SELECT 1 AS i');
+
+statement ok
+FROM sirius_gateway_run('SET VARIABLE tv = 5.5');
+
+query R
+FROM sirius_gateway_run('SELECT getvariable(''tv'') + 1 AS y FROM range(3)');
+----
+6.5
+6.5
+6.5
+
 # Of the settings, the copy takes the schema that names are looked up in.
 statement ok
 FROM sirius_gateway_run('CREATE SCHEMA s');

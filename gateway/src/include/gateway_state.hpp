@@ -366,6 +366,9 @@ class gateway_state {
   /// @param seen Where the reader stands.
   log_view ddl_log_from(log_position seen);
   log_position ddl_log_end();
+  /// True until a start took the settings: the workers' init statement and a saved DDL log are
+  /// not known before.
+  bool never_started();
 
  private:
   struct worker_plan {
