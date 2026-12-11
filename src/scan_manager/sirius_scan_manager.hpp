@@ -44,6 +44,7 @@
 #include "scan_manager/uring_gauges_sampler.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/io/parquet_schema.hpp>
 #include <cudf/table/table.hpp>
 
 #include <compression/compressed_representation.hpp>
@@ -917,6 +918,9 @@ class sirius_scan_manager {
   /// @p planned, when set, is the S3 configuration to open with instead of the path's current one.
   parquet_bind_result describe_parquet(std::string const& uri,
                                        s3_config_snapshot const* planned = nullptr);
+
+  /// @p uri's parsed footer, from the same cache as describe_parquet's.
+  std::shared_ptr<cudf::io::parquet::FileMetaData const> parquet_footer(std::string const& uri);
 
   /// \brief Pin @p file_paths' column-chunk bytes into the prefetching cache.
   ///

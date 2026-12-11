@@ -75,9 +75,10 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
     preparation_coordinator::source source;
     source.coalescer = std::move(provider_source.coalescer);
     if (!source.coalescer && provider_sources.size() == 1) source.coalescer = slot->coalescer;
-    source.execution = provider_source.execution;
-    source.try_claim = std::move(provider_source.try_claim);
-    source.construct = [slot](std::unique_ptr<op::scan::scan_info> batch) {
+    source.execution      = provider_source.execution;
+    source.in_claim_order = provider_source.in_claim_order;
+    source.try_claim      = std::move(provider_source.try_claim);
+    source.construct      = [slot](std::unique_ptr<op::scan::scan_info> batch) {
       auto device = slot->balancer->get_next_gpu(slot->pipeline_id);
       auto input  = std::make_unique<op::scan::scan_operator_input>(
         std::move(batch),
@@ -259,6 +260,7 @@ void load_balancing_scan_batch_coalescer::drain_cached_provider(
         split->row_filter_pending           = row_filter_pending;
         split->origin                       = std::move(next.origin);
         split->decode_attached              = std::move(next.decode_attached);
+        split->ordering                     = std::move(next.ordering);
         if (!publish(std::move(split))) break;
         continue;
       }

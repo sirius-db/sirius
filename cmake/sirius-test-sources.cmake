@@ -65,6 +65,7 @@ set(TEST_SOURCES
     test/cpp/downgrade/test_downgrade_acquisition_failure.cpp
     test/cpp/data/test_chunked_spill_copy.cpp
     test/cpp/data/test_convertible_data_batch.cpp
+    test/cpp/data/test_batch_properties.cpp
     test/cpp/data/test_spill_converter_ordering.cpp
     test/cpp/data/test_spill_io_stats.cpp
     test/cpp/data/test_data_repository_manager_registry.cpp

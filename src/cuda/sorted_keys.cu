@@ -15,6 +15,7 @@
  */
 
 #include "op/aggregate/aggregate_op_util.hpp"
+#include "telemetry/nvtx.hpp"
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/sorting.hpp>
@@ -68,6 +69,7 @@ struct typed_ascending_fn {
 
 bool keys_ascending(cudf::column_view const& keys, ::cuda::stream_ref stream)
 {
+  nvtx_scoped_range nvtx_range{"sirius::keys_ascending"};
   if (keys.size() < 2) { return true; }
   // cuDF's comparator handles nulls, floating-point (NaN ordering) and the non-fixed-width types;
   // its generic row comparison reads a plain integer column at a fraction of memory bandwidth.

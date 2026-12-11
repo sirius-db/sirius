@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "data/batch_properties.hpp"
 #include "op/aggregate/carried_columns.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -126,7 +127,8 @@ class gpu_aggregate_impl {
     const std::vector<bool>& aggregate_is_wide_integer_sum                   = {},
     bool split_wide_integer_sums                                             = false,
     cudf::size_type* num_groups                                              = nullptr,
-    bool enable_low_cardinality_groupby                                      = true);
+    bool enable_low_cardinality_groupby                                      = true,
+    data::batch_properties_policy ordering_policy                            = {});
 
   /**
    * @brief Perform local grouped aggregate over several grouping sets on the input data batch.

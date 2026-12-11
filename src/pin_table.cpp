@@ -27,6 +27,7 @@
 #include "late_mat/pin_uniqueness.hpp"
 #include "log/logging.hpp"
 #include "memory/runtime_stream_pool.hpp"
+#include "op/aggregate/aggregate_op_util.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "scan_manager/host_pin_placement.hpp"
@@ -471,6 +472,19 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
         }
       }
     }
+    // Narrowing keeps values, so order checked here holds for the stored carrier too.
+    std::vector<bool> ascending_columns(static_cast<std::size_t>(tbl->num_columns()), false);
+    if (options.check_sorted_columns) {
+      nvtx_scoped_range sorted_range{"sirius::pin::sorted_columns"};
+      for (cudf::size_type i = 0; i < tbl->num_columns(); ++i) {
+        auto const col = tbl->view().column(i);
+        if (col.size() == 0 || col.has_nulls() || !cudf::is_fixed_width(col.type()) ||
+            cudf::is_floating_point(col.type())) {
+          continue;
+        }
+        ascending_columns[static_cast<std::size_t>(i)] = op::keys_ascending(col, stream);
+      }
+    }
     // Record declared-native identity before narrowing; decoder type is only the fallback when no
     // declared mapping is available.
     std::vector<cudf::data_type> native_types;
@@ -493,9 +507,10 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     std::vector<pinned_column_storage_meta> column_storage;
     column_storage.reserve(static_cast<std::size_t>(tbl->num_columns()));
     for (cudf::size_type i = 0; i < tbl->num_columns(); ++i) {
-      column_storage.push_back({tbl->get_column(i).type(),
-                                narrowed_columns[static_cast<std::size_t>(i)],
-                                native_types[static_cast<std::size_t>(i)]});
+      column_storage.push_back({.carrier   = tbl->get_column(i).type(),
+                                .narrowed  = narrowed_columns[static_cast<std::size_t>(i)],
+                                .native    = native_types[static_cast<std::size_t>(i)],
+                                .ascending = ascending_columns[static_cast<std::size_t>(i)]});
     }
     on_batch(std::move(tbl), target, stream, std::move(column_storage), std::move(chunk_stats));
   };
