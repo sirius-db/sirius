@@ -20,14 +20,18 @@
 #include "unite_test_utils.hpp"
 
 #include <rmm/cuda_device.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <catch.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -192,11 +196,11 @@ TEST_CASE("the workspace of four GPUs in two pairs and of four separate GPUs, sp
     // Both pairs reduce-scatter 1 source and GPU-OR 1 remote island: 1 shared scratch slot per GPU.
     {pairs, 0b1111, 0, 2, 2, {scratch(1), scratch(1), scratch(1), scratch(1)}},
     {pairs, 0b1111, 3, 2, 2, {scratch(1), scratch(1), scratch(1), scratch(1)}},
-    // Only GPU 1 contributes: GPU 0 merges GPU 1's even chunks; pair 1 uploads directly (`R = 0`).
-    {pairs, 0b0010, 0, 1, 1, {scratch(1), 0, 0, 0}},
-    // Only GPU 3 contributes: pair 1 orders `{3, 2}`, so GPU 2 merges GPU 3's odd chunks.
-    {pairs, 0b1000, 0, 1, 1, {0, 0, scratch(1), 0}},
-    // One contributor per pair: Stage 2 GPU-OR (`R = 1`) needs 1 slot on every chunk owner.
+    // Only GPU 1 contributes: pair 0 copies directly without scratch; pair 1 uploads directly.
+    {pairs, 0b0010, 0, 1, 1, {0, 0, 0, 0}},
+    // Only GPU 3 contributes: pair 1 copies directly without scratch; pair 0 uploads directly.
+    {pairs, 0b1000, 0, 1, 1, {0, 0, 0, 0}},
+    // One contributor per pair: Stage 1 copies directly; Stage 2 GPU-OR (`R = 1`) needs 1 slot.
     {pairs, 0b0110, 0, 2, 2, {scratch(1), scratch(1), scratch(1), scratch(1)}},
     // Separate GPUs: each GPU ORs the 3 remote contributing islands (`R = 3`, 4 host input slots).
     {separate, 0b1111, 1, 4, 4, {scratch(3), scratch(3), scratch(3), scratch(3)}},
@@ -212,13 +216,14 @@ TEST_CASE("the workspace of four GPUs in two pairs and of four separate GPUs, sp
       continue;
     }
     data.reset(expected.mask);
-    auto const report = data.unite(expected.islands, expected.mask, expected.root);
+    auto const report          = data.unite(expected.islands, expected.mask, expected.root);
+    auto const expected_window = static_cast<std::uint8_t>(expected.islands == pairs ? 4 : 2);
     REQUIRE(report);
     CHECK_FALSE(report->degraded);
     CHECK(report->islands == (expected.islands == pairs ? 2 : 4));
     CHECK(report->host_inputs == expected.host_inputs);
-    CHECK(report->window_chunks == 2);
-    CHECK(report->host_window_bytes == 2 * expected.window_slots * slot);
+    CHECK(report->window_chunks == expected_window);
+    CHECK(report->host_window_bytes == expected_window * expected.window_slots * slot);
     CHECK(report->device_scratch_bytes == expected.device_scratch_bytes);
     CHECK(data.difference(data.expected(expected.mask)) == "");
   }
@@ -277,6 +282,7 @@ TEST_CASE("the workspace after device scratch is refused, spelled out",
   std::optional<union_report> report;
   std::uint8_t expected_islands   = 3;
   std::uint8_t expected_inputs    = 3;
+  std::uint8_t expected_window    = 4;
   std::size_t expected_host_slots = 4;
   std::vector<std::size_t> scratch_bytes;
 
@@ -301,6 +307,7 @@ TEST_CASE("the workspace after device scratch is refused, spelled out",
     report              = data.unite(separate, 0b1111, 0, refusing_task->allocator());
     expected_islands    = 4;
     expected_inputs     = 4;
+    expected_window     = 2;
     expected_host_slots = 5;
     scratch_bytes       = {0, 0, 0, 0};
   }
@@ -311,6 +318,7 @@ TEST_CASE("the workspace after device scratch is refused, spelled out",
     report              = data.unite(std::vector<std::uint8_t>{0, 1, 2, 2}, 0b1111, 0);
     expected_islands    = 4;
     expected_inputs     = 4;
+    expected_window     = 2;
     expected_host_slots = 5;
     scratch_bytes       = {0, 0, 0, 0};
   }
@@ -318,8 +326,8 @@ TEST_CASE("the workspace after device scratch is refused, spelled out",
   CHECK(report->degraded);
   CHECK(report->islands == expected_islands);
   CHECK(report->host_inputs == expected_inputs);
-  CHECK(report->window_chunks == 2);
-  CHECK(report->host_window_bytes == 2 * expected_host_slots * slot);
+  CHECK(report->window_chunks == expected_window);
+  CHECK(report->host_window_bytes == expected_window * expected_host_slots * slot);
   CHECK(report->device_scratch_bytes == scratch_bytes);
   CHECK(data.streams_idle());
   CHECK(host->get_total_allocated_bytes() == host_before);
@@ -526,4 +534,122 @@ TEST_CASE("unite rejects inconsistent requests before submitting anything",
   CHECK_THROWS_AS(
     sirius::op::detail::unite({unaligned_members, one_id, nonzero_shape, 0, stream, mr, nullptr}),
     accumulation_invariant_error);
+}
+
+TEST_CASE("unite sizes scratch and host slots from the largest actual chunk, not chunk_bytes",
+          "[dynamic_filter][unite][multi_gpu]")
+{
+  if (lacks_gpus(2)) { return; }
+  acc::fixture fixture({.devices = 2});
+  auto* const host = fixture.spaces[0]
+                       .get_host_staging_space()
+                       .get_memory_resource_of<cucascade::memory::Tier::HOST>();
+  auto const block = host->get_block_size();
+  // Request a 16-byte array with a chunk limit four times larger than a pinned block: the actual
+  // piece is 16 bytes, so one block per host slot (not four) and 16-byte scratch suffice.
+  constexpr std::size_t piece = 16;
+  ut::gpu_arrays data{fixture, {{piece, 4 * block}}, 13};
+  std::vector<std::uint8_t> const separate{0, 1};
+  constexpr unsigned both = 0b11;
+  auto const want         = data.expected(both);
+  auto const baseline     = fixture.allocated_bytes();
+  data.reset(both);
+  {
+    auto const reserved = host->reserve_upto(host->get_available_memory());
+    REQUIRE(reserved);
+    // Leave room for only two pinned blocks total (one per contributing island for the single
+    // chunk in flight): budgeting from `chunk_bytes` (4 * block) would refuse the call.
+    auto const taken = host->allocate_multiple_blocks(host->get_available_memory() - 2 * block);
+    auto const host_before = host->get_total_allocated_bytes();
+    auto const report      = data.unite(separate, both, 0);
+    CHECK(host->get_total_allocated_bytes() == host_before);
+    REQUIRE(report);
+    CHECK_FALSE(report->degraded);
+    CHECK(report->window_chunks == 1);
+    CHECK(report->host_window_bytes == 2 * block);
+    auto const expected_scratch = tracked_replica_allocation_bytes(piece);
+    CHECK(report->device_scratch_bytes ==
+          std::vector<std::size_t>{expected_scratch, expected_scratch});
+    CHECK(data.streams_idle());
+    CHECK(data.difference(want) == "");
+  }
+  CHECK(fixture.allocated_bytes() == baseline);
+}
+
+TEST_CASE("no-op unite skips chunk materialization while still joining member streams",
+          "[dynamic_filter][unite][multi_gpu]")
+{
+  if (lacks_gpus(2)) { return; }
+  acc::fixture fixture({.devices = 2});
+  // 1 TiB with 16-byte chunks would materialize 68 billion descriptors if enumerated eagerly.
+  std::array<union_shape, 1> const huge_tiny_chunks{union_shape{std::size_t{1} << 40, 16}};
+  std::array<rmm::device_buffer, 2> bufs{
+    rmm::device_buffer{16, fixture.publication_stream(0), fixture.gpu(0).get_default_allocator()},
+    [&] {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+      return rmm::device_buffer{
+        16, fixture.publication_stream(1), fixture.gpu(1).get_default_allocator()};
+    }()};
+  std::array<std::byte*, 1> ptr0{static_cast<std::byte*>(bufs[0].data())};
+  std::array<std::byte*, 1> ptr1{static_cast<std::byte*>(bufs[1].data())};
+
+  // Case 1: two members, neither contributes, with pending work on the non-root stream.
+  std::atomic<bool> non_root_joined{false};
+  struct stream_sync_guard {
+    int device;
+    cudaStream_t stream;
+    ~stream_sync_guard() noexcept
+    {
+      int previous = 0;
+      if (cudaGetDevice(&previous) == cudaSuccess) {
+        if (previous != device) { (void)cudaSetDevice(device); }
+        (void)cudaStreamSynchronize(stream);
+        if (previous != device) { (void)cudaSetDevice(previous); }
+      }
+    }
+  };
+  {
+    stream_sync_guard const drain_non_root{1, fixture.publication_stream(1).get()};
+    {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+      REQUIRE(cudaLaunchHostFunc(
+                fixture.publication_stream(1).get(),
+                [](void* flag) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                  static_cast<std::atomic<bool>*>(flag)->store(true, std::memory_order_release);
+                },
+                &non_root_joined) == cudaSuccess);
+    }
+    std::array<union_member, 2> const two_members{
+      union_member{&fixture.gpu(0), fixture.publication_stream(0), ptr0, false},
+      union_member{&fixture.gpu(1), fixture.publication_stream(1), ptr1, false}};
+    std::array<std::uint8_t, 2> const two_ids{0, 1};
+    auto const two_report = sirius::op::detail::unite({two_members,
+                                                       two_ids,
+                                                       huge_tiny_chunks,
+                                                       0,
+                                                       fixture.publication_stream(0),
+                                                       fixture.gpu(0).get_default_allocator(),
+                                                       nullptr});
+    REQUIRE(two_report);
+    CHECK(non_root_joined.load(std::memory_order_acquire));
+    CHECK(two_report->host_window_bytes == 0);
+    CHECK(two_report->device_scratch_bytes == std::vector<std::size_t>{0, 0});
+  }
+
+  // Case 2: single contributing member.
+  std::array<union_member, 1> const one_member{
+    union_member{&fixture.gpu(0), fixture.publication_stream(0), ptr0, true}};
+  std::array<std::uint8_t, 1> const one_id{0};
+  auto const one_report = sirius::op::detail::unite({one_member,
+                                                     one_id,
+                                                     huge_tiny_chunks,
+                                                     0,
+                                                     fixture.publication_stream(0),
+                                                     fixture.gpu(0).get_default_allocator(),
+                                                     nullptr});
+  REQUIRE(one_report);
+  CHECK(one_report->islands == 1);
+  CHECK(one_report->host_window_bytes == 0);
+  CHECK(one_report->device_scratch_bytes == std::vector<std::size_t>{0});
 }

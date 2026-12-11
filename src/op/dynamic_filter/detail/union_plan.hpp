@@ -39,6 +39,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -71,7 +72,7 @@ struct union_plan {
     }
 
     /// Number of chunks owned by `members[position]` out of @p total_chunks; 0 if @p position is
-    /// not a member position or exceeds @p total_chunks.
+    /// not a member position or is at least @p total_chunks.
     [[nodiscard]] std::size_t owned_chunks(std::size_t position,
                                            std::size_t total_chunks) const noexcept
     {
@@ -80,7 +81,10 @@ struct union_plan {
                : 1 + (total_chunks - 1 - position) / members.size();
     }
 
-    /// Contributing members of this island other than @p member, in member order.
+    /// Contributing members of this island other than @p member, ordered so that at every transfer
+    /// step across the island's chunk owners, contributing owners pull from distinct sources and
+    /// total pulls across all owners are balanced within one across contributors (forming a
+    /// conflict-free ring when every member contributes).
     [[nodiscard]] std::vector<std::uint8_t> sources_for(std::uint8_t member) const;
   };
 
@@ -120,6 +124,10 @@ struct union_plan {
 
   /// Whether no data moves at all: nothing was contributed, or there is one member
   [[nodiscard]] bool moves_nothing() const noexcept;
+
+  /// The unique contributing member across every island, or `std::nullopt` when zero or several
+  /// members contribute
+  [[nodiscard]] std::optional<std::uint8_t> sole_contributor() const noexcept;
 };
 
 }  // namespace sirius::op::detail

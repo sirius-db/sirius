@@ -29,15 +29,14 @@
 #include <cucascade/cuda/event.hpp>
 #include <op/dynamic_filter/detail/accumulated_bloom_builder.hpp>
 
+#include <cassert>
 #include <optional>
 #include <utility>
 
 namespace sirius::op::detail {
 
-using cucascade::cuda::cuda_event;
-
 /**
- * @brief Throws `accumulation_cuda_error` for a failed CUDA call after clearing the error.
+ * @brief Throws @c accumulation_cuda_error for a failed CUDA call after clearing the error.
  *
  * @param status The result of the CUDA call
  * @param call The name of the CUDA call, used in the error message
@@ -58,31 +57,37 @@ class scoped_device_noexcept {
  public:
   explicit scoped_device_noexcept(int device) noexcept
   {
-    if (cudaGetDevice(&_previous) == cudaSuccess && _previous != device) {
-      if (cudaSetDevice(device) == cudaSuccess) { _switched = true; }
+    _status = cudaGetDevice(&_previous);
+    if (_status == cudaSuccess && _previous != device) {
+      _status = cudaSetDevice(device);
+      if (_status == cudaSuccess) { _switched = true; }
     }
   }
-
-  scoped_device_noexcept(scoped_device_noexcept const&)            = delete;
-  scoped_device_noexcept& operator=(scoped_device_noexcept const&) = delete;
 
   ~scoped_device_noexcept() noexcept
   {
     if (_switched) { (void)cudaSetDevice(_previous); }
   }
 
+  /// CUDA status of querying or switching to @p device (`cudaSuccess` when @p device is current).
+  [[nodiscard]] cudaError_t status() const noexcept { return _status; }
+
+  scoped_device_noexcept(scoped_device_noexcept const&)            = delete;
+  scoped_device_noexcept& operator=(scoped_device_noexcept const&) = delete;
+
  private:
-  int _previous  = 0;
-  bool _switched = false;
+  int _previous       = 0;
+  bool _switched      = false;
+  cudaError_t _status = cudaSuccess;
 };
 
 /**
- * @brief Creates a timing-free event on `device`, restoring the current device afterwards.
+ * @brief Creates a timing-free event on @p device, restoring the current device afterwards.
  */
-[[nodiscard]] inline cuda_event make_event_on(int device)
+[[nodiscard]] inline cucascade::cuda::cuda_event make_event_on(int device)
 {
   rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
-  return cuda_event{};
+  return cucascade::cuda::cuda_event{};
 }
 
 /**
@@ -101,20 +106,27 @@ class device_event {
 
   device_event(device_event const&)            = delete;
   device_event& operator=(device_event const&) = delete;
-
   device_event(device_event&& other) noexcept
     : _device{other._device}, _event{std::move(other._event)}
   {
     other._event.reset();
   }
-
   device_event& operator=(device_event&&) noexcept = delete;
 
-  [[nodiscard]] cudaEvent_t get() const noexcept { return _event->get(); }
+  /**
+   * @brief Returns the underlying CUDA event handle.
+   *
+   * @pre This event has not been moved from.
+   */
+  [[nodiscard]] cudaEvent_t get() const noexcept
+  {
+    assert(_event.has_value());
+    return _event->get();
+  }
 
  private:
   int _device;
-  std::optional<cuda_event> _event;
+  std::optional<cucascade::cuda::cuda_event> _event;
 };
 
 }  // namespace sirius::op::detail

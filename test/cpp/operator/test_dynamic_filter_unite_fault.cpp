@@ -19,6 +19,8 @@
 #include "unite_test_utils.hpp"
 #include "utils/cuda_status_fault.hpp"
 
+#include <rmm/cuda_device.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -28,11 +30,13 @@
 #include <cucascade/error.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -251,4 +255,136 @@ TEST_CASE("delaying any single submitted call of a unite never changes the union
       if (!consumed) { break; }
     }
   }
+}
+
+TEST_CASE("failure cleanup joins a non-root member's device-relative stream on its own GPU",
+          "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
+{
+  if (acc::visible_gpus() < 2) {
+    WARN("test needs 2 GPUs; skipping");
+    return;
+  }
+  auto const non_root_stream = GENERATE(cudaStream_t{nullptr}, cudaStreamPerThread);
+  acc::fixture fixture({.devices = 2});
+  constexpr std::size_t bytes = 256 * kib;
+  std::vector<std::byte> init0(bytes, std::byte{0x5A});
+  std::vector<std::byte> init1(bytes, std::byte{0xA5});
+  std::vector<std::byte> expected(bytes, std::byte{0xFF});
+
+  rmm::device_buffer buf0{
+    bytes, fixture.publication_stream(0), fixture.gpu(0).get_default_allocator()};
+  auto buf1 = [&] {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+    return rmm::device_buffer{
+      bytes, ::cuda::stream_ref{non_root_stream}, fixture.gpu(1).get_default_allocator()};
+  }();
+
+  auto const reset_buffers = [&] {
+    {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{0}};
+      REQUIRE(cudaMemcpyAsync(buf0.data(),
+                              init0.data(),
+                              bytes,
+                              cudaMemcpyHostToDevice,
+                              fixture.publication_stream(0).get()) == cudaSuccess);
+      REQUIRE(cudaStreamSynchronize(fixture.publication_stream(0).get()) == cudaSuccess);
+    }
+    {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+      REQUIRE(cudaMemcpyAsync(
+                buf1.data(), init1.data(), bytes, cudaMemcpyHostToDevice, non_root_stream) ==
+              cudaSuccess);
+      REQUIRE(cudaStreamSynchronize(non_root_stream) == cudaSuccess);
+    }
+  };
+  reset_buffers();
+
+  std::array<std::byte*, 1> ptr0{static_cast<std::byte*>(buf0.data())};
+  std::array<std::byte*, 1> ptr1{static_cast<std::byte*>(buf1.data())};
+  std::array<sirius::op::detail::union_member, 2> const members{
+    sirius::op::detail::union_member{&fixture.gpu(0), fixture.publication_stream(0), ptr0, true},
+    sirius::op::detail::union_member{
+      &fixture.gpu(1), ::cuda::stream_ref{non_root_stream}, ptr1, true}};
+  std::array<std::uint8_t, 2> const separate{0, 1};
+  std::array<sirius::op::detail::union_shape, 1> const shapes{
+    sirius::op::detail::union_shape{bytes, bytes / 2}};
+  auto* const host = fixture.spaces[0]
+                       .get_host_staging_space()
+                       .get_memory_resource_of<cucascade::memory::Tier::HOST>();
+  auto const baseline    = fixture.allocated_bytes();
+  auto const host_before = host->get_total_allocated_bytes();
+
+  // Queue a delayed host callback on GPU 1's device-relative stream. GPU 0's default stream is
+  // idle, so cleanup only observes `non_root_done == true` if it switches to GPU 1 before joining.
+  std::atomic<bool> non_root_done{false};
+  struct stream_sync_guard {
+    int device;
+    cudaStream_t stream;
+    ~stream_sync_guard() noexcept
+    {
+      int previous = 0;
+      if (cudaGetDevice(&previous) == cudaSuccess) {
+        if (previous != device) { (void)cudaSetDevice(device); }
+        (void)cudaStreamSynchronize(stream);
+        if (previous != device) { (void)cudaSetDevice(previous); }
+      }
+    }
+  };
+  {
+    stream_sync_guard const drain_non_root{1, non_root_stream};
+    {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+      REQUIRE(cudaLaunchHostFunc(
+                non_root_stream,
+                [](void* flag) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds{40});
+                  static_cast<std::atomic<bool>*>(flag)->store(true, std::memory_order_release);
+                },
+                &non_root_done) == cudaSuccess);
+    }
+
+    rmm::cuda_set_device_raii root_guard{rmm::cuda_device_id{0}};
+    bool threw_cuda_error = false;
+    bool consumed         = false;
+    {
+      fault injection{fault::record_event, cudaErrorInvalidValue, 1};
+      try {
+        (void)sirius::op::detail::unite({members,
+                                         separate,
+                                         shapes,
+                                         0,
+                                         fixture.publication_stream(0),
+                                         fixture.gpu(0).get_default_allocator(),
+                                         host});
+      } catch (sirius::op::detail::accumulation_cuda_error const&) {
+        threw_cuda_error = true;
+      }
+      consumed = injection.consumed();
+    }
+    CHECK(consumed);
+    CHECK(threw_cuda_error);
+    CHECK(non_root_done.load(std::memory_order_acquire));
+  }
+  CHECK(fixture.allocated_bytes() == baseline);
+  CHECK(host->get_total_allocated_bytes() == host_before);
+
+  rmm::cuda_set_device_raii retry_root_guard{rmm::cuda_device_id{0}};
+  // Retry succeeds and yields the exact union on both GPUs.
+  auto const retry = sirius::op::detail::unite({members,
+                                                separate,
+                                                shapes,
+                                                0,
+                                                fixture.publication_stream(0),
+                                                fixture.gpu(0).get_default_allocator(),
+                                                host});
+  REQUIRE(retry);
+  std::vector<std::byte> out0(bytes);
+  std::vector<std::byte> out1(bytes);
+  REQUIRE(cudaMemcpy(out0.data(), buf0.data(), bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  {
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{1}};
+    REQUIRE(cudaMemcpy(out1.data(), buf1.data(), bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  }
+  CHECK(out0 == expected);
+  CHECK(out1 == expected);
 }
