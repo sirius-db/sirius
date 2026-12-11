@@ -620,7 +620,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][path]` | The path rule (NVLink domain, fabric rings, staging, `require`); a frame ring in fabric memory |
 | `[nixl_bandwidth]` (hidden) | All-to-all bandwidth, one worker per process: `TEST='[nixl_bandwidth]' scripts/distributed_test_nixl.sh 4` |
 | `[nixl_pairs]` (hidden) | GPU pairs on two nodes, 1 GB to 64 KB batches, both directions, every value checked: `scripts/distributed_test_nixl_pairs.sh <node1>,<node2>` |
-| `[dynamic_filter][probe]` | Merging two Blooms of one capacity |
+| `[dynamic_filter][probe]` | Merging two Blooms of one capacity; folding a Bloom onto a smaller size |
 
 ## Files
 
