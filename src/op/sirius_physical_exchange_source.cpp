@@ -43,7 +43,7 @@ struct sirius_physical_exchange_source::state {
   std::mutex mutex;
   std::set<exchange::worker_t> const senders;
   bool const ordered;
-  /// The repository of the port from this worker's sink, once wired. Batches waiting there can be
+  /// The repository of the port from this worker's sink, once bound. Batches waiting there can be
   /// spilled under memory pressure. Ordered, a batch is at partition = sender, position = batch
   /// number, which a spill leaves as they are.
   cucascade::shared_data_repository* repo = nullptr;
@@ -51,8 +51,8 @@ struct sirius_physical_exchange_source::state {
   /// cleared at its end, while a peer may still be sending: an arrival adds to `repo` only under
   /// a work lease of that lifecycle, which the clearing waits for.
   pipeline_wake_target wake;
-  /// Batches that arrived before the port was wired, moved to `repo` when it is: unordered in
-  /// arrival order, ordered by (sender, batch number).
+  /// Batches that arrived before `repo` was bound, moved to it then: unordered in arrival order,
+  /// ordered by (sender, batch number).
   /// TODO(#2376): until then they are outside any repository and cannot spill.
   std::deque<std::shared_ptr<cucascade::data_batch>> queue;
   std::map<std::pair<exchange::worker_t, std::uint64_t>, std::shared_ptr<cucascade::data_batch>>
@@ -252,6 +252,7 @@ void sirius_physical_exchange_source::set_pipeline(
     std::lock_guard lock{_state->mutex};
     _state->wake.pipeline = pipeline;
     _state->wake.query_id = pipeline->get_query_id();
+    bind_repository();
   }
   sirius_physical_operator::set_pipeline(std::move(pipeline));
 }
@@ -278,8 +279,8 @@ MemoryBarrierType sirius_physical_exchange_source::input_barrier_for(
 
 void sirius_physical_exchange_source::bind_repository()
 {
-  // Ports are wired after the plan is built, and a peer may send before then; the task creator
-  // only asks once they are.
+  // A peer may send as soon as the plan is built. The ports are wired after that and before the
+  // pipeline is set, so set_pipeline() binds; the task creator's calls bind a port wired later.
   if (_state->repo != nullptr || _state->wake.lifecycle == nullptr) { return; }
   auto pipeline = _state->wake.pipeline.lock();
   if (!pipeline) { return; }
