@@ -31,10 +31,11 @@
 #include "telemetry/nvtx.hpp"
 #include "telemetry/telemetry_context.hpp"
 
+#include <cudf/utilities/error.hpp>
+
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
-#include <cudf/utilities/error.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/error.hpp>
 #include <cucascade/memory/memory_space.hpp>
