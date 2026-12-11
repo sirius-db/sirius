@@ -759,6 +759,33 @@ int filters_above_scans(sirius_physical_operator& node)
   return n;
 }
 
+/// The FILTERs directly above a DYNAMIC_FILTER in @p node.
+int filters_above_dynamic_filters(sirius_physical_operator& node)
+{
+  int n = node.type == T::FILTER && node.children.at(0)->type == T::DYNAMIC_FILTER ? 1 : 0;
+  for (auto& child : node.children) {
+    n += filters_above_dynamic_filters(*child);
+  }
+  return n;
+}
+
+/// Counts the DYNAMIC_FILTERs over a GPU_SCAN in @p node: directly, and with a FILTER between.
+std::pair<int, int> dynamic_filters_over_scans(sirius_physical_operator& node)
+{
+  std::pair<int, int> n{0, 0};
+  if (node.type == T::DYNAMIC_FILTER) {
+    auto const& child = *node.children.at(0);
+    if (child.type == T::GPU_SCAN) { ++n.first; }
+    if (child.type == T::FILTER && child.children.at(0)->type == T::GPU_SCAN) { ++n.second; }
+  }
+  for (auto& child : node.children) {
+    auto const [direct, filtered] = dynamic_filters_over_scans(*child);
+    n.first += direct;
+    n.second += filtered;
+  }
+  return n;
+}
+
 std::size_t row_groups_read(sirius::planner::key_range_split const& split)
 {
   std::size_t n = 0;
@@ -1028,6 +1055,24 @@ TEST_CASE("distribute_plan keeps rows split by key range where they are", "[exch
       CHECK_FALSE(sink_below(*probe));
       CHECK_FALSE(sink_below(*build));
       CHECK(filters_above_scans(*p) == 2);
+    }
+  }
+
+  SECTION("a split scan keeps its DYNAMIC_FILTER directly above it, and the key range above that")
+  {
+    workers c(2, f.gpu());
+    std::vector<split_list> splits;
+    // The filtered ka builds; kt probes, with a dynamic filter from ka's keys.
+    auto plans = plan_split_on_every_worker(
+      f, "SELECT a.v, b.v FROM kt b JOIN ka a ON a.k = b.k WHERE a.v < 1", 2, splits);
+    REQUIRE(splits[0].size() == 2);
+    REQUIRE(dynamic_filters_over_scans(*plans[0]).first == 1);
+    REQUIRE(distribute(plans, c, f, 7, 0, true) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(dynamic_filters_over_scans(*p) == std::pair{1, 0});
+      // ka's key range sits on its scan, kt's on kt's DYNAMIC_FILTER.
+      CHECK(filters_above_scans(*p) == 1);
+      CHECK(filters_above_dynamic_filters(*p) == 1);
     }
   }
 

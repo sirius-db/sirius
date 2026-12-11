@@ -207,6 +207,9 @@ struct rewriter {
   /// each split's boundaries.
   bool split_scans = false;
   std::map<std::uint32_t, std::vector<std::int64_t>> split_boundaries;
+  /// Set while visiting the scan below a DYNAMIC_FILTER: receives its split, whose row filter the
+  /// DYNAMIC_FILTER then puts above itself.
+  key_range_split const** above_scan_endpoint = nullptr;
 
   exchange::stream_id stream() { return exchange::make_stream_id(query, next_stream++); }
 
@@ -419,7 +422,11 @@ struct rewriter {
         auto const& split = *split_ptr;
         split_boundaries.emplace(split.id, split.boundaries);
         shape += "K" + std::to_string(split.id);
-        keep_key_range(slot, split);
+        if (above_scan_endpoint) {
+          *above_scan_endpoint = &split;
+        } else {
+          keep_key_range(slot, split);
+        }
         return done(located{static_cast<int>(split.output_column), split.id});
       }
       case T::FILTER: {
@@ -439,7 +446,16 @@ struct rewriter {
         return done(through(in, source));
       }
       // A join-edge dynamic filter: its filter holds every worker's keys (see HASH_JOIN).
-      case T::DYNAMIC_FILTER: return done(visit(node.children[0]));
+      // A scan's decode and its immediate DYNAMIC_FILTER share one filter consumer: a FILTER
+      // between them leaves the dynamic filter unapplied, so the key range goes above it.
+      case T::DYNAMIC_FILTER: {
+        key_range_split const* split = nullptr;
+        if (node.children[0]->type == T::GPU_SCAN) { above_scan_endpoint = &split; }
+        auto const in       = visit(node.children[0]);
+        above_scan_endpoint = nullptr;
+        if (split) { keep_key_range(slot, *split); }
+        return done(in);
+      }
       // A partial aggregate keeps its input's placement; its merge above decides the exchange. Its
       // output starts with its group columns.
       case T::HASH_GROUP_BY: {
