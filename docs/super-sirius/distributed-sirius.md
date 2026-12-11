@@ -355,14 +355,17 @@ It is used three ways:
   The rows beyond those the workers counted are shared among the workers still reading in
   proportion to their own estimates, and each share is taken at that worker's own row width.
   So one sender with wide rows does not size every receiver, and a sender with narrow rows,
-  which has read more of them when a sample is cut off by bytes, does not hide it.
+  which has read more of them when a sample is cut off by bytes, does not hide it. Where a
+  worker's own estimate is above what all workers come to, the difference counts as that
+  worker's own rows too: a worker that holds most of the rows looks the same as one whose
+  filter passes more of them, and the exchange can send it all of its rows back.
 
   A worker always keeps the partitions that the rows alone need, for an equal share of all
   rows and for its own rows in full: a range above cuDF's row limit cannot be merged. Beyond
-  that it keeps at most one partition for each row of its part of the global sample, or as
-  many cuts of each row as the sample fits into one merge range (`size_own_sort_ranges()`).
-  A coarse sample can therefore be the key of several boundaries, which differ in their
-  fractions. Such a key is held once: the boundaries name its row
+  that it keeps at most one partition for each row of its part of the global sample, as a
+  sort without the split does, and two when its part is shorter than that
+  (`size_own_sort_ranges()`). A sampled key can therefore be the key of several boundaries,
+  which differ in their fractions. Such a key is held once: the boundaries name its row
   (`sort_boundaries::rows`), and SORT_PARTITION searches each batch for the distinct keys
   only.
 

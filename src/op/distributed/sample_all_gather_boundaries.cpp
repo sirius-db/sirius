@@ -172,13 +172,11 @@ std::size_t sample_all_gather_boundaries::own_ranges(
   exchange::pending_all_gather const& gather) const
 {
   auto const estimates = gather.input_estimates();
-  auto const held      = gather.held();
   return size_own_sort_ranges(estimates,
                               _input,
                               _num_parts,
                               _target_range_bytes,
-                              held.bytes,
-                              held.rows,
+                              gather.held().rows,
                               static_cast<std::size_t>(_service->world_size()));
 }
 
