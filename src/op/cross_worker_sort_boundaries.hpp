@@ -34,10 +34,15 @@ namespace sirius::op {
 //! Partition boundaries of a sort.
 struct sort_boundaries {
   std::size_t num_partitions = 1;
-  //! num_partitions - 1 rows of the sort key columns; null for one partition.
+  //! Rows of the sort key columns, the keys of the num_partitions - 1 boundaries; null for one
+  //! partition. One row for each boundary in order, unless rows says which row each one is.
   std::unique_ptr<cudf::table> table;
   //! Fraction of rows equal to each boundary that precede it; empty means all zero.
   std::vector<double> equal_key_fractions;
+  //! For each boundary, the row of the table that is its key. Empty when the table holds one row
+  //! for each boundary. Set when several boundaries cut the rows equal to one key at different
+  //! fractions: the key is then held once, however many boundaries share it.
+  std::vector<cudf::size_type> rows;
 };
 
 /**

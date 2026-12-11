@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cudf/table/table.hpp>
+#include <cudf/types.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -41,9 +42,9 @@ namespace sirius::op {
  *
  * The boundary task sets the exchange boundaries first, when the sort has them, and the partitions
  * last. From then on ready() is true, and the partition count, the equal-key fractions, the
- * statistics and the exchange boundaries do not change. Two things still do: the input batch count
- * rises as SORT_SAMPLE takes the remaining batches, and release_partition_boundaries() frees the
- * boundary rows.
+ * boundary rows, the statistics and the exchange boundaries do not change. Two things still do:
+ * the input batch count rises as SORT_SAMPLE takes the remaining batches, and
+ * release_partition_boundaries() frees the boundary keys.
  */
 class sort_range_layout {
  public:
@@ -96,16 +97,21 @@ class sort_range_layout {
    * @brief Sets this process's partitions and makes the layout ready.
    *
    * @param num_partitions The partitions the rows are cut into, at least 1.
-   * @param boundaries num_partitions - 1 rows of the sort key columns; null for one partition.
+   * @param boundaries The boundary keys, as rows of the sort key columns: num_partitions - 1 rows
+   * when boundary_rows is empty; null for one partition.
    * @param equal_key_fractions Fraction of rows equal to each boundary that precede it; empty
    * means all zero.
    * @param chosen How the partitions were chosen.
+   * @param boundary_rows For each of the num_partitions - 1 boundaries, the row of boundaries that
+   * is its key, so boundaries with one key share its row. Empty when boundaries holds one row for
+   * each boundary in order.
    * @throws std::logic_error on a layout that is ready.
    */
   void set_partitions(std::size_t num_partitions,
                       std::unique_ptr<cudf::table> boundaries,
                       std::vector<double> equal_key_fractions,
-                      stats const& chosen)
+                      stats const& chosen,
+                      std::vector<cudf::size_type> boundary_rows = {})
   {
     if (ready()) {
       throw std::logic_error("[sort_range_layout::set_partitions] the layout is already set");
@@ -113,6 +119,7 @@ class sort_range_layout {
     _num_partitions       = num_partitions;
     _partition_boundaries = std::move(boundaries);
     _equal_key_fractions  = std::move(equal_key_fractions);
+    _boundary_rows        = std::move(boundary_rows);
     _stats                = chosen;
     _ready.store(true, std::memory_order_release);
   }
@@ -123,8 +130,8 @@ class sort_range_layout {
     _input_batches.fetch_add(batches, std::memory_order_relaxed);
   }
 
-  //! Whether the partitions are set. Read partition_boundaries(), equal_key_fractions() and
-  //! sample_stats() only once this is true.
+  //! Whether the partitions are set. Read partition_boundaries(), equal_key_fractions(),
+  //! boundary_rows() and sample_stats() only once this is true.
   [[nodiscard]] bool ready() const noexcept { return _ready.load(std::memory_order_acquire); }
 
   //! 1 until the layout is ready. May be called at any time.
@@ -142,6 +149,13 @@ class sort_range_layout {
   [[nodiscard]] std::vector<double> const& equal_key_fractions() const noexcept
   {
     return _equal_key_fractions;
+  }
+
+  //! For each boundary, the row of partition_boundaries() that is its key. Empty when that table
+  //! holds one row for each boundary in order.
+  [[nodiscard]] std::vector<cudf::size_type> const& boundary_rows() const noexcept
+  {
+    return _boundary_rows;
   }
 
   [[nodiscard]] stats const& sample_stats() const noexcept { return _stats; }
@@ -167,6 +181,7 @@ class sort_range_layout {
   std::size_t _num_partitions = 1;
   std::unique_ptr<cudf::table> _partition_boundaries;
   std::vector<double> _equal_key_fractions;
+  std::vector<cudf::size_type> _boundary_rows;
   stats _stats;
   std::atomic<std::uint64_t> _input_batches{0};
 

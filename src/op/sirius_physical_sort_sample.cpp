@@ -78,16 +78,21 @@ std::unique_ptr<cudf::table> merged_key_rows(std::vector<cudf::table_view> const
   return cudf::merge(key_tables, key_indices, column_order, null_precedence, stream, mr);
 }
 
-std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundaries,
+std::optional<std::size_t> count_repeated_boundaries(sort_boundaries const& made,
                                                      ::cuda::stream_ref stream)
 {
+  auto const* boundaries = made.table.get();
   if (!boundaries || boundaries->num_rows() == 0) { return 0; }
   auto const view = boundaries->view();
+  // Boundaries that share one row of the table repeat its key.
+  auto const rows   = static_cast<std::size_t>(view.num_rows());
+  auto const shared = made.rows.size() > rows ? made.rows.size() - rows : std::size_t{0};
   // Diagnostic only. Retrying boundary computation would re-enter the completed collective's
   // hook, which rejects the retry and fails the query. So an error the task would retry on
   // leaves the count unavailable; any other error propagates.
   try {
-    return view.num_rows() - cudf::unique_count(view, cudf::null_equality::EQUAL, stream);
+    return shared + rows -
+           static_cast<std::size_t>(cudf::unique_count(view, cudf::null_equality::EQUAL, stream));
   } catch (rmm::out_of_memory const&) {
     return std::nullopt;
   } catch (thrust::system_error const& error) {
@@ -128,7 +133,7 @@ void drop_repeated_boundaries(sort_boundaries& made,
                               rmm::device_async_resource_ref mr)
 {
   if (!made.table || made.table->num_rows() == 0) { return; }
-  if (!made.equal_key_fractions.empty()) { return; }
+  if (!made.equal_key_fractions.empty() || !made.rows.empty()) { return; }
   std::vector<cudf::size_type> all_columns(made.table->num_columns());
   std::iota(all_columns.begin(), all_columns.end(), 0);
   try {
@@ -620,7 +625,7 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
   auto made = local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
   keep_boundary_keys(made, boundary_key_count());
   // Counted before they are dropped.
-  stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
+  stats.repeated_boundaries = count_repeated_boundaries(made, stream);
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
   // partition boundaries may be read on another stream as soon as the layout is ready.
   stream.sync();
@@ -631,8 +636,11 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
 
   // sort_partition runs in the same gpu_pipeline_task immediately after execute() returns, so
   // the layout is ready before partition runs.
-  _layout->set_partitions(
-    made.num_partitions, std::move(made.table), std::move(made.equal_key_fractions), stats);
+  _layout->set_partitions(made.num_partitions,
+                          std::move(made.table),
+                          std::move(made.equal_key_fractions),
+                          stats,
+                          std::move(made.rows));
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 
@@ -687,7 +695,7 @@ void sirius_physical_sort_sample::set_shared_boundaries(cucascade::memory::memor
   keep_boundary_keys(made, boundary_key_count());
   auto stats = _shared_sample_stats;
   // Counted before they are dropped.
-  stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
+  stats.repeated_boundaries = count_repeated_boundaries(made, stream);
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
   // partition boundaries may be read on another stream as soon as the layout is ready.
   stream.sync();
@@ -696,8 +704,11 @@ void sirius_physical_sort_sample::set_shared_boundaries(cucascade::memory::memor
   stats.split_boundaries = count_split_boundaries(made.equal_key_fractions);
   // The range exchange's source holds what the other processes send until the layout is ready,
   // which is also what sort_partition checks: it never cuts a batch before that.
-  _layout->set_partitions(
-    made.num_partitions, std::move(made.table), std::move(made.equal_key_fractions), stats);
+  _layout->set_partitions(made.num_partitions,
+                          std::move(made.table),
+                          std::move(made.equal_key_fractions),
+                          stats,
+                          std::move(made.rows));
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 

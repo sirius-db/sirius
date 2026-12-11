@@ -130,7 +130,8 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! - the range exchange's boundaries. It takes world - 1 rows, so a sample with fewer rows
   //!   gives a row more than once.
   //! - this worker's own boundaries, when it keeps more than one partition. With the split a
-  //!   sample row can be several of them: see size_own_sort_ranges() for the count and its limit.
+  //!   sample row can be the key of several of them and is held once: see size_own_sort_ranges()
+  //!   for the count.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
 
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.
@@ -143,7 +144,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
  private:
   //! The ranges this worker keeps of a sort that splits equal keys, from every worker's estimate
   //! and the summaries @p gather holds.
-  [[nodiscard]] own_sort_ranges own_ranges(exchange::pending_all_gather const& gather) const;
+  [[nodiscard]] std::size_t own_ranges(exchange::pending_all_gather const& gather) const;
 
   //! What make() does with the summaries: sets the range exchange's boundaries and returns this
   //! worker's @p num_parts ranges, from @p gathered.
