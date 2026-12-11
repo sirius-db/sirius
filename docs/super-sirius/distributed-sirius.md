@@ -349,14 +349,16 @@ It is used three ways:
   its expected share of those totals using its own byte target, even when its scan was empty.
   It also keeps at least the partition count for its own input because disjoint key
   ranges can send all of that input back to it. Query-wide planner estimates, including scan
-  projections derived from planner cardinality, count once across workers. The senders' copies
-  of such an estimate are averaged by the rows each had read, so one sender with wide rows
-  does not size every receiver. A worker that had not read all of its input counts the rows
-  it had read plus its share of the planner's rows that no worker has counted yet, a share
-  taken among the workers still reading. A coarse sample can reuse a key for multiple cuts
-  when the expected rows or bytes exceed the merge range targets. Beyond the count that the
-  rows alone need, a worker keeps only as many partitions as hold its boundaries to the bytes
-  of the global sample, or of one merge range if that is more (`size_own_sort_ranges()`).
+  projections derived from planner cardinality, count once across workers. A worker that had
+  not read all of its input counts the rows it had read plus its share of the planner's rows
+  that no worker has counted yet, a share taken equally among the workers still reading. Its
+  bytes are those rows at its own row width, so one sender with wide rows does not size every
+  receiver, and a sender with narrow rows, which has read more of them when a sample is cut
+  off by bytes, does not hide it. A coarse sample can reuse a key for multiple cuts when the
+  expected rows or bytes exceed the merge range targets. Beyond the count that the rows alone
+  need, a worker keeps only as many partitions as take each row of its part of the global
+  sample once, or as often as fits the bytes of one merge range if that is more
+  (`size_own_sort_ranges()`). This holds for a count from measured input as well.
 
   A sort that keeps equal keys in one range gets none of this sizing, and none reaches the
   boundary hook. Every `ORDER BY` is planned with the split on (`wrap_order_by()`). The only

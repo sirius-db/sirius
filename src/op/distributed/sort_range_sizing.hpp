@@ -35,72 +35,80 @@ inline bool has_planner_estimate(exchange::input_estimate const& input)
   return input.planner.rows > 0 || input.planner.bytes > 0;
 }
 
-//! The planner's estimate of every worker's input together, from the senders that sent one.
-inline exchange::input_size planned_sort_input(std::span<exchange::input_estimate const> inputs)
+/**
+ * @brief The bytes of @p rows rows of the sender of @p estimate, shared among @p among.
+ *
+ * At the width of the rows the sender had read. A sender that had read none is taken at the
+ * width of its planner estimate. The result is rounded up and stops at the largest uint64_t.
+ */
+inline std::uint64_t sort_bytes_at_width(exchange::input_estimate const& estimate,
+                                         std::uint64_t rows,
+                                         std::size_t among = 1)
 {
-  // The estimate covers all workers, so it counts once and is not added up. The senders' copies
-  // of it differ all the same: each scaled the rows it had read to the planner's rows by its own
-  // row width. Weighted by the rows each sender had read, they give the width of all those rows.
-  // A weight is capped so that the sums below fit.
-  constexpr std::uint64_t max_weight = std::numeric_limits<std::uint32_t>::max();
-  __uint128_t bytes                  = 0;
-  __uint128_t rows                   = 0;
-  __uint128_t weight                 = 0;
-  exchange::input_size largest{};
-  for (auto const& estimate : inputs) {
-    if (!has_planner_estimate(estimate)) { continue; }
-    largest.bytes          = std::max(largest.bytes, estimate.planner.bytes);
-    largest.rows           = std::max(largest.rows, estimate.planner.rows);
-    __uint128_t const read = std::min(estimate.local.rows, max_weight);
-    bytes += read * estimate.planner.bytes;
-    rows += read * estimate.planner.rows;
-    weight += read;
-  }
-  // No sender had read a row to weigh its estimate by.
-  if (weight == 0) { return largest; }
-  auto const mean = [weight](__uint128_t sum) {
-    return static_cast<std::uint64_t>((sum + weight - 1) / weight);
-  };
-  return {mean(bytes), mean(rows)};
+  auto const& observed = estimate.local.rows > 0 ? estimate.local : estimate.planner;
+  if (observed.rows == 0 || among == 0) { return 0; }
+  // Two 64-bit factors each: neither product can overflow.
+  auto const product   = static_cast<__uint128_t>(rows) * observed.bytes;
+  auto const per       = static_cast<__uint128_t>(among) * observed.rows;
+  auto const scaled    = product / per + (product % per == 0 ? 0 : 1);
+  constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+  return scaled > limit ? limit : static_cast<std::uint64_t>(scaled);
 }
 
 //! How the input of a distributed sort is shared among its workers.
 struct sort_input_shares {
   //! An equal share of every worker's input: what the range exchange sends each worker.
   exchange::input_size mean{};
-  //! Of what the planner expects beyond the input the workers counted, the share of each worker
-  //! that had not read all of its input. Only those workers can still read it.
-  exchange::input_size unread{};
+  //! Of the rows the planner expects beyond those the workers counted, the share of each worker
+  //! that had not read all of its input. Only those workers can still read them.
+  std::uint64_t unread_rows = 0;
 };
 
+/**
+ * @brief Works out every worker's input together from the estimates the workers sent.
+ *
+ * A worker that had read all of its input sent what it measured. Another sent the rows it had
+ * read and the planner's rows, which cover every worker and so count once. The rows the planner
+ * expects beyond the counted ones are shared equally among the workers still reading, and each
+ * share is taken at that worker's own row width. A sender's width is not weighed by the rows it
+ * had read: a sample is cut off by bytes, so a sender with narrow rows has read more of them.
+ */
 inline sort_input_shares share_sort_input(std::span<exchange::input_estimate const> inputs)
 {
   if (inputs.empty()) { return {}; }
   // Each estimate fits uint64_t, but their sum can exceed it.
-  __uint128_t bytes      = 0;
-  __uint128_t rows       = 0;
-  std::size_t unfinished = 0;
+  __uint128_t bytes          = 0;
+  __uint128_t rows           = 0;
+  std::uint64_t planned_rows = 0;
+  // A planner estimate that came with no rows cannot be shared out by rows. It counts once.
+  std::uint64_t rowless_bytes = 0;
+  std::size_t unfinished      = 0;
   for (auto const& estimate : inputs) {
     bytes += estimate.local.bytes;
     rows += estimate.local.rows;
-    if (has_planner_estimate(estimate)) { ++unfinished; }
+    if (!has_planner_estimate(estimate)) { continue; }
+    ++unfinished;
+    planned_rows = std::max(planned_rows, estimate.planner.rows);
+    if (estimate.planner.rows == 0) {
+      rowless_bytes = std::max(rowless_bytes, estimate.planner.bytes);
+    }
   }
-  auto const planned = planned_sort_input(inputs);
-  auto const share   = [](__uint128_t sum, std::size_t among) {
-    return static_cast<std::uint64_t>((sum + among - 1) / among);
-  };
-  auto const beyond = [](std::uint64_t expected, __uint128_t counted) {
-    return expected > counted ? expected - counted : __uint128_t{0};
-  };
   sort_input_shares shares;
-  // The planner's estimate counts once, also when other workers have read all of their input
-  // and sent what they measured.
-  shares.mean = {share(std::max<__uint128_t>(bytes, planned.bytes), inputs.size()),
-                 share(std::max<__uint128_t>(rows, planned.rows), inputs.size())};
-  if (unfinished > 0) {
-    shares.unread = {share(beyond(planned.bytes, bytes), unfinished),
-                     share(beyond(planned.rows, rows), unfinished)};
+  if (planned_rows > rows) {
+    auto const unread  = static_cast<std::uint64_t>(planned_rows - rows);
+    shares.unread_rows = 1 + (unread - 1) / unfinished;
+    rows               = planned_rows;
+    for (auto const& estimate : inputs) {
+      if (has_planner_estimate(estimate)) {
+        bytes += sort_bytes_at_width(estimate, unread, unfinished);
+      }
+    }
   }
+  bytes            = std::max<__uint128_t>(bytes, rowless_bytes);
+  auto const share = [world = inputs.size()](__uint128_t sum) {
+    return static_cast<std::uint64_t>((sum + world - 1) / world);
+  };
+  shares.mean = {share(bytes), share(rows)};
   return shares;
 }
 
@@ -110,13 +118,14 @@ inline exchange::input_size mean_sort_input(std::span<exchange::input_estimate c
 }
 
 //! The input of the worker that sent @p own. A worker that had read all of its input sent what it
-//! measured. Another has what it read so far and its share of what no worker has counted yet.
+//! measured. Another has the rows it had read and its share of the rows no worker has counted
+//! yet, at its own row width.
 inline exchange::input_size own_sort_input(exchange::input_estimate const& own,
                                            sort_input_shares const& shares)
 {
   if (!has_planner_estimate(own)) { return own.local; }
-  return {memory::saturating_add(own.local.bytes, shares.unread.bytes),
-          memory::saturating_add(own.local.rows, shares.unread.rows)};
+  return {memory::saturating_add(own.local.bytes, sort_bytes_at_width(own, shares.unread_rows)),
+          memory::saturating_add(own.local.rows, shares.unread_rows)};
 }
 
 //! The ranges that @p input asks for.
@@ -150,10 +159,13 @@ struct own_sort_ranges {
  * of every worker's input, as long as the boundaries stay small.
  *
  * A boundary is a row of the global sample. A worker with more ranges than sample rows in its
- * part of the sample takes a row several times. Past the count that the rows of the input need,
- * the ranges are held to as many as keep the boundaries within the bytes of the global sample,
- * or of one range if that is more. A planner estimate far above the input, on wide keys, would
- * otherwise ask for more bytes of boundaries than the GPU holds.
+ * part of the sample takes a row several times. So the ranges are held to as many as take each
+ * of those rows once, or as often as fits the bytes of one range if that is more. Wide keys
+ * would otherwise ask for more bytes of boundaries than the GPU holds: with a planner estimate
+ * far above the input, or with a measured input whose sample was thinned to a few rows.
+ *
+ * The count that the rows alone need is kept whatever the boundaries take: a range above cuDF's
+ * row limit cannot be merged.
  *
  * @param inputs Every worker's estimate of its input.
  * @param own This worker's estimate.
@@ -184,28 +196,27 @@ inline own_sort_ranges size_own_sort_ranges(std::span<exchange::input_estimate c
   auto const own_parts = unread ? sort_range_count_for(own_input, target_bytes) : local_parts;
   auto const wanted    = received_sort_range_count(shares.mean, target_bytes, own_parts);
 
-  // This worker's part of the global sample is its equal share of it. An exchange cut can
-  // shorten that by less than one row.
-  auto const share  = sample_rows / std::max<std::size_t>(1, world);
-  auto const width  = share > 1 ? share - 1 : 1;
-  auto const copies = [&](std::size_t count) {
-    return count <= 1 ? std::size_t{0} : std::min(count - 1, ceil_div(count, width));
-  };
-
-  // The count the rows alone need is kept whatever the boundaries take: a range above cuDF's
-  // row limit cannot be merged. So is the count a worker chose from its own measured input,
-  // which its own sample bounds.
+  // What the rows alone need. A worker that had read all of its input chose local_parts with
+  // its own sample's rows as a limit, which stays one here.
   auto const by_rows = [&](std::uint64_t rows) { return ceil_div(rows, max_sort_rows_per_range); };
-  auto const needed =
-    std::max(by_rows(shares.mean.rows), unread ? by_rows(own_input.rows) : local_parts);
+  auto const own_needed =
+    unread ? by_rows(own_input.rows) : std::min(local_parts, by_rows(own_input.rows));
+  auto const needed = std::max(by_rows(shares.mean.rows), own_needed);
+
+  // This worker's part of the global sample is its equal share of it.
+  auto const share = sample_rows / std::max<std::size_t>(1, world);
   auto const most_copies =
     sample_bytes == 0 ? max_size : std::max<std::size_t>(1, target_bytes / sample_bytes);
   auto const most_parts =
-    std::max(memory::saturating_add(most_copies, 1), memory::saturating_mul(most_copies, width));
-
+    std::max(memory::saturating_add(most_copies, 1), memory::saturating_mul(most_copies, share));
   auto const parts =
     std::min(max_parts, std::max({std::size_t{1}, needed, std::min(wanted, most_parts)}));
-  return {parts, copies(parts)};
+
+  // For the reservation: an exchange cut can shorten this worker's part by less than one row,
+  // so evenly spaced picks can lie in one row this often.
+  auto const width  = share > 1 ? share - 1 : 1;
+  auto const copies = parts <= 1 ? std::size_t{0} : std::min(parts - 1, ceil_div(parts, width));
+  return {parts, copies};
 }
 
 }  // namespace sirius::op
