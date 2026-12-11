@@ -498,11 +498,26 @@ unique_ptr<FunctionData> run_bind(ClientContext& context,
   return std::move(data);
 }
 
+/// The scan of one execution. A prepared statement keeps its bind data after an EXECUTE, and with
+/// it a read that was not read to its end, which holds the turn: the scan's end ends that read.
+struct run_scan : GlobalTableFunctionState {
+  explicit run_scan(std::shared_ptr<sirius_gateway::statement> s) : statement(std::move(s)) {}
+  ~run_scan() override
+  {
+    try {
+      statement->close();
+    } catch (std::exception&) {  // the statement ends anyway
+    }
+  }
+  std::shared_ptr<sirius_gateway::statement> statement;
+};
+
 /// A read that the gateway planned runs here, when its scan starts.
 unique_ptr<GlobalTableFunctionState> init_run(ClientContext& context, TableFunctionInitInput& input)
 {
-  input.bind_data->Cast<run_data>().statement->open(context);
-  return make_uniq<GlobalTableFunctionState>();
+  auto statement = input.bind_data->Cast<run_data>().statement;
+  statement->open(context);
+  return make_uniq<run_scan>(std::move(statement));
 }
 
 void scan_run(ClientContext& context, TableFunctionInput& input, DataChunk& output)

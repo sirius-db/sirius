@@ -284,6 +284,11 @@ class coordinator::accepted final : public statement, private chunk_sink {
     });
   }
 
+  void close() override
+  {
+    if (opened_) { finish(failure::cancelled); }
+  }
+
   /// Ends a result that lost worker 0, or that is still open past the statement's deadline: the
   /// next read of it throws why. By the reader, and by the monitor, for a client that stopped
   /// reading and so holds the turn.

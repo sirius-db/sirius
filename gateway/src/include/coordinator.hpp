@@ -217,6 +217,8 @@ class statement {
   virtual void open(duckdb::ClientContext& context) = 0;
   /// Moves the next chunk into @p out; when none is left, @p out stays empty.
   virtual void next(duckdb::ClientContext& context, duckdb::DataChunk& out) = 0;
+  /// Ends a read that was opened and has not ended: its turn passes on.
+  virtual void close() {}
 };
 
 /// A result that is whole: its statement ran before the client read it.

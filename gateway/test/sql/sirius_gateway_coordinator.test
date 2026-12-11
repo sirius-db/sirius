@@ -528,6 +528,43 @@ SELECT count(*) FROM sirius_gateway_queries() WHERE phase NOT IN ('done', 'faile
 ----
 0
 
+# A prepared read keeps its bind data after an EXECUTE, but not the turn: the end of the
+# execution ends a read that was not read to its end. A second EXECUTE finds it read.
+statement ok
+PREPARE p AS FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i) ORDER BY i') LIMIT 3;
+
+query I
+EXECUTE p;
+----
+0
+1
+2
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+statement error
+EXECUTE p;
+----
+this result was read already
+
+statement ok
+DEALLOCATE p;
+
+# On the console, a second passed-on read in one statement would wait for the turn that the first
+# holds until the statement ends: it fails at once.
+statement error
+SELECT * FROM (FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i)') LIMIT 3) UNION ALL (FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i)') LIMIT 3);
+----
+run the two reads as two statements
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
 # The monitor asks each worker how it is, on the worker's second session, and the status shows the
 # answer: whether the worker answered, and the query it says it runs. A CPU worker has no
 # sirius_worker_info(), so the health call is a stand-in here, and the test asks for each round.

@@ -559,12 +559,21 @@ gateway_state::turn::turn(gateway_state& gateway, ClientContext& context) : gate
   ticket_ = gateway_.next_ticket_++;
   gateway_.queue_.push_back(ticket_);
   while (gateway_.queue_.front() != ticket_) {
+    // A console statement with two passed-on reads: the first holds the turn until the
+    // statement ends, so the second would wait for the statement timeout.
+    if (gateway_.turn_holder_ == &context) {
+      leave();
+      throw duckdb::InvalidInputException(
+        "this statement already reads a result that the gateway passes on, and that read holds "
+        "the turn until the statement ends: run the two reads as two statements");
+    }
     gateway_.queue_cv_.wait_for(lock, 100ms);
     if (context.IsInterrupted()) {
       leave();
       throw duckdb::InterruptException();
     }
   }
+  gateway_.turn_holder_ = &context;
 }
 
 gateway_state::turn::~turn()
@@ -575,6 +584,7 @@ gateway_state::turn::~turn()
     gateway_.turn_ended_       = steady_clock::now();
   }
   std::lock_guard lock{gateway_.queue_mutex_};
+  gateway_.turn_holder_ = nullptr;
   leave();
 }
 
@@ -1462,20 +1472,9 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
                    why.c_str());
     }
   }
-  // The client left, or the timeout passed, while the workers were given the description: the
-  // read is not sent.
-  if (watch.closed()) {
-    return {failure::cancelled, io("interrupted; the statement was not sent to the workers")};
-  }
-  if (q.settings.timeout_s != 0 && steady_clock::now() - q.started >= timeout) {
-    return {failure::cancelled,
-            io("timed out after " + std::to_string(q.settings.timeout_s) +
-               " s; the statement was not sent to the workers")};
-  }
+  // While the workers were given the description.
+  if (auto stopped = stopped_before_send(q, watch); stopped.error) { return stopped; }
   std::lock_guard lock{state_mutex_};
-  // The monitor lost a worker while the workers were given the description. Its cancel found no
-  // statement to stop, and no other follows, so the read would wait for the lost worker.
-  if (state_ == cluster_state::failed) { return {failure::worker_lost, io(reason_)}; }
   if (taken) {
     q.shared_plan = true;
     return {};
@@ -1484,6 +1483,27 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
   // decisions to compare them with their own. Under a new number no worker has a description.
   q.number          = ++query_id_;
   running_query_id_ = q.number;
+  return {};
+}
+
+verdict gateway_state::stopped_before_send(query const& q, chunk_sink& watch)
+{
+  auto const io = [](std::string const& message) {
+    return duckdb::ErrorData(duckdb::ExceptionType::IO, message);
+  };
+  if (watch.closed()) {
+    return {failure::cancelled, io("interrupted; the statement was not sent to the workers")};
+  }
+  if (q.settings.timeout_s != 0 &&
+      steady_clock::now() - q.started >= std::chrono::seconds(q.settings.timeout_s)) {
+    return {failure::cancelled,
+            io("timed out after " + std::to_string(q.settings.timeout_s) +
+               " s; the statement was not sent to the workers")};
+  }
+  std::lock_guard lock{state_mutex_};
+  // The monitor lost a worker after the workers were made ready. Its cancel found no statement
+  // to stop, and no other follows, so a read would wait for the lost worker.
+  if (state_ == cluster_state::failed) { return {failure::worker_lost, io(reason_)}; }
   return {};
 }
 
@@ -1673,6 +1693,8 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   {
     on_workers shown{*this, q};
     if (auto stopped = await_closed_result(); stopped.error) { return stopped; }
+    // The wait above takes time of the statement.
+    if (auto stopped = stopped_before_send(q, out); stopped.error) { return stopped; }
     if (shares) {
       if (auto stopped = share_plan(q, out); stopped.error) { return stopped; }
     }
@@ -1687,6 +1709,11 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   if (!ran.broken.empty() && !replay && !changes) {
     std::lock_guard lock{state_mutex_};
     return {failure::worker_lost, io(reason_)};
+  }
+  // Worker 0 answered a passed-on read before its cancel reached it. Its rows can stop at any
+  // point, so they are not handed on.
+  if (out.lazy() && !changes && !ran.cancelled.empty()) {
+    return {failure::cancelled, io(ran.cancelled + "; cancelled on every worker")};
   }
   log_change(context, q.sql, !replay && changes);
   return {};

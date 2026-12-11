@@ -418,6 +418,10 @@ class gateway_state {
   /// Waits for worker 0's connection to have none.
   /// @return The error, if the result is still open after 5 s: the workers are then failed.
   verdict await_closed_result();
+  /// Whether @p q may still be sent: not if the client left, its timeout passed, or the workers
+  /// failed meanwhile, such as in a round of health calls.
+  /// @return The error that ends the run, if it may not.
+  verdict stopped_before_send(query const& q, chunk_sink& watch);
   /// Hands @p q to the dispatcher, and fails the cluster if the run left the workers unfit.
   run_outcome dispatch(query& q, chunk_sink& out);
   /// What the workers' outcomes amount to; `why` is none if every worker succeeded. Fails the
@@ -451,6 +455,8 @@ class gateway_state {
   std::condition_variable queue_cv_;
   std::deque<uint64_t> queue_;
   uint64_t next_ticket_ = 0;
+  /// The client session of the turn's holder, if any.
+  duckdb::ClientContext const* turn_holder_ = nullptr;
 
   /// Guards the fields below for readers that do not hold the turn.
   std::mutex state_mutex_;
