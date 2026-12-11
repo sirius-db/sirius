@@ -713,7 +713,7 @@ With a cross-worker hook (a distributed sort) the boundary work is two tasks, so
   - the summaries that landed in host memory, which are copied back to the GPU. With the non-default `per_stream_reservation: true` this copy is left out: the converter makes it on its own stream, outside the task's reservation, and reserving for it would take the room it needs.
   - the merged sample, when more than one worker sent a summary. One summary is used as it is.
   - the range exchange's boundaries. The exchange takes one row fewer than there are workers, so a sample with fewer rows gives a row more than once, and the estimate counts the copies.
-  - this worker's own boundaries, when it keeps more than one partition. With equal-key splitting, sizing and reservation both use the larger of the local partition count and the count for the expected incoming rows and bytes.
+  - this worker's own boundaries, when it keeps more than one partition. With equal-key splitting, sizing and reservation both use the larger of the count for the worker's own input and the count for the expected incoming rows and bytes, held to the boundaries that fit the bytes of one merge range (`size_own_sort_ranges()`).
 - A summary that the second task copied back from host memory is freed on the converter's stream, not on the task's. If the task fails, `make()` waits for the task's stream before it lets the copy go, and rethrows the failure unchanged.
 - A sharing that failed (a peer's error, the time limit) fails the query when the task creator asks for the second task: `get_next_task_input_data()` throws the hook's error (`throw_if_failed()`), so no task is made and the error waits for no GPU memory.
 
