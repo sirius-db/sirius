@@ -25,6 +25,7 @@
 mod config;
 pub use config::{ConfigError, ContextConfig, ContextConfigBuilder};
 mod plan;
-pub use plan::{
-    Comparison, DataType, Expression, Field, Plan, PlanError, PlanNode, PlanNodeKind, Schema,
+pub use plan::Plan;
+pub use sirius_plan_builder::{
+    Comparison, DataType, Expression, Field, PlanError, PlanNode, PlanNodeKind, Schema,
 };

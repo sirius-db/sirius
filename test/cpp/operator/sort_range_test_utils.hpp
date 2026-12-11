@@ -30,6 +30,7 @@
 #include <pipeline/sirius_pipeline.hpp>
 
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -47,6 +48,12 @@ struct layout {
   std::vector<std::vector<key_row>> keys;
 };
 
+struct layout_options {
+  bool upstream_finished          = true;
+  bool split_equal_keys           = false;
+  std::size_t max_sample_key_rows = 0;
+};
+
 class mock_pipeline : public pipeline::sirius_pipeline {
  public:
   explicit mock_pipeline(bool finished)
@@ -59,6 +66,29 @@ class mock_pipeline : public pipeline::sirius_pipeline {
  private:
   bool _finished;
 };
+
+//! Give the boundary task a finished input port so it can be claimed even on an empty worker.
+inline void attach_finished_input(op::sirius_physical_sort_sample& sample,
+                                  cucascade::shared_data_repository& repo)
+{
+  sample.add_port(
+    "input",
+    std::make_unique<op::sirius_physical_operator::port>(
+      op::MemoryBarrierType::PIPELINE, &repo, std::make_shared<mock_pipeline>(true), nullptr));
+}
+
+inline std::unique_ptr<op::operator_data> claim_boundary_task(
+  op::sirius_physical_sort_sample& sample,
+  cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream)
+{
+  auto input = sample.get_next_task_input_data();
+  if (!input || input->get_type() != op::operator_data_type::INPUT_FREE) {
+    throw std::logic_error("Expected a distributed sort boundary task");
+  }
+  input->prepare_for_processing(&space, stream);
+  return input;
+}
 
 inline duckdb::LogicalType duckdb_type(cudf::type_id id)
 {
@@ -130,15 +160,14 @@ inline void keep_key_rows(op::sirius_physical_sort_sample& sample,
 
 //! Runs @p batches through SORT_KEY_SAMPLE, SORT_SAMPLE, SORT_PARTITION and MERGE_SORT as the
 //! pipelines do: each batch gives its key rows and is pushed in turn, and every task that is ready
-//! runs before the next batch arrives. The input ends, if @p upstream_finished, only after the
-//! last batch. @p max_sample_key_rows of 0 keeps the operator's cap.
+//! runs before the next batch arrives. With options.upstream_finished, the input ends only after
+//! the last batch. options.max_sample_key_rows of 0 keeps the operator's cap.
 inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> const& batches,
                          duckdb::vector<duckdb::BoundOrderByNode> const& orders,
                          std::uint64_t sort_sample_bytes,
                          std::uint64_t max_partition_bytes,
                          std::size_t estimated_cardinality,
-                         bool upstream_finished,
-                         std::size_t max_sample_key_rows = 0)
+                         layout_options options = {})
 {
   if (batches.empty()) { throw std::runtime_error("Sort-range test needs input"); }
   auto table = sirius::get_cudf_table_view(*batches.front());
@@ -148,8 +177,15 @@ inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> con
   }
   auto types = sirius::from_duckdb_vec(duck_types);
   op::sirius_physical_sort_sample sample(
-    types, op::copy_orders(orders), estimated_cardinality, sort_sample_bytes, max_partition_bytes);
-  if (max_sample_key_rows != 0) { sample.set_max_sample_key_rows(max_sample_key_rows); }
+    types,
+    op::copy_orders(orders),
+    estimated_cardinality,
+    options.split_equal_keys ? op::split_equal_keys::yes : op::split_equal_keys::no,
+    sort_sample_bytes,
+    max_partition_bytes);
+  if (options.max_sample_key_rows != 0) {
+    sample.set_max_sample_key_rows(options.max_sample_key_rows);
+  }
   op::sirius_physical_sort_key_sample key_sample(
     types, op::copy_orders(orders), estimated_cardinality, sample.key_sample());
   op::sirius_physical_sort_partition partition(
@@ -182,7 +218,7 @@ inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> con
     input_repo.add_data_batch(batch, 0);
     run_ready_tasks();
   }
-  source->set_finished(upstream_finished);
+  source->set_finished(options.upstream_finished);
   run_ready_tasks();
   layout result;
   result.input_batches = sample.get_input_batch_count();

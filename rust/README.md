@@ -5,7 +5,9 @@ Crates for driving [Sirius](https://github.com/sirius-db/sirius) from Rust.
 | Crate | Role |
 |-------|------|
 | [`sirius-sys`](crates/sirius-sys) | Raw C ABI declarations, owning handles, and native library linking. |
-| [`sirius`](crates/sirius) | Safe configuration and physical plan wrappers over `sirius-sys`. |
+| [`sirius`](crates/sirius) | Public Rust API for configuration and physical plan construction. |
+| [`sirius-plan-builder`](crates/sirius-plan-builder) | Safe bindings for constructing and inspecting physical plans. |
+| [`sirius-substrait`](crates/sirius-substrait) | Translates binary Substrait plans into Sirius physical plans. |
 | [`sirius-ffi`](crates/sirius-ffi) | Existing C++ FFI bridge, execution wrappers, and object-store bindings. |
 
 Before [#2436](https://github.com/sirius-db/sirius/pull/2436), `sirius` and
@@ -13,14 +15,49 @@ Before [#2436](https://github.com/sirius-db/sirius/pull/2436), `sirius` and
 crates; the existing C++ bridge lives in `sirius-ffi`.
 
 CMake uses Corrosion to build `sirius-engine` as a single Rust static library
-for libsirius. It includes the Quent telemetry bridge and `sirius-substrait`,
-the crate reserved for importing Substrait plans.
+for libsirius. It includes the Quent telemetry bridge and `sirius-substrait`.
 
 ## Plan construction
 
 The [plan example](crates/sirius/examples/plan.rs) builds a local Parquet scan with
 a caller-supplied schema, filters rows where `id > 10`, and prints the plan.
 Construction checks expression types and scopes without opening the file or initializing a GPU.
+The C++ wrapper and the Rust builder call the same C plan functions, implemented in
+`src/c_api/plan.cpp`. The same native object files supply the shared library,
+the static support archive, and the standalone builder tests.
+
+## Substrait consumer
+
+Call `sirius::Plan::try_from_substrait(&bytes)` to import a serialized Substrait
+protobuf. It returns an owned plan or a `sirius::PlanError`. Translation works
+before a context exists or the source file is opened. Inspect the result with
+`Plan::describe()`. The engine-side `SubstraitConsumer::from_plan` also accepts
+a decoded protobuf plan. To obtain the public plan type from a successful import,
+use `let plan: sirius::Plan = SubstraitConsumer::from_plan(&decoded)?.into();`.
+
+The consumer tests link against a host library containing the native builder.
+The public Rust and C++ import methods call the C importer in libsirius. The
+Rust facade enables the `sirius-sys/substrait-import` feature for that call.
+Direct users of `sirius-sys` who set `default-features = false` must enable
+`substrait-import` to call `handles::plan::Plan::try_from_substrait`.
+
+Corrosion sets `SIRIUS_BUILDING_ENGINE=1` when compiling the embedded translator.
+In that build, `sirius-sys` leaves the native calls unresolved and omits the
+owning configuration wrappers. For shared builds, the native builder objects
+are part of `libsirius.so`. For static builds, the CMake target links the Rust
+engine archive followed by `libsirius_plan_native.a`, which provides the plan,
+error, and ABI version functions. An application can link the existing Sirius
+CMake target and call the importer without referencing any builder functions itself.
+
+The 16 MiB limit applies to the serialized protobuf. Decoding repeated fields
+can require more memory, and exhaustion during decoding can abort the process.
+
+The consumer accepts one root over a single local Parquet file with an explicit
+schema of nullable i64 columns. Both byte-range fields must be zero, the Sirius
+whole-file encoding. A read filter or a `FilterRel` can compare an input column
+with an i64 literal using the standard Substrait comparison URN. Root names must
+match the scan schema. Relation hints, output remapping, and other relation or
+expression kinds return an error.
 
 ## Configuration
 
@@ -55,6 +92,12 @@ Use `sirius-ffi` for the existing execution API:
 use sirius_ffi::SiriusContext;
 ```
 
+`SiriusContext::fragment()` returns a `Fragment`, the binding of `sirius::ffi::Fragment`: one
+plan fragment of a multi-fragment query, with declared input and output streams, `relay_from`
+between fragments and an Arrow result. A fragment keeps its engine alive and can be moved to
+another thread. Calls into one engine currently run one at a time; that is a limitation of this
+version of the binding, not a guarantee of its API.
+
 The raw C++ bridge is available through
 `sirius_ffi::bridge` and re-exported from the `sirius-ffi` crate root, including
 `ObjectStoreConfigArgs` and its factories. StarRocks and Doris use this crate.
@@ -63,13 +106,13 @@ adds execution support.
 
 ## Building and testing
 
-All three crates link a Sirius library artifact. Only `sirius-ffi` compiles a C++20
+Standalone consumers link a Sirius library artifact. Only `sirius-ffi` compiles a C++20
 bridge and requires a matching C++ toolchain. Build Sirius first, then use cargo:
 
 ```bash
 pixi run make                       # builds the Sirius extension (+ artifact + headers)
 # build + link the tests (no GPU needed):
-pixi run cargo test --locked --no-run --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi
+pixi run cargo test --locked --no-run --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi -p sirius-plan-builder -p sirius-substrait
 ```
 
 The `sirius-ffi` execution tests need a GPU; the public configuration and plan tests do not
@@ -77,7 +120,7 @@ initialize the engine. Point the runtime loader at the build-tree library:
 
 ```bash
 LD_LIBRARY_PATH="$PWD/build/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  pixi run cargo test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi
+  pixi run cargo test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi -p sirius-plan-builder -p sirius-substrait
 ```
 
 ## Documentation
@@ -99,7 +142,8 @@ and `sirius-sys` references without native compilation or linking. The
 
 - By default, `libsirius.so` supplies its dependencies through `DT_NEEDED`.
 - The `static` feature requires an externally bundled `libsirius.a`. The current
-  CMake build does not produce this bundle; its raw archive is unsupported.
+  CMake build installs separate archives. The bundle must include the objects
+  from `libsirius_plan_native.a` along with the engine and its other dependencies.
   With a suitable bundle, the C++ standard library is linked separately. This
   feature alone does not produce a fully static executable. Applications must also supply any native
   dependencies not bundled in their archive (including the NVIDIA driver libraries).

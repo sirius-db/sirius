@@ -16,7 +16,6 @@
 
 #include "op/sirius_physical_nested_loop_join.hpp"
 
-#include "cudf/ast_compat.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/common/exception.hpp"
@@ -35,6 +34,7 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
@@ -780,7 +780,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
                                              expression_policy(),
                                              expression_evaluator::default_min_ast_size,
                                              like_swar_fastpath_enabled(),
-                                             like_cache());
+                                             expression_caches());
       auto result     = evaluator.evaluate(table);
       auto const view = result->view();
       if (view.num_columns() != 1 || view.num_rows() != table.num_rows()) {

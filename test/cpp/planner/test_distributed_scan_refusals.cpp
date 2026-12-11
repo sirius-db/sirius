@@ -102,14 +102,14 @@ class physical_planner : public sirius::planner::sirius_physical_plan_generator 
   }
 };
 
-/// Plans @p sql, as rank 1 of 2 when @p distributed, and lowers its scans; returns what lowering
+/// Plans @p sql, as worker 1 of 2 when @p distributed, and lowers its scans; returns what lowering
 /// threw, or "".
 std::string lowering_error(duckdb::Connection& con, std::string const& sql, bool distributed = true)
 {
   REQUIRE_FALSE(con.Query("SET gpu_execution = false")->HasError());
   if (distributed) {
-    // Rank first: with the peers already set, SET sirius_exchange_rank would connect.
-    REQUIRE_FALSE(con.Query("SET sirius_exchange_rank = 1")->HasError());
+    // Worker first: with the peers already set, SET sirius_exchange_worker would connect.
+    REQUIRE_FALSE(con.Query("SET sirius_exchange_worker = 1")->HasError());
     REQUIRE_FALSE(con.Query("SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'")->HasError());
   }
   REQUIRE_FALSE(con.Query("BEGIN TRANSACTION READ ONLY")->HasError());
@@ -166,7 +166,7 @@ TEST_CASE("a distributed plan refuses scans it cannot split", "[planner][distrib
                               "SELECT count(*) FROM {} WHERE filename <> ''");
     CHECK_THAT(
       lowering_error(con, duckdb::StringUtil::Replace(sql, "{}", source)),
-      Catch::Matchers::ContainsSubstring("filename or file_index of a table split across ranks"));
+      Catch::Matchers::ContainsSubstring("filename or file_index of a table split across workers"));
   }
 
   SECTION("a plan that carries its own byte ranges")
@@ -219,65 +219,77 @@ TEST_CASE("a distributed plan refuses scans it cannot split", "[planner][distrib
   }
 }
 
-TEST_CASE("assign_files_to_rank takes this rank's share of a table's files",
+TEST_CASE("assign_files_to_worker takes this worker's share of a table's files",
           "[planner][distributed]")
 {
-  using sirius::planner::assign_files_to_rank;
+  using sirius::planner::assign_files_to_worker;
   sirius::operator_params params;
-  auto const as_rank = [&](std::uint32_t rank, std::size_t world) {
-    params.exchange_peers = std::vector<std::string>(world, "127.0.0.1:1");
-    params.exchange_rank  = rank;
+  auto const as_worker = [&](std::uint32_t worker, std::size_t world) {
+    params.exchange_peers  = std::vector<std::string>(world, "127.0.0.1:1");
+    params.exchange_worker = worker;
   };
 
-  SECTION("one rank reads every file whole")
+  SECTION("one worker reads every file whole")
   {
     sirius::op::scan::parquet_ingestible_table_info info;
-    assign_files_to_rank(info, {"/a", "/b"}, params);
+    assign_files_to_worker(info, {"/a", "/b"}, params);
     CHECK(info.resolved_file_paths == std::vector<std::string>{"/a", "/b"});
     CHECK(info.resolved_file_ranges.empty());
   }
 
-  SECTION("remote files are dealt whole, rank, rank + world, ...")
+  SECTION("remote files are dealt whole, worker, worker + world, ...")
   {
-    as_rank(1, 2);
+    as_worker(1, 2);
     sirius::op::scan::parquet_ingestible_table_info info;
-    assign_files_to_rank(info, {"s3://b/0", "s3://b/1", "s3://b/2", "s3://b/3"}, params);
+    assign_files_to_worker(info, {"s3://b/0", "s3://b/1", "s3://b/2", "s3://b/3"}, params);
     CHECK(info.resolved_file_paths == std::vector<std::string>{"s3://b/1", "s3://b/3"});
     CHECK(info.resolved_file_ranges.empty());
   }
 
-  SECTION("a remote table needs a file per rank")
+  SECTION("a remote table needs a file per worker")
   {
-    as_rank(0, 3);
+    as_worker(0, 3);
     sirius::op::scan::parquet_ingestible_table_info info;
-    CHECK_THROWS_AS(assign_files_to_rank(info, {"s3://b/0", "s3://b/1"}, params),
+    CHECK_THROWS_AS(assign_files_to_worker(info, {"s3://b/0", "s3://b/1"}, params),
                     sirius::not_implemented_exception);
   }
 
-  SECTION("local files are split by byte range, and a rank may get none")
+  SECTION("a listed size is used in place of a call to the file system")
   {
-    sirius::test::scratch_dir scratch{"assign_files_to_rank"};
+    // Neither file exists: only the listed sizes can have cut the ranges.
+    as_worker(1, 2);
+    sirius::op::scan::parquet_ingestible_table_info info;
+    assign_files_to_worker(info, {"/no/such/a", "/no/such/b"}, params, {{4}, {8}});
+    CHECK(info.resolved_file_paths == std::vector<std::string>{"/no/such/b"});
+    REQUIRE(info.resolved_file_ranges.size() == 1);
+    CHECK(info.resolved_file_ranges[0] ==
+          std::vector<std::pair<std::uint64_t, std::uint64_t>>{{2, 6}});
+  }
+
+  SECTION("local files are split by byte range, and a worker may get none")
+  {
+    sirius::test::scratch_dir scratch{"assign_files_to_worker"};
     auto const file = (scratch.path() / "two_bytes").string();
     std::ofstream(file) << "xy";
-    // 2 bytes over 3 ranks: rank 0's span is empty, ranks 1 and 2 get a byte each.
-    for (std::uint32_t rank = 0; rank < 3; ++rank) {
-      as_rank(rank, 3);
+    // 2 bytes over 3 workers: worker 0's span is empty, workers 1 and 2 get a byte each.
+    for (std::uint32_t worker = 0; worker < 3; ++worker) {
+      as_worker(worker, 3);
       sirius::op::scan::parquet_ingestible_table_info info;
-      assign_files_to_rank(info, {file}, params);
-      if (rank == 0) {
+      assign_files_to_worker(info, {file}, params);
+      if (worker == 0) {
         CHECK(info.resolved_file_paths.empty());
       } else {
         CHECK(info.resolved_file_paths == std::vector<std::string>{file});
         REQUIRE(info.resolved_file_ranges.size() == 1);
         CHECK(info.resolved_file_ranges[0] ==
-              std::vector<std::pair<std::uint64_t, std::uint64_t>>{{rank - 1, 1}});
+              std::vector<std::pair<std::uint64_t, std::uint64_t>>{{worker - 1, 1}});
       }
     }
   }
 
   SECTION("a scan that reads file_index is refused")
   {
-    as_rank(0, 2);
+    as_worker(0, 2);
     sirius::op::scan::parquet_ingestible_table_info info;
     info.virtual_columns.push_back(sirius::op::scan::bound_virtual_column{
       duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX,
@@ -285,7 +297,7 @@ TEST_CASE("assign_files_to_rank takes this rank's share of a table's files",
       sirius::from_duckdb(duckdb::LogicalType::UBIGINT),
       sirius::op::scan::scan_plan::parquet_virtual_column_kind::FILE_INDEX});
     info.column_ids.emplace_back(duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX);
-    CHECK_THROWS_AS(assign_files_to_rank(info, {"s3://b/0", "s3://b/1"}, params),
+    CHECK_THROWS_AS(assign_files_to_worker(info, {"s3://b/0", "s3://b/1"}, params),
                     sirius::not_implemented_exception);
   }
 }

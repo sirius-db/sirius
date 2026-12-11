@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,12 @@ class LogicalGet;
 /// `ColumnBinding(leaf ordinal, column)`. A scan's column is its base-table column, so the same
 /// column of two scans of one source has the same number, and two flattened subtrees whose leaves
 /// read the same rows can be compared predicate by predicate.
+///
+/// An optional filter is a scan filter DuckDB adds only to prune (such as a sparse `OR`/`IN` filter
+/// or a Top-N's dynamic filter): it is TRUE for every row its query branch needs, so it may remove
+/// other rows. It does not define the rows a tree holds, so `flatten` keeps it on its leaf, apart
+/// from the predicates. A pass that hands the rows one branch computed to another branch must check
+/// that the other branch needs none of the rows they may have lost (`optional_filters_covered`).
 namespace sirius::planner::flat {
 
 enum class leaf_kind { scan, cte_ref, keys, opaque };
@@ -46,12 +53,15 @@ enum class leaf_kind { scan, cte_ref, keys, opaque };
 struct leaf {
   leaf_kind kind;
   duckdb::LogicalOperator* op;
+  /// A scan's optional filters over its leaf columns, each still wrapped as optional
+  std::vector<duckdb::unique_ptr<duckdb::Expression>> optional_filters;
 };
 
 struct flat_tree {
   std::vector<leaf> leaves;
   /// Output binding to its value over the leaf columns
   duckdb::column_binding_map_t<duckdb::unique_ptr<duckdb::Expression>> columns;
+  /// The filters that define the tree's rows; optional filters are on the leaves
   std::vector<duckdb::unique_ptr<duckdb::Expression>> predicates;
 };
 
@@ -84,13 +94,18 @@ duckdb::unique_ptr<duckdb::Expression> resolve(duckdb::Expression const& express
 /// A plain GROUP BY of its one group.
 bool grouped_by_its_group(duckdb::LogicalAggregate const& aggregate);
 
+/// The plain base-table column behind slot @p slot of the column ids of @p get.
+std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot);
+
 /// Flatten @p op into @p tree. Operators other than inner joins, cross products, filters,
-/// projections, scans and (with @p keys) the key source become opaque leaves. False when a
-/// predicate or column cannot be expressed over the leaves.
+/// projections, scans and (with @p keys) the key source become opaque leaves. A scan's filters
+/// become predicates, except its optional filters, which stay on its leaf. False when a predicate
+/// or column cannot be expressed over the leaves.
 bool flatten(duckdb::LogicalOperator& op, flat_tree& tree, key_source* keys);
 
 /// Whether two scans read the same view of the same source, including what selects its rows (two
-/// Iceberg snapshots of the same files are different sources).
+/// Iceberg snapshots of the same files are different sources; a sampled scan draws rows at random
+/// and never matches).
 bool same_source(duckdb::ClientContext& context,
                  duckdb::LogicalGet const& a,
                  duckdb::LogicalGet const& b);
@@ -100,11 +115,53 @@ bool same_rows(duckdb::ClientContext& context, leaf const& a, leaf const& b);
 
 std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expression);
 
-/// Equal, or the same comparison with its operands swapped.
+/// Whether @p a and @p b are the same expression. Unlike `Expression::Equals`, a floating-point
+/// zero is not taken for its negation: an expression that reads a floating-point zero constant
+/// other than as an operand of a comparison (where `-0.0 = 0.0`) is never proven the same.
+[[nodiscard]] bool same_expression(duckdb::Expression const& a, duckdb::Expression const& b);
+
+/// The same expression (`same_expression`), or the same comparison with its operands swapped.
 bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
 
 /// `x = y` between two plain columns.
 std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_equality(
   duckdb::Expression const& predicate);
+
+/// Whether @p a and @p b hold the same rows over their leaf columns. Returns, for each leaf of
+/// @p b, the leaf of @p a that reads the same rows, or nullopt when sameness is not proven.
+///
+/// Both trees must have only scan leaves, and each leaf must read the same rows as exactly one leaf
+/// of the other (so a tree reading one source twice never matches). Their plain `x = y` predicates
+/// must put the same leaf columns into the same equality classes, and their other predicates must
+/// be equal multisets under `same_predicate`. Neither the join order nor the form of the equalities
+/// matters: `a = b AND b = c` matches `a = c AND b = a`. Optional filters are not compared.
+[[nodiscard]] std::optional<std::vector<std::size_t>> same_relation(duckdb::ClientContext& context,
+                                                                    flat_tree const& a,
+                                                                    flat_tree const& b);
+
+/// Whether each optional filter on leaf @p supplier_leaf of @p supplier, read over the columns of
+/// leaf @p user_leaf of @p user, is one of that leaf's optional filters (`same_predicate`). The two
+/// leaves read the same rows. When it holds, the rows read through the supplier's leaf can stand in
+/// for the user's: each row they may lack fails an optional filter of the user's own, so the user
+/// needs none of them.
+[[nodiscard]] bool optional_filters_covered(flat_tree const& supplier,
+                                            std::size_t supplier_leaf,
+                                            flat_tree const& user,
+                                            std::size_t user_leaf);
+
+/// Whether a column value or predicate of @p tree can throw when evaluated
+/// (`duckdb::Expression::CanThrow`).
+[[nodiscard]] bool can_throw(flat_tree const& tree);
+
+/// A copy of @p expression, an expression over the canonical leaf columns of one tree, with each
+/// column `(leaf, c)` renamed `(leaf_of[leaf], c)`. Throws `sirius::internal_exception` if any
+/// referenced leaf ordinal is out of range for @p leaf_of.
+[[nodiscard]] duckdb::unique_ptr<duckdb::Expression> remap_leaves(
+  duckdb::Expression const& expression, std::span<std::size_t const> leaf_of);
+
+/// Keep an optional scan filter term on @p kept_get only when @p dropped_get carries an equal
+/// optional filter (`same_expression`) on the same base column.
+void intersect_optional_filters(duckdb::LogicalGet& kept_get,
+                                duckdb::LogicalGet const& dropped_get);
 
 }  // namespace sirius::planner::flat

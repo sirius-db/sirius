@@ -457,6 +457,10 @@ class SiriusContext : public ClientContextState {
     uint64_t exists_minmax_rewrites = 0;
     // Aggregates pushed below a join that only adds group-by payload, in captured plans.
     uint64_t partial_aggregate_pushdowns = 0;
+    // Pairs of equal joins computed once as a materialized CTE, in captured plans.
+    uint64_t equal_join_shares = 0;
+    // IN subqueries whose aggregates the outer query reuses, per captured plan.
+    uint64_t subquery_aggregate_reuses = 0;
     // One count per declined planning attempt, including when gpu_execution is off.
     uint64_t provider_internal_skips          = 0;
     uint64_t hidden_catalog_skips             = 0;
@@ -530,7 +534,7 @@ class SiriusContext : public ClientContextState {
   void QueryBegin(ClientContext& context) final;
 
   /// \brief Called at the end of a query execution. Releases nothing; slot
-  /// ownership is scope-bound (StandaloneQueryScope/SlotGuard).
+  /// ownership is scope-bound (AdmittedQuery, ActiveQuery, or the maintenance SlotGuard).
   void QueryEnd() final;
 
   /// \brief Called at the end of a query execution with context.
@@ -631,6 +635,8 @@ class SiriusContext : public ClientContextState {
   void observe_native_checkpoint_for_testing(ClientContext& context,
                                              std::string_view phase,
                                              uint64_t iteration = 0);
+  // May throw to exercise rollback after repository registration, before creator registration.
+  std::function<void(sirius::query_id_t)> window_repository_hook_for_testing;
   std::function<void()> cpu_replay_hook_for_testing;
   std::function<void()> cpu_replay_query_hook_for_testing;
   void before_cpu_replay_for_testing(ClientContext& context);
@@ -705,90 +711,105 @@ class SiriusContext : public ClientContextState {
     sirius::exec::query_admission::permit permit_;
   };
 
-  /**
-   * @brief Full execution-window RAII: begin mutations + slot acquire in the
-   * constructor; an explicit finish() runs the mandatory per-query cleanup
-   * (and may throw); the destructor is a noexcept backstop that runs only when
-   * finish() did not complete — it attempts the cleanup once, marks the
-   * runtime UNAVAILABLE if that fails, and always releases the slot.
-   *
-   * Permit ownership is transferable; release is exactly-once by construction.
-   * DuckDB's QueryEnd delivery
-   * (unreliable for abandoned results) plays no part in slot ownership.
-   */
-  class StandaloneQueryScope {
-   public:
-    enum class lease_release_state : uint8_t {
-      not_entered,
-      released,
-      begin_failed,
-      cleanup_failed
-    };
-    struct lease_release_result {
-      lease_release_state state = lease_release_state::not_entered;
-      std::size_t keys_released = 0;
-    };
+ private:
+  struct WindowRegistration;
 
+ public:
+  class ActiveQuery;
+  class StandaloneQueryScope;
+
+  /// A successful retirement. Cleanup failures propagate as exceptions and produce no outcome.
+  class RetiredQuery {
+   public:
+    struct lease_release_result {
+      std::size_t keys_released;
+    };
+    [[nodiscard]] lease_release_result lease_release() const noexcept { return release_; }
+    [[nodiscard]] const std::optional<sirius::transparent::failure_cause>& failure() const& noexcept
+    {
+      return failure_;
+    }
+    [[nodiscard]] std::optional<sirius::transparent::failure_cause> failure() && noexcept
+    {
+      return std::move(failure_);
+    }
+
+   private:
+    friend class ActiveQuery;
+    RetiredQuery(std::size_t keys, std::optional<sirius::transparent::failure_cause> failure)
+      : release_{keys}, failure_(std::move(failure))
+    {
+    }
+    lease_release_result release_;
+    std::optional<sirius::transparent::failure_cause> failure_;
+  };
+
+  /// Acquire can block. An unopened permit counts as an active query, blocks maintenance
+  /// (including pin_table), and delays shutdown's unbounded wait for idle. No thread polls the
+  /// predicate while the permit is parked. Open, transfer, or release it promptly, before
+  /// waiting for capacity whose release depends on this owner. Transfer requires exclusive access.
+  class AdmittedQuery {
+   public:
+    /// The runtime and callback captures must outlive retirement. Admission, execution and
+    /// scan workers can poll on different threads, including concurrently. The predicate
+    /// must be thread-safe, nonblocking and nonthrowing.
+    [[nodiscard]] static AdmittedQuery acquire(SiriusContext& runtime,
+                                               std::function<bool()> interrupted = {});
+    AdmittedQuery(AdmittedQuery&&) noexcept = default;
+    [[nodiscard]] ActiveQuery open(std::string_view label) &&;
+
+   private:
+    friend class StandaloneQueryScope;
+    AdmittedQuery(SiriusContext& runtime,
+                  sirius::exec::query_admission::permit permit,
+                  std::function<bool()> interrupted)
+      : runtime_(runtime), permit_(std::move(permit)), interrupted_(std::move(interrupted))
+    {
+    }
+    ActiveQuery open(std::string_view label, ClientContext* host) &&;
+    SiriusContext& runtime_;
+    sirius::exec::query_admission::permit permit_;
+    std::function<bool()> interrupted_;
+  };
+
+  /// Owns a registered execution until finish or the noexcept unwind backstop. Workers can
+  /// call query_id and report_failure concurrently while ownership is stable. Synchronize
+  /// handoff to a new owner and join those callers before moving, finishing or destroying it.
+  class ActiveQuery {
+   public:
+    ActiveQuery(ActiveQuery&&) noexcept;
+    ~ActiveQuery() noexcept;
+    [[nodiscard]] sirius::query_id_t query_id() const;
+    /// The first terminal result wins. Every fatal device error still affects runtime health.
+    void report_failure(std::exception_ptr error) const;
+    RetiredQuery finish() &&;
+
+   private:
+    friend class AdmittedQuery;
+    friend class StandaloneQueryScope;
+    friend class ::sirius::sirius_engine;
+    SiriusContext& runtime() const;
+    explicit ActiveQuery(std::unique_ptr<WindowRegistration> registration) noexcept;
+    WindowRegistration& registration() const;
+    std::unique_ptr<WindowRegistration> registration_;
+  };
+
+  /// DuckDB supplies the connection association and query settings to the same opening path.
+  class StandaloneQueryScope : private ActiveQuery {
+   public:
     StandaloneQueryScope(
       SiriusContext& ctx,
       ClientContext& context,
-      std::string_view window_label,
+      std::string_view label,
       sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query);
-    ~StandaloneQueryScope() noexcept;
-    StandaloneQueryScope(const StandaloneQueryScope&)            = delete;
-    StandaloneQueryScope& operator=(const StandaloneQueryScope&) = delete;
-
-    /// \brief Run the mandatory per-query cleanup and release the slot. May
-    /// throw (the query then errors); the destructor will not run the cleanup
-    /// again after a finish() attempt — a mandatory-cleanup failure marks the
-    /// runtime UNAVAILABLE instead of risking a second pass over half-cleaned
-    /// state. Slot release is guaranteed on every path by a non-throwing
-    /// releaser; all window logging is best-effort and can neither retain the
-    /// slot nor poison the runtime.
-    void finish();
-    [[nodiscard]] sirius::transparent::failure_cause failure() const
-    {
-      return completion_->failure();
-    }
-    [[nodiscard]] bool non_rollbackable_state() const
-    {
-      return completion_->non_rollbackable_state;
-    }
-    [[nodiscard]] std::shared_ptr<sirius::op::scan::test_injections const> injections() const
-    {
-      return completion_->injections;
-    }
-    void report_failure(std::exception_ptr error) { completion_->report_error(std::move(error)); }
-
-    /// \brief This window's query id — the key its data repositories are registered under.
-    /// Pass it to the execution path (sirius_execute_query) so operators wire into this
-    /// query's manager rather than a shared one.
-    [[nodiscard]] sirius::query_id_t query_id() const noexcept { return window_id_; }
-    [[nodiscard]] lease_release_result lease_release() const noexcept { return lease_release_; }
-
-   private:
-    enum class scope_state : uint8_t { ACTIVE, FINISHED, FAILED };
-    /// Best-effort window begin/end log line — never throws.
-    void log_window_event(char const* event, char const* outcome) const noexcept;
-    SiriusContext& ctx_;
-    sirius::exec::query_admission::permit permit_;
-    shared_ptr<SiriusConnectionState> connection_state_;
-    void release() noexcept;
-    /// This window's query id; see sirius::query_id_t.
-    sirius::query_id_t window_id_;
-    uint64_t connection_id_;
-    uint64_t query_ordinal_;
-    /// Pool-stat tags carrying the full window key, rendered into fixed
-    /// buffers before the slot is acquired so the logging paths between
-    /// acquire and release do not depend on allocation. Release itself is
-    /// guaranteed by the try/catch structure and the noexcept backstops, not
-    /// by an absence of allocation in the window body.
-    char begin_tag_[192] = {};
-    char end_tag_[192]   = {};
-    scope_state state_   = scope_state::ACTIVE;
-    lease_release_result lease_release_;
-    bool inject_cleanup_failure_ = false;
-    std::shared_ptr<sirius::pipeline::completion_handler> completion_;
+    StandaloneQueryScope(StandaloneQueryScope&&) = delete;
+    using ActiveQuery::finish;
+    using ActiveQuery::query_id;
+    using ActiveQuery::report_failure;
+    [[nodiscard]] bool non_rollbackable_state() const;
+    [[nodiscard]] std::shared_ptr<sirius::op::scan::test_injections const> injections() const;
+    /// Snapshot for recording failure telemetry even when the subsequent cleanup throws.
+    [[nodiscard]] sirius::transparent::failure_cause failure() const;
   };
 
   /// \brief Restore the cuDF global pinned memory resource and threshold that
@@ -898,11 +919,20 @@ class SiriusContext : public ClientContextState {
     sirius::operator_params const& params);
 
   /// \brief Numbers a distributed query planned on @p context, from 1, and ties it to the
-  /// connection's execution window. Every rank runs the same statements, so the same query gets
+  /// connection's execution window. Every worker runs the same statements, so the same query gets
   /// the same number, and its exchanges the same stream ids. That holds for one statement stream
   /// only, so one connection per process runs distributed queries.
-  /// @throws sirius::invalid_input_exception when another connection already runs them.
-  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context);
+  /// @param assigned Nonzero: the number to use, chosen by whoever sends every worker its
+  /// statements (`sirius_distributed_query_id`). Gaps are fine: the numbers skipped here are
+  /// retired at once, since this worker never hands them out.
+  /// @throws sirius::invalid_input_exception when another connection already runs them, or
+  /// when @p assigned does not exceed the last number used (a plan rebuilt within the statement
+  /// that numbered it).
+  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context, uint64_t assigned = 0);
+
+  /// \brief Shuts the exchange down, freeing its listener port and shared-memory mirrors. For a
+  /// process about to exit; release_resources() does the same on teardown.
+  void shutdown_exchange();
 
   /// \brief @p context is closing: if it runs distributed queries, the next connection to plan
   /// one takes over, and numbering continues where it stopped.
@@ -916,7 +946,7 @@ class SiriusContext : public ClientContextState {
     std::shared_ptr<sirius::exchange::exchange_service> service);
 
   /// \brief This process's distributed session, or null until its first distributed use (a
-  /// distributed plan, or SET sirius_exchange_rank with the peers set). Once set, it stays until
+  /// distributed plan, or SET sirius_exchange_worker with the peers set). Once set, it stays until
   /// this context is destroyed.
   [[nodiscard]] sirius::exchange::distributed_session* distributed() const noexcept
   {
@@ -928,7 +958,7 @@ class SiriusContext : public ClientContextState {
   void adopt_distributed_query(ClientContext& context, uint64_t query);
 
   /// \brief Window @p window's query failed with @p error: if it is a distributed query, every
-  /// peer's run of it fails too, rather than waiting for this rank's batches.
+  /// peer's run of it fails too, rather than waiting for this worker's batches.
   void abort_distributed_query(sirius::query_id_t window, std::exception_ptr const& error) noexcept;
 
   /// \brief Whether the Sirius context has been initialized (config loaded, GPU ready).
@@ -976,6 +1006,11 @@ class SiriusContext : public ClientContextState {
 
   /// \brief Record @p count aggregates pushed below a join that only adds group-by payload.
   void record_partial_aggregate_pushdowns(uint64_t count) noexcept;
+
+  /// \brief Record @p count pairs of equal joins computed once, as a materialized CTE.
+  void record_equal_join_shares(uint64_t count) noexcept;
+  /// \brief Record @p count IN subqueries whose aggregates the outer query reuses.
+  void record_subquery_aggregate_reuses(uint64_t count) noexcept;
 
   /// \brief Record a fresh split rejected because it belongs to another scan contract.
   void record_transparent_certificate_mismatch() noexcept;
@@ -1026,16 +1061,10 @@ class SiriusContext : public ClientContextState {
   /// window (it releases and throws instead of running any shared mutation).
   sirius::exec::query_admission::permit acquire_query_lifecycle_slot(
     ClientContext* context, sirius::exec::query_admission::access kind);
-  /// The begin-of-window shared mutations (repository-manager registration and
-  /// the query's task_creator state) — runs INSIDE the held slot, right after
-  /// acquire and the health check. Plans are normally generated before this
-  /// under a SlotGuard (a streaming fragment in build(), the transparent path at
-  /// finalize), so planning must not depend on state set here.
-  /// GPU admission happens later, in sirius_engine::initialize_internal().
-  void begin_execution_window(ClientContext& context,
-                              sirius::query_id_t query_id,
-                              std::string_view window_label,
-                              std::string_view pool_tag);
+  sirius::exec::query_admission::permit acquire_window_permit(
+    sirius::exec::query_admission::access kind,
+    const std::function<bool()>& interrupted,
+    const sirius::exec::query_admission::permit* writer = nullptr);
   /// Retire work and release query state inside the held admission permit; may throw. Only the
   /// mandatory steps (query/drain/repositories/scan/task resets) can throw out of it — telemetry
   /// and logging inside are best-effort and never abort the remaining steps. @p query_id selects
@@ -1047,8 +1076,8 @@ class SiriusContext : public ClientContextState {
   /// Release creator state, plan, repositories and scan providers after work retirement.
   /// A failure stops release; remaining owners stay registered for the shutdown backstop.
   std::size_t release_query_state(sirius::query_id_t query_id, bool inject_failure);
-  /// noexcept variant for the StandaloneQueryScope destructor backstop: one
-  /// attempt; on failure marks the runtime UNAVAILABLE.
+  /// Roll back a partially opened lifecycle gate or retire an unfinished active window.
+  /// Attempts mandatory cleanup once and marks the runtime unavailable on failure.
   void run_mandatory_cleanup_backstop(sirius::query_id_t query_id,
                                       std::string_view end_tag) noexcept;
 
@@ -1129,6 +1158,8 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> transparent_fallback_replan_count_{0};
   std::atomic<uint64_t> exists_minmax_rewrite_count_{0};
   std::atomic<uint64_t> partial_aggregate_pushdown_count_{0};
+  std::atomic<uint64_t> equal_join_share_count_{0};
+  std::atomic<uint64_t> subquery_aggregate_reuse_count_{0};
   std::atomic<uint64_t> transparent_provider_internal_skip_count_{0};
   std::atomic<uint64_t> transparent_hidden_catalog_skip_count_{0};
   std::shared_ptr<sirius::op::scan::physical_check_counters> physical_counters_ =

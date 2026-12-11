@@ -246,7 +246,7 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.mark", o.mark_join_build_switch_ratio)(
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(
     "op.df_multi", o.enable_dynamic_filter_multi_partition)("op.peers", o.exchange_peers)(
-    "op.rank", o.exchange_rank)("op.staging", o.exchange_host_staging)(
+    "op.worker", o.exchange_worker)("op.staging", o.exchange_host_staging)(
     "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_rg_prune",
                                                     o.enable_dynamic_filter_row_group_pruning)(
     "op.df_cover", o.dynamic_filter_domain_coverage_threshold)(
@@ -257,7 +257,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.cm", o.enable_compressed_materialization)("op.dict", o.enable_dictionary_carrier)(
     "op.unique", o.prove_unique_keys)("op.unique_bytes", o.unique_exact_max_bytes)(
     "op.dense", o.enable_dense_count_join)("op.delim", o.enable_delim_aggregate_reuse)(
-    "op.minmax", o.enable_exists_minmax_rewrite)(
+    "op.equal_joins", o.enable_equal_join_sharing)(
+    "op.subquery_aggregates", o.enable_subquery_aggregate_reuse)("op.minmax",
+                                                                 o.enable_exists_minmax_rewrite)(
     "op.partial", o.enable_partial_aggregate_below_join)("op.carry", o.enable_subquery_key_carry)(
     "op.exists", o.enable_exists_from_aggregate)("op.footer_remote",
                                                  o.parquet_footer_statistics_max_remote_reads)(
@@ -627,6 +629,8 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.enable_dictionary_carrier);
   CHECK_FALSE(o.enable_dense_count_join);
   CHECK_FALSE(o.enable_delim_aggregate_reuse);
+  CHECK_FALSE(o.enable_equal_join_sharing);
+  CHECK_FALSE(o.enable_subquery_aggregate_reuse);
   CHECK_FALSE(o.prove_unique_keys);
   CHECK(o.unique_exact_max_bytes == 256 * MiB);
   CHECK_FALSE(o.enable_exists_minmax_rewrite);

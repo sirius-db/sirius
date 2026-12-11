@@ -1,4 +1,4 @@
-UCX 1.22.0: build only libraries and package metadata.
+UCX 1.21.1: build only libraries and package metadata.
 
 --- a/Makefile.am
 +++ b/Makefile.am

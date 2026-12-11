@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -308,6 +309,24 @@ class Plan {
     sirius_plan* result      = nullptr;
     sirius_error* diagnostic = nullptr;
     const auto status        = sirius_plan_from_root(root.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Plan(result);
+  }
+
+  /// Decode a binary Substrait plan into an owned physical plan without opening
+  /// sources or initializing a GPU. The bytes are borrowed only during this call.
+  /// Malformed or unsupported plans return ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto plan = sirius::Plan::from_substrait(bytes);
+  /// if (!plan) return std::unexpected(plan.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<Plan, Error> from_substrait(
+    std::span<const std::uint8_t> bytes) noexcept
+  {
+    sirius_plan* result      = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_from_substrait(bytes.data(), bytes.size(), &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Plan(result);
   }

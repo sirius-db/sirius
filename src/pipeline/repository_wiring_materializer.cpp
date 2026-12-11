@@ -50,7 +50,7 @@ op::sirius_physical_operator& destination_operator(const repository_wiring& wiri
                                                : dest_pipeline.get_operators()[0].get();
 }
 
-//! A producer behind a FULL barrier, which the consumer waits for before it can start.
+//! A producer the consumer waits for before it can start.
 struct gating_producer {
   std::weak_ptr<sirius_pipeline> pipeline;
   std::int64_t priority;
@@ -61,7 +61,8 @@ struct spill_consumer {
   std::vector<gating_producer> gates;
 };
 
-//! -1 when @p consumer is running or can start, else the latest priority it waits for.
+//! -1 when @p consumer has created a task or all its gating producers have finished, else the
+//! latest priority among the unfinished ones.
 std::int64_t consumer_rank(const spill_consumer& consumer)
 {
   if (auto pipeline = consumer.pipeline.lock(); pipeline && pipeline->get_tasks_created() > 0) {
@@ -126,12 +127,18 @@ std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill
   for (const auto& wiring : wirings) {
     auto [it, inserted] = consumer_index.try_emplace(wiring.dest_pipeline.get(), consumers.size());
     if (inserted) { consumers.push_back({wiring.dest_pipeline, {}}); }
-    if (wiring.barrier_type == op::MemoryBarrierType::FULL) {
+    auto const& dest_op = destination_operator(wiring);
+    // A PIPELINE input is consumed as it arrives, and a UNION drains its arms in turn, so neither
+    // waits for its producer to finish.
+    auto const streams = wiring.barrier_type == op::MemoryBarrierType::PIPELINE ||
+                         (wiring.barrier_type == op::MemoryBarrierType::PARTIAL &&
+                          dest_op.type == op::SiriusPhysicalOperatorType::UNION);
+    if (!streams) {
       consumers[it->second].gates.push_back(
         {wiring.source_pipeline,
          static_cast<std::int64_t>(wiring.source_pipeline->get_priority())});
     }
-    auto const op_id = destination_operator(wiring).get_operator_id();
+    auto const op_id = dest_op.get_operator_id();
     repository_consumer.emplace(data_repo_manager.get_repository(op_id, wiring.port_id).get(),
                                 it->second);
   }

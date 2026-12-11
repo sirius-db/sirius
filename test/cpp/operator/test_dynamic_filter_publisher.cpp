@@ -54,8 +54,9 @@
  * `test_dynamic_filter_source_policy.cpp`.
  */
 
+#include "cudf/column_data_buffer.hpp"
 #include "op/dynamic_filter/bloom_sizing.hpp"
-#include "op/dynamic_filter/cross_rank_filter_merge.hpp"
+#include "op/dynamic_filter/cross_worker_filter_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
@@ -292,11 +293,11 @@ std::unique_ptr<cudf::column> make_string_values(publisher_fixture const& fixtur
                           offsets.size() * sizeof(cudf::size_type),
                           cudaMemcpyHostToDevice,
                           fixture.stream.get()) == cudaSuccess);
-  rmm::device_buffer chars_buf{chars.data(), chars.size(), fixture.stream, mr};
+  auto chars_buf = sirius::copy_column_data_buffer(chars.data(), chars.size(), fixture.stream, mr);
   fixture.stream.sync();
   return cudf::make_strings_column(n,
                                    std::move(offsets_col),
-                                   std::move(chars_buf),
+                                   sirius::strings_data_buffer(std::move(chars_buf)),
                                    0,
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
@@ -2207,8 +2208,8 @@ TEST_CASE("the plan reports replica presence per device", "[dynamic_filter][publ
 
 namespace {
 
-/// Records the calls a publication makes to its cross-rank merge; merges nothing.
-struct recording_merge final : sirius::op::cross_rank_filter_merge {
+/// Records the calls a publication makes to its cross-worker merge; merges nothing.
+struct recording_merge final : sirius::op::cross_worker_filter_merge {
   std::size_t merges = 0;
   std::size_t leaves = 0;
   /// Per admitted key, whether the last merge() was handed a filter.
@@ -2229,7 +2230,7 @@ struct recording_merge final : sirius::op::cross_rank_filter_merge {
   void leave() noexcept override { ++leaves; }
 };
 
-/// The policy a cross-rank merge needs: Blooms only, of one size, no shortcuts, no zone maps.
+/// The policy a cross-worker merge needs: Blooms only, of one size, no shortcuts, no zone maps.
 sirius::op::dynamic_filter_publication_policy merged_policy(std::size_t bloom_keys)
 {
   return {.emit_zone_map_filters         = false,
@@ -2255,14 +2256,14 @@ dynamic_filter_publish_plan one_key_plan(
                                    std::move(targets),
                                    std::move(fixture.replica_spaces),
                                    {.emit_zone_map_filters = true}};
-  if (merge) { plan.set_cross_rank_merge(std::move(merge), merged_policy(4096)); }
+  if (merge) { plan.set_cross_worker_merge(std::move(merge), merged_policy(4096)); }
   return plan;
 }
 
 }  // namespace
 
-TEST_CASE("a publication with a cross-rank merge hands it each key's Bloom of the policy's size",
-          "[dynamic_filter][publisher][cross_rank]")
+TEST_CASE("a publication with a cross-worker merge hands it each key's Bloom of the policy's size",
+          "[dynamic_filter][publisher][cross_worker]")
 {
   publisher_fixture fixture;
   // Three rows: on its own the publisher would pick the raw small IN-list, and a zone map.
@@ -2297,8 +2298,8 @@ TEST_CASE("a publication with a cross-rank merge hands it each key's Bloom of th
   }
 }
 
-TEST_CASE("an empty build with a cross-rank merge still takes part in it",
-          "[dynamic_filter][publisher][cross_rank]")
+TEST_CASE("an empty build with a cross-worker merge still takes part in it",
+          "[dynamic_filter][publisher][cross_worker]")
 {
   publisher_fixture fixture;
   fixture.add_key_column(0);
@@ -2312,8 +2313,8 @@ TEST_CASE("an empty build with a cross-rank merge still takes part in it",
   CHECK(merge->leaves == 0);
 }
 
-TEST_CASE("a session closed before any build leaves its cross-rank merge once",
-          "[dynamic_filter][publisher][cross_rank]")
+TEST_CASE("a session closed before any build leaves its cross-worker merge once",
+          "[dynamic_filter][publisher][cross_worker]")
 {
   publisher_fixture fixture;
   auto merge = std::make_shared<recording_merge>();
@@ -2382,7 +2383,7 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     if (s.merge) {
       auto policy            = merged_policy(4096);
       policy.emit_key_ranges = s.emit;
-      plan.set_cross_rank_merge(s.merge, policy);
+      plan.set_cross_worker_merge(s.merge, policy);
     }
     auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
     REQUIRE(outcome.membership_filters_built == 1);
@@ -2471,7 +2472,7 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     CHECK_FALSE(publish({.consumer_asks = false}).has_value());
   }
 
-  SECTION("no range under a cross-rank merge, which adds the other ranks' keys")
+  SECTION("no range under a cross-worker merge, which adds the other workers' keys")
   {
     fixture.add_key_column(3);
     CHECK_FALSE(publish({.merge = std::make_shared<recording_merge>()}).has_value());

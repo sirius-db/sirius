@@ -20,14 +20,18 @@
 #include "planner/connector_registry.hpp"
 #include "planner/delim_cte_proof.hpp"
 #include "planner/delim_cte_rewrites.hpp"
+#include "planner/equal_join_sharing.hpp"
+#include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
+#include "planner/subquery_aggregate_reuse.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
+#include <duckdb/common/multi_file/multi_file_states.hpp>
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
@@ -43,6 +47,7 @@
 #include <util/duckdb_error_message.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -220,6 +225,9 @@ void preserve_parquet_bindings(duckdb::LogicalOperator const& from,
       // Serialization rebinds the wildcard and loses Hive pruning. Copy the verified
       // bind data instead; DuckDB gives the copy its own materialized file list.
       copied.bind_data = original.bind_data->Copy();
+      // The copy may have bound the scan's first file alone (scoped_first_file_rebind).
+      copied.parameters     = original.parameters;
+      copied.returned_types = original.returned_types;
       copy_parquet_scan_row_count(original, copied);
     }
   }
@@ -396,6 +404,53 @@ class scoped_parquet_metadata_cache {
   bool _active  = false;
 };
 
+// A plan copy binds every Parquet scan again, and the bind of a wildcard lists its directory and
+// asks the file system about every entry: 14 s for a table of 112,253 files, per scan and per
+// copy. `preserve_parquet_bindings` replaces the bind data of the copy, so the copy only has to
+// bind to the same schema. While the plan is copied each such scan names its first bound file in
+// place of the wildcard: without union_by_name that file is where the original bind read the
+// schema. The original plan has its parameters back when this goes out of scope.
+class scoped_first_file_rebind {
+ public:
+  scoped_first_file_rebind(duckdb::LogicalOperator const& plan, duckdb::ClientContext& context)
+  {
+    // The plan is this connection's own and no other thread reads it during the copy.
+    visit(const_cast<duckdb::LogicalOperator&>(plan), context);
+  }
+  ~scoped_first_file_rebind()
+  {
+    for (auto& [get, parameters] : _swapped) {
+      get->parameters = std::move(parameters);
+    }
+  }
+  scoped_first_file_rebind(scoped_first_file_rebind const&)            = delete;
+  scoped_first_file_rebind& operator=(scoped_first_file_rebind const&) = delete;
+
+  [[nodiscard]] bool active() const noexcept { return !_swapped.empty(); }
+
+ private:
+  void visit(duckdb::LogicalOperator& op, duckdb::ClientContext& context)
+  {
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+      auto& get          = op.Cast<duckdb::LogicalGet>();
+      auto const* source = sirius::planner::lookup_connector(get, context);
+      auto const* bind   = dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get());
+      if (source != nullptr &&
+          (source->function_name == "read_parquet" || source->function_name == "parquet_scan") &&
+          bind != nullptr && bind->file_list && !bind->file_options.union_by_name &&
+          get.parameters.size() == 1 && bind->file_list->GetTotalFileCount() > 1) {
+        _swapped.emplace_back(&get, get.parameters);
+        get.parameters = {duckdb::Value(bind->file_list->GetFirstFile().path)};
+      }
+    }
+    for (auto& child : op.children) {
+      visit(*child, context);
+    }
+  }
+
+  std::vector<std::pair<duckdb::LogicalGet*, duckdb::vector<duckdb::Value>>> _swapped;
+};
+
 }  // namespace
 
 duckdb::unique_ptr<duckdb::LogicalOperator> copy_logical_plan(duckdb::LogicalOperator const& plan,
@@ -403,6 +458,19 @@ duckdb::unique_ptr<duckdb::LogicalOperator> copy_logical_plan(duckdb::LogicalOpe
 {
   auto copy = [&] {
     scoped_parquet_metadata_cache const cache{context};
+    {
+      scoped_first_file_rebind const first_file{plan, context};
+      if (first_file.active()) {
+        try {
+          return plan.Copy(context);
+        } catch (std::exception& e) {
+          // The first file did not bind as the wildcard had (its name reads as a pattern, or a
+          // schema that is not the first file's): copy with the wildcard, as before.
+          SIRIUS_LOG_INFO("Transparent execution: plan copy binds the wildcard again: {}",
+                          sirius::sanitized_message(e));
+        }
+      }
+    }
     return plan.Copy(context);
   }();
   preserve_parquet_bindings(plan, *copy, context);
@@ -453,58 +521,73 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     }
     conn_state->set_captured_original_views(
       sirius::op::scan::capture_bound_read_views(*captured, context));
-    // The subquery rewrites on @p copy; returns the subqueries the EXISTS rewrite replaced. A
-    // rewrite that fails is left out by starting over from a fresh copy. The delim reuse runs
-    // first, so its failure starts over before the EXISTS rewrite has replaced anything.
-    auto const rewrite_subqueries =
-      [&](duckdb::unique_ptr<duckdb::LogicalOperator>& copy) -> std::size_t {
-      if (plan_optimization_enabled(context,
-                                    &sirius::operator_params::enable_delim_aggregate_reuse)) {
-        try {
-          sirius::planner::reuse_delim_rows_for_subquery_aggregates(
-            context, input.optimizer.binder, copy);
-        } catch (std::exception& e) {
-          SIRIUS_LOG_WARN(
-            "Transparent execution: delim aggregate reuse failed, planning without it: {}",
-            sirius::sanitized_message(e));
-          copy = copy_logical_plan(*captured, context);
-        }
-      }
-      if (!plan_optimization_enabled(context,
-                                     &sirius::operator_params::enable_exists_minmax_rewrite)) {
-        return 0;
-      }
-      try {
-        return sirius::planner::rewrite_correlated_inequality_exists(
-          context, input.optimizer.binder, copy, gpu_memory_budget(context));
-      } catch (std::exception& e) {
-        SIRIUS_LOG_WARN(
-          "Transparent execution: EXISTS MIN/MAX rewrite failed, planning without it: {}",
-          sirius::sanitized_message(e));
-        copy = copy_logical_plan(*captured, context);
-        return 0;
-      }
-    };
-    auto copy                     = copy_logical_plan(*captured, context);
-    auto exists_rewrites          = rewrite_subqueries(copy);
+
+    std::size_t exists_rewrites   = 0;
+    std::size_t shared_joins      = 0;
+    std::size_t reused_aggregates = 0;
     std::size_t pushed_aggregates = 0;
-    if (plan_optimization_enabled(context,
-                                  &sirius::operator_params::enable_partial_aggregate_below_join)) {
-      try {
-        pushed_aggregates =
-          sirius::planner::push_partial_aggregates_below_joins(
-            context, input.optimizer.binder, copy, partial_aggregate_pushdown_thresholds(context))
-            .pushed;
-      } catch (std::exception& e) {
-        SIRIUS_LOG_WARN(
-          "Transparent execution: partial aggregate pushdown failed, planning without it: {}",
-          sirius::sanitized_message(e));
-        copy            = copy_logical_plan(*captured, context);
-        exists_rewrites = rewrite_subqueries(copy);
-      }
-    }
+    using plan_ptr                = duckdb::unique_ptr<duckdb::LogicalOperator>;
+    using step                    = optimizer_pass_step<plan_ptr>;
+    std::array<step, 5> const steps{{
+      {"delim aggregate reuse",
+       plan_optimization_enabled(context, &sirius::operator_params::enable_delim_aggregate_reuse),
+       nullptr,
+       [&](plan_ptr& p) -> std::size_t {
+         sirius::planner::reuse_delim_rows_for_subquery_aggregates(
+           context, input.optimizer.binder, p);
+         return 0;
+       }},
+      {"EXISTS MIN/MAX rewrite",
+       plan_optimization_enabled(context, &sirius::operator_params::enable_exists_minmax_rewrite),
+       &exists_rewrites,
+       [&](plan_ptr& p) {
+         return sirius::planner::rewrite_correlated_inequality_exists(
+           context, input.optimizer.binder, p, gpu_memory_budget(context));
+       }},
+      {"subquery aggregate reuse",
+       plan_optimization_enabled(context,
+                                 &sirius::operator_params::enable_subquery_aggregate_reuse),
+       &reused_aggregates,
+       [&](plan_ptr& p) {
+         // Reuse needs a SEMI or RIGHT_SEMI membership join and the original outer join, before
+         // pushdown can aggregate one of its inputs or sharing can turn it into a CTE read.
+         sirius::planner::convert_mark_joins(context, p);
+         return sirius::planner::reuse_subquery_aggregates(context, input.optimizer.binder, p);
+       }},
+      {"partial aggregate pushdown",
+       plan_optimization_enabled(context,
+                                 &sirius::operator_params::enable_partial_aggregate_below_join),
+       &pushed_aggregates,
+       [&](plan_ptr& p) {
+         return sirius::planner::push_partial_aggregates_below_joins(
+                  context,
+                  input.optimizer.binder,
+                  p,
+                  partial_aggregate_pushdown_thresholds(context))
+           .pushed;
+       }},
+      // Keep sharing after pushdown. A region that pushdown rewrote now has an aggregate leaf,
+      // which sharing declines. Convert any eligible MARK joins that remain in the final plan.
+      {"equal join sharing",
+       plan_optimization_enabled(context, &sirius::operator_params::enable_equal_join_sharing),
+       &shared_joins,
+       [&](plan_ptr& p) {
+         sirius::planner::convert_mark_joins(context, p);
+         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
+       }},
+    }};
+    auto copy = run_optimizer_passes<plan_ptr>(
+      steps,
+      [&] { return copy_logical_plan(*captured, context); },
+      [](char const* step_name, std::exception const& e) {
+        SIRIUS_LOG_WARN("Transparent execution: {} failed, planning without it: {}",
+                        step_name,
+                        sirius::sanitized_message(e));
+      });
     // Recorded once the plan is final, so the counts describe the plan that is captured.
     ctx->record_exists_minmax_rewrites(exists_rewrites);
+    ctx->record_equal_join_shares(shared_joins);
+    ctx->record_subquery_aggregate_reuses(reused_aggregates);
     ctx->record_partial_aggregate_pushdowns(pushed_aggregates);
     conn_state->set_captured_plan(std::move(copy));
   } catch (duckdb::NotImplementedException& e) {

@@ -15,6 +15,7 @@
  */
 
 // sirius
+#include <helper/hugeint.hpp>
 #include <helper/type_conversions.hpp>
 #include <log/logging.hpp>
 #include <op/scan/scan_plan.hpp>
@@ -22,18 +23,85 @@
 // duckdb
 #include <duckdb/common/hive_partitioning.hpp>
 #include <duckdb/common/multi_file/multi_file_reader.hpp>
+#include <duckdb/common/types/value.hpp>
 
 // cudf
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/cudf_utils.hpp>
+#include <cudf/fixed_point/fixed_point.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 
 // standard library
 #include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <unordered_map>
 
 namespace sirius::op::scan {
+namespace {
+
+/**
+ * @brief Convert a non-null DuckDB value to a cuDF scalar.
+ *
+ * The value must have type @p t. Nested types return STRING using `val.ToString()`; unmappable
+ * types throw `InvalidInputException`.
+ */
+[[nodiscard]] std::unique_ptr<cudf::scalar> value_to_cudf_scalar(duckdb::Value const& val,
+                                                                 logical_type const& t,
+                                                                 ::cuda::stream_ref stream)
+{
+  auto const cudf_type = require_cudf_type(t);
+
+  auto make_numeric = [&](auto value) {
+    return std::make_unique<cudf::numeric_scalar<decltype(value)>>(value, true, stream);
+  };
+  switch (cudf_type.id()) {
+    case cudf::type_id::INT8: return make_numeric(val.GetValue<int8_t>());
+    case cudf::type_id::INT16: return make_numeric(val.GetValue<int16_t>());
+    case cudf::type_id::INT32:
+    case cudf::type_id::TIMESTAMP_DAYS: return make_numeric(val.GetValue<int32_t>());
+    case cudf::type_id::INT64:
+    case cudf::type_id::TIMESTAMP_SECONDS:
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+    case cudf::type_id::TIMESTAMP_NANOSECONDS: return make_numeric(val.GetValue<int64_t>());
+    case cudf::type_id::UINT8: return make_numeric(val.GetValue<uint8_t>());
+    case cudf::type_id::UINT16: return make_numeric(val.GetValue<uint16_t>());
+    case cudf::type_id::UINT32: return make_numeric(val.GetValue<uint32_t>());
+    case cudf::type_id::UINT64: return make_numeric(val.GetValue<uint64_t>());
+    case cudf::type_id::FLOAT32: return make_numeric(val.GetValue<float>());
+    case cudf::type_id::FLOAT64: return make_numeric(val.GetValue<double>());
+    case cudf::type_id::BOOL8: return make_numeric(val.GetValue<bool>());
+    case cudf::type_id::STRING:
+      return std::make_unique<cudf::string_scalar>(val.GetValue<std::string>(), true, stream);
+    case cudf::type_id::DECIMAL32:
+      return std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
+        val.GetValueUnsafe<typename numeric::decimal32::rep>(),
+        numeric::scale_type{-static_cast<int32_t>(t.decimal_scale())},
+        true,
+        stream);
+    case cudf::type_id::DECIMAL64:
+      return std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
+        val.GetValueUnsafe<typename numeric::decimal64::rep>(),
+        numeric::scale_type{-static_cast<int32_t>(t.decimal_scale())},
+        true,
+        stream);
+    case cudf::type_id::DECIMAL128: {
+      // HUGEINT and DECIMAL(19..38) both store a duckdb::hugeint_t.
+      return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
+        to_int128(val.GetValueUnsafe<duckdb::hugeint_t>()),
+        numeric::scale_type{cudf_type.scale()},
+        true,
+        stream);
+    }
+    default: return std::make_unique<cudf::string_scalar>(val.ToString(), true, stream);
+  }
+}
+
+}  // namespace
 
 //===----------------------------------------------------------------------===//
 // scan_plan accessors
@@ -218,7 +286,7 @@ owning_table_view assemble_scan_output(scan_plan const& plan,
       // DuckDB's CPU value materialization (hive_partitioning.cpp Value(Unescape(...))).
       auto duckdb_val = duckdb::Value(duckdb::HivePartitioning::Unescape(pval))
                           .DefaultCastAs(sirius::to_duckdb(pcol.type));
-      auto scalar = sirius::value_to_cudf_scalar(duckdb_val, pcol.type, stream);
+      auto scalar = value_to_cudf_scalar(duckdb_val, pcol.type, stream);
       out_cols.push_back(cudf::make_column_from_scalar(*scalar, num_rows, stream, mr));
     }
   }
@@ -317,8 +385,10 @@ scan_plan build_scan_plan(duckdb::vector<duckdb::ColumnIndex> const& column_ids,
     auto const primary_idx = column_ids.at(column_ids_pos).GetPrimaryIndex();
     auto const definition  = virtual_by_id.find(primary_idx);
     if (duckdb::IsVirtualColumn(primary_idx) || definition != virtual_by_id.end()) {
-      // Count and empty markers are execution sentinels, not user columns.
-      if (primary_idx == duckdb::COLUMN_IDENTIFIER_ROW_ID ||
+      // Count and empty markers are execution sentinels, not user columns. An Iceberg scan
+      // binds the row-id column as `_row_id`, with a kind.
+      bool const bound_kind = definition != virtual_by_id.end() && definition->second->kind;
+      if ((primary_idx == duckdb::COLUMN_IDENTIFIER_ROW_ID && !bound_kind) ||
           primary_idx == duckdb::COLUMN_IDENTIFIER_EMPTY) {
         return;
       }
