@@ -5,7 +5,9 @@ target_sources(
           read_view_registry.cpp
           replay_admission.cpp
           connection_provenance.cpp
+          join_dimension_after_aggregate.cpp
           physical_sirius_execution.cpp
           parquet_footer_statistics.cpp
           parquet_footer_statistics_limits.cpp
+          push_narrowing_expressions.cpp
           sirius_optimizer_extension.cpp)

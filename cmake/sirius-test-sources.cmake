@@ -167,6 +167,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
+    test/cpp/integration/test_gpu_execution_narrowing_expression_pushdown.cpp
     test/cpp/integration/test_gpu_execution_subquery_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
     test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
@@ -373,6 +374,8 @@ set(TEST_SOURCES
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
     test/cpp/planner/test_bound_parquet_scan.cpp
     test/cpp/planner/test_build_filter_evidence.cpp
+    test/cpp/planner/test_join_dimension_after_aggregate.cpp
+    test/cpp/planner/test_push_narrowing_expressions.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
     test/cpp/planner/test_duckdb_host_reference_symbols.cpp
