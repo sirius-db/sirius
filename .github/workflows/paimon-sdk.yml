@@ -104,7 +104,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         id: sccache
         with:
-          version: v0.20.1
+          version: v0.21.0
 
       - name: Build and install the stock Paimon SDK
         run: |
