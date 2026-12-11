@@ -69,8 +69,11 @@ interception before a bounded run. CLI details live in [test/fuzz/README.md](tes
 
 **Super Sirius** is the live engine: namespace `sirius`, source under `src/op/` (operators),
 `src/planner/` (plan builders + `sirius_physical_plan_generator.cpp`), `src/pipeline/`,
-`src/cuda/` (GPU kernels). **Read `docs/super-sirius/` before modifying Super Sirius code** —
-see its [README](docs/super-sirius/README.md) for reading order.
+`src/cuda/` (GPU kernels). **Before modifying Super Sirius code, read
+[architecture-overview.md](docs/super-sirius/architecture-overview.md), then the doc for the
+subsystem you are changing** — the [docs README](docs/super-sirius/README.md) maps areas to
+docs. The docs carry contracts and rationale; code details in them can lag, so check those
+against the source.
 
 The I/O layer (`cucascade::io`: local io_uring, native HTTP/1.1 REST over io_uring with kTLS
 or user-space TLS, the pinned `fs_cache`, `cucascade::io::datasource`) comes from the cuCascade submodule, linked as
