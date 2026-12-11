@@ -656,18 +656,22 @@ try {
     return std::nullopt;
   };
   prep_cfg.max_inflight_metadata_jobs = optional_count(prep.max_inflight_metadata_jobs);
-  prep_cfg.max_inflight_dv_jobs       = optional_count(prep.max_inflight_dv_jobs);
-  prep_cfg.lookahead_batches          = optional_count(prep.lookahead_batches);
-  prep_cfg.max_control_work           = optional_count(prep.max_control_work);
-  prep_cfg.drain_quantum              = optional_count(prep.drain_quantum);
-  prep_cfg.coordinator_workers        = optional_count(prep.coordinator_workers);
-  prep_cfg.native_reader_workers      = optional_count(prep.native_reader_workers);
-  prep_cfg.max_native_readers         = optional_count(prep.max_native_readers);
-  prep_cfg.interrupt_check_interval   = prep.interrupt_check_interval.get();
-  prep_cfg.partial_batch              = scan_manager::partial_batch_options{
-                 .min_fill_percent = prep.partial_batch.min_fill_percent.get(),
-                 .min_residence    = prep.partial_batch.min_residence.get(),
-                 .max_residence    = prep.partial_batch.max_residence.get()};
+  prep_cfg.max_permits                = optional_count(prep.max_permits);
+  if (auto legacy_permits = optional_count(prep.max_inflight_dv_jobs)) {
+    SIRIUS_LOG_WARN("preparation.max_inflight_dv_jobs is deprecated; use preparation.max_permits");
+    prep_cfg.max_permits = legacy_permits;
+  }
+  prep_cfg.lookahead_batches        = optional_count(prep.lookahead_batches);
+  prep_cfg.max_control_work         = optional_count(prep.max_control_work);
+  prep_cfg.drain_quantum            = optional_count(prep.drain_quantum);
+  prep_cfg.coordinator_workers      = optional_count(prep.coordinator_workers);
+  prep_cfg.native_reader_workers    = optional_count(prep.native_reader_workers);
+  prep_cfg.max_native_readers       = optional_count(prep.max_native_readers);
+  prep_cfg.interrupt_check_interval = prep.interrupt_check_interval.get();
+  prep_cfg.partial_batch            = scan_manager::partial_batch_options{
+               .min_fill_percent = prep.partial_batch.min_fill_percent.get(),
+               .min_residence    = prep.partial_batch.min_residence.get(),
+               .max_residence    = prep.partial_batch.max_residence.get()};
   sm_cfg.apply_cache_mode();
 
   // -- operators
@@ -859,7 +863,8 @@ config::user_config effective_user_config(const config::user_config& user,
   auto const prep      = prep_cfg.resolve(sm_cfg.thread_pool.num_threads);
   auto& prep_options   = sm.preparation;
   derived(prep_options.max_inflight_metadata_jobs, prep.max_inflight_metadata_jobs);
-  derived(prep_options.max_inflight_dv_jobs, prep.max_inflight_dv_jobs);
+  derived(prep_options.max_permits, prep.max_permits);
+  prep_options.max_inflight_dv_jobs.reset();
   derived(prep_options.lookahead_batches, prep.lookahead_batches);
   derived(prep_options.max_control_work, prep.max_control_work);
   derived(prep_options.drain_quantum, prep.drain_quantum);

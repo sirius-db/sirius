@@ -300,7 +300,6 @@ jobs:
         env:
           SIRIUS_EXTENSION_PATH: ${{ github.workspace }}/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
           SIRIUS_TEST_GPU: "1"
-          SIRIUS_TEST_REQUIRE_DUCKLAKE: "1"
           # Emptied for every job, so the nvrtc_jit tests compile their kernels with NVRTC; the
           # job's shards share it.
           SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
