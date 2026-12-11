@@ -693,6 +693,18 @@ TEST_CASE_METHOD(dense_count_join_fixture,
   auto const& join = dynamic_cast<sirius::op::sirius_physical_hash_join&>(*joins.front());
   CHECK(join.build_counts().has_value());
   CHECK(collect(disabled_plan.get(), T::HASH_GROUP_BY).empty());
+
+  // With stream_right_joins off as well, the join does not count: the aggregate stays above it.
+  sirius::test::scoped_sirius_setting const probe_driven(*con, "stream_right_joins", false);
+  auto plain_plan = generate_sirius_plan(*con, query);
+  REQUIRE(plain_plan);
+  auto const plain_joins = collect(plain_plan.get(), T::HASH_JOIN);
+  REQUIRE(plain_joins.size() == 1);
+  auto const& plain_join =
+    dynamic_cast<sirius::op::sirius_physical_hash_join&>(*plain_joins.front());
+  CHECK_FALSE(plain_join.build_counts().has_value());
+  CHECK_FALSE(plain_join.right_may_stream());
+  CHECK(collect(plain_plan.get(), T::HASH_GROUP_BY).size() == 1);
 }
 
 TEST_CASE_METHOD(dense_count_join_fixture,

@@ -323,6 +323,40 @@ TEST_CASE_METHOD(DenseCountJoinFixture,
 }
 
 TEST_CASE_METHOD(DenseCountJoinFixture,
+                 "gpu_execution dense count-join: a RIGHT join that does not stream its probe",
+                 "[integration][gpu_execution][dense_count_join]")
+{
+  // The join of the streamed test, kept STANDARD two ways: by a build over the hash-table budget,
+  // and by stream_right_joins off, which also leaves the count to a group-by above the join.
+  run_ok("CREATE TABLE dup_cust AS SELECT (i % 150000)::INTEGER c_id FROM range(300000) r(i);");
+  run_ok(
+    "CREATE TABLE some_ord AS SELECT i::BIGINT o_id, (i % 100000)::INTEGER o_cust, "
+    "CASE WHEN i % 3 = 0 THEN NULL ELSE i END o_val FROM range(400000) r(i);");
+  run_ok("CHECKPOINT;");
+  sirius::test::scoped_sirius_setting unfused{*con, "enable_dense_count_join", false};
+  sirius::test::scoped_setting const scan_batch{*con, "scan_task_batch_size", 65536};
+  sirius::test::scoped_setting const concat_batch{*con, "concat_batch_bytes", 65536};
+  auto const compare = [&] {
+    compare_gpu_vs_cpu(
+      "SELECT c_id, o_id, o_val FROM some_ord RIGHT JOIN dup_cust ON o_cust = c_id "
+      "WHERE c_id % 1000 = 0");
+    compare_gpu_vs_cpu(
+      "SELECT c_id, count(o_val) AS c_count FROM some_ord RIGHT JOIN dup_cust ON o_cust = c_id "
+      "GROUP BY c_id");
+  };
+  SECTION("the build is over the hash-table budget")
+  {
+    sirius::test::scoped_setting const standard{*con, "max_build_hash_table_bytes", 1};
+    compare();
+  }
+  SECTION("stream_right_joins is off")
+  {
+    sirius::test::scoped_sirius_setting probe_driven{*con, "stream_right_joins", false};
+    compare();
+  }
+}
+
+TEST_CASE_METHOD(DenseCountJoinFixture,
                  "gpu_execution dense count-join: matched key with only NULL COUNT arguments",
                  "[integration][gpu_execution][dense_count_join]")
 {
