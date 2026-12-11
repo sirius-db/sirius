@@ -278,6 +278,7 @@ bool sirius_pipeline::is_query_terminal() const
   if (!s) { return false; }
   return s->type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR ||
          s->type == op::SiriusPhysicalOperatorType::STREAMING_SINK ||
+         s->type == op::SiriusPhysicalOperatorType::DISCARD_SINK ||
          s->type == op::SiriusPhysicalOperatorType::COPY_TO_FILE;
 }
 

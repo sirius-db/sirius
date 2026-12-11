@@ -1,11 +1,10 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <sirius-c/plan/prepare.h>
+#include "c_api/plan_internal.hpp"
+#include "planner/prepared_plan.hpp"
 
-namespace sirius::planner {
-struct bound_parquet_scan;
-}
+#include <sirius-c/plan/prepare.h>
 
 namespace sirius::scan_manager {
 class sirius_scan_manager;
@@ -19,3 +18,10 @@ void verify_parquet_files(const planner::bound_parquet_scan& scan,
                           sirius_source_check source_check);
 
 }  // namespace sirius::c_api
+
+struct sirius_prepared_plan {
+  std::shared_ptr<duckdb::SiriusContext> engine;
+  sirius::c_api::plan::owner<sirius_plan> plan;
+  std::unique_ptr<const sirius::planner::prepared_node> root;
+  int device_id;
+};

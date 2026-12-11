@@ -1,0 +1,53 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "planner/prepared_expression_lowering.hpp"
+
+#include "c_api/plan_internal.hpp"
+#include "expression/ast/node.hpp"
+#include "sirius/exception.hpp"
+
+#include <type_traits>
+#include <utility>
+
+namespace sirius::planner {
+namespace {
+
+comparison_type lower_comparison(sirius_comparison operation)
+{
+  switch (operation) {
+    case SIRIUS_COMPARISON_EQUAL: return comparison_type::equal;
+    case SIRIUS_COMPARISON_NOT_EQUAL: return comparison_type::not_equal;
+    case SIRIUS_COMPARISON_LESS: return comparison_type::lt;
+    case SIRIUS_COMPARISON_LESS_EQUAL: return comparison_type::le;
+    case SIRIUS_COMPARISON_GREATER: return comparison_type::gt;
+    case SIRIUS_COMPARISON_GREATER_EQUAL: return comparison_type::ge;
+  }
+  throw invalid_input_exception("Unknown prepared comparison");
+}
+
+}  // namespace
+
+std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& expression)
+{
+  const auto type =
+    logical_type::make(expression.type == SIRIUS_TYPE_INT64 ? type_id::BIGINT : type_id::BOOLEAN);
+  return std::visit(
+    [&]<typename T>(const T& value) -> std::unique_ptr<ast::node> {
+      if constexpr (std::is_same_v<T, c_api::plan::column>) {
+        if (!std::in_range<uint32_t>(value.index)) {
+          throw not_implemented_exception("Prepared column index is too large to lower");
+        }
+        return std::make_unique<ast::node>(
+          ast::reference{static_cast<uint32_t>(value.index), type});
+      } else if constexpr (std::is_same_v<T, c_api::plan::comparison>) {
+        return std::make_unique<ast::node>(
+          ast::comparison{lower_comparison(value.operation),
+                          lower_prepared_expression(*value.left),
+                          lower_prepared_expression(*value.right)});
+      } else {
+        return std::make_unique<ast::node>(ast::constant{value, type});
+      }
+    },
+    expression.value);
+}
+
+}  // namespace sirius::planner

@@ -11,6 +11,7 @@
 #pragma once
 
 #include <sirius-c/context/context.h>
+#include <sirius-c/plan/execution.h>
 #include <sirius-c/plan/plan.h>
 
 #ifdef __cplusplus
@@ -143,6 +144,19 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare_with(const sirius_context* co
  */
 SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan* prepared)
   SIRIUS_C_NOEXCEPT;
+
+/** Consume *prepared, lower the plan synchronously and dispatch execution.
+ *
+ * prepared, *prepared, out_execution and out_reader are required. After argument validation,
+ * *prepared becomes NULL even if lowering or dispatch fails. On success *out_execution
+ * owns the execution and *out_reader is NULL. The query runs to completion and discards its
+ * batches in this version. Admission, source and query failures are delivered through
+ * sirius_execution_wait(). Release without waiting via sirius_execution_destroy().
+ */
+SIRIUS_EXPORT sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
+                                                       sirius_execution** out_execution,
+                                                       sirius_batch_reader** out_reader,
+                                                       sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 
 /** Release a prepared plan and its references to the engine and plan. A NULL handle is
  * allowed. A released handle must not be reused. Releasing the engine's last owner shuts it

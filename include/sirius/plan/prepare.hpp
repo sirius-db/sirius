@@ -6,6 +6,7 @@
 #pragma once
 
 #include <sirius-c/plan/prepare.h>
+#include <sirius/plan/execution.hpp>
 #include <sirius/plan/plan.hpp>
 
 #include <memory>
@@ -109,6 +110,21 @@ class PreparedPlan {
   [[nodiscard]] Plan plan() const noexcept
   {
     return Plan(sirius_prepared_plan_plan(handle_.get()));
+  }
+
+  /// Consume the prepared plan, lower it synchronously and dispatch execution.
+  /// Query failures are returned by Execution::wait(). The outputs list is empty in this
+  /// version, and the execution discards its batches.
+  [[nodiscard]] std::expected<StartedExecution, Error> start() && noexcept
+  {
+    auto* prepared              = handle_.release();
+    sirius_execution* execution = nullptr;
+    sirius_batch_reader* reader = nullptr;
+    sirius_error* error         = nullptr;
+    const auto status = sirius_prepared_plan_start(&prepared, &execution, &reader, &error);
+    handle_.reset(prepared);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
+    return StartedExecution{Execution(execution), {}};
   }
 
  private:
