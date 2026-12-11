@@ -2056,6 +2056,30 @@ TEST_CASE("sort sizing holds a worker's ranges to its part of the sample and kee
     CHECK(size_own_sort_ranges(estimates, estimates[0], 4, 0, 64, 16) == 12);
     CHECK(size_own_sort_ranges(estimates, estimates[1], 1, 0, 64, 16) == 1);
   }
+  // What a worker may receive is an equal share of the most rows any estimate gives. One of four
+  // workers sends the plan's 10 billion rows, and each of its peers projects 2 billion from the
+  // ratio it measured. Their mean is 4 billion: 1 billion for each worker, one range. With the
+  // same keys on every worker the exchange sends each 2.5 billion, which need three.
+  {
+    std::vector<input_estimate> estimates{
+      {{8'000, 1'000}, {8 * 10'000'000'000ULL, 10'000'000'000ULL}}};
+    estimates.insert(
+      estimates.end(), 3, input_estimate{{8'000, 1'000}, {8 * 2'000'000'000ULL, 2'000'000'000ULL}});
+    CHECK(sirius::op::mean_sort_input(estimates).rows == 1'000'000'000);
+    CHECK(size_own_sort_ranges(estimates, estimates[1], 1, 0, 4'096, 4) == 3);
+  }
+  // A worker knows the plan's rows itself, also when every worker projects fewer. Once all of
+  // them have read their input to the end, what they measured stands and the plan no longer
+  // counts.
+  {
+    constexpr std::uint64_t plan = 10'000'000'000ULL;
+    std::vector<input_estimate> const projected(
+      4, input_estimate{{8'000, 1'000}, {8 * 2'000'000'000ULL, 2'000'000'000ULL}});
+    CHECK(size_own_sort_ranges(projected, projected[0], 1, 0, 4'096, 4) == 1);
+    CHECK(size_own_sort_ranges(projected, projected[0], 1, 0, 4'096, 4, plan) == 3);
+    std::vector<input_estimate> const measured(4, input_estimate{{8'000, 1'000}, {}});
+    CHECK(size_own_sort_ranges(measured, measured[0], 1, 0, 4'096, 4, plan) == 1);
+  }
   // A peer's planner estimate sets the rows a worker may receive. One of two workers has read
   // all of its input, a single key, and the other expects 137 billion rows from the planner. An
   // equal share of them needs 65 ranges on the first, and the second's own share 129.
@@ -2386,6 +2410,57 @@ TEST_CASE("the ranges a worker chose from measured bytes do not multiply its bou
     CHECK(keys_of(*made.table) == expected);
     CHECK(made.rows.empty());
     CHECK(made.equal_key_fractions == std::vector<double>(63, 0.0));
+  }
+}
+
+TEST_CASE("every worker keeps the ranges an equal share of the plan's rows needs",
+          "[exchange][collectives]")
+{
+  // The plan expects 10 billion rows over four workers, which hold the same keys: the exchange
+  // sends each worker a quarter, 2.5 billion rows, which need three ranges for cuDF's row limit.
+  // Three workers project 2 billion rows from the ratio they measured. The mean of the
+  // estimates, 1 billion rows for each worker, would give them one range.
+  bool const every_worker_projects = GENERATE(false, true);
+  CAPTURE(every_worker_projects);
+  worker_t const world = 4;
+  workers c(world);
+  constexpr std::uint64_t plan      = 10'000'000'000ULL;
+  constexpr std::uint64_t projected = 2'000'000'000ULL;
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      55,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](auto, auto) {}));
+    auto const keys = keys_table(0, 1, 1024);
+    // Worker 0 sends the plan's rows, unless it projects as its peers do: every worker's own
+    // plan still holds them.
+    auto const rows = r == 0 && !every_worker_projects ? plan : projected;
+    hooks[r]->share({keys->view(),
+                     8192,
+                     8192,
+                     1,
+                     {},
+                     true,
+                     {{1024 * sizeof(std::int64_t), 1024}, {rows * sizeof(std::int64_t), rows}},
+                     0,
+                     plan},
+                    utils::default_stream());
+  }
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    wait_until([&] { return hooks[r]->ready(); });
+    auto const made = hooks[r]->make(utils::default_stream());
+    // The worker that sends the plan's rows may hold what they have beyond the mean itself: 8.5
+    // billion rows, eight ranges.
+    std::size_t const parts = r == 0 && !every_worker_projects ? 8 : 3;
+    REQUIRE(made.num_partitions == parts);
+    REQUIRE(made.table != nullptr);
+    CHECK(static_cast<std::size_t>(made.table->num_rows()) == parts - 1);
+    CHECK(made.rows.empty());
   }
 }
 

@@ -177,7 +177,8 @@ std::size_t sample_all_gather_boundaries::own_ranges(
                               _num_parts,
                               _target_range_bytes,
                               gather.held().rows,
-                              static_cast<std::size_t>(_service->world_size()));
+                              static_cast<std::size_t>(_service->world_size()),
+                              _plan_rows);
 }
 
 void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_ref stream)
@@ -252,6 +253,7 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
     std::lock_guard lock{_mutex};
     _num_parts          = request.num_parts;
     _input              = request.split_equal_keys ? request.input : exchange::input_estimate{};
+    _plan_rows          = request.split_equal_keys ? request.plan_rows : 0;
     _split_equal_keys   = request.split_equal_keys;
     _target_range_bytes = request.target_range_bytes;
     _telemetry          = request.telemetry;

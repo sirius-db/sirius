@@ -77,6 +77,10 @@ class cross_worker_sort_boundaries {
     exchange::input_estimate input{};
     //! The bytes this process wants in one of its ranges, 0 for no limit.
     std::size_t target_range_bytes = 0;
+    //! The rows the plan estimates for the sort over every process, as the planner gave them and
+    //! not scaled by anything this process measured; 0 for none. Every process plans the same
+    //! sort, so each knows this without being told.
+    std::uint64_t plan_rows = 0;
   };
 
   /**
