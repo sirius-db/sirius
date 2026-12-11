@@ -565,7 +565,8 @@ schema, so PARTITION and the merge treat them like any other local output.
   as partial rows do not count as absorbed. After two flushes under pressure, or one for not
   absorbing, that GPU keeps the cuDF path.
 - **Flush at end of input:** the end of a pipeline's input is not a task, so the aggregate cannot
-  publish what its tables still hold. PARTITION, its consumer, does (`pending_state_source`): once
+  publish what its tables still hold. PARTITION, its consumer, does (`pending_state_source`), or in
+  a distributed plan the EXCHANGE_SINK placed between the two: once
   the aggregate's pipeline has finished it claims one input-free task per GPU that holds rows,
   pinned to that GPU, before it claims batches. The task flushes the table and publishes the
   partial rows to PARTITION's own input port. PARTITION counts the rows the tables hold when it
