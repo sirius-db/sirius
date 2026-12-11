@@ -120,8 +120,18 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       // since every worker reads every header.
       std::vector<std::pair<std::uint32_t const*, std::size_t>> others;
       std::size_t smallest = head[3];
-      bool mergeable =
-        std::all_of(all.begin(), all.end(), [](auto const& t) { return t != nullptr; });
+      // The words of a contribution's one UINT32 column; 0 for any other table.
+      auto const words_of = [](cucascade::data_batch& contribution) -> std::size_t {
+        auto const view = sirius::get_cudf_table_view(contribution);
+        if (view.num_columns() != 1 || view.column(0).type().id() != cudf::type_id::UINT32) {
+          return 0;
+        }
+        return static_cast<std::size_t>(view.column(0).size());
+      };
+      // A contribution shorter than a header cannot be read at all.
+      bool mergeable = std::all_of(all.begin(), all.end(), [&](auto const& t) {
+        return t != nullptr && words_of(*t) >= header;
+      });
       if (mergeable) {
         // Every worker's header in one copy-back, so the key costs one host sync, not one per
         // worker.
@@ -150,6 +160,10 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
           return h[0] == head[0] && h[1] == head[1] && h[2] == head[2] &&
                  (!has_keys(h) || foldable(h[3]));
         });
+        // The words after a header are exactly the bytes it declares: a fold reads that many.
+        for (exchange::worker_t r = 0; mergeable && r < all.size(); ++r) {
+          mergeable = (words_of(*all[r]) - header) * sizeof(std::uint32_t) == heads[r][3];
+        }
         for (exchange::worker_t r = 0; r < all.size(); ++r) {
           if (r == _service->worker() || !has_keys(heads[r])) { continue; }
           others.emplace_back(
@@ -159,8 +173,8 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       }
       if (!mergeable) {
         SIRIUS_LOG_DEBUG(
-          "[publish_dynamic_filters] key {}: a worker sent no filter, another kind, or a size that "
-          "does not fold; nothing published for it.",
+          "[publish_dynamic_filters] key {}: a worker sent no filter, another kind, a size that "
+          "does not fold, or words that do not match their header; nothing published for it.",
           k);
         membership[k].reset();
         continue;
@@ -168,6 +182,10 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       // The larger Bloom a fold reads on `stream`: kept until that read is done.
       std::shared_ptr<sirius_dynamic_filter> unfolded;
       try {
+        // The copy this worker sent came back with the others. Its header is read and no OR reads
+        // its words, so this worker lets go of it before a fold allocates one more Bloom. (The
+        // exchange holds it until every worker has it.)
+        all[_service->worker()].reset();
         if (bloom->storage_bytes() != smallest) {
           SIRIUS_LOG_INFO(
             "[publish_dynamic_filters] key {}: this worker's {}-byte Bloom {} the smallest "
@@ -191,7 +209,7 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
         stream.sync();
         std::rethrow_exception(error);
       }
-      // The gathered filters are freed with `all`, after the merges have read them.
+      // The other workers' filters are freed with `all`, after the merges have read them.
       stream.sync();
     }
   } catch (...) {

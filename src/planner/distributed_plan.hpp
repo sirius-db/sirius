@@ -155,7 +155,9 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
 /// bounds and within @p budget_bytes of Bloom arrays on one GPU. The publisher's per-GPU cap does
 /// not apply to a scaled size, and a worker holds, for each of the join's @p keys keys, its own
 /// Bloom, the copy it sends and one from every other worker: a peer sends its next key's while this
-/// worker still merges the one before. Empty when the budget does not hold those Blooms at their
+/// worker still merges the one before. A fold adds no Bloom to what the merge holds: the worker
+/// lets go of the copy it sent before it allocates the folded one, and the exchange frees that
+/// copy once every worker has it. Empty when the budget does not hold those Blooms at their
 /// smallest size: the join then merges no filters.
 [[nodiscard]] std::optional<std::size_t> merged_bloom_key_cap(std::uint64_t budget_bytes,
                                                               std::size_t world,

@@ -52,6 +52,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -642,6 +643,72 @@ TEST_CASE("workers whose Blooms are not a whole multiple apart publish nothing",
   auto const filters = merge_blooms_sized({48, 80}, 20);
   CHECK(filters[0] == nullptr);
   CHECK(filters[1] == nullptr);
+}
+
+TEST_CASE("a contribution that does not match its header publishes nothing",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // Worker 0 merges a Bloom of 4096 keys, 8 KiB. Worker 1 answers the gather itself, with the
+  // header of a Bloom like it and the wrong words after it.
+  auto const plan =
+    filter_plan(std::make_shared<sirius::op::sirius_dynamic_filter_set>(), 64 * KiB);
+  auto const stream = utils::default_stream();
+  auto const keys   = numeric_column(cudf::data_type{cudf::type_id::INT64}, sequence(0, 1, 2000));
+  auto const bloom  = [&] {
+    auto filter = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
+      keys->view(), 4096, stream, env().gpu->get_default_allocator());
+    stream.sync();
+    return filter;
+  };
+  auto const like = bloom();
+  std::vector<std::uint32_t> const head{static_cast<std::uint32_t>(like->domain().rep),
+                                        static_cast<std::uint32_t>(like->domain().family),
+                                        static_cast<std::uint32_t>(like->domain().scale),
+                                        static_cast<std::uint32_t>(like->storage_bytes()),
+                                        1};
+  auto const whole = like->storage_bytes() / sizeof(std::uint32_t);
+  // The header, then @p count words of a Bloom with no bit set.
+  auto const header_and = [&](std::size_t count) {
+    auto words = head;
+    words.resize(head.size() + count, 0);
+    return numeric_column(cudf::data_type{cudf::type_id::UINT32}, words);
+  };
+  // What worker 0's merge leaves of its Bloom when worker 1 contributes @p theirs.
+  auto const merged_with = [&](std::unique_ptr<cudf::column> theirs) {
+    workers c(2);
+    std::shared_ptr<sirius::op::sirius_dynamic_filter> filter = bloom();
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(theirs));
+    auto contribution = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    on_every_worker(2, [&](worker_t r) {
+      if (r == 0) {
+        merge_over(c.all[0].service, plan)->merge({&filter, 1}, stream);
+      } else {
+        // Stream 41 is merge_over()'s for the first key.
+        static_cast<void>(sirius::exchange::all_gather(*c.all[1].service,
+                                                       41,
+                                                       std::move(contribution),
+                                                       *env().gpu,
+                                                       stream,
+                                                       std::chrono::seconds{30}));
+      }
+    });
+    return filter;
+  };
+
+  // The whole contribution merges: the others differ from it only in their words.
+  CHECK(merged_with(header_and(whole)) != nullptr);
+  // Shorter than a header: its first four words.
+  CHECK(merged_with(numeric_column(cudf::data_type{cudf::type_id::UINT32},
+                                   std::vector<std::uint32_t>{head.begin(), head.begin() + 4})) ==
+        nullptr);
+  // Fewer words than the header declares, and more.
+  CHECK(merged_with(header_and(whole - 8)) == nullptr);
+  CHECK(merged_with(header_and(whole + 8)) == nullptr);
+  // The whole contribution's bytes in an INT64 column of as many rows.
+  std::vector<std::int64_t> wide(head.size() + whole, 0);
+  std::memcpy(wide.data(), head.data(), head.size() * sizeof(std::uint32_t));
+  CHECK(merged_with(numeric_column(cudf::data_type{cudf::type_id::INT64}, wide)) == nullptr);
 }
 
 TEST_CASE("each worker sizes its merged Bloom from its own build rows, not the plan",

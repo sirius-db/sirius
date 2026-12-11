@@ -450,7 +450,9 @@ publication policy every worker shares (`merged_bloom_policy`). Every worker the
    other. A budget under the Blooms at 2^16 keys plans no merge, and the join publishes nothing;
 2. all-gathers it with a header (key rep, family, scale, size, whether its build gave it a key);
 3. folds its own onto the smallest size any worker with keys sent, ORs the others into it, and
-   publishes it.
+   publishes it. A fold allocates one more Bloom, of the smallest size: the worker first lets go
+   of the copy it sent, which the gather hands back, so the merge holds no more than the Blooms
+   counted in step 1. The exchange frees that copy once every worker has it.
 
 The plan's build estimate does not size the Bloom: TPC-H Q21 at SF10000 estimated 120 M keys for
 a build of about 1 B, and its merged Bloom kept 98% of `lineitem`. Workers with nearby row counts
@@ -458,8 +460,8 @@ pick the same size; when a step of the sizes lies between them, each run of bloc
 Bloom is ORed into one block of the smallest, which gives the smaller Bloom over the same keys.
 
 A key whose filters cannot all be merged publishes nothing: a worker sent none, a header's kind
-differs, a size does not fold onto the smallest, or a worker missed the 2-minute wait. IN-lists and
-zone maps are not published in distributed mode.
+differs, a size does not fold onto the smallest, a contribution's words do not match its header, or
+a worker missed the 2-minute wait. IN-lists and zone maps are not published in distributed mode.
 
 A build split into several partitions accumulates its Bloom from every batch instead, and merges
 it the same way, sized by the same rule, so a worker on either path merges with the others.
