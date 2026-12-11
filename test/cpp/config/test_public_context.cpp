@@ -21,6 +21,7 @@
 #include <fstream>
 #include <limits>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -188,10 +189,15 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
   auto retained = [&] {
     auto prepared = make_prepared();
     context->reset();
-    return prepared.plan();
+    auto plan = prepared.plan();
+    // The prepared plan is the engine's last owner, so the engine shuts down on another thread.
+    std::thread([owned = std::move(prepared)] {}).join();
+    return plan;
   }();
   CHECK(retained.root().kind() == sirius::PlanNodeKind::filter);
+  check_default_allocators();
   CHECK(sirius::Context::create(*config));
+  check_default_allocators();
 }
 
 TEST_CASE("public prepare options reject unknown source checks", "[public_context][prepare]")
