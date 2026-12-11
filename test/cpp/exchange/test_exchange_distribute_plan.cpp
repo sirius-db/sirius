@@ -29,7 +29,7 @@
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/distributed_plan.hpp"
-#include "planner/parquet_scan_stats.hpp"
+#include "planner/key_range_split.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
@@ -227,6 +227,19 @@ struct fixture {
     return p;
   }
 
+  /// lowered(), with worker @p worker of @p world's key-range splits planned before lowering.
+  plan lowered_split(std::string const& sql,
+                     worker_t worker,
+                     worker_t world,
+                     std::vector<std::shared_ptr<sirius::planner::key_range_split const>>& splits)
+  {
+    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    return lowered(sql, [&](sirius_physical_operator& root) {
+      splits = sirius::planner::plan_key_range_splits(
+        root, worker, world, sirius::planner::parquet_scan_sources(ctx->get_scan_manager()));
+    });
+  }
+
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
   {
     auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -264,13 +277,16 @@ struct workers {
   }
 };
 
+using split_list = std::vector<std::shared_ptr<sirius::planner::key_range_split const>>;
+
 /// Rewrites plans[r] as worker r of @p c, each on its own thread; returns each worker's error. The
 /// plans hold the workers' services: declare @p c before them, so it outlives them.
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     workers& c,
                                     fixture& f,
                                     std::uint64_t query             = 7,
-                                    std::uint64_t sort_sample_bytes = 0)
+                                    std::uint64_t sort_sample_bytes = 0,
+                                    bool key_range_splits           = false)
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -278,8 +294,13 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
   for (worker_t r = 0; r < world; ++r) {
     threads.emplace_back([&, r] {
       try {
-        sirius::planner::distribute_plan(
-          plans[r], c.all[r].service, f.gpu(), query, c.lifecycle, sort_sample_bytes);
+        sirius::planner::distribute_plan(plans[r],
+                                         c.all[r].service,
+                                         f.gpu(),
+                                         query,
+                                         c.lifecycle,
+                                         sort_sample_bytes,
+                                         key_range_splits);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -713,6 +734,40 @@ TEST_CASE("distribute_plan fails on every worker when the workers planned differ
 
 namespace {
 
+/// Every worker's plan of @p sql, each with its key-range splits planned before lowering.
+std::vector<plan> plan_split_on_every_worker(fixture& f,
+                                             std::string const& sql,
+                                             worker_t world,
+                                             std::vector<split_list>& splits)
+{
+  splits.assign(world, {});
+  std::vector<plan> plans;
+  for (worker_t r = 0; r < world; ++r) {
+    plans.push_back(f.lowered_split(sql, r, world, splits[r]));
+  }
+  return plans;
+}
+
+/// The FILTERs directly above a GPU_SCAN in @p node: a key-range split's, when the SQL filters
+/// nothing.
+int filters_above_scans(sirius_physical_operator& node)
+{
+  int n = node.type == T::FILTER && node.children.at(0)->type == T::GPU_SCAN ? 1 : 0;
+  for (auto& child : node.children) {
+    n += filters_above_scans(*child);
+  }
+  return n;
+}
+
+std::size_t row_groups_read(sirius::planner::key_range_split const& split)
+{
+  std::size_t n = 0;
+  for (auto const& [file, ranges] : split.share) {
+    n += ranges.size();
+  }
+  return n;
+}
+
 using key_order_list = std::vector<std::shared_ptr<sirius::planner::scan_key_order const>>;
 
 void collect_key_orders(sirius_physical_operator& node, key_order_list& out)
@@ -725,9 +780,11 @@ void collect_key_orders(sirius_physical_operator& node, key_order_list& out)
   }
 }
 
-/// Each scan's key order in @p sql's plan.
+/// Each scan's key order in @p sql's plan, as worker @p worker of @p world plans it.
 key_order_list key_orders_of(fixture& f,
                              std::string const& sql,
+                             worker_t worker                                          = 0,
+                             worker_t world                                           = 1,
                              std::function<bool(std::span<std::string const>)> pinned = {})
 {
   key_order_list out;
@@ -735,6 +792,7 @@ key_order_list key_orders_of(fixture& f,
   f.lowered(sql, [&](sirius_physical_operator& root) {
     auto sources = sirius::planner::parquet_scan_sources(ctx->get_scan_manager());
     if (pinned) { sources.pinned = std::move(pinned); }
+    sirius::planner::plan_key_range_splits(root, worker, world, sources);
     sirius::planner::plan_scan_key_orders(root, sources);
     collect_key_orders(root, out);
   });
@@ -743,12 +801,13 @@ key_order_list key_orders_of(fixture& f,
 
 /// Each scan's column bounds in @p sql's plan.
 std::vector<std::shared_ptr<sirius::planner::scan_column_bounds const>> column_bounds_of(
-  fixture& f, std::string const& sql)
+  fixture& f, std::string const& sql, worker_t worker = 0, worker_t world = 1)
 {
   std::vector<std::shared_ptr<sirius::planner::scan_column_bounds const>> out;
   auto ctx = f.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   f.lowered(sql, [&](sirius_physical_operator& root) {
     auto const sources = sirius::planner::parquet_scan_sources(ctx->get_scan_manager());
+    sirius::planner::plan_key_range_splits(root, worker, world, sources);
     sirius::planner::plan_scan_column_bounds(root, sources);
     auto const visit = [&](auto const& self, sirius_physical_operator& node) -> void {
       if (node.type == T::TABLE_SCAN) {
@@ -804,6 +863,27 @@ TEST_CASE("Parquet scans bound their integer, decimal and date columns by the fo
     REQUIRE(bounds.front());
     CHECK(bounds.front()->columns.at(0) == value_bounds{1, 199'999});
   }
+
+  SECTION("a split scan, by the row groups of its share")
+  {
+    auto const sql    = "SELECT k, count(*) FROM kt GROUP BY k";
+    auto const first  = column_bounds_of(f, sql, 0, 2);
+    auto const second = column_bounds_of(f, sql, 1, 2);
+    REQUIRE(first.size() == 1);
+    REQUIRE(second.size() == 1);
+    REQUIRE(first.front());
+    REQUIRE(second.front());
+    auto const a = first.front()->columns.at(0);
+    auto const b = second.front()->columns.at(0);
+    REQUIRE(a);
+    REQUIRE(b);
+    CHECK(a->min == 0);
+    CHECK(a->max < 199'999);
+    CHECK(b->min > 0);
+    CHECK(b->max == 199'999);
+    // A row group straddling the boundary is in both shares.
+    CHECK(b->min <= a->max + 1);
+  }
 }
 
 TEST_CASE("Parquet scans are checked for order on clustered join and group keys",
@@ -847,7 +927,7 @@ TEST_CASE("Parquet scans are checked for order on clustered join and group keys"
       return files.size() == 1 && files.front().ends_with("/kt.parquet");
     };
     auto const orders =
-      key_orders_of(f, "SELECT a.v, b.v FROM ka a JOIN kt b ON a.k = b.k", pinned_kt);
+      key_orders_of(f, "SELECT a.v, b.v FROM ka a JOIN kt b ON a.k = b.k", 0, 1, pinned_kt);
     REQUIRE(orders.size() == 2);
     CHECK(std::ranges::count_if(orders, [](auto const& o) { return o != nullptr; }) == 1);
   }
@@ -863,5 +943,158 @@ TEST_CASE("Parquet scans are checked for order on clustered join and group keys"
     }
     CHECK(names == std::vector<std::string>{
                      "part.0.parquet", "part.1.parquet", "part.2.parquet", "part.10.parquet"});
+  }
+
+  SECTION("a split scan, on its split's key")
+  {
+    auto const orders = key_orders_of(f, "SELECT k, count(*) FROM kt GROUP BY k", 0, 2);
+    REQUIRE(orders.size() == 1);
+    REQUIRE(orders.front());
+    CHECK(orders.front()->output_column == 0);
+  }
+}
+
+TEST_CASE("key-range boundaries tile the keys, and each row group goes to the ranges it holds",
+          "[exchange][planner]")
+{
+  using sirius::planner::key_row_group;
+  // Four row groups of 10 rows; the second and third share key 15.
+  std::vector<key_row_group> const groups{{0, 9, 10, false, 4},
+                                          {10, 15, 10, false, 100},
+                                          {15, 30, 10, false, 200},
+                                          {31, 40, 10, true, 300}};
+  CHECK(sirius::planner::ascending_row_groups(groups));
+  auto unordered = groups;
+  std::swap(unordered[0], unordered[1]);
+  CHECK_FALSE(sirius::planner::ascending_row_groups(unordered));
+
+  SECTION("two workers cut at the row group where the second half of the rows starts")
+  {
+    auto const b = sirius::planner::key_range_boundaries(groups, 2);
+    REQUIRE(b == std::vector<std::int64_t>{15});
+    auto const r0 = sirius::planner::worker_key_range(b, 0);
+    auto const r1 = sirius::planner::worker_key_range(b, 1);
+    CHECK((!r0.lo && r0.hi == 15 && r0.nulls));
+    CHECK((r1.lo == 15 && !r1.hi && !r1.nulls));
+    // The second row group holds keys 10 to 15: of both ranges, so both workers read it.
+    std::vector<bool> const read0{true, true, false, true};  // the last for its NULLs
+    std::vector<bool> const read1{false, true, true, true};
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+      CHECK(sirius::planner::overlaps(groups[i], r0) == read0[i]);
+      CHECK(sirius::planner::overlaps(groups[i], r1) == read1[i]);
+    }
+  }
+
+  SECTION("more workers than row groups leave the last ranges empty")
+  {
+    auto const b = sirius::planner::key_range_boundaries(groups, 6);
+    REQUIRE(b.size() == 5);
+    CHECK(std::is_sorted(b.begin(), b.end()));
+  }
+}
+
+TEST_CASE("distribute_plan keeps rows split by key range where they are", "[exchange][planner]")
+{
+  fixture f;
+
+  SECTION("a join of two tables split on its key exchanges neither side")
+  {
+    workers c(2, f.gpu());
+    std::vector<split_list> splits;
+    auto plans =
+      plan_split_on_every_worker(f, "SELECT a.v, b.v FROM ka a JOIN kt b ON a.k = b.k", 2, splits);
+    // Both scans, on boundaries from kt, the larger table.
+    REQUIRE(splits[0].size() == 2);
+    std::set<std::uint32_t> ids;
+    for (auto const& split : splits[0]) {
+      ids.insert(split->id);
+      CHECK(split->column == "k");
+      CHECK(split->boundaries.size() == 1);
+    }
+    CHECK(ids.size() == 1);
+    // kt's keys straddle its row groups, so its share on the two workers overlaps by one at most.
+    for (std::size_t i = 0; i < splits[0].size(); ++i) {
+      auto const& split = splits[0][i];
+      auto const& other = splits[1].at(i);
+      CHECK(other->boundaries == split->boundaries);
+      auto const both = row_groups_read(*split) + row_groups_read(*other);
+      CHECK((both == 10 || both == 11 || both == 30 || both == 31));
+    }
+    REQUIRE(distribute(plans, c, f, 7, 0, true) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      auto* join = find(*p, T::HASH_JOIN);
+      REQUIRE(join);
+      auto [probe, build] = join_sides(*join);
+      CHECK_FALSE(sink_below(*probe));
+      CHECK_FALSE(sink_below(*build));
+      CHECK(filters_above_scans(*p) == 2);
+    }
+  }
+
+  SECTION("a grouping on the key exchanges nothing, on 4 workers")
+  {
+    workers c(4, f.gpu());
+    std::vector<split_list> splits;
+    auto plans =
+      plan_split_on_every_worker(f, "SELECT k, count(*), sum(v) FROM kt GROUP BY k", 4, splits);
+    REQUIRE(splits[0].size() == 1);
+    REQUIRE(distribute(plans, c, f, 7, 0, true) == std::vector<std::string>(4));
+    for (auto& p : plans) {
+      auto* merge = find(*p, T::MERGE_GROUP_BY);
+      REQUIRE(merge);
+      CHECK_FALSE(sink_below(*merge->children.at(0)));
+      // Only the gather of the result to worker 0.
+      CHECK_FALSE(find(*merge, T::EXCHANGE_SINK));
+    }
+  }
+
+  SECTION("a split table's join partner is exchanged on the split's boundaries")
+  {
+    workers c(4, f.gpu());
+    std::vector<split_list> splits;
+    auto plans =
+      plan_split_on_every_worker(f, "SELECT a.v, u.v FROM ka a JOIN ku u ON a.k = u.k", 4, splits);
+    // ku is not clustered on k: only ka is split.
+    REQUIRE(splits[0].size() == 1);
+    auto const boundaries = splits[0].front()->boundaries;
+    REQUIRE(boundaries.size() == 3);
+    REQUIRE(distribute(plans, c, f, 7, 0, true) == std::vector<std::string>(4));
+    auto* join = find(*plans[0], T::HASH_JOIN);
+    REQUIRE(join);
+    auto [probe, build]    = join_sides(*join);
+    auto const* probe_sink = sink_below(*probe);
+    auto const* build_sink = sink_below(*build);
+    REQUIRE((probe_sink == nullptr) != (build_sink == nullptr));
+    auto const& spec = (probe_sink ? probe_sink : build_sink)->spec();
+    CHECK(spec.routing == exchange_spec::mode::key_range);
+    CHECK(spec.key_boundaries == boundaries);
+    CHECK(filters_above_scans(*plans[0]) == 1);
+  }
+
+  SECTION("a MARK join on a split key is hashed")
+  {
+    workers c(2, f.gpu());
+    std::vector<split_list> splits;
+    auto plans =
+      plan_split_on_every_worker(f, "SELECT k, k IN (SELECT k FROM kt) FROM ka", 2, splits);
+    REQUIRE(distribute(plans, c, f, 7, 0, true) == std::vector<std::string>(2));
+    auto* join = find(*plans[0], T::HASH_JOIN);
+    REQUIRE(join);
+    auto [probe, build] = join_sides(*join);
+    REQUIRE(sink_below(*probe));
+    REQUIRE(sink_below(*build));
+    CHECK(sink_below(*probe)->spec().routing == exchange_spec::mode::hash);
+    CHECK(sink_below(*build)->spec().null_keys_to_every_worker);
+  }
+
+  SECTION("NULL keys are worker 0's, so it reads every row group that has one")
+  {
+    std::vector<split_list> splits(2);
+    for (worker_t r = 0; r < 2; ++r) {
+      f.lowered_split("SELECT k, count(*) FROM kn GROUP BY k", r, 2, splits[r]);
+    }
+    REQUIRE(splits[0].size() == 1);
+    CHECK(row_groups_read(*splits[0].front()) == 10);
+    CHECK(row_groups_read(*splits[1].front()) < 10);
   }
 }

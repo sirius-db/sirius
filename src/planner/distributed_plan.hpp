@@ -83,6 +83,9 @@ struct connector;
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
+ * @param key_range_splits Whether scans plan_key_range_splits split by key range keep their rows
+ *        where they are: a join or grouping on the key of one split needs no exchange of the rows
+ *        it split, and the other side of such a join is exchanged by that key's ranges.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker planned a different shape, on every
@@ -93,7 +96,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes = 0);
+                     std::uint64_t sort_sample_bytes = 0,
+                     bool key_range_splits           = false);
 
 /// Bytes `[start, start + length)` of file `file` (an index into the table's files).
 struct file_byte_range {

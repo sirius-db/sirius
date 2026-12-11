@@ -195,6 +195,9 @@ struct operator_params {
   bool enable_batch_properties = false;
   /// Check every property claim an operator relies on, failing the query when one is wrong.
   bool batch_properties_verify = false;
+  /// Distributed: split Parquet tables ascending on a join or grouping key by key range rather than
+  /// byte range, so joins and groupings on that key exchange less (planner/key_range_split.hpp).
+  bool distributed_key_range_splits = false;
 
   /// Connection-local deferral thresholds, copied into each query's planning policy.
   int late_materialization_min_boundaries                  = 4;

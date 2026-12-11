@@ -378,7 +378,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
-  data::batch_properties_policy ordering_policy)
+  data::batch_properties_policy ordering_policy,
+  bool nulls_first)
 {
   auto const num_partitions = static_cast<int>(boundaries.size()) + 1;
   if (num_partitions < 2) {
@@ -389,6 +390,44 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
   auto const input_table = get_cudf_table_view(input);
   auto const key         = input_table.column(key_idx);
 
+  // The boundaries are cast to the key's width. One below its least value routes as that value
+  // does; no key reaches one above its greatest, whose partitions get no rows.
+  if (auto const width = cudf::size_of(key.type()); width < sizeof(__int128_t)) {
+    auto const greatest = (__int128_t{1} << (8 * width - 1)) - 1;
+    auto const least    = -greatest - 1;
+    std::vector<__int128_t> reachable;
+    bool clamped = false;
+    for (auto const b : boundaries) {
+      if (b > greatest) { break; }
+      clamped = clamped || b < least;
+      reachable.push_back(std::max(b, least));
+    }
+    if (clamped || reachable.size() < boundaries.size()) {
+      std::vector<std::shared_ptr<cucascade::data_batch>> parts;
+      if (reachable.empty()) {
+        parts.push_back(
+          make_data_batch(std::make_unique<cudf::table>(input_table, stream, mr),
+                          memory_space,
+                          stream,
+                          telemetry_info,
+                          ordering_policy.enabled ? data::properties_of(input) : nullptr));
+      } else {
+        parts = range_partition(input,
+                                key_idx,
+                                reachable,
+                                stream,
+                                memory_space,
+                                telemetry_info,
+                                ordering_policy,
+                                nulls_first);
+      }
+      while (parts.size() < boundaries.size() + 1) {
+        parts.push_back(
+          make_data_batch(cudf::empty_like(input_table), memory_space, stream, telemetry_info));
+      }
+      return parts;
+    }
+  }
   auto const bounds_col       = integer_column(key.type(), boundaries, stream, temp_mr);
   auto const ordering         = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
   bool const sorted           = ordering && ordering->keys.front() == key_idx;
@@ -412,12 +451,13 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
                                        stream,
                                        temp_mr);
   } else {
-    auto const ids       = cudf::upper_bound(cudf::table_view({bounds_col->view()}),
-                                       cudf::table_view({key}),
-                                             {cudf::order::ASCENDING},
-                                             {cudf::null_order::AFTER},
-                                       stream,
-                                       temp_mr);
+    auto const ids =
+      cudf::upper_bound(cudf::table_view({bounds_col->view()}),
+                        cudf::table_view({key}),
+                        {cudf::order::ASCENDING},
+                        {nulls_first ? cudf::null_order::BEFORE : cudf::null_order::AFTER},
+                        stream,
+                        temp_mr);
     auto const row_order = cudf::stable_sorted_order(
       cudf::table_view({ids->view()}), {cudf::order::ASCENDING}, {}, stream, temp_mr);
     reordered = cudf::gather(

@@ -56,6 +56,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().batch_properties_verify)
       .describe("check every batch property claim and fail when one is wrong")
       .build();
+  config_option<bool> distributed_key_range_splits =
+    option<bool>("distributed_key_range_splits")
+      .fallback(defaults().distributed_key_range_splits)
+      .describe("split tables ascending on a join or grouping key by key range across workers")
+      .build();
   config_option<int> late_materialization_min_boundaries =
     option<int>("late_materialization_min_boundaries")
       .validate(non_negative<int>{})
@@ -357,6 +362,7 @@ struct operator_options : block_base<operator_options> {
       enable_low_cardinality_groupby,
       enable_batch_properties,
       batch_properties_verify,
+      distributed_key_range_splits,
       late_materialization_min_boundaries,
       late_materialization_min_value_x_boundaries,
       late_materialization_count_defer,
