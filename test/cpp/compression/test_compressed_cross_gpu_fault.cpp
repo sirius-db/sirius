@@ -314,7 +314,8 @@ TEST_CASE("a device out of memory does not stay the thread's last error",
   REQUIRE(status == cudaErrorMemoryAllocation);
   REQUIRE(cudaPeekAtLastError() == cudaErrorMemoryAllocation);
   CHECK_THROWS_AS(simpatico::throw_if_cuda_error(status, "copy"), rmm::out_of_memory);
-  CHECK(cudaPeekAtLastError() == cudaSuccess);
+  // Read and clear: a status the helper left must not reach the next test on this thread.
+  CHECK(cudaGetLastError() == cudaSuccess);
 }
 
 TEST_CASE("a decode stream pool whose start fails starts over on the next use",
