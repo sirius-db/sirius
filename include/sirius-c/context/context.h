@@ -14,7 +14,7 @@ extern "C" {
  * ensure engine lifetimes do not overlap. Prepared plans retain the engine even
  * after this handle is destroyed. Multiple configurations may coexist.
  * Do not destroy a context concurrently with its use. Forking with an active
- * context is unsupported.
+ * engine is unsupported.
  *
  * Spill-compression defaults are process-wide and persist after destruction or
  * failed creation; the next initialization replaces them from its configuration.

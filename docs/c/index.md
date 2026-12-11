@@ -195,9 +195,9 @@ expressed. Any other URI scheme or malformed S3 location returns SIRIUS_INVALID_
 diagnostic does not repeat the input.
 
 A scan takes no credentials or object-store configuration, and construction does not select
-a store. Store selection belongs to future preparation and can refuse a location that
-construction accepts: object-store prefix matching currently cannot serve a key that contains
-`%`, an empty, `.` or `..` segment, or a trailing slash. For the scan source,
+a store. Preparation currently refuses S3 sources. Once it supports them, it can still refuse
+a location that construction accepts: object-store prefix matching cannot serve a key that
+contains `%`, an empty, `.` or `..` segment, or a trailing slash. For the scan source,
 `sirius_plan_describe()` shows `s3://<redacted>` only for a location accepted as S3; it does
 not print that location's bucket or key.
 

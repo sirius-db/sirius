@@ -215,7 +215,7 @@ unsafe extern "C" {
 
  A name without a URI scheme is a native-byte local path. A name with a scheme-shaped
  prefix, such as data:1.parquet, is not a local path; use ./data:1.parquet to identify that
- literal POSIX filename. Relative paths use the working directory at future preparation time.
+ literal POSIX filename. Relative paths use the working directory at preparation time.
  A leading space or quote is part of the name. A name without a leading URI scheme remains a
  local path even if it looks like an S3 URI, and its escaped path appears in plan
  descriptions. Only a location accepted as S3 is displayed as `s3://<redacted>`.
@@ -229,9 +229,10 @@ unsafe extern "C" {
  not meet the S3 rules returns `SIRIUS_INVALID_ARGUMENT`; it is not treated as a local path.
  A diagnostic for an invalid location describes the rule without copying the supplied
  location into the message. A scan takes no credentials or configuration reference, and
- construction does not select a store. Future preparation can refuse an S3 location that
- construction accepts: the current object-store prefix matcher cannot serve a key containing
- `%`, an empty segment, a `.` or `..` segment, or a trailing slash.
+ construction does not select a store. Preparation currently refuses S3 sources. Once it
+ supports them, it can still refuse an S3 location that construction accepts: the current
+ object-store prefix matcher cannot serve a key containing `%`, an empty segment, a `.` or
+ `..` segment, or a trailing slash.
 
  Construction opens no source and infers no schema. Preparation binds the source
  and checks engine support. The file schema is checked at open and optionally

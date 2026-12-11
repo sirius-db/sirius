@@ -20,12 +20,14 @@ namespace sirius {
  * @brief Own the resources of an initialized Sirius engine.
  *
  * Construction resolves configuration against available hardware and starts the
- * engine. Destruction releases its resources. There is no partially initialized
+ * engine. The engine shuts down when its last owner, this context or a prepared plan,
+ * is destroyed. There is no partially initialized
  * public state and no explicit initialization or shutdown operation.
  *
- * Only one active Sirius engine context is supported per process, including
- * contexts managed by other Sirius integrations. This restriction is not enforced:
- * callers must ensure context lifetimes do not overlap. Constructing another
+ * Only one active Sirius engine is supported per process, including engines
+ * managed by other Sirius integrations. This restriction is not enforced: callers
+ * must ensure engine lifetimes do not overlap. An engine lives until its Context and
+ * every PreparedPlan made from it are destroyed. Constructing another
  * context may succeed, but shared runtime resources can interfere with each other.
  * Multiple configurations may exist independently of the active context.
  * Destruction does not reset all process-wide settings: changing
@@ -35,7 +37,7 @@ namespace sirius {
  *
  * CUDA/NVTX initialization persists even after failed creation; NVTX injection settings
  * must remain unchanged for the process lifetime.
- * Forking a process with an active context is unsupported.
+ * Forking a process with an active engine is unsupported.
  *
  * Context has unique ownership: move its std::unique_ptr handle to transfer
  * ownership. The configuration supplied to create() need not outlive the context.
@@ -103,14 +105,50 @@ class Context {
   /// @endcode
   ~Context() noexcept { sirius_context_destroy(handle_); }
 
-  /// Bind a builder-created physical plan without opening files or admitting a query.
+  /**
+   * @brief Check that the engine can run a plan and bind its resources.
+   * @param plan The plan to prepare. The prepared plan retains it.
+   * @param bindings Where the plan's workers run.
+   * @return A prepared plan, or an Error with code:
+   *         - ErrorCode::unsupported if the plan has a node or source the engine cannot run,
+   *           or the context has no GPU;
+   *         - ErrorCode::binding_mismatch if a resource cannot be bound;
+   *         - ErrorCode::allocation_failure if memory runs out;
+   *         - ErrorCode::internal_error if the engine has failed and can no longer run
+   *           plans, or on an unexpected failure.
+   *
+   * Preparation currently supports a Parquet scan of a local file with optional filters; S3
+   * sources are unsupported. It resolves relative scan paths against the working directory,
+   * and never changes the plan, opens files, builds operators or admits a query. The same as
+   * prepare_with() with PrepareOptions::defaults().
+   *
+   * @code{.cpp}
+   * auto prepared = (*context)->prepare(*plan, sirius::Bindings::local());
+   * if (!prepared) return std::unexpected(prepared.error());
+   * @endcode
+   */
   [[nodiscard]] std::expected<PreparedPlan, Error> prepare(const Plan& plan,
                                                            Bindings bindings) const noexcept
   {
     return prepare_with(plan, bindings, PrepareOptions::defaults());
   }
 
-  /// Bind a physical plan and apply the selected Parquet footer verification policy.
+  /**
+   * @brief Prepare a plan with explicit options.
+   * @param plan The plan to prepare. The prepared plan retains it.
+   * @param bindings Where the plan's workers run.
+   * @param options How to check the plan's sources.
+   * @return A prepared plan, or an Error as for prepare(). With SourceCheck::at_prepare, a
+   *         bound file that cannot be read or does not match the plan's schema returns
+   *         ErrorCode::source_mismatch. An unknown SourceCheck value returns
+   *         ErrorCode::invalid_argument.
+   *
+   * @code{.cpp}
+   * auto options = sirius::PrepareOptions::defaults().with_source_check(
+   *   sirius::SourceCheck::at_prepare);
+   * auto prepared = (*context)->prepare_with(*plan, sirius::Bindings::local(), options);
+   * @endcode
+   */
   [[nodiscard]] std::expected<PreparedPlan, Error> prepare_with(
     const Plan& plan, Bindings bindings, PrepareOptions options) const noexcept
   {
