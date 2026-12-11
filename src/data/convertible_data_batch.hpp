@@ -253,8 +253,8 @@ class convertible_data_batch : public convertible_data {
    *
    * @return true when the batch now holds a @p Compressed representation; false when
    *         it was not a candidate, the encode declined, or the encode or the store of the
-   *         compressed form failed, in which case the batch is unchanged and the caller
-   *         spills it uncompressed.
+   *         compressed form failed, in which case the batch holds its table, as before or
+   *         rebuilt by a spill that had freed it, and the caller spills it uncompressed.
    */
   template <typename Compressed>
   static bool try_spill_compressed(cucascade::mutable_data_batch& mut,
@@ -268,6 +268,9 @@ class convertible_data_batch : public convertible_data {
     }
     auto const bytes   = data->get_size_in_bytes();
     auto const started = std::chrono::steady_clock::now();
+    // Holding the batch exclusively, and installing the result in it, the spill may free the
+    // batch's columns as they encode.
+    compression::scoped_spill_release release(*data);
     try {
       mut.convert_to<Compressed>(sirius::converter_registry::get(), reservation, stream);
       return true;
@@ -275,8 +278,17 @@ class convertible_data_batch : public convertible_data {
       SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
       spill::io_stats::get().record_uncompressed_fallback(
         e.outcome(), bytes, spill::micros_since(started));
-    } catch (compression::spill_source_released const&) {
-      throw;
+    } catch (compression::spill_source_released const& e) {
+      auto table = release.restored();
+      if (!table) {
+        SIRIUS_LOG_ERROR("[spill_compression] batch lost: {}", e.what());
+        throw;
+      }
+      SIRIUS_LOG_WARN("[spill_compression] {}; spilling the restored batch uncompressed", e.what());
+      auto& space = data->get_memory_space();
+      mut.set_data(
+        std::make_unique<cucascade::gpu_table_representation>(std::move(table), space, stream));
+      spill::io_stats::get().record_uncompressed_fallback(bytes, spill::micros_since(started));
     } catch (std::exception const& e) {
       // The converter counted the failure where it happened: in the encoder or in the store.
       SIRIUS_LOG_DEBUG("[spill_compression] compressed spill failed, spilling uncompressed: {}",
