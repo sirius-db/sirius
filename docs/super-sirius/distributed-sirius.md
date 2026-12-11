@@ -397,6 +397,9 @@ rows are the footers' row count times the range's share of the column's min to m
 below DuckDB's estimate (a fifth of the scan for any range). A scan with supplied
 `column_statistics` has its footers left unread, so there the row count is DuckDB's estimate of the
 unfiltered scan and the min and max are the supplied ones.
+The share takes the column's values as spread evenly from min to max, so one value far from the
+rest widens that span and makes the estimate too low. An integer column wider than 64 bits and a
+`DATE` column whose min or max is `infinity` keep DuckDB's estimate.
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
 
