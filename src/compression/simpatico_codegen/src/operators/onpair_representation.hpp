@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include "codegen/device_buffer.hpp"
 #include "codegen/plan/representation.hpp"
 
 #include <cudf/column/column.hpp>
@@ -94,12 +95,17 @@ struct onpair_compressed_representation : standalone_compressed_representation {
   int w                          = 8;      ///< 8 (split reads) or 16 (full reads).
   bool string_aligned            = false;  ///< Encoded with onpair_encoder_config::string_aligned.
 
-  rmm::device_buffer dict_buf;      // dict_size * 16, laid out for w
-  rmm::device_buffer lens_nib_buf;  // ceil(dict_size / 2)
-  rmm::device_buffer codes_buf;     // packed u32 words
-  rmm::device_buffer sidecar_buf;   // u32 per batch, plus the total
+  column_data_buffer dict_buf;      // dict_size * 16, laid out for w
+  column_data_buffer lens_nib_buf;  // ceil(dict_size / 2)
+  column_data_buffer codes_buf;     // packed u32 words
+  column_data_buffer sidecar_buf;   // u32 per batch, plus the total
 
-  onpair_compressed_representation(cudf::data_type type, cudf::size_type n_rows);
+  onpair_compressed_representation(cudf::data_type type,
+                                   cudf::size_type n_rows,
+                                   column_data_buffer dict,
+                                   column_data_buffer lens,
+                                   column_data_buffer codes,
+                                   column_data_buffer sidecar);
 
   /// Decodes the codes to a column of the original type and row count.
   [[nodiscard]] std::unique_ptr<cudf::column> decompress(decode_frame& frame) const override;

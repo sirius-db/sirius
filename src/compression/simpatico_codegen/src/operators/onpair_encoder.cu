@@ -747,14 +747,20 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
       });
     }
   }
-  auto rep                = std::make_unique<onpair_compressed_representation>(type, n_rows);
+  auto rep =
+    std::make_unique<onpair_compressed_representation>(type,
+                                                       n_rows,
+                                                       make_column_data_buffer(0, stream, mr),
+                                                       make_column_data_buffer(0, stream, mr),
+                                                       make_column_data_buffer(0, stream, mr),
+                                                       make_column_data_buffer(0, stream, mr));
   rep->uncompressed_bytes = n_chars;
   rep->string_aligned     = aligned;
   if (n_chars == 0) {
     std::uint32_t const zero = 0;
     rep->code_bits           = 1;
-    rep->codes_buf           = rmm::device_buffer(&zero, sizeof(zero), stream, mr);
-    rep->sidecar_buf         = rmm::device_buffer(&zero, sizeof(zero), stream, mr);
+    rep->codes_buf           = copy_column_data_buffer(&zero, sizeof(zero), stream, mr);
+    rep->sidecar_buf         = copy_column_data_buffer(&zero, sizeof(zero), stream, mr);
     stream.sync();
     return rep;
   }
@@ -936,8 +942,8 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
 
   // The paper's rule: split reads unless over 60% of the codes are longer than 8 bytes.
   rep->w            = n_codes && static_cast<double>(longs) / n_codes > 0.6 ? 16 : 8;
-  rep->dict_buf     = rmm::device_buffer(std::size_t{d} * 16, stream, mr);
-  rep->lens_nib_buf = rmm::device_buffer((d + 1) / 2, stream, mr);
+  rep->dict_buf     = make_column_data_buffer(std::size_t{d} * 16, stream, mr);
+  rep->lens_nib_buf = make_column_data_buffer((d + 1) / 2, stream, mr);
   rmm::device_uvector<std::uint8_t> new_lens(d, stream, mr);
   build_planes<<<grid_for(source_size, 256), 256, 0, s>>>(
     used.data(),
@@ -947,24 +953,27 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
     static_cast<std::uint8_t const*>(d_lens.data()),
     d,
     rep->w,
-    static_cast<std::uint8_t*>(rep->dict_buf.data()),
+    reinterpret_cast<std::uint8_t*>(rep->dict_buf.data()),
     new_lens.data());
   pack_nibbles<<<grid_for((d + 1) / 2, 256), 256, 0, s>>>(
-    new_lens.data(), d, static_cast<std::uint8_t*>(rep->lens_nib_buf.data()));
+    new_lens.data(), d, reinterpret_cast<std::uint8_t*>(rep->lens_nib_buf.data()));
 
   std::uint64_t const n_batches = (n_codes + kOnPairBatchCodes - 1) / kOnPairBatchCodes;
   std::uint64_t const n_words   = n_batches * kOnPairBatchCodes * bits / 32 + 1;
-  rep->codes_buf                = rmm::device_buffer(n_words * sizeof(std::uint32_t), stream, mr);
+  rep->codes_buf = make_column_data_buffer(n_words * sizeof(std::uint32_t), stream, mr);
   pack_codes<<<grid_for(n_words, 256), 256, 0, s>>>(
     codes.data(),
     n_codes,
     remap.data(),
     bits,
     n_words,
-    static_cast<std::uint32_t*>(rep->codes_buf.data()));
-  rep->sidecar_buf = rmm::device_buffer((n_batches + 1) * sizeof(std::uint32_t), stream, mr);
+    reinterpret_cast<std::uint32_t*>(rep->codes_buf.data()));
+  rep->sidecar_buf = make_column_data_buffer((n_batches + 1) * sizeof(std::uint32_t), stream, mr);
   build_sidecar<<<grid_for(n_batches + 1, 256), 256, 0, s>>>(
-    grp_prefix.data(), n_groups, n_batches, static_cast<std::uint32_t*>(rep->sidecar_buf.data()));
+    grp_prefix.data(),
+    n_groups,
+    n_batches,
+    reinterpret_cast<std::uint32_t*>(rep->sidecar_buf.data()));
   check_cuda(cudaGetLastError(), "finish kernels");
   stream.sync();
 

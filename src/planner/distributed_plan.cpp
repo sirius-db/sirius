@@ -657,14 +657,16 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              cucascade::memory::memory_space& gpu,
                              std::uint64_t sort_sample_bytes)
 {
-  sample.set_cross_worker_boundaries(
-    std::make_shared<op::sample_all_gather_boundaries>(
-      std::move(service),
-      stream,
-      gpu,
-      sink.spec().column_order,
-      sink.spec().null_precedence,
-      [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }),
-    sort_sample_bytes);
+  sample.set_cross_worker_boundaries(std::make_shared<op::sample_all_gather_boundaries>(
+                                       std::move(service),
+                                       stream,
+                                       gpu,
+                                       sink.spec().column_order,
+                                       sink.spec().null_precedence,
+                                       [&sink](auto boundaries, auto fractions) {
+                                         sink.set_range_boundaries(std::move(boundaries),
+                                                                   std::move(fractions));
+                                       }),
+                                     sort_sample_bytes);
 }
 }  // namespace sirius::planner

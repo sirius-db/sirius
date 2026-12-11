@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "meld/meld_operator.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 
 #include <cuda/stream>
@@ -35,7 +36,8 @@ class meld_unit;
  * It is an UNGROUPED_AGGREGATE to the rest of Sirius, so the merge above it and the pipelines
  * around it are those of the aggregate it stands in for.
  */
-class meld_ungrouped_aggregate final : public op::sirius_physical_ungrouped_aggregate {
+class meld_ungrouped_aggregate final : public op::sirius_physical_ungrouped_aggregate,
+                                       public meld_operator {
  public:
   /// Takes @p aggregate's aggregates and children. Only before the plan's parents and operator ids
   /// are set, and for an aggregate whose columns are in their native carriers.
