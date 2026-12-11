@@ -244,6 +244,11 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
 
+Behind a partial aggregate (`HASH_GROUP_BY`) the sink takes a PARTIAL barrier
+(`input_barrier_for()`), so the partials are sent while the scans below still run. Behind the
+default FULL barrier a worker would hold everything its partial aggregate makes before it sends
+the first row.
+
 `EXCHANGE_SOURCE` starts a pipeline with what every expected sender sent:
 
 - **Hint chaining.** Its child sink's pipeline wires a port into it that carries no data. While

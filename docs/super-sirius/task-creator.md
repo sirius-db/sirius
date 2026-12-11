@@ -220,7 +220,7 @@ Same pattern as MERGE_SORT: drains all batches from one partition per call.
 | HASH_JOIN (BUILD_PROBE) | Build state machine | Build+probe or probe only | Build/probe asymmetry |
 | HASH_JOIN (STANDARD) | Incremental pair readiness | Incremental batch-pair claims | Multi-partition streaming |
 | NESTED_LOOP_JOIN | Incremental pair / pending-slice readiness | Batch pairs, cross-product slices, empty-side tasks | Single-partition streaming with whole-side CONCAT rules |
-| PARTITION | Resolves the bound input policy, then checks port readiness | Resolves once before claiming | Shared exchange layout |
+| PARTITION | Resolves the bound input policy, then checks port readiness | Resolves once before claiming; a hash layout claims the waiting batches up to `concat_batch_bytes` as one task | Shared exchange layout |
 | CONCAT | Byte-threshold check | Accumulate until threshold | Batching + blocking mode |
 | SORT_SAMPLE | Wait for all input or `sort_sample_bytes` | One batch for the boundary task | Two-phase sampling |
 | SORT_SAMPLE (distributed) | Same for the first claim; the hook's `ready()` for the second | Input-free descriptor for each of the two boundary tasks; the hook's error instead of the second | No thread waits for another worker's sample |
