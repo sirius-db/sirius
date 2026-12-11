@@ -16,7 +16,7 @@
 
 // Arithmetic on 8- and 16-bit integers under the cuDF strategies. cuDF AST arithmetic returns
 // INT32 for such operands, so comparing its result with a constant of the column's type gave
-// the AST operands of two types (#2974).
+// the AST operands of two types (#2974). The materialized + - * must not wrap on overflow.
 
 #include <catch.hpp>
 #include <utils/gpu_execution_fixture.hpp>
@@ -93,4 +93,44 @@ TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
   // Only the sort key is returned, so equal keys cannot change the output.
   compare_gpu_vs_cpu_ordered("SELECT k FROM " + files() +
                              " WHERE k % 8 = 0 ORDER BY k LIMIT 16 OFFSET 1016");
+}
+
+TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
+                 "narrow integer arithmetic - an overflow raises DuckDB's error",
+                 "[integration][gpu_execution][narrow_integer_arithmetic]")
+{
+  auto const strategy = GENERATE("materialize", "ast_interpret", "ast_jit");
+  CAPTURE(strategy);
+  run_ok("SET expression_evaluator_strategy = '" + std::string(strategy) + "';");
+  run_ok("SET enable_duckdb_fallback = true;");
+
+  // One row (a, b, c) per table. When a <op> b overflows, c is the value it would wrap to.
+  struct edge {
+    char const* type;
+    char const* op;
+    char const* row;
+    bool overflows;
+  };
+  auto table = 0;
+  for (auto const& e : {edge{"TINYINT", "+", "127, 1, -128", true},
+                        edge{"TINYINT", "+", "126, 1, 127", false},
+                        edge{"SMALLINT", "*", "16384, 2, -32768", true},
+                        edge{"UTINYINT", "-", "0, 1, 255", true},
+                        edge{"USMALLINT", "*", "65535, 65535, 1", true},
+                        edge{"USMALLINT", "*", "32767, 2, 65534", false}}) {
+    CAPTURE(e.type, e.op, e.row);
+    auto const name = "edge_" + std::to_string(table++);
+    auto const type = std::string(e.type);
+    run_ok("CREATE TABLE " + name + " AS SELECT a::" + type + " a, b::" + type + " b, c::" + type +
+           " c FROM (VALUES (" + e.row + ")) t(a, b, c);");
+    run_ok("CHECKPOINT;");
+    for (auto const& query : {"SELECT a " + std::string(e.op) + " b FROM " + name,
+                              "SELECT count(*) FROM " + name + " WHERE a " + e.op + " b = c"}) {
+      if (e.overflows) {
+        expect_error_matches_cpu(query, sirius::test::execution_path::cpu_replay);
+      } else {
+        expect_result_matches_cpu(query, sirius::test::execution_path::gpu);
+      }
+    }
+  }
 }
