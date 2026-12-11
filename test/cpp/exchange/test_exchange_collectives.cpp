@@ -1858,9 +1858,7 @@ TEST_CASE("sort sizing counts the planner once and rounds the worker share up",
   using sirius::exchange::input_size;
   using sirius::op::mean_sort_input;
   std::vector<input_estimate> estimates{{{10, 1}, {200, 20}}, {{20, 2}, {200, 20}}, {{60, 6}, {}}};
-  // The planner's 20 rows count once. The 11 not read yet go to the two workers still reading,
-  // six each as whole rows, at their 10 bytes a row.
-  CHECK(mean_sort_input(estimates) == input_size{70, 7});
+  CHECK(mean_sort_input(estimates) == input_size{67, 7});
   estimates[2].local = {201, 21};
   CHECK(mean_sort_input(estimates) == input_size{77, 8});
   auto const max = std::numeric_limits<std::uint64_t>::max();
@@ -1925,16 +1923,15 @@ TEST_CASE("sort sizing takes each sender's unread rows at its own row width",
     }
     auto const shares = sirius::op::share_sort_input(estimates);
     CHECK(shares.unread_rows == 1'026'000);
-    // Each takes the unread rows in proportion to its estimate, as whole rows: 996,117 and three
-    // times 9,962.
-    CHECK(shares.mean == input_size{2'060'006, 257'501});
+    // Each takes the unread rows in proportion to its estimate.
+    CHECK(shares.mean == input_size{2'060'000, 257'500});
     // Eight ranges of 256 KiB. The largest estimate alone asked for 31.
     CHECK(sirius::op::received_sort_range_count(shares.mean, small_target, 1) == 8);
-    // The first worker's own estimate is 2,969,997 rows above what the four come to. Those may
+    // The first worker's own estimate is 2,970,000 rows above what the four come to. Those may
     // be its own as well: a worker that holds more rows looks the same as one whose filter
     // passes more. It is sized for them all, 122 ranges, where its true rows need 31.
     auto const all = sirius::op::own_sort_input(estimates[0], shares);
-    CHECK(all == input_size{8 * 3'967'114, 3'967'114});
+    CHECK(all == input_size{8 * 3'967'117, 3'967'117});
     CHECK(sirius::op::sort_range_count_for(all, small_target) == 122);
     auto const few = sirius::op::own_sort_input(estimates[1], shares);
     CHECK(few == input_size{8 * 10'962, 10'962});
@@ -1953,9 +1950,9 @@ TEST_CASE("sort sizing takes each sender's unread rows at its own row width",
     estimates.insert(
       estimates.end(), 3, input_estimate{{8'000, 1'000}, {8 * 120'000'000ULL, 120'000'000ULL}});
     auto const shares = sirius::op::share_sort_input(estimates);
-    CHECK(shares.mean.rows == 215'625'001);
+    CHECK(shares.mean.rows == 215'625'000);
     auto const most = sirius::op::own_sort_input(estimates[0], shares);
-    CHECK(most.rows == 2'999'997'417ULL);
+    CHECK(most.rows == 2'999'997'418ULL);
     CHECK(sirius::op::sort_range_count_for(most, large_target) == 3);
     CHECK(sirius::op::size_own_sort_ranges(estimates, estimates[0], 3, large_target, 4'096, 4) ==
           3);
@@ -2079,6 +2076,38 @@ TEST_CASE("sort sizing holds a worker's ranges to its part of the sample and kee
     CHECK(size_own_sort_ranges(projected, projected[0], 1, 0, 4'096, 4, plan) == 3);
     std::vector<input_estimate> const measured(4, input_estimate{{8'000, 1'000}, {}});
     CHECK(size_own_sort_ranges(measured, measured[0], 1, 0, 4'096, 4, plan) == 1);
+  }
+  // Rows that only an estimate promises ask for no more than max_estimated_sort_ranges ranges.
+  // DuckDB can estimate the largest uint64_t for a join. Two workers each project 4,096 rows
+  // under such a plan, with a part of 1,024 or of 256 sample rows.
+  {
+    constexpr auto plan = std::numeric_limits<std::uint64_t>::max();
+    std::vector<input_estimate> const estimates(
+      2, input_estimate{{8 * 1'024, 1'024}, {8 * 4'096, 4'096}});
+    CHECK(sirius::op::max_estimated_sort_ranges == 1'024);
+    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 2'048, 2, plan) == 1'024);
+    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 64 * MiB, 512, 2, plan) == 1'024);
+    // Without that plan the 4,096 rows need one range.
+    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 2'048, 2) == 1);
+  }
+  // The plan's rows size the bytes as well. Eight workers hold the same key in 1 KiB rows. One
+  // sends the plan's 2^27 rows, which is right, and seven project 2^24 from the ratio they
+  // measured. The mean of the estimates gives each worker 3.75 GiB, one range of 4 GiB. The
+  // exchange sends each 16 GiB, which is four.
+  {
+    constexpr std::uint64_t plan  = std::uint64_t{1} << 27;
+    constexpr std::size_t target  = 4 * KiB * MiB;
+    constexpr std::uint64_t peer  = std::uint64_t{1} << 24;
+    constexpr std::uint64_t read  = 1'024;
+    constexpr std::uint64_t width = KiB;
+    std::vector<input_estimate> estimates{{{read * width, read}, {plan * width, plan}}};
+    estimates.insert(
+      estimates.end(), 7, input_estimate{{read * width, read}, {peer * width, peer}});
+    CHECK(sirius::op::mean_sort_input(estimates) ==
+          sirius::exchange::input_size{15 * KiB * MiB / 4, 3'932'160});
+    CHECK(sirius::op::mean_sort_input(estimates, plan) ==
+          sirius::exchange::input_size{16 * KiB * MiB, peer});
+    CHECK(size_own_sort_ranges(estimates, estimates[1], 1, target, 8'192, 8, plan) == 4);
   }
   // A peer's planner estimate sets the rows a worker may receive. One of two workers has read
   // all of its input, a single key, and the other expects 137 billion rows from the planner. An
@@ -2454,12 +2483,57 @@ TEST_CASE("every worker keeps the ranges an equal share of the plan's rows needs
     CAPTURE(r);
     wait_until([&] { return hooks[r]->ready(); });
     auto const made = hooks[r]->make(utils::default_stream());
-    // The worker that sends the plan's rows may hold what they have beyond the mean itself: 8.5
-    // billion rows, eight ranges.
-    std::size_t const parts = r == 0 && !every_worker_projects ? 8 : 3;
+    // The worker that sends the plan's rows takes the unread ones in proportion to its estimate:
+    // 6.25 billion rows, six ranges.
+    std::size_t const parts = r == 0 && !every_worker_projects ? 6 : 3;
     REQUIRE(made.num_partitions == parts);
     REQUIRE(made.table != nullptr);
     CHECK(static_cast<std::size_t>(made.table->num_rows()) == parts - 1);
+    CHECK(made.rows.empty());
+  }
+}
+
+TEST_CASE("a plan estimate of the largest uint64_t asks for a bounded number of ranges",
+          "[exchange][collectives]")
+{
+  // DuckDB can estimate the largest uint64_t for the rows of a join. Two workers have each read
+  // 1,024 rows and project 4,096. Sized for an equal share of the plan's rows, each would keep
+  // as many ranges as a cuDF column has rows, and allocate for their boundaries.
+  worker_t const world = 2;
+  workers c(world);
+  constexpr auto plan = std::numeric_limits<std::uint64_t>::max();
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      56,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](auto, auto) {}));
+    auto const keys = keys_table(r * 1024, 1, 1024);
+    hooks[r]->share({keys->view(),
+                     8192,
+                     8192,
+                     1,
+                     {},
+                     true,
+                     {{1024 * sizeof(std::int64_t), 1024}, {4096 * sizeof(std::int64_t), 4096}},
+                     0,
+                     plan},
+                    utils::default_stream());
+  }
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    wait_until([&] { return hooks[r]->ready(); });
+    // The two summaries, their merge, the exchange's boundary and this worker's boundaries: no
+    // more than the sample a few times over.
+    CHECK(hooks[r]->make_peak_bytes() < 8 * 2 * 1024 * sizeof(std::int64_t));
+    auto const made = hooks[r]->make(utils::default_stream());
+    REQUIRE(made.num_partitions == sirius::op::max_estimated_sort_ranges);
+    REQUIRE(made.table != nullptr);
+    // A range for each row of its part of the sample: every boundary is another row.
+    CHECK(static_cast<std::size_t>(made.table->num_rows()) == made.num_partitions - 1);
     CHECK(made.rows.empty());
   }
 }

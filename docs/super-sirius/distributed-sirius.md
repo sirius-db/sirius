@@ -351,21 +351,24 @@ It is used three ways:
   ranges can send all of that input back to it. Query-wide planner estimates, including scan
   projections derived from planner cardinality, count once across workers. The planner
   estimates of the workers still reading need not agree, since a scan projection carries the
-  ratio each worker measured below the sort: their mean is taken as the rows of all workers.
-  The rows beyond those the workers counted are shared among the workers still reading in
-  proportion to their own estimates, and each share is taken at that worker's own row width.
-  So one sender with wide rows does not size every receiver, and a sender with narrow rows,
-  which has read more of them when a sample is cut off by bytes, does not hide it. Where a
-  worker's own estimate is above what all workers come to, the difference counts as that
-  worker's own rows too: a worker that holds most of the rows looks the same as one whose
-  filter passes more of them, and the exchange can send it all of its rows back.
+  ratio each worker measured below the sort. The rows of all workers are taken as the mean
+  of those estimates, or as the plan's own rows if those are more: every worker knows them
+  from its plan (`request::plan_rows`), and a projection can be low on every worker but
+  one. The rows beyond those the workers counted are shared among the workers still reading
+  in proportion to their own estimates, and each share is taken at that worker's own row
+  width. So one sender with wide rows does not size every receiver, and a sender with narrow
+  rows, which has read more of them when a sample is cut off by bytes, does not hide it.
+  Where a worker's own estimate is above what all workers come to, the difference counts as
+  that worker's own rows too: a worker that holds most of the rows looks the same as one
+  whose filter passes more of them, and the exchange can send it all of its rows back.
 
-  A worker always keeps the partitions that the rows alone need, for an equal share of all
-  rows and for its own rows in full: a range above cuDF's row limit cannot be merged. While
-  a worker is still reading, that equal share is taken of the most rows any estimate gives:
-  what the workers come to, the largest of their estimates, or the plan's own rows, which
-  every worker knows from its plan (`request::plan_rows`). Beyond
-  that it keeps at most one partition for each row of its part of the global sample, as a
+  A worker keeps the partitions that the rows alone need before all else: a range above
+  cuDF's row limit cannot be merged. Rows the workers read, measured or projected from their
+  own runs count in full, for a worker's own rows and for an equal share of all of them.
+  Rows that only a planner estimate promises count as well, an equal share being taken of
+  the most that any estimate gives, but for no more than `max_estimated_sort_ranges`
+  partitions: such an estimate can be the largest integer there is. Beyond the rows, a
+  worker keeps at most one partition for each row of its part of the global sample, as a
   sort without the split does, and two when its part is shorter than that
   (`size_own_sort_ranges()`). A sampled key can therefore be the key of several boundaries,
   which differ in their fractions. Such a key is held once: the boundaries name its row
