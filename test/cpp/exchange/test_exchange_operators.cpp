@@ -538,7 +538,7 @@ TEST_CASE("an unordered gather delivers every row to its target", "[exchange][op
   CHECK(drain(*sources[0]).empty());
 }
 
-TEST_CASE("an exchange sink sends a partial aggregate's output while its producer still runs",
+TEST_CASE("an exchange sink takes a PARTIAL barrier behind a partial aggregate",
           "[exchange][operators]")
 {
   using sirius::op::MemoryBarrierType;
