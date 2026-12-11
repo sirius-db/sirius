@@ -75,7 +75,8 @@ std::unique_ptr<cudf::column> int32_column(std::vector<int32_t> const& values,
   auto col    = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT32},
                                            static_cast<cudf::size_type>(values.size()),
                                            cudf::mask_state::UNALLOCATED,
-                                           stream);
+                                           stream,
+                                           test_mr());
   CUDF_CUDA_TRY(cudaMemcpyAsync(col->mutable_view().data<int32_t>(),
                                 values.data(),
                                 values.size() * sizeof(int32_t),
@@ -96,7 +97,8 @@ std::unique_ptr<cudf::column> int32_column(std::vector<int32_t> const& values,
       ++null_count;
     }
     if (null_count > 0) {
-      auto mask = cudf::create_null_mask(col->size(), cudf::mask_state::UNINITIALIZED, stream);
+      auto mask =
+        cudf::create_null_mask(col->size(), cudf::mask_state::UNINITIALIZED, stream, test_mr());
       CUDF_CUDA_TRY(cudaMemcpyAsync(
         mask.data(), host_mask.data(), bytes, cudaMemcpyHostToDevice, stream.get()));
       stream.sync();
@@ -401,8 +403,11 @@ TEST_CASE("iceberg equality delete - key count and key type mismatches throw", "
   auto make_batch = [] {
     std::vector<std::unique_ptr<cudf::column>> cols;
     cols.push_back(int32_column({1, 2}));
-    cols.push_back(cudf::make_fixed_width_column(
-      cudf::data_type{cudf::type_id::INT64}, 2, cudf::mask_state::UNALLOCATED, test_stream()));
+    cols.push_back(cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT64},
+                                                 2,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 test_stream(),
+                                                 test_mr()));
     return std::make_unique<cudf::table>(std::move(cols));
   };
 
@@ -432,9 +437,9 @@ TEST_CASE("iceberg equality delete - a group retains a bounded number of bytes p
   // per INT64 key row (keys plus hash table). If the build starts retaining more, the ceilings
   // admit more device memory than they say.
   constexpr cudf::size_type rows = 1 << 20;
-  auto init                      = cudf::make_fixed_width_scalar<int64_t>(1000000007);
-  auto step                      = cudf::make_fixed_width_scalar<int64_t>(7919);
-  auto keys                      = cudf::sequence(rows, *init, *step);
+  auto init = cudf::make_fixed_width_scalar<int64_t>(1000000007, test_stream(), test_mr());
+  auto step = cudf::make_fixed_width_scalar<int64_t>(7919, test_stream(), test_mr());
+  auto keys = cudf::sequence(rows, *init, *step, test_stream(), test_mr());
 
   // The group is charged to the allocator it is handed. The ambient one belongs to whichever
   // device the calling thread has current, which on a planning thread need not be the scan's.
@@ -463,17 +468,17 @@ TEST_CASE("iceberg equality delete - probing a batch stays within the row-group 
   // groups apply. Each of the two groups here deletes one row, so the compacted copy is all but
   // the whole batch: the largest a probe allocates.
   constexpr cudf::size_type rows = 1 << 20;
-  auto zero                      = cudf::make_fixed_width_scalar<int64_t>(0);
-  auto one                       = cudf::make_fixed_width_scalar<int64_t>(1);
-  auto last                      = cudf::make_fixed_width_scalar<int64_t>(rows - 1);
+  auto zero = cudf::make_fixed_width_scalar<int64_t>(0, test_stream(), test_mr());
+  auto one  = cudf::make_fixed_width_scalar<int64_t>(1, test_stream(), test_mr());
+  auto last = cudf::make_fixed_width_scalar<int64_t>(rows - 1, test_stream(), test_mr());
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(cudf::sequence(rows, *zero, *one));  // key
-  columns.push_back(cudf::sequence(rows, *zero, *one));  // payload
+  columns.push_back(cudf::sequence(rows, *zero, *one, test_stream(), test_mr()));  // key
+  columns.push_back(cudf::sequence(rows, *zero, *one, test_stream(), test_mr()));  // payload
   auto batch             = std::make_unique<cudf::table>(std::move(columns));
   auto const batch_bytes = std::size_t{2} * rows * sizeof(int64_t);
 
-  auto first  = cudf::sequence(1, *zero, *one);
-  auto second = cudf::sequence(1, *last, *one);
+  auto first  = cudf::sequence(1, *zero, *one, test_stream(), test_mr());
+  auto second = cudf::sequence(1, *last, *one, test_stream(), test_mr());
   auto data   = std::make_shared<IcebergDeleteData>();
   add_group(*data, build_group({1}, {0}, {cudf::table_view{{first->view()}}}));
   add_group(*data, build_group({1}, {0}, {cudf::table_view{{second->view()}}}));

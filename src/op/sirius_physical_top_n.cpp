@@ -283,9 +283,9 @@ std::vector<std::unique_ptr<cudf::table>> compute_top_n_of_batches(
     auto const& batch = batches[b];
     if (batch.num_rows() == 0) { continue; }
     auto const row_index = cudf::sequence(
-      batch.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
+      batch.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr), stream, mr);
     auto const batch_index = cudf::make_column_from_scalar(
-      cudf::numeric_scalar<cudf::size_type>(static_cast<cudf::size_type>(b), true, stream),
+      cudf::numeric_scalar<cudf::size_type>(static_cast<cudf::size_type>(b), true, stream, mr),
       batch.num_rows(),
       stream,
       mr);
@@ -319,7 +319,7 @@ std::vector<std::unique_ptr<cudf::table>> compute_top_n_of_batches(
   for (std::size_t b = 0; b < batches.size(); ++b) {
     auto const in_batch = cudf::binary_operation(
       batch_of,
-      cudf::numeric_scalar<cudf::size_type>(static_cast<cudf::size_type>(b), true, stream),
+      cudf::numeric_scalar<cudf::size_type>(static_cast<cudf::size_type>(b), true, stream, mr),
       cudf::binary_operator::EQUAL,
       cudf::data_type{cudf::type_id::BOOL8},
       stream,

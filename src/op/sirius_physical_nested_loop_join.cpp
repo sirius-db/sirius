@@ -466,15 +466,17 @@ static std::unique_ptr<cudf::column> scatter_bool(
   std::unique_ptr<cudf::column> column,
   const rmm::device_uvector<cudf::size_type>& indices,
   bool value,
-  ::cuda::stream_ref stream)
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
   if (indices.size() == 0) { return column; }
-  cudf::numeric_scalar<bool> scalar(value, true, stream);
+  cudf::numeric_scalar<bool> scalar(value, true, stream, mr);
   cudf::column_view scatter_map = join::as_gather_map(indices, "NESTED_LOOP_JOIN");
   auto scattered = cudf::scatter({std::ref(static_cast<const cudf::scalar&>(scalar))},
                                  scatter_map,
                                  cudf::table_view({column->view()}),
-                                 stream);
+                                 stream,
+                                 mr);
   return std::move(scattered->release()[0]);
 }
 
@@ -496,22 +498,29 @@ static std::unique_ptr<operator_data> resolve_mark_join_result(
   std::vector<std::unique_ptr<cudf::column>> out_cols;
   out_cols.reserve(left_view.num_columns() + 1);
   for (cudf::size_type i = 0; i < left_view.num_columns(); i++) {
-    out_cols.push_back(std::make_unique<cudf::column>(left_view.column(i), stream));
+    out_cols.push_back(
+      std::make_unique<cudf::column>(left_view.column(i), stream, space.get_default_allocator()));
   }
 
   auto num_rows = left_view.num_rows();
 
-  cudf::numeric_scalar<bool> false_scalar(false, true, stream);
-  auto mark_column = cudf::make_column_from_scalar(false_scalar, num_rows, stream);
-  mark_column      = scatter_bool(std::move(mark_column), true_indices, true, stream);
+  cudf::numeric_scalar<bool> false_scalar(false, true, stream, space.get_default_allocator());
+  auto mark_column =
+    cudf::make_column_from_scalar(false_scalar, num_rows, stream, space.get_default_allocator());
+  mark_column =
+    scatter_bool(std::move(mark_column), true_indices, true, stream, space.get_default_allocator());
 
   // validity == matched OR NOT maybe; false cells become NULL via bools_to_mask.
-  cudf::numeric_scalar<bool> true_scalar(true, true, stream);
-  auto validity_col = cudf::make_column_from_scalar(true_scalar, num_rows, stream);
-  validity_col      = scatter_bool(std::move(validity_col), maybe_indices, false, stream);
-  validity_col      = scatter_bool(std::move(validity_col), true_indices, true, stream);
+  cudf::numeric_scalar<bool> true_scalar(true, true, stream, space.get_default_allocator());
+  auto validity_col =
+    cudf::make_column_from_scalar(true_scalar, num_rows, stream, space.get_default_allocator());
+  validity_col = scatter_bool(
+    std::move(validity_col), maybe_indices, false, stream, space.get_default_allocator());
+  validity_col = scatter_bool(
+    std::move(validity_col), true_indices, true, stream, space.get_default_allocator());
 
-  auto [null_mask, null_count] = cudf::bools_to_mask(validity_col->view(), stream);
+  auto [null_mask, null_count] =
+    cudf::bools_to_mask(validity_col->view(), stream, space.get_default_allocator());
   if (null_count > 0) { mark_column->set_null_mask(std::move(*null_mask), null_count); }
 
   out_cols.push_back(std::move(mark_column));
@@ -535,8 +544,8 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::emit_one_side_e
   if (join_type == duckdb::JoinType::MARK) {
     // Empty left emits 0 rows (schema kept); empty right marks every left row false — the OR over
     // an empty set of right rows is FALSE, never NULL, so both index sets stay empty.
-    rmm::device_uvector<cudf::size_type> no_matches(0, stream);
-    rmm::device_uvector<cudf::size_type> no_maybe(0, stream);
+    rmm::device_uvector<cudf::size_type> no_matches(0, stream, mr);
+    rmm::device_uvector<cudf::size_type> no_maybe(0, stream, mr);
     return resolve_mark_join_result(
       no_matches, no_maybe, select_left_output(left), space, stream, batch_telemetry());
   }
@@ -546,11 +555,11 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::emit_one_side_e
   // device algorithms are not available here). -1 entries gathered from the 0-row empty-side
   // table become NULL rows under the NULLIFY policy.
   auto iota = [&]() -> std::unique_ptr<cudf::column> {
-    cudf::numeric_scalar<cudf::size_type> init(0, true, stream);
+    cudf::numeric_scalar<cudf::size_type> init(0, true, stream, mr);
     return cudf::sequence(num_surviving_rows, init, stream, mr);
   };
   auto pad = [&]() -> std::unique_ptr<cudf::column> {
-    cudf::numeric_scalar<cudf::size_type> minus_one(-1, true, stream);
+    cudf::numeric_scalar<cudf::size_type> minus_one(-1, true, stream, mr);
     return cudf::make_column_from_scalar(minus_one, num_surviving_rows, stream, mr);
   };
   auto none = [&]() -> std::unique_ptr<cudf::column> {

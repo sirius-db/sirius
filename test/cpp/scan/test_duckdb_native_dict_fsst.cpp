@@ -52,7 +52,7 @@ void check_decode(segment const& seg,
   auto const count = seg.rows - skip;
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer bytes(seg.bytes.data(), seg.bytes.size(), stream);
+  rmm::device_buffer bytes(seg.bytes.data(), seg.bytes.size(), stream, mr);
   uint32_t max_length = 0;
   bool has_nulls      = false;
   for (uint64_t row = seg.start + skip; row < seg.start + seg.rows; ++row) {
@@ -77,7 +77,7 @@ void check_decode(segment const& seg,
   std::vector<uint8_t> zeros;
   if (seg.all_null_validity) {
     zeros.assign((count + 7) / 8, 0);
-    validity = rmm::device_buffer(zeros.data(), zeros.size(), stream);
+    validity = rmm::device_buffer(zeros.data(), zeros.size(), stream, mr);
     input.validity.push_back({duckdb::CompressionType::COMPRESSION_UNCOMPRESSED,
                               {{static_cast<uint8_t const*>(validity.data()),
                                 static_cast<uint32_t>(validity.size()),
@@ -124,13 +124,14 @@ struct staged_segments {
 staged_segments stage(std::vector<segment> const& segments,
                       std::vector<std::optional<std::string>> const& expected,
                       bool run_per_segment,
-                      ::cuda::stream_ref stream)
+                      ::cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr)
 {
   staged_segments staged;
   staged.input.total_rows = 0;
   staged.input.has_nulls  = false;
   for (auto const& seg : segments) {
-    auto& bytes         = staged.bytes.emplace_back(seg.bytes.data(), seg.bytes.size(), stream);
+    auto& bytes         = staged.bytes.emplace_back(seg.bytes.data(), seg.bytes.size(), stream, mr);
     uint32_t max_length = 0;
     for (uint64_t row = seg.start; row < seg.start + seg.rows; ++row) {
       if (expected[row]) {
@@ -152,7 +153,7 @@ staged_segments stage(std::vector<segment> const& segments,
     }
     if (seg.all_null_validity) {
       std::vector<uint8_t> zeros((seg.rows + 7) / 8, 0);
-      auto& validity = staged.validity.emplace_back(zeros.data(), zeros.size(), stream);
+      auto& validity = staged.validity.emplace_back(zeros.data(), zeros.size(), stream, mr);
       staged.input.validity.push_back({duckdb::CompressionType::COMPRESSION_UNCOMPRESSED,
                                        {{static_cast<uint8_t const*>(validity.data()),
                                          static_cast<uint32_t>(validity.size()),
@@ -207,7 +208,7 @@ void check_dictionary_decode(std::vector<segment> const& segments,
 {
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  auto staged = stage(segments, expected, run_per_segment, stream);
+  auto staged = stage(segments, expected, run_per_segment, stream, mr);
   auto column =
     sirius::cuda::scan::gpu_decode_strings_dictionary_column(staged.input, no_cap, stream, mr);
   REQUIRE(column);
@@ -379,7 +380,7 @@ TEST_CASE("DuckDB-written DICT_FSST without a dictionary decodes to strings inst
   auto const expected = disk.cpu_rows();
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  auto staged = stage(segments, expected, false, stream);
+  auto staged = stage(segments, expected, false, stream, mr);
   auto column =
     sirius::cuda::scan::gpu_decode_strings_dictionary_column(staged.input, no_cap, stream, mr);
   REQUIRE(column);
@@ -402,7 +403,7 @@ TEST_CASE("DuckDB-written DICT_FSST mixed with other codecs or modes decodes to 
 
   SECTION("another codec leaves the column to the string decoder")
   {
-    auto staged = stage(segments, expected, false, stream);
+    auto staged = stage(segments, expected, false, stream, mr);
     staged.input.data.push_back(
       {duckdb::CompressionType::COMPRESSION_UNCOMPRESSED, staged.input.data.front().segments});
     REQUIRE_FALSE(
@@ -420,7 +421,7 @@ TEST_CASE("DuckDB-written DICT_FSST mixed with other codecs or modes decodes to 
     }
     auto const more = fsst_only_disk.cpu_rows();
     expected.insert(expected.end(), more.begin(), more.end());
-    auto staged = stage(segments, expected, true, stream);
+    auto staged = stage(segments, expected, true, stream, mr);
     REQUIRE(staged.input.total_rows == expected.size());
     auto column =
       sirius::cuda::scan::gpu_decode_strings_dictionary_column(staged.input, no_cap, stream, mr);
@@ -431,7 +432,7 @@ TEST_CASE("DuckDB-written DICT_FSST mixed with other codecs or modes decodes to 
 
   SECTION("keys past the cap turn the column into strings")
   {
-    auto staged = stage(segments, expected, false, stream);
+    auto staged = stage(segments, expected, false, stream, mr);
     auto column =
       sirius::cuda::scan::gpu_decode_strings_dictionary_column(staged.input, 1, stream, mr);
     REQUIRE(column);
@@ -463,7 +464,7 @@ TEST_CASE("DuckDB-written DICT_FSST rejects corrupt entry lengths and indices",
     auto const smaller = align8(16 + seg.dict_size) - 16 - 7;
     REQUIRE(smaller < seg.dict_size);
     std::memcpy(seg.bytes.data(), &smaller, sizeof(smaller));
-    auto staged = stage(segments, expected, false, stream);
+    auto staged = stage(segments, expected, false, stream, mr);
     CHECK_THROWS(sirius::cuda::scan::gpu_decode_strings_column(staged.input, stream, mr));
     CHECK_THROWS(
       sirius::cuda::scan::gpu_decode_strings_dictionary_column(staged.input, no_cap, stream, mr));
@@ -473,7 +474,7 @@ TEST_CASE("DuckDB-written DICT_FSST rejects corrupt entry lengths and indices",
   {
     REQUIRE((1u << seg.indices_width) - 1 >= seg.dict_count);
     std::fill(seg.bytes.begin() + seg.indices_offset(), seg.bytes.end(), uint8_t{0xff});
-    auto staged = stage(segments, expected, false, stream);
+    auto staged = stage(segments, expected, false, stream, mr);
     CHECK_THROWS(sirius::cuda::scan::gpu_decode_strings_column(staged.input, stream, mr));
     CHECK_THROWS(
       sirius::cuda::scan::gpu_decode_strings_dictionary_column(staged.input, no_cap, stream, mr));

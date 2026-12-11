@@ -579,7 +579,7 @@ TEST_CASE("compressed converters record default and nonblocking writers from con
   check(*sources.host_source);
   check(*sources.device_source);
   sirius::decompression_pushdown_batch_representation decoded{
-    std::make_unique<cudf::table>(sources.input->view(), stream),
+    std::make_unique<cudf::table>(sources.input->view(), stream, gpu.get_default_allocator()),
     gpu,
     stream,
     {.row_filtered = true, .predicate_columns = {0}}};

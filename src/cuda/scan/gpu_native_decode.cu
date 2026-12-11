@@ -507,7 +507,7 @@ std::unique_ptr<cudf::table> gpu_decode_table(std::vector<gpu_column_decode_inpu
     mask_ptrs[ci] = reinterpret_cast<cudf::bitmask_type const*>(null_masks[ci].data());
   }
   std::vector<cudf::size_type> null_counts =
-    cudf::batch_null_count(mask_ptrs, 0, static_cast<cudf::size_type>(common_rows), stream);
+    cudf::batch_null_count(mask_ptrs, 0, static_cast<cudf::size_type>(common_rows), stream, mr);
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.reserve(num_cols);

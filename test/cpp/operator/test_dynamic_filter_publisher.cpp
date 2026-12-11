@@ -191,11 +191,12 @@ struct publisher_fixture {
   void add_key_column(std::size_t rows, std::int64_t first = 0)
   {
     auto& source_space = replica_spaces.front().get_gpu_space();
-    columns.push_back(cudf::sequence(static_cast<cudf::size_type>(rows),
-                                     cudf::numeric_scalar<std::int64_t>(first, true, stream),
-                                     cudf::numeric_scalar<std::int64_t>(1, true, stream),
-                                     stream,
-                                     source_space.get_default_allocator()));
+    columns.push_back(cudf::sequence(
+      static_cast<cudf::size_type>(rows),
+      cudf::numeric_scalar<std::int64_t>(first, true, stream, source_space.get_default_allocator()),
+      cudf::numeric_scalar<std::int64_t>(1, true, stream, source_space.get_default_allocator()),
+      stream,
+      source_space.get_default_allocator()));
   }
 
   // Append the same sequence stored at a narrower carrier, as a pinned-narrow build would.
@@ -295,11 +296,12 @@ std::unique_ptr<cudf::column> make_string_values(publisher_fixture const& fixtur
                           fixture.stream.get()) == cudaSuccess);
   auto chars_buf = sirius::copy_column_data_buffer(chars.data(), chars.size(), fixture.stream, mr);
   fixture.stream.sync();
-  return cudf::make_strings_column(n,
-                                   std::move(offsets_col),
-                                   sirius::strings_data_buffer(std::move(chars_buf)),
-                                   0,
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  return cudf::make_strings_column(
+    n,
+    std::move(offsets_col),
+    sirius::strings_data_buffer(std::move(chars_buf)),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, fixture.stream, mr));
 }
 
 std::unique_ptr<cudf::column> make_float64_values(publisher_fixture const& fixture,

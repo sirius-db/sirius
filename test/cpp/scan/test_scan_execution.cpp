@@ -559,6 +559,11 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
        virtual_kind == 1 ? scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER
                          : scan_plan::parquet_virtual_column_kind::FILENAME}};
   }
+  auto context = sirius::test::get_registered_sirius_context(*con);
+  auto* space  = context->get_memory_manager().get_memory_space(
+    cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
+  REQUIRE(space);
+  rmm::cuda_stream stream;
   std::optional<sirius::op::sirius_dynamic_filter_set::producer> dynamic_producer;
   auto publish_dynamic = [&] {
     using namespace sirius::op;
@@ -573,8 +578,10 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
       return;
     }
     std::vector<zone_map_entry> zones;
-    zones.push_back({std::make_unique<cudf::numeric_scalar<int32_t>>(100, true),
-                     std::make_unique<cudf::numeric_scalar<int32_t>>(399, true)});
+    zones.push_back({std::make_unique<cudf::numeric_scalar<int32_t>>(
+                       100, true, stream, space->get_default_allocator()),
+                     std::make_unique<cudf::numeric_scalar<int32_t>>(
+                       399, true, stream, space->get_default_allocator())});
     REQUIRE(dynamic_producer->push_filter(
       mode == "iceberg_dynamic_wrong_column" ? 33 : 0,
       std::make_shared<sirius_dynamic_zone_map_filter>(std::move(zones))));
@@ -672,11 +679,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
       CHECK(working_bytes > unfiltered_bytes);
   }
   CHECK(split.requires_row_positions == reader_positions);
-  auto context = sirius::test::get_registered_sirius_context(*con);
-  auto* space  = context->get_memory_manager().get_memory_space(
-    cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
-  REQUIRE(space);
-  rmm::cuda_stream stream;
   auto batch = ingestible->materialize_metadata_to_table(*owned, *space, stream, false, nullptr);
   CHECK_FALSE(batch.row_positions);
   CHECK(row_requests == (actual_positions || virtual_kind == 1 ? 1 : 0));
@@ -1123,8 +1125,11 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
       CHECK(host_column<int64_t>(output->view().column(2), stream) == expected_rows);
     if (virtual_kind == 2) {
       for (std::size_t file = 0; file < paths.size(); ++file) {
-        auto expected =
-          cudf::make_column_from_scalar(cudf::string_scalar(paths[file], true, stream), 30, stream);
+        auto expected = cudf::make_column_from_scalar(
+          cudf::string_scalar(paths[file], true, stream, space->get_default_allocator()),
+          30,
+          stream,
+          space->get_default_allocator());
         std::vector<cudf::size_type> const range{static_cast<cudf::size_type>(file * 30),
                                                  static_cast<cudf::size_type>((file + 1) * 30)};
         CHECK(sirius::test::columns_logically_equal(
@@ -1216,14 +1221,21 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
       info->table_filters->PushFilter(
         duckdb::ProjectionIndex(2), sirius::test::null_filter(duckdb::LogicalType::INTEGER, true));
   }
+  auto context = sirius::test::get_registered_sirius_context(*con);
+  auto* space  = context->get_memory_manager().get_memory_space(
+    cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
+  REQUIRE(space);
+  rmm::cuda_stream stream;
   std::optional<sirius::op::sirius_dynamic_filter_set::producer> dynamic_producer;
   if (filter_kind == 4) {
     using namespace sirius::op;
     info->sirius_dynamic_filters = std::make_shared<sirius_dynamic_filter_set>();
     dynamic_producer.emplace(info->sirius_dynamic_filters->register_producer({0}));
     std::vector<zone_map_entry> zones;
-    zones.push_back({std::make_unique<cudf::numeric_scalar<int32_t>>(11, true),
-                     std::make_unique<cudf::numeric_scalar<int32_t>>(301, true)});
+    zones.push_back({std::make_unique<cudf::numeric_scalar<int32_t>>(
+                       11, true, stream, space->get_default_allocator()),
+                     std::make_unique<cudf::numeric_scalar<int32_t>>(
+                       301, true, stream, space->get_default_allocator())});
     REQUIRE(dynamic_producer->push_filter(
       0, std::make_shared<sirius_dynamic_zone_map_filter>(std::move(zones))));
     dynamic_producer->finish(sirius_dynamic_filter_set::completion::PUBLISHED);
@@ -1258,11 +1270,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   for (auto& split : coalescer->flush())
     splits.push_back(std::move(split));
   REQUIRE(splits.size() == 1);
-  auto context = sirius::test::get_registered_sirius_context(*con);
-  auto* space  = context->get_memory_manager().get_memory_space(
-    cucascade::memory::Tier::GPU, rmm::get_current_cuda_device().value());
-  REQUIRE(space);
-  rmm::cuda_stream stream;
   auto batch =
     reader->materialize_metadata_to_table(*splits.front(), *space, stream, false, nullptr);
   REQUIRE(batch.execution);

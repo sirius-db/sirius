@@ -1343,7 +1343,11 @@ void debug_sample(cucascade::data_batch& batch,
     cudf::column_view indices_col(
       cudf::data_type{cudf::type_id::INT32}, keep, dev_indices.data(), nullptr, 0);
 
-    auto gathered = cudf::gather(tv, indices_col, cudf::out_of_bounds_policy::DONT_CHECK, stream);
+    auto gathered = cudf::gather(tv,
+                                 indices_col,
+                                 cudf::out_of_bounds_policy::DONT_CHECK,
+                                 stream,
+                                 dev_indices.memory_resource());
 
     format_rows_to_output(output, gathered->view(), stream, format, names, max_string_len);
 

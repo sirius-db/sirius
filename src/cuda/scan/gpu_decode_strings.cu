@@ -382,7 +382,8 @@ std::unique_ptr<cudf::column> decode_strings_column(
     null_count = cudf::null_count(reinterpret_cast<cudf::bitmask_type const*>(null_mask.data()),
                                   0,
                                   static_cast<cudf::size_type>(total_rows),
-                                  stream);
+                                  stream,
+                                  mr);
   }
 
   auto offsets_col = std::make_unique<cudf::column>(
@@ -541,7 +542,8 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
     null_count = cudf::null_count(reinterpret_cast<cudf::bitmask_type const*>(null_mask.data()),
                                   0,
                                   static_cast<cudf::size_type>(total_rows),
-                                  stream);
+                                  stream,
+                                  mr);
   }
   auto indices = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                                 static_cast<cudf::size_type>(total_rows),

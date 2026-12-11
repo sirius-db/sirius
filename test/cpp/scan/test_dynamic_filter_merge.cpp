@@ -999,7 +999,7 @@ TEST_CASE("sirius_dynamic_small_in_list_filter: kind, size, capabilities, and su
     make_sequence_column<int32_t>(static_cast<cudf::size_type>(F::k_max_keys + 1), stream);
   auto empty_i32 = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32});
   auto null_i32  = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::ALL_NULL, stream);
+    cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::ALL_NULL, stream, mr);
   auto f64 =
     make_values_table<double>({0.0, 1.0, 2.0}, cudf::data_type{cudf::type_id::FLOAT64}, stream);
 
@@ -3399,7 +3399,7 @@ TEST_CASE("consumer passes mismatched device inputs through without filtering or
   auto const mr        = cudf::get_current_device_resource_ref();
   auto const batch_for = [&](cucascade::memory::memory_space& space) {
     return sirius::make_data_batch(
-      std::make_unique<cudf::table>(input->view(), stream), space, stream, {});
+      std::make_unique<cudf::table>(input->view(), stream, mr), space, stream, {});
   };
   auto const require_passed_through = [&](application_result result) {
     REQUIRE_FALSE(result.completed());

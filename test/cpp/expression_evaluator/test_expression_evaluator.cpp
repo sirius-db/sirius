@@ -2738,8 +2738,10 @@ TEST_CASE("native_ast - a carrier restore accepts the carrier's STRING form",
   auto& in_repr       = ro.get_data()->cast<gpu_table_representation>();
   auto strings        = in_repr.get_table_view();
   auto const expected = copy_string_column_to_host(strings.column(0));
-  auto const encoded =
-    cudf::dictionary::encode(strings.column(0), cudf::data_type{cudf::type_id::INT32});
+  auto const encoded  = cudf::dictionary::encode(strings.column(0),
+                                                cudf::data_type{cudf::type_id::INT32},
+                                                cudf::get_default_stream(),
+                                                get_resource_ref(*space));
 
   auto hand_ast = std::make_unique<sirius::ast::node>(
     sirius::ast::cast{ref_node_native(0),
@@ -2962,7 +2964,10 @@ TEMPLATE_TEST_CASE("operands that are all constants are broadcast",
     auto output       = run(make_func(sirius::function_id::month,
                                 args(make_date_const(18293)),
                                 logical_type::make(type_id::BIGINT)));
-    auto const months = cudf::cast(output->view().column(0), cudf::data_type{cudf::type_id::INT64});
+    auto const months = cudf::cast(output->view().column(0),
+                                   cudf::data_type{cudf::type_id::INT64},
+                                   cudf::get_default_stream(),
+                                   get_resource_ref(*space));
     auto const actual = copy_column_to_host<int64_t>(months->view());
     CHECK(std::all_of(actual.begin(), actual.end(), [](int64_t v) { return v == 2; }));
   }

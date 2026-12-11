@@ -1561,8 +1561,11 @@ TEST_CASE("prepare_for_processing reads the outcome of a prefetched GPU decode",
   auto& e                 = env();
   auto make_decoded_batch = [&](sirius::pushdown_outcome outcome) {
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::BOOL8}, 4, cudf::mask_state::UNALLOCATED, e.stream()));
+    columns.push_back(cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                                4,
+                                                cudf::mask_state::UNALLOCATED,
+                                                e.stream(),
+                                                e.gpu_space->get_default_allocator()));
     auto rep = std::make_unique<sirius::decompression_pushdown_batch_representation>(
       std::make_unique<cudf::table>(std::move(columns)),
       *e.gpu_space,

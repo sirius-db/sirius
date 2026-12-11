@@ -217,9 +217,12 @@ TEST_CASE("hash partitioning decodes a carrier key and a carrier whose keys ever
   // much.
   auto const large = encode(strings(repeated(rows, rows, 64))->view());
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(std::make_unique<cudf::column>(small->view()));
-  columns.push_back(std::make_unique<cudf::column>(large->view()));
-  columns.push_back(std::make_unique<cudf::column>(small->view()));
+  columns.push_back(
+    std::make_unique<cudf::column>(small->view(), stream, space->get_default_allocator()));
+  columns.push_back(
+    std::make_unique<cudf::column>(large->view(), stream, space->get_default_allocator()));
+  columns.push_back(
+    std::make_unique<cudf::column>(small->view(), stream, space->get_default_allocator()));
   auto const batch = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
                                              *space,
                                              stream,

@@ -259,7 +259,7 @@ std::unique_ptr<cudf::table> to_cudf(mlir::meld::BoundTable const& answer,
     cudf::size_type nulls = 0;
     if (mask != nullptr) {
       nulls = chunk.nullCount >= 0 ? static_cast<cudf::size_type>(chunk.nullCount)
-                                   : cudf::null_count(mask, offset, offset + rows, stream);
+                                   : cudf::null_count(mask, offset, offset + rows, stream, mr);
     }
     cudf::column_view view(*type, rows, chunk.values.data, mask, nulls, offset);
     columns.push_back(std::make_unique<cudf::column>(view, stream, mr));

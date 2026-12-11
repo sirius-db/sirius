@@ -242,10 +242,11 @@ namespace {
 
 //! A gather map on the device; the returned view is valid while @p storage lives.
 cudf::column_view device_map(std::vector<cudf::size_type> const& rows,
-                             std::unique_ptr<rmm::device_uvector<cudf::size_type>>& storage)
+                             std::unique_ptr<rmm::device_uvector<cudf::size_type>>& storage,
+                             rmm::device_async_resource_ref mr)
 {
   auto const stream = default_stream();
-  storage           = std::make_unique<rmm::device_uvector<cudf::size_type>>(rows.size(), stream);
+  storage = std::make_unique<rmm::device_uvector<cudf::size_type>>(rows.size(), stream, mr);
   REQUIRE(cudaMemcpyAsync(storage->data(),
                           rows.data(),
                           rows.size() * sizeof(cudf::size_type),
@@ -281,8 +282,8 @@ TEST_CASE("plan_output_slices sizes slices by the rows each output row gathers",
     right_rows[i] = i < 10 ? 0 : 1 + i % 9;
   }
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
-  auto const left_map  = device_map(left_rows, left_storage);
-  auto const right_map = device_map(right_rows, right_storage);
+  auto const left_map  = device_map(left_rows, left_storage, get_resource_ref(space));
+  auto const right_map = device_map(right_rows, right_storage, get_resource_ref(space));
   auto const stream    = default_stream();
   using ends           = std::vector<cudf::size_type>;
 
@@ -305,7 +306,7 @@ TEST_CASE("plan_output_slices sizes slices by the rows each output row gathers",
   {
     std::vector<cudf::size_type> unmatched(100, INT_MIN);
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> unmatched_storage;
-    auto const unmatched_map = device_map(unmatched, unmatched_storage);
+    auto const unmatched_map = device_map(unmatched, unmatched_storage, get_resource_ref(space));
     CHECK(sirius::op::join::plan_output_slices(
             left, &left_map, right, &unmatched_map, 4096, stream) == ends{100});
   }
@@ -329,8 +330,8 @@ TEST_CASE("plan_output_slices measures each slice from the previous cut",
   auto const left_batch = make_numeric_batch<int32_t>(space, {0, 1, 2}, cudf::type_id::INT32);
   std::vector<cudf::size_type> rows{0, 1, 2};
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
-  auto const left_map  = device_map(rows, left_storage);
-  auto const right_map = device_map(rows, right_storage);
+  auto const left_map  = device_map(rows, left_storage, get_resource_ref(space));
+  auto const right_map = device_map(rows, right_storage, get_resource_ref(space));
   CHECK(sirius::op::join::plan_output_slices(sirius::get_cudf_table_view(*left_batch),
                                              &left_map,
                                              sirius::get_cudf_table_view(*right_batch),
@@ -351,16 +352,18 @@ TEST_CASE("plan_output_slices sizes a dictionary column by its codes and its key
     values[i] = std::string(1'000, static_cast<char>('a' + i % 10));
   }
   auto const strings    = make_string_batch(space, values);
-  auto const dictionary = cudf::dictionary::encode(
-    sirius::get_cudf_table_view(*strings).column(0), cudf::data_type{cudf::type_id::INT32}, s);
+  auto const dictionary = cudf::dictionary::encode(sirius::get_cudf_table_view(*strings).column(0),
+                                                   cudf::data_type{cudf::type_id::INT32},
+                                                   s,
+                                                   get_resource_ref(space));
   cudf::table_view const right({dictionary->view()});
   auto const left_batch =
     make_numeric_batch<int32_t>(space, std::vector<int32_t>(100, 7), cudf::type_id::INT32);
   std::vector<cudf::size_type> rows(100);
   std::iota(rows.begin(), rows.end(), 0);
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
-  auto const left_map  = device_map(rows, left_storage);
-  auto const right_map = device_map(rows, right_storage);
+  auto const left_map  = device_map(rows, left_storage, get_resource_ref(space));
+  auto const right_map = device_map(rows, right_storage, get_resource_ref(space));
   auto const left      = sirius::get_cudf_table_view(*left_batch);
   using ends           = std::vector<cudf::size_type>;
 
@@ -388,8 +391,8 @@ TEST_CASE("plan_output_slices counts the NULL row an unmatched outer-join row ga
   std::iota(left_rows.begin(), left_rows.end(), 0);
   std::vector<cudf::size_type> unmatched(2048, INT_MIN);
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_storage, right_storage;
-  auto const left_map  = device_map(left_rows, left_storage);
-  auto const right_map = device_map(unmatched, right_storage);
+  auto const left_map  = device_map(left_rows, left_storage, get_resource_ref(space));
+  auto const right_map = device_map(unmatched, right_storage, get_resource_ref(space));
   // Each row takes 4 left bytes and a NULL BIGINT slot with its validity bit: 13 bytes, so 315 rows
   // fit in 4,096 bytes.
   auto const slices =

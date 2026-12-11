@@ -275,7 +275,11 @@ TEST_CASE("prefetch completing a subset retains the ticket for a demand-owned ch
   std::array<std::uint8_t, read_size> destination{};
   rmm::cuda_stream stream;
   ::cuda::stream_ref const stream_ref{stream};
-  rmm::device_buffer device_destination(device_read ? read_size : 0, stream_ref);
+  rmm::device_buffer device_destination(
+    device_read ? read_size : 0,
+    stream_ref,
+    sirius::scan_test_utils::get_space(*fixture.memory, cucascade::memory::Tier::GPU)
+      ->get_default_allocator());
   std::future<std::size_t> read;
   // Waits on read; declared before the held requests so their failure settles it on unwinding.
   std::future<std::size_t> reading;

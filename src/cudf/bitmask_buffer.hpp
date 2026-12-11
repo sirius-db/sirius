@@ -18,9 +18,15 @@
 
 #include <cudf/null_mask.hpp>
 
+#include <utility>
+
 namespace sirius {
 
 /** @brief The buffer type cuDF uses for a column's null mask. */
-using bitmask_buffer = decltype(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+using bitmask_buffer =
+  decltype(cudf::create_null_mask(0,
+                                  cudf::mask_state::UNALLOCATED,
+                                  std::declval<::cuda::stream_ref>(),
+                                  std::declval<rmm::device_async_resource_ref>()));
 
 }  // namespace sirius

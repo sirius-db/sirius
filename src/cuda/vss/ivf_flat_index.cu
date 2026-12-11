@@ -136,7 +136,7 @@ std::unique_ptr<any_cuvs_index> build_ivf_flat_index_from_batches(
         cuvs::neighbors::ivf_flat::extend(res, batch_view, std::nullopt, &idx);
       } else {
         rmm::device_uvector<std::int64_t> ids(static_cast<std::size_t>(rows), stream, index_mr);
-        thrust::sequence(rmm::exec_policy(stream), ids.begin(), ids.end(), base);
+        thrust::sequence(rmm::exec_policy(stream, index_mr), ids.begin(), ids.end(), base);
         auto const ids_view =
           raft::make_device_vector_view<const std::int64_t, std::int64_t>(ids.data(), rows);
         cuvs::neighbors::ivf_flat::extend(res, batch_view, std::optional{ids_view}, &idx);

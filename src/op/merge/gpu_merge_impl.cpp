@@ -370,7 +370,8 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
                                         12,
                                         cudf::null_policy::EXCLUDE,
                                         cudf::nan_policy::NAN_IS_VALID,
-                                        stream);
+                                        stream,
+                                        mr);
         auto ndv     = adc.estimate(stream);
         double ratio = static_cast<double>(ndv) / col.size();
         if (ratio < dict_encode_max_ratio) {

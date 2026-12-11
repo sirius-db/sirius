@@ -210,7 +210,7 @@ class stub_ingestible final : public sirius::op::scan::gpu_ingestible {
 
   std::unique_ptr<cudf::table> post_filter_and_project(
     sirius::op::scan::filtered_table&&,
-    const cucascade::memory::memory_space&,
+    const cucascade::memory::memory_space& space,
     ::cuda::stream_ref stream,
     bool,
     std::shared_ptr<const sirius::expression_query_caches>,
@@ -221,8 +221,9 @@ class stub_ingestible final : public sirius::op::scan::gpu_ingestible {
     observed_policy = policy;
     auto table      = _produce();
     if (_reports_survivors && survivors != nullptr) {
+      auto mr    = space.get_default_allocator();
       *survivors = cudf::sequence(
-        table->num_rows(), cudf::numeric_scalar<std::int32_t>(0, true, stream), stream);
+        table->num_rows(), cudf::numeric_scalar<std::int32_t>(0, true, stream, mr), stream, mr);
     }
     return table;
   }

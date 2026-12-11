@@ -202,7 +202,7 @@ std::unique_ptr<cudf::column> materialize_raw(pinned_column_view const& column,
   // is already ordered after it.
   if (any_nullable) {
     out->set_null_count(cudf::null_count(
-      out->view().null_mask(), 0, static_cast<cudf::size_type>(ids.count), stream));
+      out->view().null_mask(), 0, static_cast<cudf::size_type>(ids.count), stream, mr));
   }
   return out;
 }
@@ -258,7 +258,7 @@ void attach_selected_validity(cudf::column& col,
                        static_cast<std::uint32_t*>(out.data()),
                        stream);
   auto const nulls =
-    cudf::null_count(static_cast<cudf::bitmask_type const*>(out.data()), 0, count, stream);
+    cudf::null_count(static_cast<cudf::bitmask_type const*>(out.data()), 0, count, stream, mr);
   col.set_null_mask(std::move(out), nulls);
 }
 

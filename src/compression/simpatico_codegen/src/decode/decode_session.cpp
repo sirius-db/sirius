@@ -22,14 +22,17 @@ namespace {
 // Retag a decoded column with its stored logical type when only the interpretation of identical
 // bits differs, for example the INT64 storage of a DECIMAL64 column. No bytes change.
 std::unique_ptr<cudf::column> restore_type(std::unique_ptr<cudf::column> column,
-                                           cudf::data_type stored)
+                                           cudf::data_type stored,
+                                           ::cuda::stream_ref stream,
+                                           rmm::device_async_resource_ref mr)
 {
   if (column->type() == stored || !cudf::is_bit_castable(column->type(), stored)) return column;
   auto const rows  = column->size();
   auto const nulls = column->null_count();
   auto contents    = column->release();
-  auto mask        = contents.null_mask ? std::move(*contents.null_mask)
-                                        : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
+  auto mask        = contents.null_mask
+                       ? std::move(*contents.null_mask)
+                       : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   return std::make_unique<cudf::column>(
     stored, rows, std::move(*contents.data), std::move(mask), nulls, std::move(contents.children));
 }
@@ -199,7 +202,10 @@ void decode_session::append(column_decode_request const& request)
     if (!column) throw std::runtime_error("decode produced no output column");
     if (auto const* values = std::get_if<value_result>(&request.result);
         values && values->stored_type) {
-      column = restore_type(std::move(column), *values->stored_type);
+      column = restore_type(std::move(column),
+                            *values->stored_type,
+                            state_->requests.back().frame.stream(),
+                            state_->mr);
     }
     state_->results.push_back(std::move(column));
   });

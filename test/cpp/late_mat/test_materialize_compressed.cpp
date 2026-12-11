@@ -86,7 +86,8 @@ bool row_is_null(std::int64_t global_id) { return global_id % 7 == 3 || global_i
 std::unique_ptr<cudf::column> make_batch(std::int64_t first_row,
                                          std::int64_t rows,
                                          bool nullable,
-                                         ::cuda::stream_ref stream)
+                                         ::cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref mr)
 {
   std::vector<std::int32_t> values(static_cast<std::size_t>(rows));
   std::iota(values.begin(), values.end(), static_cast<std::int32_t>(first_row));
@@ -95,7 +96,8 @@ std::unique_ptr<cudf::column> make_batch(std::int64_t first_row,
     cudf::data_type{cudf::type_id::INT32},
     static_cast<cudf::size_type>(rows),
     nullable ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED,
-    stream);
+    stream,
+    mr);
   cudaMemcpyAsync(col->mutable_view().data<std::int32_t>(),
                   values.data(),
                   values.size() * sizeof(std::int32_t),
@@ -148,7 +150,7 @@ struct fake_compressed_pin {
 
     std::int64_t next = 0;
     for (auto const rows : batch_rows) {
-      auto source = make_batch(next, rows, nullable, stream);
+      auto source = make_batch(next, rows, nullable, stream, mr);
       next += rows;
 
       auto blob = std::make_shared<sirius::compressed_device_blob>();
@@ -566,7 +568,8 @@ TEST_CASE("an all-null compressed column materializes as all null",
   auto source                  = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                           static_cast<cudf::size_type>(kRows),
                                           cudf::mask_state::ALL_NULL,
-                                          stream);
+                                          stream,
+                                          mr);
   cudaStreamSynchronize(stream.get());
 
   auto blob = std::make_shared<sirius::compressed_device_blob>();

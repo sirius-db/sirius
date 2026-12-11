@@ -52,7 +52,7 @@ carried_row_selector append_carried_row_selector(
   rmm::device_async_resource_ref mr)
 {
   auto row_positions = cudf::sequence(
-    carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
+    carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr), stream, mr);
   carried_row_selector selector{};
   if (order.empty()) {
     selector.values = std::move(row_positions);

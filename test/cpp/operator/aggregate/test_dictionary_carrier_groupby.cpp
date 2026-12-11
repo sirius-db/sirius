@@ -132,9 +132,10 @@ std::pair<std::map<std::optional<std::string>, group_row>, cudf::type_id> groupe
   auto* space       = sirius::test::operator_utils::get_default_gpu_space();
   auto const stream = cudf::get_default_stream();
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(std::make_unique<cudf::column>(key));
-  columns.push_back(std::make_unique<cudf::column>(value));
-  columns.push_back(std::make_unique<cudf::column>(counted));
+  columns.push_back(std::make_unique<cudf::column>(key, stream, space->get_default_allocator()));
+  columns.push_back(std::make_unique<cudf::column>(value, stream, space->get_default_allocator()));
+  columns.push_back(
+    std::make_unique<cudf::column>(counted, stream, space->get_default_allocator()));
   auto batch  = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
                                        *space,
                                        stream,

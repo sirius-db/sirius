@@ -253,7 +253,8 @@ std::unique_ptr<cudf::table> evaluate_whole_partition_window(whole_partition_pla
   }
   // Probe the group keys, including NULL keys, with nulls equal. distinct_hash_join returns one
   // build index per input row, in input order.
-  cudf::distinct_hash_join lookup(grouped_keys->view(), cudf::null_equality::EQUAL, 0.5, stream);
+  cudf::distinct_hash_join lookup(
+    grouped_keys->view(), cudf::null_equality::EQUAL, 0.5, stream, mr);
   auto indices = lookup.left_join(input.select(plan.group_columns), stream, mr);
   cudf::column_view map(
     cudf::data_type{cudf::type_id::INT32}, input.num_rows(), indices->data(), nullptr, 0);

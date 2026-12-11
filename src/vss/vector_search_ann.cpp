@@ -71,7 +71,7 @@ std::vector<std::unique_ptr<cudf::column>> gather_pinned_by_global_index(
     auto local =
       cudf::binary_operation(global_indices,
                              cudf::numeric_scalar<std::int64_t>(
-                               static_cast<std::int64_t>(chunk_bases[ci]), true, c.stream),
+                               static_cast<std::int64_t>(chunk_bases[ci]), true, c.stream, c.mr),
                              cudf::binary_operator::SUB,
                              cudf::data_type{cudf::type_id::INT64},
                              c.stream,
@@ -145,7 +145,7 @@ std::unique_ptr<cucascade::host_data_representation> run_vector_search_ann(
   // When the probed lists hold fewer than k vectors, IVF-Flat pads the result with
   // dummy slots whose distance is the sort-key sentinel. So here we drop that padding.
   auto const finite_max =
-    cudf::numeric_scalar<float>(std::numeric_limits<float>::max(), true, c.stream);
+    cudf::numeric_scalar<float>(std::numeric_limits<float>::max(), true, c.stream, c.mr);
   auto valid = cudf::binary_operation(search.distances->view(),
                                       finite_max,
                                       cudf::binary_operator::LESS,

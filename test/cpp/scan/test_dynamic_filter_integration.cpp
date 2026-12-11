@@ -530,7 +530,10 @@ TEST_CASE("prefetched predicate outcomes and decode history survive preparation 
   auto columns                        = sequence_table(rows, stream)->release();
   ::cuda::stream_ref const stream_ref = stream;
   columns.push_back(cudf::make_column_from_scalar(
-    cudf::numeric_scalar<bool>(true, true, stream_ref), rows, stream_ref));
+    cudf::numeric_scalar<bool>(true, true, stream_ref, space->get_default_allocator()),
+    rows,
+    stream_ref,
+    space->get_default_allocator()));
   auto batch = cucascade::data_batch::make(
     sirius::get_next_batch_id(),
     std::make_unique<sirius::decompression_pushdown_batch_representation>(

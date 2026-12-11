@@ -225,21 +225,21 @@ std::unique_ptr<cudf::column> execute_string_in_ast(in_list_values const& values
                                 cudaMemcpyHostToDevice,
                                 stream.get()));
 
-  auto offsets_col =
-    std::make_unique<cudf::column>(cudf::data_type(cudf::type_id::INT32),
-                                   num_offsets,
-                                   std::move(offsets_buffer),
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                   0);
+  auto offsets_col = std::make_unique<cudf::column>(
+    cudf::data_type(cudf::type_id::INT32),
+    num_offsets,
+    std::move(offsets_buffer),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(std::move(offsets_col));
-  auto in_strings_col =
-    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::STRING},
-                                   num_strings,
-                                   std::move(chars_buffer),
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                   0,
-                                   std::move(children));
+  auto in_strings_col = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::STRING},
+    num_strings,
+    std::move(chars_buffer),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0,
+    std::move(children));
 
   return cudf::contains(in_strings_col->view(), input_view, stream, mr);
 }

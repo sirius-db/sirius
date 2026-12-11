@@ -40,9 +40,11 @@
 namespace sirius::test::decode {
 
 template <typename T>
-inline rmm::device_buffer upload(std::vector<T> const& host, ::cuda::stream_ref stream)
+inline rmm::device_buffer upload(std::vector<T> const& host,
+                                 ::cuda::stream_ref stream,
+                                 rmm::device_async_resource_ref mr)
 {
-  return rmm::device_buffer(host.data(), host.size() * sizeof(T), stream);
+  return rmm::device_buffer(host.data(), host.size() * sizeof(T), stream, mr);
 }
 
 template <typename T>
@@ -83,7 +85,8 @@ struct staged_validity {
 
   staged_validity(std::vector<bool> const& valid,
                   std::vector<uint32_t> const& bounds,
-                  ::cuda::stream_ref stream)
+                  ::cuda::stream_ref stream,
+                  rmm::device_async_resource_ref mr)
   {
     buffers.reserve(bounds.size());
     for (size_t i = 0; i + 1 < bounds.size(); ++i) {
@@ -92,7 +95,7 @@ struct staged_validity {
       for (uint32_t r = 0; r < rows; ++r) {
         if (valid[bounds[i] + r]) bytes[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
       }
-      buffers.emplace_back(bytes.data(), bytes.size(), stream);
+      buffers.emplace_back(bytes.data(), bytes.size(), stream, mr);
       run.segments.push_back(segment(buffers.back(), bounds[i], rows));
       // The copy from pageable `bytes` may still be in flight when it is freed.
       stream.wait();
@@ -156,7 +159,7 @@ inline void require_uncompressed_roundtrip(decode_env& env,
                                            cudf::data_type type,
                                            std::vector<T> const& values)
 {
-  auto d   = upload(values, env.stream);
+  auto d   = upload(values, env.stream, env.mr);
   auto col = one_codec_column(type,
                               static_cast<uint32_t>(values.size()),
                               duckdb::CompressionType::COMPRESSION_UNCOMPRESSED,
@@ -178,7 +181,7 @@ inline void require_constant_broadcast(decode_env& env,
                                        uint32_t rows)
 {
   std::vector<T> v = {value};
-  auto d           = upload(v, env.stream);
+  auto d           = upload(v, env.stream, env.mr);
   auto col         = one_codec_column(
     type, rows, duckdb::CompressionType::COMPRESSION_CONSTANT, {segment(d, 0, rows)});
   auto t   = env.decode({col});

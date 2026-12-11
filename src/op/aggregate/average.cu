@@ -107,13 +107,14 @@ template <typename Rep>
 void divide_unscaled(cudf::column_view const& sum,
                      cudf::column_view const& count,
                      cudf::mutable_column_view out,
-                     ::cuda::stream_ref stream)
+                     ::cuda::stream_ref stream,
+                     rmm::device_async_resource_ref mr)
 {
-  auto const sum_device   = cudf::column_device_view::create(sum, stream);
-  auto const count_device = cudf::column_device_view::create(count, stream);
+  auto const sum_device   = cudf::column_device_view::create(sum, stream, mr);
+  auto const count_device = cudf::column_device_view::create(count, stream, mr);
   // cuDF scales are negated: DECIMAL(p, s) has scale -s.
   auto const power_of_ten = duckdb_power_of_ten(-sum.type().scale());
-  thrust::transform(rmm::exec_policy_nosync(stream),
+  thrust::transform(rmm::exec_policy_nosync(stream, mr),
                     thrust::make_counting_iterator<cudf::size_type>(0),
                     thrust::make_counting_iterator<cudf::size_type>(sum.size()),
                     out.data<double>(),
@@ -224,13 +225,13 @@ std::unique_ptr<cudf::column> average_as_double(cudf::column_view const& sum,
 
   switch (sum.type().id()) {
     case cudf::type_id::DECIMAL32:
-      divide_unscaled<int32_t>(sum, count_view, result->mutable_view(), stream);
+      divide_unscaled<int32_t>(sum, count_view, result->mutable_view(), stream, mr);
       break;
     case cudf::type_id::DECIMAL64:
-      divide_unscaled<int64_t>(sum, count_view, result->mutable_view(), stream);
+      divide_unscaled<int64_t>(sum, count_view, result->mutable_view(), stream, mr);
       break;
     case cudf::type_id::DECIMAL128:
-      divide_unscaled<__int128_t>(sum, count_view, result->mutable_view(), stream);
+      divide_unscaled<__int128_t>(sum, count_view, result->mutable_view(), stream, mr);
       break;
     default:
       throw sirius::internal_exception("average_as_double: unexpected sum type {}",
@@ -253,7 +254,7 @@ std::unique_ptr<cudf::column> list_average_as_double(cudf::column_view const& su
   auto const significand = static_cast<uint64_t>(std::ldexp(std::frexp(scale, &exponent), 53));
   int const precision    = use_double ? 53 : std::numeric_limits<long double>::digits;
   thrust::transform(
-    rmm::exec_policy_nosync(stream),
+    rmm::exec_policy_nosync(stream, mr),
     thrust::make_counting_iterator<cudf::size_type>(0),
     thrust::make_counting_iterator<cudf::size_type>(sum.size()),
     result->mutable_view().data<double>(),

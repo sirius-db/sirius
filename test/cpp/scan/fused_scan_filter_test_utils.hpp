@@ -179,7 +179,8 @@ std::unique_ptr<cudf::table> make_source_table(
       key_type,
       kRows,
       std::move(*contents.data),
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, contents.data->memory_resource()),
       0);
   }
   cols.push_back(std::move(key));

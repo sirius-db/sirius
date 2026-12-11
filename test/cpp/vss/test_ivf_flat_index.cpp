@@ -48,10 +48,15 @@ using Metric = cuvs::distance::DistanceType;
 // uniform FLOAT32 values child); i.e., the shape the builder wraps per batch.
 std::unique_ptr<cudf::column> make_fixed_size_float_list(std::vector<float> const& values,
                                                          cudf::size_type n_rows,
-                                                         cudf::size_type dim)
+                                                         cudf::size_type dim,
+                                                         ::cuda::stream_ref stream,
+                                                         rmm::device_async_resource_ref mr)
 {
-  auto child = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT32}, n_rows * dim, cudf::mask_state::UNALLOCATED);
+  auto child = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                         n_rows * dim,
+                                         cudf::mask_state::UNALLOCATED,
+                                         stream,
+                                         mr);
   cudaMemcpy(child->mutable_view().data<float>(),
              values.data(),
              sizeof(float) * values.size(),
@@ -62,23 +67,26 @@ std::unique_ptr<cudf::column> make_fixed_size_float_list(std::vector<float> cons
     offsets[i] = i * dim;
   }
   auto offsets_col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED);
+    cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
   cudaMemcpy(offsets_col->mutable_view().data<int32_t>(),
              offsets.data(),
              sizeof(int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
 
-  return cudf::make_lists_column(n_rows,
-                                 std::move(offsets_col),
-                                 std::move(child),
-                                 0,
-                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  return cudf::make_lists_column(
+    n_rows,
+    std::move(offsets_col),
+    std::move(child),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
 // Upload a host query vector to the device (search requires a device pointer)
-rmm::device_buffer upload(std::vector<float> const& v, ::cuda::stream_ref stream)
+rmm::device_buffer upload(std::vector<float> const& v,
+                          ::cuda::stream_ref stream,
+                          rmm::device_async_resource_ref mr)
 {
-  rmm::device_buffer buf(v.size() * sizeof(float), stream);
+  rmm::device_buffer buf(v.size() * sizeof(float), stream, mr);
   cudaMemcpyAsync(buf.data(), v.data(), buf.size(), cudaMemcpyHostToDevice, stream.get());
   stream.sync();
   return buf;
@@ -122,7 +130,7 @@ TEST_CASE("build_ivf_flat_index_from_batches + search finds exact nearest neighb
     10.0f,
     11.0f,  // row 5
   };
-  auto dataset_col = make_fixed_size_float_list(dataset_vals, 6, dim);
+  auto dataset_col = make_fixed_size_float_list(dataset_vals, 6, dim, stream, mr);
 
   // n_probes == n_lists probes every list, so the search considers all points and
   // is exact; the ANN approximation only kicks in when fewer lists are probed.
@@ -133,7 +141,7 @@ TEST_CASE("build_ivf_flat_index_from_batches + search finds exact nearest neighb
 
   SECTION("query in the origin cluster returns row 0")
   {
-    auto q      = upload({0.1f, 0.1f}, stream);
+    auto q      = upload({0.1f, 0.1f}, stream, mr);
     auto result = search_ivf_flat_index(
       *index, static_cast<const float*>(q.data()), dim, /*k=*/1, n_probes, stream, mr);
 
@@ -144,7 +152,7 @@ TEST_CASE("build_ivf_flat_index_from_batches + search finds exact nearest neighb
 
   SECTION("query in the far cluster returns row 3")
   {
-    auto q      = upload({10.1f, 10.1f}, stream);
+    auto q      = upload({10.1f, 10.1f}, stream, mr);
     auto result = search_ivf_flat_index(
       *index, static_cast<const float*>(q.data()), dim, /*k=*/1, n_probes, stream, mr);
 
@@ -153,7 +161,7 @@ TEST_CASE("build_ivf_flat_index_from_batches + search finds exact nearest neighb
 
   SECTION("k = 3 for an origin query stays within the origin cluster, ordered")
   {
-    auto q      = upload({0.1f, 0.1f}, stream);
+    auto q      = upload({0.1f, 0.1f}, stream, mr);
     auto result = search_ivf_flat_index(
       *index, static_cast<const float*>(q.data()), dim, /*k=*/3, n_probes, stream, mr);
 
@@ -178,9 +186,11 @@ TEST_CASE("build_ivf_flat_index_from_batches tags global ids across batches", "[
   auto const mr                 = cudf::get_current_device_resource_ref();
 
   // batch A -> global rows 0,1,2 near the origin.
-  auto batch_a = make_fixed_size_float_list({0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f}, 3, dim);
+  auto batch_a =
+    make_fixed_size_float_list({0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f}, 3, dim, stream, mr);
   // batch B -> global rows 3,4,5 near (10,10).
-  auto batch_b = make_fixed_size_float_list({10.0f, 10.0f, 11.0f, 10.0f, 10.0f, 11.0f}, 3, dim);
+  auto batch_b =
+    make_fixed_size_float_list({10.0f, 10.0f, 11.0f, 10.0f, 10.0f, 11.0f}, 3, dim, stream, mr);
 
   constexpr std::uint32_t n_lists  = 2;
   constexpr std::uint32_t n_probes = n_lists;  // exact
@@ -189,7 +199,7 @@ TEST_CASE("build_ivf_flat_index_from_batches tags global ids across batches", "[
 
   SECTION("a query in batch B returns its global id 3, not a batch-local 0")
   {
-    auto q      = upload({10.1f, 10.1f}, stream);
+    auto q      = upload({10.1f, 10.1f}, stream, mr);
     auto result = search_ivf_flat_index(
       *index, static_cast<const float*>(q.data()), dim, /*k=*/3, n_probes, stream, mr);
     auto neighbors = to_host_i64(result.neighbors->view());
@@ -201,7 +211,7 @@ TEST_CASE("build_ivf_flat_index_from_batches tags global ids across batches", "[
 
   SECTION("a query in batch A still returns global id 0")
   {
-    auto q      = upload({0.1f, 0.1f}, stream);
+    auto q      = upload({0.1f, 0.1f}, stream, mr);
     auto result = search_ivf_flat_index(
       *index, static_cast<const float*>(q.data()), dim, /*k=*/3, n_probes, stream, mr);
     auto neighbors = to_host_i64(result.neighbors->view());
@@ -221,9 +231,11 @@ TEST_CASE("build_ivf_flat_index_from_batches skips empty batches without shiftin
   auto const stream             = cudf::get_default_stream();
   auto const mr                 = cudf::get_current_device_resource_ref();
 
-  auto empty   = make_fixed_size_float_list({}, 0, dim);
-  auto batch_a = make_fixed_size_float_list({0.0f, 0.0f, 1.0f, 0.0f}, 2, dim);      // ids 0,1
-  auto batch_b = make_fixed_size_float_list({10.0f, 10.0f, 11.0f, 10.0f}, 2, dim);  // ids 2,3
+  auto empty = make_fixed_size_float_list({}, 0, dim, stream, mr);
+  auto batch_a =
+    make_fixed_size_float_list({0.0f, 0.0f, 1.0f, 0.0f}, 2, dim, stream, mr);  // ids 0,1
+  auto batch_b =
+    make_fixed_size_float_list({10.0f, 10.0f, 11.0f, 10.0f}, 2, dim, stream, mr);  // ids 2,3
 
   auto index = build_ivf_flat_index_from_batches(
     {empty->view(), batch_a->view(), empty->view(), batch_b->view()},
@@ -233,7 +245,7 @@ TEST_CASE("build_ivf_flat_index_from_batches skips empty batches without shiftin
     mr,
     stream);
 
-  auto q      = upload({10.1f, 10.1f}, stream);
+  auto q      = upload({10.1f, 10.1f}, stream, mr);
   auto result = search_ivf_flat_index(
     *index, static_cast<const float*>(q.data()), dim, /*k=*/1, /*n_probes=*/2, stream, mr);
   // batch B follows exactly 2 real rows, so its first vector is global id 2.
@@ -247,8 +259,10 @@ TEST_CASE("build_ivf_flat_index_from_batches rejects n_lists larger than every b
 
   // Two non-empty batches of 2 rows each: 4 rows total, but no single batch reaches
   // n_lists=4, so kmeans cannot train the requested clusters.
-  auto batch_a = make_fixed_size_float_list({0.0f, 0.0f, 1.0f, 0.0f}, 2, dim);
-  auto batch_b = make_fixed_size_float_list({10.0f, 10.0f, 11.0f, 10.0f}, 2, dim);
+  auto batch_a =
+    make_fixed_size_float_list({0.0f, 0.0f, 1.0f, 0.0f}, 2, dim, cudf::get_default_stream(), mr);
+  auto batch_b = make_fixed_size_float_list(
+    {10.0f, 10.0f, 11.0f, 10.0f}, 2, dim, cudf::get_default_stream(), mr);
 
   REQUIRE_THROWS_WITH(build_ivf_flat_index_from_batches({batch_a->view(), batch_b->view()},
                                                         dim,
@@ -264,7 +278,7 @@ TEST_CASE("build_ivf_flat_index_from_batches rejects all-empty input", "[vss]")
   constexpr cudf::size_type dim = 2;
   auto const mr                 = cudf::get_current_device_resource_ref();
 
-  auto empty = make_fixed_size_float_list({}, 0, dim);
+  auto empty = make_fixed_size_float_list({}, 0, dim, cudf::get_default_stream(), mr);
 
   REQUIRE_THROWS_WITH(build_ivf_flat_index_from_batches({empty->view(), empty->view()},
                                                         dim,
@@ -284,15 +298,15 @@ TEST_CASE("build_ivf_flat_index_from_batches trains on a later batch when the fi
 
   // First batch has 1 row (< n_lists), so it can't train, but the second can. The
   // small first batch must still be indexed as data (global id 0), not dropped.
-  auto small = make_fixed_size_float_list({0.0f, 0.0f}, 1, dim);  // id 0
+  auto small = make_fixed_size_float_list({0.0f, 0.0f}, 1, dim, stream, mr);  // id 0
   auto big   = make_fixed_size_float_list(
-    {10.0f, 10.0f, 11.0f, 10.0f, 12.0f, 10.0f, 13.0f, 10.0f}, 4, dim);  // ids 1..4
+    {10.0f, 10.0f, 11.0f, 10.0f, 12.0f, 10.0f, 13.0f, 10.0f}, 4, dim, stream, mr);  // ids 1..4
 
   auto index = build_ivf_flat_index_from_batches(
     {small->view(), big->view()}, dim, /*n_lists=*/2, Metric::L2SqrtExpanded, mr, stream);
 
   // Query at the first batch's only vector: it is present and returned as id 0.
-  auto q      = upload({0.0f, 0.0f}, stream);
+  auto q      = upload({0.0f, 0.0f}, stream, mr);
   auto result = search_ivf_flat_index(
     *index, static_cast<const float*>(q.data()), dim, /*k=*/1, /*n_probes=*/2, stream, mr);
   REQUIRE(to_host_i64(result.neighbors->view())[0] == 0);
@@ -318,13 +332,13 @@ TEST_CASE("search_ivf_flat_index returns Euclidean distances for L2SqrtExpanded"
     5.0f,
     12.0f,  // row 3 -> 13
   };
-  auto dataset_col = make_fixed_size_float_list(dataset_vals, 4, dim);
+  auto dataset_col = make_fixed_size_float_list(dataset_vals, 4, dim, stream, mr);
 
   // Single list so every point is in it; probing it is a full (exact) scan.
   auto index = build_ivf_flat_index_from_batches(
     {dataset_col->view()}, dim, /*n_lists=*/1, Metric::L2SqrtExpanded, mr, stream);
 
-  auto q      = upload({0.0f, 0.0f}, stream);
+  auto q      = upload({0.0f, 0.0f}, stream, mr);
   auto result = search_ivf_flat_index(
     *index, static_cast<const float*>(q.data()), dim, /*k=*/4, /*n_probes=*/1, stream, mr);
 
@@ -344,11 +358,11 @@ TEST_CASE("search_ivf_flat_index handles k == n_rows", "[vss]")
   auto const mr                 = cudf::get_current_device_resource_ref();
 
   std::vector<float> dataset_vals = {1.0f, 5.0f, 2.0f};  // distances to 0: 1, 5, 2
-  auto dataset_col                = make_fixed_size_float_list(dataset_vals, 3, dim);
+  auto dataset_col                = make_fixed_size_float_list(dataset_vals, 3, dim, stream, mr);
   auto index                      = build_ivf_flat_index_from_batches(
     {dataset_col->view()}, dim, /*n_lists=*/1, Metric::L2SqrtExpanded, mr, stream);
 
-  auto q      = upload({0.0f}, stream);
+  auto q      = upload({0.0f}, stream, mr);
   auto result = search_ivf_flat_index(
     *index, static_cast<const float*>(q.data()), dim, /*k=*/3, /*n_probes=*/1, stream, mr);
 
@@ -381,11 +395,11 @@ TEST_CASE("build/search IVF-Flat ranks by direction for CosineExpanded", "[vss]"
     -1.0f,
     1.0f,  // row 3 -> 135 deg
   };
-  auto dataset_col = make_fixed_size_float_list(dataset_vals, 4, dim);
+  auto dataset_col = make_fixed_size_float_list(dataset_vals, 4, dim, stream, mr);
   auto index       = build_ivf_flat_index_from_batches(
     {dataset_col->view()}, dim, /*n_lists=*/1, Metric::CosineExpanded, mr, stream);
 
-  auto q      = upload({1.0f, 0.0f}, stream);
+  auto q      = upload({1.0f, 0.0f}, stream, mr);
   auto result = search_ivf_flat_index(
     *index, static_cast<const float*>(q.data()), dim, /*k=*/4, /*n_probes=*/1, stream, mr);
 
@@ -403,7 +417,7 @@ TEST_CASE("build_ivf_flat_index_from_batches rejects a dim that mismatches the c
   constexpr cudf::size_type dim = 2;
   auto const mr                 = cudf::get_current_device_resource_ref();
   std::vector<float> vals       = {0.0f, 0.0f, 1.0f, 1.0f};
-  auto col                      = make_fixed_size_float_list(vals, 2, dim);
+  auto col = make_fixed_size_float_list(vals, 2, dim, cudf::get_default_stream(), mr);
 
   // Column rows are width 2; asking the builder to read them as width 3 must be
   // rejected by the dataset-view validation, not silently misinterpreted.
@@ -431,7 +445,7 @@ TEST_CASE("build_ivf_flat_index_from_batches rejects empty batch sets", "[vss]")
 
   SECTION("all-empty batches throw")
   {
-    auto empty = make_fixed_size_float_list({}, 0, dim);
+    auto empty = make_fixed_size_float_list({}, 0, dim, cudf::get_default_stream(), mr);
     REQUIRE_THROWS_AS(build_ivf_flat_index_from_batches({empty->view()},
                                                         dim,
                                                         /*n_lists=*/1,
@@ -450,7 +464,7 @@ TEST_CASE("search_ivf_flat_index rejects an index that is not IVF-Flat", "[vss]"
   // A type-erased holder of the wrong concrete type: the search's dynamic_cast
   // back to the IVF-Flat index must fail loudly rather than reinterpret memory.
   auto not_ivf_flat = sirius::vss::make_cuvs_index(int{7});
-  auto q            = upload({0.0f}, stream);
+  auto q            = upload({0.0f}, stream, mr);
   REQUIRE_THROWS_AS(search_ivf_flat_index(*not_ivf_flat,
                                           static_cast<const float*>(q.data()),
                                           /*dim=*/1,

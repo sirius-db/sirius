@@ -59,10 +59,15 @@ using sirius::vss::vector_search_request;
 // Sirius-style ARRAY<FLOAT>[dim] column (cudf LIST, contiguous FLOAT32 child).
 std::unique_ptr<cudf::column> make_vec_column(std::vector<float> const& values,
                                               cudf::size_type n_rows,
-                                              cudf::size_type dim)
+                                              cudf::size_type dim,
+                                              ::cuda::stream_ref stream,
+                                              rmm::device_async_resource_ref mr)
 {
-  auto child = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT32}, n_rows * dim, cudf::mask_state::UNALLOCATED);
+  auto child = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                         n_rows * dim,
+                                         cudf::mask_state::UNALLOCATED,
+                                         stream,
+                                         mr);
   cudaMemcpy(child->mutable_view().data<float>(),
              values.data(),
              sizeof(float) * values.size(),
@@ -73,23 +78,28 @@ std::unique_ptr<cudf::column> make_vec_column(std::vector<float> const& values,
     offsets[i] = i * dim;
   }
   auto offsets_col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED);
+    cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
   cudaMemcpy(offsets_col->mutable_view().data<int32_t>(),
              offsets.data(),
              sizeof(int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
-  return cudf::make_lists_column(n_rows,
-                                 std::move(offsets_col),
-                                 std::move(child),
-                                 0,
-                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  return cudf::make_lists_column(
+    n_rows,
+    std::move(offsets_col),
+    std::move(child),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
-std::unique_ptr<cudf::column> make_int32_column(std::vector<int32_t> const& values)
+std::unique_ptr<cudf::column> make_int32_column(std::vector<int32_t> const& values,
+                                                ::cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr)
 {
   auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                        static_cast<cudf::size_type>(values.size()),
-                                       cudf::mask_state::UNALLOCATED);
+                                       cudf::mask_state::UNALLOCATED,
+                                       stream,
+                                       mr);
   cudaMemcpy(col->mutable_view().data<int32_t>(),
              values.data(),
              sizeof(int32_t) * values.size(),
@@ -97,11 +107,15 @@ std::unique_ptr<cudf::column> make_int32_column(std::vector<int32_t> const& valu
   return col;
 }
 
-std::unique_ptr<cudf::column> make_float_column(std::vector<float> const& values)
+std::unique_ptr<cudf::column> make_float_column(std::vector<float> const& values,
+                                                ::cuda::stream_ref stream,
+                                                rmm::device_async_resource_ref mr)
 {
   auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
                                        static_cast<cudf::size_type>(values.size()),
-                                       cudf::mask_state::UNALLOCATED);
+                                       cudf::mask_state::UNALLOCATED,
+                                       stream,
+                                       mr);
   cudaMemcpy(col->mutable_view().data<float>(),
              values.data(),
              sizeof(float) * values.size(),
@@ -128,13 +142,13 @@ struct EnnHarness {
   cucascade::memory::memory_space* space = ou::get_default_gpu_space();
   rmm::device_async_resource_ref mr      = ou::get_resource_ref(*space);
   ::cuda::stream_ref stream              = ou::default_stream();
-  rmm::device_uvector<float> query_dev{0, ou::default_stream()};
+  rmm::device_uvector<float> query_dev{0, stream, mr};
 
   EnnHarness(cudf::size_type dim, std::string metric, std::vector<float> query)
   {
     req.dim    = dim;
     req.metric = std::move(metric);
-    query_dev  = rmm::device_uvector<float>(query.size(), stream);
+    query_dev  = rmm::device_uvector<float>(query.size(), stream, mr);
     cudaMemcpyAsync(query_dev.data(),
                     query.data(),
                     sizeof(float) * query.size(),
@@ -169,8 +183,8 @@ TEST_CASE("compute_enn_top_k returns nearest passthrough rows plus distance", "[
 
   SECTION("top-k in nearest-first order with the trailing distance column")
   {
-    auto vec_col = make_vec_column(vecs, n_rows, dim);
-    auto id_col  = make_int32_column(ids);
+    auto vec_col = make_vec_column(vecs, n_rows, dim, h.stream, h.mr);
+    auto id_col  = make_int32_column(ids, h.stream, h.mr);
     cudf::table_view input({vec_col->view(), id_col->view()});
 
     auto out = compute_enn_top_k(h.context(/*k=*/3), input, res);
@@ -192,8 +206,8 @@ TEST_CASE("compute_enn_top_k returns nearest passthrough rows plus distance", "[
 
   SECTION("k larger than the row count clamps to all rows")
   {
-    auto vec_col = make_vec_column(vecs, n_rows, dim);
-    auto id_col  = make_int32_column(ids);
+    auto vec_col = make_vec_column(vecs, n_rows, dim, h.stream, h.mr);
+    auto id_col  = make_int32_column(ids, h.stream, h.mr);
     cudf::table_view input({vec_col->view(), id_col->view()});
 
     auto out = compute_enn_top_k(h.context(/*k=*/100), input, res);
@@ -203,8 +217,8 @@ TEST_CASE("compute_enn_top_k returns nearest passthrough rows plus distance", "[
 
   SECTION("k == 0 yields the empty [id, distance] schema")
   {
-    auto vec_col = make_vec_column(vecs, n_rows, dim);
-    auto id_col  = make_int32_column(ids);
+    auto vec_col = make_vec_column(vecs, n_rows, dim, h.stream, h.mr);
+    auto id_col  = make_int32_column(ids, h.stream, h.mr);
     cudf::table_view input({vec_col->view(), id_col->view()});
 
     auto out = compute_enn_top_k(h.context(/*k=*/0), input, res);
@@ -233,13 +247,13 @@ TEST_CASE("compute_enn_top_k compacts null and sliced vector rows before search"
   {
     // Mark row 2 (id 2) null. Compaction drops it but keeps id alignment, so the
     // three nearest survivors are ids 0, 1, 3.
-    auto vec_col  = make_vec_column(vecs, n_rows, dim);
+    auto vec_col  = make_vec_column(vecs, n_rows, dim, h.stream, h.mr);
     auto contents = vec_col->release();
-    auto mask     = cudf::create_null_mask(n_rows, cudf::mask_state::ALL_VALID);
-    cudf::set_null_mask(reinterpret_cast<cudf::bitmask_type*>(mask.data()), 2, 3, false);
+    auto mask     = cudf::create_null_mask(n_rows, cudf::mask_state::ALL_VALID, h.stream, h.mr);
+    cudf::set_null_mask(reinterpret_cast<cudf::bitmask_type*>(mask.data()), 2, 3, false, h.stream);
     auto null_vec = cudf::make_lists_column(
       n_rows, std::move(contents.children[0]), std::move(contents.children[1]), 1, std::move(mask));
-    auto id_col = make_int32_column(ids);
+    auto id_col = make_int32_column(ids, h.stream, h.mr);
     cudf::table_view input({null_vec->view(), id_col->view()});
 
     auto out = compute_enn_top_k(h.context(/*k=*/3), input, res);
@@ -251,8 +265,8 @@ TEST_CASE("compute_enn_top_k compacts null and sliced vector rows before search"
 
   SECTION("a sliced (non-zero offset) input is compacted and stays row-aligned")
   {
-    auto vec_col = make_vec_column(vecs, n_rows, dim);
-    auto id_col  = make_int32_column(ids);
+    auto vec_col = make_vec_column(vecs, n_rows, dim, h.stream, h.mr);
+    auto id_col  = make_int32_column(ids, h.stream, h.mr);
     // Drop the first row: parent offset becomes 1, forcing the compaction path.
     auto sliced_vec = cudf::slice(vec_col->view(), {1, n_rows}).front();
     auto sliced_id  = cudf::slice(id_col->view(), {1, n_rows}).front();
@@ -279,10 +293,10 @@ TEST_CASE("merge_enn_top_k keeps the globally nearest rows sorted by distance", 
   std::vector<int32_t> ids_b{1, 0};
   std::vector<float> dist_b{1.0f, 3.0f};
 
-  auto id_a = make_int32_column(ids_a);
-  auto d_a  = make_float_column(dist_a);
-  auto id_b = make_int32_column(ids_b);
-  auto d_b  = make_float_column(dist_b);
+  auto id_a = make_int32_column(ids_a, h.stream, h.mr);
+  auto d_a  = make_float_column(dist_a, h.stream, h.mr);
+  auto id_b = make_int32_column(ids_b, h.stream, h.mr);
+  auto d_b  = make_float_column(dist_b, h.stream, h.mr);
   std::vector<cudf::table_view> candidates{cudf::table_view({id_a->view(), d_a->view()}),
                                            cudf::table_view({id_b->view(), d_b->view()})};
 

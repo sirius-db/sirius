@@ -125,11 +125,13 @@ constexpr cudf::data_type kInt64{cudf::type_id::INT64};
 constexpr cudf::data_type kInt32{cudf::type_id::INT32};
 
 /// One chunk of @p n_columns INT64 columns; insert validates carriers against these.
-std::vector<std::unique_ptr<cudf::table>> one_int64_chunk(std::size_t n_columns)
+std::vector<std::unique_ptr<cudf::table>> one_int64_chunk(std::size_t n_columns,
+                                                          rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   for (std::size_t i = 0; i < n_columns; ++i) {
-    columns.push_back(cudf::make_fixed_width_column(kInt64, 4));
+    columns.push_back(cudf::make_fixed_width_column(
+      kInt64, 4, cudf::mask_state::UNALLOCATED, cudf::get_default_stream(), mr));
   }
   std::vector<std::unique_ptr<cudf::table>> tables;
   tables.push_back(std::make_unique<cudf::table>(std::move(columns)));
@@ -149,7 +151,9 @@ void pin_typed_entry(sirius_scan_manager& manager,
   static_cast<void>(manager.insert_pinned_entry(
     name,
     make_cache_info(primary_indices),
-    one_int64_chunk(primary_indices.size()),
+    one_int64_chunk(primary_indices.size(),
+                    sirius::scan_test_utils::get_space(memory, cucascade::memory::Tier::GPU)
+                      ->get_default_allocator()),
     std::vector<cucascade::memory::memory_space*>{
       sirius::scan_test_utils::get_space(memory, cucascade::memory::Tier::GPU)},
     {},

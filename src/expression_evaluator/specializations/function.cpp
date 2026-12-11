@@ -1116,12 +1116,13 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       }
     }
     auto const num_rows = child_cols[0]->size();
-    return cudf::make_structs_column(num_rows,
-                                     std::move(child_cols),
-                                     0,
-                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                     _stream,
-                                     _mr);
+    return cudf::make_structs_column(
+      num_rows,
+      std::move(child_cols),
+      0,
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr),
+      _stream,
+      _mr);
   }
 
   //----------constant_or_null----------//

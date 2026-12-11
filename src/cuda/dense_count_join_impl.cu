@@ -439,7 +439,7 @@ void write_null_group_row(cudf::column& key_col,
                                 stream.get()));
   cudf::numeric_scalar<int64_t> const fill_value{
     semantics.null_group_value(null_group_rows), true, stream, mr};
-  cudf::fill_in_place(value_view, row_idx, row_idx + 1, fill_value, stream);
+  cudf::fill_in_place(value_view, row_idx, row_idx + 1, fill_value, stream, mr);
 
   auto mask = cudf::create_null_mask(key_col.size(), cudf::mask_state::ALL_VALID, stream, mr);
   cudf::set_null_mask(

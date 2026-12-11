@@ -294,7 +294,8 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
                                         12,
                                         cudf::null_policy::EXCLUDE,
                                         cudf::nan_policy::NAN_IS_VALID,
-                                        stream);
+                                        stream,
+                                        mr);
         auto ndv     = adc.estimate(stream);
         double ratio = static_cast<double>(ndv) / col.size();
         if (ratio < dict_encode_max_ratio) {
@@ -472,13 +473,14 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
         struct_children.push_back(std::make_unique<cudf::column>(
           input_table.column(col_idx), stream, memory_space.get_default_allocator()));
       }
-      auto struct_col =
-        cudf::make_structs_column(input_table.num_rows(),
-                                  std::move(struct_children),
-                                  0,
-                                  cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                  stream,
-                                  memory_space.get_default_allocator());
+      auto struct_col = cudf::make_structs_column(
+        input_table.num_rows(),
+        std::move(struct_children),
+        0,
+        cudf::create_null_mask(
+          0, cudf::mask_state::UNALLOCATED, stream, memory_space.get_default_allocator()),
+        stream,
+        memory_space.get_default_allocator());
       request.values = struct_col->view();
       temp_struct_cols.push_back(std::move(struct_col));
     } else if (aggregate_col_id >= narrowed_sum_key_offset) {

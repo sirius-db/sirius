@@ -701,7 +701,8 @@ void nullable_full_route_declines(simpatico::stream_pool& pool,
   auto compressed = simpatico::compress_with_plan(
     cudf::table_view{{sequence(0, stream, mr)->view()}}, "input -> bitpack\n", stream, mr);
   auto nullable = sequence(10000, stream, mr);
-  nullable->set_null_mask(cudf::create_null_mask(row_count, cudf::mask_state::ALL_VALID), 0);
+  nullable->set_null_mask(
+    cudf::create_null_mask(row_count, cudf::mask_state::ALL_VALID, stream, mr), 0);
   cudf::set_null_mask(nullable->mutable_view().null_mask(), 3, 4, false);
   nullable->set_null_count(1);
   // The validity rides the plan tree's sidecar; the identity leaf stores the null-free values.

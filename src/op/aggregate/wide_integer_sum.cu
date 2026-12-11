@@ -138,7 +138,7 @@ std::unique_ptr<cudf::column> wide_integer_sum(cudf::column_view const& input,
   auto result = cudf::make_fixed_point_column(
     wide_integer_sum_type(), 1, cudf::mask_state::UNALLOCATED, stream, mr);
   auto* sum         = result->mutable_view().data<__int128_t>();
-  auto const device = cudf::column_device_view::create(input, stream);
+  auto const device = cudf::column_device_view::create(input, stream, mr);
   if (type_id == cudf::type_id::INT32) {
     sum_rows_into(input, widened_value<int32_t>{*device}, sum, stream, mr);
   } else {
@@ -212,7 +212,7 @@ double sum_of_magnitudes(cudf::column_view const& input,
   }
   if (input.size() == 0) { return 0.0; }
   rmm::device_scalar<double> total(stream, mr);
-  auto const device = cudf::column_device_view::create(input, stream);
+  auto const device = cudf::column_device_view::create(input, stream, mr);
   sum_rows_into(input, value_magnitude{*device}, total.data(), stream, mr);
   return total.value(stream);
 }

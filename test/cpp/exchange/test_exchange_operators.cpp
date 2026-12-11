@@ -332,7 +332,8 @@ TEST_CASE("a broadcast of a sliced batch sends just its rows to every worker",
   }
   auto whole  = key_value_batch(0, 0);
   auto parent = std::make_shared<cudf::table>(sirius::get_cudf_table_view(whole->to_read_only()),
-                                              utils::default_stream());
+                                              utils::default_stream(),
+                                              utils::get_resource_ref(*env().gpu));
   auto const rows = cudf::slice(parent->view(), {100, 350}).front();
   auto sliced     = sirius::make_data_batch_from_view(rows,
                                                   parent,
@@ -1161,7 +1162,9 @@ TEST_CASE(
   for (worker_t r = c.world(); r-- > 0;) {
     sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
     auto table = std::make_unique<cudf::table>(
-      sirius::get_cudf_table_view(key_value_batch(r, 0)->to_read_only()), utils::default_stream());
+      sirius::get_cudf_table_view(key_value_batch(r, 0)->to_read_only()),
+      utils::default_stream(),
+      utils::get_resource_ref(*env().gpu));
     auto columns = table->release();
     null_every_seventh(*columns[0], utils::default_stream());
     nulls_per_batch = columns[0]->null_count();
@@ -1284,7 +1287,9 @@ TEST_CASE("a NULL in any of several keys sends the row to every worker", "[excha
   for (worker_t r = c.world(); r-- > 0;) {
     sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
     auto table = std::make_unique<cudf::table>(
-      sirius::get_cudf_table_view(key_value_batch(r, 0)->to_read_only()), utils::default_stream());
+      sirius::get_cudf_table_view(key_value_batch(r, 0)->to_read_only()),
+      utils::default_stream(),
+      utils::get_resource_ref(*env().gpu));
     auto columns = table->release();
     null_rows(*columns[0], null_key0);
     null_rows(*columns[1], null_key1);
@@ -1295,7 +1300,8 @@ TEST_CASE("a NULL in any of several keys sends the row to every worker", "[excha
         cudf::slice(sirius::get_cudf_table_view(key_value_batch(0, 1)->to_read_only()),
                     {0, all_null_rows})
           .front(),
-        utils::default_stream());
+        utils::default_stream(),
+        utils::get_resource_ref(*env().gpu));
       auto none_columns = none->release();
       null_rows(*none_columns[0], [](cudf::size_type) { return true; });
       sink_batch(sink, gpu_batch(std::make_unique<cudf::table>(std::move(none_columns))));
@@ -1317,7 +1323,10 @@ TEST_CASE("a NULL in any of several keys sends the row to every worker", "[excha
       for (auto const& batch :
            dynamic_cast<pipelineable_operator_data&>(*data).get_data_batches()) {
         auto const view  = sirius::get_cudf_table_view(batch->to_read_only());
-        auto const keyed = cudf::drop_nulls(view, {0, 1}, utils::default_stream())->num_rows();
+        auto const keyed =
+          cudf::drop_nulls(
+            view, {0, 1}, utils::default_stream(), utils::get_resource_ref(*env().gpu))
+            ->num_rows();
         null_keyed += view.num_rows() - keyed;
         keyed_total += keyed;
       }

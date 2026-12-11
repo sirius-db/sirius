@@ -82,7 +82,7 @@ std::vector<std::string> decode_one_dict(std::vector<uint8_t> const& bytes,
 {
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_string_segment_desc seg{static_cast<uint8_t const*>(d_seg.data()),
                               static_cast<uint32_t>(d_seg.size()),
@@ -132,7 +132,7 @@ std::vector<std::string> decode_one_segment(std::vector<uint8_t> const& bytes,
     host_src  = staged.data();
     host_size = staged.size();
   }
-  rmm::device_buffer d_seg(host_src, host_size, stream);
+  rmm::device_buffer d_seg(host_src, host_size, stream, mr);
 
   gpu_string_segment_desc seg{static_cast<uint8_t const*>(d_seg.data()) + lead_pad,
                               static_cast<uint32_t>(bytes.size()),
@@ -169,7 +169,7 @@ std::vector<std::string> decode_invalid_with_canary(std::vector<uint8_t> const& 
 {
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_string_segment_desc seg{static_cast<uint8_t const*>(d_seg.data()),
                               static_cast<uint32_t>(d_seg.size()),
@@ -381,7 +381,7 @@ TEST_CASE("gpu_decode_strings DICT_FSST admits no symbol table when only the NUL
   REQUIRE(table_bytes == 0);
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer device(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer device(bytes.data(), bytes.size(), stream, mr);
   uint32_t const rows = mode == 1 ? 1u : 0u;
   gpu_string_codec_run run{CompressionType::COMPRESSION_DICT_FSST,
                            {{static_cast<uint8_t const*>(device.data()),
@@ -527,8 +527,8 @@ TEST_CASE("gpu_decode_strings UNCOMPRESSED - validity at unaligned row offsets",
     valid[i] = (i * 7 + i / 3) % 5 != 0;
   }
   auto bytes = make_uncompressed_segment(rows);
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
-  staged_validity validity(valid, {0, 13, 40, 45, 77, N}, stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
+  staged_validity validity(valid, {0, 13, 40, 45, 77, N}, stream, mr);
 
   gpu_string_column_decode_input col;
   col.total_rows = N;
@@ -556,8 +556,8 @@ TEST_CASE("gpu_decode_strings UNCOMPRESSED - throws on validity past total_rows"
   for (uint32_t i = 0; i < N; ++i)
     rows.push_back("r" + std::to_string(i));
   auto bytes = make_uncompressed_segment(rows);
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
-  staged_validity validity(std::vector<bool>(N + 5, true), {3, N + 5}, stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
+  staged_validity validity(std::vector<bool>(N + 5, true), {3, N + 5}, stream, mr);
 
   gpu_string_column_decode_input col;
   col.total_rows = N;
@@ -779,7 +779,7 @@ TEST_CASE("gpu_decode_strings - unsupported codec throws", "[scan][decode][strin
   std::vector<uint8_t> bytes(16, 0);
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
   gpu_string_segment_desc seg{
     static_cast<uint8_t const*>(d_seg.data()), static_cast<uint32_t>(d_seg.size()), 0, 4, 0, 8u};
   gpu_string_column_decode_input col;

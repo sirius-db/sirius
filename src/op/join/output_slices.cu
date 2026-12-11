@@ -115,7 +115,7 @@ side_cost cost_of(cudf::table_view const& table,
   cost.row_bits = cudf::row_bit_count(cudf::table_view(per_row), stream, mr);
   // An unmatched outer-join row still takes fixed-width slots, offsets and validity on this side.
   auto const outside = cudf::make_column_from_scalar(
-    cudf::numeric_scalar<cudf::size_type>(table.num_rows(), true, stream), 1, stream, mr);
+    cudf::numeric_scalar<cudf::size_type>(table.num_rows(), true, stream, mr), 1, stream, mr);
   auto const null_row = cudf::gather(
     cudf::table_view(per_row), outside->view(), cudf::out_of_bounds_policy::NULLIFY, stream, mr);
   cost.null_row_bits = total_bits(null_row->view(), stream);

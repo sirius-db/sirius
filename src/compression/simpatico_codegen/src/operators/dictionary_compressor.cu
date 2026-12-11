@@ -655,7 +655,8 @@ std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
                                        12,  // precision -> ~1.6% standard error
                                        cudf::null_policy::INCLUDE,
                                        cudf::nan_policy::NAN_IS_NULL,
-                                       stream);
+                                       stream,
+                                       mr);
     auto const keys = sketch.estimate(stream);
     if (static_cast<double>(keys) > kDictMaxCardFraction * static_cast<double>(n)) {
       throw std::runtime_error("dictionary_compressor: cardinality too high (skipping)");

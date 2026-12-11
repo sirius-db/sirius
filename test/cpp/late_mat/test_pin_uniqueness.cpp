@@ -280,7 +280,7 @@ TEST_CASE("a non-integer column stays in the running only for a small table",
   auto names =
     sirius::test::operator_utils::make_string_column({"ALGERIA", "BRAZIL", "CHINA"}, stream, mr);
   auto floats = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT64}, 3, cudf::mask_state::UNALLOCATED, stream);
+    cudf::data_type{cudf::type_id::FLOAT64}, 3, cudf::mask_state::UNALLOCATED, stream, mr);
   std::vector<cudf::column_view> cols{names->view(), floats->view()};
   probe.observe(cudf::table_view{cols}, stream);
 
@@ -295,7 +295,8 @@ TEST_CASE("a non-integer column stays in the running only for a small table",
     cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT64},
                               static_cast<cudf::size_type>(sirius::late_mat::small_table_max_rows),
                               cudf::mask_state::UNALLOCATED,
-                              stream);
+                              stream,
+                              mr);
   unique_probe big_probe{std::vector<bool>{true}};
   std::vector<cudf::column_view> big_cols{big_floats->view()};
   big_probe.observe(cudf::table_view{big_cols}, stream);
@@ -338,7 +339,8 @@ TEST_CASE("a big table's string column stays in the running while its chunks hol
     auto floats    = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT64},
                                             static_cast<cudf::size_type>(rows),
                                             cudf::mask_state::UNALLOCATED,
-                                            stream);
+                                            stream,
+                                            mr);
     ids.back()     = ids.front();
     auto repeating = sirius::test::operator_utils::make_string_column(ids, stream, mr);
     std::vector<cudf::column_view> cols{distinct->view(), repeating->view(), floats->view()};

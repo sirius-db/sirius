@@ -81,11 +81,14 @@ cache_entry_info make_cache_info(std::vector<std::size_t> const& primary_indices
 }
 
 /// One chunk of @p n_columns INT64 columns with @p n_rows rows.
-std::vector<std::unique_ptr<cudf::table>> one_chunk(std::size_t n_columns, cudf::size_type n_rows)
+std::vector<std::unique_ptr<cudf::table>> one_chunk(std::size_t n_columns,
+                                                    cudf::size_type n_rows,
+                                                    rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   for (std::size_t i = 0; i < n_columns; ++i) {
-    columns.push_back(cudf::make_fixed_width_column(kInt64, n_rows));
+    columns.push_back(cudf::make_fixed_width_column(
+      kInt64, n_rows, cudf::mask_state::UNALLOCATED, cudf::get_default_stream(), mr));
   }
   std::vector<std::unique_ptr<cudf::table>> tables;
   tables.push_back(std::make_unique<cudf::table>(std::move(columns)));
@@ -113,15 +116,15 @@ struct epoch_fixture {
               std::size_t n_table_columns,
               sirius::scan_manager::pinned_entry_metadata metadata = {})
   {
-    static_cast<void>(
-      manager.insert_pinned_entry(kTable,
-                                  make_cache_info(primary_indices),
-                                  one_chunk(n_table_columns, n_rows),
-                                  std::vector<cucascade::memory::memory_space*>{space},
-                                  {},
-                                  {},
-                                  storage_for(primary_indices.size()),
-                                  std::move(metadata)));
+    static_cast<void>(manager.insert_pinned_entry(
+      kTable,
+      make_cache_info(primary_indices),
+      one_chunk(n_table_columns, n_rows, space->get_default_allocator()),
+      std::vector<cucascade::memory::memory_space*>{space},
+      {},
+      {},
+      storage_for(primary_indices.size()),
+      std::move(metadata)));
   }
 
   void insert_parquet(std::vector<std::size_t> const& primary_indices,
@@ -136,14 +139,15 @@ struct epoch_fixture {
       info.column_ids.emplace_back(index);
       info.names.push_back("c" + std::to_string(index));
     }
-    static_cast<void>(manager.insert_pinned_entry(kTable,
-                                                  std::move(info),
-                                                  one_chunk(n_table_columns, n_rows),
-                                                  {space},
-                                                  {},
-                                                  {},
-                                                  storage_for(primary_indices.size()),
-                                                  std::move(metadata)));
+    static_cast<void>(manager.insert_pinned_entry(
+      kTable,
+      std::move(info),
+      one_chunk(n_table_columns, n_rows, space->get_default_allocator()),
+      {space},
+      {},
+      {},
+      storage_for(primary_indices.size()),
+      std::move(metadata)));
   }
 
   [[nodiscard]] std::uint64_t epoch() const { return manager.pin_registry_epoch(); }

@@ -561,7 +561,7 @@ struct deferral_test_pin {
   std::shared_ptr<sirius::scan_manager::pinned_entry const> entry_owner;
   std::shared_ptr<sirius::late_mat::pin_entry_handle> handle;
 
-  deferral_test_pin(std::size_t rows, ::cuda::stream_ref stream)
+  deferral_test_pin(std::size_t rows, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
   {
     entry.tier = cucascade::memory::Tier::GPU;
     std::vector<std::int32_t> host(rows);
@@ -571,7 +571,8 @@ struct deferral_test_pin {
       auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                            static_cast<cudf::size_type>(rows),
                                            cudf::mask_state::UNALLOCATED,
-                                           stream);
+                                           stream,
+                                           mr);
       cudaMemcpyAsync(col->mutable_view().data<std::int32_t>(),
                       host.data(),
                       host.size() * sizeof(std::int32_t),
@@ -1214,7 +1215,7 @@ TEST_CASE("gpu_pipeline_task restores a deferral into the scan receipt's own pay
   pipeline_task_history_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream;
-  deferral_test_pin pin(kPinRows, stream);
+  deferral_test_pin pin(kPinRows, stream, f.gpu_space->get_default_allocator());
   auto ctx = create_two_operator_pipeline_context();
   // first_op stands in for the scan and second_op is the port that puts the values back.
   REQUIRE(sirius::planner::install_deferral(
@@ -1324,7 +1325,7 @@ TEST_CASE("gpu_pipeline_task restores a deferral at the sink into a partitioned 
   pipeline_task_history_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream;
-  deferral_test_pin pin(kPinRows, stream);
+  deferral_test_pin pin(kPinRows, stream, f.gpu_space->get_default_allocator());
   auto ctx = create_pipeline_context();
   REQUIRE(sirius::planner::install_deferral(
     *ctx.stub_source,
@@ -1652,7 +1653,7 @@ TEST_CASE("gpu_pipeline_task resumed at the sink sentinel restores and publishes
 
   rmm::cuda_stream stream, stream_data_init;
 
-  deferral_test_pin pin(kPinRows, stream_data_init);
+  deferral_test_pin pin(kPinRows, stream_data_init, f.gpu_space->get_default_allocator());
 
   auto ctx                = create_pipeline_context();
   ctx.stub_op->on_execute = make_passthrough_execute_fn();

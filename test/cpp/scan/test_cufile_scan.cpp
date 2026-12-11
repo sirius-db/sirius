@@ -291,7 +291,8 @@ device_chunks read_chunks(cucascade::io::datasource& source,
                           std::span<cudf::io::text::byte_range_info const> ranges,
                           rmm::cuda_stream const& caller,
                           rmm::cuda_stream const& observer,
-                          bool check_stream_gate)
+                          bool check_stream_gate,
+                          rmm::device_async_resource_ref mr)
 {
   device_chunks chunks;
   chunks.buffers.reserve(ranges.size());
@@ -299,7 +300,7 @@ device_chunks read_chunks(cucascade::io::datasource& source,
   std::size_t total = 0;
   for (auto const& range : ranges) {
     auto const size = static_cast<std::size_t>(range.size());
-    chunks.buffers.emplace_back(size, caller);
+    chunks.buffers.emplace_back(size, caller, mr);
     reads.emplace_back(static_cast<std::size_t>(range.offset()),
                        size,
                        static_cast<std::uint8_t*>(chunks.buffers.back().data()));
@@ -460,8 +461,20 @@ TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "
   rmm::cuda_stream caller(rmm::cuda_stream::flags::non_blocking);
   rmm::cuda_stream observer(rmm::cuda_stream::flags::non_blocking);
   rmm::cuda_stream decoder(rmm::cuda_stream::flags::non_blocking);
-  auto const native_chunks = read_chunks(*baseline, ranges, caller, observer, false);
-  auto const cufile_chunks = read_chunks(*source, ranges, caller, observer, true);
+  auto const native_chunks =
+    read_chunks(*baseline,
+                ranges,
+                caller,
+                observer,
+                false,
+                memory->get_memory_space(cucascade::memory::Tier::GPU, 0)->get_default_allocator());
+  auto const cufile_chunks =
+    read_chunks(*source,
+                ranges,
+                caller,
+                observer,
+                true,
+                memory->get_memory_space(cucascade::memory::Tier::GPU, 0)->get_default_allocator());
   for (std::size_t i = 0; i < ranges.size(); ++i) {
     CAPTURE(i, ranges[i].offset(), ranges[i].size());
     auto const& got      = cufile_chunks.observed_bytes[i];
@@ -553,8 +566,20 @@ TEST_CASE("cuFile lanes read every column chunk of one vectored request", "[cufi
   // One vectored read of every selected chunk, behind work queued on the caller's stream.
   rmm::cuda_stream caller(rmm::cuda_stream::flags::non_blocking);
   rmm::cuda_stream observer(rmm::cuda_stream::flags::non_blocking);
-  auto const expected = read_chunks(*baseline, ranges, caller, observer, false);
-  auto const actual   = read_chunks(*source, ranges, caller, observer, true);
+  auto const expected =
+    read_chunks(*baseline,
+                ranges,
+                caller,
+                observer,
+                false,
+                memory->get_memory_space(cucascade::memory::Tier::GPU, 0)->get_default_allocator());
+  auto const actual =
+    read_chunks(*source,
+                ranges,
+                caller,
+                observer,
+                true,
+                memory->get_memory_space(cucascade::memory::Tier::GPU, 0)->get_default_allocator());
   for (std::size_t i = 0; i < ranges.size(); ++i) {
     CAPTURE(i, ranges[i].offset(), ranges[i].size());
     auto const& got  = actual.observed_bytes[i];

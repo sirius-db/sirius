@@ -201,11 +201,11 @@ struct loaded_table {
 };
 
 /// Parquet loader — accepts all column types (numerics, strings, …).
-loaded_table load_parquet(std::string const& path)
+loaded_table load_parquet(std::string const& path, rmm::device_async_resource_ref mr)
 {
   auto source  = cudf::io::source_info{path};
   auto options = cudf::io::parquet_reader_options::builder(source).build();
-  auto result  = cudf::io::read_parquet(options);
+  auto result  = cudf::io::read_parquet(options, cudf::get_default_stream(), mr);
   loaded_table out;
   out.table = std::move(result.tbl);
   out.column_names.reserve(result.metadata.schema_info.size());
@@ -215,7 +215,9 @@ loaded_table load_parquet(std::string const& path)
 }
 
 /// Binary loader — flat raw array of a single dtype, single column.
-loaded_table load_binary(std::string const& path, cudf::data_type dtype)
+loaded_table load_binary(std::string const& path,
+                         cudf::data_type dtype,
+                         rmm::device_async_resource_ref mr)
 {
   auto bytes             = read_binary_file(path);
   std::size_t const elem = static_cast<std::size_t>(cudf::size_of(dtype));
@@ -223,7 +225,8 @@ loaded_table load_binary(std::string const& path, cudf::data_type dtype)
     throw std::runtime_error("binary file size " + std::to_string(bytes.size()) +
                              " is not a multiple of element size " + std::to_string(elem));
   cudf::size_type const nrows = static_cast<cudf::size_type>(bytes.size() / elem);
-  auto col = cudf::make_numeric_column(dtype, nrows, cudf::mask_state::UNALLOCATED);
+  auto col                    = cudf::make_numeric_column(
+    dtype, nrows, cudf::mask_state::UNALLOCATED, cudf::get_default_stream(), mr);
   if (!bytes.empty())
     cudaMemcpy(
       col->mutable_view().head<void>(), bytes.data(), bytes.size(), cudaMemcpyHostToDevice);
@@ -237,14 +240,17 @@ loaded_table load_binary(std::string const& path, cudf::data_type dtype)
 
 /// CSV loader. Delimiter defaults to ',' for .csv, '|' for .tbl (TPC-H).
 /// header=true treats the first row as column names.
-loaded_table load_csv(std::string const& path, char delimiter = ',', bool has_header = true)
+loaded_table load_csv(std::string const& path,
+                      rmm::device_async_resource_ref mr,
+                      char delimiter  = ',',
+                      bool has_header = true)
 {
   auto source = cudf::io::source_info{path};
   auto opts   = cudf::io::csv_reader_options::builder(source)
                 .delimiter(delimiter)
                 .header(has_header ? 0 : -1)
                 .build();
-  auto result = cudf::io::read_csv(opts);
+  auto result = cudf::io::read_csv(opts, cudf::get_default_stream(), mr);
   loaded_table out;
   out.table = std::move(result.tbl);
   for (auto const& col : result.metadata.schema_info)
@@ -258,18 +264,19 @@ loaded_table load_csv(std::string const& path, char delimiter = ',', bool has_he
 /// Dispatch to the right loader based on detected/specified format.
 loaded_table load_input(std::string const& path,
                         input_format fmt,
+                        rmm::device_async_resource_ref mr,
                         std::optional<std::string> const& dtype_str = std::nullopt)
 {
   switch (fmt) {
-    case input_format::parquet: return load_parquet(path);
+    case input_format::parquet: return load_parquet(path, mr);
     case input_format::csv: {
       // .tbl = TPC-H pipe-separated, no header
       bool const is_tbl = path.size() >= 4 && path.substr(path.size() - 4) == ".tbl";
-      return load_csv(path, is_tbl ? '|' : ',', !is_tbl);
+      return load_csv(path, mr, is_tbl ? '|' : ',', !is_tbl);
     }
     case input_format::binary:
       if (!dtype_str) throw std::runtime_error("--dtype required for binary input");
-      return load_binary(path, parse_dtype(*dtype_str));
+      return load_binary(path, parse_dtype(*dtype_str), mr);
   }
   throw std::runtime_error("unknown input format");
 }
@@ -503,7 +510,8 @@ bench_row bench_single_column(cudf::column_view col,
                               std::string_view plan_block,
                               std::string const& col_name,
                               int warmup,
-                              int iters)
+                              int iters,
+                              rmm::device_async_resource_ref mr)
 {
   bench_row row;
   row.column      = col_name;
@@ -512,7 +520,7 @@ bench_row bench_single_column(cudf::column_view col,
   row.input_bytes = column_input_bytes(col);
 
   std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::make_unique<cudf::column>(col));
+  cols.push_back(std::make_unique<cudf::column>(col, cudf::get_default_stream(), mr));
   cudf::table single(std::move(cols));
 
   simpatico::compressed_table last_ct;
@@ -780,7 +788,8 @@ int run_benchmark(int argc, char** argv)
     die("benchmark: --dtype required for binary input");
 
   init_gpu();
-  auto loaded   = load_input(cfg.input_path, *cfg.format, cfg.dtype);
+  auto loaded =
+    load_input(cfg.input_path, *cfg.format, rmm::device_async_resource_ref{g_mr.mr}, cfg.dtype);
   auto plan_dsl = read_file(cfg.plan_path);
   auto blocks   = simpatico::split_plan_dsl(plan_dsl);
   int ncols     = loaded.table->num_columns();
@@ -806,7 +815,8 @@ int run_benchmark(int argc, char** argv)
                                          blocks[static_cast<std::size_t>(i)],
                                          name,
                                          cfg.warmup,
-                                         cfg.iters));
+                                         cfg.iters,
+                                         rmm::device_async_resource_ref{g_mr.mr}));
     }
     rows.push_back(make_total_row(rows));
   } else {
@@ -965,9 +975,9 @@ int run_explore(int argc, char** argv)
   if (!cfg.format) cfg.format = infer_format(cfg.input_path);
 
   init_gpu();
-  auto loaded = load_input(cfg.input_path, *cfg.format, cfg.dtype);
-  auto stream = driver_stream();
   auto mr     = rmm::mr::get_current_device_resource_ref();
+  auto loaded = load_input(cfg.input_path, *cfg.format, mr, cfg.dtype);
+  auto stream = driver_stream();
   int ncols   = loaded.table->num_columns();
 
   // Determine which columns to explore
@@ -1118,11 +1128,11 @@ int run_compress(int argc, char** argv)
   if (!fmt) fmt = infer_format(input_path);
 
   init_gpu();
-  auto loaded   = load_input(input_path, *fmt, dtype);
+  auto mr       = rmm::mr::get_current_device_resource_ref();
+  auto loaded   = load_input(input_path, *fmt, mr, dtype);
   auto plan_dsl = read_file(plan_path);
 
   auto stream = driver_stream();
-  auto mr     = rmm::mr::get_current_device_resource_ref();
   auto ct =
     simpatico::compress_with_plan(loaded.table->view(), plan_dsl, stream, mr, loaded.column_names);
 
@@ -1238,7 +1248,7 @@ int run_decompress(int argc, char** argv)
 
   if (!verify_path.empty()) {
     if (!fmt) fmt = infer_format(verify_path);
-    auto source = load_input(verify_path, *fmt, dtype);
+    auto source = load_input(verify_path, *fmt, mr, dtype);
     if (source.table->num_columns() != out->num_columns())
       die("verify: source has " + std::to_string(source.table->num_columns()) +
           " columns but .hpln decompressed to " + std::to_string(out->num_columns()));
