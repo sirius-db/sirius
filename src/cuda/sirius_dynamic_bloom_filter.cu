@@ -414,6 +414,7 @@ sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const
   auto const build = prepare_membership_build("[sirius_dynamic_bloom_filter]", keys, stream, mr);
   _domain          = build.domain;
   auto const n     = build.keys.size();
+  _built_from_keys = n > 0;
   ::cuda::stream_ref const s{stream.get()};
   auto const num_blocks = bloom_blocks_for(capacity_keys > 0 ? capacity_keys : n);
   _impl                 = std::make_unique<impl>();
@@ -445,10 +446,24 @@ std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::make_a
 
 namespace {
 
-__global__ void or_words(std::uint32_t* into, std::uint32_t const* from, std::size_t count)
+constexpr std::size_t words_per_bloom_block = bloom_bytes_per_block / sizeof(std::uint32_t);
+
+/// ORs into word w of block b the same word of blocks [b * fold, (b + 1) * fold) of @p from.
+__global__ void or_folded_words(std::uint32_t* into,
+                                std::uint32_t const* from,
+                                std::size_t count,
+                                std::size_t fold)
 {
   auto const i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < count) { into[i] |= from[i]; }
+  if (i >= count) { return; }
+  auto const block   = i / words_per_bloom_block;
+  auto const word    = i % words_per_bloom_block;
+  auto const* run    = from + block * fold * words_per_bloom_block + word;
+  std::uint32_t bits = 0;
+  for (std::size_t j = 0; j < fold; ++j) {
+    bits |= run[j * words_per_bloom_block];
+  }
+  into[i] |= bits;
 }
 
 }  // namespace
@@ -481,9 +496,11 @@ void sirius_dynamic_bloom_filter::merge_from(void const* words,
                                              std::size_t bytes,
                                              ::cuda::stream_ref stream)
 {
-  if (bytes != storage_bytes() || bytes % sizeof(std::uint32_t) != 0) {
+  auto const own = storage_bytes();
+  if (own == 0 || bytes == 0 || bytes % own != 0 || own % bloom_bytes_per_block != 0) {
     throw std::invalid_argument("[sirius_dynamic_bloom_filter] merging a filter of another size");
   }
+  auto const fold = bytes / own;
   // Distributed workers run on one GPU each, so a merged filter has no other replica to update.
   if (replica_count() > 1) {
     throw std::logic_error("[sirius_dynamic_bloom_filter] merge_from on a filter on several GPUs");
@@ -495,12 +512,51 @@ void sirius_dynamic_bloom_filter::merge_from(void const* words,
   }
   rmm::cuda_set_device_raii guard{rmm::cuda_device_id{_impl->source_device}};
   auto* into                 = static_cast<std::uint32_t*>(const_cast<void*>(storage()));
-  auto const count           = bytes / sizeof(std::uint32_t);
+  auto const count           = own / sizeof(std::uint32_t);
   constexpr unsigned threads = 256;
   auto const blocks          = static_cast<unsigned>(::cuda::ceil_div(count, std::size_t{threads}));
-  or_words<<<blocks, threads, 0, stream.get()>>>(
-    into, static_cast<std::uint32_t const*>(words), count);
+  or_folded_words<<<blocks, threads, 0, stream.get()>>>(
+    into, static_cast<std::uint32_t const*>(words), count, fold);
   CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::folded_to(
+  std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
+{
+  auto const own = storage_bytes();
+  if (bytes == 0 || bytes % bloom_bytes_per_block != 0 || own % bytes != 0) {
+    throw std::invalid_argument(
+      "[sirius_dynamic_bloom_filter] folding to a size that does not fold");
+  }
+  // The same keys: the selectivity estimate empty_of() copies holds for the folded filter.
+  auto folded              = empty_of(bytes, stream, mr);
+  folded->_built_from_keys = _built_from_keys;
+  folded->merge_from(storage(), own, stream);
+  return folded;
+}
+
+std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::empty_of(
+  std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
+{
+  if (bytes == 0 || bytes % bloom_bytes_per_block != 0) {
+    throw std::invalid_argument(
+      "[sirius_dynamic_bloom_filter] a filter is a whole number of blocks");
+  }
+  rmm::cuda_set_device_raii guard{rmm::cuda_device_id{_impl->source_device}};
+  auto empty           = std::make_unique<impl>();
+  empty->source_device = _impl->source_device;
+  detail::dispatch_key_rep(_domain.rep, [&]<class Key>(Key) {
+    empty->replicas.push_back(std::make_unique<bloom_replica>(
+      empty->source_device,
+      make_bloom<sirius_bloom<Key>>(bytes / bloom_bytes_per_block, mr, stream)));
+  });
+  std::shared_ptr<sirius_dynamic_bloom_filter> filter{
+    new sirius_dynamic_bloom_filter{_domain, std::move(empty)}};
+  filter->_built_from_keys = false;
+  if (auto const selectivity = estimated_selectivity()) {
+    filter->set_estimated_selectivity(*selectivity);
+  }
+  return filter;
 }
 
 void sirius_dynamic_bloom_filter::replicate_to_devices(

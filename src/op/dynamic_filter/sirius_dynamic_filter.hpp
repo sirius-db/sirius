@@ -528,14 +528,45 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
    * @brief ORs another filter's bit storage into the source replica, which then also holds that
    * filter's keys. Call before replicate_to_devices().
    *
-   * @param words Device storage of a filter of this size and domain, as storage() gives it.
-   * @param bytes The size of @p words; must equal storage_bytes().
+   * The other filter may be larger by a whole factor, f = @p bytes / storage_bytes(): each run of
+   * f of its blocks is ORed into one block of this filter. cuco places a key in block
+   * `(upper hash * blocks) >> 32` and sets bits within it from the lower hash, so a key in block
+   * i of the larger filter belongs in block i / f of this one, with the same bits. That holds for
+   * every block count and every whole f.
+   *
+   * @param words Device storage of a filter of this domain, as storage() gives it.
+   * @param bytes The size of @p words: a whole multiple of storage_bytes().
    * @param stream The stream the OR runs on, after whatever wrote @p words.
-   * @throw std::invalid_argument when @p bytes is not this filter's storage_bytes(), or @p words
-   * is on another GPU
+   * @throw std::invalid_argument when @p bytes is not a whole multiple of storage_bytes(), or
+   * @p words is on another GPU
    * @throw std::logic_error when this filter is on more than one GPU
    */
   void merge_from(void const* words, std::size_t bytes, ::cuda::stream_ref stream);
+
+  /**
+   * @brief An empty filter of @p bytes in this filter's domain, on its GPU, with this filter's keys
+   * merged in (merge_from()): the same filter, folded to a size that divides its own.
+   *
+   * @throw std::invalid_argument when storage_bytes() is not a whole multiple of @p bytes, or
+   * @p bytes is not a whole number of blocks
+   */
+  [[nodiscard]] std::shared_ptr<sirius_dynamic_bloom_filter> folded_to(
+    std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const;
+
+  /// False when the build gave this filter no key (no rows, or NULL keys only): no bit is set, so
+  /// a merge across workers neither folds onto its size nor ORs it. A filter accumulated from
+  /// batches says true: one is made only for a build with rows.
+  [[nodiscard]] bool built_from_keys() const noexcept { return _built_from_keys; }
+
+  /**
+   * @brief An empty filter of @p bytes in this filter's domain, on its GPU, with its selectivity
+   * estimate: what takes the place of a filter built from no keys when filters of another size
+   * are merged into it (merge_from()).
+   *
+   * @throw std::invalid_argument when @p bytes is not a whole number of blocks
+   */
+  [[nodiscard]] std::shared_ptr<sirius_dynamic_bloom_filter> empty_of(
+    std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const;
 
  private:
   [[nodiscard]] std::unique_ptr<cudf::column> compute_mask_impl(
@@ -554,6 +585,7 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
   [[nodiscard]] static std::shared_ptr<sirius_dynamic_bloom_filter> make_accumulated(
     membership_key_domain domain, std::unique_ptr<impl> completed);
   std::unique_ptr<impl> _impl;
+  bool _built_from_keys = true;
 };
 
 class sirius_dynamic_filter_set;

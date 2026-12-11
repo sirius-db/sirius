@@ -440,11 +440,12 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
                 .cross_worker_merge());
       auto const& filters =
         join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan();
-      CHECK(filters.policy().fixed_bloom_keys ==
-            sirius::planner::merged_bloom_keys(join->children.at(1)->estimated_cardinality,
-                                               filters.max_bloom_bytes_per_gpu(),
-                                               3,
-                                               filters.admitted_keys().size()));
+      // Each worker sizes its Blooms from its own build rows times the 3 workers, within the
+      // budget.
+      CHECK(filters.policy().bloom_rows_scale == 3);
+      CHECK(filters.policy().scaled_bloom_max_keys ==
+            sirius::planner::merged_bloom_key_cap(
+              filters.max_bloom_bytes_per_gpu(), 3, filters.admitted_keys().size()));
       CHECK(closed_by_build_finalize(*join));
     }
   }
@@ -453,7 +454,7 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
   {
     // The budget, 4x scan_task_batch_size, is 512 KiB: at 2 bytes a key and 4 Blooms a key on 3
     // workers, 2^16 keys, the floor. The build is estimated above 2^16 rows, so only a planner
-    // that applies the budget sizes the Bloom at the floor.
+    // that applies the budget caps the Bloom at the floor.
     REQUIRE_FALSE(f.con->Query("SET scan_task_batch_size = 131072")->HasError());
     workers c(3, f.gpu());
     auto plans = plan_on_every_worker(
@@ -464,7 +465,7 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
     auto const& filters = join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan();
     REQUIRE(filters.cross_worker_merge());
     REQUIRE(join->children.at(1)->estimated_cardinality > (std::size_t{1} << 16));
-    CHECK(filters.policy().fixed_bloom_keys == std::size_t{1} << 16);
+    CHECK(filters.policy().scaled_bloom_max_keys == std::size_t{1} << 16);
   }
 
   SECTION("a join whose smallest Blooms are over the Bloom budget merges no filters")

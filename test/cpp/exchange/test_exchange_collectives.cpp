@@ -49,10 +49,12 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -325,15 +327,18 @@ std::shared_ptr<sirius::op::bloom_all_gather_merge> merge_over(
     std::move(service), 41, plan.admitted_keys().size(), *env().gpu, timeout);
 }
 
-/// Merges @p plan's filters across workers, every worker's Blooms sized for @p bloom_keys keys.
+/// Merges @p plan's filters across workers. Each worker sizes its Bloom from its rows times the
+/// workers, at least @p min_keys and at most @p max_keys.
 void merge_across_workers(dynamic_filter_publish_plan& plan,
                           std::shared_ptr<exchange_service> service,
-                          std::size_t bloom_keys,
+                          std::size_t min_keys,
+                          std::size_t max_keys              = std::size_t{1} << 30,
                           std::chrono::milliseconds timeout = std::chrono::seconds{30})
 {
-  auto merge = merge_over(std::move(service), plan, timeout);
-  plan.set_cross_worker_merge(std::move(merge),
-                              sirius::op::merged_bloom_policy(plan.policy(), bloom_keys));
+  auto const workers = service->world_size();
+  auto merge         = merge_over(std::move(service), plan, timeout);
+  plan.set_cross_worker_merge(
+    std::move(merge), sirius::op::merged_bloom_policy(plan.policy(), workers, min_keys, max_keys));
 }
 
 /// The Bloom published to @p channel, or null.
@@ -356,11 +361,12 @@ struct accumulating_join {
   std::unique_ptr<sirius::op::dynamic_filter_publication_session> session;
 
   accumulating_join(std::shared_ptr<exchange_service> service,
-                    std::size_t bloom_keys,
-                    std::uint64_t cap)
+                    std::size_t min_keys,
+                    std::uint64_t cap,
+                    std::size_t max_keys = std::size_t{1} << 30)
   {
     auto plan = filter_plan(channel, cap);
-    merge_across_workers(plan, std::move(service), bloom_keys);
+    merge_across_workers(plan, std::move(service), min_keys, max_keys);
     session =
       std::make_unique<sirius::op::dynamic_filter_publication_session>(std::move(plan), &stats);
   }
@@ -402,11 +408,12 @@ struct whole_build_join {
   dynamic_filter_publish_plan plan;
 
   explicit whole_build_join(std::shared_ptr<exchange_service> service,
-                            std::size_t bloom_keys = 4096,
-                            std::uint64_t cap      = 64 * KiB)
+                            std::size_t min_keys = 4096,
+                            std::uint64_t cap    = 64 * KiB,
+                            std::size_t max_keys = std::size_t{1} << 30)
     : plan(filter_plan(channel, cap))
   {
-    merge_across_workers(plan, std::move(service), bloom_keys);
+    merge_across_workers(plan, std::move(service), min_keys, max_keys);
   }
 
   sirius::op::dynamic_filter_publication_outcome publish(cudf::table_view build)
@@ -449,6 +456,30 @@ std::vector<std::int64_t> sequence(std::int64_t first, std::int64_t step, int co
     keys[i] = first + step * i;
   }
   return keys;
+}
+
+/// What two workers' merges leave of the Blooms they are handed: worker r's is sized for
+/// @p capacity[r] keys and holds @p rows keys, the even ones on worker 0 and the odd ones on
+/// worker 1. No join with one cap sizes its Blooms apart like this (scaled_bloom_keys).
+std::vector<std::shared_ptr<sirius::op::sirius_dynamic_filter>> merge_blooms_sized(
+  std::array<std::size_t, 2> capacity, int rows)
+{
+  workers c(2);
+  auto const plan =
+    filter_plan(std::make_shared<sirius::op::sirius_dynamic_filter_set>(), 64 * KiB);
+  auto const stream = utils::default_stream();
+  std::vector<std::shared_ptr<sirius::op::sirius_dynamic_filter>> filters;
+  for (worker_t r = 0; r < 2; ++r) {
+    auto const keys = numeric_column(cudf::data_type{cudf::type_id::INT64}, sequence(r, 2, rows));
+    auto bloom      = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
+      keys->view(), capacity[r], stream, env().gpu->get_default_allocator());
+    stream.sync();
+    REQUIRE(bloom->storage_bytes() == capacity[r] * 2);
+    filters.push_back(std::move(bloom));
+  }
+  on_every_worker(
+    2, [&](worker_t r) { merge_over(c.all[r].service, plan)->merge({&filters[r], 1}, stream); });
+  return filters;
 }
 
 /// Hands @p take each task input of @p source until every sender has ended. Fails when that takes
@@ -537,34 +568,30 @@ class asking_for_parts final : public sirius::op::cross_worker_sort_boundaries {
 
 }  // namespace
 
-TEST_CASE("a merged Bloom's size keeps every worker's copy within one GPU's Bloom budget",
+TEST_CASE("a merged Bloom's largest size keeps every worker's copy within one GPU's Bloom budget",
           "[exchange][collectives]")
 {
-  using sirius::planner::merged_bloom_keys;
-  constexpr std::size_t GiB  = std::size_t{1} << 30;
-  constexpr std::size_t rows = std::size_t{3} << 30;
+  using sirius::planner::merged_bloom_key_cap;
+  constexpr std::size_t GiB = std::size_t{1} << 30;
   // 2 bytes per key. One key on 16 workers: a GPU holds 17 Blooms while it merges.
-  CHECK(merged_bloom_keys(rows, 17 * GiB, 16, 1) == GiB / 2);
+  CHECK(merged_bloom_key_cap(17 * GiB, 16, 1) == GiB / 2);
   // 34 Blooms in the same budget: with 33 workers, or with 2 keys on 16.
-  CHECK(merged_bloom_keys(rows, 17 * GiB, 33, 1) == GiB / 4);
-  CHECK(merged_bloom_keys(rows, 17 * GiB, 16, 2) == GiB / 4);
-  // A budget with room to spare leaves the size the build asks for, up to 2^30 keys.
-  CHECK(merged_bloom_keys(1'000'000, 17 * GiB, 16, 1) == 1'000'000);
-  CHECK(merged_bloom_keys(rows, 64 * GiB, 8, 1) == GiB);
-  // Never under 2^16 keys, whatever the build.
-  CHECK(merged_bloom_keys(100, 17 * GiB, 16, 1) == std::size_t{1} << 16);
+  CHECK(merged_bloom_key_cap(17 * GiB, 33, 1) == GiB / 4);
+  CHECK(merged_bloom_key_cap(17 * GiB, 16, 2) == GiB / 4);
+  // A budget with room to spare allows up to 2^30 keys.
+  CHECK(merged_bloom_key_cap(64 * GiB, 8, 1) == GiB);
+  CHECK(merged_bloom_key_cap(std::numeric_limits<std::uint64_t>::max(), 16, 1) == GiB);
   // 2 workers hold 3 Blooms of a key, 128 KiB each at 2^16 keys: 384 KiB hold them, 256 KiB do
   // not, and the join then merges nothing rather than take more than the budget.
-  CHECK(merged_bloom_keys(rows, 384 << 10, 2, 1) == std::size_t{1} << 16);
-  CHECK_FALSE(merged_bloom_keys(rows, 256 << 10, 2, 1).has_value());
-  CHECK_FALSE(merged_bloom_keys(rows, 1024, 16, 1).has_value());
-  CHECK(merged_bloom_keys(rows, std::numeric_limits<std::uint64_t>::max(), 16, 1) == GiB);
+  CHECK(merged_bloom_key_cap(384 << 10, 2, 1) == std::size_t{1} << 16);
+  CHECK_FALSE(merged_bloom_key_cap(256 << 10, 2, 1).has_value());
+  CHECK_FALSE(merged_bloom_key_cap(1024, 16, 1).has_value());
 }
 
 TEST_CASE("workers merge the Blooms they accumulate from multi-partition builds",
           "[exchange][collectives][dynamic_filter]")
 {
-  // Planned for 32Ki keys at 2 bytes each.
+  // A floor of 32Ki keys at 2 bytes each.
   workers c(2);
   std::vector<std::unique_ptr<accumulating_join>> joins;
   for (worker_t r = 0; r < 2; ++r) {
@@ -614,7 +641,7 @@ TEST_CASE("workers that each accumulate several batches publish once, after thei
 TEST_CASE("a worker that accumulates and one that publishes a whole build size their Blooms alike",
           "[exchange][collectives][dynamic_filter]")
 {
-  // Planned for 64Ki keys, 128 KiB: the per-GPU cap of 64 KiB does not cut a distributed Bloom.
+  // A floor of 64Ki keys, 128 KiB: the per-GPU cap of 64 KiB does not cut a distributed Bloom.
   workers c(2);
   auto const planned = std::size_t{64} * KiB;
   accumulating_join accumulated(c.all[0].service, planned, 64 * KiB);
@@ -630,6 +657,33 @@ TEST_CASE("a worker that accumulates and one that publishes a whole build size t
     REQUIRE(bloom != nullptr);
     CHECK(bloom->storage_bytes() == 128 * KiB);
     CHECK(members(*bloom, sequence(0, 1, 4000)) == 4000);
+  }
+}
+
+TEST_CASE("a whole-build Bloom folds onto a smaller accumulated one",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // Worker 0 accumulates 2000 rows (4000 keys over 2 workers: 8 KiB). Worker 1 publishes a whole
+  // build of 6000 rows (12000 keys: 32 KiB) and folds it onto 8 KiB.
+  workers c(2);
+  accumulating_join accumulated(c.all[0].service, 1024, std::uint64_t{64} << 20);
+  whole_build_join whole(c.all[1].service, 1024, std::uint64_t{64} << 20);
+  on_every_worker(2, [&](worker_t r) {
+    if (r == 0) {
+      accumulated.build({keys_batch(0, 2, 2000)});
+    } else {
+      static_cast<void>(whole.publish(keys_table(1, 2, 6000)->view()));
+    }
+  });
+  std::vector<std::int64_t> all_keys = sequence(0, 2, 2000);
+  auto const odd                     = sequence(1, 2, 6000);
+  all_keys.insert(all_keys.end(), odd.begin(), odd.end());
+  for (auto const* bloom : {accumulated.bloom(), published_bloom(*whole.channel)}) {
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    CHECK(members(*bloom, all_keys) == all_keys.size());
+    // A fold that set more bits than the keys' would also find keys no build holds: 115 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 200);
   }
 }
 
@@ -650,9 +704,10 @@ TEST_CASE("a worker whose accumulation ends without a filter does not hold up th
   CHECK(joins[1]->bloom() == nullptr);
 }
 
-TEST_CASE("workers whose Blooms differ in size publish nothing for that key",
+TEST_CASE("workers whose Blooms differ in size by a power of two fold them onto the smallest",
           "[exchange][collectives][dynamic_filter]")
 {
+  // Floors of 4096 and 8192 keys: 8 KiB and 16 KiB.
   workers c(2);
   std::vector<std::unique_ptr<accumulating_join>> joins;
   for (worker_t r = 0; r < 2; ++r) {
@@ -660,8 +715,198 @@ TEST_CASE("workers whose Blooms differ in size publish nothing for that key",
       c.all[r].service, std::size_t{4096} << r, std::uint64_t{64} << 20));
   }
   on_every_worker(2, [&](worker_t r) { joins[r]->build({keys_batch(r, 2, 2000)}); });
-  CHECK(joins[0]->bloom() == nullptr);
-  CHECK(joins[1]->bloom() == nullptr);
+  for (worker_t r = 0; r < 2; ++r) {
+    auto const* bloom = joins[r]->bloom();
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    CHECK(members(*bloom, sequence(0, 1, 4000)) == 4000);
+    // A fold that set more bits than the keys' would also find keys no build holds: 6 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 20);
+  }
+}
+
+TEST_CASE("Blooms a whole multiple apart fold onto the smallest, whatever its number of blocks",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // 192 blocks (6 KiB) on worker 0 and 2 or 3 times that on worker 1: none is a power of two.
+  for (std::size_t factor : {2, 3}) {
+    auto const filters = merge_blooms_sized({3072, 3072 * factor}, 1000);
+    for (auto const& filter : filters) {
+      auto const* bloom =
+        dynamic_cast<sirius::op::sirius_dynamic_bloom_filter const*>(filter.get());
+      REQUIRE(bloom != nullptr);
+      CHECK(bloom->storage_bytes() == 6 * KiB);
+      CHECK(members(*bloom, sequence(0, 1, 2000)) == 2000);
+      // A fold that set more bits than the keys' would also find these.
+      CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 20);
+    }
+  }
+}
+
+TEST_CASE("workers whose Blooms are not a whole multiple apart publish nothing",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // 48 and 80 keys: 3 and 5 blocks.
+  auto const filters = merge_blooms_sized({48, 80}, 20);
+  CHECK(filters[0] == nullptr);
+  CHECK(filters[1] == nullptr);
+}
+
+TEST_CASE("a contribution that does not match its header publishes nothing",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // Worker 0 merges a Bloom of 4096 keys, 8 KiB. Worker 1 answers the gather itself, with the
+  // header of a Bloom like it and the wrong words after it.
+  auto const plan =
+    filter_plan(std::make_shared<sirius::op::sirius_dynamic_filter_set>(), 64 * KiB);
+  auto const stream = utils::default_stream();
+  auto const keys   = numeric_column(cudf::data_type{cudf::type_id::INT64}, sequence(0, 1, 2000));
+  auto const bloom  = [&] {
+    auto filter = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
+      keys->view(), 4096, stream, env().gpu->get_default_allocator());
+    stream.sync();
+    return filter;
+  };
+  auto const like = bloom();
+  std::vector<std::uint32_t> const head{static_cast<std::uint32_t>(like->domain().rep),
+                                        static_cast<std::uint32_t>(like->domain().family),
+                                        static_cast<std::uint32_t>(like->domain().scale),
+                                        static_cast<std::uint32_t>(like->storage_bytes()),
+                                        1};
+  auto const whole = like->storage_bytes() / sizeof(std::uint32_t);
+  // The header, then @p count words of a Bloom with no bit set.
+  auto const header_and = [&](std::size_t count) {
+    auto words = head;
+    words.resize(head.size() + count, 0);
+    return numeric_column(cudf::data_type{cudf::type_id::UINT32}, words);
+  };
+  // What worker 0's merge leaves of its Bloom when worker 1 contributes @p theirs.
+  auto const merged_with = [&](std::unique_ptr<cudf::column> theirs) {
+    workers c(2);
+    std::shared_ptr<sirius::op::sirius_dynamic_filter> filter = bloom();
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(theirs));
+    auto contribution = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    on_every_worker(2, [&](worker_t r) {
+      if (r == 0) {
+        merge_over(c.all[0].service, plan)->merge({&filter, 1}, stream);
+      } else {
+        // Stream 41 is merge_over()'s for the first key.
+        static_cast<void>(sirius::exchange::all_gather(*c.all[1].service,
+                                                       41,
+                                                       std::move(contribution),
+                                                       *env().gpu,
+                                                       stream,
+                                                       std::chrono::seconds{30}));
+      }
+    });
+    return filter;
+  };
+
+  // The whole contribution merges: the others differ from it only in their words.
+  CHECK(merged_with(header_and(whole)) != nullptr);
+  // Shorter than a header: its first four words.
+  CHECK(merged_with(numeric_column(cudf::data_type{cudf::type_id::UINT32},
+                                   std::vector<std::uint32_t>{head.begin(), head.begin() + 4})) ==
+        nullptr);
+  // Fewer words than the header declares, and more.
+  CHECK(merged_with(header_and(whole - 8)) == nullptr);
+  CHECK(merged_with(header_and(whole + 8)) == nullptr);
+  // The whole contribution's bytes in an INT64 column of as many rows.
+  std::vector<std::int64_t> wide(head.size() + whole, 0);
+  std::memcpy(wide.data(), head.data(), head.size() * sizeof(std::uint32_t));
+  CHECK(merged_with(numeric_column(cudf::data_type{cudf::type_id::INT64}, wide)) == nullptr);
+}
+
+TEST_CASE("each worker sizes its merged Bloom from its own build rows, not the plan",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // Worker 0 has 2000 rows (4000 keys over 2 workers: 256 blocks, 8 KiB), worker 1 has 6000 (12000
+  // keys: 1024 blocks, 32 KiB). They fold to 8 KiB and keep every key.
+  workers c(2);
+  std::vector<std::unique_ptr<accumulating_join>> joins;
+  for (worker_t r = 0; r < 2; ++r) {
+    joins.push_back(
+      std::make_unique<accumulating_join>(c.all[r].service, 1024, std::uint64_t{64} << 20));
+  }
+  on_every_worker(2,
+                  [&](worker_t r) { joins[r]->build({keys_batch(r, 2, r == 0 ? 2000 : 6000)}); });
+  std::vector<std::int64_t> all_keys = sequence(0, 2, 2000);
+  auto const odd                     = sequence(1, 2, 6000);
+  all_keys.insert(all_keys.end(), odd.begin(), odd.end());
+  for (worker_t r = 0; r < 2; ++r) {
+    auto const* bloom = joins[r]->bloom();
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    CHECK(members(*bloom, all_keys) == all_keys.size());
+    // A fold that set more bits than the keys' would also find keys no build holds: 115 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 200);
+  }
+}
+
+TEST_CASE("the smallest Bloom sets the fold size on whichever worker holds it",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // 4000, 1000 and 2000 rows over 3 workers: 12000, 3000 and 6000 keys, so 32, 8 and 16 KiB.
+  // Worker 1 holds the smallest; workers 0 and 2 fold onto it.
+  constexpr std::array<int, 3> rows{4000, 1000, 2000};
+  workers c(3);
+  std::vector<std::unique_ptr<accumulating_join>> joins;
+  for (worker_t r = 0; r < 3; ++r) {
+    joins.push_back(
+      std::make_unique<accumulating_join>(c.all[r].service, 1024, std::uint64_t{64} << 20));
+  }
+  on_every_worker(3, [&](worker_t r) { joins[r]->build({keys_batch(r, 3, rows[r])}); });
+  for (worker_t r = 0; r < 3; ++r) {
+    auto const* bloom = joins[r]->bloom();
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    for (worker_t held = 0; held < 3; ++held) {
+      CHECK(members(*bloom, sequence(held, 3, rows[held])) == static_cast<std::size_t>(rows[held]));
+    }
+    // A fold that set more bits than the keys' would also find keys no build holds: 65 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 130);
+  }
+}
+
+TEST_CASE("workers with equal rows size alike, and the cap bounds the size",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // 20000 rows each over 2 workers: 40000 keys, 2500 blocks, on the step of 4096 (128 KiB). A cap
+  // of 16384 keys gives 1024 blocks (32 KiB), and one of 12288 keys its 768 blocks (24 KiB), not
+  // a power of two. Worker 1 accumulates like worker 0, or publishes a whole build.
+  constexpr std::array<std::pair<std::size_t, std::size_t>, 3> caps{
+    {{std::size_t{1} << 30, 128 * KiB}, {16384, 32 * KiB}, {12288, 24 * KiB}}};
+  for (auto const& [max_keys, bytes] : caps) {
+    for (bool const whole_build : {false, true}) {
+      CAPTURE(max_keys, whole_build);
+      workers c(2);
+      accumulating_join worker0(c.all[0].service, 1024, std::uint64_t{64} << 20, max_keys);
+      std::optional<accumulating_join> accumulated;
+      std::optional<whole_build_join> whole;
+      if (whole_build) {
+        whole.emplace(c.all[1].service, 1024, std::uint64_t{64} << 20, max_keys);
+      } else {
+        accumulated.emplace(c.all[1].service, 1024, std::uint64_t{64} << 20, max_keys);
+      }
+      on_every_worker(2, [&](worker_t r) {
+        if (r == 0) {
+          worker0.build({keys_batch(0, 2, 20000)});
+        } else if (whole_build) {
+          static_cast<void>(whole->publish(keys_table(1, 2, 20000)->view()));
+        } else {
+          accumulated->build({keys_batch(1, 2, 20000)});
+        }
+      });
+      for (auto const* bloom :
+           {worker0.bloom(),
+            whole_build ? published_bloom(*whole->channel) : accumulated->bloom()}) {
+        REQUIRE(bloom != nullptr);
+        CHECK(bloom->storage_bytes() == bytes);
+        CHECK(members(*bloom, sequence(0, 1, 40000)) == 40000);
+      }
+    }
+  }
 }
 
 TEST_CASE(
@@ -692,6 +937,47 @@ TEST_CASE(
   CHECK(published_bloom(*joins[1]->channel) == nullptr);
 }
 
+TEST_CASE("a worker with an empty build takes the merged size instead of setting it",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // Worker 0 accumulates 6000 rows (12000 keys over 2 workers: 1024 blocks, 32 KiB). Worker 1's
+  // build is empty: its Bloom has the floor's 64 blocks, 2 KiB, onto which nothing folds.
+  workers c(2);
+  accumulating_join accumulated(c.all[0].service, 1024, std::uint64_t{64} << 20);
+  whole_build_join whole(c.all[1].service, 1024, std::uint64_t{64} << 20);
+  on_every_worker(2, [&](worker_t r) {
+    if (r == 0) {
+      accumulated.build({keys_batch(0, 1, 6000)});
+    } else {
+      static_cast<void>(whole.publish(keys_table(0, 1, 0)->view()));
+    }
+  });
+  for (auto const* bloom : {accumulated.bloom(), published_bloom(*whole.channel)}) {
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 32 * KiB);
+    CHECK(members(*bloom, sequence(0, 1, 6000)) == 6000);
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 20);
+  }
+}
+
+TEST_CASE("workers whose builds are all empty publish empty Blooms",
+          "[exchange][collectives][dynamic_filter]")
+{
+  workers c(2);
+  std::vector<std::unique_ptr<whole_build_join>> joins;
+  for (worker_t r = 0; r < 2; ++r) {
+    joins.push_back(std::make_unique<whole_build_join>(c.all[r].service));
+  }
+  on_every_worker(
+    2, [&](worker_t r) { static_cast<void>(joins[r]->publish(keys_table(0, 1, 0)->view())); });
+  for (worker_t r = 0; r < 2; ++r) {
+    auto const* bloom = published_bloom(*joins[r]->channel);
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    CHECK(members(*bloom, sequence(0, 1, 4000)) == 0);
+  }
+}
+
 TEST_CASE("finalizing an empty build CONCAT takes the worker's part in the filter merge",
           "[exchange][collectives][dynamic_filter]")
 {
@@ -703,7 +989,10 @@ TEST_CASE("finalizing an empty build CONCAT takes the worker's part in the filte
     {.side_types  = {duckdb::LogicalType::BIGINT},
              .filter_plan = filter_plan(worker1_channel, 64 * KiB)});
   sirius::planner::install_filter_merge(
-    *worker1.join, merge_over(c.all[1].service, worker1.join->dynamic_filter_plan()), 4096);
+    *worker1.join,
+    merge_over(c.all[1].service, worker1.join->dynamic_filter_plan()),
+    2,
+    sirius::op::merged_bloom_max_keys);
   auto& build_concat = *worker1.join->children[1];
   REQUIRE(build_concat.type == sirius::op::SiriusPhysicalOperatorType::CONCAT);
 
@@ -739,7 +1028,7 @@ TEST_CASE("a worker missing from one key's merge costs the others one timeout, n
       {{0, 0, int64}, {1, 1, int64}}}},
     {sirius::op::dynamic_filter_replica_space{*env().gpu, *env().host}},
     {.enable_multi_partition = true, .max_bloom_bytes_per_gpu = 64 * KiB}};
-  merge_across_workers(plan, c.all[0].service, 4096, std::chrono::seconds{1});
+  merge_across_workers(plan, c.all[0].service, 4096, std::size_t{1} << 30, std::chrono::seconds{1});
   std::vector<sirius::op::sirius_dynamic_filter_set::producer> producers;
   producers.push_back(channel->register_producer({0, 1}));
   channel->freeze_registration();

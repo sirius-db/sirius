@@ -462,23 +462,42 @@ alone would drop rows another worker's build matches. In distributed mode a publ
 carries a `cross_worker_filter_merge` (`bloom_all_gather_merge` in `src/op/distributed/`) and a
 publication policy every worker shares (`merged_bloom_policy`). Every worker then:
 
-1. builds a Bloom of one size for each key, from the plan's build estimate clamped to
-   [2^16, 2^30] keys and to the Bloom budget (4x `scan_task_batch_size`) over the copies a worker
-   holds, one more than the workers for each key. A budget under the Blooms at 2^16 keys plans
-   no merge, and the join publishes nothing;
-2. all-gathers it with a header (key rep, family, scale, size);
-3. ORs the others into its own, and publishes it.
+1. builds a Bloom for each key, sized for its own build rows times the number of workers (a
+   hash-exchanged build holds about one part in that many of the keys), within [2^16, 2^30]
+   keys and within one GPU's Bloom budget (while it merges, a worker holds its own Bloom, the copy
+   it sends and one from every other worker). The sizes are that cap halved zero or more times,
+   so a capped Bloom uses the whole cap, and of any two sizes one is a whole multiple of the
+   other. A budget under the Blooms at 2^16 keys plans no merge, and the join publishes nothing;
+2. all-gathers it with a header (key rep, family, scale, size, whether its build gave it a key);
+3. folds its own onto the smallest size any worker with keys sent, ORs the others into it, and
+   publishes it. A fold allocates one more Bloom, of the smallest size: the worker first lets go
+   of the copy it sent, which the gather hands back, so the merge holds no more than the Blooms
+   counted in step 1. The exchange frees that copy once every worker has it.
 
-A key whose filters cannot all be merged publishes nothing: a worker sent none, a header differs,
-or a worker missed the 2-minute wait. IN-lists and zone maps are not published in distributed mode.
+The plan's build estimate does not size the Bloom: TPC-H Q21 at SF10000 estimated 120 M keys for
+a build of about 1 B, and its merged Bloom kept 98% of `lineitem`. Workers with nearby row counts
+pick the same size; when a step of the sizes lies between them, each run of blocks of a larger
+Bloom is ORed into one block of the smallest, which gives the smaller Bloom over the same keys.
+
+Each worker computes the cap of step 1 itself, from its own Bloom budget, which is four times its
+`scan_task_batch_size`; the workers do not exchange their caps. Workers with the same
+`scan_task_batch_size` share the cap, so their sizes fold and no Bloom they receive is larger than
+the cap they counted. With different values a worker can receive a Bloom larger than its own cap,
+and the sizes may not fold onto one another: the key then publishes nothing.
+
+A key whose filters cannot all be merged publishes nothing: a worker sent none, a header's kind
+differs, a size does not fold onto the smallest, a contribution's words do not match its header, or
+a worker missed the 2-minute wait. IN-lists and zone maps are not published in distributed mode.
 
 A build split into several partitions accumulates its Bloom from every batch instead, and merges
-it the same way, at the same size, so a worker on either path merges with the others.
+it the same way, sized by the same rule, so a worker on either path merges with the others.
 `max_dynamic_filter_bloom_bytes_per_gpu` does not cut a distributed Bloom: the merged filter holds
 every worker's keys, and one cut far below them passes almost every probe row. Right semi and anti joins plan no
 BUILD_FILTER stage in distributed mode (`distribute_plan()` removes it), so they publish nothing.
 
-A worker with an empty build still merges, contributing an empty Bloom. A worker
+A worker with an empty build still merges, contributing an empty Bloom of the floor size. That
+Bloom does not set the size the others fold onto and is not ORed, and the worker publishes a Bloom
+of the merged size that holds the other workers' keys. A worker
 that never saw a whole build joins each key's all-gather without a filter, so the others drop
 that key at once instead of waiting out the timeout. It does so as soon as its build side ends
 (a finalize listener on the build `CONCAT` closes the join's publication), before its probe side runs, and without
@@ -486,7 +505,8 @@ waiting (`leave_all_gather`): a worker holding build rows holds its probe side u
 completes, and that probe side may be what the other worker's probe waits on.
 
 These rules are the publication policy that `merged_bloom_policy()` gives a merged join:
-`bloom_only` (no IN-lists), `fixed_bloom_keys` (every worker's Bloom has the same size, uncapped) and
+`bloom_only` (no IN-lists), `bloom_rows_scale` (each worker's Bloom is sized for its rows times the
+workers, within the bounds above and not cut by `max_dynamic_filter_bloom_bytes_per_gpu`) and
 `publish_when_empty_or_drained` (an empty build or drained targets still take part). With one
 worker, all three keep their defaults and the publisher behaves as on one GPU.
 
@@ -632,7 +652,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][path]` | The path rule (NVLink domain, fabric rings, staging, `require`); a frame ring in fabric memory |
 | `[nixl_bandwidth]` (hidden) | All-to-all bandwidth, one worker per process: `TEST='[nixl_bandwidth]' scripts/distributed_test_nixl.sh 4` |
 | `[nixl_pairs]` (hidden) | GPU pairs on two nodes, 1 GB to 64 KB batches, both directions, every value checked: `scripts/distributed_test_nixl_pairs.sh <node1>,<node2>` |
-| `[dynamic_filter][probe]` | Merging two Blooms of one capacity |
+| `[dynamic_filter][probe]` | Merging two Blooms of one capacity; folding a Bloom onto a smaller size |
 
 ## Files
 

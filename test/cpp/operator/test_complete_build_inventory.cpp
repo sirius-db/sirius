@@ -15,6 +15,7 @@
  */
 
 #include "dynamic_filter_accumulation_test_utils.hpp"
+#include "op/dynamic_filter/bloom_sizing.hpp"
 #include "op/dynamic_filter/complete_build_inventory.hpp"
 
 #include <cudf/column/column_view.hpp>
@@ -31,6 +32,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -293,5 +295,80 @@ TEST_CASE("accumulated Bloom transfer chunks are aligned and cover non-aligned a
     auto const shape = geometry::try_create(std::size_t{64} << 20, 1, std::size_t{1} << 40);
     REQUIRE(shape);
     REQUIRE(shape->chunk_bytes == geometry::k_max_transfer_chunk_bytes);
+  }
+}
+
+TEST_CASE("a scaled Bloom is sized from the build's rows times the scale, on the cap's halves",
+          "[dynamic_filter][multi_partition]")
+{
+  using sirius::op::scaled_bloom_keys;
+  constexpr std::size_t min = std::size_t{1} << 16;
+  constexpr std::size_t max = std::size_t{1} << 30;
+  // Small builds take the floor.
+  CHECK(scaled_bloom_keys(0, 4, min, max) == min);
+  CHECK(scaled_bloom_keys(100, 4, min, max) == min);
+  // 300 M rows on each of 4 workers: 1.2 B keys, more than the cap.
+  CHECK(scaled_bloom_keys(300'000'000, 4, min, max) == max);
+  // 50 M rows on each of 4 workers: 200 M keys, on the step that holds them, 2^28.
+  CHECK(scaled_bloom_keys(50'000'000, 4, min, max) == std::size_t{1} << 28);
+  // Exactly a step stays.
+  CHECK(scaled_bloom_keys(std::size_t{1} << 20, 1, min, max) == std::size_t{1} << 20);
+  CHECK(scaled_bloom_keys((std::size_t{1} << 20) + 1, 1, min, max) == std::size_t{1} << 21);
+  // A scale of 0 counts as 1; the product saturates instead of wrapping.
+  CHECK(scaled_bloom_keys(5000, 0, 1024, max) == 8192);
+  CHECK(scaled_bloom_keys(std::numeric_limits<std::size_t>::max(), 8, min, max) == max);
+  // Workers with nearby row counts agree unless a step lies between them.
+  CHECK(scaled_bloom_keys(26'000'000, 4, min, max) == scaled_bloom_keys(26'010'000, 4, min, max));
+}
+
+TEST_CASE("a capped Bloom uses the whole cap, and the sizes of one cap fold onto one another",
+          "[dynamic_filter][multi_partition]")
+{
+  using sirius::op::scaled_bloom_keys;
+  constexpr std::size_t min   = std::size_t{1} << 16;
+  constexpr std::size_t large = std::size_t{1} << 40;
+  // A cap of 3 * 2^k blocks is a size itself: 4.5 GiB of Blooms on 2 workers, 805 M keys.
+  CHECK(scaled_bloom_keys(large, 2, min, std::size_t{3} << 28) == std::size_t{3} << 28);
+  // 187500 blocks: 5 halvings reach the floor, so the cap drops its low 5 bits, 12 blocks.
+  CHECK(scaled_bloom_keys(large, 4, min, 3'000'000) == 2'999'808);
+  CHECK(scaled_bloom_keys(0, 4, min, 3'000'000) == 2'999'808 / 32);
+  // Two workers with one cap and different rows: 20 M and 600 M keys.
+  auto const few  = scaled_bloom_keys(10'000'000, 2, min, std::size_t{3} << 28);
+  auto const many = scaled_bloom_keys(300'000'000, 2, min, std::size_t{3} << 28);
+  CHECK(few == std::size_t{3} << 23);
+  CHECK(many == std::size_t{3} << 28);
+
+  // Powers of two, 3 * 2^k, odd block counts, a cap at the floor, and one under twice the floor.
+  for (std::size_t max : {std::size_t{1} << 30,
+                          std::size_t{3} << 28,
+                          std::size_t{483'183'820},
+                          std::size_t{16} * 187'501,
+                          std::size_t{16} * 9'999'991,
+                          min,
+                          min + 16 * 4095}) {
+    CAPTURE(max);
+    auto const top = scaled_bloom_keys(large, 4, min, max);
+    CHECK(top <= max);
+    // The cap loses less than one part in the floor's block count.
+    CHECK((max / 16 - top / 16) * (min / 16) < max / 16);
+    std::set<std::size_t> sizes;
+    for (std::size_t rows = 1; rows < 2 * max; rows += rows / 7 + 1) {
+      for (std::size_t world : {1ul, 3ul, 8ul}) {
+        auto const keys = scaled_bloom_keys(rows, world, min, max);
+        sizes.insert(keys);
+        // It holds the build's keys, or it is the largest size.
+        CHECK(keys >= std::min(std::max(rows * world, min), top));
+        // The next size down would not hold them.
+        CHECK(keys / 2 < std::max(rows * world, min));
+      }
+    }
+    CHECK(*sizes.begin() >= min);
+    CHECK(*sizes.begin() < 2 * min);
+    CHECK(*sizes.rbegin() == top);
+    for (auto const smaller : sizes) {
+      for (auto const larger : sizes) {
+        if (larger >= smaller) { CHECK(larger % smaller == 0); }
+      }
+    }
   }
 }
