@@ -542,6 +542,9 @@ try {
   sm_cfg.httpfs_external_file_cache = sm.httpfs_external_file_cache.get();
   sm_cfg.cufile_bulk_read           = sm.cufile_bulk_read.get();
   if (auto const* scans = sm.max_readahead_scans.get_if()) { sm_cfg.max_readahead_scans = *scans; }
+  if (auto const* bytes = sm.max_readahead_bytes.get_if()) {
+    sm_cfg.max_readahead_bytes = bytes->count();
+  }
   if (auto const* strategy = sm.readahead_strategy.get_if()) {
     sm_cfg.readahead_strategy = *strategy;
   }

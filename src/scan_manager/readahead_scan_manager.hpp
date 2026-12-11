@@ -23,11 +23,13 @@
 #include "scan_manager/gatekeeper.hpp"
 #include "scan_manager/shared_scan_budget.hpp"
 
+#include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/cache/types.hpp>
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <compare>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +43,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sirius::op::scan {
@@ -128,6 +131,15 @@ struct readahead_counters {
   /// Could not even take a slot: every one was already in flight.
   std::atomic<std::uint64_t> gate_timeouts{0};
 
+  // ---- memory bound ----------------------------------------------------------
+  /// Splits the worker held back because staging them would have exceeded the
+  /// readahead's memory bound.  Counted once per split, not once per poll.
+  std::atomic<std::uint64_t> staging_waits{0};
+  /// The most pinned cache memory this query's read-ahead splits held at once.
+  std::atomic<std::uint64_t> staged_bytes_peak{0};
+  /// The most HOST memory this query's readahead had claimed for staging at once.
+  std::atomic<std::uint64_t> reserved_bytes_peak{0};
+
   // ---- competition from the executor ---------------------------------------
   /// Reads the readahead never covered, which therefore spent a ticket of its
   /// budget on their own IO.
@@ -159,6 +171,26 @@ struct readahead_counters {
 /// @c io_req_hint::preferred_numa (at @c io_priority::low), so the backend
 /// prefers a reactor local to the split's GPU whichever CPU this worker runs on.
 /// See test_readahead_tickets.cpp "readahead prefetch reads carry a NUMA hint".
+///
+/// Memory bound: a ticket only limits IO in flight -- it comes back when the
+/// prefetch settles, while the split's staging chunks stay pinned until its scan
+/// is done with them.  So the worker also charges each split's staging bytes
+/// (@c scan_info::prefetch_staging_bytes) before attaching its buffers and
+/// refunds them when the split is disposed, and holds a split back while the
+/// charge would not fit.  The bound is @c max_readahead_bytes when configured,
+/// otherwise a split count derived from the scan budget
+/// (@c scan_manager_config::resolve_readahead_memory).  With
+/// @c cache.eviction: @c idle the readahead is the only thing that attaches
+/// staging buffers (see @c scan_manager_config::defers_prefetch_staging), so
+/// this is then the bound on the cache memory a query's scans hold.
+///
+/// Reservation: when the bound says so (@c readahead_memory_bound::reserve),
+/// the manager also claims that memory from the HOST space through the cache's
+/// staging leases, one per cache and device it stages for, so that spills
+/// filling the space cannot take it.  A byte bound is claimed whole at the first
+/// split; a split-count bound is claimed split by split as charges grow, and
+/// kept.  Once the worker has no operator left to read ahead for, each disposal
+/// shrinks the claims to what is still charged, and @ref stop gives back the rest.
 class readahead_scan_manager : public std::enable_shared_from_this<readahead_scan_manager>,
                                public event::query_event_subscriber {
  public:
@@ -170,11 +202,16 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
   /// between the readahead and the executor.  Zero means the backend opts out,
   /// and @ref start is then a no-op: there is no point running a worker that may
   /// never issue anything.
+  ///
+  /// @p memory_bound bounds the pinned cache memory the splits this readahead
+  /// staged may hold at once (see @c scan_manager_config::resolve_readahead_memory);
+  /// the default is no bound.
   readahead_scan_manager(event::query_event_publisher& publisher,
                          std::size_t budget,
                          std::shared_ptr<shared_scan_budget> shared_budget = nullptr,
                          std::optional<std::size_t> budget_override        = std::nullopt,
-                         std::shared_ptr<op::scan::physical_check_counters> physical_counters = {})
+                         std::shared_ptr<op::scan::physical_check_counters> physical_counters = {},
+                         readahead_memory_bound memory_bound                                  = {})
     : event::query_event_subscriber(publisher,
                                     {event::event_type::task_deployed,
                                      event::event_type::task_queue_empty,
@@ -184,7 +221,8 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
       _gatekeeper(static_cast<int>(budget)),
       _physical_counters(std::move(physical_counters)),
       _shared_budget(std::move(shared_budget)),
-      _budget_override(budget_override)
+      _budget_override(budget_override),
+      _memory_bound(memory_bound)
   {
   }
   /// Stops and joins both workers -- the prefetch worker and the event subscriber.
@@ -332,6 +370,41 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
 
   void arm_prefetching();
 
+  /// What charging a split against the memory bound found.
+  enum class staging_charge : std::uint8_t {
+    charged,      ///< within the bound (or the split names no cache chunks)
+    over_budget,  ///< no room yet; nothing was charged
+    disposed,     ///< the consumer is already done with the split
+  };
+  /// Charge @p task's staging bytes against the memory bound, before its
+  /// buffers are attached.  A split the readahead already charged stays charged.
+  /// May throw @c std::bad_alloc; nothing is charged then.
+  [[nodiscard]] staging_charge charge_staging(std::shared_ptr<op::scan::scan_info> const& task);
+  /// Give a split's charge back: it was disposed, or its attempt ended without
+  /// attaching a buffer.  A no-op for a split that holds none.
+  void refund_staging(split_key const& split);
+  /// @ref refund_staging for a caller that already holds @ref _tickets_mutex.
+  void refund_staging_locked(split_key const& split);
+
+  /// One arena's worth of claimed HOST memory: the lease on the cache arena that
+  /// requests for @c device stage into, and the staging bytes charged against it.
+  struct claim_key {
+    cucascade::io::cache::fs_cache const* cache;  ///< identity only, never dereferenced
+    int device;                                   ///< -1 when the split named none
+    auto operator<=>(claim_key const&) const = default;
+  };
+  struct staging_claim {
+    cucascade::io::cache::staging_lease lease;
+    std::size_t charged{0};
+    /// Not yet seen by @ref grow_claims, which is where a byte bound is claimed whole.
+    bool fresh{true};
+  };
+  /// Grow the leases to cover what is charged (and a byte bound up front).  Calls
+  /// into the HOST resource, so it runs on the worker without @ref _tickets_mutex.
+  void grow_claims();
+  /// Shrink every lease to what is still charged against it.
+  void shrink_claims_locked() noexcept;
+
   /// This query's readahead outcomes; see @ref readahead_counters.
   readahead_counters _counters;
   std::shared_ptr<op::scan::physical_check_counters> _physical_counters;
@@ -416,6 +489,23 @@ class readahead_scan_manager : public std::enable_shared_from_this<readahead_sca
   // Ownership identity avoids confusing a late completion with a new split
   // allocated at the same address. Neither the map nor callbacks retain splits.
   std::map<split_key, std::shared_ptr<scan_ticket>, std::owner_less<>> _tickets;
+  /// What the staged splits below may add up to.
+  readahead_memory_bound _memory_bound;
+  /// Staging bytes charged to each split that still holds them, and their sum.
+  /// Guarded by @ref _tickets_mutex.
+  struct staged_split {
+    std::size_t bytes{0};
+    /// What the split charged to each claim, to take back on refund.
+    std::vector<std::pair<claim_key, std::size_t>> claims;
+  };
+  std::map<split_key, staged_split, std::owner_less<>> _staged;
+  std::size_t _staged_bytes{0};
+  /// Claims by cache and device.  Taken after @ref _tickets_mutex when both are
+  /// held; @ref grow_claims takes it alone.
+  std::mutex _claims_mutex;
+  std::map<claim_key, staging_claim> _claims;
+  /// The worker is done reading ahead: claims now only shrink.  Under @ref _claims_mutex.
+  bool _claims_draining{false};
   shared_scan_budget::token acquire_shared_ticket(const op::scan::scan_info& task, bool demand);
   std::atomic<bool> _prefetching_started{false};
   std::atomic<size_t> _cursor{0};

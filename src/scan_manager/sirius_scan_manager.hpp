@@ -952,7 +952,7 @@ class sirius_scan_manager {
   ///
   /// Residency is still best-effort: under HOST memory pressure, a HOST downgrade
   /// executor's forced reclaim (@c reclaim_mode::forced) also takes subscribed chunks
-  /// above the prefetch reservation, whatever the eviction settings. The pin stays
+  /// above the prefetching floor, whatever the eviction settings. The pin stays
   /// registered and later scans re-read the missing ranges from storage. The gpu and
   /// host tiers hold their own memory and are not subject to it.
   ///

@@ -129,7 +129,7 @@ class downgrade_executor {
   void resume();
 
   /// Non-owning default-local ioctx cache, used only by HOST executors to reclaim bytes above
-  /// the prefetch reservation from their own NUMA space. Wire before start() or while paused;
+  /// the prefetching floor from their own NUMA space. Wire before start() or while paused;
   /// the owner must pause before replacing/destroying a bound cache.
   void set_fs_cache(cucascade::io::cache::fs_cache* cache);
 

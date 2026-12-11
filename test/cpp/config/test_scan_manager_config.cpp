@@ -586,6 +586,71 @@ TEST_CASE("max_readahead_scans overrides the cache-derived readahead budget",
   CHECK(cfg.resolve_readahead(backend_budget, backend_strategy).budget == 3);
 }
 
+TEST_CASE("sirius_config reads max_readahead_bytes", "[scan_manager][config][readahead]")
+{
+  auto const unset = load_scan_manager("sirius_readahead_bytes_unset.yaml",
+                                       scan_manager_yaml("      rest_n_reactors: 1\n"));
+  CHECK_FALSE(unset.max_readahead_bytes.has_value());
+
+  auto const bound = load_scan_manager("sirius_readahead_bytes.yaml",
+                                       scan_manager_yaml("      max_readahead_bytes: 6GiB\n"));
+  REQUIRE(bound.max_readahead_bytes.has_value());
+  CHECK(*bound.max_readahead_bytes == (std::size_t{6} << 30));
+  // The byte bound does not turn the readahead on or off, or change its scan budget.
+  CHECK_FALSE(bound.max_readahead_scans.has_value());
+}
+
+TEST_CASE("max_readahead_bytes overrides the scan-derived readahead memory bound",
+          "[scan_manager][config][readahead]")
+{
+  scan_manager_config cfg{};
+  // Unset: counted in splits -- the scan budget's worth in flight plus the ones
+  // the executor can be reading at once.
+  cfg.pipeline_width = 4;
+  auto const derived = cfg.resolve_readahead_memory(6);
+  CHECK_FALSE(derived.bytes.has_value());
+  CHECK(derived.scans == 10);
+
+  // A pipeline width nobody stamped falls back to the scan budget.
+  cfg.pipeline_width = 0;
+  CHECK(cfg.resolve_readahead_memory(6).scans == 12);
+
+  // Explicit bytes are the whole answer.
+  cfg.pipeline_width        = 4;
+  cfg.max_readahead_bytes   = std::size_t{2} << 30;
+  auto const explicit_bound = cfg.resolve_readahead_memory(6);
+  REQUIRE(explicit_bound.bytes.has_value());
+  CHECK(*explicit_bound.bytes == (std::size_t{2} << 30));
+  CHECK(explicit_bound.scans == 0);
+
+  // The bound is also claimed from the HOST space only where the readahead is
+  // what stages the cache's chunks: under idle eviction, with or without bytes.
+  CHECK_FALSE(explicit_bound.reserve);
+  CHECK_FALSE(derived.reserve);
+  cfg.cache.eviction = eviction_policy::idle;
+  cfg.cache.apply_mode();
+  CHECK(cfg.resolve_readahead_memory(6).reserve);
+  cfg.max_readahead_bytes.reset();
+  CHECK(cfg.resolve_readahead_memory(6).reserve);
+}
+
+TEST_CASE("cache staging is left to the readahead only under idle eviction",
+          "[scan_manager][config][readahead]")
+{
+  using cucascade::io::cache::eviction_policy;
+
+  scan_manager_config cfg{};
+  cfg.cache.mode     = cache_mode::cucs;
+  cfg.cache.eviction = eviction_policy::lru;
+  cfg.cache.apply_mode();
+  // lru keeps chunks for later scans, so every published split stages its own.
+  CHECK_FALSE(cfg.defers_prefetch_staging());
+
+  cfg.cache.eviction = eviction_policy::idle;
+  cfg.cache.apply_mode();
+  CHECK(cfg.defers_prefetch_staging());
+}
+
 TEST_CASE("readahead_strategy defers to the backend until it is set",
           "[scan_manager][config][readahead]")
 {

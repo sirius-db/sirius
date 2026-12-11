@@ -72,6 +72,7 @@ TEST_CASE("absent scan manager blocks take today's defaults", "[config][config_s
   REQUIRE(sm.rest.min_mtu.is_unset());
   // Meaningful when unset.
   REQUIRE(sm.max_readahead_scans.is_unset());
+  REQUIRE(sm.max_readahead_bytes.is_unset());
   REQUIRE(sm.readahead_strategy.is_unset());
   REQUIRE(sm.preparation.max_inflight_metadata_jobs.is_unset());
 

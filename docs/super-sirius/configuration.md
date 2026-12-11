@@ -78,7 +78,7 @@ Production settings (a setting with two spellings, such as `usage_limit_fraction
 | `sirius.memory.host` | `capacity_bytes`, `capacity_fraction`, `reservation_limit_fraction`, `downgrade_trigger_fraction`, `downgrade_stop_fraction`, `block_size`, `pool_size`, `initial_number_pools` |
 | `sirius.memory.disk` | `disk_id`, `capacity_bytes`, `downgrade_root_dirs` |
 | `sirius.executor.task_creator`, `.pipeline`, `.downgrade` | `num_threads` |
-| `sirius.executor.scan_manager` | `num_threads`, `backend`, `rest_n_reactors`, `max_readahead_scans` |
+| `sirius.executor.scan_manager` | `num_threads`, `backend`, `rest_n_reactors`, `max_readahead_scans`, `max_readahead_bytes` |
 | `sirius.executor.scan_manager.rest` | `pin_to_irq_cpus`, `max_connections`, `min_mtu`, `conn_max_age_s`, `topology_nic_binding` |
 | `sirius.executor.scan_manager.cache` | `mode`, `eviction`, `min_prefetching_budget_fraction`, `eviction_threshold_fraction` |
 | `sirius.executor.scan_manager.memory_prefetcher` | `enable` |
@@ -490,16 +490,17 @@ is still short after those workers finish, a forced pass reclaims additional unp
 non-loading chunks up to the remaining deficit, even if a future scan subscribes to them. That
 includes the chunks of a `pin_table(..., tier => 'parquet')` pin, whatever the eviction settings:
 the pin stays registered and later scans re-read those ranges from storage.
-Only bytes above the cache's prefetch reservation (`scan_manager.cache.min_prefetching_budget_fraction`
-of each HOST space) relieve HOST pressure: the executor reclaims and credits only those bytes,
-from its own NUMA space, so the cache keeps at least its reservation. The credit is a
-best-effort estimate: a concurrent cache evictor can return the overflow first, and the pass is
-then still credited up to its snapshot (see [Scan](scan.md#host-downgrade-reclaim)). Reclaim
-performs no disk writes
+The executor takes only what the cache holds above its prefetching floor
+(`scan_manager.cache.min_prefetching_budget_fraction` of each HOST space), from its own NUMA
+space, so HOST pressure leaves the cache its floor. The floor sets nothing aside: a chunk is
+charged to its HOST space only while the cache holds it, and every reclaimed chunk is credited
+back. The bound is a snapshot: a concurrent cache evictor can return the overflow first, and the
+pass then dips into the floor by up to that amount (see [Scan](scan.md#host-downgrade-reclaim)).
+Reclaim performs no disk writes
 and needs no DISK tier. Without DISK, a HOST executor has nothing to convert repository batches
 or queued tasks into, so it runs only the two cache passes. If its cache holds nothing above the
-reservation, it backs off like any other non-viable executor. If the cache holds overflow but a
-monitor request frees nothing (every chunk above the reservation is pinned by a reader or still
+floor, it backs off like any other non-viable executor. If the cache holds overflow but a
+monitor request frees nothing (every chunk above the floor is pinned by a reader or still
 loading), the monitor waits before its next request: the wait starts at `monitor_period` and
 doubles up to `max(monitor_period, 1 s)`. It resets as soon as a request frees memory or the
 pressure clears. GPU executors, independent DISK spill contexts and routed remote ioctx caches
@@ -522,6 +523,7 @@ The `sirius.executor.scan_manager` block configures the scan-metadata thread poo
 | `httpfs_external_file_cache` | bool | false | Whether DuckDB's external file cache (EFC) may keep what DuckDB reads through Sirius's S3 file system: bind-time footer reads, the footer-statistics pass with `sirius_analyze_parquet` and `pin_table`, and the CPU Parquet delete reader. With `false`, DuckDB requests the needed ranges and retains no EFC byte blocks; the probe stash and metadata caches remain separate. With `true`, DuckDB may fetch an object no larger than its remote cache block (`external_file_cache_remote_max_block_size`, 2 MiB by default) whole, which after a footer probe requires another data GET when the whole-file range is not already in the stash, and it can serve a later read of the unchanged object from the cache; without it, a planning that reads an Iceberg Parquet position-delete file through the CPU reader can fetch the same bytes again. ETag and size checks are unaffected, and so is DuckDB's `enable_external_file_cache` for other file systems. Taken when a file is opened: set it in the configuration the database starts with. GPU Parquet column-data reads use cuCascade directly and are not affected. |
 | `cufile_bulk_read` | enum: `on`, `off` | `on` | Parquet read route of cuFile scans. `on` (`auto` is accepted as a spelling of it): one vectored device request per file per split (the bulk route REST scans take), which lets the cuFile lanes coalesce neighbouring column chunks; `off`: cuDF's general reader, one request per contiguous run of chunks. See [Coalescing and Sirius's scan](#scan_managercufile--local-cufile-reads-iocufileconfighpp). No effect on other backends. |
 | `max_readahead_scans` | int | — (unset) | Scans the readahead may keep in flight, and the switch that runs it at all. See below. |
+| `max_readahead_bytes` | bytes | — (unset) | Pinned cache memory one query's readahead may hold. Unset derives a bound from the scan budget. See below. |
 | `readahead_strategy` | enum: `eager`, `opportunistic` | — (unset) | When the readahead issues. Unset takes the serving backend's own preference: `eager` for object-store (REST) reads, `opportunistic` for local (uring) ones. Values are lowercase. |
 
 Caching itself is configured in the [`cache`](#scan_managercache--read-path-caching-iocacheconfighpp)
@@ -539,7 +541,40 @@ The readahead policies below apply only to eligible backends; routed REST reads 
 | `0` | The readahead does not run, whatever the cache mode. |
 | `n > 0` | An eligible advertised backend runs readahead with a budget of `n`, whatever the cache mode. |
 
-`readahead_strategy` works the same way, deferring to the backend rather than to the cache:
+`max_readahead_scans` bounds the IO in flight, not the memory held: a prefetch gives its slot back
+when its IO settles, while the split's cache chunks stay pinned until its scan is done with them.
+`max_readahead_bytes` bounds that memory, per query. The readahead charges each split's chunks
+before attaching their buffers, gives the charge back when the split is disposed, and holds the
+next split back while it would not fit (`staging[waits=...]` in the `[readahead]` log line counts
+those; `peak_bytes` is the most held at once).
+
+| Value | Effect |
+|-------|--------|
+| unset (default) | Bounded in splits rather than bytes: the scan budget (the splits the readahead may have in flight) plus `pipeline.num_threads` (the splits the executor can be reading at once), each split at its own size. |
+| `n` bytes | The splits the readahead staged hold at most `n` bytes of cache chunks. |
+
+One split is always admitted, so a bound smaller than a single split slows the readahead to one
+split at a time rather than turning it off. A chunk two splits share is charged to both. The bound
+does not start or stop the readahead and does not change its scan budget. Under `cache.eviction:
+idle` it is the bound on the cache memory a query's scans hold, because only the readahead
+attaches chunk buffers there (see [`cache`](#scan_managercache--read-path-caching-iocacheconfighpp));
+under `lru` every published split attaches its own, and the bound covers only how far the
+readahead runs ahead.
+
+Under `cache.eviction: idle` the readahead also claims that memory from the HOST space, so that
+spills filling the space cannot take it and starve the prefetch. The claim is a reservation on the
+cache's arena for the split's GPU (its NUMA node's HOST space), counted as used HOST memory while it
+is held. With `max_readahead_bytes` set, the whole amount is claimed when the query's readahead
+stages its first split, or as much of it as the space can give. Unset, each split's bytes are
+claimed as it is staged and the high-water mark is kept. Once the readahead has no scan left to
+read ahead for, each disposed split shrinks the claim to what is still in use, and the rest is
+returned when the query's readahead stops (`staging[reserved_peak_bytes=...]` in the `[readahead]`
+log line is the most claimed at once). Spills therefore see less HOST memory while a query is
+scanning and all of it afterwards. Chunks of an arena share one reservation, so the claim keeps
+room for a query's prefetch only to the extent that every query staging there claims what it
+stages, which is the case under `idle`; under `lru` nothing is claimed.
+
+`readahead_strategy` works the same way as `max_readahead_scans`, deferring to the backend rather than to the cache:
 
 | Value | Effect |
 |-------|--------|
@@ -930,7 +965,7 @@ sirius:
 | `mode` | enum: `none`, `os`, `cucs` | `cucs` | Which cache the read path goes through. `sirius` is a deprecated alias of `cucs`, still accepted. Values are lowercase. |
 | `eviction` | enum: `idle`, `lru` | `lru` | What retires an idle chunk from the prefetching cache. Only meaningful under `mode: cucs`. Values are lowercase. |
 | `eviction_threshold_fraction` | double [0,1] | 0.8 | Start evicting when pinned host-memory allocations (by any user) reach this fraction of capacity. |
-| `min_prefetching_budget_fraction` | double [0,1] | 0.05 | Floor of the pool reserved for prefetching. |
+| `min_prefetching_budget_fraction` | double [0,1] | 0.05 | Soft floor of the prefetching cache, as a fraction of each HOST space: memory pressure (the evictor's threshold, a HOST downgrade's reclaim) does not take the cache below it. Nothing is reserved up front. |
 
 For the native local backend, `mode: none` bypasses every cache (`O_DIRECT`, no
 prefetching cache), `mode: os` reads through the kernel page cache, and `mode: cucs`
@@ -949,6 +984,15 @@ for local uring (an explicit `uring.n_max_concurrent_scans: 0` keeps it off).
 pinned host allocations pass `eviction_threshold_fraction`; `eviction: idle` drops each chunk as soon as
 it goes idle, making the cache a prefetch staging area sized for the reads in flight rather
 than for reuse.
+
+Under `eviction: idle` a split's chunk buffers are attached by the readahead when it takes the
+split, not when the split is published, and the cache's evictor is woken when the split is
+disposed. A buffer attached at publication would hold pinned memory from publication to disposal
+only to spare a demand read its own staging, since the chunk is dropped as soon as the scan is
+done. So only splits the readahead takes hold cache memory, within `max_readahead_bytes`; a split
+the executor reaches first, or any split when the readahead is off, is read through the reactor's
+own staging. Under `eviction: lru` every published split attaches its buffers, so that demand
+reads also fill the cache for later scans.
 
 Those two knobs derive the settings below, which are therefore **not** individually settable from YAML:
 

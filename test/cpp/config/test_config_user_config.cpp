@@ -288,6 +288,7 @@ TEST_CASE("the production settings", "[config][config_user]")
                     "sirius.executor.scan_manager.cache.eviction_threshold_fraction",
                     "sirius.executor.scan_manager.cache.min_prefetching_budget_fraction",
                     "sirius.executor.scan_manager.cache.mode",
+                    "sirius.executor.scan_manager.max_readahead_bytes",
                     "sirius.executor.scan_manager.max_readahead_scans",
                     "sirius.executor.scan_manager.memory_prefetcher.enable",
                     "sirius.executor.scan_manager.num_threads",

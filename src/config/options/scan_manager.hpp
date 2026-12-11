@@ -864,10 +864,11 @@ struct scan_manager_options : block_base<scan_manager_options> {
       .build();
   /// Unset: derived from the egress NIC and the CPU count when the configuration is resolved;
   /// 0 lets cuCascade size each pool from the NIC.
-  config_option<std::size_t> rest_n_reactors = option<std::size_t>("rest_n_reactors")
-                                                 .mark_production()
-                                                 .describe("REST reactors per GPU for object-store reads")
-                                                 .build();
+  config_option<std::size_t> rest_n_reactors =
+    option<std::size_t>("rest_n_reactors")
+      .mark_production()
+      .describe("REST reactors per GPU for object-store reads")
+      .build();
   config_option<bool> reserve_rest_reactor_cpus =
     option<bool>("reserve_rest_reactor_cpus")
       .fallback(detail::scan_manager_defaults().reserve_rest_reactor_cpus)
@@ -892,6 +893,12 @@ struct scan_manager_options : block_base<scan_manager_options> {
     option<std::size_t>("max_readahead_scans")
       .mark_production()
       .describe("scans the readahead may keep in flight")
+      .build();
+  /// Unset: bounded by scan count instead, see max_readahead_scans.
+  config_option<ubytes> max_readahead_bytes =
+    option<ubytes>("max_readahead_bytes")
+      .mark_production()
+      .describe("pinned cache memory the readahead may hold per query")
       .build();
   /// Unset: the backend's preference.
   config_option<scan_manager::prefetch_strategy> readahead_strategy =
@@ -922,6 +929,7 @@ struct scan_manager_options : block_base<scan_manager_options> {
       httpfs_external_file_cache,
       cufile_bulk_read,
       max_readahead_scans,
+      max_readahead_bytes,
       readahead_strategy,
       sub("uring", uring),
       sub("rest", rest),

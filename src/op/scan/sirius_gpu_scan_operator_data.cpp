@@ -24,7 +24,10 @@
 #include <cuda/memory_resource>
 
 #include <compression/decompression_pushdown_policy.hpp>
+#include <cucascade/cudf/datasource.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
+#include <cucascade/io/cache/fs_cache.hpp>
+#include <cucascade/io/io_context.hpp>
 #include <data/sirius_converter_registry.hpp>
 #include <late_mat/column_origin.hpp>
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
@@ -65,6 +68,27 @@ sirius::decompression_pushdown_scan::compaction_forecast pushdown_compaction_for
   }
   return rep->pushdown_scan()->forecast_compaction(rep->table(),
                                                    indices.has_value() ? *indices : identity);
+}
+
+// Ask every cache @p split staged chunks in to run an eviction pass.  The
+// cache's evictor only runs when something is queued for it, and disposing a
+// request queues nothing: under `eviction: idle` the chunks of the last splits
+// of a scan would otherwise stay pinned until some later request arrived.  The
+// byte count only has to be non-zero -- an idle cache reclaims every chunk no
+// live request names on each pass.
+void wake_cache_evictors(scan_info const& split)
+{
+  cucascade::io::cache::fs_cache* woken = nullptr;
+  for (auto const& ds : split.datasources()) {
+    auto const chunks = ds->cache_chunk_count();
+    if (chunks == 0) { continue; }
+    auto const io_ctx = ds->io_ctx();
+    auto* cache       = io_ctx ? io_ctx->cache() : nullptr;
+    // One wake per cache is enough; a split's datasources almost always share one.
+    if (cache == nullptr || cache == woken) { continue; }
+    cache->evict(chunks * cache->chunk_size());
+    woken = cache;
+  }
 }
 
 }  // namespace
@@ -197,13 +221,19 @@ void scan_operator_input::prepare_prefetch()
       hint.datasource->fadvise(hint.ranges, preferred_device);
     }
   }
+  // Ordered before any read by the publication below, like the hints themselves.
+  stored->set_prefetch_device(preferred_device);
 
   // fadvise only creates chunk entries; preparation attaches the buffers that
   // demand reads can claim and fill even when there is no readahead worker.
   // A readahead worker can prepare again later: already-prepared requests return
   // immediately, and allocation failures remain queued for its eviction retry.
   // Never wait for synchronous eviction while initializing a scan input.
-  static_cast<void>(stored->prepare_for_prefetching(false));
+  //
+  // Skipped when staging is deferred: the readahead attaches the buffers of the
+  // splits it takes, within its memory bound, and every other split is read
+  // through the reactor's own staging without ever holding cache memory.
+  if (!_prefetch_staging_deferred) { static_cast<void>(stored->prepare_for_prefetching(false)); }
 
   _prefetch_phase = prefetch_phase::prepared;
 }
@@ -265,6 +295,16 @@ void scan_operator_input::update(cucascade::io::cache::scan_stage site) const
     // byte-range list with them.
     for (auto const& ds : get_datasources()) {
       ds->update(site);
+    }
+    // After the handles above read as disposed, so the pass this starts can
+    // take their chunks.  Best effort: a wake that cannot be queued must not
+    // keep the disposal from reaching the readahead below, and the chunks are
+    // still reclaimed on the evictor's next pass.
+    if (site == cucascade::io::cache::scan_stage::disposed && _prefetch_staging_deferred) {
+      try {
+        wake_cache_evictors(*task);
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
     }
   }
   if (_readahead) { _readahead->update_scan_state(_operator_id, task, site); }

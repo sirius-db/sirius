@@ -32,7 +32,8 @@ load_balancing_scan_batch_coalescer::metadata_processing_state*
 load_balancing_scan_batch_coalescer::register_pipeline(
   op::scan::sirius_gpu_scan_operator* scan_op,
   std::shared_ptr<balancing_strategy> balancer,
-  std::shared_ptr<readahead_scan_manager> readahead)
+  std::shared_ptr<readahead_scan_manager> readahead,
+  bool defer_prefetch_staging)
 {
   if (!scan_op) return nullptr;
 
@@ -47,6 +48,8 @@ load_balancing_scan_batch_coalescer::register_pipeline(
                                                            std::move(connector),
                                                            std::move(balancer),
                                                            std::move(readahead));
+
+  state->defer_prefetch_staging = defer_prefetch_staging;
   _pipeline_order.push_back(uid);
   auto state_ptr = state.get();
   _slots[uid]    = std::move(state);
@@ -85,6 +88,7 @@ void load_balancing_scan_batch_coalescer::register_coordinator_source(
         slot->op_id,
         device,
         op::scan::scan_operator_input::prefetch_start::deferred);
+      input->set_prefetch_staging_deferred(slot->defer_prefetch_staging);
       auto bytes = input->get_estimated_size_in_bytes();
       return preparation_coordinator::publication{std::move(input), bytes};
     };

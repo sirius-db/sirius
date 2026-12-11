@@ -38,6 +38,7 @@ sirius:
       httpfs_external_file_cache: true
       cufile_bulk_read: off
       max_readahead_scans: 5
+      max_readahead_bytes: 3GiB
       readahead_strategy: opportunistic
       uring:
         n_max_concurrent_scans: 7

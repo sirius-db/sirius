@@ -131,8 +131,11 @@ struct readahead_query {
   using stage     = cucascade::io::cache::scan_stage;
   using outcome   = prefetch_outcome_kind;
 
-  readahead_query(std::shared_ptr<shared_scan_budget> budget, int id)
-    : manager(std::make_shared<readahead_scan_manager>(*publisher, 1, std::move(budget), 1))
+  readahead_query(std::shared_ptr<shared_scan_budget> budget,
+                  int id,
+                  sirius::scan_manager::readahead_memory_bound memory_bound = {})
+    : manager(std::make_shared<readahead_scan_manager>(
+        *publisher, 1, std::move(budget), 1, nullptr, memory_bound))
   {
     sirius::test::test_scan op;
     auto telemetry = sirius::test::make_test_telemetry_context();
@@ -553,8 +556,9 @@ std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> constrained_m
 
 /// A scan manager whose host tier is exhausted, and a one-operator query for its readahead.
 struct pressure_fixture {
-  // The cache reserves 64 MiB at construction. Exhaust the remaining tier and
-  // ask for more than that reserve so preparation really encounters pressure.
+  // The cache sets no memory aside: its chunks are charged to the HOST space as
+  // they are attached. Exhausting the tier therefore leaves preparation nothing
+  // at all, whatever the request size.
   static constexpr std::int64_t request_bytes = 96ll << 20;
 
   pressure_fixture()
@@ -598,8 +602,16 @@ TEST_CASE("readahead bounds memory retries and returns capacity on abandonment",
           "[cache][eviction][readahead][retry]")
 {
   pressure_fixture fixture;
-  auto budget    = std::make_shared<shared_scan_budget>();
-  auto readahead = std::make_shared<readahead_scan_manager>(*fixture.publisher, 1, budget, 1);
+  auto budget = std::make_shared<shared_scan_budget>();
+  // A memory bound of one split: a later candidate can only progress if the
+  // abandoned one gave its charge back.
+  auto readahead = std::make_shared<readahead_scan_manager>(
+    *fixture.publisher,
+    1,
+    budget,
+    1,
+    nullptr,
+    sirius::scan_manager::readahead_memory_bound{.bytes = std::nullopt, .scans = 1});
   readahead->prepare_for_query(fixture.query.get());
   auto split = fixture.make_split(0);
   readahead->register_scan_task(split, 1);
@@ -616,7 +628,9 @@ TEST_CASE("readahead bounds memory retries and returns capacity on abandonment",
     CHECK(readahead->counters().memory_retries == 2);
     CHECK(budget->active(backend) == 0);
     // Returning memory lets a subsequent candidate prove both capacity tickets
-    // were released and that exhaustion did not stop the prefetch worker.
+    // were released and that exhaustion did not stop the prefetch worker. The
+    // abandoned split is still alive and undisposed, so it also proves that a
+    // split which never attached a buffer does not keep its memory charge.
     fixture.pressure.reset();
     auto next = fixture.make_split(pressure_fixture::request_bytes);
     readahead->register_scan_task(next, 1);
@@ -650,4 +664,214 @@ TEST_CASE("readahead bounds memory retries and returns capacity on abandonment",
     CHECK(budget->pending() == 0);
     CHECK(budget->active(backend) == 1);
   }
+}
+
+// ===========================================================================
+// memory bound
+// ===========================================================================
+
+TEST_CASE("the readahead holds a split back until its memory bound has room",
+          "[cache][readahead][memory-bound]")
+{
+  using sirius::scan_manager::readahead_memory_bound;
+  // Every split below names one chunk, so each bound admits exactly one of them.
+  auto const bound = GENERATE(readahead_memory_bound{.bytes = std::nullopt, .scans = 1},
+                              readahead_memory_bound{.bytes = chunk_size, .scans = 0});
+  cache_fixture fixture;
+  auto budget = std::make_shared<shared_scan_budget>();
+  readahead_query query(budget, 1, bound);
+  auto first  = query.add_split(fixture.context, "controlled://first");
+  auto second = query.add_split(fixture.context, "controlled://second");
+  REQUIRE(first->prefetch_staging_bytes() == chunk_size);
+  query.manager->start();
+
+  held_request first_io{fixture.reactor().take_next()};
+  REQUIRE(first_io);
+  complete_success(*first_io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 1; }));
+
+  // The first split's IO is done and its ticket is back, but its chunk stays
+  // pinned until its scan disposes it: the second split is held back, and no
+  // buffer is attached for it in the meantime.
+  REQUIRE(await_condition([&] { return query.manager->counters().staging_waits == 1; }));
+  CHECK(fixture.reactor().pending() == 0);
+  CHECK(fixture.context->cache()->claimed_bytes() == chunk_size);
+  CHECK(query.manager->counters().candidates_taken == 2);
+
+  query.update(first, readahead_query::stage::disposed);
+  held_request second_io{fixture.reactor().take_next()};
+  REQUIRE(second_io);
+  complete_success(*second_io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 2; }));
+  // Counted once per split held back, not once per poll.
+  CHECK(query.manager->counters().staging_waits == 1);
+  CHECK(query.manager->counters().staged_bytes_peak == chunk_size);
+  query.update(second, readahead_query::stage::disposed);
+  query.manager->stop();
+}
+
+TEST_CASE("a split larger than the readahead's memory bound is still read ahead",
+          "[cache][readahead][memory-bound]")
+{
+  cache_fixture fixture;
+  auto budget = std::make_shared<shared_scan_budget>();
+  readahead_query query(
+    budget, 1, sirius::scan_manager::readahead_memory_bound{.bytes = 1, .scans = 0});
+  auto split = query.add_split(fixture.context, "controlled://oversized");
+  query.manager->start();
+
+  held_request io{fixture.reactor().take_next()};
+  REQUIRE(io);
+  complete_success(*io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 1; }));
+  CHECK(query.manager->counters().staging_waits == 0);
+  CHECK(query.manager->counters().staged_bytes_peak == chunk_size);
+  query.update(split, readahead_query::stage::disposed);
+  query.manager->stop();
+}
+
+TEST_CASE("a split the consumer reaches while held back by the memory bound is dropped",
+          "[cache][readahead][memory-bound]")
+{
+  cache_fixture fixture;
+  auto budget = std::make_shared<shared_scan_budget>();
+  readahead_query query(
+    budget, 1, sirius::scan_manager::readahead_memory_bound{.bytes = std::nullopt, .scans = 1});
+  auto first  = query.add_split(fixture.context, "controlled://first");
+  auto second = query.add_split(fixture.context, "controlled://second");
+  query.manager->start();
+
+  held_request first_io{fixture.reactor().take_next()};
+  REQUIRE(first_io);
+  complete_success(*first_io);
+  REQUIRE(await_condition([&] { return query.manager->counters().staging_waits == 1; }));
+
+  // The executor got to the held-back split first: it is dropped unstaged, so
+  // the worker is free to move on instead of waiting on it for good.
+  query.update(second, readahead_query::stage::preparing);
+  REQUIRE(await_condition(
+    [&] { return query.outcomes(readahead_query::outcome::skipped_fell_behind) == 1; }));
+  CHECK(fixture.reactor().pending() == 0);
+  CHECK(fixture.context->cache()->claimed_bytes() == chunk_size);
+
+  // It took no charge with it: once the first split is disposed, the next one fits.
+  auto third = query.add_split(fixture.context, "controlled://third");
+  REQUIRE(await_condition([&] { return query.manager->counters().staging_waits == 2; }));
+  query.update(first, readahead_query::stage::disposed);
+  held_request third_io{fixture.reactor().take_next()};
+  REQUIRE(third_io);
+  complete_success(*third_io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 2; }));
+  query.update(second, readahead_query::stage::disposed);
+  query.update(third, readahead_query::stage::disposed);
+  query.manager->stop();
+}
+
+// ===========================================================================
+// memory reservation
+// ===========================================================================
+
+TEST_CASE("a reserving readahead claims its byte bound up front and gives it back when done",
+          "[cache][readahead][memory-bound][reservation]")
+{
+  using sirius::scan_manager::readahead_memory_bound;
+  cache_fixture fixture;
+  auto* cache   = fixture.context->cache();
+  auto* host    = fixture.memory->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).front();
+  auto* host_mr = host->get_memory_resource_of<cucascade::memory::Tier::HOST>();
+  auto const baseline = host_mr->get_total_allocated_bytes();
+  auto budget         = std::make_shared<shared_scan_budget>();
+  readahead_query query(
+    budget, 1, readahead_memory_bound{.bytes = 3 * chunk_size, .scans = 0, .reserve = true});
+  auto first = query.add_split(fixture.context, "controlled://first");
+  REQUIRE(cache->reserved_staging_bytes() == 0);
+  query.manager->start();
+
+  held_request first_io{fixture.reactor().take_next()};
+  REQUIRE(first_io);
+  // The whole bound is claimed with the first split, and its chunk sits inside
+  // the claim: the HOST space is charged the bound, not the bound plus a chunk.
+  CHECK(cache->reserved_staging_bytes() == 3 * chunk_size);
+  CHECK(cache->claimed_bytes() == chunk_size);
+  CHECK(host_mr->get_total_allocated_bytes() == baseline + 3 * chunk_size);
+  CHECK(query.manager->counters().reserved_bytes_peak == 3 * chunk_size);
+  complete_success(*first_io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 1; }));
+
+  // While the readahead still has an operator to read ahead for, a disposal
+  // keeps the room for the next split.
+  query.update(first, readahead_query::stage::disposed);
+  CHECK(cache->reserved_staging_bytes() == 3 * chunk_size);
+
+  // Its operator closed and drained, the worker is done: the claim shrinks to
+  // what is still charged, which is nothing.
+  auto second = query.add_split(fixture.context, "controlled://second");
+  held_request second_io{fixture.reactor().take_next()};
+  REQUIRE(second_io);
+  complete_success(*second_io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 2; }));
+  query.manager->mark_operator_closed(1);
+  // The second split is still charged, so its chunk's worth stays claimed.
+  REQUIRE(await_condition([&] { return cache->reserved_staging_bytes() == chunk_size; }));
+  query.update(second, readahead_query::stage::disposed);
+  CHECK(cache->reserved_staging_bytes() == 0);
+  query.manager->stop();
+  CHECK(cache->reserved_staging_bytes() == 0);
+}
+
+TEST_CASE("a reserving readahead without a byte bound claims split by split and stop releases it",
+          "[cache][readahead][memory-bound][reservation]")
+{
+  using sirius::scan_manager::readahead_memory_bound;
+  cache_fixture fixture;
+  auto* cache = fixture.context->cache();
+  auto budget = std::make_shared<shared_scan_budget>();
+  readahead_query query(
+    budget, 1, readahead_memory_bound{.bytes = std::nullopt, .scans = 4, .reserve = true});
+  auto first  = query.add_split(fixture.context, "controlled://first");
+  auto second = query.add_split(fixture.context, "controlled://second");
+  query.manager->start();
+
+  held_request first_io{fixture.reactor().take_next()};
+  REQUIRE(first_io);
+  CHECK(cache->reserved_staging_bytes() == chunk_size);
+  complete_success(*first_io);
+  held_request second_io{fixture.reactor().take_next()};
+  REQUIRE(second_io);
+  CHECK(cache->reserved_staging_bytes() == 2 * chunk_size);
+  complete_success(*second_io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 2; }));
+
+  // The high-water mark is kept while the operator is open...
+  query.update(first, readahead_query::stage::disposed);
+  CHECK(cache->reserved_staging_bytes() == 2 * chunk_size);
+  // ...and stop gives everything back, staged splits or not.
+  query.manager->stop();
+  CHECK(cache->reserved_staging_bytes() == 0);
+  query.update(second, readahead_query::stage::disposed);
+  CHECK(cache->reserved_staging_bytes() == 0);
+}
+
+TEST_CASE("a readahead that does not reserve claims no HOST memory",
+          "[cache][readahead][memory-bound][reservation]")
+{
+  cache_fixture fixture;
+  auto budget = std::make_shared<shared_scan_budget>();
+  readahead_query query(
+    budget, 1, sirius::scan_manager::readahead_memory_bound{.bytes = 3 * chunk_size, .scans = 0});
+  auto split = query.add_split(fixture.context, "controlled://only");
+  query.manager->start();
+  held_request io{fixture.reactor().take_next()};
+  REQUIRE(io);
+  CHECK(fixture.context->cache()->reserved_staging_bytes() == 0);
+  complete_success(*io);
+  query.update(split, readahead_query::stage::disposed);
+  query.manager->stop();
 }

@@ -186,6 +186,18 @@ class scan_operator_input : public op::operator_data {
   void prepare_prefetch();
   void publish_prefetch();
 
+  /// Leave attaching the cache's staging buffers to the readahead instead of
+  /// doing it in @ref prepare_prefetch, and wake the cache's evictor when this
+  /// split is disposed.  For a cache that drops chunks as soon as they are idle
+  /// (see @c scan_manager_config::defers_prefetch_staging): only splits the
+  /// readahead takes then hold pinned memory, and they give it back when their
+  /// scan is done rather than when the next request happens to wake the evictor.
+  /// Set before @ref prepare_prefetch; the default attaches at publication.
+  void set_prefetch_staging_deferred(bool deferred) noexcept
+  {
+    _prefetch_staging_deferred = deferred;
+  }
+
   explicit scan_operator_input(
     std::shared_ptr<cucascade::data_batch> cached_batch,
     std::shared_ptr<scan_manager::readahead_scan_manager> readahead = nullptr,
@@ -489,6 +501,8 @@ class scan_operator_input : public op::operator_data {
   std::size_t _operator_id{0};
   enum class prefetch_phase { idle, preparing, prepared, published };
   prefetch_phase _prefetch_phase{prefetch_phase::idle};
+  /// See @ref set_prefetch_staging_deferred.
+  bool _prefetch_staging_deferred{false};
 };
 
 }  // namespace sirius::op::scan

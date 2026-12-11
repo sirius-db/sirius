@@ -22,13 +22,16 @@
 #include "op/scan/table_scan/scan_contract.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/cache/types.hpp>
+#include <cucascade/io/io_context.hpp>
 #include <expression/ast/node.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
@@ -241,6 +244,41 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
     return get_scan_stage() >= cucascade::io::cache::scan_stage::preparing;
   }
 
+  /// Call @p visit(cache, bytes) for each datasource of this split that names
+  /// chunks in a prefetching cache: the pinned memory staging that datasource's
+  /// request costs, every chunk it hinted at the cache's chunk size.  Nothing is
+  /// visited before the hints are issued or for datasources without a cache.
+  template <typename Visitor>
+  void for_each_staging_part(Visitor&& visit) const
+  {
+    for (auto const& ds : _datasources) {
+      auto const chunks = ds->cache_chunk_count();
+      if (chunks == 0) { continue; }
+      auto const io_ctx = ds->io_ctx();
+      if (auto* cache = io_ctx ? io_ctx->cache() : nullptr) {
+        visit(*cache, chunks * cache->chunk_size());
+      }
+    }
+  }
+
+  /// Pinned cache memory this split's prefetch requests name, summed over its
+  /// datasources (see @ref for_each_staging_part).  This is what staging the
+  /// split costs once @ref prepare_for_prefetching succeeds.  A chunk that two
+  /// splits both name is counted by each, so a sum over splits is an upper bound.
+  [[nodiscard]] std::size_t prefetch_staging_bytes() const
+  {
+    std::size_t bytes = 0;
+    for_each_staging_part(
+      [&bytes](cucascade::io::cache::fs_cache const&, std::size_t part) { bytes += part; });
+    return bytes;
+  }
+
+  /// The GPU this split's ranges were hinted for, which decides the NUMA node
+  /// its cache chunks are staged on.  Set by the scan input before it publishes
+  /// the split to the readahead; unset when the hint named no device.
+  void set_prefetch_device(std::optional<int> device) noexcept { _prefetch_device = device; }
+  [[nodiscard]] std::optional<int> prefetch_device() const noexcept { return _prefetch_device; }
+
   /// Allocate staging buffers for this split's prefetch requests.  A chunk
   /// without one cannot be claimed for loading, so a prefetch issued over it
   /// reads nothing and settles `ready` having done nothing -- and the reader
@@ -415,6 +453,7 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
   std::vector<fadvise_entry> _hints;
   std::vector<std::shared_ptr<cucascade::io::datasource>> _datasources;
   std::atomic<cucascade::io::cache::scan_stage> _scan_stage{cucascade::io::cache::scan_stage::none};
+  std::optional<int> _prefetch_device;
 
   scan_contract_id contract_id_ = 0;
   std::vector<split_materializer_certificate> certificates_;

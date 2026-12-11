@@ -45,7 +45,7 @@ The single GPU scan source operator. It owns:
       *As a pipeline source the operator exposes `get_next_task_hint()` / `all_ports_empty()` (
   both keyed off `split_connector::is_closed()`)and `get_next_task_input_data()`,
   which blocks inside `split_connector::get_next_split()` until a split arrives
-    or the connector is closed and drained.Each pulled split is a `scan_operator_input`; on dequeue the operator issues an immediate prefetch hint for the split's byte ranges.
+    or the connector is closed and drained. Each pulled split is a `scan_operator_input`. Its byte ranges were hinted to the cache when the split was published, before it reached the connector; the dequeue only reports the `queued` stage.
 
 **Execution.** `execute(input_data, stream)` runs one split:
 
@@ -497,6 +497,8 @@ The readahead manager coordinates the local gatekeeper credit and shared backend
 
 Each backend's limit stays fixed while it has active tickets or waiting requests. Conflicting limits are rejected, and entries are removed after their last user leaves. Waiting is cancellation-aware; ticket destruction releases capacity even after the budget facade has been destroyed. Empty requests consume no capacity and do not queue.
 
+Tickets bound the I/O in flight, not the memory held: a split's cache chunks stay pinned from the moment the readahead attaches their buffers until its scan disposes the split. The readahead therefore also charges each split's staging bytes against a per-query memory bound before preparing it, refunds the charge at disposal (or at once when the attempt ended without attaching a buffer), and holds the next split back, in order, while the charge would not fit. A held-back split that the executor reaches is dropped. The bound is `scan_manager.max_readahead_bytes`, or a split count derived from the scan budget when that is unset (see [Configuration](configuration.md#scan-manager--io-configuration)). Under `cache.eviction: idle` the readahead is the only thing that attaches chunk buffers: publication only hints the ranges, and disposing a split wakes the cache's evictor so its chunks are returned without waiting for the next request. Under `lru`, publication attaches the buffers of every split so that demand reads fill the cache too. In the `idle` case the readahead also claims the bound from the HOST space through `fs_cache::lease_staging` (one lease per cache and device), growing it before it prepares a split, shrinking it to the charged bytes once every operator is drained, and releasing it in `stop()`; see [Configuration](configuration.md#scan-manager--io-configuration).
+
 Readahead preparation makes an initial attempt, retries with synchronous eviction, and permits one further eviction-assisted attempt after a 10 ms backoff. Speculation holds no credits during backoff; if demand has joined, the credits transfer to that reader instead. A retry checks cancellation and whether demand has overtaken the split before preparing it. Persistent pressure records one `skipped_memory_pressure` outcome for the candidate; `memory_retries` counts preparations actually retried. Demand I/O remains available when speculation is abandoned.
 
 ## Pinned Tables
@@ -527,7 +529,7 @@ A `parquet` pin's residency is best-effort. The pin holds a live cache subscript
 evictor and idle reclaim leave its chunks alone with `eviction: lru` and
 `eviction_threshold_fraction: 1.0` (the pin warns when either setting would let the evictor
 take them). Under HOST memory pressure, though, a HOST downgrade executor's forced reclaim takes
-subscribed chunks above the prefetch reservation regardless of those settings (see
+subscribed chunks above the prefetching floor regardless of those settings (see
 [HOST downgrade reclaim](#host-downgrade-reclaim)). The pin stays registered, and later scans
 re-read the reclaimed ranges from storage. Use `tier => 'host'` or `'gpu'` when the data must stay
 resident.
@@ -944,28 +946,25 @@ Metadata opens advance a per-path observation fence using the existing monotonic
 
 #### HOST downgrade reclaim
 
-HOST downgrade executors reclaim only cache bytes above the prefetch reservation on their
+HOST downgrade executors reclaim only cache bytes above the prefetching floor on their
 own NUMA space: `reclaim(mode, min(deficit, releasable_bytes(numa)), numa)`. Before
 repository/task spilling they use `reclaim_mode::idle`; only if a known byte target remains
 unmet after dispatched spills settle do they use `reclaim_mode::forced`. Predicate-only
-requests use an unbounded deficit, still capped at releasable bytes. Credit is capped at the
-pre-pass releasable snapshot, since only overflow above the reservation relieves HOST
-pressure. A pass reclaims at most the overflow's worth of chunks, so the cache keeps at least
-its reservation, apart from the race below. `fs_cache::reclaim` does not distinguish overflow
-chunks from the rest; it only stops at the byte target.
+requests use an unbounded deficit, still capped at releasable bytes. The floor sets no memory
+aside: a chunk is charged to its HOST space only while the cache holds it, and every reclaimed
+chunk is credited back. A pass reclaims at most the overflow's worth of chunks, so HOST
+pressure leaves the cache its floor, apart from the race below. `fs_cache::reclaim` does not
+distinguish overflow chunks from the rest; it only stops at the byte target.
 
 With no DISK target, the executor skips repository and task spilling, since there is nowhere
 to convert into. A cache with no overflow makes the HOST monitor back off. A monitor request
 that frees nothing, because all overflow is pinned or loading, delays the next one, doubling
 from `monitor_period` up to `max(monitor_period, 1 s)`.
 
-The credit is an estimate, not the allocator's release. The snapshot is not coordinated with
-the cache's background evictor or other reclaimers. If one of them returns the overflow first,
-the pass frees chunks inside the reservation, which relieve nothing, and still credits up to the
-snapshot. The request can then stop early, or tell an external `request_free_memory` caller
-about bytes HOST did not get back. While pressure remains, the monitor issues another request
-on its next period. An exact credit needs cuCascade to report the bytes its allocator released;
-a before/after snapshot in Sirius races the same way.
+The bound is a snapshot. It is not coordinated with the cache's background evictor or other
+reclaimers. If one of them returns the overflow first, the pass frees chunks inside the floor
+instead: HOST still gets those bytes back, but the cache ends up below its floor by up to the
+snapshot. While pressure remains, the monitor issues another request on its next period.
 
 Idle reclaim preserves subscribed chunks; forced reclaim may discard their cached staging
 buffers, including the chunks of a `pin_table(..., tier => 'parquet')` pin. Both modes leave

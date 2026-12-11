@@ -142,6 +142,13 @@ void readahead_scan_manager::stop() noexcept
   // only buy a prefetch that is about to be abandoned.
   _gatekeeper.stop();
   if (_prefetch_worker.joinable()) { _prefetch_worker.join(); }
+  // Nothing stages after the worker is gone.  Chunks still out stay where they
+  // are and are charged to their HOST space like any others from here on.
+  {
+    std::lock_guard lock(_claims_mutex);
+    _claims_draining = true;
+    _claims.clear();
+  }
   // Give in-flight prefetches a moment to return their tickets, so the summary
   // below describes a settled query.  Draining is about tickets coming back
   // rather than going out, so the stop above does not cut it short -- but it is
@@ -176,7 +183,7 @@ std::string readahead_scan_manager::summary() const
     "skipped={}[memory_pressure={} fell_behind={} nothing_to_issue={}] "
     "candidates={}[dropped_expired={} dropped_fell_behind={}] "
     "operators_drained={} pacing[memory_retries={} idle_polls={} gate_timeouts={}] "
-    "executor_reads={}[borrowed={}]",
+    "executor_reads={}[borrowed={}] staging[peak_bytes={} waits={} reserved_peak_bytes={}]",
     prefetched + waited,
     prefetched,
     waited,
@@ -192,7 +199,10 @@ std::string readahead_scan_manager::summary() const
     load(_counters.idle_polls),
     load(_counters.gate_timeouts),
     load(_counters.cold_read_tickets),
-    load(_counters.borrowed));
+    load(_counters.borrowed),
+    load(_counters.staged_bytes_peak),
+    load(_counters.staging_waits),
+    load(_counters.reserved_bytes_peak));
 }
 
 bool readahead_scan_manager::is_running() const noexcept
@@ -267,7 +277,11 @@ void readahead_scan_manager::update_scan_state(std::size_t,
     return;
   }
 
-  if (stage == cucascade::io::cache::scan_stage::disposed && it != _tickets.end()) {
+  // The scan is done with the split, so its staging chunks are the cache's to
+  // reclaim: the memory bound has that room again.
+  refund_staging_locked(key);
+
+  if (it != _tickets.end()) {
     // An in-flight prefetch still owns both credits until its completion, even
     // if its consumer is disposed or the manager is destroyed in the meantime.
     if (it->second->owner == scan_ticket::phase::demand) {
@@ -275,6 +289,152 @@ void readahead_scan_manager::update_scan_state(std::size_t,
       _gatekeeper.release();
     }
     _tickets.erase(it);
+  }
+}
+
+readahead_scan_manager::staging_charge readahead_scan_manager::charge_staging(
+  std::shared_ptr<op::scan::scan_info> const& task)
+{
+  auto const bytes = task->prefetch_staging_bytes();
+  // Nothing to stage: no cache, or no ranges.  It holds no memory, so it must
+  // not take up room in a bound counted in splits either.
+  if (bytes == 0) { return staging_charge::charged; }
+
+  split_key key = task;
+  std::lock_guard lock(_tickets_mutex);
+  // The stage is published before the disposal report, and that report refunds
+  // under this mutex: a split still live here is refunded after this charge,
+  // and one already disposed must not be charged at all.
+  if (task->get_scan_stage() == cucascade::io::cache::scan_stage::disposed) {
+    return staging_charge::disposed;
+  }
+  if (_staged.contains(key)) { return staging_charge::charged; }
+
+  // One split always fits: a bound smaller than a single split would otherwise
+  // turn the readahead off for good.
+  auto const fits = [&] {
+    if (_staged.empty()) { return true; }
+    if (_memory_bound.bytes.has_value()) {
+      return _staged_bytes <= *_memory_bound.bytes && bytes <= *_memory_bound.bytes - _staged_bytes;
+    }
+    return _memory_bound.scans == 0 || _staged.size() < _memory_bound.scans;
+  };
+  if (!fits()) {
+    // A split that went away without a disposal report (its report threw, say)
+    // would otherwise hold its charge, and the readahead back, for the rest of
+    // the query.  Its chunks went with its handles, so the charge is stale.
+    for (auto it = _staged.begin(); it != _staged.end();) {
+      auto const stale = it++;
+      if (stale->first.expired()) { refund_staging_locked(stale->first); }
+    }
+    if (!fits()) { return staging_charge::over_budget; }
+  }
+  staged_split staged{.bytes = bytes, .claims = {}};
+  if (_memory_bound.reserve) {
+    auto const device = task->prefetch_device().value_or(-1);
+    task->for_each_staging_part([&](cucascade::io::cache::fs_cache const& cache, std::size_t part) {
+      staged.claims.emplace_back(claim_key{&cache, device}, part);
+    });
+    // Everything that can throw comes first, so a failure charges nothing.
+    std::lock_guard claims_lock(_claims_mutex);
+    if (!_claims_draining) {
+      for (auto const& [claim, part] : staged.claims) {
+        auto [it, inserted] = _claims.try_emplace(claim);
+        if (inserted) { it->second.lease = claim.cache->lease_staging(task->prefetch_device()); }
+      }
+      auto node = _staged.emplace(std::move(key), std::move(staged));
+      for (auto const& [claim, part] : node.first->second.claims) {
+        _claims.find(claim)->second.charged += part;
+      }
+    } else {
+      staged.claims.clear();
+      _staged.emplace(std::move(key), std::move(staged));
+    }
+  } else {
+    _staged.emplace(std::move(key), std::move(staged));
+  }
+  _staged_bytes += bytes;
+  // Only written under the mutex, so a plain store keeps it monotone.
+  if (_staged_bytes > _counters.staged_bytes_peak.load(std::memory_order_relaxed)) {
+    _counters.staged_bytes_peak.store(_staged_bytes, std::memory_order_relaxed);
+  }
+  return staging_charge::charged;
+}
+
+void readahead_scan_manager::refund_staging(split_key const& split)
+{
+  std::lock_guard lock(_tickets_mutex);
+  refund_staging_locked(split);
+}
+
+void readahead_scan_manager::refund_staging_locked(split_key const& split)
+{
+  auto const it = _staged.find(split);
+  if (it == _staged.end()) { return; }
+  _staged_bytes -= it->second.bytes;
+  if (!it->second.claims.empty()) {
+    std::lock_guard lock(_claims_mutex);
+    for (auto const& [claim, part] : it->second.claims) {
+      // Gone once stop() has released the claims.
+      if (auto const found = _claims.find(claim); found != _claims.end()) {
+        found->second.charged -= std::min(part, found->second.charged);
+      }
+    }
+    // While the worker reads ahead the room is kept for the next split.
+    if (_claims_draining) { shrink_claims_locked(); }
+  }
+  _staged.erase(it);
+}
+
+void readahead_scan_manager::grow_claims()
+{
+  std::lock_guard lock(_claims_mutex);
+  if (_claims_draining) { return; }
+  auto const claimed = [this] {
+    std::size_t total = 0;
+    for (auto const& entry : _claims) {
+      total += entry.second.lease.bytes();
+    }
+    return total;
+  };
+  for (auto& [key, claim] : _claims) {
+    // A byte bound is claimed whole the first time the query stages anywhere:
+    // later, HOST may have filled up with spills.
+    if (std::exchange(claim.fresh, false) && _memory_bound.bytes.has_value()) {
+      auto const total = claimed();
+      if (*_memory_bound.bytes > total) { claim.lease.grow_by(*_memory_bound.bytes - total); }
+    }
+    if (claim.charged <= claim.lease.bytes()) { continue; }
+    auto const deficit = claim.charged - claim.lease.bytes();
+    // Under a byte bound the claims add up to the bound: room another claim is
+    // not using moves here rather than being claimed on top.
+    if (_memory_bound.bytes.has_value()) {
+      auto const total    = claimed();
+      auto const headroom = *_memory_bound.bytes > total ? *_memory_bound.bytes - total : 0;
+      auto missing        = deficit > headroom ? deficit - headroom : 0;
+      for (auto& [other_key, other] : _claims) {
+        if (missing == 0) { break; }
+        if (&other == &claim || other.lease.bytes() <= other.charged) { continue; }
+        auto const before = other.lease.bytes();
+        auto const spare  = before - other.charged;
+        other.lease.shrink_to(before - std::min(spare, missing));
+        missing -= std::min(missing, before - other.lease.bytes());
+      }
+    }
+    // A space that cannot cover it grants what it has; the split's chunks past
+    // the claim are then allocated like any others, and may be refused.
+    claim.lease.grow_by(deficit);
+  }
+  auto const total = claimed();
+  if (total > _counters.reserved_bytes_peak.load(std::memory_order_relaxed)) {
+    _counters.reserved_bytes_peak.store(total, std::memory_order_relaxed);
+  }
+}
+
+void readahead_scan_manager::shrink_claims_locked() noexcept
+{
+  for (auto& entry : _claims) {
+    entry.second.lease.shrink_to(entry.second.charged);
   }
 }
 
@@ -378,6 +538,9 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
   constexpr auto k_idle_wait = std::chrono::milliseconds{10};
 
   enum class issue_result { issued, finished, memory_pressure };
+  // Whether any request of the split the worker last attempted owns staging
+  // buffers, which decides whether its memory charge stays.  Reset per attempt.
+  bool staged = false;
   auto try_issue =
     [&](prefetch_candidate const& candidate, bool delayed_retry, bool& slot_transferred) {
       if (candidate.task->has_fallen_behind()) {
@@ -427,6 +590,7 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
           // accounting is settled below on every non-issued path.
           try {
             prep = candidate.task->prepare_for_prefetching(evict_on_failure);
+            if (prep.prepared > 0) { staged = true; }
             if (prep.ready()) {
               candidate.task->prefetch([ticket, weak = weak_from_this(), split](
                                          op::scan::scan_info::prefetch_outcome out) noexcept {
@@ -470,9 +634,16 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
     };
 
   prefetch_candidate retry;
+  // A split already taken off its queue that the memory bound has no room for
+  // yet.  It keeps its place: the worker asks again for it, not for the next
+  // split, so the bound never reorders the readahead.
+  prefetch_candidate parked;
   while (!st.stop_requested()) {
     // Every operator drained: nothing will ever be worth prefetching again.
-    if (!retry && _cursor.load(std::memory_order_relaxed) >= _ordered_work_queues.size()) { break; }
+    if (!retry && !parked &&
+        _cursor.load(std::memory_order_relaxed) >= _ordered_work_queues.size()) {
+      break;
+    }
 
     // One slot per in-flight prefetch.  Past this point the slot is held and has
     // to be released exactly once: by the completion when the IO was issued, or
@@ -487,7 +658,10 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
     }
 
     bool const delayed_retry = bool(retry);
-    auto candidate = delayed_retry ? std::exchange(retry, {}) : get_next_prefetching_candidate();
+    bool const was_parked    = !delayed_retry && bool(parked);
+    auto candidate           = delayed_retry ? std::exchange(retry, {})
+                               : was_parked  ? std::exchange(parked, {})
+                                             : get_next_prefetching_candidate();
     if (!candidate) {
       // Nothing to read ahead of yet.  Hand the slot straight back rather than
       // sit on it -- budget held by an idle worker is budget the rest of the
@@ -498,11 +672,59 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
       continue;
     }
 
-    if (!delayed_retry) _counters.candidates_taken.fetch_add(1, std::memory_order_relaxed);
+    if (!delayed_retry && !was_parked) {
+      _counters.candidates_taken.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Charge the split's staging chunks before attaching them.  A delayed retry
+    // kept its charge through the back-off.
+    if (!delayed_retry) {
+      std::optional<staging_charge> charge;
+      try {
+        charge = charge_staging(candidate.task);
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+        // bad_alloc recording the charge: reported below as memory pressure.
+      }
+      if (!charge || *charge == staging_charge::disposed ||
+          (*charge == staging_charge::over_budget && candidate.task->has_fallen_behind())) {
+        // Nothing was charged.  The consumer got to a split it was held back
+        // for, or was already done with it; a failed charge is the pool's doing.
+        _counters.record(charge ? prefetch_outcome_kind::skipped_fell_behind
+                                : prefetch_outcome_kind::skipped_memory_pressure);
+        _gatekeeper.release();
+        continue;
+      }
+      if (*charge == staging_charge::over_budget) {
+        // No IO capacity is held while waiting for a disposal to make room;
+        // like idle polling, stop latency is bounded by the wait.
+        if (!was_parked) { _counters.staging_waits.fetch_add(1, std::memory_order_relaxed); }
+        parked = std::move(candidate);
+        _gatekeeper.release();
+        std::this_thread::sleep_for(k_idle_wait);
+        continue;
+      }
+    }
+
     bool slot_transferred = false;
-    auto const result     = try_issue(candidate, delayed_retry, slot_transferred);
+    // Claim what the charge above added before attaching the buffers that use it.
+    if (!delayed_retry && _memory_bound.reserve) {
+      try {
+        grow_claims();
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+        // The split is staged outside the claim, like one a full space cut short.
+      }
+    }
+
+    staged            = false;
+    auto const result = try_issue(candidate, delayed_retry, slot_transferred);
     if (result == issue_result::issued) continue;
     if (!slot_transferred) _gatekeeper.release();
+    // An attempt that attached no buffer holds no cache memory.  One that did
+    // (a split spanning files can be staged in part) keeps its charge until the
+    // split is disposed, and so does one about to be retried.
+    if (!staged && !(result == issue_result::memory_pressure && !delayed_retry)) {
+      refund_staging(candidate.task);
+    }
     if (result == issue_result::memory_pressure) {
       if (delayed_retry) {
         _counters.record(prefetch_outcome_kind::skipped_memory_pressure);
@@ -515,6 +737,15 @@ void readahead_scan_manager::worker_loop(const std::stop_token& st)
     }
   }
   if (retry) _counters.record(prefetch_outcome_kind::skipped_memory_pressure);
+  // Stopped while held back by the memory bound: taken, never staged.
+  if (parked) _counters.record(prefetch_outcome_kind::skipped_memory_pressure);
+  // Nothing more will be read ahead: give back the room no staged split is
+  // using now, and the rest as those splits are disposed.
+  {
+    std::lock_guard lock(_claims_mutex);
+    _claims_draining = true;
+    shrink_claims_locked();
+  }
 }
 
 shared_scan_budget::token readahead_scan_manager::acquire_shared_ticket(

@@ -332,3 +332,44 @@ TEST_CASE("cache.eviction idle reclaims a disposed scan input's chunks",
   CHECK(evictions_from(cache->summary()) > 0);
   CHECK(after < claimed);
 }
+
+TEST_CASE("a scan input with deferred staging pins cache memory only once the readahead stages it",
+          "[cache][scan][eviction][dispose]")
+{
+  using sirius::op::scan::scan_info;
+  using sirius::op::scan::scan_operator_input;
+
+  temp_data_file file(8ull << 20);
+  auto memory = initialize_memory_manager(1);
+  sirius::exec::query_lifecycle_registry scan_lifecycle;
+  sirius_scan_manager manager{
+    scan_lifecycle, dispose_on_idle_config(), *memory, single_gpu_index_for_prefetch()};
+  auto* cache = manager.io_ctx()->cache();
+  REQUIRE(cache != nullptr);
+  REQUIRE(cache->claimed_bytes() == 0);
+
+  auto ds = manager.create_datasource(file.path.string());
+  REQUIRE(ds != nullptr);
+  std::vector<scan_info::fadvise_entry> hints;
+  hints.push_back({ds, {cudf::io::text::byte_range_info{0, 4ll << 20}}});
+  auto info  = std::make_shared<scan_info>(std::move(hints));
+  auto input = std::make_unique<scan_operator_input>(
+    info, nullptr, 0, std::nullopt, scan_operator_input::prefetch_start::deferred);
+  input->set_prefetch_staging_deferred(true);
+  input->initialize_prefetch();
+
+  // Hinted, so the readahead can size the split, but publishing it pinned nothing.
+  auto const staging = info->prefetch_staging_bytes();
+  CHECK(staging >= (std::size_t{4} << 20));
+  CHECK(cache->claimed_bytes() == 0);
+
+  // What the readahead does when it takes the split.
+  REQUIRE(info->prepare_for_prefetching(false).ready());
+  CHECK(cache->claimed_bytes() == staging);
+
+  // Disposal gives the memory back on its own: no later request has to arrive
+  // to wake the evictor, unlike a split staged at publication (above).
+  input.reset();
+  INFO("cache: " << cache->summary());
+  CHECK(claimed_after_sweep(*cache, staging, std::chrono::milliseconds(5000)) == 0);
+}

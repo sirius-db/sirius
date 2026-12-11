@@ -114,6 +114,9 @@ class load_balancing_scan_batch_coalescer {
     /// batches; stamped onto each drained split so its working-set estimate
     /// covers the filter-by-copy peak.
     bool row_filter_pending{false};
+    /// Whether this slot's splits leave attaching cache staging buffers to the
+    /// readahead (see @c scan_manager_config::defers_prefetch_staging).
+    bool defer_prefetch_staging{false};
     op::scan::sirius_gpu_scan_operator* scan_op = nullptr;
   };
 
@@ -123,11 +126,13 @@ class load_balancing_scan_batch_coalescer {
     delete;
 
   /// Register per-scan publication state. The returned slot remains valid
-  /// until this coalescer is destroyed.
+  /// until this coalescer is destroyed. @p defer_prefetch_staging is stamped on
+  /// every split the slot publishes.
   metadata_processing_state* register_pipeline(
     op::scan::sirius_gpu_scan_operator* scan_op,
     std::shared_ptr<balancing_strategy> balancer,
-    std::shared_ptr<readahead_scan_manager> readahead = nullptr);
+    std::shared_ptr<readahead_scan_manager> readahead = nullptr,
+    bool defer_prefetch_staging                       = false);
 
   void register_coordinator_source(op::scan::sirius_gpu_scan_operator*,
                                    split_provider&,

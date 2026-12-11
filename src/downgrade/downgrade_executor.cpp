@@ -748,10 +748,10 @@ std::size_t downgrade_executor::reclaim_fs_cache(cucascade::io::cache::reclaim_m
   auto const releasable = _fs_cache->releasable_bytes(numa);
   if (releasable == 0) { return 0; }
   auto const freed = _fs_cache->reclaim(mode, std::min(deficit, releasable), numa);
-  // Only the overflow above the reservation returns to this HOST space. The credit is an
-  // estimate: the snapshot is not coordinated with the cache's evictor, which can return the
-  // overflow first and leave this sweep freeing chunks inside the reservation that it still
-  // credits. An exact credit needs cuCascade to report the allocator's actual release.
+  // The cap keeps this pass from taking the cache below its prefetching floor. Every chunk the
+  // cache frees is credited back to this HOST space, so the bytes freed are the relief; the
+  // credit stays bounded by the snapshot, which is not coordinated with the cache's evictor. If
+  // that returns the overflow first, this sweep dips into the floor by up to the same amount.
   return std::min(freed, releasable);
 }
 
@@ -767,8 +767,8 @@ bool downgrade_executor::has_viable_downgrade_target() const
   // DISK is an effectively unbounded sink and a valid target for any source tier.
   if (has_disk_tier()) { return true; }
 
-  // HOST cache reclaim needs no DISK target, but chunks inside the prefetch reservation
-  // do not relieve pressure. Only overflow on this executor's NUMA space counts.
+  // HOST cache reclaim needs no DISK target, but pressure leaves the cache its prefetching
+  // floor. Only what it holds above that on this executor's NUMA space counts.
   if (_space_id.tier == Tier::HOST) {
     return _fs_cache && _fs_cache->releasable_bytes(_space_id.device_id) != 0;
   }
@@ -813,7 +813,7 @@ void downgrade_executor::monitor_loop()
   bool backed_off = false;
 
   // A HOST source can pass its viability check while a request frees nothing: without DISK it
-  // can only reclaim cache chunks, and every chunk above the reservation may be pinned by a
+  // can only reclaim cache chunks, and every chunk above the floor may be pinned by a
   // reader or still loading; with DISK the pressure may be memory no request can move (a
   // reservation, IO staging). Back off exponentially after such a request, from monitor_period
   // up to a cap. This is a timer rather than a latch: a reader unpinning a chunk makes it

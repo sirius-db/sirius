@@ -172,6 +172,22 @@ struct readahead_plan {
   prefetch_strategy strategy{prefetch_strategy::eager};
 };
 
+/// Bound on the pinned cache memory one query's read-ahead splits may hold at
+/// once -- staged by the readahead and not yet disposed by their scans.  One
+/// split is always admitted, so neither form can turn the readahead off.
+struct readahead_memory_bound {
+  /// Staging bytes; takes precedence over @ref scans when set.
+  std::optional<std::size_t> bytes{};
+  /// Splits, each at its own size; zero is no bound.  Used when @ref bytes is unset.
+  std::size_t scans{0};
+  /// Whether the readahead also claims the memory it stages into from the HOST
+  /// space, so that it is there when HOST fills up with spills: the whole of
+  /// @ref bytes at its first split when that is set, otherwise each split's
+  /// bytes as it is staged, and in both cases given back once the scans are done
+  /// reading ahead.  Only sound where the readahead is the one staging chunks.
+  bool reserve{false};
+};
+
 /// The scan depth and scheduling preference published by one IO backend.
 struct backend_readahead_policy {
   std::size_t budget{0};
@@ -311,6 +327,41 @@ struct scan_manager_config {
   /// readahead does not run.  Set it to @c 0 to turn the readahead off even
   /// with a cache on, or to a positive count to override the backend's budget.
   std::optional<std::size_t> max_readahead_scans{};
+
+  /// Pinned cache memory one query's readahead may hold: the staging chunks of
+  /// the splits it has read ahead and whose scans are not yet done with them.
+  /// Unset (the default) derives the bound from the scan budget instead; see
+  /// @ref resolve_readahead_memory.  One split is always admitted, however large.
+  std::optional<std::size_t> max_readahead_bytes{};
+
+  /// The memory bound of a readahead running with @p scan_budget (the budget of
+  /// its @ref readahead_plan).  An explicit @ref max_readahead_bytes is the
+  /// whole answer.  Unset, the bound is counted in splits: the ones the
+  /// readahead may have in flight plus the ones the executor can be reading at
+  /// once, because a split holds its chunks until its scan is done with it --
+  /// counting only the scan budget would stop the readahead whenever every
+  /// pipeline thread was busy on a split it had read ahead.
+  [[nodiscard]] readahead_memory_bound resolve_readahead_memory(
+    std::size_t scan_budget) const noexcept
+  {
+    // Claimed from the HOST space only where the readahead is what stages the
+    // cache's chunks: elsewhere every published split stages its own, outside
+    // any claim made here, and would use the claimed room up.
+    bool const reserve = defers_prefetch_staging();
+    if (max_readahead_bytes.has_value()) {
+      return {.bytes = max_readahead_bytes, .scans = 0, .reserve = reserve};
+    }
+    return {.bytes   = std::nullopt,
+            .scans   = scan_budget + (pipeline_width > 0 ? pipeline_width : scan_budget),
+            .reserve = reserve};
+  }
+
+  /// Whether the cache's staging buffers are attached by the readahead, when it
+  /// takes a split, rather than for every split as it is published.  True under
+  /// @c cache.eviction: @c idle: a chunk is dropped as soon as its scan is done
+  /// with it, so a buffer attached at publication would hold pinned memory from
+  /// publication to disposal only to save a demand read its own staging.
+  [[nodiscard]] bool defers_prefetch_staging() const noexcept { return cache.dispose_on_idle; }
 
   /// When the readahead issues.  Unset (the default) takes the serving
   /// backend's own preference — @c eager for an object store, @c opportunistic

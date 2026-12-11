@@ -155,7 +155,8 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "sm.rest_reactors", sm.rest_n_reactors)("sm.reserve", sm.reserve_rest_reactor_cpus)(
     "sm.efc", sm.httpfs_external_file_cache)("sm.startup", sm.startup_cpus)(
     "sm.worker_startup", sm.worker_startup_cpus)("sm.readahead", sm.max_readahead_scans)(
-    "sm.strategy", sm.readahead_strategy)("sm.width", sm.pipeline_width);
+    "sm.readahead_bytes", sm.max_readahead_bytes)("sm.strategy", sm.readahead_strategy)(
+    "sm.width", sm.pipeline_width);
   auto const& u = sm.uring;
   d("uring.scans", u.n_max_concurrent_scans);
   if (!in_effect) { d("uring.explicit", u.n_max_concurrent_scans_explicit); }
@@ -476,6 +477,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK_FALSE(sm.reserve_rest_reactor_cpus);
   CHECK(sm.httpfs_external_file_cache);
   CHECK(sm.max_readahead_scans == 5);
+  CHECK(sm.max_readahead_bytes == 3 * GiB);
   CHECK(sm.readahead_strategy == sirius::scan_manager::prefetch_strategy::opportunistic);
   CHECK(sm.cufile_bulk_read == sirius::scan_manager::cufile_bulk_read_mode::off);
 
