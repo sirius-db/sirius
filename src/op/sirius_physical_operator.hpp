@@ -40,6 +40,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -145,6 +146,14 @@ class operator_data {
     return _delivery ? &*_delivery : nullptr;
   }
   void set_delivery(delivery_metadata metadata) noexcept { _delivery = metadata; }
+
+  /// Stop signal for waits inside prepare_for_processing(). The pipeline task binds its query's
+  /// execution stop token before preparing; without one those waits block as before.
+  void set_preparation_stop(std::stop_token stop) noexcept { _preparation_stop = std::move(stop); }
+  [[nodiscard]] std::stop_token const& preparation_stop() const noexcept
+  {
+    return _preparation_stop;
+  }
 
   /**
    * @brief Identify the concrete subclass at runtime.
@@ -261,6 +270,7 @@ class operator_data {
   // Optional while constructing an input; overwritten for each task invocation,
   // including after row-preserving materialization or a downstream task boundary.
   std::optional<delivery_metadata> _delivery;
+  std::stop_token _preparation_stop;
   /// Producer-assigned device preference; nullopt until set_preferred_device_id.
   std::optional<int> _preferred_device_id;
 };

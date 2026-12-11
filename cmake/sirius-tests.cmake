@@ -210,6 +210,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/cpp/scan_manager/test_memory_prefetcher_health.cpp
     test/cpp/expression_evaluator/test_nvrtc_lifetime_fault.cpp
     test/cpp/operator/test_dynamic_filter_accumulation_fault.cpp
+    test/cpp/exec/test_shutdown_device_selection_fault.cpp
     test/cpp/utils/cuda_status_fault.cpp
     src/sirius_extension_entry.cpp
     test/cpp/utils/sirius_extension_loader.cpp)
@@ -232,6 +233,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--allow-multiple-definition"
     "LINKER:--wrap=cudaStreamWaitEvent"
     "LINKER:--wrap=cudaDeviceSynchronize"
+    "LINKER:--wrap=cudaSetDevice"
     "LINKER:--wrap=cudaEventSynchronize"
     "LINKER:--wrap=cudaMemPoolGetAccess"
     "LINKER:--wrap=cudaMemcpyAsync"

@@ -24,6 +24,7 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/planner/table_filter.hpp>
 #include <duckdb/storage/data_table.hpp>
+#include <duckdb/storage/table/row_group_segment_tree.hpp>
 #include <op/scan/duckdb_native_metadata.hpp>
 #include <op/scan/duckdb_native_metadata_cache.hpp>
 #include <utils/table_filter_test_utils.hpp>
@@ -1082,5 +1083,46 @@ TEST_CASE("prepared walks survive concurrent commits and settle exactly",
     total += rg.row_count;
   }
   REQUIRE(total == static_cast<duckdb::idx_t>(300000 + committed_batches.load() * 100000));
+  exec_ok(con, "COMMIT");
+}
+
+TEST_CASE("an uncached walk plan does not keep DuckDB row groups alive",
+          "[scan][duckdb_native_metadata_cache][unsafe_completion]")
+{
+  auto& cache = duckdb_native_metadata_cache::instance();
+  cache.clear();
+  auto [db_owner, con] = sirius::make_test_db_and_connection();
+  exec_ok(con, "CREATE TABLE t3c_rg_refs(a INTEGER)");
+  exec_ok(con, "INSERT INTO t3c_rg_refs SELECT range FROM range(0, 300000)");
+  exec_ok(con, "CHECKPOINT");
+  exec_ok(con, "BEGIN TRANSACTION");
+  auto& storage = get_storage_in_txn(con, "t3c_rg_refs");
+
+  std::vector<projected_column> cols = {real_col(0)};
+  auto const types                   = int_types(1);
+  // A pushed-down filter makes prepare read every row group's statistics.
+  auto ctx = make_constant_filter(
+    0, 0, duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO, duckdb::Value::INTEGER(250000));
+
+  // Strong references to the first row group. The lookup holds none of its own on return.
+  auto row_group_references = [&] {
+    auto node = storage.GetRowGroupCollection()->GetRowGroups()->GetSegmentByIndex(0);
+    REQUIRE(node);
+    return node->ReferenceNode().use_count();
+  };
+  auto const before = row_group_references();
+
+  // Only the uncached prepare reads the row-group handles.
+  cache_disable_guard guard(true);
+  auto const bypasses = cache.bypasses();
+  auto plan =
+    prepare_duckdb_native_walk(storage, *con.context, cols, types, &ctx.filters, &ctx.column_ids);
+  REQUIRE(plan.viable);
+  REQUIRE(cache.bypasses() == bypasses + 1);
+  REQUIRE(plan.pruned_row_groups > 0);
+
+  // The plan is still alive: a plan retained past database close must not hold row groups,
+  // whose loaded segments own persistent block handles.
+  CHECK(row_group_references() == before);
   exec_ok(con, "COMMIT");
 }

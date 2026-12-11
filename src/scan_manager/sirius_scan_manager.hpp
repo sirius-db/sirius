@@ -699,7 +699,13 @@ class sirius_scan_manager {
   /// \brief Start the worker thread pool. Idempotent.
   void start();
 
-  /// \brief Stop the worker thread pool and the driver. Idempotent.
+  /// \brief Drain every query's scan work, then stop the worker thread pools and the driver.
+  /// Query providers and checkpoint keys stay registered: the caller releases them with
+  /// reset_all() once it has checked GPU completion. Idempotent.
+  void stop_workers();
+
+  /// \brief stop_workers(), then release every query's providers and checkpoint keys.
+  /// Idempotent.
   void stop();
 
   /// \brief Pin (or extend) the GPU-tier entry for a table.

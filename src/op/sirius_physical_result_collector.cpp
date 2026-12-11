@@ -17,6 +17,7 @@
 // sirius
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
+#include <helper/database_bound_collection.hpp>
 #include <helper/type_conversions.hpp>
 #include <op/result/host_table_chunk_reader.hpp>
 #include <op/sirius_physical_result_collector.hpp>
@@ -45,19 +46,20 @@ namespace sirius {
 namespace op {
 
 sirius_physical_result_collector::sirius_physical_result_collector(
-  ::sirius::sirius_prepared_statement_data& data)
+  duckdb::shared_ptr<::sirius::sirius_prepared_statement_data> data)
   : sirius_physical_operator(SiriusPhysicalOperatorType::RESULT_COLLECTOR,
                              {sirius::logical_type::make(sirius::type_id::BOOLEAN)},
                              0),
-    statement_type(data.prepared->statement_type),
-    properties(data.prepared->properties),
-    plan(*data.sirius_physical_plan),
-    names(data.prepared->names)
+    statement(std::move(data)),
+    statement_type(statement->prepared->statement_type),
+    properties(statement->prepared->properties),
+    plan(*statement->sirius_physical_plan),
+    names(statement->prepared->names)
 {
-  this->types = sirius::from_duckdb_vec(data.prepared->types);
+  this->types = sirius::from_duckdb_vec(statement->prepared->types);
   // Full DuckDB types incl. nested children — sirius::logical_type cannot
   // represent them.
-  this->result_column_types = data.prepared->types;
+  this->result_column_types = statement->prepared->types;
 }
 
 std::unique_ptr<operator_data> sirius_physical_result_collector::execute(
@@ -93,10 +95,10 @@ void sirius_physical_result_collector::build_pipelines(
 }
 
 sirius_physical_materialized_collector::sirius_physical_materialized_collector(
-  ::sirius::sirius_prepared_statement_data& data, duckdb::ClientContext& client_ctx)
-  : sirius_physical_result_collector(data),
-    result_collection(
-      duckdb::make_uniq<duckdb::ColumnDataCollection>(client_ctx, result_column_types)),
+  duckdb::shared_ptr<::sirius::sirius_prepared_statement_data> data,
+  duckdb::ClientContext& client_ctx)
+  : sirius_physical_result_collector(std::move(data)),
+    result_collection(make_database_bound_collection(client_ctx, result_column_types)),
     _client_ctx(client_ctx)
 {
 }
@@ -108,8 +110,7 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_physical_materialized_collector::
   std::lock_guard<std::mutex> guard(lock);
   // Return an empty result collection if the result_collection is null (from a move)
   if (!result_collection) {
-    result_collection =
-      duckdb::make_uniq<duckdb::ColumnDataCollection>(_client_ctx, result_column_types);
+    result_collection = make_database_bound_collection(_client_ctx, result_column_types);
   }
 
   // All producer tasks have finished before get_result(). Sparse positions are intentional.
@@ -231,9 +232,10 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
     }
 
     host_table_chunk_reader chunk_reader(_client_ctx, host_table, result_column_types);
-    duckdb::ColumnDataCollection local_collection(_client_ctx, result_column_types);
+    // Combine() moves these segments, with their allocator, into the retained result.
+    auto local_collection = make_database_bound_collection(_client_ctx, result_column_types);
     duckdb::ColumnDataAppendState append_state;
-    local_collection.InitializeAppend(append_state);
+    local_collection->InitializeAppend(append_state);
 
     // Append into a task-local collection so chunk copies do not hold the shared lock.
     while (true) {
@@ -245,22 +247,20 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
       duckdb::DataChunk chunk;
       if (!chunk_reader.get_next_chunk(chunk)) { break; }
 
-      local_collection.Append(append_state, chunk);
+      local_collection->Append(append_state, chunk);
     }
 
     // Combine moves the local segments into the result collection without copying their rows.
     std::lock_guard<std::mutex> guard(lock);
     if (!result_collection) {
-      result_collection =
-        duckdb::make_uniq<duckdb::ColumnDataCollection>(_client_ctx, result_column_types);
+      result_collection = make_database_bound_collection(_client_ctx, result_column_types);
     }
     if (position) {
-      auto collection =
-        duckdb::make_uniq<duckdb::ColumnDataCollection>(_client_ctx, result_column_types);
-      collection->Combine(local_collection);
+      auto collection = make_database_bound_collection(_client_ctx, result_column_types);
+      collection->Combine(*local_collection);
       _positioned_collections.emplace(*position, std::move(collection));
     } else {
-      result_collection->Combine(local_collection);
+      result_collection->Combine(*local_collection);
     }
   };
 

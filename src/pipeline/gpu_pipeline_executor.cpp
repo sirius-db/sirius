@@ -19,6 +19,7 @@
 #include "creator/task_creator.hpp"
 #include "cucascade/memory/stream_pool.hpp"
 #include "cuda/device_health.hpp"
+#include "cuda/gpu_completion.hpp"
 #include "cuda_runtime_api.h"
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/leased_callable.hpp"
@@ -221,11 +222,20 @@ void gpu_pipeline_executor::process_task(
       _memory_space->get_available_memory(),
       _memory_space->get_total_reserved_memory(),
       _memory_space->get_max_memory());
-    // Try without blocking first, purely so the blocking case can be reported.
-    // make_reservation() parks until the memory frees up, and a listener told
-    // only once it returns learns nothing it can act on -- by then the stall it
-    // would have exploited is over.  A reservation that succeeds outright is the
-    // common case and raises nothing.
+    // Retained unsafe work may never return its reservation. Do not enter the allocator's
+    // uncancellable wait: retirement must still drain the manager's host work lease.
+    // TODO: wait on the space's notification channel with a timeout once cuCascade exposes
+    // one. Until then this retries every millisecond; cancellation wakes it at once.
+    auto reserve_while_running = [&]() -> std::unique_ptr<cucascade::memory::reservation> {
+      while (_running && _query_lifecycle.accepts_work(query_id)) {
+        auto result = _memory_space->make_reservation_or_null(bytes_needs);
+        if (result) return result;
+        if (_memory_space->get_active_reservation_count() == 0)
+          return _memory_space->make_reservation_upto(bytes_needs);
+        if (_query_lifecycle.wait_for_quiescing(query_id, std::chrono::milliseconds(1))) break;
+      }
+      return nullptr;
+    };
     auto reservation = _memory_space->make_reservation_or_null(bytes_needs);
     exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
     if (!reservation || reservation->size() < bytes_needs) {
@@ -245,9 +255,22 @@ void gpu_pipeline_executor::process_task(
           _memory_space != nullptr ? _memory_space->get_device_id() : -1,
           bytes_needs);
       }
-      reservation = _memory_space->make_reservation(bytes_needs);
+      reservation = reserve_while_running();
     }
+    // Cancellation, a runtime failure or executor stop ended the wait. The query already has its
+    // outcome, so its remaining tasks are dropped without an ERROR line each.
+    auto cancelled_before_dispatch = [&] {
+      if (_running && _query_lifecycle.accepts_work(query_id)) return false;
+      // After a runtime failure the query thread reports the typed runtime-unavailable error
+      // from its health check. A string here would win the completion first and hide it, so an
+      // S3 query would report an unsupported fallback instead of the device failure. Failed
+      // health is published before queries quiesce, so it is visible here.
+      if (iteration_completion && !_query_lifecycle.runtime_failed())
+        iteration_completion->report_error("GPU task cancelled before dispatch");
+      return true;
+    };
     if (!reservation) {
+      if (cancelled_before_dispatch()) return;
       SIRIUS_LOG_ERROR("GPU Pipeline Executor: Failed to acquire memory reservation for task {}",
                        gpu_task->get_task_id());
       if (auto handler = gpu_task->get_completion_handler()) {
@@ -299,13 +322,15 @@ void gpu_pipeline_executor::process_task(
       try {
         freed =
           _downgrade_executor
-            ->request_downgrade([mem_space, bytes_needs, &new_reservation, &reservation_mutex]() {
-              std::lock_guard<std::mutex> lock(reservation_mutex);
-              if (new_reservation) { return true; }
-              auto res = mem_space->make_reservation_or_null(bytes_needs);
-              if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
-              return new_reservation != nullptr;
-            })
+            ->request_downgrade(
+              [this, query_id, mem_space, bytes_needs, &new_reservation, &reservation_mutex]() {
+                std::lock_guard<std::mutex> lock(reservation_mutex);
+                if (!_running || !_query_lifecycle.accepts_work(query_id)) return true;
+                if (new_reservation) { return true; }
+                auto res = mem_space->make_reservation_or_null(bytes_needs);
+                if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
+                return new_reservation != nullptr;
+              })
             .get();
       } catch (const std::exception& e) {
         if (_query_lifecycle.report_failure(std::current_exception(),
@@ -330,7 +355,7 @@ void gpu_pipeline_executor::process_task(
         reservation = std::move(new_reservation);
       } else {
         // Predicate never succeeded — try one final reservation attempt
-        reservation = _memory_space->make_reservation(bytes_needs);
+        reservation = reserve_while_running();
       }
 
       // One INFO line per executor-driven (reserve-path) downgrade. The shortfall
@@ -349,6 +374,7 @@ void gpu_pipeline_executor::process_task(
         reservation ? (reservation->size() >= bytes_needs ? "satisfied" : "partial") : "failed");
 
       if (!reservation) {
+        if (cancelled_before_dispatch()) return;
         SIRIUS_LOG_ERROR(
           "GPU Pipeline Executor: Failed to acquire memory reservation after "
           "downgrade for task {} (freed {} bytes)",
@@ -384,6 +410,7 @@ void gpu_pipeline_executor::process_task(
         gpu_task->get_task_id(),
         reservation->size());
     }
+    if (cancelled_before_dispatch()) return;
     memory_wait_activity.reset();
     if (auto* local_state = dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(
           gpu_task->local_state())) {
@@ -407,7 +434,28 @@ void gpu_pipeline_executor::process_task(
     // before query cleanup drains the queues. Copied (not moved) into the lambda so the catch
     // blocks below still have it if dispatch itself throws.
     auto completion = iteration_completion;
-    auto work       = pipeline_task->take_work_lease();
+    struct execution_owners {
+      static void* operator new(std::size_t size)
+      {
+        if (auto* hooks = gpu_completion_test_hooks::current;
+            hooks && hooks->before_task_owner_allocation)
+          hooks->before_task_owner_allocation();
+        return ::operator new(size);
+      }
+      static void operator delete(void* owner) noexcept { ::operator delete(owner); }
+      execution_owners(cucascade::memory::borrowed_stream&& stream,
+                       std::unique_ptr<parallel::itask>&& task) noexcept
+        : stream(std::move(stream)), task(std::move(task))
+      {
+      }
+      cucascade::memory::borrowed_stream stream;
+      std::unique_ptr<parallel::itask> task;
+      std::unique_ptr<op::operator_data> retry_input;
+    };
+    // Allocate the retention owner before any task work can be submitted to the GPU.
+    auto owners =
+      std::make_unique<execution_owners>(std::move(exc_stream), std::move(pipeline_task));
+    auto work = owners->task->take_work_lease();
     exec::dispatch_with_work(
       *_bounded_pool,
       std::move(slot),
@@ -419,11 +467,12 @@ void gpu_pipeline_executor::process_task(
       },
       [this,
        query_id,
-       task       = std::move(pipeline_task),
-       exc_stream = std::move(exc_stream),
+       owners     = std::move(owners),
        consumers  = std::move(output_consumers),
        completion = std::move(completion),
        pipeline]() mutable {
+        auto& task       = owners->task;
+        auto& exc_stream = owners->stream;
         // The enclosing leased callable retains all captures through this error boundary.
         try {
           try {
@@ -431,25 +480,21 @@ void gpu_pipeline_executor::process_task(
             task->execute(::cuda::stream_ref{exc_stream.get()});
             _tasks_executed.fetch_add(1, std::memory_order_relaxed);
           } catch (task_reschedule_exception& ex) {
-            // Only THIS query's error state suppresses the reschedule. Previously one query's
-            // failure silently stopped every other query's tasks from rescheduling.
+            // Cancellation may already have won the query result, but it cannot release an
+            // intermediate input until submitted work has completed.
+            auto retry_completion =
+              join_gpu_work(::cuda::stream_ref{exc_stream.get()}, gpu_completion_point::retry);
+            if (!retry_completion) {
+              owners->retry_input = ex.release_intermediate_data();
+              retry_completion.error.remember_prior_error(std::current_exception());
+              throw retry_completion.error;
+            }
             if (completion && completion->has_error()) { return; }
             auto* gpu_task = cast_to_gpu_pipeline_task(task.get());
             if (!gpu_task) {
-              SIRIUS_LOG_ERROR("GPU Pipeline Executor: Failed to cast task for reschedule");
-              if (completion) {
-                completion->report_error(
-                  "GPU Pipeline Executor: Failed to cast task for reschedule");
-              }
+              if (completion) completion->report_error("GPU Pipeline Executor: invalid retry task");
               return;
             }
-
-            // Sync the stream to ensure all memory is released before the reschedule.
-            auto const status = cudaStreamSynchronize(exc_stream.get().get());
-            check_cuda_health(status);
-            if (status != cudaSuccess)
-              throw std::runtime_error(std::string("CUDA retry synchronization failed: ") +
-                                       cudaGetErrorName(status));
 
             // Determine retry count and original task ID for this rescheduled attempt.
             auto* cur_local = dynamic_cast<gpu_pipeline_task_local_state*>(gpu_task->local_state());
@@ -589,16 +634,28 @@ void gpu_pipeline_executor::process_task(
           }
         } catch (...) {
           auto error = std::current_exception();
-          _query_lifecycle.report_failure(error, query_id);
+          // Read before this report: a task that fails after its query already has an outcome,
+          // such as one stopped while waiting for a batch, is not a new failure.
+          bool const query_already_failed = completion && completion->has_error();
+          bool const runtime_failure      = _query_lifecycle.report_failure(error, query_id);
+          if (is_unjoined_gpu_work(error)) retain_unjoined_owner(owners);
           if (completion)
             completion->report_error(error, transparent::late_failure_cause::gpu_error);
+          // Reporting and retention above are unconditional. Only the log level differs: fatal
+          // device errors and unconfirmed completion always log at ERROR.
+          bool const follow_on = query_already_failed && !runtime_failure;
           log::log_noexcept([&] {
+            std::string what = "unknown error";
             try {
               std::rethrow_exception(error);
             } catch (std::exception const& e) {
-              SIRIUS_LOG_ERROR("GPU task execution, retry or completion failed: {}", e.what());
+              what = e.what();
             } catch (...) {
-              SIRIUS_LOG_ERROR("GPU task execution, retry or completion failed: unknown error");
+            }
+            if (follow_on) {
+              SIRIUS_LOG_DEBUG("GPU task failed after its query had already failed: {}", what);
+            } else {
+              SIRIUS_LOG_ERROR("GPU task execution, retry or completion failed: {}", what);
             }
           });
         }

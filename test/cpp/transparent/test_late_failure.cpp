@@ -15,16 +15,23 @@
  */
 
 #include "catch.hpp"
+#include "cuda/gpu_completion.hpp"
+#include "helper/database_bound_collection.hpp"
+#include "helper/type_conversions.hpp"
+#include "op/sirius_physical_gpu_values.hpp"
 #include "pipeline/completion_handler.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/preparation_coordinator.hpp"
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
+#include "sirius_interface.hpp"
 #include "transparent/replay_admission.hpp"
 #include "utils/duckdb_table_identity.hpp"
 #include "utils/gpu_execution_fixture.hpp"
 #include "utils/isolated_checkpoint_test.hpp"
 #include "utils/log_test_utils.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/pipeline_conversion_test_utils.hpp"
 #include "utils/transparent_execution_test_utils.hpp"
 
 #include <cucascade/io/io_errors.hpp>
@@ -34,8 +41,12 @@
 
 #include <array>
 #include <barrier>
+#include <functional>
 #include <future>
+#include <memory>
+#include <string>
 #include <thread>
+#include <utility>
 
 using namespace sirius::transparent;
 
@@ -588,6 +599,226 @@ void retire_test_reader(sirius::pipeline::completion_handler& completion,
   CHECK(coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
 }
 }  // namespace
+
+namespace {
+// A real multi-row GPU_VALUES source that owns an observable resource. When armed, the task
+// reports its sink completion as unconfirmed after the real stream wait succeeds, so the result
+// collector has already appended the rows to its buffer-managed collections.
+class observed_gpu_values final : public sirius::op::sirius_physical_gpu_values {
+ public:
+  observed_gpu_values(duckdb::vector<sirius::logical_type> types,
+                      duckdb::idx_t cardinality,
+                      duckdb::unique_ptr<duckdb::ColumnDataCollection> rows,
+                      std::shared_ptr<int> token,
+                      bool unconfirmed)
+    : sirius_physical_gpu_values(std::move(types), cardinality, std::move(rows)),
+      token_(std::move(token)),
+      unconfirmed_(unconfirmed)
+  {
+  }
+  std::unique_ptr<sirius::op::operator_data> execute(sirius::op::operator_data const& input,
+                                                     ::cuda::stream_ref stream) override
+  {
+    auto output = sirius_physical_gpu_values::execute(input, stream);
+    if (unconfirmed_) {
+      // The same task publishes to the sink on this worker thread after execute() returns. The
+      // hook outlives this call, so it fails only the next sink observation and then disarms.
+      static thread_local sirius::gpu_completion_test_hooks hooks;
+      hooks.fail = [armed = true](sirius::gpu_completion_point point) mutable {
+        return point == sirius::gpu_completion_point::sink && std::exchange(armed, false);
+      };
+    }
+    return output;
+  }
+
+ private:
+  std::shared_ptr<int> token_;
+  bool unconfirmed_;
+};
+}  // namespace
+
+TEST_CASE("A SELECT with unconfirmed GPU completion keeps its operator tree",
+          "[integration][transparent][late_failure][unsafe_completion]")
+{
+  // An unconfirmed completion latches the runtime unavailable, so each case gets a fresh process.
+  auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
+  auto variant      = child && *child ? std::stoi(child) : GENERATE(0, 1);
+  if (sirius::test::run_isolated(std::to_string(variant))) return;
+  bool const unconfirmed = variant == 0;
+  CAPTURE(unconfirmed);
+  // Outlives the database: the operator tree is the only owner of the token.
+  std::weak_ptr<int> source;
+  {
+    sirius::test::GpuExecutionFixture fixture;
+    auto& con             = fixture.con;
+    auto state            = sirius::test::get_registered_sirius_context(*con);
+    std::string const sql = "SELECT * FROM (VALUES (1), (2), (3)) t(x)";
+    con->BeginTransaction();
+    auto extracted = sirius::test::extract_logical_plan_sirius_order(*con->context, sql);
+    // Rows held the way the planner holds VALUES: in a buffer-managed collection.
+    auto rows = sirius::make_database_bound_collection(*con->context, extracted.prepared->types);
+    {
+      duckdb::DataChunk chunk;
+      chunk.Initialize(duckdb::Allocator::DefaultAllocator(), extracted.prepared->types);
+      for (duckdb::idx_t row = 0; row < 3; ++row) {
+        chunk.SetValue(0, row, duckdb::Value::INTEGER(static_cast<int32_t>(row + 1)));
+      }
+      chunk.SetCardinality(3);
+      rows->Append(chunk);
+    }
+    // The test keeps only a weak reference, and the prepared statement's last outside reference
+    // goes to the query interface.
+    auto token    = std::make_shared<int>(42);
+    source        = token;
+    auto prepared = duckdb::make_shared_ptr<sirius::sirius_prepared_statement_data>(
+      extracted.prepared,
+      duckdb::make_uniq<observed_gpu_values>(sirius::from_duckdb_vec(extracted.prepared->types),
+                                             rows->Count(),
+                                             std::move(rows),
+                                             std::move(token),
+                                             unconfirmed));
+    {
+      duckdb::SiriusContext::StandaloneQueryScope window(*state, *con->context, "collector_owner");
+      bool failed = false;
+      try {
+        sirius::sirius_interface iface(*con->context, std::string("collector_owner"));
+        auto result =
+          iface.sirius_execute_query(*con->context, sql, std::move(prepared), window.query_id());
+        REQUIRE(result);
+        failed = result->HasError();
+        if (!failed) { CHECK(result->Collection().Count() == 3); }
+      } catch (duckdb::SiriusRuntimeUnavailableException const&) {
+        // The query thread can observe failed health before the task's error reaches it.
+        failed = true;
+      }
+      CHECK(failed == unconfirmed);
+      if (unconfirmed) {
+        // The interface released its prepared statement, but the retained collector owns it.
+        CHECK_FALSE(source.expired());
+        CHECK_THROWS_WITH(std::move(window).finish(),
+                          Catch::Matchers::ContainsSubstring("GPU work may still run") &&
+                            Catch::Matchers::ContainsSubstring("at sink"));
+        // The tree and the collector's partial result stay until the database closes.
+        CHECK_FALSE(source.expired());
+      } else {
+        // Query cleanup releases the collector, and with it the operator tree.
+        CHECK_NOTHROW(std::move(window).finish());
+        CHECK(source.expired());
+      }
+    }
+    con->Rollback();
+  }
+  // The connection and every outside SiriusContext reference are gone; only the database keeps
+  // the runtime, and through its registry the failed query's tree.
+  CHECK(source.expired() != unconfirmed);
+  // Close the shared database. DuckDB resets its buffer manager before Sirius is destroyed, so
+  // the retained VALUES rows and collector result must already have returned their blocks.
+  REQUIRE(sirius::test::g_integration_env);
+  REQUIRE(sirius::test::g_integration_env->is_active());
+  sirius::test::g_integration_env->pause();
+  CHECK(source.expired());
+}
+
+TEST_CASE("A planned multi-row VALUES can outlive the database",
+          "[integration][transparent][late_failure][unsafe_completion]")
+{
+  // Closing the shared database could crash the process, so run in a fresh one.
+  if (sirius::test::run_isolated()) return;
+  // The planner allocates the VALUES rows. A retained plan can be destroyed after the database.
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan;
+  {
+    sirius::test::GpuExecutionFixture fixture;
+    auto& con = *fixture.con;
+    con.BeginTransaction();
+    auto extracted = sirius::test::extract_logical_plan_sirius_order(
+      *con.context, "SELECT * FROM (VALUES (1), (2), (3)) t(x)");
+    sirius::planner::sirius_physical_plan_generator generator(*con.context);
+    plan = generator.create_plan(std::move(extracted.logical_plan));
+    std::function<bool(sirius::op::sirius_physical_operator const&)> holds_values =
+      [&](sirius::op::sirius_physical_operator const& op) {
+        using type = sirius::op::SiriusPhysicalOperatorType;
+        if (op.type == type::GPU_VALUES || op.type == type::COLUMN_DATA_SCAN) return true;
+        for (auto const& child : op.children)
+          if (child && holds_values(*child)) return true;
+        return false;
+      };
+    REQUIRE(plan);
+    REQUIRE(holds_values(*plan));
+    con.Rollback();
+  }
+  REQUIRE(sirius::test::g_integration_env);
+  REQUIRE(sirius::test::g_integration_env->is_active());
+  sirius::test::g_integration_env->pause();
+  // With the default lifetime this returns the rows' blocks to the destroyed buffer manager.
+  plan.reset();
+}
+
+TEST_CASE("Only the query with unconfirmed GPU completion keeps its resources",
+          "[integration][transparent][late_failure][unsafe_completion]")
+{
+  // The failure latches the runtime unavailable, so each case gets a fresh process.
+  auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
+  auto variant      = child && *child ? std::stoi(child) : GENERATE(0, 1, 2);
+  if (sirius::test::run_isolated(std::to_string(variant))) return;
+  // 0: the window's own work is unconfirmed. 1: only another registered query's is.
+  // 2: another query fails the runtime first; the window, which already has a terminal error,
+  //    then reports its own unconfirmed completion through its handle.
+  bool const late_own_report = variant == 2;
+  bool const own_failure     = variant != 1;
+  CAPTURE(variant);
+  sirius::test::duckdb_identity_fixture checkpoint_storage;
+  sirius::test::GpuExecutionFixture fixture;
+  auto& con        = fixture.con;
+  auto state       = sirius::test::get_registered_sirius_context(*con);
+  auto& lifecycle  = state->get_query_lifecycle_registry();
+  auto const other = sirius::make_query_id(4242);
+  lifecycle.open_query(other);
+  std::weak_ptr<int> resource;
+  auto query_id = sirius::make_query_id(0);
+  {
+    duckdb::SiriusContext::StandaloneQueryScope window(*state, *con->context, "unconfirmed");
+    query_id = window.query_id();
+    REQUIRE(query_id != other);
+    checkpoint_storage.con.BeginTransaction();
+    auto& table = duckdb::Catalog::GetEntry<duckdb::DuckTableEntry>(
+      *checkpoint_storage.con.context, "", "main", "identity_t");
+    state->get_scan_manager().acquire_checkpoint_key(query_id, table.GetStorage().GetAttached());
+    checkpoint_storage.con.Rollback();
+    auto owned = std::make_shared<int>(42);
+    resource   = owned;
+    lifecycle.retain_resources(query_id, std::move(owned));
+
+    REQUIRE(
+      lifecycle.report_failure(std::make_exception_ptr(sirius::unjoined_gpu_work{
+                                 cudaErrorIllegalAddress, sirius::gpu_completion_point::execute}),
+                               own_failure && !late_own_report ? query_id : other));
+    CHECK(state->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE);
+    if (late_own_report) {
+      // The query's completion already has a winner, so its error callback will not run again;
+      // only the handle's own report can record what follows.
+      window.report_failure(std::make_exception_ptr(std::runtime_error("query failed first")));
+      window.report_failure(std::make_exception_ptr(
+        sirius::unjoined_gpu_work{cudaErrorLaunchFailure, sirius::gpu_completion_point::sink}));
+      // The runtime keeps the other query's failure as its first cause.
+      auto const cause = lifecycle.runtime_failure_message();
+      CHECK(cause.find("cudaErrorIllegalAddress") != std::string::npos);
+      CHECK(cause.find("cudaErrorLaunchFailure") == std::string::npos);
+      CHECK_THROWS_WITH(std::move(window).finish(),
+                        Catch::Matchers::ContainsSubstring("sink") &&
+                          Catch::Matchers::ContainsSubstring("cudaErrorLaunchFailure"));
+    } else if (own_failure) {
+      // The error names the stage and CUDA status instead of a generic completion failure.
+      CHECK_THROWS_WITH(std::move(window).finish(),
+                        Catch::Matchers::ContainsSubstring("execute") &&
+                          Catch::Matchers::ContainsSubstring("cudaErrorIllegalAddress"));
+    } else {
+      // This query confirmed its own work: cleanup completes, which is what CPU replay needs.
+      CHECK(std::move(window).finish().lease_release().keys_released == 1);
+    }
+  }
+  CHECK(resource.expired() != own_failure);
+  CHECK(state->get_scan_manager().checkpoint_key_count(query_id) == (own_failure ? 1 : 0));
+}
 
 TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
           "[integration][transparent][preparation_cleanup]")

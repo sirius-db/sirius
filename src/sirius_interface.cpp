@@ -142,8 +142,8 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
         throw;
       }
     }
-    auto collector =
-      duckdb::make_uniq<op::sirius_physical_materialized_collector>(prepared, context);
+    auto collector = duckdb::make_uniq<op::sirius_physical_materialized_collector>(
+      sirius_active_query->sirius_prepared, context);
     D_ASSERT(collector->result_column_types == prepared.prepared->types);
     engine.initialize(std::move(collector));
     engine.execute();

@@ -84,6 +84,7 @@ set(TEST_SOURCES
     test/cpp/exec/test_batch_stream.cpp
     test/cpp/exec/test_bounded_thread_pool.cpp
     test/cpp/exec/test_inspectable_mpsc.cpp
+    test/cpp/exec/test_gpu_completion_lifetime.cpp
     test/cpp/exec/test_query_lifecycle_registry.cpp
     test/cpp/exec/test_query_admission.cpp
     test/cpp/exec/test_scoped_dispatcher.cpp
@@ -140,6 +141,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
     test/cpp/helper/test_column_data_buffer.cpp
     test/cpp/helper/test_cudf_utils.cpp
+    test/cpp/helper/test_database_bound_collection.cpp
     test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
     test/cpp/helper/test_numeric_narrowing.cpp

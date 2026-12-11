@@ -170,9 +170,9 @@ struct duckdb_native_walk_plan {
     row_count;  ///< Rows per row group (PartitionStatistics::count); 0 where unavailable.
 
   //===----------Row-group pruning inputs----------===//
-  /// Per-row-group handles used during the serial prepare step for
-  /// statistics pruning.
-  std::vector<duckdb::shared_ptr<duckdb::PartitionRowGroup>> partition_row_groups;
+  // The plan holds no DuckDB row-group handles: statistics pruning reads them from the
+  // partition statistics during prepare. A plan retained past database close must not keep row
+  // groups, whose loaded segments own persistent block handles, alive.
   /// Pushed-down filters and their storage-index mapping. Both non-null and
   /// non-empty enables statistics pruning during prepare.
   const duckdb::TableFilterSet* table_filters           = nullptr;

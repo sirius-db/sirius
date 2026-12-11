@@ -211,3 +211,16 @@ published before the failed-health flag and included in runtime-unavailable erro
 query retirement without retaining the original exception or its resources. Later failures do not
 replace it or overwrite a query's earlier error. Retired submission/work counts are zero because
 they describe outstanding activity, not lifetime totals.
+
+## GPU completion and shutdown
+
+| Condition | Required behavior |
+|---|---|
+| A task reports `unjoined_gpu_work` | Close GPU admission for every query, and retain the task's buffers and streams while the runtime remains alive. With the default per-thread reservation tracking the task's reservation stays with its GPU worker thread, so it is released no later than when the workers stop, before the shutdown waits. |
+| A query's resources are retained | The registry keeps the engine's plan root. A result collector owns the prepared statement whose operator tree it executes, so operator-owned resources (for example hash-join build tables) stay alive with it; a COPY sink is the root of its own tree. The DuckDB collections a plan owns (VALUES rows, collector results) use `THROW_ERROR_AFTER_DATABASE_CLOSES`, so a tree retained past database close no longer returns blocks to the closed buffer manager. |
+| Query cleanup follows unconfirmed completion | The query that reported it keeps its registered resources and checkpoint keys and does not replay on the CPU; its error names the stage, CUDA status and any earlier error. Every other in-flight query stops with a runtime-unavailable error, releases its own state and may replay. A failure that cannot be attributed to a registered query (a shutdown wait, the memory prefetcher) retains every query's resources. Drained host-work counts do not establish GPU completion. |
+| A task waits to convert a batch in place while a retained input holds its read lock | The wait observes the query's stop, so the task fails and returns its work lease instead of blocking retirement. |
+| Runtime shutdown follows unconfirmed completion | Still run every shutdown wait: the earlier failure does not finish work already submitted to other GPUs. Preserve the first recorded failure and complete the existing ordered teardown, including restoring the cuDF pinned resource. |
+| A shutdown wait or device switch fails | Record and log the failure with the target device and CUDA status, then continue with the remaining devices and ordered teardown. A failed switch is never credited as a wait on its target. Runtime destruction still releases the backing resources. |
+
+Resource retention across runtime destruction requires separate runtime ownership. The asynchronous frees that output, batch and stream destructors submit afterwards are joined when the memory manager is destroyed: it synchronizes each managed GPU before releasing its pools.

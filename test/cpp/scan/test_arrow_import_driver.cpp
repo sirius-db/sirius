@@ -2366,8 +2366,14 @@ TEST_CASE("Arrow failed completion retains real backing and its caller resource 
     // Reuse the scan retirement fault seam. It reports a failed join only after
     // real completion, so the test can eventually destroy retained resources safely.
     sirius::op::scan::detail::read_retirement_test_hooks hooks(std::nullopt, true);
-    CHECK_THROWS_AS(h->driver->materialize_metadata_to_table(*input, *space, caller->stream),
-                    sirius::unjoined_gpu_work);
+    try {
+      (void)h->driver->materialize_metadata_to_table(*input, *space, caller->stream);
+      FAIL("expected unconfirmed completion");
+    } catch (sirius::unjoined_gpu_work const& error) {
+      // The real barrier succeeded, so the error names the stage without a CUDA status.
+      CHECK(error.point() == sirius::gpu_completion_point::scan_read);
+      CHECK(error.error_code() == cudaSuccess);
+    }
     REQUIRE(hooks.retained.has_value());
     input.reset();
     h->driver->stop_preparation();
