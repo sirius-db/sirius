@@ -346,3 +346,48 @@ TEST_CASE("a decode stream pool whose start fails starts over on the next use",
   // Two streams here is the pool that later fails a decode with "too few streams".
   CHECK(streams_after == lanes);
 }
+
+TEST_CASE("a compressed decode whose kernel launch finds the device full is an allocation failure",
+          "[compression][cuda_status_fault][multi_gpu]")
+{
+  cross_gpu_decode_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping: needs two GPUs");
+    return;
+  }
+  auto const owned = make_compressed_chunk(*f.owner, /*with_slices=*/true);
+  // The decode on the GPU that holds the chunk reaches the task as it is thrown. The decode on
+  // another GPU goes through retryable_decode, which recognizes this failure by its text too.
+  auto const same_gpu = GENERATE(true, false);
+  CAPTURE(same_gpu);
+  auto const& target = same_gpu ? *f.owner : *f.target;
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{target.get_device_id()}};
+  rmm::cuda_stream stream;
+  auto const decode = [&] {
+    return sirius::converter_registry::get().convert<cucascade::gpu_table_representation>(
+      *owned.chunk, &target, ::cuda::stream_ref{stream.value()});
+  };
+  {
+    fault injection{fault::launch_kernel, cudaErrorMemoryAllocation};
+    CHECK_THROWS_AS(decode(), rmm::out_of_memory);
+    REQUIRE(injection.consumed());
+  }
+  CHECK(cudaPeekAtLastError() == cudaSuccess);
+  stream.synchronize();
+  // The retried task decodes the same chunk and gets its rows.
+  auto const decoded = decode();
+  REQUIRE(decoded != nullptr);
+  auto const view = decoded->get_table_view();
+  REQUIRE(view.num_columns() == 1);
+  REQUIRE(view.num_rows() == kNumRows);
+  std::vector<std::int64_t> values(kNumRows);
+  REQUIRE(cudaMemcpyAsync(values.data(),
+                          view.column(0).data<std::int64_t>(),
+                          values.size() * sizeof(std::int64_t),
+                          cudaMemcpyDeviceToHost,
+                          stream.value()) == cudaSuccess);
+  stream.synchronize();
+  std::vector<std::int64_t> expected(kNumRows);
+  std::iota(expected.begin(), expected.end(), std::int64_t{1000});
+  CHECK(values == expected);
+}
