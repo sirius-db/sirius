@@ -361,86 +361,122 @@ std::optional<expr_ref> gpu_expression_translator::add_expression(
   switch (cudf_type.id()) {
     case cudf::type_id::INT8: {
       return add_literal_expression<cudf::numeric_scalar<int8_t>>(
-        std::get<int8_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<int8_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::INT16: {
       return add_literal_expression<cudf::numeric_scalar<int16_t>>(
-        std::get<int16_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<int16_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::INT32: {
       return add_literal_expression<cudf::numeric_scalar<int32_t>>(
-        std::get<int32_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<int32_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::INT64: {
       return add_literal_expression<cudf::numeric_scalar<int64_t>>(
-        std::get<int64_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<int64_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::UINT8: {
       return add_literal_expression<cudf::numeric_scalar<uint8_t>>(
-        std::get<uint8_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<uint8_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::UINT16: {
       return add_literal_expression<cudf::numeric_scalar<uint16_t>>(
-        std::get<uint16_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<uint16_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::UINT32: {
       return add_literal_expression<cudf::numeric_scalar<uint32_t>>(
-        std::get<uint32_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<uint32_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::UINT64: {
       return add_literal_expression<cudf::numeric_scalar<uint64_t>>(
-        std::get<uint64_t>(alt.payload), true, _stream, _resource_ref);
+        std::get<uint64_t>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::FLOAT32: {
       return add_literal_expression<cudf::numeric_scalar<float>>(
-        std::get<float>(alt.payload), true, _stream, _resource_ref);
+        std::get<float>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::FLOAT64: {
       return add_literal_expression<cudf::numeric_scalar<double>>(
-        std::get<double>(alt.payload), true, _stream, _resource_ref);
+        std::get<double>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::BOOL8: {
       return add_literal_expression<cudf::numeric_scalar<bool>>(
-        std::get<bool>(alt.payload), true, _stream, _resource_ref);
+        std::get<bool>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::STRING: {
       return add_literal_expression<cudf::string_scalar>(
-        std::get<std::string>(alt.payload), true, _stream, _resource_ref);
+        std::get<std::string>(alt.payload),
+        true,
+        _stream,
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::TIMESTAMP_DAYS: {
       return add_literal_expression<cudf::timestamp_scalar<cudf::timestamp_D>>(
         cudf::duration_D{std::get<sirius::date_value>(alt.payload).days},
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::TIMESTAMP_SECONDS: {
       return add_literal_expression<cudf::timestamp_scalar<cudf::timestamp_s>>(
         cudf::duration_s{std::get<sirius::timestamp_sec_value>(alt.payload).value},
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::TIMESTAMP_MILLISECONDS: {
       return add_literal_expression<cudf::timestamp_scalar<cudf::timestamp_ms>>(
         cudf::duration_ms{std::get<sirius::timestamp_ms_value>(alt.payload).value},
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::TIMESTAMP_MICROSECONDS: {
       return add_literal_expression<cudf::timestamp_scalar<cudf::timestamp_us>>(
         cudf::duration_us{std::get<sirius::timestamp_us_value>(alt.payload).value},
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::TIMESTAMP_NANOSECONDS: {
       return add_literal_expression<cudf::timestamp_scalar<cudf::timestamp_ns>>(
         cudf::duration_ns{std::get<sirius::timestamp_ns_value>(alt.payload).value},
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     // cudf decimal type uses negative scale
     case cudf::type_id::DECIMAL32: {
@@ -449,7 +485,7 @@ std::optional<expr_ref> gpu_expression_translator::add_expression(
         numeric::scale_type{-static_cast<int32_t>(alt.return_type().decimal_scale())},
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::DECIMAL64: {
       return add_literal_expression<cudf::fixed_point_scalar<numeric::decimal64>>(
@@ -457,7 +493,7 @@ std::optional<expr_ref> gpu_expression_translator::add_expression(
         numeric::scale_type{-static_cast<int32_t>(alt.return_type().decimal_scale())},
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     case cudf::type_id::DECIMAL128: {
       return add_literal_expression<cudf::fixed_point_scalar<numeric::decimal128>>(
@@ -465,7 +501,7 @@ std::optional<expr_ref> gpu_expression_translator::add_expression(
         numeric::scale_type{cudf_type.scale()},  // HUGEINT is DECIMAL128 with scale 0
         true,
         _stream,
-        _resource_ref);
+        cudf::memory_resources{_resource_ref, _resource_ref});
     }
     default: {
       SIRIUS_LOG_DEBUG("[expression_translator] Unsupported constant type_id: {}",

@@ -340,6 +340,7 @@ struct fake_nullable_entry {
                       std::vector<std::int64_t> const& null_rows,
                       std::string const& name,
                       ::cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr,
                       std::vector<std::size_t> const& unmasked_batches = {})
   {
     entry.tier = cucascade::memory::Tier::GPU;
@@ -358,7 +359,8 @@ struct fake_nullable_entry {
         cudf::data_type{cudf::type_id::INT32},
         static_cast<cudf::size_type>(rows),
         masked ? cudf::mask_state::ALL_VALID : cudf::mask_state::UNALLOCATED,
-        stream);
+        stream,
+        mr);
       cudaMemcpyAsync(col->mutable_view().data<std::int32_t>(),
                       host.data(),
                       host.size() * sizeof(std::int32_t),
@@ -415,7 +417,7 @@ TEST_CASE("a single uncompressed batch may carry nulls, and the mask survives ma
 {
   auto const stream = ::cuda::stream_ref{cudaStream_t{}};
   auto const mr     = rmm::mr::get_current_device_resource_ref();
-  fake_nullable_entry pin({64}, /*null_rows=*/{0, 17, 63}, "c_mktsegment", stream);
+  fake_nullable_entry pin({64}, /*null_rows=*/{0, 17, 63}, "c_mktsegment", stream, mr);
 
   auto const column = resolve_pinned_column(pin.origin());
   REQUIRE(column.has_value());
@@ -459,6 +461,7 @@ TEST_CASE("a multi-batch column carries nulls through the multi-source gather ke
                           /*null_rows=*/{5, 60},
                           "c_mktsegment",
                           stream,
+                          mr,
                           /*unmasked_batches=*/{1});
 
   auto const column = resolve_pinned_column(pin.origin());
@@ -523,7 +526,8 @@ struct fake_compressed_entry {
       auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                            static_cast<cudf::size_type>(rows),
                                            cudf::mask_state::ALL_VALID,
-                                           stream);
+                                           stream,
+                                           mr);
       cudaMemcpyAsync(col->mutable_view().data<std::int32_t>(),
                       host.data(),
                       host.size() * sizeof(std::int32_t),

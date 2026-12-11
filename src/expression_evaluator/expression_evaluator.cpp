@@ -274,7 +274,8 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_ast(expr_ref root_e
   }
   // MATERIALIZE uses a small interpreted AST for floating comparison semantics.
   // Building that AST must not opt a query into the JIT backend.
-  return cudf::compute_column(combined_table_view, root_expr.get(), _stream, _mr);
+  return cudf::compute_column(
+    combined_table_view, root_expr.get(), _stream, cudf::memory_resources{_mr, _mr});
 }
 
 evaluate_result expression_evaluator::materialize_as_ast_column(
@@ -291,8 +292,8 @@ evaluate_result expression_evaluator::evaluate_as_column(sirius::ast::node const
 {
   auto result = evaluate(expr, evaluation_mode::MATERIALIZE);
   if (!result.is_scalar()) { return result; }
-  return evaluate_result(
-    cudf::make_column_from_scalar(result.get_scalar(), _input_table.num_rows(), _stream, _mr));
+  return evaluate_result(cudf::make_column_from_scalar(
+    result.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr}));
 }
 
 void expression_evaluator::release_temporaries(
@@ -314,10 +315,11 @@ std::unique_ptr<cudf::column> expression_evaluator::to_owned_column(evaluate_res
 {
   if (result.is_scalar()) {
     return cudf::make_column_from_scalar(
-      result.get_scalar(), _input_table.num_rows(), _stream, _mr);
+      result.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr});
   }
   if (result.is_column_view()) {
-    return std::make_unique<cudf::column>(result.get_column_view(), _stream, _mr);
+    return std::make_unique<cudf::column>(
+      result.get_column_view(), _stream, cudf::memory_resources{_mr, _mr});
   }
   return result.release_column();
 }
@@ -345,7 +347,8 @@ std::unique_ptr<cudf::column> expression_evaluator::materialize_result_column(
     // cache; an unchanged reference stays a zero-copy view of the input. Copying the view (or
     // releasing an owned column) gives the output table independent columns.
     if (result.is_owned_column()) { return result.release_column(); }
-    return std::make_unique<cudf::column>(result.get_column_view(), _stream, _mr);
+    return std::make_unique<cudf::column>(
+      result.get_column_view(), _stream, cudf::memory_resources{_mr, _mr});
   }
 
   // Cast the `result` from libcudf to the node's return type if `result` has a different
@@ -419,8 +422,8 @@ nvrtc::poison_mask expression_evaluator::select_poison(evaluate_result const& se
     return nvrtc::poison_mask::select(
       selector.get_column_view(), test, std::move(passing), std::move(failing), _stream, _mr);
   }
-  auto const rows =
-    cudf::make_column_from_scalar(selector.get_scalar(), _input_table.num_rows(), _stream, _mr);
+  auto const rows = cudf::make_column_from_scalar(
+    selector.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr});
   return nvrtc::poison_mask::select(
     rows->view(), test, std::move(passing), std::move(failing), _stream, _mr);
 }
@@ -650,14 +653,16 @@ std::unique_ptr<cudf::table> expression_evaluator::select_with_survivors(
   auto selected = sirius::apply_retention_mask(projected_input, mask->view(), _stream, _mr);
 
   auto const rows = input.num_rows();
-  auto positions  = cudf::sequence(rows,
-                                  cudf::numeric_scalar<std::int32_t>(0, true, _stream, _mr),
-                                  cudf::numeric_scalar<std::int32_t>(1, true, _stream, _mr),
-                                  _stream,
-                                  _mr);
+  auto positions  = cudf::sequence(
+    rows,
+    cudf::numeric_scalar<std::int32_t>(0, true, _stream, cudf::memory_resources{_mr, _mr}),
+    cudf::numeric_scalar<std::int32_t>(1, true, _stream, cudf::memory_resources{_mr, _mr}),
+    _stream,
+    cudf::memory_resources{_mr, _mr});
   auto surviving =
     sirius::apply_retention_mask(cudf::table_view{{positions->view()}}, mask->view(), _stream, _mr);
-  survivors = std::make_unique<cudf::column>(surviving->get_column(0), _stream, _mr);
+  survivors = std::make_unique<cudf::column>(
+    surviving->get_column(0), _stream, cudf::memory_resources{_mr, _mr});
   return selected;
 }
 

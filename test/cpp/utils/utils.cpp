@@ -123,12 +123,12 @@ std::unique_ptr<cudf::table> create_cudf_table_with_random_data(
 
         auto d_chars = sirius::copy_column_data_buffer(h_chars.data(), h_chars.size(), stream, mr);
 
-        auto col =
-          cudf::make_strings_column(num_rows,
-                                    std::move(offsets_col),
-                                    sirius::strings_data_buffer(std::move(d_chars)),
-                                    0,
-                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+        auto col = cudf::make_strings_column(
+          num_rows,
+          std::move(offsets_col),
+          sirius::strings_data_buffer(std::move(d_chars)),
+          0,
+          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
         cols.push_back(std::move(col));
         break;
       }

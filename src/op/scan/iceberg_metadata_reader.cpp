@@ -1986,7 +1986,8 @@ std::unique_ptr<cudf::table> read_equality_delete_file(
                              "' maps two key field ids to one column name");
 
   auto opts   = cudf::io::parquet_reader_options::builder().column_names(names).build();
-  auto result = cudf::io::read_parquet(std::move(sources), std::move(footers), opts, stream, mr);
+  auto result = cudf::io::read_parquet(
+    std::move(sources), std::move(footers), opts, stream, cudf::memory_resources{mr, mr});
   if (!result.tbl || result.metadata.schema_info.size() != names.size() ||
       static_cast<std::size_t>(result.tbl->num_columns()) != names.size())
     throw std::runtime_error("[iceberg] Failed to read equality-delete file: " + delete_file_path);
@@ -2008,7 +2009,7 @@ std::unique_ptr<cudf::table> read_equality_delete_file(
       keys[k] = std::move(columns[found]);
     } else if (want && have.id() == cudf::type_id::INT32 && want->id() == cudf::type_id::INT64) {
       // The one promotion Iceberg allows for an integer key: the delete file predates it.
-      keys[k] = cudf::cast(columns[found]->view(), *want, stream, mr);
+      keys[k] = cudf::cast(columns[found]->view(), *want, stream, cudf::memory_resources{mr, mr});
     } else {
       throw std::runtime_error("[iceberg] equality-delete file '" + delete_file_path +
                                "' stores key field id " + std::to_string(key_field_ids[k]) +
@@ -2219,7 +2220,7 @@ void materialize_equality_deletes(duckdb::ClientContext& context,
     auto const packed =
       cudf::pack(data.equality_replicas.front().groups[group_index].delete_table->view(),
                  origin.stream,
-                 origin.mr);
+                 cudf::memory_resources{origin.mr, origin.mr});
     origin.stream.sync();
     for (std::size_t device = 1; device < resources.size(); ++device) {
       auto const& target = resources[device];
@@ -2346,8 +2347,10 @@ EqualityDeleteGroup build_equality_group(std::vector<int32_t> key_field_ids,
     if (static_cast<std::size_t>(view.num_columns()) != key_field_ids.size())
       throw std::invalid_argument("[iceberg] an equality-delete table does not match its keys");
 
-  auto all_rows = (views.size() == 1) ? std::make_unique<cudf::table>(views[0], stream, mr)
-                                      : cudf::concatenate(views, stream, mr);
+  auto all_rows =
+    (views.size() == 1)
+      ? std::make_unique<cudf::table>(views[0], stream, cudf::memory_resources{mr, mr})
+      : cudf::concatenate(views, stream, cudf::memory_resources{mr, mr});
 
   std::vector<cudf::size_type> all_key_indices(static_cast<size_t>(all_rows->num_columns()));
   std::iota(all_key_indices.begin(), all_key_indices.end(), cudf::size_type{0});
@@ -2358,7 +2361,7 @@ EqualityDeleteGroup build_equality_group(std::vector<int32_t> key_field_ids,
                                 cudf::null_equality::EQUAL,
                                 cudf::nan_equality::ALL_EQUAL,
                                 stream,
-                                mr);
+                                cudf::memory_resources{mr, mr});
 
   SIRIUS_LOG_INFO("[iceberg] Equality-delete group over {} key column(s): {} row(s).",
                   key_field_ids.size(),

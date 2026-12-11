@@ -62,15 +62,18 @@ void poison_mask::merge(poison_mask other,
     throw internal_exception(
       "[nvrtc] cannot merge Poison Masks over {} and {} rows", _num_rows, other._num_rows);
   }
-  auto const mine   = cudf::mask_to_bools(bits(), 0, _num_rows, stream, mr);
-  auto const theirs = cudf::mask_to_bools(other.bits(), 0, _num_rows, stream, mr);
+  auto const mine =
+    cudf::mask_to_bools(bits(), 0, _num_rows, stream, cudf::memory_resources{mr, mr});
+  auto const theirs =
+    cudf::mask_to_bools(other.bits(), 0, _num_rows, stream, cudf::memory_resources{mr, mr});
   auto const either = cudf::binary_operation(mine->view(),
                                              theirs->view(),
                                              cudf::binary_operator::LOGICAL_OR,
                                              cudf::data_type{cudf::type_id::BOOL8},
                                              stream,
-                                             mr);
-  _bits             = std::move(cudf::bools_to_mask(either->view(), stream, mr).first);
+                                             cudf::memory_resources{mr, mr});
+  _bits =
+    std::move(cudf::bools_to_mask(either->view(), stream, cudf::memory_resources{mr, mr}).first);
   append_new_sites(_sites, other._sites);
 }
 
@@ -92,22 +95,34 @@ poison_mask poison_mask::select(cudf::column_view const& selector,
   }
 
   auto const as_bools = [&](poison_mask const& mask) {
-    return mask.empty() ? nullptr : cudf::mask_to_bools(mask.bits(), 0, num_rows, stream, mr);
+    return mask.empty() ? nullptr
+                        : cudf::mask_to_bools(
+                            mask.bits(), 0, num_rows, stream, cudf::memory_resources{mr, mr});
   };
   auto const passing_rows = as_bools(passing);
   auto const failing_rows = as_bools(failing);
   // `copy_if_else` takes its first operand where the selector is valid and true, which is
   // `row_test::is_true` as it stands.
-  auto const null_rows = test == row_test::is_null ? cudf::is_null(selector, stream, mr) : nullptr;
+  auto const null_rows     = test == row_test::is_null
+                               ? cudf::is_null(selector, stream, cudf::memory_resources{mr, mr})
+                               : nullptr;
   auto const takes_passing = null_rows ? null_rows->view() : selector;
-  cudf::numeric_scalar<bool> const unpoisoned{false, true, stream, mr};
+  cudf::numeric_scalar<bool> const unpoisoned{false, true, stream, cudf::memory_resources{mr, mr}};
   auto const selected =
-    !failing_rows ? cudf::copy_if_else(passing_rows->view(), unpoisoned, takes_passing, stream, mr)
+    !failing_rows
+      ? cudf::copy_if_else(
+          passing_rows->view(), unpoisoned, takes_passing, stream, cudf::memory_resources{mr, mr})
     : !passing_rows
-      ? cudf::copy_if_else(unpoisoned, failing_rows->view(), takes_passing, stream, mr)
-      : cudf::copy_if_else(passing_rows->view(), failing_rows->view(), takes_passing, stream, mr);
+      ? cudf::copy_if_else(
+          unpoisoned, failing_rows->view(), takes_passing, stream, cudf::memory_resources{mr, mr})
+      : cudf::copy_if_else(passing_rows->view(),
+                           failing_rows->view(),
+                           takes_passing,
+                           stream,
+                           cudf::memory_resources{mr, mr});
 
-  auto [bits, unpoisoned_rows] = cudf::bools_to_mask(selected->view(), stream, mr);
+  auto [bits, unpoisoned_rows] =
+    cudf::bools_to_mask(selected->view(), stream, cudf::memory_resources{mr, mr});
   if (unpoisoned_rows == num_rows) { return {}; }
   poison_mask result;
   result._bits     = std::move(bits);
@@ -122,15 +137,19 @@ std::unique_ptr<cudf::column> poison_mask::true_where_poisoned(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr) const
 {
-  if (empty()) { return std::make_unique<cudf::column>(condition, stream, mr); }
+  if (empty()) {
+    return std::make_unique<cudf::column>(condition, stream, cudf::memory_resources{mr, mr});
+  }
   if (_num_rows != condition.size()) {
     throw internal_exception("[nvrtc] a Poison Mask over {} rows cannot be applied to {} rows",
                              _num_rows,
                              condition.size());
   }
-  auto const poisoned = cudf::mask_to_bools(bits(), 0, _num_rows, stream, mr);
-  cudf::numeric_scalar<bool> const is_true{true, true, stream, mr};
-  return cudf::copy_if_else(is_true, condition, poisoned->view(), stream, mr);
+  auto const poisoned =
+    cudf::mask_to_bools(bits(), 0, _num_rows, stream, cudf::memory_resources{mr, mr});
+  cudf::numeric_scalar<bool> const is_true{true, true, stream, cudf::memory_resources{mr, mr}};
+  return cudf::copy_if_else(
+    is_true, condition, poisoned->view(), stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace sirius::nvrtc

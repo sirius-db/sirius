@@ -43,7 +43,8 @@ std::unique_ptr<cudf::column> make_stddev_state(std::unique_ptr<cudf::column> co
   auto const rows = count->size();
   std::vector<std::unique_ptr<cudf::column>> children;
   if (count->type().id() != cudf::type_id::INT64) {
-    count = cudf::cast(count->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+    count = cudf::cast(
+      count->view(), cudf::data_type{cudf::type_id::INT64}, stream, cudf::memory_resources{mr, mr});
   }
   children.push_back(std::move(count));
   children.push_back(std::move(mean));
@@ -52,9 +53,10 @@ std::unique_ptr<cudf::column> make_stddev_state(std::unique_ptr<cudf::column> co
     rows,
     std::move(children),
     0,
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
     stream,
-    mr);
+    cudf::memory_resources{mr, mr});
 }
 
 std::unique_ptr<cudf::column> local_stddev_state(cudf::column_view input,
@@ -64,24 +66,36 @@ std::unique_ptr<cudf::column> local_stddev_state(cudf::column_view input,
   auto const f64 = cudf::data_type{cudf::type_id::FLOAT64};
   // M2 has no reduce API. Population variance uses the same centered accumulation; multiply
   // by the valid count to recover M2, retaining a zero M2 for singleton partials.
-  auto count = cudf::reduce(input,
+  auto count     = cudf::reduce(input,
                             *cudf::make_count_aggregation<cudf::reduce_aggregation>(),
                             cudf::data_type{cudf::type_id::INT64},
                             stream,
-                            mr);
-  auto mean =
-    cudf::reduce(input, *cudf::make_mean_aggregation<cudf::reduce_aggregation>(), f64, stream, mr);
-  auto variance = cudf::reduce(
-    input, *cudf::make_variance_aggregation<cudf::reduce_aggregation>(0), f64, stream, mr);
-  auto count_col    = cudf::make_column_from_scalar(*count, 1, stream, mr);
-  auto variance_col = cudf::make_column_from_scalar(*variance, 1, stream, mr);
-  auto m2           = cudf::binary_operation(
-    variance_col->view(), *count, cudf::binary_operator::MUL, f64, stream, mr);
-  return make_stddev_state(std::move(count_col),
-                           cudf::make_column_from_scalar(*mean, 1, stream, mr),
-                           std::move(m2),
+                            cudf::memory_resources{mr, mr});
+  auto mean      = cudf::reduce(input,
+                           *cudf::make_mean_aggregation<cudf::reduce_aggregation>(),
+                           f64,
                            stream,
-                           mr);
+                           cudf::memory_resources{mr, mr});
+  auto variance  = cudf::reduce(input,
+                               *cudf::make_variance_aggregation<cudf::reduce_aggregation>(0),
+                               f64,
+                               stream,
+                               cudf::memory_resources{mr, mr});
+  auto count_col = cudf::make_column_from_scalar(*count, 1, stream, cudf::memory_resources{mr, mr});
+  auto variance_col =
+    cudf::make_column_from_scalar(*variance, 1, stream, cudf::memory_resources{mr, mr});
+  auto m2 = cudf::binary_operation(variance_col->view(),
+                                   *count,
+                                   cudf::binary_operator::MUL,
+                                   f64,
+                                   stream,
+                                   cudf::memory_resources{mr, mr});
+  return make_stddev_state(
+    std::move(count_col),
+    cudf::make_column_from_scalar(*mean, 1, stream, cudf::memory_resources{mr, mr}),
+    std::move(m2),
+    stream,
+    mr);
 }
 
 std::unique_ptr<cudf::column> merge_stddev_states(cudf::column_view states,
@@ -90,13 +104,14 @@ std::unique_ptr<cudf::column> merge_stddev_states(cudf::column_view states,
 {
   // cuDF exposes MERGE_M2 only through groupby. The input contains one row per partial,
   // so a constant key here groups the small state column, rather than the original rows.
-  cudf::numeric_scalar<int8_t> zero(0, true, stream, mr);
-  auto keys = cudf::make_column_from_scalar(zero, states.size(), stream, mr);
+  cudf::numeric_scalar<int8_t> zero(0, true, stream, cudf::memory_resources{mr, mr});
+  auto keys =
+    cudf::make_column_from_scalar(zero, states.size(), stream, cudf::memory_resources{mr, mr});
   cudf::groupby::groupby groupby(cudf::table_view{{keys->view()}});
   std::vector<cudf::groupby::aggregation_request> requests(1);
   requests[0].values = states;
   requests[0].aggregations.push_back(cudf::make_merge_m2_aggregation<cudf::groupby_aggregation>());
-  auto result = groupby.aggregate(requests, stream, mr);
+  auto result = groupby.aggregate(requests, stream, cudf::memory_resources{mr, mr});
   return std::move(result.second[0].results[0]);
 }
 
@@ -107,8 +122,8 @@ std::unique_ptr<cudf::column> finalize_stddev(cudf::column_view states,
   cudf::structs_column_view state(states);
   auto count = state.get_sliced_child(0, stream);
   auto m2    = state.get_sliced_child(2, stream);
-  cudf::numeric_scalar<int64_t> one(1, true, stream, mr);
-  cudf::numeric_scalar<double> null(0.0, false, stream, mr);
+  cudf::numeric_scalar<int64_t> one(1, true, stream, cudf::memory_resources{mr, mr});
+  cudf::numeric_scalar<double> null(0.0, false, stream, cudf::memory_resources{mr, mr});
   // Fuse sqrt(M2 / (count - 1)) and the count <= 1 NULL result into one JIT expression.
   // Ordinary floating arithmetic preserves NaN/Inf for the DuckDB-specific check below.
   cudf::ast::tree tree;
@@ -128,25 +143,26 @@ std::unique_ptr<cudf::column> finalize_stddev(cudf::column_view states,
     sirius::cudf_compat::compute_column_jit(cudf::table_view{{count, m2}}, result, stream, mr);
 
   // DuckDB rejects non-finite finalized results (but returns NULL for singleton NaN/Inf).
-  auto nan = cudf::is_nan(output->view(), stream, mr);
-  cudf::numeric_scalar<double> maximum(std::numeric_limits<double>::max(), true, stream, mr);
+  auto nan = cudf::is_nan(output->view(), stream, cudf::memory_resources{mr, mr});
+  cudf::numeric_scalar<double> maximum(
+    std::numeric_limits<double>::max(), true, stream, cudf::memory_resources{mr, mr});
   auto infinite    = cudf::binary_operation(output->view(),
                                          maximum,
                                          cudf::binary_operator::GREATER,
                                          cudf::data_type{cudf::type_id::BOOL8},
                                          stream,
-                                         mr);
+                                         cudf::memory_resources{mr, mr});
   auto invalid     = cudf::binary_operation(nan->view(),
                                         infinite->view(),
                                         cudf::binary_operator::LOGICAL_OR,
                                         cudf::data_type{cudf::type_id::BOOL8},
                                         stream,
-                                        mr);
+                                        cudf::memory_resources{mr, mr});
   auto any_invalid = cudf::reduce(invalid->view(),
                                   *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
                                   cudf::data_type{cudf::type_id::BOOL8},
                                   stream,
-                                  mr);
+                                  cudf::memory_resources{mr, mr});
   if (any_invalid->is_valid(stream) &&
       static_cast<cudf::numeric_scalar<bool> const&>(*any_invalid).value(stream)) {
     throw duckdb::OutOfRangeException("STDDEV_SAMP is out of range!");

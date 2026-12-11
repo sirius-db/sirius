@@ -62,8 +62,11 @@ inline std::unique_ptr<cudf::column> nvcomp_decompress_impl(batched_codec_ops co
                                                             cudf::size_type n_rows,
                                                             decode_frame& frame)
 {
-  auto output = cudf::make_fixed_width_column(
-    orig_type, n_rows, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr());
+  auto output = cudf::make_fixed_width_column(orig_type,
+                                              n_rows,
+                                              cudf::mask_state::UNALLOCATED,
+                                              frame.stream(),
+                                              cudf::memory_resources{frame.mr(), frame.mr()});
   if (n_rows == 0 || compressed_data == nullptr || compressed_size == 0) { return output; }
 
   std::size_t const out_bytes =

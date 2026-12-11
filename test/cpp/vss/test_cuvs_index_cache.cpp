@@ -26,6 +26,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/default_stream.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
@@ -55,10 +56,14 @@ using Metric = cuvs::distance::DistanceType;
 // values child), the per-batch shape build_ivf_flat_index_from_batches expects.
 std::unique_ptr<cudf::column> make_float_list(std::vector<float> const& values,
                                               cudf::size_type n_rows,
-                                              cudf::size_type dim)
+                                              cudf::size_type dim,
+                                              rmm::device_async_resource_ref mr)
 {
-  auto child = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT32}, n_rows * dim, cudf::mask_state::UNALLOCATED);
+  auto child = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                         n_rows * dim,
+                                         cudf::mask_state::UNALLOCATED,
+                                         cudf::get_default_stream(),
+                                         mr);
   cudaMemcpy(child->mutable_view().data<float>(),
              values.data(),
              sizeof(float) * values.size(),
@@ -68,18 +73,22 @@ std::unique_ptr<cudf::column> make_float_list(std::vector<float> const& values,
   for (cudf::size_type i = 0; i <= n_rows; ++i) {
     offsets[static_cast<std::size_t>(i)] = i * dim;
   }
-  auto offsets_col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED);
+  auto offsets_col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                               n_rows + 1,
+                                               cudf::mask_state::UNALLOCATED,
+                                               cudf::get_default_stream(),
+                                               mr);
   cudaMemcpy(offsets_col->mutable_view().data<int32_t>(),
              offsets.data(),
              sizeof(int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
 
-  return cudf::make_lists_column(n_rows,
-                                 std::move(offsets_col),
-                                 std::move(child),
-                                 0,
-                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  return cudf::make_lists_column(
+    n_rows,
+    std::move(offsets_col),
+    std::move(child),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, cudf::get_default_stream(), mr));
 }
 
 // Shared catalog object id for tests that do not vary the table incarnation.
@@ -507,8 +516,11 @@ TEST_CASE("cuvs_index_cache create binds the build to its reservation and leaks 
   // source column is built and the column is kept alive through every assertion, so
   // whatever it costs is already in the baseline and cancels out of the deltas.
   constexpr cudf::size_type dim = 2;
-  auto col                      = make_float_list(
-    {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 10.0f, 10.0f, 11.0f, 10.0f, 10.0f, 11.0f}, 6, dim);
+  auto col =
+    make_float_list({0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 10.0f, 10.0f, 11.0f, 10.0f, 10.0f, 11.0f},
+                    6,
+                    dim,
+                    gpu_space->get_default_allocator());
 
   auto const reserved_before = adaptor->get_total_reserved_bytes();
   auto const alloc_before    = adaptor->get_total_allocated_bytes();
@@ -582,8 +594,10 @@ TEST_CASE("cuvs_index_cache build peak when a list outgrows its 32-row capacity"
     a[i] = static_cast<float>(i);
   }
   std::vector<float> const b(1 * dim, 1.0f);
-  auto batch_a = make_float_list(a, 32, dim);  // fills the list to its 32-row capacity
-  auto batch_b = make_float_list(b, 1, dim);   // the 33rd row forces resize_list to grow it
+  auto batch_a = make_float_list(
+    a, 32, dim, gpu_space->get_default_allocator());  // fills the list to its 32-row capacity
+  auto batch_b = make_float_list(
+    b, 1, dim, gpu_space->get_default_allocator());  // the 33rd row forces resize_list to grow it
 
   std::int64_t const n_rows   = 33;
   std::size_t const footprint = sirius::vss::ivf_flat_reservation_bytes(n_rows, dim, n_lists);
@@ -646,7 +660,7 @@ TEST_CASE("cuvs_index_cache reservation covers the build peak for a large low-di
     for (std::size_t i = 0; i < vals.size(); ++i) {
       vals[i] = static_cast<float>(static_cast<std::size_t>(c) * per + i / dim);
     }
-    cols.push_back(make_float_list(vals, per, dim));
+    cols.push_back(make_float_list(vals, per, dim, gpu_space->get_default_allocator()));
     batches.push_back(cols.back()->view());
   }
 
@@ -793,8 +807,11 @@ TEST_CASE("cuvs_index_cache refused second build leaves the first index holding 
 
   // Build and pin a small l2 index on docs.vec (the first index).
   constexpr cudf::size_type dim = 2;
-  auto col                      = make_float_list(
-    {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 10.0f, 10.0f, 11.0f, 10.0f, 10.0f, 11.0f}, 6, dim);
+  auto col =
+    make_float_list({0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 10.0f, 10.0f, 11.0f, 10.0f, 10.0f, 11.0f},
+                    6,
+                    dim,
+                    gpu_space->get_default_allocator());
 
   auto reservation = cache.reserve_index_memory(2ull << 20, /*preferred_gpu=*/0);
   REQUIRE(reservation != nullptr);

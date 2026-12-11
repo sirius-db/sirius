@@ -282,8 +282,11 @@ int main(int argc, char** argv)
     std::vector<std::string> path_list = paths;
     auto sources = cudf::io::make_datasources(cudf::io::source_info{path_list});
     ms           = time_ms([&] {
-      auto tbl =
-        cudf::io::read_parquet(std::move(sources), std::move(metadatas), read_opts, stream);
+      auto tbl = cudf::io::read_parquet(std::move(sources),
+                                        std::move(metadatas),
+                                        read_opts,
+                                        stream,
+                                        rmm::device_async_resource_ref{async_mr});
     });
   } else {
     // Size the buffer pool to fit the working set, plus headroom.
@@ -319,8 +322,11 @@ int main(int argc, char** argv)
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
 
     ms = time_ms([&] {
-      auto tbl =
-        cudf::io::read_parquet(std::move(sources), std::move(metadatas), read_opts, stream);
+      auto tbl = cudf::io::read_parquet(std::move(sources),
+                                        std::move(metadatas),
+                                        read_opts,
+                                        stream,
+                                        rmm::device_async_resource_ref{async_mr});
     });
 
     // std::cout << "cache summary : " << io_ctx->cache()->summary() <<

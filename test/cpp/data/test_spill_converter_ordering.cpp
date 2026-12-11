@@ -189,12 +189,15 @@ class gated_thread {
 };
 
 /// Build a one-column INT32 batch on `stream`, filled with `value`, and settle it.
-std::unique_ptr<cudf::column> make_settled_column(std::int32_t value, ::cuda::stream_ref stream)
+std::unique_ptr<cudf::column> make_settled_column(std::int32_t value,
+                                                  ::cuda::stream_ref stream,
+                                                  rmm::device_async_resource_ref mr)
 {
   auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                        static_cast<cudf::size_type>(kRows),
                                        cudf::mask_state::UNALLOCATED,
-                                       stream);
+                                       stream,
+                                       mr);
   std::vector<std::int32_t> fill(kRows, value);
   REQUIRE(cudaMemcpyAsync(col->mutable_view().head<void>(),
                           fill.data(),
@@ -251,7 +254,8 @@ std::size_t count_not_expected(std::vector<std::int32_t> const& values)
 void warm_conversion_path()
 {
   rmm::cuda_stream stream;
-  auto batch = wrap_batch(make_settled_column(kExpected, stream), stream);
+  auto batch = wrap_batch(
+    make_settled_column(kExpected, stream, env().gpu_space->get_default_allocator()), stream);
   sirius::convertible_data_batch wrapper(batch);
   REQUIRE(wrapper.convert({env().host_space}, stream, *env().mgr, true).has_value());
   REQUIRE(cudaStreamSynchronize(stream.value()) == cudaSuccess);
@@ -267,7 +271,7 @@ TEST_CASE("downgrade conversion orders after the producer's writer event",
   rmm::cuda_stream producer_stream;
   rmm::cuda_stream downgrade_stream;
 
-  auto col = make_settled_column(kStale, producer_stream);
+  auto col = make_settled_column(kStale, producer_stream, env().gpu_space->get_default_allocator());
 
   delay_state gate;
   std::vector<std::int32_t> final_bytes(kRows, kExpected);
@@ -323,7 +327,9 @@ TEST_CASE("a recorded reader event holds off the downgrade until the read comple
   rmm::cuda_stream reader_stream;
   rmm::cuda_stream downgrade_stream;
 
-  auto batch = wrap_batch(make_settled_column(kExpected, reader_stream), reader_stream);
+  auto batch = wrap_batch(
+    make_settled_column(kExpected, reader_stream, env().gpu_space->get_default_allocator()),
+    reader_stream);
   REQUIRE(cudaStreamSynchronize(reader_stream.value()) == cudaSuccess);
 
   delay_state gate;
@@ -357,7 +363,8 @@ TEST_CASE("a recorded reader event holds off the downgrade until the read comple
     try {
       auto result = wrapper.convert({env().host_space}, downgrade_stream, *env().mgr, true);
       if (!result.has_value()) { throw std::runtime_error("blocking downgrade did not convert"); }
-      rmm::device_buffer poison(kRows * sizeof(std::int32_t), downgrade_stream);
+      rmm::device_buffer poison(
+        kRows * sizeof(std::int32_t), downgrade_stream, env().gpu_space->get_default_allocator());
       throw_if_cuda_error(
         cudaMemsetAsync(
           poison.data(), 0xEE, kRows * sizeof(std::int32_t), downgrade_stream.value()),
@@ -390,20 +397,23 @@ TEST_CASE("a recorded reader event holds off the downgrade until the read comple
 
 namespace {
 
-std::unique_ptr<cudf::column> make_ordering_strings(::cuda::stream_ref stream)
+std::unique_ptr<cudf::column> make_ordering_strings(::cuda::stream_ref stream,
+                                                    rmm::device_async_resource_ref mr)
 {
   std::vector<std::int32_t> offsets{0, 4, 9, 9, 13, 19};
   std::string const chars{"skipalphaBETAsuffix"};
-  auto offset_column = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, offsets.size(), cudf::mask_state::UNALLOCATED, stream);
+  auto offset_column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                                 offsets.size(),
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 mr);
   REQUIRE(cudaMemcpyAsync(offset_column->mutable_view().head<void>(),
                           offsets.data(),
                           offsets.size() * sizeof(std::int32_t),
                           cudaMemcpyHostToDevice,
                           stream.get()) == cudaSuccess);
-  auto data = sirius::copy_column_data_buffer(
-    chars.data(), chars.size(), stream, cudf::get_current_device_resource_ref());
-  auto mask                      = cudf::create_null_mask(5, cudf::mask_state::ALL_VALID, stream);
+  auto data = sirius::copy_column_data_buffer(chars.data(), chars.size(), stream, mr);
+  auto mask = cudf::create_null_mask(5, cudf::mask_state::ALL_VALID, stream, mr);
   cudf::bitmask_type const valid = 0b11011;
   REQUIRE(
     cudaMemcpyAsync(mask.data(), &valid, sizeof(valid), cudaMemcpyHostToDevice, stream.get()) ==
@@ -415,7 +425,8 @@ std::unique_ptr<cudf::column> make_ordering_strings(::cuda::stream_ref stream)
 
 void require_column_bytes(cudf::column_view expected,
                           cudf::column_view actual,
-                          ::cuda::stream_ref stream)
+                          ::cuda::stream_ref stream,
+                          rmm::device_async_resource_ref mr)
 {
   REQUIRE(actual.type() == expected.type());
   REQUIRE(actual.size() == expected.size());
@@ -448,8 +459,8 @@ void require_column_bytes(cudf::column_view expected,
     REQUIRE(actual.num_children() == 1);
     REQUIRE(expected.num_children() == 1);
     // The host-to-GPU converter promotes string offsets to INT64; compare their exact values.
-    auto offsets = cudf::cast(expected.child(0), actual.child(0).type(), stream);
-    require_column_bytes(offsets->view(), actual.child(0), stream);
+    auto offsets = cudf::cast(expected.child(0), actual.child(0).type(), stream, mr);
+    require_column_bytes(offsets->view(), actual.child(0), stream, mr);
     return;
   } else if (expected.type().id() != cudf::type_id::STRUCT) {
     compare(
@@ -457,7 +468,7 @@ void require_column_bytes(cudf::column_view expected,
   }
   REQUIRE(actual.num_children() == expected.num_children());
   for (cudf::size_type i = 0; i < expected.num_children(); ++i) {
-    require_column_bytes(expected.child(i), actual.child(i), stream);
+    require_column_bytes(expected.child(i), actual.child(i), stream, mr);
   }
 }
 
@@ -507,21 +518,24 @@ TEST_CASE("direct chunked spill waits before reading string geometry and null ma
   sirius::spill::register_chunked_spill_converters(registry, 7);
 
   std::vector<std::unique_ptr<cudf::column>> children;
-  children.push_back(make_ordering_strings(producer));
+  children.push_back(make_ordering_strings(producer, setup.gpu_space->get_default_allocator()));
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(make_ordering_strings(producer));
-  columns.push_back(
-    cudf::make_structs_column(5,
-                              std::move(children),
-                              0,
-                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, producer),
-                              producer));
+  columns.push_back(make_ordering_strings(producer, setup.gpu_space->get_default_allocator()));
+  columns.push_back(cudf::make_structs_column(
+    5,
+    std::move(children),
+    0,
+    cudf::create_null_mask(
+      0, cudf::mask_state::UNALLOCATED, producer, setup.gpu_space->get_default_allocator()),
+    producer,
+    setup.gpu_space->get_default_allocator()));
   cudf::table full{std::move(columns)};
   bool const sliced = GENERATE(false, true);
   // The converter requires zero offsets; exercise the canonicalized sliced scan input too.
   auto const view = sliced ? cudf::slice(full.view(), {1, 4}, producer).front() : full.view();
-  cudf::table expected{view, producer};
-  auto table = std::make_unique<cudf::table>(expected.view(), producer);
+  cudf::table expected{view, producer, setup.gpu_space->get_default_allocator()};
+  auto table = std::make_unique<cudf::table>(
+    expected.view(), producer, setup.gpu_space->get_default_allocator());
   producer.synchronize();
   for (cudf::size_type i = 0; i < expected.num_columns(); ++i) {
     enqueue_column_overwrite(
@@ -568,7 +582,10 @@ TEST_CASE("direct chunked spill waits before reading string geometry and null ma
   auto restored =
     registry.convert<cucascade::gpu_table_representation>(*host, setup.gpu_space, reader);
   for (cudf::size_type i = 0; i < expected.num_columns(); ++i) {
-    require_column_bytes(expected.view().column(i), restored->get_table_view().column(i), reader);
+    require_column_bytes(expected.view().column(i),
+                         restored->get_table_view().column(i),
+                         reader,
+                         setup.gpu_space->get_default_allocator());
   }
 }
 
@@ -582,7 +599,8 @@ TEST_CASE("batch helpers record real default and nonblocking writers",
   auto const writer      = ::cuda::stream_ref{use_default ? cudaStream_t{} : nonblocking.value()};
   auto const mode        = GENERATE(0, 1, 2);
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(make_settled_column(kExpected, writer));
+  columns.push_back(
+    make_settled_column(kExpected, writer, setup.gpu_space->get_default_allocator()));
   auto table = std::make_unique<cudf::table>(std::move(columns));
   std::shared_ptr<cucascade::data_batch> batch;
   if (mode == 0) {
@@ -622,7 +640,8 @@ TEST_CASE("unknown pinned views keep owners until release copies complete",
   rmm::cuda_stream writer{rmm::cuda_stream::flags::non_blocking};
   rmm::cuda_stream reader{rmm::cuda_stream::flags::non_blocking};
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(make_settled_column(kExpected, writer));
+  columns.push_back(
+    make_settled_column(kExpected, writer, setup.gpu_space->get_default_allocator()));
   auto owner                      = std::make_shared<cudf::table>(std::move(columns));
   std::weak_ptr<cudf::table> weak = owner;
   auto const view                 = owner->view();

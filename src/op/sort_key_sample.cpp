@@ -94,10 +94,11 @@ std::unique_ptr<cudf::column> row_indices(std::size_t first,
 {
   auto const count = end > first ? 1 + (end - first - 1) / step : std::size_t{0};
   cudf::numeric_scalar<cudf::size_type> const init(
-    static_cast<cudf::size_type>(first), true, stream, mr);
+    static_cast<cudf::size_type>(first), true, stream, cudf::memory_resources{mr, mr});
   cudf::numeric_scalar<cudf::size_type> const increment(
-    static_cast<cudf::size_type>(step), true, stream, mr);
-  return cudf::sequence(static_cast<cudf::size_type>(count), init, increment, stream, mr);
+    static_cast<cudf::size_type>(step), true, stream, cudf::memory_resources{mr, mr});
+  return cudf::sequence(
+    static_cast<cudf::size_type>(count), init, increment, stream, cudf::memory_resources{mr, mr});
 }
 
 //! Which of the key rows kept at one stride are kept at a larger one: first, first + step, ...
@@ -136,7 +137,11 @@ std::unique_ptr<cudf::table> thin(cudf::table_view keys,
 {
   auto index =
     row_indices(keep.first, keep.step, static_cast<std::size_t>(keys.num_rows()), stream, mr);
-  return cudf::gather(keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  return cudf::gather(keys,
+                      index->view(),
+                      cudf::out_of_bounds_policy::DONT_CHECK,
+                      stream,
+                      cudf::memory_resources{mr, mr});
 }
 
 //! Key rows in the layout of cudf::pack(), in host memory.
@@ -344,7 +349,7 @@ std::unique_ptr<std::vector<std::uint8_t>> pack_to_host(cudf::table_view keys,
                                                         ::cuda::stream_ref stream,
                                                         rmm::device_async_resource_ref mr)
 {
-  return to_host(cudf::pack(keys, stream, mr), data, stream);
+  return to_host(cudf::pack(keys, stream, cudf::memory_resources{mr, mr}), data, stream);
 }
 
 //! @p data copied to the GPU. The caller keeps @p data alive until the stream is synchronized.
@@ -452,10 +457,14 @@ void sort_key_sample::add(std::uint64_t batch_id,
     std::unique_ptr<cudf::table> taken;
     if (made->stride != 1) {
       auto index = row_indices(first_kept_row(rows, made->stride), made->stride, rows, stream, mr);
-      taken      = cudf::gather(
-        sorted_keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+      taken      = cudf::gather(sorted_keys,
+                           index->view(),
+                           cudf::out_of_bounds_policy::DONT_CHECK,
+                           stream,
+                           cudf::memory_resources{mr, mr});
     }
-    auto packed = cudf::pack(taken ? taken->view() : sorted_keys, stream, mr);
+    auto packed =
+      cudf::pack(taken ? taken->view() : sorted_keys, stream, cudf::memory_resources{mr, mr});
     if (packed.gpu_data->size() <= _max_key_bytes || made->key_rows == 1) {
       made->metadata = to_host(std::move(packed), made->data, stream);
       break;

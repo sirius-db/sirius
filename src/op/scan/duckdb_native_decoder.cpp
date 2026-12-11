@@ -929,12 +929,16 @@ std::unique_ptr<cudf::column> build_rowid_column(
   for (auto const& rg : row_groups) {
     if (rg.row_count == 0) continue;
     auto init = cudf::numeric_scalar<std::int64_t>(
-      static_cast<std::int64_t>(rg.row_group_start), true, stream, mr);
-    per_rg.push_back(cudf::sequence(static_cast<cudf::size_type>(rg.row_count), init, stream, mr));
+      static_cast<std::int64_t>(rg.row_group_start), true, stream, cudf::memory_resources{mr, mr});
+    per_rg.push_back(cudf::sequence(
+      static_cast<cudf::size_type>(rg.row_count), init, stream, cudf::memory_resources{mr, mr}));
   }
   if (per_rg.empty()) {
-    return cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT64}, total_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+    return cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                     total_rows,
+                                     cudf::mask_state::UNALLOCATED,
+                                     stream,
+                                     cudf::memory_resources{mr, mr});
   }
   if (per_rg.size() == 1) { return std::move(per_rg[0]); }
   std::vector<cudf::column_view> views;
@@ -942,7 +946,7 @@ std::unique_ptr<cudf::column> build_rowid_column(
   for (auto const& c : per_rg) {
     views.push_back(c->view());
   }
-  return cudf::concatenate(views, stream, mr);
+  return cudf::concatenate(views, stream, cudf::memory_resources{mr, mr});
 }
 
 // Zero-row column carrying the projected schema of column @p type / @p pcol. Mirrors the
@@ -1175,13 +1179,16 @@ std::unique_ptr<cudf::table> decode_duckdb_native_split(
       auto const total_rows = static_cast<cudf::size_type>(staged.total_rows);
 
       // Filling stride offsets
-      auto init_scalar = cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr_ref);
-      auto step_scalar = cudf::numeric_scalar<cudf::size_type>(array_size, true, stream, mr_ref);
-      auto offsets     = cudf::sequence(total_rows + 1, init_scalar, step_scalar, stream, mr_ref);
+      auto init_scalar = cudf::numeric_scalar<cudf::size_type>(
+        0, true, stream, cudf::memory_resources{mr_ref, mr_ref});
+      auto step_scalar = cudf::numeric_scalar<cudf::size_type>(
+        array_size, true, stream, cudf::memory_resources{mr_ref, mr_ref});
+      auto offsets = cudf::sequence(
+        total_rows + 1, init_scalar, step_scalar, stream, cudf::memory_resources{mr_ref, mr_ref});
 
       // Decode array-level validity from staged.validity segments
-      auto parent_null_mask =
-        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr_ref);
+      auto parent_null_mask = cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr_ref, mr_ref});
       cudf::size_type parent_null_count = 0;
       if (staged.has_nulls && !staged.validity.empty()) {
         // Temporary decode input for the array validity mask

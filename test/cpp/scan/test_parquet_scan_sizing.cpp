@@ -2169,8 +2169,10 @@ TEST_CASE_METHOD(carrier_file_fixture,
   // Publish only after the metadata tasks completed. O index 2 is physical id;
   // O indexes 0/1 are M-space virtual slots and must never index D directly.
   std::vector<sirius::op::zone_map_entry> zones;
-  zones.push_back({std::make_unique<cudf::numeric_scalar<int64_t>>(3000),
-                   std::make_unique<cudf::numeric_scalar<int64_t>>(3002)});
+  zones.push_back({std::make_unique<cudf::numeric_scalar<int64_t>>(
+                     3000, true, cudf::get_default_stream(), space->get_default_allocator()),
+                   std::make_unique<cudf::numeric_scalar<int64_t>>(
+                     3002, true, cudf::get_default_stream(), space->get_default_allocator())});
   auto producer = filters->register_producer({2});
   REQUIRE(producer.push_filter(
     2, std::make_shared<sirius::op::sirius_dynamic_zone_map_filter>(std::move(zones))));

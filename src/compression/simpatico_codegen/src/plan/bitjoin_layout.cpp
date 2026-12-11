@@ -108,7 +108,8 @@ void bitjoin_warn_on_truncation(
   bitjoin_layout const& layout,
   std::vector<ValueId> const& input_sources,
   std::string const& compressor_name,
-  cudaStream_t stream)
+  cudaStream_t stream,
+  rmm::device_async_resource_ref mr)
 {
   std::vector<std::pair<ValueId, uint64_t>> per_input;
   std::unordered_map<ValueId, size_t, ValueIdHash> src_to_idx;
@@ -127,8 +128,7 @@ void bitjoin_warn_on_truncation(
 
   rmm::device_buffer flag_buf;
   try {
-    flag_buf = rmm::device_buffer(
-      sizeof(uint32_t), ::cuda::stream_ref{stream}, rmm::mr::get_current_device_resource_ref());
+    flag_buf = rmm::device_buffer(sizeof(uint32_t), ::cuda::stream_ref{stream}, mr);
   } catch (...) {
     return;  // best-effort: skip the check if allocation fails
   }
@@ -168,7 +168,8 @@ std::unique_ptr<cudf::column> copy_column_view_impl(cudf::column_view const& vie
                          dt.id() == cudf::type_id::FLOAT32 || dt.id() == cudf::type_id::FLOAT64);
   if (is_fixed) {
     cudf::size_type const n = view.size();
-    auto col = cudf::make_fixed_width_column(dt, n, cudf::mask_state::UNALLOCATED, stream, mr);
+    auto col                = cudf::make_fixed_width_column(
+      dt, n, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
     if (n > 0) {
       size_t const elem_bytes = static_cast<size_t>(cudf::size_of(dt));
       size_t const bytes      = static_cast<size_t>(n) * elem_bytes;
@@ -185,8 +186,11 @@ std::unique_ptr<cudf::column> copy_column_view_impl(cudf::column_view const& vie
   // to avoid relying on allocate_like/copy_range_in_place (API varies by libcudf version).
   cudf::size_type const n = view.size();
   if (n == 0) { return cudf::empty_like(view); }
-  auto indices_col = cudf::make_fixed_width_column(
-    cudf::data_type(cudf::type_id::INT32), n, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto indices_col = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::INT32),
+                                                   n,
+                                                   cudf::mask_state::UNALLOCATED,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
   std::vector<int32_t> h_indices(static_cast<size_t>(n));
   for (cudf::size_type i = 0; i < n; ++i) {
     h_indices[static_cast<size_t>(i)] = static_cast<int32_t>(i);
@@ -198,9 +202,12 @@ std::unique_ptr<cudf::column> copy_column_view_impl(cudf::column_view const& vie
                   stream.get());
   cudaStreamSynchronize(stream.get());
   cudf::table_view single(std::vector<cudf::column_view>{view});
-  auto gathered =
-    cudf::gather(single, indices_col->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
-  auto cols = gathered->release();
+  auto gathered = cudf::gather(single,
+                               indices_col->view(),
+                               cudf::out_of_bounds_policy::DONT_CHECK,
+                               stream,
+                               cudf::memory_resources{mr, mr});
+  auto cols     = gathered->release();
   return std::move(cols[0]);
 }
 
@@ -229,7 +236,7 @@ std::unique_ptr<cudf::column> copy_column_view_as_uint8(cudf::column_view const&
                                            static_cast<cudf::size_type>(total_bytes),
                                            cudf::mask_state::UNALLOCATED,
                                            stream,
-                                           mr);
+                                           cudf::memory_resources{mr, mr});
   if (total_bytes > 0) {
     // data<T>() = head<T>() + offset; compute for void* manually.
     const void* src = static_cast<const uint8_t*>(data_view.head<void>()) +

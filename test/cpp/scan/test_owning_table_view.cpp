@@ -56,8 +56,11 @@ rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resou
 // Build an INT32 column whose single value tags the column for identification.
 std::unique_ptr<cudf::column> tagged_column(std::int32_t tag)
 {
-  auto col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::UNALLOCATED, test_stream());
+  auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                       1,
+                                       cudf::mask_state::UNALLOCATED,
+                                       test_stream(),
+                                       test_mr());
   cudaMemcpy(col->mutable_view().data<std::int32_t>(), &tag, sizeof(tag), cudaMemcpyHostToDevice);
   return col;
 }
@@ -422,8 +425,11 @@ TEST_CASE("owning_table_view release awaits the copy before the owner reclaims m
   constexpr cudf::size_type kRows = 4 * 1024 * 1024;  // 16 MiB of INT32
   auto const kSourceBytes         = static_cast<std::size_t>(kRows) * sizeof(std::int32_t);
 
-  auto source = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, kRows, cudf::mask_state::UNALLOCATED, work_stream);
+  auto source       = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                          kRows,
+                                          cudf::mask_state::UNALLOCATED,
+                                          work_stream,
+                                          test_mr());
   auto* source_data = source->mutable_view().data<std::int32_t>();
   cudaMemsetAsync(source_data, kSourceByte, kSourceBytes, work_stream.value());
   work_stream.synchronize();

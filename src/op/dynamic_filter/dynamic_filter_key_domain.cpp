@@ -262,8 +262,9 @@ membership_build_keys prepare_membership_build(std::string_view filter_name,
   // exactly. The compacted table stays alive in the result until the caller has enqueued its
   // copy or insert on `stream`; its stream-ordered free then follows that work.
   if (keys.null_count() > 0) {
-    build.compacted = cudf::drop_nulls(cudf::table_view{{keys}}, {0}, stream, mr);
-    build.keys      = build.compacted->view().column(0);
+    build.compacted =
+      cudf::drop_nulls(cudf::table_view{{keys}}, {0}, stream, cudf::memory_resources{mr, mr});
+    build.keys = build.compacted->view().column(0);
   }
   if (cudaGetDevice(&build.source_device) != cudaSuccess) {
     throw std::runtime_error(prefix + " failed to identify source device.");

@@ -84,11 +84,18 @@ std::unique_ptr<compressed_representation> lz4_compressor::compress(
   auto const n  = col.size();
   if (n == 0) {
     return std::make_unique<lz4_compressed_representation>(
-      dt, 0, std::make_unique<column_data_buffer>(make_column_data_buffer(0, stream, mr)), 0, 0);
+      dt,
+      0,
+      std::make_unique<column_data_buffer>(make_column_data_buffer(0, stream, mr)),
+      0,
+      0,
+      stream,
+      mr);
   }
   auto [buf, actual]  = detail::nvcomp_compress_impl(lz4_ops(), col, stream, mr);
   size_t const uncomp = static_cast<size_t>(n) * cudf::size_of(dt);
-  return std::make_unique<lz4_compressed_representation>(dt, n, std::move(buf), actual, uncomp);
+  return std::make_unique<lz4_compressed_representation>(
+    dt, n, std::move(buf), actual, uncomp, stream, mr);
 }
 
 namespace detail {

@@ -1203,9 +1203,12 @@ TEST_CASE_METHOD(fragment_fixture,
     auto drain_keys = [](streaming_fragment& sender, stream_id_t destination) {
       std::vector<std::int64_t> values;
       while (auto batch = sender.pull(destination)) {
-        auto wide = cudf::cast(sirius::get_cudf_table_view(**batch).column(0),
-                               cudf::data_type{cudf::type_id::INT64});
-        auto host = sirius::test::operator_utils::copy_column_to_host<std::int64_t>(*wide);
+        auto source = (*batch)->to_read_only();
+        auto wide   = cudf::cast(sirius::get_cudf_table_view(source).column(0),
+                               cudf::data_type{cudf::type_id::INT64},
+                               cudf::get_default_stream(),
+                               source.get_memory_space()->get_default_allocator());
+        auto host   = sirius::test::operator_utils::copy_column_to_host<std::int64_t>(*wide);
         values.insert(values.end(), host.begin(), host.end());
       }
       std::sort(values.begin(), values.end());

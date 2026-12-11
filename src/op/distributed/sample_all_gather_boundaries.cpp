@@ -192,11 +192,14 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
       indices[i] = static_cast<int32_t>(i * static_cast<std::size_t>(rows) / take);
     }
     auto const column = sirius_physical_sort_sample::index_column(indices, stream, mr);
-    summary           = make_data_batch(
-      cudf::gather(sample_keys, column->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr),
-      gpu,
-      stream,
-      request.telemetry);
+    summary           = make_data_batch(cudf::gather(sample_keys,
+                                           column->view(),
+                                           cudf::out_of_bounds_policy::DONT_CHECK,
+                                           stream,
+                                           cudf::memory_resources{mr, mr}),
+                              gpu,
+                              stream,
+                              request.telemetry);
   }
   // The task that makes the boundaries reads this summary on another stream, and the caller
   // frees the key rows it was taken from: it is written before either.
@@ -325,8 +328,12 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
     } else {
       // This worker's range of the global sample: from the first row not below its lower boundary
       // to the first not below its upper one, as the exchange routes rows.
-      auto const starts = cudf::lower_bound(
-        global, exchange_boundaries->view(), column_order, null_precedence, stream, mr);
+      auto const starts = cudf::lower_bound(global,
+                                            exchange_boundaries->view(),
+                                            column_order,
+                                            null_precedence,
+                                            stream,
+                                            cudf::memory_resources{mr, mr});
       CUDF_CUDA_TRY(cudaMemcpyAsync(at.data(),
                                     starts->view().data<cudf::size_type>(),
                                     at.size() * sizeof(cudf::size_type),
@@ -358,8 +365,11 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
     picked[j - 1] = std::min(static_cast<int32_t>(ranks[j - 1]), total - 1);
   }
   auto const rows = sirius_physical_sort_sample::index_column(picked, stream, mr);
-  auto boundaries =
-    cudf::gather(global, rows->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  auto boundaries = cudf::gather(global,
+                                 rows->view(),
+                                 cudf::out_of_bounds_policy::DONT_CHECK,
+                                 stream,
+                                 cudf::memory_resources{mr, mr});
   auto const runs = sirius_physical_sort_sample::equal_key_runs(
     global, boundaries->view(), column_order, null_precedence, stream, mr);
   bool const fine = past - first >= static_cast<double>(fine_rows_per_range * parts_here);

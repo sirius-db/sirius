@@ -334,8 +334,11 @@ std::unique_ptr<cudf::column> like_multiliteral(cudf::strings_column_view const&
 
   auto const nrows = input.size();
   if (nrows == 0) {
-    return cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::BOOL8}, 0, cudf::mask_state::UNALLOCATED, stream, mr);
+    return cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                     0,
+                                     cudf::mask_state::UNALLOCATED,
+                                     stream,
+                                     cudf::memory_resources{mr, mr});
   }
 
   // Column-layout eligibility: the kernel needs an 8-byte-aligned chars base for its aligned
@@ -347,13 +350,14 @@ std::unique_ptr<cudf::column> like_multiliteral(cudf::strings_column_view const&
 
   auto const& pat = pattern._descriptor;
 
-  auto result = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
-                                          nrows,
-                                          cudf::copy_bitmask(input.parent(), stream, mr),
-                                          input.null_count(),
-                                          stream,
-                                          mr);
-  auto* out   = result->mutable_view().data<bool>();
+  auto result = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::BOOL8},
+    nrows,
+    cudf::copy_bitmask(input.parent(), stream, cudf::memory_resources{mr, mr}),
+    input.null_count(),
+    stream,
+    cudf::memory_resources{mr, mr});
+  auto* out = result->mutable_view().data<bool>();
 
   auto const* null_mask = input.null_count() > 0 ? input.null_mask() : nullptr;
   auto const* words     = reinterpret_cast<uint64_t const*>(chars_base);

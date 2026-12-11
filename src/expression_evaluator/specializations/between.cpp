@@ -86,8 +86,8 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::between const& alt,
   auto upper =
     evaluate_narrow_domain_operand(*alt.upper, narrow_carrier, evaluation_mode::MATERIALIZE);
   if (input.is_scalar()) {
-    input = evaluate_result(
-      cudf::make_column_from_scalar(input.get_scalar(), _input_table.num_rows(), _stream, _mr));
+    input = evaluate_result(cudf::make_column_from_scalar(
+      input.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr}));
   }
   // BETWEEN always returns BOOLEAN.
   auto const output_type = cudf::data_type{cudf::type_id::BOOL8};
@@ -95,25 +95,41 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::between const& alt,
   std::unique_ptr<cudf::column> lower_cmp;
   std::unique_ptr<cudf::column> upper_cmp;
   if (lower.is_scalar()) {
-    lower_cmp = cudf::binary_operation(
-      input.get_column_view(), lower.get_scalar(), lower_bin_op, output_type, _stream, _mr);
+    lower_cmp = cudf::binary_operation(input.get_column_view(),
+                                       lower.get_scalar(),
+                                       lower_bin_op,
+                                       output_type,
+                                       _stream,
+                                       cudf::memory_resources{_mr, _mr});
   } else {
-    lower_cmp = cudf::binary_operation(
-      input.get_column_view(), lower.get_column_view(), lower_bin_op, output_type, _stream, _mr);
+    lower_cmp = cudf::binary_operation(input.get_column_view(),
+                                       lower.get_column_view(),
+                                       lower_bin_op,
+                                       output_type,
+                                       _stream,
+                                       cudf::memory_resources{_mr, _mr});
   }
   if (upper.is_scalar()) {
-    upper_cmp = cudf::binary_operation(
-      input.get_column_view(), upper.get_scalar(), upper_bin_op, output_type, _stream, _mr);
+    upper_cmp = cudf::binary_operation(input.get_column_view(),
+                                       upper.get_scalar(),
+                                       upper_bin_op,
+                                       output_type,
+                                       _stream,
+                                       cudf::memory_resources{_mr, _mr});
   } else {
-    upper_cmp = cudf::binary_operation(
-      input.get_column_view(), upper.get_column_view(), upper_bin_op, output_type, _stream, _mr);
+    upper_cmp = cudf::binary_operation(input.get_column_view(),
+                                       upper.get_column_view(),
+                                       upper_bin_op,
+                                       output_type,
+                                       _stream,
+                                       cudf::memory_resources{_mr, _mr});
   }
   auto result_column = cudf::binary_operation(lower_cmp->view(),
                                               upper_cmp->view(),
                                               cudf::binary_operator::NULL_LOGICAL_AND,
                                               output_type,
                                               _stream,
-                                              _mr);
+                                              cudf::memory_resources{_mr, _mr});
   if (mode == evaluation_mode::AST) { return materialize_as_ast_column(std::move(result_column)); }
   return evaluate_result(std::move(result_column));
 }

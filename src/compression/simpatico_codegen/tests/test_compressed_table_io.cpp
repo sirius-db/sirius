@@ -1261,7 +1261,7 @@ void test_onpair_corrupt_metadata()
   auto const leaf   = std::find_if(
     nodes.begin(), nodes.end(), [](auto const& node) { return node.op == "onpair_strings"; });
   expect(leaf != nodes.end() && leaf->rep, "onpair representation found");
-  auto const stored = leaf->rep->named_channels(stream);
+  auto const stored = leaf->rep->named_channels(stream, mr);
   // A copy of stored channel i, resized to @p bytes.
   auto column = [&](std::size_t i, std::size_t bytes) {
     auto const type  = stored[i].view.type();

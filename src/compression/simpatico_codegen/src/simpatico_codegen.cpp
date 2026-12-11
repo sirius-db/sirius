@@ -868,7 +868,7 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> try_decompress_fused(
                                             survivor_indices,
                                             cudf::out_of_bounds_policy::DONT_CHECK,
                                             lane,
-                                            mr)
+                                            cudf::memory_resources{mr, mr})
                                  ->release()
                                  .front());
         if (std::none_of(index_lanes.begin(), index_lanes.end(), same_stream(lane)))

@@ -688,10 +688,12 @@ std::shared_ptr<cucascade::data_batch> sequence_batch(big_env& e,
 {
   auto stream = utils::default_stream();
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(cudf::sequence(static_cast<cudf::size_type>(bytes / sizeof(std::int64_t)),
-                                   cudf::numeric_scalar<std::int64_t>(first, true, stream),
-                                   cudf::numeric_scalar<std::int64_t>(1, true, stream),
-                                   stream));
+  columns.push_back(cudf::sequence(
+    static_cast<cudf::size_type>(bytes / sizeof(std::int64_t)),
+    cudf::numeric_scalar<std::int64_t>(first, true, stream, utils::get_resource_ref(*e.gpu)),
+    cudf::numeric_scalar<std::int64_t>(1, true, stream, utils::get_resource_ref(*e.gpu)),
+    stream,
+    utils::get_resource_ref(*e.gpu)));
   stream.sync();
   return sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
                                  *e.gpu,
@@ -703,7 +705,8 @@ std::shared_ptr<cucascade::data_batch> sequence_batch(big_env& e,
 /// when the batch has another row count or a null, which the comparison would skip.
 std::int64_t bad_values(std::shared_ptr<cucascade::data_batch> const& batch,
                         std::int64_t first,
-                        cudf::size_type rows)
+                        cudf::size_type rows,
+                        rmm::device_async_resource_ref mr)
 {
   auto ro = batch->to_read_only();
   REQUIRE(ro.get_current_tier() == Tier::GPU);
@@ -712,18 +715,21 @@ std::int64_t bad_values(std::shared_ptr<cucascade::data_batch> const& batch,
   if (view.num_rows() != rows || view.column(0).null_count() != 0) { return rows; }
   auto stream         = utils::default_stream();
   auto const expected = cudf::sequence(view.num_rows(),
-                                       cudf::numeric_scalar<std::int64_t>(first, true, stream),
-                                       cudf::numeric_scalar<std::int64_t>(1, true, stream),
-                                       stream);
+                                       cudf::numeric_scalar<std::int64_t>(first, true, stream, mr),
+                                       cudf::numeric_scalar<std::int64_t>(1, true, stream, mr),
+                                       stream,
+                                       mr);
   auto const differ   = cudf::binary_operation(view.column(0),
                                              expected->view(),
                                              cudf::binary_operator::NOT_EQUAL,
                                              cudf::data_type{cudf::type_id::BOOL8},
-                                             stream);
+                                             stream,
+                                             mr);
   auto const sum      = cudf::reduce(differ->view(),
                                 *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
                                 cudf::data_type{cudf::type_id::INT64},
-                                stream);
+                                stream,
+                                mr);
   return static_cast<cudf::numeric_scalar<std::int64_t> const&>(*sum).value(stream);
 }
 
@@ -921,8 +927,10 @@ TEST_CASE("pairs of workers on two nodes move batches at NVLink speed", "[.][nix
     REQUIRE(from == peer);
     auto const first =
       (static_cast<std::int64_t>(from) << 40) + (static_cast<std::int64_t>(index) << 32);
-    bad +=
-      bad_values(batch, first, static_cast<cudf::size_type>(verify_bytes / sizeof(std::int64_t)));
+    bad += bad_values(batch,
+                      first,
+                      static_cast<cudf::size_type>(verify_bytes / sizeof(std::int64_t)),
+                      utils::get_resource_ref(*e.gpu));
   }
   kept.clear();
   std::printf("PAIRS verify worker %u <- %u: %d batches of %zu MiB, %lld bad values\n",

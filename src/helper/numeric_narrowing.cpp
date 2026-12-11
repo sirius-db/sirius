@@ -180,20 +180,26 @@ std::unique_ptr<cudf::column> cast_through_rep(cudf::column_view const& column,
   auto const source = column.type();
   // A dictionary carrier may already arrive in its STRING form, and cuDF casts only fixed-width
   // targets.
-  if (source == target) { return std::make_unique<cudf::column>(column, stream, mr); }
+  if (source == target) {
+    return std::make_unique<cudf::column>(column, stream, cudf::memory_resources{mr, mr});
+  }
   if (is_dictionary_carrier_of(source, target)) {
     return decode_dictionary_carrier(column, stream, mr);
   }
   if (is_dictionary_carrier_of(target, source)) {
-    return cudf::dictionary::encode(column, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+    return cudf::dictionary::encode(
+      column, cudf::data_type{cudf::type_id::INT32}, stream, cudf::memory_resources{mr, mr});
   }
   auto const rep_target = narrowing_rep_type(target);
   auto const narrows_carrier =
     narrowing_rep_type(source) != source && can_narrow_to(source, target);
   auto const restores_carrier = rep_target != target && can_restore_to(source, target);
-  if (!narrows_carrier && !restores_carrier) { return cudf::cast(column, target, stream, mr); }
+  if (!narrows_carrier && !restores_carrier) {
+    return cudf::cast(column, target, stream, cudf::memory_resources{mr, mr});
+  }
 
-  auto result = cudf::cast(narrowing_rep_view(column), rep_target, stream, mr);
+  auto result =
+    cudf::cast(narrowing_rep_view(column), rep_target, stream, cudf::memory_resources{mr, mr});
   if (rep_target == target) { return result; }
 
   // Re-tag the int32 result as the temporal target. bit_cast only yields a view, and the caller
@@ -296,7 +302,8 @@ std::unique_ptr<cudf::column> decode_dictionary_carrier(cudf::column_view const&
                                                         rmm::device_async_resource_ref mr)
 {
   if (column.size() == 0) { return cudf::make_empty_column(cudf::type_id::STRING); }
-  return cudf::dictionary::decode(cudf::dictionary_column_view(column), stream, mr);
+  return cudf::dictionary::decode(
+    cudf::dictionary_column_view(column), stream, cudf::memory_resources{mr, mr});
 }
 
 std::unique_ptr<cudf::table> concatenate_carriers(std::vector<cudf::table_view> tables,
@@ -307,7 +314,7 @@ std::unique_ptr<cudf::table> concatenate_carriers(std::vector<cudf::table_view> 
   if (tables.size() > 1) {
     auto const empty = [](cudf::table_view const& table) { return table.num_rows() == 0; };
     if (std::ranges::all_of(tables, empty)) {
-      return std::make_unique<cudf::table>(tables.front(), stream, mr);
+      return std::make_unique<cudf::table>(tables.front(), stream, cudf::memory_resources{mr, mr});
     }
     std::erase_if(tables, empty);
   }
@@ -329,7 +336,7 @@ std::unique_ptr<cudf::table> concatenate_carriers(std::vector<cudf::table_view> 
     }
   }
   // Merging keys can take a carrier past the cap that each input kept to.
-  auto columns = cudf::concatenate(tables, stream, mr)->release();
+  auto columns = cudf::concatenate(tables, stream, cudf::memory_resources{mr, mr})->release();
   for (auto& column : columns) {
     if (column->type().id() == cudf::type_id::DICTIONARY32 &&
         dictionary_keys_bytes(*column) > dictionary_carrier_max_keys_bytes) {
@@ -473,7 +480,7 @@ std::optional<numeric_range> compute_exact_numeric_range(cudf::column_view const
     decimal_scale = static_cast<uint8_t>(-cudf_scale);
   }
 
-  auto [minimum, maximum] = cudf::minmax(rep_column, stream, mr);
+  auto [minimum, maximum] = cudf::minmax(rep_column, stream, cudf::memory_resources{mr, mr});
   if (!minimum || !maximum || minimum->type() != maximum->type()) { return std::nullopt; }
   if (!minimum->is_valid(stream) || !maximum->is_valid(stream)) { return std::nullopt; }
   return range_from_scalars(*minimum, *maximum, decimal_scale, stream);

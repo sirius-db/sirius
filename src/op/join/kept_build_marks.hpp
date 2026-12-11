@@ -19,6 +19,8 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <rmm/resource_ref.hpp>
+
 #include <cuda/stream_ref>
 
 #include <cstdint>
@@ -36,6 +38,7 @@ namespace sirius::op::kept_build {
  */
 void mark_rows(cudf::device_span<std::uint8_t> flags,
                cudf::device_span<cudf::size_type const> indices,
-               ::cuda::stream_ref stream);
+               ::cuda::stream_ref stream,
+               rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op::kept_build

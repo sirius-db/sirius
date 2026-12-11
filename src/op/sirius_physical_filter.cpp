@@ -59,15 +59,17 @@ std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_da
   nvtx_scoped_range nvtx_range{"sirius_physical_filter::execute"};
   const auto& input         = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
+  if (input_batches.empty()) { return std::make_unique<pipelineable_operator_data>(); }
 
   auto const make_evaluator = [&](auto predicate) {
-    return sirius::expression_evaluator(predicate,
-                                        cudf::get_current_device_resource_ref(),
-                                        stream,
-                                        expression_policy(),
-                                        expression_evaluator::default_min_ast_size,
-                                        like_swar_fastpath_enabled(),
-                                        expression_caches());
+    return sirius::expression_evaluator(
+      predicate,
+      input_batches.front().get_memory_space()->get_default_allocator(),
+      stream,
+      expression_policy(),
+      expression_evaluator::default_min_ast_size,
+      like_swar_fastpath_enabled(),
+      expression_caches());
   };
   auto evaluator = is_filter_set ? make_evaluator(sirius::filter_set_predicate{expression.get()})
                                  : make_evaluator(expression.get());

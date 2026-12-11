@@ -123,12 +123,14 @@ acc::batch_ptr make_mixed_batch(acc::fixture const& fixture,
 template <class T>
 std::unique_ptr<cudf::column> make_probe(std::vector<T> const& values,
                                          ::cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref mr,
                                          std::vector<bool> const& valid = {})
 {
   auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_to_id<T>()},
                                           static_cast<cudf::size_type>(values.size()),
                                           cudf::mask_state::UNALLOCATED,
-                                          stream);
+                                          stream,
+                                          mr);
   REQUIRE(cudaMemcpyAsync(column->mutable_view().data<T>(),
                           values.data(),
                           values.size() * sizeof(T),
@@ -141,7 +143,7 @@ std::unique_ptr<cudf::column> make_probe(std::vector<T> const& values,
       if (valid[row]) { words[row / 32] |= cudf::bitmask_type{1} << (row % 32); }
     }
     auto const nulls = static_cast<cudf::size_type>(std::ranges::count(valid, false));
-    auto mask = cudf::create_null_mask(column->size(), cudf::mask_state::UNINITIALIZED, stream);
+    auto mask = cudf::create_null_mask(column->size(), cudf::mask_state::UNINITIALIZED, stream, mr);
     REQUIRE(cudaMemcpyAsync(mask.data(),
                             words.data(),
                             words.size() * sizeof(cudf::bitmask_type),
@@ -1470,7 +1472,9 @@ TEST_CASE("an accumulated filter probes like every other membership filter",
   SECTION("an INT64 key reads an INT32 probe")
   {
     auto const probe =
-      make_probe<std::int32_t>({1, 4, 898, 2701, 3598, 2, 901, 2000, -1, 1'000'000}, stream);
+      make_probe<std::int32_t>({1, 4, 898, 2701, 3598, 2, 901, 2000, -1, 1'000'000},
+                               stream,
+                               fixture.gpu(0).get_default_allocator());
     REQUIRE(probe_mask(int64_key, probe->view(), stream) ==
             std::vector<bool>{true, true, true, true, true, false, false, false, false, false});
   }
@@ -1479,24 +1483,30 @@ TEST_CASE("an accumulated filter probes like every other membership filter",
     constexpr auto above = std::int64_t{std::numeric_limits<std::int32_t>::max()} + 1;
     constexpr auto below = std::int64_t{std::numeric_limits<std::int32_t>::min()} - 1;
     auto const probe     = make_probe<std::int64_t>(
-      {0, 299, 900, 1199, above, below, std::int64_t{1} << 40, 300, 600, -1, 5000}, stream);
+      {0, 299, 900, 1199, above, below, std::int64_t{1} << 40, 300, 600, -1, 5000},
+      stream,
+      fixture.gpu(0).get_default_allocator());
     REQUIRE(
       probe_mask(int32_key, probe->view(), stream) ==
       std::vector<bool>{true, true, true, true, false, false, false, false, false, false, false});
   }
   SECTION("rows the prior mask dropped stay dropped")
   {
-    auto const probe         = make_probe<std::int32_t>({0, 1, 2, 3}, stream);
+    auto const probe =
+      make_probe<std::int32_t>({0, 1, 2, 3}, stream, fixture.gpu(0).get_default_allocator());
     std::uint32_t const keep = 0b0101;
-    rmm::device_buffer const words{&keep, sizeof(keep), stream};
+    rmm::device_buffer const words{
+      &keep, sizeof(keep), stream, fixture.gpu(0).get_default_allocator()};
     REQUIRE(probe_mask(
               int32_key, probe->view(), stream, static_cast<std::uint32_t const*>(words.data())) ==
             std::vector<bool>{true, false, true, false});
   }
   SECTION("null probe rows are non-members in a mask without nulls")
   {
-    auto const probe =
-      make_probe<std::int32_t>({0, 1, 2, 3}, stream, std::vector<bool>{true, false, true, false});
+    auto const probe = make_probe<std::int32_t>({0, 1, 2, 3},
+                                                stream,
+                                                fixture.gpu(0).get_default_allocator(),
+                                                std::vector<bool>{true, false, true, false});
     REQUIRE(probe_mask(int32_key, probe->view(), stream) ==
             std::vector<bool>{true, false, true, false});
   }
@@ -1919,8 +1929,8 @@ TEST_CASE("cached fusion probes accumulated Bloom replicas through narrower carr
   auto const mr     = fixture.gpu(0).get_default_allocator();
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(
-    make_probe<int16_t>({0, 1, 299, 500, 900}, stream, {true, false, true, true, true}));
-  columns.push_back(make_probe<int32_t>({1, 4, 898, 1501, 2701}, stream));
+    make_probe<int16_t>({0, 1, 299, 500, 900}, stream, mr, {true, false, true, true, true}));
+  columns.push_back(make_probe<int32_t>({1, 4, 898, 1501, 2701}, stream, mr));
   auto source = sirius::make_data_batch(
     std::make_unique<cudf::table>(std::move(columns)), fixture.gpu(0), stream, {});
   auto const view = sirius::get_cudf_table_view(*source);
@@ -1990,8 +2000,8 @@ TEST_CASE("cached fusion finds device-local replicas when a second GPU applies",
     rmm::cuda_set_device_raii const on_home{rmm::cuda_device_id{home}};
     auto const stream      = fixture.task_stream(home);
     auto const mr          = fixture.gpu(home).get_default_allocator();
-    auto const set_keys    = make_probe<std::int64_t>({1, 4, 7, 2701}, stream);
-    auto const needle_keys = make_probe<std::int64_t>({4, 898, 2701}, stream);
+    auto const set_keys    = make_probe<std::int64_t>({1, 4, 7, 2701}, stream, mr);
+    auto const needle_keys = make_probe<std::int64_t>({4, 898, 2701}, stream, mr);
     in_list = std::make_shared<op::sirius_dynamic_in_list_filter>(set_keys->view(), stream, mr);
     needles =
       std::make_shared<op::sirius_dynamic_small_in_list_filter>(needle_keys->view(), stream, mr);
@@ -2042,9 +2052,9 @@ TEST_CASE("cached fusion finds device-local replicas when a second GPU applies",
   auto const mr     = fixture.gpu(1).get_default_allocator();
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(
-    make_probe<int16_t>({0, 1, 299, 100, 900}, stream, {true, false, true, true, true}));
+    make_probe<int16_t>({0, 1, 299, 100, 900}, stream, mr, {true, false, true, true, true}));
   columns.push_back(
-    make_probe<int32_t>({1, 4, 898, 0, 2701}, stream, {true, true, true, false, true}));
+    make_probe<int32_t>({1, 4, 898, 0, 2701}, stream, mr, {true, true, true, false, true}));
   auto source = sirius::make_data_batch(
     std::make_unique<cudf::table>(std::move(columns)), fixture.gpu(1), stream, {});
   auto const view = sirius::get_cudf_table_view(*source);

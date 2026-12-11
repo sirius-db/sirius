@@ -226,7 +226,7 @@ TEST_CASE("a carrier passing the port may arrive as strings in some batches",
     sirius::test::operator_utils::gpu_type_traits<sirius::test::operator_utils::string_tag>>(
     std::vector<std::string>{"a", "b", "a", "c"});
   auto const dictionary =
-    cudf::dictionary::encode(strings->view(), cudf::data_type{cudf::type_id::INT32});
+    cudf::dictionary::encode(strings->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
 
   for (auto const* carried : {dictionary.get(), strings.get()}) {
     auto batch   = riding_batch(rowids, std::vector<std::int32_t>(rowids.size(), 0), stream);

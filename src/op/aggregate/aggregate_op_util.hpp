@@ -368,7 +368,9 @@ template <typename Kind>
 /// `cudf::sorted::YES` with `cudf::null_order::AFTER`. Null-free fixed-width integer, boolean,
 /// timestamp, duration and fixed-point columns take one typed pass that stops at the first
 /// descent; every other column uses `cudf::is_sorted`. Synchronizes @p stream.
-bool keys_ascending(cudf::column_view const& keys, ::cuda::stream_ref stream);
+bool keys_ascending(cudf::column_view const& keys,
+                    ::cuda::stream_ref stream,
+                    rmm::device_async_resource_ref mr);
 
 }  // namespace op
 }  // namespace sirius

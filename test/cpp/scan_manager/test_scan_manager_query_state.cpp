@@ -1541,7 +1541,11 @@ TEST_CASE("shared providers preflight once per attempt with or without cached ro
     auto* space      = sirius::scan_test_utils::get_space(*f.memory, cucascade::memory::Tier::GPU);
     cudf::data_type const type{cudf::type_id::INT32};
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(cudf::make_fixed_width_column(type, 1));
+    columns.push_back(cudf::make_fixed_width_column(type,
+                                                    1,
+                                                    cudf::mask_state::UNALLOCATED,
+                                                    cudf::get_default_stream(),
+                                                    space->get_default_allocator()));
     std::vector<std::unique_ptr<cudf::table>> tables;
     tables.push_back(std::make_unique<cudf::table>(std::move(columns)));
     auto stored = manager.insert_pinned_entry(

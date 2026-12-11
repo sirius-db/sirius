@@ -47,7 +47,8 @@ void bitjoin_warn_on_truncation(
   bitjoin_layout const& layout,
   std::vector<ValueId> const& input_sources,
   std::string const& compressor_name,
-  cudaStream_t stream);
+  cudaStream_t stream,
+  rmm::device_async_resource_ref mr);
 
 /// Deep-copy a column_view into an owning column (for identity leaves).
 /// Fixed-width types are copied via make_fixed_width_column + memcpy; STRING/LIST

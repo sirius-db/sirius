@@ -67,8 +67,11 @@ std::unique_ptr<cudf::column> cast_date_to_timestamp(cudf::column_view const& in
   auto const* input_mask = input.null_mask();
   auto const offset      = input.offset();
   auto const begin       = thrust::make_counting_iterator<cudf::size_type>(0);
-  auto validity          = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::BOOL8}, input.size(), cudf::mask_state::UNALLOCATED, stream, mr);
+  auto validity          = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                            input.size(),
+                                            cudf::mask_state::UNALLOCATED,
+                                            stream,
+                                            cudf::memory_resources{mr, mr});
   thrust::transform(rmm::exec_policy(stream, mr),
                     begin,
                     begin + input.size(),
@@ -79,12 +82,13 @@ std::unique_ptr<cudf::column> cast_date_to_timestamp(cudf::column_view const& in
                       return day == date_infinity || day == -date_infinity ||
                              (day >= -max_days && day <= max_days);
                     });
-  auto [mask, null_count] = cudf::bools_to_mask(validity->view(), stream, mr);
+  auto [mask, null_count] =
+    cudf::bools_to_mask(validity->view(), stream, cudf::memory_resources{mr, mr});
   if (!try_cast && null_count > input.null_count()) {
     throw invalid_input_exception("DATE value is out of range for TIMESTAMP");
   }
-  auto result =
-    cudf::make_timestamp_column(target, input.size(), std::move(*mask), null_count, stream, mr);
+  auto result = cudf::make_timestamp_column(
+    target, input.size(), std::move(*mask), null_count, stream, cudf::memory_resources{mr, mr});
   auto const* output_mask = result->view().null_mask();
   thrust::transform(rmm::exec_policy(stream, mr),
                     begin,

@@ -156,7 +156,8 @@ std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::da
     // A sender can reject the batch immediately after make() returns. Finish reading the slice
     // while this batch still holds its backing storage and read lock.
     try {
-      out._unsliced = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
+      auto const mr = space->get_default_allocator();
+      out._unsliced = std::make_unique<cudf::table>(view, stream, cudf::memory_resources{mr, mr});
       stream.sync();
     } catch (...) {
       // A later column can fail to allocate after earlier copies have been submitted.

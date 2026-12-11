@@ -98,7 +98,7 @@ row_lineage compact(std::shared_ptr<lineage_domain const> domain,
                                                    transfer->host.size(),
                                                    cudf::mask_state::UNALLOCATED,
                                                    stream,
-                                                   mr);
+                                                   cudf::memory_resources{mr, mr});
       CUDF_CUDA_TRY(cudaMemcpyAsync(transfer->device->mutable_view().data<int64_t>(),
                                     transfer->host.data(),
                                     transfer->host.size() * sizeof(int64_t),

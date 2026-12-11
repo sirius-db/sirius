@@ -466,7 +466,7 @@ TEST_CASE("filtered-decode membership probe consumes a nullable probe column",
     }
     words[static_cast<std::size_t>(i) / 32] |= (1U << (static_cast<std::uint32_t>(i) % 32));
   }
-  rmm::device_buffer validity{words.data(), words.size() * sizeof(std::uint32_t), stream};
+  rmm::device_buffer validity{words.data(), words.size() * sizeof(std::uint32_t), stream, mr};
   stream.sync();
 
   bool saw_prior         = false;

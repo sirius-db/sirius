@@ -117,42 +117,50 @@ evaluate_result expression_evaluator::evaluate_constant_in_carrier(
   switch (carrier.id()) {
     case cudf::type_id::INT8: {
       auto scalar = std::make_unique<cudf::numeric_scalar<int8_t>>(
-        static_cast<int8_t>(value), is_valid, _stream, _mr);
+        static_cast<int8_t>(value), is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::INT16: {
       auto scalar = std::make_unique<cudf::numeric_scalar<int16_t>>(
-        static_cast<int16_t>(value), is_valid, _stream, _mr);
+        static_cast<int16_t>(value), is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::INT32: {
       auto scalar = std::make_unique<cudf::numeric_scalar<int32_t>>(
-        static_cast<int32_t>(value), is_valid, _stream, _mr);
+        static_cast<int32_t>(value), is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::UINT8: {
       auto scalar = std::make_unique<cudf::numeric_scalar<uint8_t>>(
-        static_cast<uint8_t>(value), is_valid, _stream, _mr);
+        static_cast<uint8_t>(value), is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::UINT16: {
       auto scalar = std::make_unique<cudf::numeric_scalar<uint16_t>>(
-        static_cast<uint16_t>(value), is_valid, _stream, _mr);
+        static_cast<uint16_t>(value), is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::UINT32: {
       auto scalar = std::make_unique<cudf::numeric_scalar<uint32_t>>(
-        static_cast<uint32_t>(value), is_valid, _stream, _mr);
+        static_cast<uint32_t>(value), is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::DECIMAL32: {
       auto scalar = std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
-        static_cast<int32_t>(value), numeric::scale_type{carrier.scale()}, is_valid, _stream, _mr);
+        static_cast<int32_t>(value),
+        numeric::scale_type{carrier.scale()},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::DECIMAL64: {
       auto scalar = std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
-        static_cast<int64_t>(value), numeric::scale_type{carrier.scale()}, is_valid, _stream, _mr);
+        static_cast<int64_t>(value),
+        numeric::scale_type{carrier.scale()},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     default:

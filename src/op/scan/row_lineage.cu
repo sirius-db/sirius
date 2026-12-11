@@ -272,8 +272,9 @@ row_lineage row_lineage::validated_copy(int64_t rows,
   auto const unjoined = detail::prepare_unjoined_failure();
   try {
     if (per_row()) {
-      state->copied_column = std::make_unique<cudf::column>(per_row()->view(), stream, mr);
-      state->column        = std::move(state->copied_column);
+      state->copied_column =
+        std::make_unique<cudf::column>(per_row()->view(), stream, cudf::memory_resources{mr, mr});
+      state->column = std::move(state->copied_column);
     }
     state->output = {this->state(), std::move(frozen_domain), runs(), state->column};
     state->output.validate_on(rows, stream, mr);
@@ -415,7 +416,7 @@ row_lineage select_host_lineage(row_lineage const& before,
                                                   selected.size(),
                                                   cudf::mask_state::UNALLOCATED,
                                                   stream,
-                                                  mr);
+                                                  cudf::memory_resources{mr, mr});
     if (!selected.empty()) {
       CUDF_CUDA_TRY(cudaMemcpyAsync(retained->indices->mutable_view().data<int64_t>(),
                                     retained->host.data(),
@@ -571,8 +572,11 @@ std::unique_ptr<cudf::column> concatenate_lineage_ordinals(std::span<row_lineage
   }
   auto const unjoined = detail::prepare_unjoined_failure();
   try {
-    retained->output = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT64}, rows, cudf::mask_state::UNALLOCATED, stream, mr);
+    retained->output      = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                                 rows,
+                                                 cudf::mask_state::UNALLOCATED,
+                                                 stream,
+                                                 cudf::memory_resources{mr, mr});
     int64_t output_offset = 0, domain_offset = 0;
     for (std::size_t i = 0; i < parts.size(); ++i) {
       auto const& part = parts[i];
@@ -640,10 +644,14 @@ std::unique_ptr<cudf::column> row_lineage::ordinal_column(::cuda::stream_ref str
   auto const unjoined = detail::prepare_unjoined_failure();
   try {
     if (state == row_position_state::per_row)
-      retained->output = std::make_unique<cudf::column>(per_row->view(), stream, mr);
+      retained->output =
+        std::make_unique<cudf::column>(per_row->view(), stream, cudf::memory_resources{mr, mr});
     else {
-      retained->output = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::INT64}, rows, cudf::mask_state::UNALLOCATED, stream, mr);
+      retained->output = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                                   rows,
+                                                   cudf::mask_state::UNALLOCATED,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
       if (rows) {
         retained->device =
           std::make_unique<rmm::device_uvector<selection_run>>(retained->runs.size(), stream, mr);
@@ -705,7 +713,8 @@ row_lineage row_lineage::select_impl(cudf::column_view selected,
   try {
     // A selection supplied through the public API remains untrusted. Only the
     // already sealed source avoids another full copy and sort.
-    retained->column = cudf::cast(selected, cudf::data_type{cudf::type_id::INT64}, stream, mr);
+    retained->column = cudf::cast(
+      selected, cudf::data_type{cudf::type_id::INT64}, stream, cudf::memory_resources{mr, mr});
     // Keep an owner in the retirement state even if allocating the immutable
     // host record fails after the cast/gather has queued device work.
     retained->output_column = std::move(retained->column);
@@ -720,7 +729,7 @@ row_lineage row_lineage::select_impl(cudf::column_view selected,
                                 retained->indices.per_row()->view(),
                                 cudf::out_of_bounds_policy::DONT_CHECK,
                                 stream,
-                                mr);
+                                cudf::memory_resources{mr, mr});
       retained->column        = std::move(table->release().front());
       retained->output_column = std::move(retained->column);
       result                  = {row_position_state::per_row, domain, {}, retained->output_column};
@@ -734,7 +743,7 @@ row_lineage row_lineage::select_impl(cudf::column_view selected,
                                                    selected.size(),
                                                    cudf::mask_state::UNALLOCATED,
                                                    stream,
-                                                   mr);
+                                                   cudf::memory_resources{mr, mr});
       if (selected.size()) {
         retained->device =
           std::make_unique<rmm::device_uvector<selection_run>>(retained->runs.size(), stream, mr);
@@ -823,11 +832,17 @@ void append_lineage_virtual_columns(owning_table_view& table,
       }
     }
     if (need_rows)
-      state->rows = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::INT64}, count, cudf::mask_state::UNALLOCATED, stream, mr);
+      state->rows = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                              count,
+                                              cudf::mask_state::UNALLOCATED,
+                                              stream,
+                                              cudf::memory_resources{mr, mr});
     if (need_files && lineage.domain()->files.size() > 1)
-      state->files = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::INT32}, count, cudf::mask_state::UNALLOCATED, stream, mr);
+      state->files = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                               count,
+                                               cudf::mask_state::UNALLOCATED,
+                                               stream,
+                                               cudf::memory_resources{mr, mr});
     state->device =
       std::make_unique<rmm::device_uvector<physical_run>>(state->runs.size(), stream, mr);
     if (!state->runs.empty())
@@ -862,16 +877,21 @@ void append_lineage_virtual_columns(owning_table_view& table,
         continue;
       }
       if (col.kind == kind::FILE_ROW_NUMBER) {
-        state->columns.push_back(std::make_unique<cudf::column>(state->rows->view(), stream, mr));
+        state->columns.push_back(std::make_unique<cudf::column>(
+          state->rows->view(), stream, cudf::memory_resources{mr, mr}));
         continue;
       }
       if (lineage.domain()->files.size() == 1) {
         if (col.kind == kind::FILENAME) {
-          cudf::string_scalar value(lineage.domain()->files[0].identity, true, stream, mr);
-          state->columns.push_back(cudf::make_column_from_scalar(value, count, stream, mr));
+          cudf::string_scalar value(
+            lineage.domain()->files[0].identity, true, stream, cudf::memory_resources{mr, mr});
+          state->columns.push_back(
+            cudf::make_column_from_scalar(value, count, stream, cudf::memory_resources{mr, mr}));
         } else {
-          cudf::numeric_scalar<uint64_t> value(file_indices[0], true, stream, mr);
-          state->columns.push_back(cudf::make_column_from_scalar(value, count, stream, mr));
+          cudf::numeric_scalar<uint64_t> value(
+            file_indices[0], true, stream, cudf::memory_resources{mr, mr});
+          state->columns.push_back(
+            cudf::make_column_from_scalar(value, count, stream, cudf::memory_resources{mr, mr}));
         }
         continue;
       }
@@ -883,7 +903,8 @@ void append_lineage_virtual_columns(owning_table_view& table,
           cudf::data_type{cudf::type_id::UINT64},
           index_count,
           upload(std::move(indices)),
-          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+          cudf::create_null_mask(
+            0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
           0);
       } else {
         std::string chars;
@@ -897,21 +918,23 @@ void append_lineage_virtual_columns(owning_table_view& table,
           cudf::data_type{cudf::type_id::INT64},
           offset_count,
           upload(std::move(offsets)),
-          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+          cudf::create_null_mask(
+            0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
           0);
         dictionary = cudf::make_strings_column(
           lineage.domain()->files.size(),
           std::move(offset_col),
           strings_data_buffer(upload(std::move(chars))),
           0,
-          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+          cudf::create_null_mask(
+            0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
       }
       state->dictionaries.push_back(std::move(dictionary));
       auto output = cudf::gather(cudf::table_view{{state->dictionaries.back()->view()}},
                                  state->files->view(),
                                  cudf::out_of_bounds_policy::DONT_CHECK,
                                  stream,
-                                 mr);
+                                 cudf::memory_resources{mr, mr});
       state->columns.push_back(std::move(output->release().front()));
     }
     state->input     = std::move(table);
@@ -1008,8 +1031,11 @@ void apply_lineage_visibility(
       ordinals              = state->owned_ordinals->view();
     }
     auto rows   = state->input.num_rows();
-    state->mask = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::BOOL8}, rows, cudf::mask_state::UNALLOCATED, stream, mr);
+    state->mask = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                            rows,
+                                            cudf::mask_state::UNALLOCATED,
+                                            stream,
+                                            cudf::memory_resources{mr, mr});
     visibility_mask<<<detail::lineage_grid_size(rows), 256, 0, stream.get()>>>(
       state->mask->mutable_view().data<uint8_t>(),
       ordinals.data<int64_t>(),

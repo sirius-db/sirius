@@ -30,6 +30,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/default_stream.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -42,11 +43,14 @@ namespace {
 namespace ou = sirius::test::operator_utils;
 using sirius::vss::pinned_column_chunk_views;
 
-std::shared_ptr<cudf::column> make_int32_chunk(std::vector<int32_t> const& values)
+std::shared_ptr<cudf::column> make_int32_chunk(std::vector<int32_t> const& values,
+                                               rmm::device_async_resource_ref mr)
 {
   auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                        static_cast<cudf::size_type>(values.size()),
-                                       cudf::mask_state::UNALLOCATED);
+                                       cudf::mask_state::UNALLOCATED,
+                                       cudf::get_default_stream(),
+                                       mr);
   cudaMemcpy(col->mutable_view().data<int32_t>(),
              values.data(),
              sizeof(int32_t) * values.size(),
@@ -60,8 +64,8 @@ TEST_CASE("pinned_column_chunk_views returns borrowed chunks in pin order", "[vs
 {
   auto* space = ou::get_default_gpu_space();
 
-  auto c0 = make_int32_chunk({0, 1, 2});
-  auto c1 = make_int32_chunk({3, 4});
+  auto c0 = make_int32_chunk({0, 1, 2}, space->get_default_allocator());
+  auto c1 = make_int32_chunk({3, 4}, space->get_default_allocator());
 
   sirius::scan_manager::pinned_entry pin;
   pin.data_batches_by_column["vec"] = {c0, c1};
@@ -83,7 +87,7 @@ TEST_CASE("pinned_column_chunk_views rejects a missing or empty column", "[vss]"
   auto* space = ou::get_default_gpu_space();
 
   sirius::scan_manager::pinned_entry pin;
-  pin.data_batches_by_column["vec"]   = {make_int32_chunk({1, 2, 3})};
+  pin.data_batches_by_column["vec"] = {make_int32_chunk({1, 2, 3}, space->get_default_allocator())};
   pin.data_batches_by_column["empty"] = {};
   pin.chunk_memory_spaces             = {space};
 
@@ -110,7 +114,7 @@ TEST_CASE("pinned_column_chunk_views rejects chunks on a different GPU", "[vss][
   REQUIRE(other->get_device_id() != space->get_device_id());
 
   sirius::scan_manager::pinned_entry pin;
-  pin.data_batches_by_column["vec"] = {make_int32_chunk({1, 2, 3})};
+  pin.data_batches_by_column["vec"] = {make_int32_chunk({1, 2, 3}, space->get_default_allocator())};
   pin.chunk_memory_spaces           = {other};  // chunk on a different device than space
 
   REQUIRE_THROWS_AS(pinned_column_chunk_views(pin, "vec", *space), sirius::internal_exception);

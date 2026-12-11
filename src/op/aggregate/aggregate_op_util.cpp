@@ -476,7 +476,8 @@ std::unordered_set<int> sums_needing_widening(cudf::table_view const& table,
   extremes.reserve(candidates.size());
   rep_ids.reserve(candidates.size());
   for (size_t i = 0; i < candidates.size(); ++i) {
-    auto [lo, hi]     = cudf::minmax(table.column(candidates[i]), stream, mr);
+    auto [lo, hi] =
+      cudf::minmax(table.column(candidates[i]), stream, cudf::memory_resources{mr, mr});
     auto const lo_rep = scalar_rep_of(*lo);
     auto const hi_rep = scalar_rep_of(*hi);
     copy_to_slot(i, 0, lo_rep.data, lo_rep.bytes);
@@ -607,7 +608,7 @@ std::unordered_set<int> decimal128_sums_measured_narrow(cudf::table_view const& 
   std::vector<std::pair<std::unique_ptr<cudf::scalar>, std::unique_ptr<cudf::scalar>>> extremes;
   extremes.reserve(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
-    auto [lo, hi] = cudf::minmax(table.column(columns[i]), stream, mr);
+    auto [lo, hi] = cudf::minmax(table.column(columns[i]), stream, cudf::memory_resources{mr, mr});
     using scalar  = cudf::fixed_point_scalar<numeric::decimal128>;
     copy_to_slot(i, 0, static_cast<scalar&>(*lo).data(), value_bytes);
     copy_to_slot(i, value_bytes, static_cast<scalar&>(*hi).data(), value_bytes);
@@ -742,7 +743,8 @@ std::unique_ptr<cudf::column> to_hugeint_carrier(std::unique_ptr<cudf::column> c
     throw sirius::internal_exception("to_hugeint_carrier: unexpected column type {}",
                                      cudf::type_to_name(type));
   }
-  return cudf::cast(column->view(), wide_integer_sum_type(), stream, mr);
+  return cudf::cast(
+    column->view(), wide_integer_sum_type(), stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace op

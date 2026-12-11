@@ -200,14 +200,17 @@ extern "C" __global__ void sirius_nvrtc_filter_scatter_kernel(
     return std::make_unique<cudf::table>(std::vector<std::unique_ptr<cudf::column>>{});
   }
   auto sliced = cudf::slice(projected_input, {0, 0}, stream);
-  return std::make_unique<cudf::table>(sliced.front(), stream, mr);
+  return std::make_unique<cudf::table>(sliced.front(), stream, cudf::memory_resources{mr, mr});
 }
 
 [[nodiscard]] std::unique_ptr<cudf::column> make_empty_survivors(::cuda::stream_ref stream,
                                                                  rmm::device_async_resource_ref mr)
 {
-  return cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, 0, cudf::mask_state::UNALLOCATED, stream, mr);
+  return cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                   0,
+                                   cudf::mask_state::UNALLOCATED,
+                                   stream,
+                                   cudf::memory_resources{mr, mr});
 }
 
 /** @brief Whether a tile holds all of its rows or is cut short by the end of the batch. */
@@ -467,14 +470,16 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
   // 100% selectivity without a survivors request: no gather needed.
   if (survivor_count == num_rows && !want_survivors) {
     return filter_sink_result{
-      std::make_unique<cudf::table>(projected_input, stream, mr), nullptr, narrow_count};
+      std::make_unique<cudf::table>(projected_input, stream, cudf::memory_resources{mr, mr}),
+      nullptr,
+      narrow_count};
   }
 
   auto survivors_col   = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                                  survivor_count,
                                                  cudf::mask_state::UNALLOCATED,
                                                  stream,
-                                                 mr);
+                                                 cudf::memory_resources{mr, mr});
   auto* survivors_data = survivors_col->mutable_view().data<std::int32_t>();
   simpatico::throw_if_cuda_error(
     cudaMemcpyAsync(survivors_data,
@@ -488,10 +493,14 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
   if (projected_input.num_columns() == 0) {
     result_table = std::make_unique<cudf::table>(std::vector<std::unique_ptr<cudf::column>>{});
   } else if (survivor_count == num_rows) {
-    result_table = std::make_unique<cudf::table>(projected_input, stream, mr);
+    result_table =
+      std::make_unique<cudf::table>(projected_input, stream, cudf::memory_resources{mr, mr});
   } else {
-    result_table = cudf::gather(
-      projected_input, survivors_col->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+    result_table = cudf::gather(projected_input,
+                                survivors_col->view(),
+                                cudf::out_of_bounds_policy::DONT_CHECK,
+                                stream,
+                                cudf::memory_resources{mr, mr});
   }
   return filter_sink_result{
     std::move(result_table), want_survivors ? std::move(survivors_col) : nullptr, narrow_count};

@@ -70,6 +70,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
   auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
   // Mutable local: we move each read-only lock out of this vector into an output batch's owner.
   auto input_batches = input.get_read_only_batches();
+  if (input_batches.empty()) { return std::make_unique<pipelineable_operator_data>(); }
 
   // Classify select_list once (batch-independent): pure BOUND_REF entries (sirius::ast::reference)
   // are passthroughs we can expose as zero-copy column_views of the input; everything else must be
@@ -98,7 +99,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
   std::optional<sirius::expression_evaluator> evaluator;
   if (!all_passthrough) {
     evaluator.emplace(evaluated_exprs,
-                      cudf::get_current_device_resource_ref(),
+                      input_batches.front().get_memory_space()->get_default_allocator(),
                       stream,
                       expression_policy(),
                       expression_evaluator::default_min_ast_size,

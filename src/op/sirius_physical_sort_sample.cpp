@@ -75,7 +75,8 @@ std::unique_ptr<cudf::table> merged_key_rows(std::vector<cudf::table_view> const
   if (key_tables.size() < 2) { return nullptr; }
   std::vector<cudf::size_type> key_indices(column_order.size());
   std::iota(key_indices.begin(), key_indices.end(), 0);
-  return cudf::merge(key_tables, key_indices, column_order, null_precedence, stream, mr);
+  return cudf::merge(
+    key_tables, key_indices, column_order, null_precedence, stream, cudf::memory_resources{mr, mr});
 }
 
 std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundaries,
@@ -137,7 +138,7 @@ void drop_repeated_boundaries(sort_boundaries& made,
                               cudf::duplicate_keep_option::KEEP_FIRST,
                               cudf::null_equality::EQUAL,
                               stream,
-                              mr);
+                              cudf::memory_resources{mr, mr});
     made.num_partitions = static_cast<std::size_t>(made.table->num_rows()) + 1;
   } catch (rmm::out_of_memory const&) {
   } catch (thrust::system_error const& error) {
@@ -179,7 +180,7 @@ std::unique_ptr<cudf::column> sirius_physical_sort_sample::index_column(
                                           static_cast<cudf::size_type>(indices.size()),
                                           cudf::mask_state::UNALLOCATED,
                                           stream,
-                                          mr);
+                                          cudf::memory_resources{mr, mr});
   CUDF_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().data<int32_t>(),
                                 indices.data(),
                                 indices.size() * sizeof(int32_t),
@@ -202,7 +203,11 @@ std::unique_ptr<cudf::table> sirius_physical_sort_sample::evenly_spaced(
       static_cast<std::size_t>(first), static_cast<std::size_t>(rows), i, parts)));
   }
   auto const column = index_column(indices, stream, mr);
-  return cudf::gather(sorted, column->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  return cudf::gather(sorted,
+                      column->view(),
+                      cudf::out_of_bounds_policy::DONT_CHECK,
+                      stream,
+                      cudf::memory_resources{mr, mr});
 }
 
 sort_boundaries sirius_physical_sort_sample::local_boundaries(
@@ -250,8 +255,10 @@ std::vector<sirius_physical_sort_sample::equal_key_run> sirius_physical_sort_sam
 {
   auto const count = static_cast<std::size_t>(keys.num_rows());
   if (count == 0) { return {}; }
-  auto lo = cudf::lower_bound(sorted, keys, column_order, null_precedence, stream, mr);
-  auto hi = cudf::upper_bound(sorted, keys, column_order, null_precedence, stream, mr);
+  auto lo = cudf::lower_bound(
+    sorted, keys, column_order, null_precedence, stream, cudf::memory_resources{mr, mr});
+  auto hi = cudf::upper_bound(
+    sorted, keys, column_order, null_precedence, stream, cudf::memory_resources{mr, mr});
   std::vector<int32_t> run_first(count), run_past(count);
   CUDF_CUDA_TRY(cudaMemcpyAsync(run_first.data(),
                                 lo->view().data<int32_t>(),

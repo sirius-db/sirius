@@ -17,6 +17,7 @@
 #include "catch.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
 #include "memory/device_transfer.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
@@ -26,6 +27,8 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_top_n.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/pipeline_memory_history.hpp"
@@ -33,11 +36,14 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/sirius_pipeline_task_states.hpp"
 #include "sirius/exception.hpp"
+#include "utils/scan_resource_test_utils.hpp"
+#include "utils/sirius_test_env.hpp"
 #include "utils/telemetry_utils.hpp"
 #include "utils/utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -50,6 +56,7 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
+#include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <late_mat/column_origin.hpp>
 #include <late_mat/defer_directive.hpp>
 #include <planner/late_mat_plan_pass.hpp>
@@ -248,7 +255,9 @@ struct pipeline_task_history_fixture {
   cucascade::memory::memory_space* gpu_space  = nullptr;
   cucascade::memory::memory_space* host_space = nullptr;
 
-  bool setup(double gpu_reservation_fraction = 0.95)
+  bool setup(double gpu_reservation_fraction                                       = 0.95,
+             bool per_stream_tracking                                              = false,
+             cucascade::memory::DeviceMemoryResourceFactoryFn gpu_resource_factory = {})
   {
     try {
       cucascade::memory::reservation_manager_configurator builder;
@@ -257,8 +266,11 @@ struct pipeline_task_history_fixture {
         .set_reservation_fraction_per_gpu(gpu_reservation_fraction)
         .set_per_numa_region_capacity(1ULL * 1024 * 1024 * 1024)
         .use_gpu_id_as_host_id()
-        .track_reservation_per_stream(false)
+        .track_reservation_per_stream(per_stream_tracking)
         .set_reservation_fraction_per_numa_region(0.75);
+      if (gpu_resource_factory) {
+        builder.set_gpu_memory_resource_factory(std::move(gpu_resource_factory));
+      }
       auto space_configs = builder.build();
       manager            = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(
         std::move(space_configs));
@@ -561,7 +573,7 @@ struct deferral_test_pin {
   std::shared_ptr<sirius::scan_manager::pinned_entry const> entry_owner;
   std::shared_ptr<sirius::late_mat::pin_entry_handle> handle;
 
-  deferral_test_pin(std::size_t rows, ::cuda::stream_ref stream)
+  deferral_test_pin(std::size_t rows, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
   {
     entry.tier = cucascade::memory::Tier::GPU;
     std::vector<std::int32_t> host(rows);
@@ -571,7 +583,8 @@ struct deferral_test_pin {
       auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                            static_cast<cudf::size_type>(rows),
                                            cudf::mask_state::UNALLOCATED,
-                                           stream);
+                                           stream,
+                                           mr);
       cudaMemcpyAsync(col->mutable_view().data<std::int32_t>(),
                       host.data(),
                       host.size() * sizeof(std::int32_t),
@@ -1214,7 +1227,7 @@ TEST_CASE("gpu_pipeline_task restores a deferral into the scan receipt's own pay
   pipeline_task_history_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream;
-  deferral_test_pin pin(kPinRows, stream);
+  deferral_test_pin pin(kPinRows, stream, f.gpu_space->get_default_allocator());
   auto ctx = create_two_operator_pipeline_context();
   // first_op stands in for the scan and second_op is the port that puts the values back.
   REQUIRE(sirius::planner::install_deferral(
@@ -1324,7 +1337,7 @@ TEST_CASE("gpu_pipeline_task restores a deferral at the sink into a partitioned 
   pipeline_task_history_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream;
-  deferral_test_pin pin(kPinRows, stream);
+  deferral_test_pin pin(kPinRows, stream, f.gpu_space->get_default_allocator());
   auto ctx = create_pipeline_context();
   REQUIRE(sirius::planner::install_deferral(
     *ctx.stub_source,
@@ -1652,7 +1665,7 @@ TEST_CASE("gpu_pipeline_task resumed at the sink sentinel restores and publishes
 
   rmm::cuda_stream stream, stream_data_init;
 
-  deferral_test_pin pin(kPinRows, stream_data_init);
+  deferral_test_pin pin(kPinRows, stream_data_init, f.gpu_space->get_default_allocator());
 
   auto ctx                = create_pipeline_context();
   ctx.stub_op->on_execute = make_passthrough_execute_fn();
@@ -2285,4 +2298,194 @@ TEST_CASE(
   }
   retry.reset();
   REQUIRE(source_lifetime.expired());
+}
+
+namespace {
+
+class scoped_test_ambient_resource {
+ public:
+  explicit scoped_test_ambient_resource(rmm::device_async_resource_ref resource)
+    : previous_(cudf::set_current_device_resource(resource))
+  {
+  }
+  ~scoped_test_ambient_resource() { cudf::set_current_device_resource(std::move(previous_)); }
+  scoped_test_ambient_resource(scoped_test_ambient_resource const&)            = delete;
+  scoped_test_ambient_resource& operator=(scoped_test_ambient_resource const&) = delete;
+
+ private:
+  ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous_;
+};
+
+}  // namespace
+
+TEST_CASE("task operators route caller-controlled allocations to their nondefault executor stream",
+          "[gpu_pipeline_task][task_resource_provenance]")
+{
+  if (!sirius::test::has_gpus(1)) { SKIP("No GPU available"); }
+  bool const projection = GENERATE(false, true);
+  CAPTURE(projection);
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  rmm::cuda_stream producer{rmm::cuda_stream::flags::non_blocking};
+  rmm::cuda_stream executor{rmm::cuda_stream::flags::non_blocking};
+  REQUIRE(executor.value() != nullptr);
+  REQUIRE(executor.value() != producer.value());
+
+  // Own the upstream longer than the fixture's erased observing resource reference.
+  std::shared_ptr<::cuda::mr::any_resource<::cuda::mr::device_accessible>> upstream;
+  std::shared_ptr<sirius::test::tracked_scan_resource::counters> allocations;
+  pipeline_task_history_fixture fixture;
+  REQUIRE(fixture.setup(0.95, true, [&](int device, std::size_t capacity) {
+    upstream = std::make_shared<::cuda::mr::any_resource<::cuda::mr::device_accessible>>(
+      cucascade::memory::make_default_gpu_memory_resource(device, capacity));
+    sirius::test::tracked_scan_resource observed{rmm::device_async_resource_ref{*upstream},
+                                                 executor};
+    allocations = observed.state;
+    return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{std::move(observed)};
+  }));
+  REQUIRE(allocations != nullptr);
+  auto const mr = fixture.gpu_space->get_default_allocator();
+  auto* allocator =
+    fixture.gpu_space
+      ->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  REQUIRE(upstream != nullptr);
+
+  // Installed cuDF's primitive sort comparator allocates private metadata through the ambient
+  // resource even when sorted_order receives explicit output/temporary resources. Count those
+  // allocations below the task adaptor, so they cannot falsely satisfy task-accounting checks.
+  // Keep this wrapper alive longer than every input/task/output, including failure unwinding.
+  sirius::test::tracked_scan_resource ambient{rmm::device_async_resource_ref{*upstream}, executor};
+  if (projection) { ambient.state->fail_at = 0; }
+
+  constexpr std::size_t rows  = 8192;
+  constexpr std::size_t kept  = rows / 4;
+  auto const expected_rows    = projection ? rows : kept;
+  auto const expected_columns = projection ? 1 : 2;
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  for (int column = 0; column < 2; ++column) {
+    std::vector<std::int64_t> host(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+      host[row] = static_cast<std::int64_t>(column == 0 ? rows - row : row);
+    }
+    auto values = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                            rows,
+                                            cudf::mask_state::UNALLOCATED,
+                                            producer,
+                                            cudf::memory_resources{mr, mr});
+    REQUIRE(cudaMemcpyAsync(values->mutable_view().data<std::int64_t>(),
+                            host.data(),
+                            host.size() * sizeof(host.front()),
+                            cudaMemcpyHostToDevice,
+                            producer.value()) == cudaSuccess);
+    producer.synchronize();
+    columns.push_back(std::move(values));
+  }
+  auto batch      = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                       *fixture.gpu_space,
+                                       producer,
+                                       sirius::telemetry::batch_telemetry_info{});
+  auto const type = sirius::logical_type::make(sirius::type_id::BIGINT);
+  std::unique_ptr<sirius::op::sirius_physical_operator> actual;
+  if (projection) {
+    duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions;
+    expressions.push_back(std::make_unique<sirius::ast::node>(
+      sirius::ast::constant{sirius::value{std::int64_t{42}}, type}));
+    actual = std::make_unique<sirius::op::sirius_physical_projection>(
+      duckdb::vector<sirius::logical_type>{type}, std::move(expressions), rows);
+  } else {
+    duckdb::vector<duckdb::BoundOrderByNode> orders;
+    for (std::size_t column = 0; column < 2; ++column) {
+      orders.emplace_back(
+        duckdb::OrderType::DESCENDING,
+        duckdb::OrderByNullType::NULLS_LAST,
+        duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::BIGINT, column));
+    }
+    actual = std::make_unique<sirius::op::sirius_physical_top_n>(
+      duckdb::vector<sirius::logical_type>{type, type}, std::move(orders), kept, 0, nullptr, rows);
+  }
+
+  auto context     = create_pipeline_context();
+  std::size_t peak = 0, live = 0;
+  std::string operator_failure;
+  context.stub_op->on_execute = [&](sirius::op::operator_data const& input,
+                                    ::cuda::stream_ref stream) {
+    REQUIRE(stream.get() == executor.value());
+    REQUIRE(allocator->is_stream_tracked(stream));
+    try {
+      auto result = actual->execute(input, stream);
+      stream.sync();
+      peak = allocator->get_peak_allocated_bytes(stream);
+      live = allocator->get_allocated_bytes(stream);
+      return result;
+    } catch (std::exception const& error) {
+      operator_failure = error.what();
+      peak             = allocator->get_peak_allocated_bytes(stream);
+      live             = allocator->get_allocated_bytes(stream);
+      throw;
+    }
+  };
+  std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
+  context.stub_op->on_sink = [&](sirius::op::operator_data const& output, ::cuda::stream_ref) {
+    outputs =
+      dynamic_cast<sirius::op::pipelineable_operator_data const&>(output).get_data_batches();
+  };
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    context.pipeline, sirius::test::make_test_telemetry_context());
+  auto task = create_pipeline_task(fixture, global, batch, 32ULL << 20, 1);
+
+  // All fixture/input/operator setup is complete before changing the ambient allocator.
+  // Projection rejects any ambient allocation; Top-N separately counts the SDK-private metadata
+  // limitation above, without claiming that all cuDF-internal scratch is caller-controlled.
+  auto const attempts       = allocations->attempts;
+  allocations->wrong_stream = false;
+  std::exception_ptr execution_failure;
+  {
+    scoped_test_ambient_resource poison{rmm::device_async_resource_ref{ambient}};
+    try {
+      task->execute(executor);
+    } catch (...) {
+      execution_failure = std::current_exception();
+    }
+  }
+  INFO("ambient wrong stream=" << ambient.state->wrong_stream);
+  INFO("ambient attempts=" << ambient.state->attempts
+                           << ", task allocation attempts=" << allocations->attempts - attempts
+                           << ", wrong stream=" << allocations->wrong_stream
+                           << ", tracked live=" << live << ", tracked peak=" << peak
+                           << ", upstream live=" << allocations->live
+                           << ", upstream peak=" << allocations->peak
+                           << ", reserved=" << allocator->get_total_reserved_bytes()
+                           << ", available=" << allocator->get_available_memory()
+                           << ", underlying operator failure=" << operator_failure);
+  if (execution_failure) { REQUIRE_NOTHROW(std::rethrow_exception(execution_failure)); }
+  if (projection) { REQUIRE(ambient.state->attempts == 0); }
+  REQUIRE_FALSE(ambient.state->wrong_stream);
+  REQUIRE(allocations->attempts > attempts);
+  REQUIRE_FALSE(allocations->wrong_stream);
+  REQUIRE(live >= expected_rows * sizeof(std::int64_t) * expected_columns);
+  if (!projection) {
+    // The caller-controlled sorted_order index was released; retained output cannot explain this
+    // task-tracked peak. SDK-private ambient allocations bypass the adaptor and cannot inflate it.
+    REQUIRE(peak > live);
+  }
+  REQUIRE(outputs.size() == 1);
+  auto output = outputs.front()->to_read_only();
+  REQUIRE(output.get_memory_space() == fixture.gpu_space);
+  auto const table = sirius::get_cudf_table_view(output);
+  REQUIRE(table.num_rows() == expected_rows);
+  REQUIRE(table.num_columns() == expected_columns);
+  std::vector<std::int64_t> host(expected_rows);
+  for (cudf::size_type column = 0; column < table.num_columns(); ++column) {
+    REQUIRE(cudaMemcpyAsync(host.data(),
+                            table.column(column).data<std::int64_t>(),
+                            host.size() * sizeof(host.front()),
+                            cudaMemcpyDeviceToHost,
+                            executor.value()) == cudaSuccess);
+    executor.synchronize();
+    for (std::size_t row = 0; row < expected_rows; ++row) {
+      auto const expected =
+        projection ? 42 : static_cast<std::int64_t>(column == 0 ? rows - row : row);
+      REQUIRE(host[row] == expected);
+    }
+  }
 }

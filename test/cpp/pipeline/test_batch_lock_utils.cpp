@@ -211,11 +211,12 @@ std::unique_ptr<cudf::table> make_list_table(std::size_t num_lists,
                   stream.get());
   stream.sync();
 
-  auto list_col = cudf::make_lists_column(static_cast<cudf::size_type>(num_lists),
-                                          std::move(offsets),
-                                          std::move(values),
-                                          0,
-                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto list_col =
+    cudf::make_lists_column(static_cast<cudf::size_type>(num_lists),
+                            std::move(offsets),
+                            std::move(values),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(std::move(list_col));
   return std::make_unique<cudf::table>(std::move(cols));

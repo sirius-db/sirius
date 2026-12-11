@@ -70,7 +70,8 @@ std::atomic<std::uint64_t> g_chunks_decoded_on_another_gpu{0};
 
 // Returned batches may outlive the thread that owns the private decode streams.
 std::unique_ptr<cudf::column> rebind_column_stream(std::unique_ptr<cudf::column> col,
-                                                   ::cuda::stream_ref s)
+                                                   ::cuda::stream_ref s,
+                                                   rmm::device_async_resource_ref mr)
 {
   if (!col) { return col; }
   const auto type = col->type();
@@ -78,13 +79,15 @@ std::unique_ptr<cudf::column> rebind_column_stream(std::unique_ptr<cudf::column>
   const auto nc   = col->null_count();
   auto contents   = col->release();
   if (contents.data) { contents.data->set_stream(s); }
-  auto null_mask = contents.null_mask ? std::move(*contents.null_mask)
-                                      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
+  auto null_mask =
+    contents.null_mask
+      ? std::move(*contents.null_mask)
+      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, s, cudf::memory_resources{mr, mr});
   null_mask.set_stream(s);
   std::vector<std::unique_ptr<cudf::column>> children;
   children.reserve(contents.children.size());
   for (auto& ch : contents.children) {
-    children.push_back(rebind_column_stream(std::move(ch), s));
+    children.push_back(rebind_column_stream(std::move(ch), s, mr));
   }
   return std::make_unique<cudf::column>(
     type, size, std::move(*contents.data), std::move(null_mask), nc, std::move(children));
@@ -120,11 +123,12 @@ decode_tracking_scope(const cucascade::memory::memory_space& space)
 std::unique_ptr<cucascade::idata_representation> to_gpu_representation(
   decompress_result decoded,
   const cucascade::memory::memory_space& space,
-  ::cuda::stream_ref stream)
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
   auto cols = decoded.table->release();
   for (auto& c : cols)
-    c = rebind_column_stream(std::move(c), stream);
+    c = rebind_column_stream(std::move(c), stream, mr);
   auto decompressed = std::make_unique<cudf::table>(std::move(cols));
 
   SIRIUS_LOG_DEBUG("[compression_converters] decompressed cols={} rows={} → GPU device={}",
@@ -158,27 +162,21 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   // pin does not pull every column's compressed bytes onto the GPU — that over-fetch
   // both wasted device memory and drove concurrent decode workers into the memory
   // adaptor's over-reservation path.
-  std::string read_error;
-  simpatico::compressed_table subset =
-    selected_indices.has_value()
-      ? simpatico::read_compressed_table_subset_from_memory(
-          header,
-          fetch,
-          *selected_indices,
-          stream,
-          rmm::mr::get_current_device_resource_ref(),
-          &read_error)
-      : simpatico::read_compressed_table_from_memory(
-          header, fetch, stream, rmm::mr::get_current_device_resource_ref(), &read_error);
-  if (!read_error.empty()) {
-    throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
-  }
-
   auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
   if (!gpu_mr) {
     throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
   }
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  std::string read_error;
+  simpatico::compressed_table subset =
+    selected_indices.has_value()
+      ? simpatico::read_compressed_table_subset_from_memory(
+          header, fetch, *selected_indices, stream, mr, &read_error)
+      : simpatico::read_compressed_table_from_memory(header, fetch, stream, mr, &read_error);
+  if (!read_error.empty()) {
+    throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
+  }
+
   // `subset` already holds only the projected columns, so the scan's request —
   // which is indexed by projected position — lines up with 0..num_columns.
   std::vector<std::size_t> selection(subset.num_columns());
@@ -195,7 +193,8 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
                                                 stream,
                                                 mr),
                                space,
-                               stream);
+                               stream,
+                               mr);
 }
 
 // compressed_host_representation (pinned host) → GPU.
@@ -371,7 +370,8 @@ std::unique_ptr<cucascade::idata_representation> decompress_local_device_to_gpu(
                                                 stream,
                                                 mr),
                                space,
-                               stream);
+                               stream,
+                               mr);
 }
 
 // compressed_disk_representation (.hpln file) → GPU. Spilled batches carry no

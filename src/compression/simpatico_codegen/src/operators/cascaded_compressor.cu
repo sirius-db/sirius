@@ -152,8 +152,11 @@ std::unique_ptr<cudf::column> cascaded_compressed_representation::decompress(
 {
   detail::require_nvcomp_payload_format("nvcomp_cascaded", payload_format);
   if (num_rows == 0 || payload_data() == nullptr || payload_size() == 0) {
-    return cudf::make_fixed_width_column(
-      original_type, num_rows, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr());
+    return cudf::make_fixed_width_column(original_type,
+                                         num_rows,
+                                         cudf::mask_state::UNALLOCATED,
+                                         frame.stream(),
+                                         cudf::memory_resources{frame.mr(), frame.mr()});
   }
 
 #if NVCOMP_VER_MAJOR >= 6
@@ -187,7 +190,9 @@ std::unique_ptr<compressed_representation> cascaded_compressor::compress(
       /*uncomp_size=*/0,
       num_deltas_,
       num_RLEs_,
-      use_bp_);
+      use_bp_,
+      stream,
+      mr);
   }
 
 #if NVCOMP_VER_MAJOR >= 6
@@ -208,8 +213,16 @@ std::unique_ptr<compressed_representation> cascaded_compressor::compress(
   auto [comp_buf, actual_size] =
     detail::nvcomp_compress_impl(make_cascaded_ops(copts), column_to_compress, stream, mr);
 
-  return std::make_unique<cascaded_compressed_representation>(
-    dt, n, std::move(comp_buf), actual_size, uncompressed_size, num_deltas_, num_RLEs_, use_bp_);
+  return std::make_unique<cascaded_compressed_representation>(dt,
+                                                              n,
+                                                              std::move(comp_buf),
+                                                              actual_size,
+                                                              uncompressed_size,
+                                                              num_deltas_,
+                                                              num_RLEs_,
+                                                              use_bp_,
+                                                              stream,
+                                                              mr);
 #endif
 }
 

@@ -248,6 +248,8 @@ TEST_CASE("rest datasource stages device reads through host memory for SeaweedFS
   cfg.rest.max_connections = 4;
   sirius::exec::query_lifecycle_registry scan_lifecycle;
   sirius_scan_manager manager{scan_lifecycle, cfg, *fixture.memory, fixture.topology};
+  auto const mr =
+    fixture.memory->get_memory_space(cucascade::memory::Tier::GPU, 0)->get_default_allocator();
 
   SECTION("single chunk")
   {
@@ -255,7 +257,7 @@ TEST_CASE("rest datasource stages device reads through host memory for SeaweedFS
     require_rest_ioctx(datasource);
 
     rmm::cuda_stream stream;
-    rmm::device_buffer dst(small.size(), stream);
+    rmm::device_buffer dst(small.size(), stream, mr);
     REQUIRE(datasource->device_read(
               0, small.size(), static_cast<std::uint8_t*>(dst.data()), stream) == small.size());
     auto got = copy_device_to_host(dst, small.size(), stream);
@@ -270,7 +272,7 @@ TEST_CASE("rest datasource stages device reads through host memory for SeaweedFS
     std::size_t const offset = 123;
     std::size_t const size   = (3UL << 20) + 17;
     rmm::cuda_stream stream;
-    rmm::device_buffer dst(size, stream);
+    rmm::device_buffer dst(size, stream, mr);
     REQUIRE(datasource->device_read(offset, size, static_cast<std::uint8_t*>(dst.data()), stream) ==
             size);
     auto got = copy_device_to_host(dst, size, stream);
@@ -287,8 +289,8 @@ TEST_CASE("rest datasource stages device reads through host memory for SeaweedFS
     std::size_t const second_offset = (1UL << 20) + 3;
     std::size_t const second_size   = (2UL << 20) + 5;
     rmm::cuda_stream stream;
-    rmm::device_buffer first(first_size, stream);
-    rmm::device_buffer second(second_size, stream);
+    rmm::device_buffer first(first_size, stream, mr);
+    rmm::device_buffer second(second_size, stream, mr);
     std::array<cucascade::io::slice, 2> const slices{
       cucascade::io::slice{first_offset, first_size, static_cast<std::uint8_t*>(first.data())},
       cucascade::io::slice{second_offset, second_size, static_cast<std::uint8_t*>(second.data())}};

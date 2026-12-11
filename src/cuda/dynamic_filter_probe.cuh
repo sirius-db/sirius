@@ -250,6 +250,7 @@ template <class KeyT, class Fn>
 bool dispatch_probe_adapter(membership_key_domain const& domain,
                             cudf::column_view const& probe,
                             ::cuda::stream_ref stream,
+                            rmm::device_async_resource_ref mr,
                             Fn&& fn)
 {
   if (!membership_probe_compatible(domain, probe.type())) { return false; }
@@ -257,7 +258,8 @@ bool dispatch_probe_adapter(membership_key_domain const& domain,
     if constexpr (::cuda::std::is_same_v<KeyT, std::uint64_t>) {
       // The device view is a host object whose child views live in a stream-ordered device
       // allocation released when it goes out of scope, after fn enqueued its kernel on stream.
-      auto const device_view = cudf::column_device_view::create(probe, stream);
+      auto const device_view =
+        cudf::column_device_view::create(probe, stream, cudf::memory_resources{mr, mr});
       fn(string_hash_adapter{*device_view});
       return true;
     }
@@ -333,22 +335,26 @@ template <class KeyT, class Lookup>
   bool preserve_nulls    = false)
 {
   std::unique_ptr<cudf::column> out;
-  auto const n          = probe.size();
-  bool const dispatched = dispatch_probe_adapter<KeyT>(domain, probe, stream, [&](auto adapter) {
-    out = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::BOOL8}, n, cudf::mask_state::UNALLOCATED, stream, mr);
-    auto* const outp = out->mutable_view().data<bool>();
-    CUCASCADE_CUDA_TRY(cub::DeviceFor::Bulk(
-      n,
-      membership_probe_functor<decltype(adapter), Lookup>{adapter,
-                                                          lookup,
-                                                          outp,
-                                                          prior_mask_words,
-                                                          prior_keep,
-                                                          probe_validity_of(probe),
-                                                          preserve_nulls},
-      stream.get()));
-  });
+  auto const n = probe.size();
+  bool const dispatched =
+    dispatch_probe_adapter<KeyT>(domain, probe, stream, mr, [&](auto adapter) {
+      out              = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                      n,
+                                      cudf::mask_state::UNALLOCATED,
+                                      stream,
+                                      cudf::memory_resources{mr, mr});
+      auto* const outp = out->mutable_view().data<bool>();
+      CUCASCADE_CUDA_TRY(cub::DeviceFor::Bulk(
+        n,
+        membership_probe_functor<decltype(adapter), Lookup>{adapter,
+                                                            lookup,
+                                                            outp,
+                                                            prior_mask_words,
+                                                            prior_keep,
+                                                            probe_validity_of(probe),
+                                                            preserve_nulls},
+        stream.get()));
+    });
   if (!dispatched) { return nullptr; }
   return out;
 }
@@ -373,7 +379,8 @@ struct convert_to_rep {
 [[nodiscard]] inline std::unique_ptr<cudf::column> materialize_string_fingerprints(
   cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
 {
-  return cudf::hashing::xxhash_64(cudf::table_view{{keys}}, string_fingerprint_seed, stream, mr);
+  return cudf::hashing::xxhash_64(
+    cudf::table_view{{keys}}, string_fingerprint_seed, stream, cudf::memory_resources{mr, mr});
 }
 
 /// Invokes @p fn(first, last) with a device iterator range yielding the build keys as KeyT,

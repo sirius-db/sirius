@@ -48,8 +48,11 @@ std::unique_ptr<cudf::table> apply_host_keep_mask(cudf::table_view const& view,
                                 std::to_string(num_rows) + ")");
   }
 
-  auto bool_col = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::BOOL8}, num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto bool_col = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::BOOL8},
+                                                num_rows,
+                                                cudf::mask_state::UNALLOCATED,
+                                                stream,
+                                                cudf::memory_resources{mr, mr});
   RMM_CUDA_TRY(cudaMemcpyAsync(bool_col->mutable_view().data<std::uint8_t>(),
                                keep.data(),
                                keep.size() * sizeof(std::uint8_t),
@@ -77,7 +80,9 @@ std::unique_ptr<cudf::table> apply_host_keep_bitmask(cudf::table_view const& vie
                                 std::to_string(keep_words.size()) + ") != ceil(rows / 32) (" +
                                 std::to_string(expected_words) + ")");
   }
-  if (num_rows == 0) { return std::make_unique<cudf::table>(view, stream, mr); }
+  if (num_rows == 0) {
+    return std::make_unique<cudf::table>(view, stream, cudf::memory_resources{mr, mr});
+  }
 
   rmm::device_buffer mask_dev(keep_words.size_bytes(), stream, mr);
   RMM_CUDA_TRY(cudaMemcpyAsync(mask_dev.data(),
@@ -89,7 +94,7 @@ std::unique_ptr<cudf::table> apply_host_keep_bitmask(cudf::table_view const& vie
                                       0,
                                       static_cast<cudf::size_type>(row_count),
                                       stream,
-                                      mr);
+                                      cudf::memory_resources{mr, mr});
 
   return sirius::apply_retention_mask(view, bool_col->view(), stream, mr);
 }

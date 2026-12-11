@@ -61,14 +61,16 @@ std::unique_ptr<cudf::column> empty_bound_column(duckdb::LogicalType const& type
   if (type.id() == id::VARCHAR) {
     // Keep an offsets child even for zero strings: nested host-result conversion
     // visits this schema, while make_empty_column(STRING) is childless.
-    cudf::numeric_scalar<int32_t> zero(0, true, stream, mr);
+    cudf::numeric_scalar<int32_t> zero(0, true, stream, cudf::memory_resources{mr, mr});
     std::vector<std::unique_ptr<cudf::column>> children;
-    children.push_back(cudf::make_column_from_scalar(zero, 1, stream, mr));
+    children.push_back(
+      cudf::make_column_from_scalar(zero, 1, stream, cudf::memory_resources{mr, mr}));
     return std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::STRING},
       0,
       make_column_data_buffer(0, stream, mr),
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
       0,
       std::move(children));
   }
@@ -81,9 +83,10 @@ std::unique_ptr<cudf::column> empty_bound_column(duckdb::LogicalType const& type
       0,
       std::move(children),
       0,
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
       stream,
-      mr);
+      cudf::memory_resources{mr, mr});
   }
   if (type.id() == id::LIST || type.id() == id::ARRAY || type.id() == id::MAP) {
     auto const child_type =
@@ -93,14 +96,15 @@ std::unique_ptr<cudf::column> empty_bound_column(duckdb::LogicalType const& type
             {{"key", duckdb::MapType::KeyType(type)}, {"value", duckdb::MapType::ValueType(type)}})
         : duckdb::ListType::GetChildType(type);
     auto child = empty_bound_column(child_type, stream, mr);
-    cudf::numeric_scalar<int32_t> zero(0, true, stream, mr);
-    auto offsets = cudf::make_column_from_scalar(zero, 1, stream, mr);
+    cudf::numeric_scalar<int32_t> zero(0, true, stream, cudf::memory_resources{mr, mr});
+    auto offsets = cudf::make_column_from_scalar(zero, 1, stream, cudf::memory_resources{mr, mr});
     return cudf::make_lists_column(
       0,
       std::move(offsets),
       std::move(child),
       0,
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
   }
   return cudf::make_empty_column(sirius::require_cudf_type(sirius::from_duckdb(type)));
 }
@@ -218,9 +222,11 @@ std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
-  auto null_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto null_mask = cudf::create_null_mask(
+    0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   if (s.null_count > 0) {
-    null_mask = cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, stream, mr);
+    null_mask = cudf::create_null_mask(
+      num_rows, cudf::mask_state::UNINITIALIZED, stream, cudf::memory_resources{mr, mr});
     CUDF_CUDA_TRY(cudaMemcpyAsync(null_mask.data(),
                                   s.mask_words.data(),
                                   s.mask_words.size() * sizeof(cudf::bitmask_type),
@@ -233,7 +239,8 @@ std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
       cudf::data_type{cudf::type_id::INT32},
       num_rows + 1,
       to_device(s.offsets.data(), s.offsets.size() * sizeof(int32_t), stream, mr),
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
       0);
     return cudf::make_strings_column(
       num_rows,
@@ -276,8 +283,11 @@ std::unique_ptr<cudf::table> make_row_count_sentinel_table(cudf::size_type num_r
                                                            rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT8}, num_rows, cudf::mask_state::ALL_NULL, stream, mr));
+  columns.push_back(cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT8},
+                                                  num_rows,
+                                                  cudf::mask_state::ALL_NULL,
+                                                  stream,
+                                                  cudf::memory_resources{mr, mr}));
   return std::make_unique<cudf::table>(std::move(columns));
 }
 

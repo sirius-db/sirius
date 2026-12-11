@@ -45,11 +45,13 @@ std::shared_ptr<cucascade::data_batch> gpu_order_impl::local_order_by(
   for (int idx : order_key_idx) {
     sort_cols.push_back(input_table.column(idx));
   }
-  auto sorted_order = cudf::sorted_order(cudf::table_view(sort_cols),
-                                         column_order,
-                                         null_precedence,
-                                         stream,
-                                         memory_space.get_default_allocator());
+  auto sorted_order =
+    cudf::sorted_order(cudf::table_view(sort_cols),
+                       column_order,
+                       null_precedence,
+                       stream,
+                       cudf::memory_resources{memory_space.get_default_allocator(),
+                                              memory_space.get_default_allocator()});
 
   // Do projection
   std::vector<cudf::column_view> project_input_cols;
@@ -60,7 +62,8 @@ std::shared_ptr<cucascade::data_batch> gpu_order_impl::local_order_by(
                                    sorted_order->view(),
                                    cudf::out_of_bounds_policy::DONT_CHECK,
                                    stream,
-                                   memory_space.get_default_allocator());
+                                   cudf::memory_resources{memory_space.get_default_allocator(),
+                                                          memory_space.get_default_allocator()});
 
   // Create the output data batch
   return make_data_batch(std::move(output_table), memory_space, stream, telemetry_info);

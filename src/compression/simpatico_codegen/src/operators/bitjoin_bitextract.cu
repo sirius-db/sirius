@@ -259,8 +259,11 @@ std::unique_ptr<cudf::column> bitextract_compressed_representation::decompress(
   cudf::data_type out_type = spec.output_type;
 
   // Allocate output column
-  auto out_col = cudf::make_fixed_width_column(
-    out_type, static_cast<cudf::size_type>(n), cudf::mask_state::UNALLOCATED, stream, mr);
+  auto out_col = cudf::make_fixed_width_column(out_type,
+                                               static_cast<cudf::size_type>(n),
+                                               cudf::mask_state::UNALLOCATED,
+                                               stream,
+                                               cudf::memory_resources{mr, mr});
 
   // Zero-initialise
   throw_if_cuda_error(
@@ -328,7 +331,7 @@ std::unique_ptr<compressed_representation> bitextract_compressor::compress(
                                                    static_cast<cudf::size_type>(n),
                                                    cudf::mask_state::UNALLOCATED,
                                                    stream,
-                                                   mr);
+                                                   cudf::memory_resources{mr, mr});
 
     launch_bitextract_field(column, field_col->mutable_view(), lo_bit, field.bits, stream.get());
 

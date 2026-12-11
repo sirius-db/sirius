@@ -72,7 +72,7 @@ std::vector<T> decode_one_alp(std::vector<uint8_t> const& bytes,
 {
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_column_decode_input col;
   col.out_type   = type;
@@ -95,7 +95,7 @@ std::vector<T> decode_one_alprd(std::vector<uint8_t> const& bytes,
 {
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_column_decode_input col;
   col.out_type   = type;
@@ -383,7 +383,7 @@ std::vector<T> decode_alp_invalid_with_canary(rmm::cuda_stream& stream,
                                               uint32_t total_rows)
 {
   std::vector<uint8_t> canary(size_t{total_rows} * sizeof(T), 0xCC);
-  rmm::device_buffer d_out(canary.data(), canary.size(), stream);
+  rmm::device_buffer d_out(canary.data(), canary.size(), stream, mr);
   decode_alp_data(run, static_cast<uint8_t*>(d_out.data()), type, sizeof(T), stream, mr);
   return download<T>(d_out.data(), total_rows, stream.value());
 }
@@ -396,7 +396,7 @@ std::vector<T> decode_alprd_invalid_with_canary(rmm::cuda_stream& stream,
                                                 uint32_t total_rows)
 {
   std::vector<uint8_t> canary(size_t{total_rows} * sizeof(T), 0xCC);
-  rmm::device_buffer d_out(canary.data(), canary.size(), stream);
+  rmm::device_buffer d_out(canary.data(), canary.size(), stream, mr);
   decode_alprd_data(run, static_cast<uint8_t*>(d_out.data()), type, sizeof(T), stream, mr);
   return download<T>(d_out.data(), total_rows, stream.value());
 }
@@ -413,7 +413,7 @@ TEST_CASE("gpu_decode_table ALP - metadata_end past segment zero-fills",
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   uint32_t const total_rows = 32;
   gpu_codec_run run{CompressionType::COMPRESSION_ALP,
@@ -439,7 +439,7 @@ TEST_CASE("gpu_decode_table ALP - vector pointer below segment header zero-fills
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   uint32_t const total_rows = 16;
   gpu_codec_run run{CompressionType::COMPRESSION_ALP,
@@ -476,7 +476,7 @@ TEST_CASE("gpu_decode_table ALP - bit_width > sizeof(T)*8 zero-fills",
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_codec_run run{
     CompressionType::COMPRESSION_ALP,
@@ -511,7 +511,7 @@ TEST_CASE("gpu_decode_table ALP - exception payload past metadata_end zero-fills
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_codec_run run{
     CompressionType::COMPRESSION_ALP,
@@ -538,7 +538,7 @@ TEST_CASE("gpu_decode_table ALPRD - dict_size > MAX_DICTIONARY_SIZE zero-fills",
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   uint32_t const N = 8;
   gpu_codec_run run{
@@ -570,7 +570,7 @@ TEST_CASE("gpu_decode_table ALP - factor > 18 zero-fills", "[scan][decode][alp][
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_codec_run run{
     CompressionType::COMPRESSION_ALP,
@@ -601,7 +601,7 @@ TEST_CASE("gpu_decode_table ALP - exponent > MAX_EXPONENT zero-fills",
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_codec_run run{
     CompressionType::COMPRESSION_ALP,
@@ -638,7 +638,7 @@ TEST_CASE("gpu_decode_table ALP - vector pointer way past metadata_end zero-fill
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   gpu_codec_run run{
     CompressionType::COMPRESSION_ALP,
@@ -664,7 +664,7 @@ TEST_CASE("gpu_decode_table ALPRD - right_bw > sizeof(T)*8 zero-fills",
 
   rmm::cuda_stream stream;
   rmm::mr::cuda_async_memory_resource mr;
-  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream, mr);
 
   uint32_t const N = 4;
   gpu_codec_run run{
@@ -692,7 +692,7 @@ TEST_CASE("gpu_decode_table ALP bench-scale - f64 bw=11 verify", "[scan][decode]
   uint64_t const mask         = (uint64_t{1} << BIT_WIDTH) - 1u;
 
   auto seg_bytes = synth_alp_segment<double>(N_VECS, BIT_WIDTH);
-  auto d_seg     = upload(seg_bytes, stream);
+  auto d_seg     = upload(seg_bytes, stream, mr);
   auto col =
     one_codec_column(F64, ROWS, CompressionType::COMPRESSION_ALP, {segment(d_seg, 0, ROWS)});
 
@@ -713,7 +713,7 @@ TEST_CASE("gpu_decode_table ALP bench-scale - f32 bw=20 verify", "[scan][decode]
   uint64_t const mask         = (uint64_t{1} << BIT_WIDTH) - 1u;
 
   auto seg_bytes = synth_alp_segment<float>(N_VECS, BIT_WIDTH);
-  auto d_seg     = upload(seg_bytes, stream);
+  auto d_seg     = upload(seg_bytes, stream, mr);
   auto col =
     one_codec_column(F32, ROWS, CompressionType::COMPRESSION_ALP, {segment(d_seg, 0, ROWS)});
 
@@ -735,7 +735,7 @@ TEST_CASE("gpu_decode_table ALPRD bench-scale - f64 r48/l3 verify", "[scan][deco
   std::vector<uint16_t> dict = {0xAAAA, 0x5555, 0x1234, 0xABCD, 0xDEAD, 0xBEEF, 0xCAFE, 0xF00D};
 
   auto seg_bytes = synth_alprd_segment<double>(N_VECS, RIGHT_BW, LEFT_BW, dict);
-  auto d_seg     = upload(seg_bytes, stream);
+  auto d_seg     = upload(seg_bytes, stream, mr);
   auto col =
     one_codec_column(F64, ROWS, CompressionType::COMPRESSION_ALPRD, {segment(d_seg, 0, ROWS)});
 
@@ -767,7 +767,7 @@ TEST_CASE("gpu_decode_table ALP bench-scale - f64 bw=8 verify", "[scan][decode][
   uint64_t const mask         = (uint64_t{1} << BIT_WIDTH) - 1u;
 
   auto seg_bytes = synth_alp_segment<double>(N_VECS, BIT_WIDTH);
-  auto d_seg     = upload(seg_bytes, stream);
+  auto d_seg     = upload(seg_bytes, stream, mr);
   auto col =
     one_codec_column(F64, ROWS, CompressionType::COMPRESSION_ALP, {segment(d_seg, 0, ROWS)});
 
@@ -788,7 +788,7 @@ TEST_CASE("gpu_decode_table ALP bench-scale - f64 bw=16 verify", "[scan][decode]
   uint64_t const mask         = (uint64_t{1} << BIT_WIDTH) - 1u;
 
   auto seg_bytes = synth_alp_segment<double>(N_VECS, BIT_WIDTH);
-  auto d_seg     = upload(seg_bytes, stream);
+  auto d_seg     = upload(seg_bytes, stream, mr);
   auto col =
     one_codec_column(F64, ROWS, CompressionType::COMPRESSION_ALP, {segment(d_seg, 0, ROWS)});
 
@@ -808,7 +808,7 @@ TEST_CASE("gpu_decode_table ALP bench-scale - f32 bw=32 verify", "[scan][decode]
   constexpr uint8_t BIT_WIDTH = 32u;
 
   auto seg_bytes = synth_alp_segment<float>(N_VECS, BIT_WIDTH);
-  auto d_seg     = upload(seg_bytes, stream);
+  auto d_seg     = upload(seg_bytes, stream, mr);
   auto col =
     one_codec_column(F32, ROWS, CompressionType::COMPRESSION_ALP, {segment(d_seg, 0, ROWS)});
 
@@ -831,7 +831,7 @@ TEST_CASE("gpu_decode_table ALPRD bench-scale - f64 r56/l2 verify", "[scan][deco
   std::vector<uint16_t> dict = {0xAAAA, 0x5555, 0x1234, 0xABCD};
 
   auto seg_bytes = synth_alprd_segment<double>(N_VECS, RIGHT_BW, LEFT_BW, dict);
-  auto d_seg     = upload(seg_bytes, stream);
+  auto d_seg     = upload(seg_bytes, stream, mr);
   auto col =
     one_codec_column(F64, ROWS, CompressionType::COMPRESSION_ALPRD, {segment(d_seg, 0, ROWS)});
 

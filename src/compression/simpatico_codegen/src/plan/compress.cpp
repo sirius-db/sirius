@@ -305,7 +305,7 @@ void CompressWalk::emit_bitjoin_node(NodeId n)
                                                static_cast<cudf::size_type>(n_elements),
                                                cudf::mask_state::UNALLOCATED,
                                                stream,
-                                               mr);
+                                               cudf::memory_resources{mr, mr});
   cudaMemsetAsync(
     out_col->mutable_view().head<void>(),
     0,
@@ -320,7 +320,7 @@ void CompressWalk::emit_bitjoin_node(NodeId n)
                          layout.widths[fi],
                          stream.get());
   }
-  bitjoin_warn_on_truncation(columns, layout, node.input_sources, node.op, stream.get());
+  bitjoin_warn_on_truncation(columns, layout, node.input_sources, node.op, stream.get(), mr);
 
   // Route the output: terminal outputs are placed straight onto the tree;
   // outputs consumed by a downstream op stay in reprs_by_input (keeping their
@@ -464,7 +464,7 @@ bool CompressWalk::emit_fused_node(NodeId n, cudf::column_view col)
         set_error("fused boundary: missing rep at node " + std::to_string(cn));
         return true;
       }
-      auto chans                    = rep->named_channels(stream);
+      auto chans                    = rep->named_channels(stream, mr);
       cudf::column_view const* view = find_named_channel(chans, cnode.output_names[k]);
       if (!view) {
         set_error("fused boundary: rep at node " + std::to_string(cn) + " has no channel '" +
@@ -517,7 +517,7 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     cudf::column_view const* offsets = nullptr;
     if (parent.op == "str_split" && input_val.channel < parent.output_names.size() &&
         parent.output_names[input_val.channel] == "chars" && rep_it != reprs_by_input.end()) {
-      parent_channels = rep_it->second->named_channels(stream);
+      parent_channels = rep_it->second->named_channels(stream, mr);
       offsets         = find_named_channel(parent_channels, "offsets");
     }
     if (!offsets) {
@@ -551,7 +551,7 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     return;
   }
 
-  auto outputs = repr->named_channels(stream);
+  auto outputs = repr->named_channels(stream, mr);
   std::unordered_map<std::string, cudf::column_view> output_by_name;
   output_by_name.reserve(outputs.size());
   for (auto const& output : outputs)
@@ -719,7 +719,8 @@ struct single_op_representation : compressed_representation {
   {
   }
 
-  std::vector<compressible_output> named_channels(::cuda::stream_ref) const override
+  std::vector<compressible_output> named_channels(
+    ::cuda::stream_ref, std::optional<rmm::device_async_resource_ref>) const override
   {
     return chans;
   }
@@ -837,7 +838,7 @@ std::unique_ptr<compressed_representation> compress_single_op(std::string const&
       auto& nj = plan_tree->nodes[j];
       if (nj.op != "identity" || nj.input_sources.empty()) continue;
       if (nj.input_sources[0] != chan_val || !nj.rep) continue;
-      auto leaf_chans = nj.rep->named_channels(stream);
+      auto leaf_chans = nj.rep->named_channels(stream, mr);
       if (!leaf_chans.empty()) {
         result->chans.push_back({chan_name, leaf_chans.front().view});
         found = true;
@@ -845,7 +846,7 @@ std::unique_ptr<compressed_representation> compress_single_op(std::string const&
     }
 
     if (!found && op_node->rep) {
-      auto rep_chans = op_node->rep->named_channels(stream);
+      auto rep_chans = op_node->rep->named_channels(stream, mr);
       if (auto const* v = find_named_channel(rep_chans, chan_name)) {
         result->chans.push_back({chan_name, *v});
         found = true;
@@ -855,7 +856,7 @@ std::unique_ptr<compressed_representation> compress_single_op(std::string const&
     if (!found) {
       auto ch_it = op_node->channels.find(chan_path);
       if (ch_it != op_node->channels.end() && ch_it->second) {
-        auto pch                   = ch_it->second->named_channels(stream);
+        auto pch                   = ch_it->second->named_channels(stream, mr);
         cudf::column_view const* v = find_named_channel(pch, "data");
         if (!v && !pch.empty()) v = &pch.front().view;
         if (v) {

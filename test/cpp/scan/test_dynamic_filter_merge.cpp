@@ -999,7 +999,7 @@ TEST_CASE("sirius_dynamic_small_in_list_filter: kind, size, capabilities, and su
     make_sequence_column<int32_t>(static_cast<cudf::size_type>(F::k_max_keys + 1), stream);
   auto empty_i32 = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32});
   auto null_i32  = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::ALL_NULL, stream);
+    cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::ALL_NULL, stream, mr);
   auto f64 =
     make_values_table<double>({0.0, 1.0, 2.0}, cudf::data_type{cudf::type_id::FLOAT64}, stream);
 
@@ -3399,7 +3399,7 @@ TEST_CASE("consumer passes mismatched device inputs through without filtering or
   auto const mr        = cudf::get_current_device_resource_ref();
   auto const batch_for = [&](cucascade::memory::memory_space& space) {
     return sirius::make_data_batch(
-      std::make_unique<cudf::table>(input->view(), stream), space, stream, {});
+      std::make_unique<cudf::table>(input->view(), stream, mr), space, stream, {});
   };
   auto const require_passed_through = [&](application_result result) {
     REQUIRE_FALSE(result.completed());
@@ -4200,6 +4200,75 @@ TEST_CASE("cached checkpoint allocates no device counters when nothing reads the
   REQUIRE(receipt.applied.size() == 2);
 }
 
+namespace {
+
+// Measure row-sized buffers separately from cuDF's compaction workspace. This is deliberately
+// conservative: any scratch allocation of the same size also counts against the mask budget.
+// Every allocation, including differently sized scratch, still goes through the statistics MR.
+class row_buffer_peak_resource {
+ public:
+  row_buffer_peak_resource(rmm::device_async_resource_ref upstream, std::size_t row_bytes)
+    : upstream_(upstream), row_bytes_(row_bytes)
+  {
+  }
+
+  void* allocate(::cuda::stream_ref stream, std::size_t bytes, std::size_t alignment)
+  {
+    auto* pointer = upstream_.allocate(stream, bytes, alignment);
+    record_allocation(bytes);
+    return pointer;
+  }
+  void deallocate(::cuda::stream_ref stream,
+                  void* pointer,
+                  std::size_t bytes,
+                  std::size_t alignment) noexcept
+  {
+    upstream_.deallocate(stream, pointer, bytes, alignment);
+    record_deallocation(bytes);
+  }
+  void* allocate_sync(std::size_t bytes, std::size_t alignment)
+  {
+    auto* pointer = upstream_.allocate_sync(bytes, alignment);
+    record_allocation(bytes);
+    return pointer;
+  }
+  void deallocate_sync(void* pointer, std::size_t bytes, std::size_t alignment) noexcept
+  {
+    upstream_.deallocate_sync(pointer, bytes, alignment);
+    record_deallocation(bytes);
+  }
+  [[nodiscard]] std::size_t peak_bytes() const noexcept { return counts_->peak; }
+  bool operator==(row_buffer_peak_resource const& other) const noexcept
+  {
+    return counts_ == other.counts_;
+  }
+  friend void get_property(row_buffer_peak_resource const&, ::cuda::mr::device_accessible) noexcept
+  {
+  }
+
+ private:
+  struct counters {
+    std::size_t live = 0;
+    std::size_t peak = 0;
+  };
+  void record_allocation(std::size_t bytes) noexcept
+  {
+    if (bytes != row_bytes_) { return; }
+    counts_->live += bytes;
+    counts_->peak = std::max(counts_->peak, counts_->live);
+  }
+  void record_deallocation(std::size_t bytes) noexcept
+  {
+    if (bytes == row_bytes_) { counts_->live -= bytes; }
+  }
+
+  rmm::device_async_resource_ref upstream_;
+  std::size_t row_bytes_;
+  std::shared_ptr<counters> counts_ = std::make_shared<counters>();
+};
+
+}  // namespace
+
 TEST_CASE("cached residual checkpoint holds one probe mask beside its conjunction",
           "[dynamic_filter][scan_merge][cached_checkpoint]")
 {
@@ -4221,18 +4290,19 @@ TEST_CASE("cached residual checkpoint holds one probe mask beside its conjunctio
   REQUIRE(program);
   rmm::mr::statistics_resource_adaptor allocations{
     cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+  row_buffer_peak_resource row_buffers{rmm::device_async_resource_ref{allocations},
+                                       static_cast<std::size_t>(kRows)};
   auto result = consumer.apply(std::move(*program),
                                owning_table_view{input, input->view()},
                                stream,
-                               rmm::device_async_resource_ref{allocations});
+                               rmm::device_async_resource_ref{row_buffers});
   REQUIRE(counts_of(result) == std::vector<cudf::size_type>{kRows / 64, kRows / 128, kRows / 256});
   auto const output = result.take_output();
   REQUIRE(output->num_rows() == kRows / 256);
   auto const mask_bytes = static_cast<std::size_t>(kRows);
   auto const peak       = static_cast<std::size_t>(allocations.get_bytes_counter().peak);
-  CHECK(peak >= 2 * mask_bytes);
-  // Counters and the probe's own scratch fit in the slack.
-  CHECK(peak <= 2 * mask_bytes + output->alloc_size() + (std::size_t{1} << 20));
+  INFO("total caller-resource peak bytes (including cuDF workspace): " << peak);
+  CHECK(row_buffers.peak_bytes() == 2 * mask_bytes);
   (void)consumer.finish(std::move(result), 1);
 }
 
@@ -5294,17 +5364,20 @@ TEST_CASE("cached fused residual peak excludes the ordinary probe mask",
   REQUIRE(program);
   rmm::mr::statistics_resource_adaptor allocations{
     cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+  row_buffer_peak_resource row_buffers{rmm::device_async_resource_ref{allocations},
+                                       static_cast<std::size_t>(rows)};
   auto result = consumer.apply(std::move(*program),
                                owning_table_view{input, input->view()},
                                stream,
-                               rmm::device_async_resource_ref{allocations});
+                               rmm::device_async_resource_ref{row_buffers});
   stream.sync();
   REQUIRE(consumer_test_access::storage(result).fused_rounds == 1);
   REQUIRE(counts_of(result) == std::vector<cudf::size_type>{rows / 64, rows / 128, rows / 256});
-  auto output     = result.take_output();
+  auto output = result.take_output();
+  REQUIRE(output->num_rows() == rows / 256);
   auto const peak = static_cast<std::size_t>(allocations.get_bytes_counter().peak);
-  REQUIRE(peak >= static_cast<std::size_t>(rows));
-  REQUIRE(peak <= static_cast<std::size_t>(rows) + output->alloc_size() + (std::size_t{1} << 20));
+  INFO("total caller-resource peak bytes (including cuDF workspace): " << peak);
+  REQUIRE(row_buffers.peak_bytes() == static_cast<std::size_t>(rows));
 }
 
 namespace {

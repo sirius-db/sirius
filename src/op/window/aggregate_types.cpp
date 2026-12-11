@@ -80,7 +80,7 @@ void check_decimal_sum_fits(cudf::column_view sums,
                             rmm::device_async_resource_ref mr)
 {
   constexpr auto limit = int128_pow10(38);
-  auto bounds          = cudf::minmax(sums, stream, mr);
+  auto bounds          = cudf::minmax(sums, stream, cudf::memory_resources{mr, mr});
   for (auto const* bound : {bounds.first.get(), bounds.second.get()}) {
     if (bound->is_valid(stream)) {
       auto const value =

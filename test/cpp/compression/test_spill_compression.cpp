@@ -270,7 +270,8 @@ struct table_digest {
 table_digest digest(cudf::table_view const& view)
 {
   auto stream = utils::default_stream();
-  auto hashes = cudf::hashing::murmurhash3_x86_32(view, cudf::DEFAULT_HASH_SEED, stream);
+  auto hashes = cudf::hashing::murmurhash3_x86_32(
+    view, cudf::DEFAULT_HASH_SEED, stream, utils::get_resource_ref(*env().gpu));
   table_digest out;
   out.row_hashes = utils::copy_column_to_host<std::uint32_t>(hashes->view(), stream);
   for (auto const& column : view) {

@@ -75,8 +75,10 @@ std::shared_ptr<cucascade::data_batch> ship(std::shared_ptr<cucascade::data_batc
   REQUIRE(landing != nullptr);
   CHECK(landing->tier() == expect_tier);
 
-  rmm::device_buffer send_frame(frame_bytes, ::cuda::stream_ref{send_stream.value()});
-  rmm::device_buffer recv_frame(frame_bytes, ::cuda::stream_ref{recv_stream.value()});
+  rmm::device_buffer send_frame(
+    frame_bytes, ::cuda::stream_ref{send_stream.value()}, utils::get_resource_ref(*env().gpu));
+  rmm::device_buffer recv_frame(
+    frame_bytes, ::cuda::stream_ref{recv_stream.value()}, utils::get_resource_ref(*env().gpu));
   auto const total = out->stream_bytes();
   for (std::size_t at = 0; at < total; at += frame_bytes) {
     auto const len = std::min(frame_bytes, total - at);
@@ -112,7 +114,10 @@ std::vector<std::uint8_t> fixed_width_bytes(cudf::column_view const& column)
 std::vector<std::string> strings_to_host(cudf::column_view const& column)
 {
   cudf::strings_column_view const strings(column);
-  auto const offsets_column = cudf::cast(strings.offsets(), cudf::data_type{cudf::type_id::INT64});
+  auto const offsets_column = cudf::cast(strings.offsets(),
+                                         cudf::data_type{cudf::type_id::INT64},
+                                         cudf::get_default_stream(),
+                                         utils::get_resource_ref(*env().gpu));
   std::vector<std::int64_t> offsets(static_cast<std::size_t>(column.size()) + 1);
   REQUIRE(cudaMemcpy(offsets.data(),
                      offsets_column->view().data<std::int64_t>() + column.offset(),
@@ -276,7 +281,8 @@ TEST_CASE("a send waits for the batch's pending writer, known or not", "[exchang
   rmm::cuda_stream send_stream{rmm::cuda_stream::flags::non_blocking};
   rmm::cuda_stream recv_stream;
   rmm::device_buffer send_frame(rows * sizeof(std::int32_t),
-                                ::cuda::stream_ref{send_stream.value()});
+                                ::cuda::stream_ref{send_stream.value()},
+                                utils::get_resource_ref(*env().gpu));
   send_stream.synchronize();
   std::shared_ptr<cucascade::data_batch> batch;
   std::optional<outgoing_batch> out;
@@ -385,9 +391,10 @@ TEST_CASE("a batch no tier could ever hold fails at once, naming its size", "[ex
 
 TEST_CASE("a sliced batch is sent as its rows only", "[exchange][batch_io]")
 {
-  auto table          = sample_table(1000);
-  auto slices         = cudf::slice(table->view(), {100, 350});
-  auto sliced         = std::make_unique<cudf::table>(slices.front());
+  auto table  = sample_table(1000);
+  auto slices = cudf::slice(table->view(), {100, 350});
+  auto sliced = std::make_unique<cudf::table>(
+    slices.front(), cudf::get_default_stream(), utils::get_resource_ref(*env().gpu));
   auto const expected = digest(sliced->view());
   // A view batch over the parent's memory keeps its offsets.
   auto batch = sirius::make_data_batch_from_view(slices.front(),
@@ -408,7 +415,9 @@ TEST_CASE("an empty batch is not sent; a range outside the stream is refused",
 
   auto out = outgoing_batch::make(gpu_batch(sample_table(100)), ::cuda::stream_ref{stream.value()});
   REQUIRE(out.has_value());
-  rmm::device_buffer frame(out->stream_bytes() + 1, ::cuda::stream_ref{stream.value()});
+  rmm::device_buffer frame(out->stream_bytes() + 1,
+                           ::cuda::stream_ref{stream.value()},
+                           utils::get_resource_ref(*env().gpu));
   CHECK_THROWS_AS(
     out->copy_range(0, out->stream_bytes() + 1, frame.data(), ::cuda::stream_ref{stream.value()}),
     sirius::invalid_input_exception);

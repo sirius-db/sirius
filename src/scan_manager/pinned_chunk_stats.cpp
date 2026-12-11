@@ -87,7 +87,7 @@ std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> compute_pinned_chunk_sta
 
     // CUDA failures propagate: after a device fault the stream/device state is suspect and the
     // pin's own materialization error handling must abort the pin.
-    auto const [min_scalar, max_scalar] = cudf::minmax(col, stream, mr);
+    auto const [min_scalar, max_scalar] = cudf::minmax(col, stream, cudf::memory_resources{mr, mr});
     if (!min_scalar || !max_scalar || !min_scalar->is_valid(stream) ||
         !max_scalar->is_valid(stream)) {
       continue;

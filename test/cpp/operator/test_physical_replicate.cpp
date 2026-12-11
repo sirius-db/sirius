@@ -541,7 +541,10 @@ TEMPLATE_TEST_CASE("sirius_physical_replicate repeats every column type",
       *space, counts, values, Traits::cudf_type, std::nullopt);
   }
   // The helper puts the counts first; REPLICATE takes them last.
-  auto swapped = cudf::table{sirius::get_cudf_table_view(*input).select({1, 0})}.release();
+  auto swapped = cudf::table{sirius::get_cudf_table_view(*input).select({1, 0}),
+                             cudf::get_default_stream(),
+                             get_resource_ref(*space)}
+                   .release();
 
   sirius_physical_replicate op(logical_types({Traits::logical_type()}), {4, unbounded_bytes}, 3);
   auto const outputs = run(op, {batch_of(std::move(swapped))});

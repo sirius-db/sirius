@@ -232,7 +232,8 @@ prepared_window_values prepare_window_values(window_aggregate_plan const& plan,
         }
         [[fallthrough]];
       case preparation::cast:
-        prepared.owned.push_back(cudf::cast(column, value.type, stream, mr));
+        prepared.owned.push_back(
+          cudf::cast(column, value.type, stream, cudf::memory_resources{mr, mr}));
         break;
     }
     prepared.views.push_back(prepared.owned.back()->view());
@@ -264,17 +265,19 @@ std::vector<std::unique_ptr<cudf::column>> make_window_outputs(
     auto& result        = results[r];
     if (!result) { continue; }
     if (result->type() != request.type) {
-      result = cudf::cast(result->view(), request.type, stream, mr);
+      result = cudf::cast(result->view(), request.type, stream, cudf::memory_resources{mr, mr});
     }
     if (is_count(request.kind) && result->has_nulls()) {
-      auto const zero = cudf::numeric_scalar<std::int64_t>(0, true, stream, mr);
-      result          = cudf::replace_nulls(result->view(), zero, stream, mr);
+      auto const zero =
+        cudf::numeric_scalar<std::int64_t>(0, true, stream, cudf::memory_resources{mr, mr});
+      result = cudf::replace_nulls(result->view(), zero, stream, cudf::memory_resources{mr, mr});
     }
     // The maximum of the NaN flags of an empty frame is NULL, and an empty frame has no NaN.
     if (plan.values[request.values].how == plan_type::preparation::nan_flags &&
         result->has_nulls()) {
-      auto const no = cudf::numeric_scalar<bool>(false, true, stream, mr);
-      result        = cudf::replace_nulls(result->view(), no, stream, mr);
+      auto const no =
+        cudf::numeric_scalar<bool>(false, true, stream, cudf::memory_resources{mr, mr});
+      result = cudf::replace_nulls(result->view(), no, stream, cudf::memory_resources{mr, mr});
     }
   }
 
@@ -285,7 +288,8 @@ std::vector<std::unique_ptr<cudf::column>> make_window_outputs(
   }
   auto const take = [&](std::size_t r) {
     if (readers[r] == 1 || !results[r]) { return std::move(results[r]); }
-    return std::make_unique<cudf::column>(results[r]->view(), stream, mr);
+    return std::make_unique<cudf::column>(
+      results[r]->view(), stream, cudf::memory_resources{mr, mr});
   };
   std::vector<std::unique_ptr<cudf::column>> columns;
   for (auto const& output : plan.outputs) {

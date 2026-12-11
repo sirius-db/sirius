@@ -294,12 +294,12 @@ fs::path write_multi_row_group_parquet(fs::path const& dir,
   std::iota(host.begin(), host.end(), 0);
   auto data = sirius::copy_column_data_buffer(
     host.data(), rows * sizeof(std::int64_t), stream, cudf::get_current_device_resource_ref());
-  auto column =
-    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
-                                   static_cast<cudf::size_type>(rows),
-                                   std::move(data),
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
-                                   0);
+  auto column = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::INT64},
+    static_cast<cudf::size_type>(rows),
+    std::move(data),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, data.memory_resource()),
+    0);
   cudf::table_view table({column->view()});
   cudf::io::table_input_metadata metadata(table);
   metadata.column_metadata[0].set_name("a");

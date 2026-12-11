@@ -132,11 +132,13 @@ evaluate_result expression_evaluator::evaluate_filter_set(sirius::ast::conjuncti
     auto [value, operand_poison] = evaluate_guarded(*operand, nvrtc::operand_position::filter_set);
     if (!operand_poison.empty()) {
       // The value of a poisoned row is unspecified.
-      auto const rows =
-        value.is_scalar()
-          ? cudf::make_column_from_scalar(value.get_scalar(), _input_table.num_rows(), _stream, _mr)
-          : nullptr;
-      value = evaluate_result(operand_poison.true_where_poisoned(
+      auto const rows = value.is_scalar()
+                          ? cudf::make_column_from_scalar(value.get_scalar(),
+                                                          _input_table.num_rows(),
+                                                          _stream,
+                                                          cudf::memory_resources{_mr, _mr})
+                          : nullptr;
+      value           = evaluate_result(operand_poison.true_where_poisoned(
         rows ? rows->view() : value.get_column_view(), _stream, _mr));
       poison.merge(std::move(operand_poison), _stream, _mr);
     }
@@ -155,19 +157,31 @@ evaluate_result expression_evaluator::combine_operands(evaluate_result output,
   // Conjunction ops always return BOOLEAN.
   auto const output_type = cudf::data_type{cudf::type_id::BOOL8};
   if (output.is_scalar() && child.is_scalar()) {
-    output = evaluate_result(
-      cudf::make_column_from_scalar(output.get_scalar(), _input_table.num_rows(), _stream, _mr));
+    output = evaluate_result(cudf::make_column_from_scalar(
+      output.get_scalar(), _input_table.num_rows(), _stream, cudf::memory_resources{_mr, _mr}));
   }
   std::unique_ptr<cudf::column> output_column;
   if (output.is_scalar()) {
-    output_column = cudf::binary_operation(
-      output.get_scalar(), child.get_column_view(), binary_op, output_type, _stream, _mr);
+    output_column = cudf::binary_operation(output.get_scalar(),
+                                           child.get_column_view(),
+                                           binary_op,
+                                           output_type,
+                                           _stream,
+                                           cudf::memory_resources{_mr, _mr});
   } else if (child.is_scalar()) {
-    output_column = cudf::binary_operation(
-      output.get_column_view(), child.get_scalar(), binary_op, output_type, _stream, _mr);
+    output_column = cudf::binary_operation(output.get_column_view(),
+                                           child.get_scalar(),
+                                           binary_op,
+                                           output_type,
+                                           _stream,
+                                           cudf::memory_resources{_mr, _mr});
   } else {
-    output_column = cudf::binary_operation(
-      output.get_column_view(), child.get_column_view(), binary_op, output_type, _stream, _mr);
+    output_column = cudf::binary_operation(output.get_column_view(),
+                                           child.get_column_view(),
+                                           binary_op,
+                                           output_type,
+                                           _stream,
+                                           cudf::memory_resources{_mr, _mr});
   }
   return evaluate_result(std::move(output_column));
 }
@@ -213,7 +227,7 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_conjunction_selecti
                                              cudf::binary_operator::LOGICAL_OR,
                                              condition,
                                              _stream,
-                                             _mr)
+                                             cudf::memory_resources{_mr, _mr})
                      : std::move(outcome);
   }
   auto result = is_and ? std::move(pending) : std::move(passed);

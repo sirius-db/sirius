@@ -466,15 +466,17 @@ static std::unique_ptr<cudf::column> scatter_bool(
   std::unique_ptr<cudf::column> column,
   const rmm::device_uvector<cudf::size_type>& indices,
   bool value,
-  ::cuda::stream_ref stream)
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
 {
   if (indices.size() == 0) { return column; }
-  cudf::numeric_scalar<bool> scalar(value, true, stream);
+  cudf::numeric_scalar<bool> scalar(value, true, stream, cudf::memory_resources{mr, mr});
   cudf::column_view scatter_map = join::as_gather_map(indices, "NESTED_LOOP_JOIN");
   auto scattered = cudf::scatter({std::ref(static_cast<const cudf::scalar&>(scalar))},
                                  scatter_map,
                                  cudf::table_view({column->view()}),
-                                 stream);
+                                 stream,
+                                 cudf::memory_resources{mr, mr});
   return std::move(scattered->release()[0]);
 }
 
@@ -496,22 +498,47 @@ static std::unique_ptr<operator_data> resolve_mark_join_result(
   std::vector<std::unique_ptr<cudf::column>> out_cols;
   out_cols.reserve(left_view.num_columns() + 1);
   for (cudf::size_type i = 0; i < left_view.num_columns(); i++) {
-    out_cols.push_back(std::make_unique<cudf::column>(left_view.column(i), stream));
+    out_cols.push_back(std::make_unique<cudf::column>(
+      left_view.column(i),
+      stream,
+      cudf::memory_resources{space.get_default_allocator(), space.get_default_allocator()}));
   }
 
   auto num_rows = left_view.num_rows();
 
-  cudf::numeric_scalar<bool> false_scalar(false, true, stream);
-  auto mark_column = cudf::make_column_from_scalar(false_scalar, num_rows, stream);
-  mark_column      = scatter_bool(std::move(mark_column), true_indices, true, stream);
+  cudf::numeric_scalar<bool> false_scalar(
+    false,
+    true,
+    stream,
+    cudf::memory_resources{space.get_default_allocator(), space.get_default_allocator()});
+  auto mark_column = cudf::make_column_from_scalar(
+    false_scalar,
+    num_rows,
+    stream,
+    cudf::memory_resources{space.get_default_allocator(), space.get_default_allocator()});
+  mark_column =
+    scatter_bool(std::move(mark_column), true_indices, true, stream, space.get_default_allocator());
 
   // validity == matched OR NOT maybe; false cells become NULL via bools_to_mask.
-  cudf::numeric_scalar<bool> true_scalar(true, true, stream);
-  auto validity_col = cudf::make_column_from_scalar(true_scalar, num_rows, stream);
-  validity_col      = scatter_bool(std::move(validity_col), maybe_indices, false, stream);
-  validity_col      = scatter_bool(std::move(validity_col), true_indices, true, stream);
+  cudf::numeric_scalar<bool> true_scalar(
+    true,
+    true,
+    stream,
+    cudf::memory_resources{space.get_default_allocator(), space.get_default_allocator()});
+  auto validity_col = cudf::make_column_from_scalar(
+    true_scalar,
+    num_rows,
+    stream,
+    cudf::memory_resources{space.get_default_allocator(), space.get_default_allocator()});
+  validity_col = scatter_bool(
+    std::move(validity_col), maybe_indices, false, stream, space.get_default_allocator());
+  validity_col = scatter_bool(
+    std::move(validity_col), true_indices, true, stream, space.get_default_allocator());
 
-  auto [null_mask, null_count] = cudf::bools_to_mask(validity_col->view(), stream);
+  auto [null_mask, null_count] = cudf::bools_to_mask(
+    validity_col->view(),
+    stream,
+    cudf::memory_resources{space.get_default_allocator(), space.get_default_allocator()});
   if (null_count > 0) { mark_column->set_null_mask(std::move(*null_mask), null_count); }
 
   out_cols.push_back(std::move(mark_column));
@@ -535,8 +562,8 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::emit_one_side_e
   if (join_type == duckdb::JoinType::MARK) {
     // Empty left emits 0 rows (schema kept); empty right marks every left row false — the OR over
     // an empty set of right rows is FALSE, never NULL, so both index sets stay empty.
-    rmm::device_uvector<cudf::size_type> no_matches(0, stream);
-    rmm::device_uvector<cudf::size_type> no_maybe(0, stream);
+    rmm::device_uvector<cudf::size_type> no_matches(0, stream, mr);
+    rmm::device_uvector<cudf::size_type> no_maybe(0, stream, mr);
     return resolve_mark_join_result(
       no_matches, no_maybe, select_left_output(left), space, stream, batch_telemetry());
   }
@@ -546,12 +573,14 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::emit_one_side_e
   // device algorithms are not available here). -1 entries gathered from the 0-row empty-side
   // table become NULL rows under the NULLIFY policy.
   auto iota = [&]() -> std::unique_ptr<cudf::column> {
-    cudf::numeric_scalar<cudf::size_type> init(0, true, stream);
-    return cudf::sequence(num_surviving_rows, init, stream, mr);
+    cudf::numeric_scalar<cudf::size_type> init(0, true, stream, cudf::memory_resources{mr, mr});
+    return cudf::sequence(num_surviving_rows, init, stream, cudf::memory_resources{mr, mr});
   };
   auto pad = [&]() -> std::unique_ptr<cudf::column> {
-    cudf::numeric_scalar<cudf::size_type> minus_one(-1, true, stream);
-    return cudf::make_column_from_scalar(minus_one, num_surviving_rows, stream, mr);
+    cudf::numeric_scalar<cudf::size_type> minus_one(
+      -1, true, stream, cudf::memory_resources{mr, mr});
+    return cudf::make_column_from_scalar(
+      minus_one, num_surviving_rows, stream, cudf::memory_resources{mr, mr});
   };
   auto none = [&]() -> std::unique_ptr<cudf::column> {
     return cudf::make_empty_column(cudf::data_type{cudf::type_id::INT32});
@@ -586,7 +615,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::emit_one_side_e
                                    left_map_col->view(),
                                    cudf::out_of_bounds_policy::DONT_CHECK,
                                    stream,
-                                   mr);
+                                   cudf::memory_resources{mr, mr});
       return std::make_unique<pipelineable_operator_data>(
         std::vector<std::shared_ptr<cucascade::data_batch>>{
           make_data_batch(std::move(gathered), space, stream, batch_telemetry())});
@@ -605,8 +634,10 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::emit_one_side_e
       ? cudf::out_of_bounds_policy::NULLIFY
       : cudf::out_of_bounds_policy::DONT_CHECK;
 
-  auto left_gathered  = cudf::gather(left, left_map->view(), left_out_of_bounds, stream, mr);
-  auto right_gathered = cudf::gather(right, right_map->view(), right_out_of_bounds, stream, mr);
+  auto left_gathered = cudf::gather(
+    left, left_map->view(), left_out_of_bounds, stream, cudf::memory_resources{mr, mr});
+  auto right_gathered = cudf::gather(
+    right, right_map->view(), right_out_of_bounds, stream, cudf::memory_resources{mr, mr});
   std::vector<std::unique_ptr<cudf::column>> out_cols;
   auto left_released  = left_gathered->release();
   auto right_released = right_gathered->release();
@@ -719,7 +750,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
         output_bytes,
         max_bytes);
     }
-    auto cross         = cudf::cross_join(left, right, stream, mr);
+    auto cross         = cudf::cross_join(left, right, stream, cudf::memory_resources{mr, mr});
     auto left_released = cross->release();
     const auto left_n  = static_cast<std::size_t>(left.num_columns());
     const auto right_n = static_cast<std::size_t>(right.num_columns());
@@ -826,43 +857,73 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
 
     switch (join_type) {
       case duckdb::JoinType::INNER:
-        join_result = cudf::conditional_inner_join(
-          left_effective, right_effective, predicate, std::nullopt, stream, mr);
+        join_result = cudf::conditional_inner_join(left_effective,
+                                                   right_effective,
+                                                   predicate,
+                                                   std::nullopt,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
         break;
       case duckdb::JoinType::LEFT:
-        join_result = cudf::conditional_left_join(
-          left_effective, right_effective, predicate, std::nullopt, stream, mr);
+        join_result = cudf::conditional_left_join(left_effective,
+                                                  right_effective,
+                                                  predicate,
+                                                  std::nullopt,
+                                                  stream,
+                                                  cudf::memory_resources{mr, mr});
         break;
       case duckdb::JoinType::RIGHT:
-        join_result = cudf::conditional_left_join(
-          right_effective, left_effective, predicate, std::nullopt, stream, mr);
+        join_result = cudf::conditional_left_join(right_effective,
+                                                  left_effective,
+                                                  predicate,
+                                                  std::nullopt,
+                                                  stream,
+                                                  cudf::memory_resources{mr, mr});
         std::swap(join_result.first, join_result.second);
         break;
       case duckdb::JoinType::SEMI: {
-        auto left_indices = cudf::conditional_left_semi_join(
-          left_effective, right_effective, predicate, std::nullopt, stream, mr);
-        auto left_map = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
-        auto gathered = cudf::gather(
-          select_left_output(left), left_map, cudf::out_of_bounds_policy::NULLIFY, stream, mr);
+        auto left_indices = cudf::conditional_left_semi_join(left_effective,
+                                                             right_effective,
+                                                             predicate,
+                                                             std::nullopt,
+                                                             stream,
+                                                             cudf::memory_resources{mr, mr});
+        auto left_map     = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
+        auto gathered     = cudf::gather(select_left_output(left),
+                                     left_map,
+                                     cudf::out_of_bounds_policy::NULLIFY,
+                                     stream,
+                                     cudf::memory_resources{mr, mr});
         SIRIUS_LOG_DEBUG("Pipeline {}: nested loop join, 1 output batches", pipeline_id);
         return std::make_unique<pipelineable_operator_data>(
           std::vector<std::shared_ptr<cucascade::data_batch>>{
             make_data_batch(std::move(gathered), *space, stream, batch_telemetry())});
       }
       case duckdb::JoinType::ANTI: {
-        auto left_indices = cudf::conditional_left_anti_join(
-          left_effective, right_effective, predicate, std::nullopt, stream, mr);
-        auto left_map = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
-        auto gathered = cudf::gather(
-          select_left_output(left), left_map, cudf::out_of_bounds_policy::NULLIFY, stream, mr);
+        auto left_indices = cudf::conditional_left_anti_join(left_effective,
+                                                             right_effective,
+                                                             predicate,
+                                                             std::nullopt,
+                                                             stream,
+                                                             cudf::memory_resources{mr, mr});
+        auto left_map     = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
+        auto gathered     = cudf::gather(select_left_output(left),
+                                     left_map,
+                                     cudf::out_of_bounds_policy::NULLIFY,
+                                     stream,
+                                     cudf::memory_resources{mr, mr});
         SIRIUS_LOG_DEBUG("Pipeline {}: nested loop join, 1 output batches", pipeline_id);
         return std::make_unique<pipelineable_operator_data>(
           std::vector<std::shared_ptr<cucascade::data_batch>>{
             make_data_batch(std::move(gathered), *space, stream, batch_telemetry())});
       }
       case duckdb::JoinType::MARK: {
-        auto true_indices = cudf::conditional_left_semi_join(
-          left_effective, right_effective, predicate, std::nullopt, stream, mr);
+        auto true_indices = cudf::conditional_left_semi_join(left_effective,
+                                                             right_effective,
+                                                             predicate,
+                                                             std::nullopt,
+                                                             stream,
+                                                             cudf::memory_resources{mr, mr});
 
         // Three-valued MARK: an unmatched row is NULL only when the predicate was UNKNOWN (never
         // TRUE) for some right row; a second semi-join on "predicate IS NOT FALSE" finds those.
@@ -897,8 +958,12 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
         }
         const cudf::ast::expression& not_false_predicate =
           fold_logical_and(notfalse_terms, notfalse_and_chain);
-        auto maybe_indices = cudf::conditional_left_semi_join(
-          left_effective, right_effective, not_false_predicate, std::nullopt, stream, mr);
+        auto maybe_indices = cudf::conditional_left_semi_join(left_effective,
+                                                              right_effective,
+                                                              not_false_predicate,
+                                                              std::nullopt,
+                                                              stream,
+                                                              cudf::memory_resources{mr, mr});
 
         SIRIUS_LOG_DEBUG("Pipeline {}: nested loop join, 1 output batches", pipeline_id);
         return resolve_mark_join_result(*true_indices,
@@ -909,8 +974,8 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
                                         batch_telemetry());
       }
       case duckdb::JoinType::OUTER:
-        join_result =
-          cudf::conditional_full_join(left_effective, right_effective, predicate, stream, mr);
+        join_result = cudf::conditional_full_join(
+          left_effective, right_effective, predicate, stream, cudf::memory_resources{mr, mr});
         break;
       // Unreachable: is_join_type_supported() screens these out at plan time and at construction.
       default:
@@ -933,8 +998,10 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
         ? cudf::out_of_bounds_policy::NULLIFY
         : cudf::out_of_bounds_policy::DONT_CHECK;
 
-    auto left_gathered  = cudf::gather(left, left_map_view, left_out_of_bounds, stream, mr);
-    auto right_gathered = cudf::gather(right, right_map_view, right_out_of_bounds, stream, mr);
+    auto left_gathered =
+      cudf::gather(left, left_map_view, left_out_of_bounds, stream, cudf::memory_resources{mr, mr});
+    auto right_gathered = cudf::gather(
+      right, right_map_view, right_out_of_bounds, stream, cudf::memory_resources{mr, mr});
     std::vector<std::unique_ptr<cudf::column>> out_cols;
     auto left_released  = left_gathered->release();
     auto right_released = right_gathered->release();

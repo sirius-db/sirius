@@ -107,13 +107,16 @@ template <typename Rep>
 void divide_unscaled(cudf::column_view const& sum,
                      cudf::column_view const& count,
                      cudf::mutable_column_view out,
-                     ::cuda::stream_ref stream)
+                     ::cuda::stream_ref stream,
+                     rmm::device_async_resource_ref mr)
 {
-  auto const sum_device   = cudf::column_device_view::create(sum, stream);
-  auto const count_device = cudf::column_device_view::create(count, stream);
+  auto const sum_device =
+    cudf::column_device_view::create(sum, stream, cudf::memory_resources{mr, mr});
+  auto const count_device =
+    cudf::column_device_view::create(count, stream, cudf::memory_resources{mr, mr});
   // cuDF scales are negated: DECIMAL(p, s) has scale -s.
   auto const power_of_ten = duckdb_power_of_ten(-sum.type().scale());
-  thrust::transform(rmm::exec_policy_nosync(stream),
+  thrust::transform(rmm::exec_policy_nosync(stream, mr),
                     thrust::make_counting_iterator<cudf::size_type>(0),
                     thrust::make_counting_iterator<cudf::size_type>(sum.size()),
                     out.data<double>(),
@@ -200,10 +203,14 @@ std::unique_ptr<cudf::column> average_as_double(cudf::column_view const& sum,
 {
   auto const f64 = cudf::data_type{cudf::type_id::FLOAT64};
   if (!cudf::is_fixed_point(sum.type())) {
-    auto const sum_f64   = cudf::cast(sum, f64, stream, mr);
-    auto const count_f64 = cudf::cast(count, f64, stream, mr);
-    return cudf::binary_operation(
-      sum_f64->view(), count_f64->view(), cudf::binary_operator::DIV, f64, stream, mr);
+    auto const sum_f64   = cudf::cast(sum, f64, stream, cudf::memory_resources{mr, mr});
+    auto const count_f64 = cudf::cast(count, f64, stream, cudf::memory_resources{mr, mr});
+    return cudf::binary_operation(sum_f64->view(),
+                                  count_f64->view(),
+                                  cudf::binary_operator::DIV,
+                                  f64,
+                                  stream,
+                                  cudf::memory_resources{mr, mr});
   }
   if (sum.type().scale() > 0) {
     throw sirius::internal_exception("average_as_double: unexpected positive DECIMAL scale {}",
@@ -213,24 +220,26 @@ std::unique_ptr<cudf::column> average_as_double(cudf::column_view const& sum,
   std::unique_ptr<cudf::column> count_i64;
   auto count_view = count;
   if (count.type().id() != cudf::type_id::INT64) {
-    count_i64  = cudf::cast(count, cudf::data_type{cudf::type_id::INT64}, stream, mr);
+    count_i64 = cudf::cast(
+      count, cudf::data_type{cudf::type_id::INT64}, stream, cudf::memory_resources{mr, mr});
     count_view = count_i64->view();
   }
 
-  auto [null_mask, null_count] = cudf::bitmask_and(cudf::table_view{{sum, count_view}}, stream, mr);
-  auto result =
-    cudf::make_numeric_column(f64, sum.size(), std::move(null_mask), null_count, stream, mr);
+  auto [null_mask, null_count] =
+    cudf::bitmask_and(cudf::table_view{{sum, count_view}}, stream, cudf::memory_resources{mr, mr});
+  auto result = cudf::make_numeric_column(
+    f64, sum.size(), std::move(null_mask), null_count, stream, cudf::memory_resources{mr, mr});
   if (sum.is_empty()) { return result; }
 
   switch (sum.type().id()) {
     case cudf::type_id::DECIMAL32:
-      divide_unscaled<int32_t>(sum, count_view, result->mutable_view(), stream);
+      divide_unscaled<int32_t>(sum, count_view, result->mutable_view(), stream, mr);
       break;
     case cudf::type_id::DECIMAL64:
-      divide_unscaled<int64_t>(sum, count_view, result->mutable_view(), stream);
+      divide_unscaled<int64_t>(sum, count_view, result->mutable_view(), stream, mr);
       break;
     case cudf::type_id::DECIMAL128:
-      divide_unscaled<__int128_t>(sum, count_view, result->mutable_view(), stream);
+      divide_unscaled<__int128_t>(sum, count_view, result->mutable_view(), stream, mr);
       break;
     default:
       throw sirius::internal_exception("average_as_double: unexpected sum type {}",
@@ -245,15 +254,20 @@ std::unique_ptr<cudf::column> list_average_as_double(cudf::column_view const& su
                                                      ::cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr)
 {
-  auto [mask, null_count] = cudf::bitmask_and(cudf::table_view{{sum, count}}, stream, mr);
-  auto result             = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT64}, sum.size(), std::move(mask), null_count, stream, mr);
+  auto [mask, null_count] =
+    cudf::bitmask_and(cudf::table_view{{sum, count}}, stream, cudf::memory_resources{mr, mr});
+  auto result      = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT64},
+                                          sum.size(),
+                                          std::move(mask),
+                                          null_count,
+                                          stream,
+                                          cudf::memory_resources{mr, mr});
   auto const scale = duckdb_power_of_ten(-sum.type().scale());
   int exponent;
   auto const significand = static_cast<uint64_t>(std::ldexp(std::frexp(scale, &exponent), 53));
   int const precision    = use_double ? 53 : std::numeric_limits<long double>::digits;
   thrust::transform(
-    rmm::exec_policy_nosync(stream),
+    rmm::exec_policy_nosync(stream, mr),
     thrust::make_counting_iterator<cudf::size_type>(0),
     thrust::make_counting_iterator<cudf::size_type>(sum.size()),
     result->mutable_view().data<double>(),

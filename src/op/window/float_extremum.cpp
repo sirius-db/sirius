@@ -33,17 +33,18 @@ nan_free_argument make_nan_free_argument(cudf::column_view values,
                                          rmm::device_async_resource_ref mr)
 {
   // is_nan gives false for NULL rows and has no NULLs itself.
-  auto flags     = cudf::is_nan(values, stream, mr);
+  auto flags     = cudf::is_nan(values, stream, cudf::memory_resources{mr, mr});
   auto const any = cudf::reduce(flags->view(),
                                 *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
                                 cudf::data_type{cudf::type_id::BOOL8},
                                 stream,
-                                mr);
+                                cudf::memory_resources{mr, mr});
   if (!any->is_valid(stream) ||
       !static_cast<cudf::numeric_scalar<bool> const&>(*any).value(stream)) {
     return {};
   }
-  return {std::move(flags), cudf::column_nans_to_nulls(values, stream, mr)};
+  return {std::move(flags),
+          cudf::column_nans_to_nulls(values, stream, cudf::memory_resources{mr, mr})};
 }
 
 std::unique_ptr<cudf::column> restore_nan(std::unique_ptr<cudf::column> result,
@@ -55,16 +56,16 @@ std::unique_ptr<cudf::column> restore_nan(std::unique_ptr<cudf::column> result,
   cudf::column_view replace = any_nan;
   std::unique_ptr<cudf::column> min_replace;
   if (function == aggregate_id::min) {
-    auto empty  = cudf::is_null(result->view(), stream, mr);
+    auto empty  = cudf::is_null(result->view(), stream, cudf::memory_resources{mr, mr});
     min_replace = cudf::binary_operation(any_nan,
                                          empty->view(),
                                          cudf::binary_operator::LOGICAL_AND,
                                          cudf::data_type{cudf::type_id::BOOL8},
                                          stream,
-                                         mr);
+                                         cudf::memory_resources{mr, mr});
     replace     = min_replace->view();
   }
-  auto nan = cudf::make_numeric_scalar(result->type(), stream, mr);
+  auto nan = cudf::make_numeric_scalar(result->type(), stream, cudf::memory_resources{mr, mr});
   if (result->type().id() == cudf::type_id::FLOAT32) {
     static_cast<cudf::numeric_scalar<float>&>(*nan).set_value(
       std::numeric_limits<float>::quiet_NaN(), stream);
@@ -73,7 +74,7 @@ std::unique_ptr<cudf::column> restore_nan(std::unique_ptr<cudf::column> result,
       std::numeric_limits<double>::quiet_NaN(), stream);
   }
   nan->set_valid_async(true, stream);
-  return cudf::copy_if_else(*nan, result->view(), replace, stream, mr);
+  return cudf::copy_if_else(*nan, result->view(), replace, stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace sirius::op

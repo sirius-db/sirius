@@ -193,8 +193,11 @@ std::unique_ptr<cudf::table> import_arrow_device_columns(ArrowArray const& root,
     auto const& field = schema.columns[i];
     auto begin        = root.offset + child.offset;
     auto nulls        = null_counts[i];
-    auto mask         = cudf::create_null_mask(
-      rows, nulls ? cudf::mask_state::ALL_NULL : cudf::mask_state::UNALLOCATED, stream, mr);
+    auto mask =
+      cudf::create_null_mask(rows,
+                             nulls ? cudf::mask_state::ALL_NULL : cudf::mask_state::UNALLOCATED,
+                             stream,
+                             cudf::memory_resources{mr, mr});
     if (nulls) {
       normalize_bits<<<blocks(rows), 256, 0, stream.get()>>>(
         reinterpret_cast<uint8_t*>(mask.data()), child.buffers[0], begin, rows, false);
@@ -203,8 +206,11 @@ std::unique_ptr<cudf::table> import_arrow_device_columns(ArrowArray const& root,
     std::unique_ptr<cudf::column> column;
     if (field.type.id() == cudf::type_id::STRING) {
       auto window  = profile.strings[i].value_or(arrow_string_window{});
-      auto offsets = cudf::make_fixed_width_column(
-        cudf::data_type{cudf::type_id::INT32}, rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
+      auto offsets = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT32},
+                                                   rows + 1,
+                                                   cudf::mask_state::UNALLOCATED,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
       normalize_offsets<<<blocks(int64_t(rows) + 1), 256, 0, stream.get()>>>(
         offsets->mutable_view().data<int32_t>(),
         child.buffers[1],
@@ -220,8 +226,8 @@ std::unique_ptr<cudf::table> import_arrow_device_columns(ArrowArray const& root,
       column = cudf::make_strings_column(
         rows, std::move(offsets), strings_data_buffer(std::move(chars)), nulls, std::move(mask));
     } else {
-      column =
-        cudf::make_fixed_width_column(field.type, rows, cudf::mask_state::UNALLOCATED, stream, mr);
+      column = cudf::make_fixed_width_column(
+        field.type, rows, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
       if (field.type.id() == cudf::type_id::BOOL8) {
         normalize_bits<<<blocks(rows), 256, 0, stream.get()>>>(
           column->mutable_view().data<uint8_t>(), child.buffers[1], begin, rows, true);

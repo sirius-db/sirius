@@ -1084,9 +1084,9 @@ std::unique_ptr<cudf::scalar> restore_scalar(cudf::scalar const& bound,
                                              ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {
-  auto const one      = cudf::make_column_from_scalar(bound, 1, stream, mr);
+  auto const one = cudf::make_column_from_scalar(bound, 1, stream, cudf::memory_resources{mr, mr});
   auto const restored = sirius::cast_through_rep(one->view(), target, stream, mr);
-  return cudf::get_element(restored->view(), 0, stream, mr);
+  return cudf::get_element(restored->view(), 0, stream, cudf::memory_resources{mr, mr});
 }
 }  // namespace
 
@@ -1296,12 +1296,12 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
                                   *cudf::make_min_aggregation<cudf::reduce_aggregation>(),
                                   col.type(),
                                   stream,
-                                  allocator_ref);
+                                  cudf::memory_resources{allocator_ref, allocator_ref});
         auto max_s = cudf::reduce(col,
                                   *cudf::make_max_aggregation<cudf::reduce_aggregation>(),
                                   col.type(),
                                   stream,
-                                  allocator_ref);
+                                  cudf::memory_resources{allocator_ref, allocator_ref});
         if (min_s && max_s && min_s->is_valid(stream) && max_s->is_valid(stream)) {
           if (key_range_wanted[admitted_key_index]) {
             key_range = membership_key_range_of(*min_s, *max_s, stream);

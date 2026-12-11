@@ -56,10 +56,13 @@ std::unique_ptr<cudf::column> make_anti_join_mask(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
-  auto bool_col = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::BOOL8}, n_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto bool_col = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::BOOL8},
+                                                n_rows,
+                                                cudf::mask_state::UNALLOCATED,
+                                                stream,
+                                                cudf::memory_resources{mr, mr});
 
-  thrust::transform(rmm::exec_policy_nosync(stream),
+  thrust::transform(rmm::exec_policy_nosync(stream, mr),
                     build_indices.begin(),
                     build_indices.begin() + n_rows,
                     bool_col->mutable_view().data<uint8_t>(),
@@ -70,9 +73,10 @@ std::unique_ptr<cudf::column> make_anti_join_mask(
 
 void clear_matched_rows(rmm::device_uvector<cudf::size_type> const& build_indices,
                         cudf::mutable_column_view mask,
-                        ::cuda::stream_ref stream)
+                        ::cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr)
 {
-  thrust::transform(rmm::exec_policy_nosync(stream),
+  thrust::transform(rmm::exec_policy_nosync(stream, mr),
                     build_indices.begin(),
                     build_indices.begin() + mask.size(),
                     mask.data<uint8_t>(),

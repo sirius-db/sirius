@@ -56,21 +56,25 @@ std::unique_ptr<cudf::column> partition_ids(cudf::table_view const& input,
                                             std::vector<cudf::size_type> const& key_indices,
                                             int num_partitions,
                                             uint32_t seed,
-                                            ::cuda::stream_ref stream)
+                                            ::cuda::stream_ref stream,
+                                            rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(num_partitions > 0, "hash partition: num_partitions must be positive");
-  auto const temp_mr = cudf::get_current_device_resource_ref();
-  auto const hashes =
-    cudf::hashing::murmurhash3_x86_32(input.select(key_indices), seed, stream, temp_mr);
+  auto const temp_mr = mr;
+  auto const hashes  = cudf::hashing::murmurhash3_x86_32(
+    input.select(key_indices), seed, stream, cudf::memory_resources{temp_mr, temp_mr});
   cudf::numeric_scalar<uint32_t> const partition_count(
-    static_cast<uint32_t>(num_partitions), true, stream, temp_mr);
+    static_cast<uint32_t>(num_partitions), true, stream, cudf::memory_resources{temp_mr, temp_mr});
   auto const ids = cudf::binary_operation(hashes->view(),
                                           partition_count,
                                           cudf::binary_operator::MOD,
                                           cudf::data_type{cudf::type_id::UINT32},
                                           stream,
-                                          temp_mr);
-  return cudf::cast(ids->view(), cudf::data_type{cudf::type_id::INT32}, stream, temp_mr);
+                                          cudf::memory_resources{temp_mr, temp_mr});
+  return cudf::cast(ids->view(),
+                    cudf::data_type{cudf::type_id::INT32},
+                    stream,
+                    cudf::memory_resources{temp_mr, temp_mr});
 }
 
 /// Hash-partitions @p input and keeps the input order within each partition, which lets a merge of
@@ -84,30 +88,38 @@ hash_partition_result stable_hash_partition(cudf::table_view const& input,
                                             ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
-  auto const temp_mr = cudf::get_current_device_resource_ref();
-  auto const ids     = partition_ids(input, key_indices, num_partitions, seed, stream);
+  auto const temp_mr = mr;
+  auto const ids     = partition_ids(input, key_indices, num_partitions, seed, stream, mr);
 
   // The stable sort of the partition numbers is the gather map, so rows of one partition keep
   // their input order.
-  auto const row_order = cudf::stable_sorted_order(
-    cudf::table_view({ids->view()}), {cudf::order::ASCENDING}, {}, stream, temp_mr);
-  auto reordered =
-    cudf::gather(input, row_order->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  auto const row_order = cudf::stable_sorted_order(cudf::table_view({ids->view()}),
+                                                   {cudf::order::ASCENDING},
+                                                   {},
+                                                   stream,
+                                                   cudf::memory_resources{temp_mr, temp_mr});
+  auto reordered       = cudf::gather(input,
+                                row_order->view(),
+                                cudf::out_of_bounds_policy::DONT_CHECK,
+                                stream,
+                                cudf::memory_resources{mr, mr});
 
   // Partition start offsets: the first row of each partition number in the sorted ids.
   auto const sorted_ids = cudf::gather(cudf::table_view({ids->view()}),
                                        row_order->view(),
                                        cudf::out_of_bounds_policy::DONT_CHECK,
                                        stream,
-                                       temp_mr);
-  cudf::numeric_scalar<int32_t> const first_partition(0, true, stream, temp_mr);
-  auto const needles        = cudf::sequence(num_partitions, first_partition, stream, temp_mr);
+                                       cudf::memory_resources{temp_mr, temp_mr});
+  cudf::numeric_scalar<int32_t> const first_partition(
+    0, true, stream, cudf::memory_resources{temp_mr, temp_mr});
+  auto const needles = cudf::sequence(
+    num_partitions, first_partition, stream, cudf::memory_resources{temp_mr, temp_mr});
   auto const device_offsets = cudf::lower_bound(sorted_ids->view(),
                                                 cudf::table_view({needles->view()}),
                                                 {cudf::order::ASCENDING},
                                                 {cudf::null_order::AFTER},
                                                 stream,
-                                                temp_mr);
+                                                cudf::memory_resources{temp_mr, temp_mr});
   std::vector<cudf::size_type> offsets(num_partitions);
   CUDF_CUDA_TRY(cudaMemcpyAsync(offsets.data(),
                                 device_offsets->view().data<cudf::size_type>(),
@@ -208,8 +220,11 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
                                     partition_key_cast_types[i].id() == cudf::type_id::INT64;
       auto cast_col =
         hugeint_to_int64
-          ? cudf::cast(
-              key, partition_key_cast_types[i], stream, memory_space.get_default_allocator())
+          ? cudf::cast(key,
+                       partition_key_cast_types[i],
+                       stream,
+                       cudf::memory_resources{memory_space.get_default_allocator(),
+                                              memory_space.get_default_allocator()})
           : restore_prepared_key(
               key, partition_key_cast_types[i], stream, memory_space.get_default_allocator());
       if (!cast_col) { continue; }
@@ -235,22 +250,24 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   if (preserve_input_order && effective_key_idx.size() == 1) {
     auto const& key  = effective_table.column(effective_key_idx[0]);
     keep_input_order = cudf::is_fixed_width(key.type()) && !cudf::is_floating_point(key.type()) &&
-                       keys_ascending(key, stream);
+                       keys_ascending(key, stream, memory_space.get_default_allocator());
   }
-  auto partition_result = keep_input_order
-                            ? stable_hash_partition(effective_table,
-                                                    effective_key_idx,
-                                                    num_partitions,
-                                                    seed,
-                                                    stream,
-                                                    memory_space.get_default_allocator())
-                            : cudf::hash_partition(effective_table,
-                                                   effective_key_idx,
-                                                   num_partitions,
-                                                   cudf::hash_id::HASH_MURMUR3,
-                                                   seed,
-                                                   stream,
-                                                   memory_space.get_default_allocator());
+  auto partition_result =
+    keep_input_order
+      ? stable_hash_partition(effective_table,
+                              effective_key_idx,
+                              num_partitions,
+                              seed,
+                              stream,
+                              memory_space.get_default_allocator())
+      : cudf::hash_partition(effective_table,
+                             effective_key_idx,
+                             num_partitions,
+                             cudf::hash_id::HASH_MURMUR3,
+                             seed,
+                             stream,
+                             cudf::memory_resources{memory_space.get_default_allocator(),
+                                                    memory_space.get_default_allocator()});
   // The partitioned table owns its carriers' keys, whose size it knows without a sync.
   partition_result.first = decode_costly_carriers(std::move(partition_result.first),
                                                   num_partitions,
@@ -281,7 +298,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
     auto output_partition =
       std::make_unique<cudf::table>(sliced_partition_views[i].select(orig_col_indices),
                                     stream,
-                                    memory_space.get_default_allocator());
+                                    cudf::memory_resources{memory_space.get_default_allocator(),
+                                                           memory_space.get_default_allocator()});
     output_batches.push_back(
       make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
   }
@@ -316,7 +334,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::evenly_p
   // Slice and create separate partitions
   auto const mr               = memory_space.get_default_allocator();
   auto sliced_partition_views = cudf::slice(input_table, slice_indices, stream);
-  auto first = std::make_unique<cudf::table>(sliced_partition_views[0], stream, mr);
+  auto first                  = std::make_unique<cudf::table>(
+    sliced_partition_views[0], stream, cudf::memory_resources{mr, mr});
 
   // Every partition copies a carrier's keys whole; the first copy owns them, so it knows their size
   // without a sync.
@@ -330,14 +349,16 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::evenly_p
   }
   if (!decoded_carriers.empty()) {
     sliced_partition_views = cudf::slice(cudf::table_view(columns), slice_indices, stream);
-    first                  = std::make_unique<cudf::table>(sliced_partition_views[0], stream, mr);
+    first                  = std::make_unique<cudf::table>(
+      sliced_partition_views[0], stream, cudf::memory_resources{mr, mr});
   }
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   for (int i = 0; i < num_partitions; ++i) {
     auto output_partition =
       i == 0 ? std::move(first)
-             : std::make_unique<cudf::table>(sliced_partition_views[i], stream, mr);
+             : std::make_unique<cudf::table>(
+                 sliced_partition_views[i], stream, cudf::memory_resources{mr, mr});
     output_batches.push_back(
       make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
   }

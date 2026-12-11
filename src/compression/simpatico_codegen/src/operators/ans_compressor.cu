@@ -107,7 +107,9 @@ std::unique_ptr<compressed_representation> ans_compressor::compress(
       0,
       std::make_unique<column_data_buffer>(make_column_data_buffer(0, stream, mr)),
       /*comp_size=*/0,
-      /*uncomp_size=*/0);
+      /*uncomp_size=*/0,
+      stream,
+      mr);
   }
 
   if (!cudf::is_fixed_width(dt)) {
@@ -120,7 +122,7 @@ std::unique_ptr<compressed_representation> ans_compressor::compress(
     detail::nvcomp_compress_impl(ans_ops(), column_to_compress, stream, mr);
 
   return std::make_unique<ans_compressed_representation>(
-    dt, n, std::move(comp_buf), actual_size, uncompressed_size);
+    dt, n, std::move(comp_buf), actual_size, uncompressed_size, stream, mr);
 }
 
 namespace detail {

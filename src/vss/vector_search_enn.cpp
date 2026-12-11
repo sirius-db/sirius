@@ -24,6 +24,7 @@
 #include <cudf/table/table_view.hpp>
 
 #include <raft/core/device_resources.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
 
 #include <cucascade/cudf/host_data_representation.hpp>
 
@@ -56,6 +57,8 @@ std::unique_ptr<cucascade::host_data_representation> run_vector_search_enn(
   // loop so its workspace setup is paid once, not per chunk. Each per-chunk
   // search runs async on c.stream; res must outlive (until vss_result_to_host syncs).
   raft::device_resources res{c.stream};
+  raft::resource::set_workspace_resource(res, raft::mr::device_resource{c.mr});
+  raft::resource::set_large_workspace_resource(res, raft::mr::device_resource{c.mr});
 
   // Brute-force top-k per chunk. The per-chunk input table is laid out as
   // [vector, out0, out1, ...]; compute_enn_top_k returns [out0, ..., distance],

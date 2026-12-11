@@ -81,7 +81,8 @@ void column_metadata(cudf::io::column_in_metadata& meta, parquet_field const& fi
 cudf::column_view parquet_view(parquet_field const& field,
                                cudf::column_view column,
                                std::vector<std::unique_ptr<cudf::column>>& owners,
-                               ::cuda::stream_ref stream)
+                               ::cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr)
 {
   auto const expected      = physical_type(field.type);
   bool const small_decimal = field.type.is_decimal() && field.type.decimal_precision() <= 4 &&
@@ -103,18 +104,16 @@ cudf::column_view parquet_view(parquet_field const& field,
   // +/-infinity and NULL survive, and finite overflow is rejected like CPU COPY.
   // This also applies to timestamp children reached recursively below.
   if (column.type().id() == cudf::type_id::TIMESTAMP_SECONDS) {
-    owners.push_back(
-      temporal::cast_timestamp_checked(column,
-                                       cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS},
-                                       stream,
-                                       rmm::mr::get_current_device_resource_ref()));
+    owners.push_back(temporal::cast_timestamp_checked(
+      column, cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, stream, mr));
     return owners.back()->view();
   }
   // Sirius carries DECIMAL(1..4,s) as unscaled INT16. Parquet/cuDF require
   // DECIMAL32: widen the unscaled integer, then attach the scale without rescaling.
   if (field.type.is_decimal() && field.type.decimal_precision() <= 4 &&
       column.type().id() == cudf::type_id::INT16) {
-    auto widened  = cudf::cast(column, cudf::data_type{cudf::type_id::INT32}, stream);
+    auto widened = cudf::cast(
+      column, cudf::data_type{cudf::type_id::INT32}, stream, cudf::memory_resources{mr, mr});
     auto nulls    = widened->null_count();
     auto contents = widened->release();
     owners.push_back(std::make_unique<cudf::column>(
@@ -131,7 +130,7 @@ cudf::column_view parquet_view(parquet_field const& field,
   if (field.type.is_decimal() && cudf::is_fixed_point(column.type())) {
     auto const required = physical_type(field.type);
     if (cudf::size_of(column.type()) < cudf::size_of(required)) {
-      owners.push_back(cudf::cast(column, required, stream));
+      owners.push_back(cudf::cast(column, required, stream, cudf::memory_resources{mr, mr}));
       return owners.back()->view();
     }
   }
@@ -140,7 +139,7 @@ cudf::column_view parquet_view(parquet_field const& field,
     if (list) children.push_back(column.child(0));
     for (std::size_t i = 0; i < field.children.size(); ++i)
       children.push_back(
-        parquet_view(field.children[i], column.child(i + (list ? 1 : 0)), owners, stream));
+        parquet_view(field.children[i], column.child(i + (list ? 1 : 0)), owners, stream, mr));
     return {column.type(),
             column.size(),
             column.head<void>(),
@@ -151,26 +150,40 @@ cudf::column_view parquet_view(parquet_field const& field,
   }
   return column;
 }
-std::unique_ptr<cudf::column> empty_column(parquet_field const& field)
+std::unique_ptr<cudf::column> empty_column(parquet_field const& field,
+                                           ::cuda::stream_ref stream,
+                                           rmm::device_async_resource_ref mr)
 {
   if (field.type.id() == type_id::STRUCT) {
     std::vector<std::unique_ptr<cudf::column>> children;
     for (auto const& child : field.children)
-      children.push_back(empty_column(child));
+      children.push_back(empty_column(child, stream, mr));
     return cudf::make_structs_column(
-      0, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+      0,
+      std::move(children),
+      0,
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}),
+      stream,
+      cudf::memory_resources{mr, mr});
   }
   if (field.type.id() == type_id::LIST || field.type.id() == type_id::ARRAY) {
-    auto offsets = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT32}, 1, cudf::mask_state::UNALLOCATED);
-    auto status = cudaMemset(offsets->mutable_view().data<int32_t>(), 0, sizeof(int32_t));
+    auto offsets = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                             1,
+                                             cudf::mask_state::UNALLOCATED,
+                                             stream,
+                                             cudf::memory_resources{mr, mr});
+    auto status =
+      cudaMemsetAsync(offsets->mutable_view().data<int32_t>(), 0, sizeof(int32_t), stream.get());
     if (status != cudaSuccess)
       throw cudf::cuda_error("Initializing empty Parquet list offsets failed", status);
-    return cudf::make_lists_column(0,
-                                   std::move(offsets),
-                                   empty_column(field.children.at(0)),
-                                   0,
-                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+    return cudf::make_lists_column(
+      0,
+      std::move(offsets),
+      empty_column(field.children.at(0), stream, mr),
+      0,
+      cudf::create_null_mask(
+        0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr}));
   }
   return cudf::make_empty_column(physical_type(field.type));
 }
@@ -182,7 +195,8 @@ bool supported_parquet_compression(parquet_compression codec)
 void write_parquet_part(parquet_export_spec const& spec,
                         cudf::table_view table,
                         std::filesystem::path const& path,
-                        ::cuda::stream_ref stream)
+                        ::cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr)
 {
   if (std::size_t(table.num_columns()) != spec.fields.size())
     throw std::runtime_error("Parquet export schema width mismatch");
@@ -193,7 +207,7 @@ void write_parquet_part(parquet_export_spec const& spec,
   };
 
   for (std::size_t i = 0; i < spec.fields.size(); ++i)
-    views.push_back(parquet_view(spec.fields[i], table.column(i), owners, stream));
+    views.push_back(parquet_view(spec.fields[i], table.column(i), owners, stream, mr));
   table = cudf::table_view(views);
   cudf::io::table_input_metadata metadata(table);
   for (std::size_t i = 0; i < spec.fields.size(); ++i)
@@ -212,17 +226,19 @@ void write_parquet_part(parquet_export_spec const& spec,
 }
 void write_empty_parquet(parquet_export_spec const& spec,
                          std::filesystem::path const& path,
-                         int device_id)
+                         int device_id,
+                         ::cuda::stream_ref stream,
+                         rmm::device_async_resource_ref mr)
 {
   // Finalization runs on the client thread, whose ambient device may be outside
   // the configured GPU subset. Keep the selected device current until every
-  // column is destroyed, including when writing throws. The default stream and
-  // current RMM resource below therefore both belong to this device.
+  // column is destroyed, including when writing throws. The caller supplies this
+  // device's owned stream and memory-space resource.
   rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{device_id}};
   std::vector<std::unique_ptr<cudf::column>> columns;
   for (auto const& field : spec.fields)
-    columns.push_back(empty_column(field));
+    columns.push_back(empty_column(field, stream, mr));
   cudf::table table(std::move(columns));
-  write_parquet_part(spec, table.view(), path, cudf::get_default_stream());
+  write_parquet_part(spec, table.view(), path, stream, mr);
 }
 }  // namespace sirius::output

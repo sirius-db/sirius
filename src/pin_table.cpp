@@ -46,6 +46,7 @@
 
 #include <api/compressed_table_io.hpp>
 #include <api/simpatico_codegen.hpp>
+#include <codegen/plan/compressed_table_io_detail.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -374,14 +375,15 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
       // The probe may sort a chunk of a column; hold a reservation for each sort, and
       // let the probe drop the column when the memory space cannot grant one.
       decltype(target->make_reservation_or_null(std::size_t{})) sort_reservation;
-      unique_probe.observe(tbl->view(), stream, [&](std::size_t bytes) {
-        // The sort before this one is over. Its pledge goes back first, so that a column's
-        // request never has to fit beside the one before it: a string chunk's is far larger than
-        // an integer key's.
-        sort_reservation.reset();
-        sort_reservation = target->make_reservation_or_null(bytes);
-        return sort_reservation != nullptr;
-      });
+      unique_probe.observe(
+        tbl->view(), stream, target->get_default_allocator(), [&](std::size_t bytes) {
+          // The sort before this one is over. Its pledge goes back first, so that a column's
+          // request never has to fit beside the one before it: a string chunk's is far larger than
+          // an integer key's.
+          sort_reservation.reset();
+          sort_reservation = target->make_reservation_or_null(bytes);
+          return sort_reservation != nullptr;
+        });
     }
     if (exact_retaining) {
       if (exact_rows + static_cast<std::size_t>(tbl->num_rows()) >
@@ -456,10 +458,11 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
           try {
             // Allocate from the reservation, so the bytes are charged to it instead of being
             // counted again on top of it.
+            auto const mr = reservation->get_memory_resource();
             exact_chunks[i].push_back(
               std::make_unique<cudf::column>(tbl->view().column(static_cast<cudf::size_type>(i)),
                                              stream,
-                                             reservation->get_memory_resource()));
+                                             cudf::memory_resources{mr, mr}));
           } catch (std::exception const& e) {
             // A failed copy must cost the optimization, never the pin.
             decline_exact(i, std::string{"copying the chunk failed: "} + e.what());
@@ -520,8 +523,11 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     auto verdicts = unique_probe.verdicts();
     // Only what the cheap pass left open: `proven` needs nothing more and
     // `refused` cannot be helped (the column repeats a value, or is nullable).
-    if (exact_retaining) {
-      rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{exact_gpu.value_or(0)}};
+    if (exact_retaining && exact_gpu.has_value()) {
+      auto* exact_space = space_by_device.at(*exact_gpu);
+      rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{*exact_gpu}};
+      auto stream_lease = sirius::memory::runtime_stream_pool::acquire(*exact_space);
+      auto const stream = stream_lease.get();
       for (std::size_t i = 0; i < verdicts.size(); ++i) {
         if (verdicts[i] != late_mat::unique_verdict::undecided || exact_chunks[i].empty()) {
           continue;
@@ -532,8 +538,8 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
           views.push_back(col->view());
         }
         try {
-          auto const unique =
-            late_mat::exact_distinct_over_chunks(views, ::cuda::stream_ref{cudaStream_t{}});
+          auto const unique = late_mat::exact_distinct_over_chunks(
+            views, stream, exact_space->get_default_allocator());
           // Release this column's chunks before the next column's check, so only one column's
           // check is in flight.
           release_exact_column(i);
@@ -541,6 +547,9 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
           verdicts[i] =
             *unique ? late_mat::unique_verdict::proven : late_mat::unique_verdict::refused;
         } catch (std::exception const& e) {
+          // Copies are owned by their original chunk streams; finish exact-check reads first.
+          if (cudaStreamSynchronize(stream.get()) != cudaSuccess)
+            static_cast<void>(cudaGetLastError());
           // A failed check must cost the optimization, never the pin.
           release_exact_column(i);
           SIRIUS_LOG_WARN("[late-mat] pin-time exact uniqueness check failed: {}", e.what());
@@ -676,6 +685,7 @@ template <typename StageFn>
 bool compress_and_stage_batch(cudf::table const& tbl,
                               compression_pin_config const& compression,
                               ::cuda::stream_ref stream,
+                              rmm::device_async_resource_ref mr,
                               std::string_view log_tag,
                               StageFn&& stage)
 {
@@ -705,18 +715,15 @@ bool compress_and_stage_batch(cudf::table const& tbl,
   // table is fully resident before the pool streams read it — mirrors the
   // parallel decompress path in compression_converters.cpp.
   stream.sync();
-  auto ct = simpatico::compress_with_plan(tbl.view(),
-                                          plan,
-                                          compress_pool(),
-                                          rmm::mr::get_current_device_resource_ref(),
-                                          compression.column_names);
+  auto ct =
+    simpatico::compress_with_plan(tbl.view(), plan, compress_pool(), mr, compression.column_names);
 
   // Build the structural header and enumerate the payload buffers (no bytes copied yet).
   std::vector<std::uint8_t> header;
   std::vector<simpatico::payload_buffer_ref> buffers;
   std::uint64_t payload_bytes = 0;
-  const std::string hdr_err =
-    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes, stream);
+  const std::string hdr_err   = simpatico::detail::build_compressed_table_header(
+    ct, header, buffers, payload_bytes, stream, mr);
   if (!hdr_err.empty()) { throw std::runtime_error("build_compressed_table_header: " + hdr_err); }
 
   // Keep the compressed form only if it saves enough: compare the total compressed
@@ -843,6 +850,7 @@ host_pin_result materialize_pin_to_host(
             *tbl,
             compression,
             stream,
+            src_space->get_default_allocator(),
             "materialize_pin_to_host",
             [&](simpatico::compressed_table&& ct,
                 std::vector<std::uint8_t>&& header,
@@ -973,6 +981,7 @@ device_pin_result materialize_all_batches_compressed(
             *tbl,
             compression,
             stream,
+            src_space->get_default_allocator(),
             "materialize_all_batches_compressed",
             [&](simpatico::compressed_table&& ct,
                 std::vector<std::uint8_t>&& header,

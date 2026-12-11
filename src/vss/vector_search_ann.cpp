@@ -68,20 +68,22 @@ std::vector<std::unique_ptr<cudf::column>> gather_pinned_by_global_index(
     }
 
     // Local indices into this chunk; out-of-range (including negative) become null.
-    auto local =
-      cudf::binary_operation(global_indices,
-                             cudf::numeric_scalar<std::int64_t>(
-                               static_cast<std::int64_t>(chunk_bases[ci]), true, c.stream),
-                             cudf::binary_operator::SUB,
-                             cudf::data_type{cudf::type_id::INT64},
-                             c.stream,
-                             c.mr);
+    auto local = cudf::binary_operation(
+      global_indices,
+      cudf::numeric_scalar<std::int64_t>(static_cast<std::int64_t>(chunk_bases[ci]),
+                                         true,
+                                         c.stream,
+                                         cudf::memory_resources{c.mr, c.mr}),
+      cudf::binary_operator::SUB,
+      cudf::data_type{cudf::type_id::INT64},
+      c.stream,
+      cudf::memory_resources{c.mr, c.mr});
     auto part      = cudf::gather(cudf::table_view(chunk_cols),
                              local->view(),
                              cudf::out_of_bounds_policy::NULLIFY,
                              cudf::negative_index_policy::NOT_ALLOWED,
                              c.stream,
-                             c.mr);
+                             cudf::memory_resources{c.mr, c.mr});
     auto part_cols = part->release();
     restore_native_carriers(part_cols, c.req.output_column_types, c.stream, c.mr);
 
@@ -90,9 +92,13 @@ std::vector<std::unique_ptr<cudf::column>> gather_pinned_by_global_index(
         out_cols[j] = std::move(part_cols[j]);
       } else {
         // Keep the already-filled value; otherwise take this chunk's.
-        auto keep   = cudf::is_valid(out_cols[j]->view(), c.stream, c.mr);
-        out_cols[j] = cudf::copy_if_else(
-          out_cols[j]->view(), part_cols[j]->view(), keep->view(), c.stream, c.mr);
+        auto keep =
+          cudf::is_valid(out_cols[j]->view(), c.stream, cudf::memory_resources{c.mr, c.mr});
+        out_cols[j] = cudf::copy_if_else(out_cols[j]->view(),
+                                         part_cols[j]->view(),
+                                         keep->view(),
+                                         c.stream,
+                                         cudf::memory_resources{c.mr, c.mr});
       }
     }
   }
@@ -144,14 +150,14 @@ std::unique_ptr<cucascade::host_data_representation> run_vector_search_ann(
 
   // When the probed lists hold fewer than k vectors, IVF-Flat pads the result with
   // dummy slots whose distance is the sort-key sentinel. So here we drop that padding.
-  auto const finite_max =
-    cudf::numeric_scalar<float>(std::numeric_limits<float>::max(), true, c.stream);
+  auto const finite_max = cudf::numeric_scalar<float>(
+    std::numeric_limits<float>::max(), true, c.stream, cudf::memory_resources{c.mr, c.mr});
   auto valid = cudf::binary_operation(search.distances->view(),
                                       finite_max,
                                       cudf::binary_operator::LESS,
                                       cudf::data_type{cudf::type_id::BOOL8},
                                       c.stream,
-                                      c.mr);
+                                      cudf::memory_resources{c.mr, c.mr});
   auto kept  = sirius::apply_retention_mask(
     cudf::table_view{{search.neighbors->view(), search.distances->view()}},
     valid->view(),
@@ -194,7 +200,7 @@ std::unique_ptr<cucascade::host_data_representation> run_vector_search_ann(
                                           {cudf::order::ASCENDING},
                                           {cudf::null_order::AFTER},
                                    c.stream,
-                                   c.mr);
+                                   cudf::memory_resources{c.mr, c.mr});
 
   return vss_result_to_host(c, std::move(output_table));
 }

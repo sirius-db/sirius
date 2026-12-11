@@ -95,7 +95,8 @@ inline void null_every_seventh(cudf::column& column, ::cuda::stream_ref stream)
       words[static_cast<std::size_t>(i) / 32] |= 1u << (i % 32);
     }
   }
-  auto mask = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, stream);
+  auto mask = cudf::create_null_mask(
+    rows, cudf::mask_state::UNINITIALIZED, stream, utils::get_resource_ref(*env().gpu));
   RMM_CUDA_TRY(cudaMemcpyAsync(mask.data(),
                                words.data(),
                                words.size() * sizeof(std::uint32_t),
@@ -164,7 +165,8 @@ struct table_digest {
 inline table_digest digest(cudf::table_view const& view)
 {
   auto stream = utils::default_stream();
-  auto hashes = cudf::hashing::murmurhash3_x86_32(view, cudf::DEFAULT_HASH_SEED, stream);
+  auto hashes = cudf::hashing::murmurhash3_x86_32(
+    view, cudf::DEFAULT_HASH_SEED, stream, utils::get_resource_ref(*env().gpu));
   stream.sync();
   table_digest out;
   out.row_hashes = utils::copy_column_to_host<std::uint32_t>(hashes->view());

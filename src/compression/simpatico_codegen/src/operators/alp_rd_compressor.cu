@@ -337,21 +337,27 @@ std::unique_ptr<alp_rd_compressed_representation> alp_rd_compress_impl(
 
   auto const n    = col.size();
   auto make_empty = [&](cudf::type_id tid) {
-    return cudf::make_fixed_width_column(
-      cudf::data_type(tid), 0, cudf::mask_state::UNALLOCATED, stream, mr);
+    return cudf::make_fixed_width_column(cudf::data_type(tid),
+                                         0,
+                                         cudf::mask_state::UNALLOCATED,
+                                         stream,
+                                         cudf::memory_resources{mr, mr});
   };
   if (n == 0) {
     auto dict_col = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT16),
                                                   kAlpRdMaxDictSize,
                                                   cudf::mask_state::UNALLOCATED,
                                                   stream,
-                                                  mr);
+                                                  cudf::memory_resources{mr, mr});
     cudaMemsetAsync(dict_col->mutable_view().data<uint16_t>(),
                     0,
                     sizeof(uint16_t) * kAlpRdMaxDictSize,
                     stream.get());
-    auto md_col = cudf::make_fixed_width_column(
-      cudf::data_type(cudf::type_id::UINT8), 1, cudf::mask_state::UNALLOCATED, stream, mr);
+    auto md_col = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT8),
+                                                1,
+                                                cudf::mask_state::UNALLOCATED,
+                                                stream,
+                                                cudf::memory_resources{mr, mr});
     uint8_t default_right_bw =
       static_cast<uint8_t>((traits::right_bw_min + traits::right_bw_max) / 2);
     cudaMemcpyAsync(md_col->mutable_view().data<uint8_t>(),
@@ -411,17 +417,26 @@ std::unique_ptr<alp_rd_compressed_representation> alp_rd_compress_impl(
   rd_choice choice = find_best_choice<T>(h_sample.data(), sample_n);
 
   // Step 2: allocate output buffers + upload dict / metadata.
-  auto right_parts_col = cudf::make_fixed_width_column(
-    cudf::data_type(traits::uint_type_id), n, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto dict_indices_col = cudf::make_fixed_width_column(
-    cudf::data_type(cudf::type_id::UINT8), n, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto dict_col     = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT16),
+  auto right_parts_col  = cudf::make_fixed_width_column(cudf::data_type(traits::uint_type_id),
+                                                       n,
+                                                       cudf::mask_state::UNALLOCATED,
+                                                       stream,
+                                                       cudf::memory_resources{mr, mr});
+  auto dict_indices_col = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT8),
+                                                        n,
+                                                        cudf::mask_state::UNALLOCATED,
+                                                        stream,
+                                                        cudf::memory_resources{mr, mr});
+  auto dict_col         = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT16),
                                                 kAlpRdMaxDictSize,
                                                 cudf::mask_state::UNALLOCATED,
                                                 stream,
-                                                mr);
-  auto metadata_col = cudf::make_fixed_width_column(
-    cudf::data_type(cudf::type_id::UINT8), 1, cudf::mask_state::UNALLOCATED, stream, mr);
+                                                cudf::memory_resources{mr, mr});
+  auto metadata_col     = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::UINT8),
+                                                    1,
+                                                    cudf::mask_state::UNALLOCATED,
+                                                    stream,
+                                                    cudf::memory_resources{mr, mr});
 
   cudaMemcpyAsync(dict_col->mutable_view().data<uint16_t>(),
                   choice.dict,
@@ -479,11 +494,14 @@ std::unique_ptr<cudf::column> alp_rd_decompress_impl(alp_rd_compressed_represent
 
   if (repr.num_rows == 0) {
     return cudf::make_fixed_width_column(
-      repr.original_type, 0, cudf::mask_state::UNALLOCATED, stream, mr);
+      repr.original_type, 0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr});
   }
 
-  auto out = cudf::make_fixed_width_column(
-    repr.original_type, repr.num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto out = cudf::make_fixed_width_column(repr.original_type,
+                                           repr.num_rows,
+                                           cudf::mask_state::UNALLOCATED,
+                                           stream,
+                                           cudf::memory_resources{mr, mr});
 
   const int block = 256;
   int grid        = (repr.num_rows + block - 1) / block;

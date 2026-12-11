@@ -277,12 +277,14 @@ std::vector<std::string> glob_parquet_files(std::string const& dir, std::size_t 
 // Parse a single parquet file using the cucascade::io::datasource already backed by
 // the uring io_ctx.  source_info takes a raw (non-owning) datasource* so no
 // shim or ownership transfer is needed.
-std::unique_ptr<cudf::table> parse_parquet(cucascade::io::datasource& ds, ::cuda::stream_ref stream)
+std::unique_ptr<cudf::table> parse_parquet(cucascade::io::datasource& ds,
+                                           ::cuda::stream_ref stream,
+                                           rmm::device_async_resource_ref mr)
 {
   auto opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{&ds})
                 .column_names(COLUMNS)
                 .build();
-  auto result = cudf::io::read_parquet(opts, stream);
+  auto result = cudf::io::read_parquet(opts, stream, mr);
   cudaStreamSynchronize(stream.get());
   return std::move(result.tbl);
 }
@@ -290,7 +292,8 @@ std::unique_ptr<cudf::table> parse_parquet(cucascade::io::datasource& ds, ::cuda
 void run_baseline(std::vector<file_info>& files,
                   sirius::exec::scoped_dispatcher& disp,
                   stream_pool_t& streams,
-                  std::size_t total_bytes)
+                  std::size_t total_bytes,
+                  rmm::device_async_resource_ref mr)
 {
   std::atomic<std::size_t> total_rows{0};
   std::latch done(static_cast<std::ptrdiff_t>(files.size()));
@@ -298,9 +301,9 @@ void run_baseline(std::vector<file_info>& files,
   auto t0 = clock_type::now();
   for (auto& fi : files) {
     // `files` outlives every task — done.wait() below joins them all.
-    disp.enqueue([&fi, &streams, &total_rows, &done] {
+    disp.enqueue([&fi, &streams, &total_rows, &done, mr] {
       auto stream = streams.acquire_stream(acquire_pol::GROW);
-      auto tbl    = parse_parquet(*fi.ds, stream.get());
+      auto tbl    = parse_parquet(*fi.ds, stream.get(), mr);
       total_rows.fetch_add(static_cast<std::size_t>(tbl->num_rows()), std::memory_order_relaxed);
       done.count_down();
     });
@@ -726,7 +729,11 @@ int main(int argc, char** argv)
 
   // ---- phase 2: benchmark --------------------------------------------------
   if (mode == "b") {
-    run_baseline(files, disp, streams, total_bytes);
+    run_baseline(files,
+                 disp,
+                 streams,
+                 total_bytes,
+                 mgr->get_memory_space(cucascade::memory::Tier::GPU, 0)->get_default_allocator());
   } else if (mode == "c") {
     run_columnar(files, col_opts, disp, streams, total_bytes, false, "columnar");
   } else if (mode == "o") {

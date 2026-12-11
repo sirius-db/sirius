@@ -3,10 +3,13 @@
 
 #include "data/data_batch_utils.hpp"
 #include "log/logging.hpp"
+#include "memory/runtime_stream_pool.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "output/parquet_writer.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
+
+#include <rmm/cuda_device.hpp>
 
 namespace sirius::op {
 sirius_physical_parquet_sink::sirius_physical_parquet_sink(duckdb::vector<logical_type> input_types,
@@ -31,15 +34,17 @@ std::unique_ptr<operator_data> sirius_physical_parquet_sink::execute(operator_da
   auto locked = input.get_read_only_batches();
   std::vector<cudf::table_view> tables;
   std::vector<std::uint64_t> rows;
+  std::vector<rmm::device_async_resource_ref> resources;
   for (auto const& batch : locked) {
     auto table = get_cudf_table_view(batch);
     if (table.num_rows() == 0) continue;
     tables.push_back(table);
     rows.push_back(table.num_rows());
+    resources.push_back(batch.get_memory_space()->get_default_allocator());
   }
   session_.write(
     delivery->original_task_id, input.get_position(), rows, [&](std::size_t i, auto const& path) {
-      output::write_parquet_part(session_.spec(), tables[i], path, stream);
+      output::write_parquet_part(session_.spec(), tables[i], path, stream, resources[i]);
     });
   return std::make_unique<pipelineable_operator_data>();
 }
@@ -49,12 +54,19 @@ std::size_t sirius_physical_parquet_sink::no_history_peak_memory_estimate(
   return memory::saturating_mul(stats.bytes, 2);
 }
 output::parquet_export_result sirius_physical_parquet_sink::finish(
-  int empty_output_device,
+  cucascade::memory::memory_space const& empty_output_space,
   std::function<void(output::parquet_export_result const&)> const& prepare_completion)
 {
   auto result = session_.finish(
     [&](std::size_t, auto const& path) {
-      output::write_empty_parquet(session_.spec(), path, empty_output_device);
+      rmm::cuda_set_device_raii const device{
+        rmm::cuda_device_id{empty_output_space.get_device_id()}};
+      auto stream = memory::runtime_stream_pool::acquire(empty_output_space);
+      output::write_empty_parquet(session_.spec(),
+                                  path,
+                                  empty_output_space.get_device_id(),
+                                  stream.get(),
+                                  empty_output_space.get_default_allocator());
     },
     prepare_completion);
   try {

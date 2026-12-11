@@ -268,7 +268,7 @@ TEST_CASE("sirius_physical_grouped_aggregate_merge grouped aggregates single dat
 
   // For merge test, the input is already aggregated data (the expected table)
   // The merge operator should return it unchanged for a single batch
-  auto input_table = std::make_unique<cudf::table>(expected_table->view());
+  auto input_table = std::make_unique<cudf::table>(expected_table->view(), stream, mr);
   auto input_batch = sirius::make_data_batch(
     std::move(input_table), *space, stream, sirius::telemetry::batch_telemetry_info{});
 

@@ -54,11 +54,17 @@ alp_exception_columns compact_exceptions(const uint8_t* d_flags,
                                      cuda::std::plus<int64_t>{});
 
   alp_exception_columns out;
-  out.count  = static_cast<cudf::size_type>(exc_count);
-  out.values = cudf::make_fixed_width_column(
-    cudf::data_type(value_type_id), out.count, cudf::mask_state::UNALLOCATED, stream, mr);
-  out.positions = cudf::make_fixed_width_column(
-    cudf::data_type(cudf::type_id::INT32), out.count, cudf::mask_state::UNALLOCATED, stream, mr);
+  out.count     = static_cast<cudf::size_type>(exc_count);
+  out.values    = cudf::make_fixed_width_column(cudf::data_type(value_type_id),
+                                             out.count,
+                                             cudf::mask_state::UNALLOCATED,
+                                             stream,
+                                             cudf::memory_resources{mr, mr});
+  out.positions = cudf::make_fixed_width_column(cudf::data_type(cudf::type_id::INT32),
+                                                out.count,
+                                                cudf::mask_state::UNALLOCATED,
+                                                stream,
+                                                cudf::memory_resources{mr, mr});
 
   if (out.count > 0) {
     auto counting = thrust::make_counting_iterator(int32_t{0});

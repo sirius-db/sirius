@@ -75,7 +75,9 @@ struct fake_pin {
   std::vector<std::unique_ptr<cudf::column>> batches;
   pinned_column_view view;
 
-  fake_pin(std::vector<std::int64_t> const& batch_rows, ::cuda::stream_ref stream)
+  fake_pin(std::vector<std::int64_t> const& batch_rows,
+           ::cuda::stream_ref stream,
+           rmm::device_async_resource_ref mr)
   {
     std::int64_t next = 0;
     for (auto const rows : batch_rows) {
@@ -86,7 +88,8 @@ struct fake_pin {
       auto col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                            static_cast<cudf::size_type>(rows),
                                            cudf::mask_state::UNALLOCATED,
-                                           stream);
+                                           stream,
+                                           mr);
       cudaMemcpyAsync(col->mutable_view().data<std::int32_t>(),
                       host.data(),
                       host.size() * sizeof(std::int32_t),
@@ -370,7 +373,7 @@ TEST_CASE("a sorted selection materializes its rows in table order", "[late_mat]
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   std::vector<std::int64_t> const batch_rows{3 * kChunk, 2 * kChunk, 4 * kChunk};
   auto const layout = pinned_table_layout::from_batch_rows(batch_rows);
-  fake_pin pin(batch_rows, stream);
+  fake_pin pin(batch_rows, stream, mr);
 
   // Rows from all three batches, including the last row of the table.
   std::vector<std::uint64_t> const ids{
@@ -400,7 +403,7 @@ TEST_CASE("an unordered selection with repeats comes back in the caller's order"
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   std::vector<std::int64_t> const batch_rows{4 * kChunk, 5 * kChunk};
   auto const layout = pinned_table_layout::from_batch_rows(batch_rows);
-  fake_pin pin(batch_rows, stream);
+  fake_pin pin(batch_rows, stream, mr);
 
   // Out of order, with repeats, spanning both batches — what a join hands back.
   std::vector<std::uint64_t> const ids{8000, 3, 8000, 4096, 3, 12, 8999, 4096, 0, 8999, 8999, 5000};
@@ -463,7 +466,7 @@ TEST_CASE("a dense batch is copied whole and still lands in order", "[late_mat][
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   std::vector<std::int64_t> const batch_rows{2 * kChunk, 2 * kChunk};
   auto const layout = pinned_table_layout::from_batch_rows(batch_rows);
-  fake_pin pin(batch_rows, stream);
+  fake_pin pin(batch_rows, stream, mr);
 
   // All of batch 0 (dense, copied) plus two rows of batch 1 (gathered).
   std::vector<std::uint64_t> ids;
@@ -496,7 +499,7 @@ TEST_CASE("an empty selection materializes an empty column of the right type",
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   std::vector<std::int64_t> const batch_rows{kChunk, kChunk};
   auto const layout = pinned_table_layout::from_batch_rows(batch_rows);
-  fake_pin pin(batch_rows, stream);
+  fake_pin pin(batch_rows, stream, mr);
   prepared_selection const prepared(layout, row_id_list{});
 
   auto const column = materialize(pin.view, prepared, stream, mr);
@@ -515,7 +518,7 @@ TEST_CASE("a column whose batches disagree with the prepared layout is refused",
   // Same total rows, different split: a positional mismatch would read the
   // right NUMBER of rows out of the wrong batches, so row counts cannot catch
   // it downstream.
-  fake_pin pin({2 * kChunk / 3, 2 * kChunk - 2 * kChunk / 3}, stream);
+  fake_pin pin({2 * kChunk / 3, 2 * kChunk - 2 * kChunk / 3}, stream, mr);
 
   std::vector<std::uint64_t> const ids{1, 5};
   auto d_ids = upload_ids(ids, stream);

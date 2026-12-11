@@ -121,10 +121,18 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_ungrouped_aggre
       }
       default: break;
     }
-    auto output_scalar = cudf::reduce(
-      input_col, *reduce_aggregation, output_type, stream, memory_space.get_default_allocator());
-    output_cols.push_back(cudf::make_column_from_scalar(
-      *output_scalar, 1, stream, memory_space.get_default_allocator()));
+    auto output_scalar = cudf::reduce(input_col,
+                                      *reduce_aggregation,
+                                      output_type,
+                                      stream,
+                                      cudf::memory_resources{memory_space.get_default_allocator(),
+                                                             memory_space.get_default_allocator()});
+    output_cols.push_back(
+      cudf::make_column_from_scalar(*output_scalar,
+                                    1,
+                                    stream,
+                                    cudf::memory_resources{memory_space.get_default_allocator(),
+                                                           memory_space.get_default_allocator()}));
   }
   auto output_table = std::make_unique<cudf::table>(std::move(output_cols));
 
@@ -150,7 +158,8 @@ std::unique_ptr<cudf::column> decode_key_codes(cudf::column_view const& codes,
                                      codes.null_count(),
                                      codes.offset(),
                                      {code_values, strings});
-  return cudf::dictionary::decode(cudf::dictionary_column_view(dictionary), stream, mr);
+  return cudf::dictionary::decode(
+    cudf::dictionary_column_view(dictionary), stream, cudf::memory_resources{mr, mr});
 }
 
 /// Aggregate @p input_table grouped by the `group_idx` columns. Returns the table
@@ -294,12 +303,13 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
                                         12,
                                         cudf::null_policy::EXCLUDE,
                                         cudf::nan_policy::NAN_IS_VALID,
-                                        stream);
+                                        stream,
+                                        mr);
         auto ndv     = adc.estimate(stream);
         double ratio = static_cast<double>(ndv) / col.size();
         if (ratio < dict_encode_max_ratio) {
-          auto encoded =
-            cudf::dictionary::encode(col, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+          auto encoded = cudf::dictionary::encode(
+            col, cudf::data_type{cudf::type_id::INT32}, stream, cudf::memory_resources{mr, mr});
           // Group on the INT32 codes, with the key's nulls. cuDF hashes and compares a
           // DICTIONARY32 key through its strings, so only the codes give integer hashing.
           cudf::dictionary_column_view const dictionary(encoded->view());
@@ -342,7 +352,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   bool keys_sorted = false;
   if (!has_collect_set && group_cols.size() == 1 && key_is_radix_sortable(group_cols[0]) &&
       !cudf::is_dictionary(group_cols[0].type()) && !encoded_key_strings[0]) {
-    keys_sorted = keys_ascending(group_cols[0], stream);
+    keys_sorted = keys_ascending(group_cols[0], stream, mr);
     SIRIUS_LOG_DEBUG(
       "local_grouped_agg: sorted-key check rows={} sorted={}", input_table.num_rows(), keys_sorted);
   }
@@ -470,22 +480,33 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
       std::vector<std::unique_ptr<cudf::column>> struct_children;
       for (int col_idx : struct_indices) {
         struct_children.push_back(std::make_unique<cudf::column>(
-          input_table.column(col_idx), stream, memory_space.get_default_allocator()));
+          input_table.column(col_idx),
+          stream,
+          cudf::memory_resources{memory_space.get_default_allocator(),
+                                 memory_space.get_default_allocator()}));
       }
-      auto struct_col =
-        cudf::make_structs_column(input_table.num_rows(),
-                                  std::move(struct_children),
-                                  0,
-                                  cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                  stream,
-                                  memory_space.get_default_allocator());
+      auto struct_col = cudf::make_structs_column(
+        input_table.num_rows(),
+        std::move(struct_children),
+        0,
+        cudf::create_null_mask(0,
+                               cudf::mask_state::UNALLOCATED,
+                               stream,
+                               cudf::memory_resources{memory_space.get_default_allocator(),
+                                                      memory_space.get_default_allocator()}),
+        stream,
+        cudf::memory_resources{memory_space.get_default_allocator(),
+                               memory_space.get_default_allocator()});
       request.values = struct_col->view();
       temp_struct_cols.push_back(std::move(struct_col));
     } else if (aggregate_col_id >= narrowed_sum_key_offset) {
       auto const& col = input_table.column(aggregate_col_id - narrowed_sum_key_offset);
-      auto narrow_col = cudf::cast(
-        col, *narrowed_decimal_sum_type(col.type()), stream, memory_space.get_default_allocator());
-      request.values = narrow_col->view();
+      auto narrow_col = cudf::cast(col,
+                                   *narrowed_decimal_sum_type(col.type()),
+                                   stream,
+                                   cudf::memory_resources{memory_space.get_default_allocator(),
+                                                          memory_space.get_default_allocator()});
+      request.values  = narrow_col->view();
       temp_struct_cols.push_back(std::move(narrow_col));
     } else if (aggregate_col_id >= widened_sum_key_offset) {
       auto const& col = input_table.column(aggregate_col_id - widened_sum_key_offset);
@@ -496,9 +517,12 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
         temp_struct_cols.push_back(std::move(high));
         temp_struct_cols.push_back(std::move(low));
       } else {
-        auto widened_col = cudf::cast(
-          col, *widened_sum_type(col.type()), stream, memory_space.get_default_allocator());
-        request.values = widened_col->view();
+        auto widened_col = cudf::cast(col,
+                                      *widened_sum_type(col.type()),
+                                      stream,
+                                      cudf::memory_resources{memory_space.get_default_allocator(),
+                                                             memory_space.get_default_allocator()});
+        request.values   = widened_col->view();
         temp_struct_cols.push_back(std::move(widened_col));
       }
     } else {
@@ -539,7 +563,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   auto groupby_result = cudf::groupby::groupby(cudf::table_view(group_cols),
                                                cudf::null_policy::INCLUDE,
                                                keys_sorted ? cudf::sorted::YES : cudf::sorted::NO)
-                          .aggregate(requests, stream, mr);
+                          .aggregate(requests, stream, cudf::memory_resources{mr, mr});
   // Nothing reads the temporary input buffers after the groupby, so release them before the
   // allocations below. The result loop only reads type metadata from `requests[i].values`.
   temp_struct_cols.clear();
@@ -595,16 +619,20 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
       auto const k = result_idx++;
       if (requests[i].aggregations[k]->kind == cudf::aggregation::Kind::COUNT_VALID ||
           requests[i].aggregations[k]->kind == cudf::aggregation::Kind::COUNT_ALL) {
-        aggregation_result.results[k] = cudf::cast(
-          aggregation_result.results[k]->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+        aggregation_result.results[k] = cudf::cast(aggregation_result.results[k]->view(),
+                                                   cudf::data_type{cudf::type_id::INT64},
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
       }
       // Widen SUM results only when aggregation ran at the original input width. Requests
       // with synthetic widened-SUM keys already produce the required wider decimal type.
       if (requests[i].aggregations[k]->kind == cudf::aggregation::Kind::SUM &&
           aggregate_col_id >= 0 && aggregate_col_id < widened_sum_key_offset) {
         if (auto widened_type = widened_decimal_sum_type(requests[i].values.type())) {
-          aggregation_result.results[k] =
-            cudf::cast(aggregation_result.results[k]->view(), *widened_type, stream, mr);
+          aggregation_result.results[k] = cudf::cast(aggregation_result.results[k]->view(),
+                                                     *widened_type,
+                                                     stream,
+                                                     cudf::memory_resources{mr, mr});
         }
       }
       // A split INT64 SUM summed its high half here; add the low half for the exact DECIMAL128 sum.
@@ -623,8 +651,10 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
           aggregate_col_id >= narrowed_sum_key_offset) {
         auto const original_type =
           input_table.column(aggregate_col_id - narrowed_sum_key_offset).type();
-        aggregation_result.results[k] =
-          cudf::cast(aggregation_result.results[k]->view(), original_type, stream, mr);
+        aggregation_result.results[k] = cudf::cast(aggregation_result.results[k]->view(),
+                                                   original_type,
+                                                   stream,
+                                                   cudf::memory_resources{mr, mr});
       }
       size_t output_col_id       = layout.partial_column(output_idx[j]);
       output_cols[output_col_id] = std::move(aggregation_result.results[k]);
@@ -702,7 +732,8 @@ std::vector<std::unique_ptr<cudf::column>> make_empty_input_row(
         std::move(offsets),
         std::move(child),
         0,
-        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)));
+        cudf::create_null_mask(
+          0, cudf::mask_state::UNALLOCATED, stream, cudf::memory_resources{mr, mr})));
     } else if (kind == cudf::aggregation::Kind::M2) {
       // MERGE_M2 ignores zero-count states. Valid children also let finalization read
       // count directly and produce NULL, without depending on the STRUCT's parent mask.
@@ -806,7 +837,8 @@ std::unique_ptr<cudf::table> expand_grouping_sets(
         requests[i].values = source_aggregates.column(static_cast<cudf::size_type>(i));
         requests[i].aggregations.push_back(make_reaggregation(aggregates[i]));
       }
-      auto [grouped_keys, grouped_results] = grouper.aggregate(requests, stream, mr);
+      auto [grouped_keys, grouped_results] =
+        grouper.aggregate(requests, stream, cudf::memory_resources{mr, mr});
       constant_key.reset();
       num_rows = grouped_keys->num_rows();
 
@@ -879,7 +911,7 @@ std::unique_ptr<cudf::table> expand_grouping_sets(
     set_views[set_idx] = cudf::table_view(cols);
   }
 
-  return cudf::concatenate(set_views, stream, mr);
+  return cudf::concatenate(set_views, stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace

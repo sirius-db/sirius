@@ -104,7 +104,9 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute(const operato
       projected_cols.push_back(table_view.column(static_cast<cudf::size_type>(idx)));
     }
     auto projected_table = std::make_unique<cudf::table>(
-      cudf::table_view(projected_cols), stream, space->get_default_allocator());
+      cudf::table_view(projected_cols),
+      stream,
+      cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
     return sirius::make_data_batch(std::move(projected_table), *space, stream, batch_telemetry());
   };
 

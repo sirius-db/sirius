@@ -83,7 +83,8 @@ uint64_t compute_batch_checksum_fnv1a64(cucascade::data_batch& batch, ::cuda::st
   // of gpu_rep, packed, and host_buf — released at function exit.
   auto ro             = batch.to_read_only();
   auto const& gpu_rep = ro.get_data()->cast<cucascade::gpu_table_representation>();
-  auto packed         = cudf::pack(gpu_rep.get_table_view(), stream);
+  auto packed =
+    cudf::pack(gpu_rep.get_table_view(), stream, ro.get_memory_space()->get_default_allocator());
   stream.sync();
 
   auto const bytes = packed.gpu_data->size();

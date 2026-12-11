@@ -35,7 +35,7 @@ namespace {
 constexpr std::int32_t kPartialRows = 17;
 constexpr std::int32_t kNumRows = 3 * static_cast<std::int32_t>(codegen::kChunkSize) + kPartialRows;
 
-std::unique_ptr<cudf::table> make_layout_fixture()
+std::unique_ptr<cudf::table> make_layout_fixture(rmm::device_async_resource_ref mr)
 {
   std::vector<std::int32_t> host(static_cast<std::size_t>(kNumRows));
   for (std::int32_t i = 0; i < kNumRows; ++i) {
@@ -62,8 +62,11 @@ std::unique_ptr<cudf::table> make_layout_fixture()
     }
   }
 
-  auto col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, kNumRows, cudf::mask_state::UNALLOCATED);
+  auto col      = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                       kNumRows,
+                                       cudf::mask_state::UNALLOCATED,
+                                       cudf::get_default_stream(),
+                                       mr);
   auto const rc = cudaMemcpy(col->mutable_view().head<std::int32_t>(),
                              host.data(),
                              host.size() * sizeof(std::int32_t),
@@ -75,7 +78,7 @@ std::unique_ptr<cudf::table> make_layout_fixture()
   return std::make_unique<cudf::table>(std::move(cols));
 }
 
-std::unique_ptr<cudf::table> make_int64_width_fixture()
+std::unique_ptr<cudf::table> make_int64_width_fixture(rmm::device_async_resource_ref mr)
 {
   constexpr std::int32_t num_rows = 65 * codegen::kChunkSize + kPartialRows;
   std::vector<std::int64_t> host(static_cast<std::size_t>(num_rows));
@@ -96,8 +99,11 @@ std::unique_ptr<cudf::table> make_int64_width_fixture()
     }
   }
 
-  auto col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT64}, num_rows, cudf::mask_state::UNALLOCATED);
+  auto col      = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                       num_rows,
+                                       cudf::mask_state::UNALLOCATED,
+                                       cudf::get_default_stream(),
+                                       mr);
   auto const rc = cudaMemcpy(col->mutable_view().head<std::int64_t>(),
                              host.data(),
                              host.size() * sizeof(std::int64_t),
@@ -144,9 +150,9 @@ std::vector<T> copy_buffer(simpatico::leaf_buffer_desc const& buffer)
 
 void test_compact_persistence_and_decode()
 {
-  auto input        = make_layout_fixture();
-  auto const stream = cudf::get_default_stream();
   auto const mr     = rmm::mr::get_current_device_resource_ref();
+  auto input        = make_layout_fixture(mr);
+  auto const stream = cudf::get_default_stream();
 
   auto compressed = simpatico::compress_with_plan(
     input->view(),
@@ -250,9 +256,9 @@ void test_compact_persistence_and_decode()
 
 void test_int64_widths_and_tail()
 {
-  auto input        = make_int64_width_fixture();
-  auto const stream = cudf::get_default_stream();
   auto const mr     = rmm::mr::get_current_device_resource_ref();
+  auto input        = make_int64_width_fixture(mr);
+  auto const stream = cudf::get_default_stream();
 
   auto compressed = simpatico::compress_with_plan(
     input->view(), "input -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n", stream, mr);
@@ -281,9 +287,9 @@ void test_int64_widths_and_tail()
 // range, and the divisor channel is dropped.
 void test_plain_bitpack_skips_divisor()
 {
-  auto input        = make_layout_fixture();
-  auto const stream = cudf::get_default_stream();
   auto const mr     = rmm::mr::get_current_device_resource_ref();
+  auto input        = make_layout_fixture(mr);
+  auto const stream = cudf::get_default_stream();
 
   auto compressed = simpatico::compress_with_plan(
     input->view(), "input -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n", stream, mr);

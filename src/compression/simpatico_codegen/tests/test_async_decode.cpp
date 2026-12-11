@@ -648,7 +648,9 @@ void test_table_contracts(rmm::device_async_resource_ref mr)
                               cudaMemcpyHostToDevice));
       }
       if (c == 0) {
-        columns.back()->set_null_mask(cudf::create_null_mask(rows, cudf::mask_state::ALL_VALID), 0);
+        columns.back()->set_null_mask(
+          cudf::create_null_mask(rows, cudf::mask_state::ALL_VALID, cudf::get_default_stream(), mr),
+          0);
         cudf::set_null_mask(columns.back()->mutable_view().null_mask(), 5, 6, false);
         columns.back()->set_null_count(1);
       }
@@ -870,17 +872,18 @@ void test_identity_owned_children(rmm::device_async_resource_ref upstream)
   };
   auto strings =
     make_strings_column({"aa", "b", "ccc", "ignored"}, {true, true, true, false}, input_stream);
-  auto inner = cudf::make_lists_column(2,
-                                       offsets({0, 1, 4}),
-                                       std::move(strings),
-                                       0,
-                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
-  inputs.push_back(
-    cudf::make_lists_column(2,
-                            offsets({0, 1, 2}),
-                            std::move(inner),
-                            0,
-                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
+  auto inner = cudf::make_lists_column(
+    2,
+    offsets({0, 1, 4}),
+    std::move(strings),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, input_stream, upstream));
+  inputs.push_back(cudf::make_lists_column(
+    2,
+    offsets({0, 1, 2}),
+    std::move(inner),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, input_stream, upstream)));
 
   for (auto& input : inputs) {
     auto expected = std::make_unique<cudf::column>(*input, input_stream, upstream);
@@ -989,11 +992,11 @@ void test_dictionary_width_metadata(rmm::device_async_resource_ref mr)
     // The direct constructor also supports frame-local reconstruction with unknown metadata.
     // Decode must measure locally without turning that representation into a mutable cache.
     simpatico::dictionary_compressed_representation reconstructed(
-      std::make_unique<cudf::column>(original->dict_column->view(), stream, mr));
+      std::make_unique<cudf::column>(original->dict_column->view(), stream, mr), mr);
     expect(reconstructed.constant_key_width == -1, "reconstructed dictionary width is not unknown");
     std::vector<std::string> channel_names;
     std::vector<std::unique_ptr<cudf::column>> channels;
-    for (auto const& channel : original->named_channels(stream)) {
+    for (auto const& channel : original->named_channels(stream, mr)) {
       channel_names.push_back(channel.name);
       channels.push_back(std::make_unique<cudf::column>(channel.view, stream, mr));
     }
@@ -1012,7 +1015,7 @@ void test_dictionary_width_metadata(rmm::device_async_resource_ref mr)
       simpatico::decode_session session(streams, mr);
       auto& frame = simpatico::decode_session_test_access::frame(session);
       std::vector<std::unique_ptr<cudf::column>> decoded;
-      for (auto const& channel : original->named_channels(stream))
+      for (auto const& channel : original->named_channels(stream, mr))
         decoded.push_back(std::make_unique<cudf::column>(channel.view, stream, mr));
       auto const node    = dictionary_plan_node();
       auto const rebuilt = simpatico::reconstruct_decode_representation(
@@ -1096,11 +1099,11 @@ void test_dictionary_key_width_hint(rmm::device_async_resource_ref mr)
   auto const& original =
     dynamic_cast<simpatico::dictionary_compressed_representation const&>(*encoded);
   std::vector<std::string> names;
-  for (auto const& channel : original.named_channels(stream))
+  for (auto const& channel : original.named_channels(stream, mr))
     names.push_back(channel.name);
   auto const copy_channels = [&] {
     std::vector<std::unique_ptr<cudf::column>> channels;
-    for (auto const& channel : original.named_channels(stream))
+    for (auto const& channel : original.named_channels(stream, mr))
       channels.push_back(std::make_unique<cudf::column>(channel.view, stream, mr));
     return channels;
   };
@@ -1281,10 +1284,34 @@ void test_dictionary_predicate_lookup(rmm::device_async_resource_ref mr)
     auto narrow =
       cudf::dictionary::encode(input->view(), cudf::data_type{cudf::type_id::INT16}, stream, mr);
     stream.synchronize();
-    simpatico::dictionary_compressed_representation const dictionary(std::move(narrow));
+    simpatico::dictionary_compressed_representation const dictionary(std::move(narrow), mr);
     expect(evaluate(dictionary, {"a"}) == nullptr,
            "narrow-index dictionary predicate was not declined");
   }
+}
+
+// Lazy dictionary channels remain representation-owned even when a different task supplies scratch.
+void test_dictionary_cache_resources(rmm::device_async_resource_ref upstream)
+{
+  rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
+  auto input = make_strings_column({"alpha", "beta", "alpha"}, {}, stream);
+  checked_resource owner(upstream), task(upstream), ambient(upstream);
+  {
+    current_resource_guard current(ambient);
+    auto dictionary = simpatico::dictionary_compressor{}.compress(input->view(), stream, owner);
+    auto const owner_bytes = owner.observations->live_bytes;
+    auto channels          = dictionary->named_channels(stream, task);
+    expect(channels.size() == 3, "dictionary cache channel count");
+    expect(owner.observations->live_bytes > owner_bytes,
+           "dictionary cache was not allocated from its representation owner");
+    expect(task.observations->live.empty(), "dictionary retained a task scratch allocation");
+    expect(ambient.observations->attempts.empty(), "dictionary cache used the ambient allocator");
+    expect(dictionary->compressed_size_bytes(stream) > 0, "dictionary owner-only description");
+  }
+  stream.synchronize();
+  owner.check();
+  task.check();
+  ambient.check();
 }
 
 void test_dictionary_offsets_validation(rmm::device_async_resource_ref mr)
@@ -1364,7 +1391,7 @@ void test_dictionary_rebuild_keeps_indices(rmm::device_async_resource_ref mr)
   auto encoded = simpatico::dictionary_compressor{}.compress(input->view(), stream, mr);
   std::vector<std::string> names;
   std::vector<std::unique_ptr<cudf::column>> channels;
-  for (auto const& channel : encoded->named_channels(stream)) {
+  for (auto const& channel : encoded->named_channels(stream, mr)) {
     names.push_back(channel.name);
     channels.push_back(std::make_unique<cudf::column>(channel.view, stream, mr));
   }
@@ -1518,12 +1545,12 @@ void test_dictionary_width_large_keys(rmm::device_async_resource_ref mr)
       auto keys_chars = simpatico::make_column_data_buffer(chars.size(), stream, mr);
       cuda_check(cudaMemcpyAsync(
         keys_chars.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice, stream.value()));
-      auto keys =
-        cudf::make_strings_column(key_count,
-                                  std::move(keys_offsets),
-                                  simpatico::strings_data_buffer(std::move(keys_chars)),
-                                  0,
-                                  cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+      auto keys = cudf::make_strings_column(
+        key_count,
+        std::move(keys_offsets),
+        simpatico::strings_data_buffer(std::move(keys_chars)),
+        0,
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
       auto indices = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                                codes.size(),
                                                cudf::mask_state::UNALLOCATED,
@@ -1534,11 +1561,11 @@ void test_dictionary_width_large_keys(rmm::device_async_resource_ref mr)
                                  sizeof(codes),
                                  cudaMemcpyHostToDevice,
                                  stream.value()));
-      auto dictionary =
-        cudf::make_dictionary_column(std::move(keys),
-                                     std::move(indices),
-                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                     0);
+      auto dictionary = cudf::make_dictionary_column(
+        std::move(keys),
+        std::move(indices),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+        0);
       auto prepared = simpatico::dictionary_compressed_representation::from_encoded_column(
         std::move(dictionary), stream, mr);
       auto const expected_width = shape == key_shape::fixed ? 7 : 0;
@@ -1550,7 +1577,7 @@ void test_dictionary_width_large_keys(rmm::device_async_resource_ref mr)
              "large-key dictionary roundtrip mismatch");
 
       simpatico::dictionary_compressed_representation unknown(
-        std::make_unique<cudf::column>(prepared->dict_column->view(), stream, mr));
+        std::make_unique<cudf::column>(prepared->dict_column->view(), stream, mr), mr);
       auto fallback = decode_completed(unknown, stream, mr);
       expect(strings_equal_completed(expected->view(), fallback->view(), stream),
              "large-key unknown-width dictionary roundtrip mismatch");
@@ -1614,7 +1641,7 @@ void test_dictionary_width_failures(rmm::device_async_resource_ref upstream)
   resource.reset();
   {
     simpatico::dictionary_compressed_representation unknown(
-      std::make_unique<cudf::column>(original->dict_column->view(), stream, upstream));
+      std::make_unique<cudf::column>(original->dict_column->view(), stream, upstream), upstream);
     resource.observations->fail_at = 0;
     event_markers markers(pool);
     stream_gate gate(stream);
@@ -2780,7 +2807,8 @@ void test_scan_filter_phase_lanes(rmm::device_async_resource_ref upstream)
     strings[row] = "match";
   auto const numbers = make_int32_table(1, rows, 137);
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(std::make_unique<cudf::column>(numbers->view().column(0)));
+  columns.push_back(std::make_unique<cudf::column>(
+    numbers->view().column(0), cudf::get_default_stream(), upstream));
   columns.push_back(make_strings_column(strings, {}, cudf::get_default_stream()));
   cudf::table const input{std::move(columns)};
   auto const compressed = simpatico::compress_with_plan(
@@ -2930,6 +2958,7 @@ int main()
     test_borrowed_streams(upstream);
     test_identity_owned_children(upstream);
     test_dictionary_width_metadata(upstream);
+    test_dictionary_cache_resources(upstream);
     test_dictionary_offsets_validation(upstream);
     test_dictionary_rebuild_keeps_indices(upstream);
     test_dictionary_unsigned_indices(upstream);

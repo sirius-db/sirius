@@ -51,12 +51,14 @@ namespace {
  */
 [[nodiscard]] std::unique_ptr<cudf::scalar> value_to_cudf_scalar(duckdb::Value const& val,
                                                                  logical_type const& t,
-                                                                 ::cuda::stream_ref stream)
+                                                                 ::cuda::stream_ref stream,
+                                                                 rmm::device_async_resource_ref mr)
 {
   auto const cudf_type = require_cudf_type(t);
 
   auto make_numeric = [&](auto value) {
-    return std::make_unique<cudf::numeric_scalar<decltype(value)>>(value, true, stream);
+    return std::make_unique<cudf::numeric_scalar<decltype(value)>>(
+      value, true, stream, cudf::memory_resources{mr, mr});
   };
   switch (cudf_type.id()) {
     case cudf::type_id::INT8: return make_numeric(val.GetValue<int8_t>());
@@ -76,28 +78,34 @@ namespace {
     case cudf::type_id::FLOAT64: return make_numeric(val.GetValue<double>());
     case cudf::type_id::BOOL8: return make_numeric(val.GetValue<bool>());
     case cudf::type_id::STRING:
-      return std::make_unique<cudf::string_scalar>(val.GetValue<std::string>(), true, stream);
+      return std::make_unique<cudf::string_scalar>(
+        val.GetValue<std::string>(), true, stream, cudf::memory_resources{mr, mr});
     case cudf::type_id::DECIMAL32:
       return std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
         val.GetValueUnsafe<typename numeric::decimal32::rep>(),
         numeric::scale_type{-static_cast<int32_t>(t.decimal_scale())},
         true,
-        stream);
+        stream,
+        cudf::memory_resources{mr, mr});
     case cudf::type_id::DECIMAL64:
       return std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
         val.GetValueUnsafe<typename numeric::decimal64::rep>(),
         numeric::scale_type{-static_cast<int32_t>(t.decimal_scale())},
         true,
-        stream);
+        stream,
+        cudf::memory_resources{mr, mr});
     case cudf::type_id::DECIMAL128: {
       // HUGEINT and DECIMAL(19..38) both store a duckdb::hugeint_t.
       return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
         to_int128(val.GetValueUnsafe<duckdb::hugeint_t>()),
         numeric::scale_type{cudf_type.scale()},
         true,
-        stream);
+        stream,
+        cudf::memory_resources{mr, mr});
     }
-    default: return std::make_unique<cudf::string_scalar>(val.ToString(), true, stream);
+    default:
+      return std::make_unique<cudf::string_scalar>(
+        val.ToString(), true, stream, cudf::memory_resources{mr, mr});
   }
 }
 
@@ -223,7 +231,8 @@ owning_table_view select_scan_columns(owning_table_view&& table,
   auto const source = table.view();
   for (std::size_t k = 0; k < positions.size(); ++k) {
     if (repeats_earlier(k)) {
-      output[k] = std::make_unique<cudf::column>(source.column(positions[k]), stream, mr);
+      output[k] = std::make_unique<cudf::column>(
+        source.column(positions[k]), stream, cudf::memory_resources{mr, mr});
     }
   }
   table.select_columns(unique);
@@ -275,8 +284,8 @@ owning_table_view assemble_scan_output(scan_plan const& plan,
       if (inserted) {
         out_cols.push_back(std::move(data_cols.at(entry.idx)));
       } else {
-        out_cols.push_back(
-          std::make_unique<cudf::column>(out_cols.at(it->second)->view(), stream, mr));
+        out_cols.push_back(std::make_unique<cudf::column>(
+          out_cols.at(it->second)->view(), stream, cudf::memory_resources{mr, mr}));
       }
     } else {
       auto const& pcol = plan.partition_columns.at(entry.idx);
@@ -286,8 +295,9 @@ owning_table_view assemble_scan_output(scan_plan const& plan,
       // DuckDB's CPU value materialization (hive_partitioning.cpp Value(Unescape(...))).
       auto duckdb_val = duckdb::Value(duckdb::HivePartitioning::Unescape(pval))
                           .DefaultCastAs(sirius::to_duckdb(pcol.type));
-      auto scalar = value_to_cudf_scalar(duckdb_val, pcol.type, stream);
-      out_cols.push_back(cudf::make_column_from_scalar(*scalar, num_rows, stream, mr));
+      auto scalar = value_to_cudf_scalar(duckdb_val, pcol.type, stream, mr);
+      out_cols.push_back(
+        cudf::make_column_from_scalar(*scalar, num_rows, stream, cudf::memory_resources{mr, mr}));
     }
   }
 

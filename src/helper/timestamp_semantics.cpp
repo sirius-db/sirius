@@ -70,19 +70,27 @@ std::unique_ptr<cudf::column> finite_mask(cudf::column_view const& input,
     cudf::bit_cast(input, cudf::data_type{days ? cudf::type_id::INT32 : cudf::type_id::INT64});
   int64_t const limit =
     days ? std::numeric_limits<int32_t>::max() : std::numeric_limits<int64_t>::max();
-  cudf::numeric_scalar<int64_t> lower(-limit, true, stream, mr);
-  cudf::numeric_scalar<int64_t> upper(limit, true, stream, mr);
-  auto const bool_type = cudf::data_type{cudf::type_id::BOOL8};
-  auto not_negative_infinity =
-    cudf::binary_operation(ticks, lower, cudf::binary_operator::NOT_EQUAL, bool_type, stream, mr);
-  auto not_positive_infinity =
-    cudf::binary_operation(ticks, upper, cudf::binary_operator::NOT_EQUAL, bool_type, stream, mr);
+  cudf::numeric_scalar<int64_t> lower(-limit, true, stream, cudf::memory_resources{mr, mr});
+  cudf::numeric_scalar<int64_t> upper(limit, true, stream, cudf::memory_resources{mr, mr});
+  auto const bool_type       = cudf::data_type{cudf::type_id::BOOL8};
+  auto not_negative_infinity = cudf::binary_operation(ticks,
+                                                      lower,
+                                                      cudf::binary_operator::NOT_EQUAL,
+                                                      bool_type,
+                                                      stream,
+                                                      cudf::memory_resources{mr, mr});
+  auto not_positive_infinity = cudf::binary_operation(ticks,
+                                                      upper,
+                                                      cudf::binary_operator::NOT_EQUAL,
+                                                      bool_type,
+                                                      stream,
+                                                      cudf::memory_resources{mr, mr});
   return cudf::binary_operation(not_negative_infinity->view(),
                                 not_positive_infinity->view(),
                                 cudf::binary_operator::LOGICAL_AND,
                                 bool_type,
                                 stream,
-                                mr);
+                                cudf::memory_resources{mr, mr});
 }
 
 bool has_checked_timestamp_cast(cudf::data_type source, cudf::data_type target)
@@ -113,60 +121,87 @@ std::unique_ptr<cudf::column> cast_timestamp_checked(cudf::column_view const& in
   auto ticks           = cudf::bit_cast(input, int_type);
   auto finite          = finite_mask(input, stream, mr);
   // Do not multiply infinity sentinels, even in rows overwritten below.
-  cudf::numeric_scalar<int64_t> zero(0, true, stream, mr);
-  auto finite_ticks   = cudf::copy_if_else(ticks, zero, finite->view(), stream, mr);
+  cudf::numeric_scalar<int64_t> zero(0, true, stream, cudf::memory_resources{mr, mr});
+  auto finite_ticks =
+    cudf::copy_if_else(ticks, zero, finite->view(), stream, cudf::memory_resources{mr, mr});
   int64_t const scale = narrowing ? from.ticks_per_second / to.ticks_per_second
                                   : to.ticks_per_second / from.ticks_per_second;
   if (!narrowing) {
     // Integer division truncates toward zero, giving inclusive safe bounds.
     cudf::numeric_scalar<int64_t> lower(
-      std::numeric_limits<int64_t>::min() / scale, true, stream, mr);
+      std::numeric_limits<int64_t>::min() / scale, true, stream, cudf::memory_resources{mr, mr});
     cudf::numeric_scalar<int64_t> upper(
-      std::numeric_limits<int64_t>::max() / scale, true, stream, mr);
-    auto below = cudf::binary_operation(
-      finite_ticks->view(), lower, cudf::binary_operator::LESS, bool_type, stream, mr);
-    auto above = cudf::binary_operation(
-      finite_ticks->view(), upper, cudf::binary_operator::GREATER, bool_type, stream, mr);
-    auto overflow = cudf::binary_operation(
-      below->view(), above->view(), cudf::binary_operator::LOGICAL_OR, bool_type, stream, mr);
+      std::numeric_limits<int64_t>::max() / scale, true, stream, cudf::memory_resources{mr, mr});
+    auto below          = cudf::binary_operation(finite_ticks->view(),
+                                        lower,
+                                        cudf::binary_operator::LESS,
+                                        bool_type,
+                                        stream,
+                                        cudf::memory_resources{mr, mr});
+    auto above          = cudf::binary_operation(finite_ticks->view(),
+                                        upper,
+                                        cudf::binary_operator::GREATER,
+                                        bool_type,
+                                        stream,
+                                        cudf::memory_resources{mr, mr});
+    auto overflow       = cudf::binary_operation(below->view(),
+                                           above->view(),
+                                           cudf::binary_operator::LOGICAL_OR,
+                                           bool_type,
+                                           stream,
+                                           cudf::memory_resources{mr, mr});
     auto any_overflow   = cudf::reduce(overflow->view(),
                                      *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
                                      bool_type,
                                      stream,
-                                     mr);
+                                     cudf::memory_resources{mr, mr});
     auto const& invalid = static_cast<cudf::numeric_scalar<bool> const&>(*any_overflow);
     if (invalid.is_valid(stream) && invalid.value(stream)) {
       throw invalid_input_exception(
         "Could not convert Timestamp({}) to Timestamp({})", from.label, to.label);
     }
   }
-  cudf::numeric_scalar<int64_t> factor(narrowing ? scale / 2 : scale, true, stream, mr);
+  cudf::numeric_scalar<int64_t> factor(
+    narrowing ? scale / 2 : scale, true, stream, cudf::memory_resources{mr, mr});
   auto converted =
     cudf::binary_operation(finite_ticks->view(),
                            factor,
                            narrowing ? cudf::binary_operator::DIV : cudf::binary_operator::MUL,
                            int_type,
                            stream,
-                           mr);
+                           cudf::memory_resources{mr, mr});
   if (narrowing) {
     // Round to the nearest target tick, with ties away from the epoch. Scale
     // before adding the half-unit so the full finite int64 domain stays safe.
-    auto negative = cudf::binary_operation(
-      converted->view(), zero, cudf::binary_operator::LESS, bool_type, stream, mr);
-    cudf::numeric_scalar<int64_t> plus_one(1, true, stream, mr);
-    cudf::numeric_scalar<int64_t> minus_one(-1, true, stream, mr);
-    auto increment = cudf::copy_if_else(minus_one, plus_one, negative->view(), stream, mr);
-    auto rounded   = cudf::binary_operation(
-      converted->view(), increment->view(), cudf::binary_operator::ADD, int_type, stream, mr);
-    cudf::numeric_scalar<int64_t> two(2, true, stream, mr);
-    converted = cudf::binary_operation(
-      rounded->view(), two, cudf::binary_operator::DIV, int_type, stream, mr);
+    auto negative = cudf::binary_operation(converted->view(),
+                                           zero,
+                                           cudf::binary_operator::LESS,
+                                           bool_type,
+                                           stream,
+                                           cudf::memory_resources{mr, mr});
+    cudf::numeric_scalar<int64_t> plus_one(1, true, stream, cudf::memory_resources{mr, mr});
+    cudf::numeric_scalar<int64_t> minus_one(-1, true, stream, cudf::memory_resources{mr, mr});
+    auto increment = cudf::copy_if_else(
+      minus_one, plus_one, negative->view(), stream, cudf::memory_resources{mr, mr});
+    auto rounded = cudf::binary_operation(converted->view(),
+                                          increment->view(),
+                                          cudf::binary_operator::ADD,
+                                          int_type,
+                                          stream,
+                                          cudf::memory_resources{mr, mr});
+    cudf::numeric_scalar<int64_t> two(2, true, stream, cudf::memory_resources{mr, mr});
+    converted = cudf::binary_operation(rounded->view(),
+                                       two,
+                                       cudf::binary_operator::DIV,
+                                       int_type,
+                                       stream,
+                                       cudf::memory_resources{mr, mr});
   }
   return cudf::copy_if_else(cudf::bit_cast(converted->view(), target),
                             cudf::bit_cast(ticks, target),
                             finite->view(),
                             stream,
-                            mr);
+                            cudf::memory_resources{mr, mr});
 }
 
 std::unique_ptr<cudf::column> date_arithmetic_checked(cudf::transform_input const& left,
@@ -247,7 +282,7 @@ __device__ void date_difference(int64_t* out, int32_t left, int32_t right)
                                        {},
                                        row_count,
                                        stream,
-                                       mr);
+                                       cudf::memory_resources{mr, mr});
     result           = std::move(transformed->release().front());
   } catch (cudf::evaluation_error const& error) {
     if (error.error_code() != cudf::errc::ARITHMETIC_OVERFLOW) { throw; }

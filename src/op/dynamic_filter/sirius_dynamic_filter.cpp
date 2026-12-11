@@ -73,115 +73,131 @@ std::unique_ptr<cudf::scalar> clone_scalar_to_device(cudf::scalar const& source,
     case cudf::type_id::INT8: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<int8_t>>(source, source_device, source_stream);
-      return std::make_unique<cudf::numeric_scalar<int8_t>>(value, valid, target_stream, target_mr);
+      return std::make_unique<cudf::numeric_scalar<int8_t>>(
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::INT16: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<int16_t>>(source, source_device, source_stream);
       return std::make_unique<cudf::numeric_scalar<int16_t>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::INT32: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<int32_t>>(source, source_device, source_stream);
       return std::make_unique<cudf::numeric_scalar<int32_t>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::INT64: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<int64_t>>(source, source_device, source_stream);
       return std::make_unique<cudf::numeric_scalar<int64_t>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::UINT8: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<uint8_t>>(source, source_device, source_stream);
       return std::make_unique<cudf::numeric_scalar<uint8_t>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::UINT16: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<uint16_t>>(source, source_device, source_stream);
       return std::make_unique<cudf::numeric_scalar<uint16_t>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::UINT32: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<uint32_t>>(source, source_device, source_stream);
       return std::make_unique<cudf::numeric_scalar<uint32_t>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::UINT64: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<uint64_t>>(source, source_device, source_stream);
       return std::make_unique<cudf::numeric_scalar<uint64_t>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::FLOAT32: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<float>>(source, source_device, source_stream);
-      return std::make_unique<cudf::numeric_scalar<float>>(value, valid, target_stream, target_mr);
+      return std::make_unique<cudf::numeric_scalar<float>>(
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::FLOAT64: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<double>>(source, source_device, source_stream);
-      return std::make_unique<cudf::numeric_scalar<double>>(value, valid, target_stream, target_mr);
+      return std::make_unique<cudf::numeric_scalar<double>>(
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::BOOL8: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::numeric_scalar<bool>>(source, source_device, source_stream);
-      return std::make_unique<cudf::numeric_scalar<bool>>(value, valid, target_stream, target_mr);
+      return std::make_unique<cudf::numeric_scalar<bool>>(
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::TIMESTAMP_DAYS: {
       auto const [value, valid] = scalar_value_to_host<cudf::timestamp_scalar<cudf::timestamp_D>>(
         source, source_device, source_stream);
       return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_D>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::TIMESTAMP_SECONDS: {
       auto const [value, valid] = scalar_value_to_host<cudf::timestamp_scalar<cudf::timestamp_s>>(
         source, source_device, source_stream);
       return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_s>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::TIMESTAMP_MILLISECONDS: {
       auto const [value, valid] = scalar_value_to_host<cudf::timestamp_scalar<cudf::timestamp_ms>>(
         source, source_device, source_stream);
       return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_ms>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::TIMESTAMP_MICROSECONDS: {
       auto const [value, valid] = scalar_value_to_host<cudf::timestamp_scalar<cudf::timestamp_us>>(
         source, source_device, source_stream);
       return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_us>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::TIMESTAMP_NANOSECONDS: {
       auto const [value, valid] = scalar_value_to_host<cudf::timestamp_scalar<cudf::timestamp_ns>>(
         source, source_device, source_stream);
       return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_ns>>(
-        value, valid, target_stream, target_mr);
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::DECIMAL32: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::fixed_point_scalar<numeric::decimal32>>(
           source, source_device, source_stream);
       return std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
-        value, numeric::scale_type{source.type().scale()}, valid, target_stream, target_mr);
+        value,
+        numeric::scale_type{source.type().scale()},
+        valid,
+        target_stream,
+        cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::DECIMAL64: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::fixed_point_scalar<numeric::decimal64>>(
           source, source_device, source_stream);
       return std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
-        value, numeric::scale_type{source.type().scale()}, valid, target_stream, target_mr);
+        value,
+        numeric::scale_type{source.type().scale()},
+        valid,
+        target_stream,
+        cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::DECIMAL128: {
       auto const [value, valid] =
         scalar_value_to_host<cudf::fixed_point_scalar<numeric::decimal128>>(
           source, source_device, source_stream);
       return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
-        value, numeric::scale_type{source.type().scale()}, valid, target_stream, target_mr);
+        value,
+        numeric::scale_type{source.type().scale()},
+        valid,
+        target_stream,
+        cudf::memory_resources{target_mr, target_mr});
     }
     case cudf::type_id::STRING: {
       std::string value;
@@ -192,7 +208,8 @@ std::unique_ptr<cudf::scalar> clone_scalar_to_device(cudf::scalar const& source,
         valid              = scalar.is_valid(source_stream);
         value              = scalar.to_string(source_stream);
       }
-      return std::make_unique<cudf::string_scalar>(value, valid, target_stream, target_mr);
+      return std::make_unique<cudf::string_scalar>(
+        value, valid, target_stream, cudf::memory_resources{target_mr, target_mr});
     }
     default:
       throw std::logic_error(

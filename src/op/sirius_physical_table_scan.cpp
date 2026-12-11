@@ -195,7 +195,7 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
     if (not ro_single_batch.get_data()) { return std::make_unique<pipelineable_operator_data>(); }
 
     expression_evaluator evaluator(filter_set_predicate{local_filter_expr.get()},
-                                   cudf::get_current_device_resource_ref(),
+                                   ro_single_batch.get_memory_space()->get_default_allocator(),
                                    stream,
                                    expression_policy(),
                                    expression_evaluator::default_min_ast_size,

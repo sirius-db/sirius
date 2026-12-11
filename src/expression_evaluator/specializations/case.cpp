@@ -110,7 +110,7 @@ evaluate_result expression_evaluator::evaluate_case_eagerly(sirius::ast::case_ex
                                        *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
                                        cudf::data_type(cudf::type_id::BOOL8),
                                        _stream,
-                                       _mr);
+                                       cudf::memory_resources{_mr, _mr});
         throw_error     = static_cast<cudf::scalar_type_t<bool>*>(any_result.get())->value(_stream);
       }
       if (throw_error) { raise_subquery_error(); }
@@ -120,8 +120,11 @@ evaluate_result expression_evaluator::evaluate_case_eagerly(sirius::ast::case_ex
 
     // A folded WHEN can be a scalar, including NULL (which selects ELSE).
     if (current_mask.is_scalar()) {
-      current_mask = evaluate_result(cudf::make_column_from_scalar(
-        current_mask.get_scalar(), _input_table.num_rows(), _stream, _mr));
+      current_mask =
+        evaluate_result(cudf::make_column_from_scalar(current_mask.get_scalar(),
+                                                      _input_table.num_rows(),
+                                                      _stream,
+                                                      cudf::memory_resources{_mr, _mr}));
     }
 
     // Otherwise, evaluate the THEN and selectively copy to the output.
@@ -141,26 +144,26 @@ evaluate_result expression_evaluator::evaluate_case_eagerly(sirius::ast::case_ex
                                     current_result.get_scalar(),
                                     current_mask.get_column_view(),
                                     _stream,
-                                    _mr);
+                                    cudf::memory_resources{_mr, _mr});
       } else {
         output = cudf::copy_if_else(current_then.get_column_view(),
                                     current_result.get_scalar(),
                                     current_mask.get_column_view(),
                                     _stream,
-                                    _mr);
+                                    cudf::memory_resources{_mr, _mr});
       }
     } else if (current_then.is_scalar()) {
       output = cudf::copy_if_else(current_then.get_scalar(),
                                   current_result.get_column_view(),
                                   current_mask.get_column_view(),
                                   _stream,
-                                  _mr);
+                                  cudf::memory_resources{_mr, _mr});
     } else {
       output = cudf::copy_if_else(current_then.get_column_view(),
                                   current_result.get_column_view(),
                                   current_mask.get_column_view(),
                                   _stream,
-                                  _mr);
+                                  cudf::memory_resources{_mr, _mr});
     }
     current_result = evaluate_result(std::move(output));
   }
@@ -204,7 +207,7 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_case_selectively(
                                     *cudf::make_any_aggregation<cudf::reduce_aggregation>(),
                                     cudf::data_type{cudf::type_id::BOOL8},
                                     _stream,
-                                    _mr);
+                                    cudf::memory_resources{_mr, _mr});
       if (static_cast<cudf::scalar_type_t<bool> const&>(*any).value(_stream)) {
         raise_subquery_error();
       }

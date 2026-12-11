@@ -436,11 +436,12 @@ void require_same_shape(rewriter& r)
 {
   auto const hash   = static_cast<std::int64_t>(std::hash<std::string>{}(r.shape));
   auto const stream = r.gpu->acquire_stream();
+  auto const mr     = r.gpu->get_default_allocator();
   auto column       = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
                                           1,
                                           cudf::mask_state::UNALLOCATED,
                                           stream,
-                                          r.gpu->get_default_allocator());
+                                          cudf::memory_resources{mr, mr});
   RMM_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().data<std::int64_t>(),
                                &hash,
                                sizeof(hash),

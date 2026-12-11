@@ -124,8 +124,9 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   // constant column is already in sorted order, so it takes no part in the sort or the gather.
   std::unique_ptr<cudf::column> unpartitioned;
   if (partition_columns.empty()) {
-    cudf::numeric_scalar<int8_t> const zero(0, true, stream, mr);
-    unpartitioned = cudf::make_column_from_scalar(zero, input.num_rows(), stream, mr);
+    cudf::numeric_scalar<int8_t> const zero(0, true, stream, cudf::memory_resources{mr, mr});
+    unpartitioned =
+      cudf::make_column_from_scalar(zero, input.num_rows(), stream, cudf::memory_resources{mr, mr});
   }
   std::size_t const partition_count = partition_columns.size();
 
@@ -144,7 +145,8 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   std::vector<cudf::null_order> nulls(partition_count, cudf::null_order::BEFORE);
   directions.insert(directions.end(), order.directions.begin(), order.directions.end());
   nulls.insert(nulls.end(), order.nulls.begin(), order.nulls.end());
-  auto row_order = cudf::stable_sorted_order(keys, directions, nulls, stream, mr);
+  auto row_order =
+    cudf::stable_sorted_order(keys, directions, nulls, stream, cudf::memory_resources{mr, mr});
 
   // Only rank and dense_rank read the order keys. row_number needs the partition columns alone.
   bool const needs_order = std::ranges::any_of(
@@ -154,8 +156,11 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   if (gathered_count > 0) {
     cudf::table_view const gathered_keys(std::vector<cudf::column_view>(
       key_views.begin(), key_views.begin() + static_cast<std::ptrdiff_t>(gathered_count)));
-    sorted = cudf::gather(
-      gathered_keys, row_order->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+    sorted = cudf::gather(gathered_keys,
+                          row_order->view(),
+                          cudf::out_of_bounds_policy::DONT_CHECK,
+                          stream,
+                          cudf::memory_resources{mr, mr});
   }
 
   // The partition columns come first in the sorted table, in the order of `partition_columns`.
@@ -186,7 +191,7 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
     request.aggregations.push_back(make_scan(function));
     requests.push_back(std::move(request));
   }
-  auto [labels, scans] = groups.scan(requests, stream, mr);
+  auto [labels, scans] = groups.scan(requests, stream, cudf::memory_resources{mr, mr});
   labels.reset();
   sorted.reset();
   unpartitioned.reset();
@@ -201,13 +206,14 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   // Once that is done, apply any necessary result widening, one column at a time so that only the
   // narrow columns are live while the scatter runs.
   auto scanned   = std::make_unique<cudf::table>(std::move(scanned_columns));
-  auto scattered = cudf::scatter(scanned->view(), row_order->view(), scanned->view(), stream, mr);
+  auto scattered = cudf::scatter(
+    scanned->view(), row_order->view(), scanned->view(), stream, cudf::memory_resources{mr, mr});
   scanned.reset();
   row_order.reset();
   auto columns = scattered->release();
   for (auto& column : columns) {
     if (column->type() != result_type) {
-      column = cudf::cast(column->view(), result_type, stream, mr);
+      column = cudf::cast(column->view(), result_type, stream, cudf::memory_resources{mr, mr});
     }
   }
   return std::make_unique<cudf::table>(std::move(columns));

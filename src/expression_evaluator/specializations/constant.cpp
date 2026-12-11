@@ -52,57 +52,90 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
   switch (cudf_type.id()) {
     case cudf::type_id::INT8: {
       auto scalar = std::make_unique<cudf::numeric_scalar<int8_t>>(
-        is_valid ? std::get<int8_t>(alt.payload) : int8_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<int8_t>(alt.payload) : int8_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::INT16: {
       auto scalar = std::make_unique<cudf::numeric_scalar<int16_t>>(
-        is_valid ? std::get<int16_t>(alt.payload) : int16_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<int16_t>(alt.payload) : int16_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::INT32: {
       auto scalar = std::make_unique<cudf::numeric_scalar<int32_t>>(
-        is_valid ? std::get<int32_t>(alt.payload) : int32_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<int32_t>(alt.payload) : int32_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::INT64: {
       auto scalar = std::make_unique<cudf::numeric_scalar<int64_t>>(
-        is_valid ? std::get<int64_t>(alt.payload) : int64_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<int64_t>(alt.payload) : int64_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::UINT8: {
       auto scalar = std::make_unique<cudf::numeric_scalar<uint8_t>>(
-        is_valid ? std::get<uint8_t>(alt.payload) : uint8_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<uint8_t>(alt.payload) : uint8_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::UINT16: {
       auto scalar = std::make_unique<cudf::numeric_scalar<uint16_t>>(
-        is_valid ? std::get<uint16_t>(alt.payload) : uint16_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<uint16_t>(alt.payload) : uint16_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::UINT32: {
       auto scalar = std::make_unique<cudf::numeric_scalar<uint32_t>>(
-        is_valid ? std::get<uint32_t>(alt.payload) : uint32_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<uint32_t>(alt.payload) : uint32_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::UINT64: {
       auto scalar = std::make_unique<cudf::numeric_scalar<uint64_t>>(
-        is_valid ? std::get<uint64_t>(alt.payload) : uint64_t{}, is_valid, _stream, _mr);
+        is_valid ? std::get<uint64_t>(alt.payload) : uint64_t{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::FLOAT32: {
       auto scalar = std::make_unique<cudf::numeric_scalar<float>>(
-        is_valid ? std::get<float>(alt.payload) : float{}, is_valid, _stream, _mr);
+        is_valid ? std::get<float>(alt.payload) : float{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::FLOAT64: {
       auto scalar = std::make_unique<cudf::numeric_scalar<double>>(
-        is_valid ? std::get<double>(alt.payload) : double{}, is_valid, _stream, _mr);
+        is_valid ? std::get<double>(alt.payload) : double{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::BOOL8: {
-      auto scalar = std::make_unique<cudf::numeric_scalar<bool>>(
-        is_valid ? std::get<bool>(alt.payload) : false, is_valid, _stream, _mr);
+      auto scalar =
+        std::make_unique<cudf::numeric_scalar<bool>>(is_valid ? std::get<bool>(alt.payload) : false,
+                                                     is_valid,
+                                                     _stream,
+                                                     cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::TIMESTAMP_DAYS: {
@@ -110,7 +143,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
         cudf::duration_D{is_valid ? std::get<sirius::date_value>(alt.payload).days : 0},
         is_valid,
         _stream,
-        _mr);
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::TIMESTAMP_SECONDS: {
@@ -118,7 +151,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
         cudf::duration_s{is_valid ? std::get<sirius::timestamp_sec_value>(alt.payload).value : 0},
         is_valid,
         _stream,
-        _mr);
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::TIMESTAMP_MILLISECONDS: {
@@ -126,7 +159,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
         cudf::duration_ms{is_valid ? std::get<sirius::timestamp_ms_value>(alt.payload).value : 0},
         is_valid,
         _stream,
-        _mr);
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::TIMESTAMP_MICROSECONDS: {
@@ -134,7 +167,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
         cudf::duration_us{is_valid ? std::get<sirius::timestamp_us_value>(alt.payload).value : 0},
         is_valid,
         _stream,
-        _mr);
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::TIMESTAMP_NANOSECONDS: {
@@ -142,7 +175,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
         cudf::duration_ns{is_valid ? std::get<sirius::timestamp_ns_value>(alt.payload).value : 0},
         is_valid,
         _stream,
-        _mr);
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::DECIMAL32: {
@@ -151,7 +184,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
       auto const rep =
         is_valid ? std::get<sirius::decimal32>(alt.payload).value : numeric::decimal32::rep{};
       auto scalar = std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
-        rep, scale, is_valid, _stream, _mr);
+        rep, scale, is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::DECIMAL64: {
@@ -160,7 +193,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
       auto const rep =
         is_valid ? std::get<sirius::decimal64>(alt.payload).value : numeric::decimal64::rep{};
       auto scalar = std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
-        rep, scale, is_valid, _stream, _mr);
+        rep, scale, is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::DECIMAL128: {
@@ -169,12 +202,15 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::constant const& alt,
       __int128_t const rep =
         is_valid ? std::get<sirius::decimal128>(alt.payload).value : __int128_t{};
       auto scalar = std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
-        rep, scale, is_valid, _stream, _mr);
+        rep, scale, is_valid, _stream, cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     case cudf::type_id::STRING: {
       auto scalar = std::make_unique<cudf::string_scalar>(
-        is_valid ? std::get<std::string>(alt.payload) : std::string{}, is_valid, _stream, _mr);
+        is_valid ? std::get<std::string>(alt.payload) : std::string{},
+        is_valid,
+        _stream,
+        cudf::memory_resources{_mr, _mr});
       return finish_scalar(std::move(scalar), mode);
     }
     default:

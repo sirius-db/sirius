@@ -1270,10 +1270,12 @@ std::unique_ptr<cudf::column> make_micros(std::vector<std::int64_t> const& ticks
   return make_temporal(ticks, cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, stream);
 }
 
-std::unique_ptr<cudf::scalar> make_day_scalar(std::int32_t day, ::cuda::stream_ref stream)
+std::unique_ptr<cudf::scalar> make_day_scalar(std::int32_t day,
+                                              ::cuda::stream_ref stream,
+                                              rmm::device_async_resource_ref mr)
 {
   return std::make_unique<cudf::timestamp_scalar<cudf::timestamp_D>>(
-    cudf::timestamp_D{cudf::duration_D{day}}, true, stream);
+    cudf::timestamp_D{cudf::duration_D{day}}, true, stream, mr);
 }
 
 /// Lowers a zone map over the probe column and evaluates it, yielding the BOOL8 keep mask.
@@ -1344,7 +1346,7 @@ TEST_CASE("DATE keys probe native TIMESTAMP_DAYS and narrow-carrier columns iden
 
   // Zone map over the same build keys, as the publisher would emit beside the membership filter.
   std::vector<sirius::op::zone_map_entry> zones;
-  zones.push_back({make_day_scalar(-128, stream), make_day_scalar(11000, stream)});
+  zones.push_back({make_day_scalar(-128, stream, mr), make_day_scalar(11000, stream, mr)});
   sirius_dynamic_zone_map_filter const zone_map{std::move(zones)};
 
   // Reference: the native TIMESTAMP_DAYS probe with no prior, checked against the host oracle,

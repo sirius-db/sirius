@@ -84,10 +84,16 @@ std::unique_ptr<cudf::column> convert(cudf::column_view const& input,
   auto const bounds  = target_bounds(target);
   // Rounding to an integer never needs a wider representation than the input. Keep that width
   // until the checked final cast; widening every DECIMAL32/64 to DECIMAL128 is unnecessary.
-  auto rounded = cudf::make_fixed_point_column(
-    cudf::data_type{input.type().id(), 0}, input.size(), cudf::mask_state::UNALLOCATED, stream, mr);
-  auto validity = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::BOOL8}, input.size(), cudf::mask_state::UNALLOCATED, stream, mr);
+  auto rounded                = cudf::make_fixed_point_column(cudf::data_type{input.type().id(), 0},
+                                               input.size(),
+                                               cudf::mask_state::UNALLOCATED,
+                                               stream,
+                                               cudf::memory_resources{mr, mr});
+  auto validity               = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                            input.size(),
+                                            cudf::mask_state::UNALLOCATED,
+                                            stream,
+                                            cudf::memory_resources{mr, mr});
   int const supported_carrier = 0;
   rmm::device_scalar<int> unsupported_carrier(supported_carrier, stream, mr);
   auto* unsupported   = unsupported_carrier.data();
@@ -121,7 +127,8 @@ std::unique_ptr<cudf::column> convert(cudf::column_view const& input,
                       valid[i] = true;
                       return static_cast<Rep>(result);
                     });
-  auto [output_mask, null_count] = cudf::bools_to_mask(validity->view(), stream, mr);
+  auto [output_mask, null_count] =
+    cudf::bools_to_mask(validity->view(), stream, cudf::memory_resources{mr, mr});
   if ((!try_cast && null_count > input.null_count()) ||
       (uhugeint && unsupported_carrier.value(stream) != 0)) {
     // Replay lets DuckDB raise its conversion error. In a CASE or COALESCE branch that the row
@@ -132,7 +139,7 @@ std::unique_ptr<cudf::column> convert(cudf::column_view const& input,
   rounded->set_null_mask(std::move(*output_mask), null_count);
   auto const output_type = require_cudf_type(target);
   if (rounded->type() == output_type) { return rounded; }
-  return cudf::cast(rounded->view(), output_type, stream, mr);
+  return cudf::cast(rounded->view(), output_type, stream, cudf::memory_resources{mr, mr});
 }
 
 }  // namespace
