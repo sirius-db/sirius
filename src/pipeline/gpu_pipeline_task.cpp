@@ -34,6 +34,7 @@
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/error.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -79,7 +80,12 @@ void validate_operator_output_types(const op::operator_data* data,
   for (size_t batch_index = 0; batch_index < batches.size(); batch_index++) {
     const auto& batch = batches[batch_index];
     if (!batch) { continue; }
-    cudf::table_view tbl = get_cudf_table_view(*batch);
+    // A scan feeding a Meld unit hands it batches still compressed, which have no table to check.
+    auto ro = batch->to_read_only();
+    if (dynamic_cast<cucascade::gpu_table_representation const*>(ro.get_data()) == nullptr) {
+      continue;
+    }
+    cudf::table_view tbl = get_cudf_table_view(ro);
     if (static_cast<size_t>(tbl.num_columns()) != expected_types.size()) {
       SIRIUS_LOG_WARN(
         "gpu_pipeline_task: operator '{}' (id={}) output batch {} column count mismatch: got "
@@ -140,11 +146,14 @@ void log_operator_data(const op::sirius_physical_operator& op,
     const auto& batches = p_data->get_read_only_batches();
     num_batches         = batches.size();
     for (auto const& batch : batches) {
-      if (batch.get_data()) {
-        auto view = get_cudf_table_view(batch);
-        batch_rows += std::to_string(view.num_rows()) + "  ";
-        total_bytes = memory::saturating_add(total_bytes, batch.get_data()->get_size_in_bytes());
+      auto const* data = batch.get_data();
+      if (!data) { continue; }
+      if (auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(data)) {
+        batch_rows += std::to_string(table->get_table_view().num_rows()) + "  ";
+      } else {
+        batch_rows += "compressed  ";
       }
+      total_bytes = memory::saturating_add(total_bytes, data->get_size_in_bytes());
     }
   } else {
     SIRIUS_LOG_TRACE(

@@ -59,10 +59,9 @@ std::unique_ptr<op::operator_data> meld_ungrouped_aggregate::execute(
   for (auto const& batch : input_batches) {
     auto* space = batch.get_memory_space();
     if (!space) { continue; }
-    auto view = batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
     std::unique_ptr<cucascade::idata_representation> output_data =
       std::make_unique<cucascade::gpu_table_representation>(
-        _unit->run(view, stream, space->get_default_allocator()), *space, stream);
+        _unit->run(*batch.get_data(), stream, space->get_default_allocator()), *space, stream);
     auto const batch_id = ::sirius::get_next_batch_id();
     outputs.push_back(cucascade::data_batch::make(
       batch_id,

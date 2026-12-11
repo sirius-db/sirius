@@ -28,6 +28,10 @@ struct Parameter {
   std::string field;
 };
 
+// The channels `scheme` is read from, in the order Meld binds them to a decoder or a unit. Nothing
+// in a build without Meld, or where Meld rejects the scheme.
+std::optional<std::vector<Parameter>> scheme_channels(std::string const& scheme);
+
 struct DecodeKernel {
   std::shared_ptr<codegen::jit::CompiledKernel const> kernel;
   std::vector<Parameter> parameters;
