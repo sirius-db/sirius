@@ -414,6 +414,7 @@ sirius_dynamic_bloom_filter::sirius_dynamic_bloom_filter(cudf::column_view const
   auto const build = prepare_membership_build("[sirius_dynamic_bloom_filter]", keys, stream, mr);
   _domain          = build.domain;
   auto const n     = build.keys.size();
+  _built_from_keys = n > 0;
   ::cuda::stream_ref const s{stream.get()};
   auto const num_blocks = bloom_blocks_for(capacity_keys > 0 ? capacity_keys : n);
   _impl                 = std::make_unique<impl>();
@@ -527,6 +528,20 @@ std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::folded
     throw std::invalid_argument(
       "[sirius_dynamic_bloom_filter] folding to a size that does not fold");
   }
+  // The same keys: the selectivity estimate empty_of() copies holds for the folded filter.
+  auto folded              = empty_of(bytes, stream, mr);
+  folded->_built_from_keys = _built_from_keys;
+  folded->merge_from(storage(), own, stream);
+  return folded;
+}
+
+std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::empty_of(
+  std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
+{
+  if (bytes == 0 || bytes % bloom_bytes_per_block != 0) {
+    throw std::invalid_argument(
+      "[sirius_dynamic_bloom_filter] a filter is a whole number of blocks");
+  }
   rmm::cuda_set_device_raii guard{rmm::cuda_device_id{_impl->source_device}};
   auto empty           = std::make_unique<impl>();
   empty->source_device = _impl->source_device;
@@ -535,14 +550,13 @@ std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::folded
       empty->source_device,
       make_bloom<sirius_bloom<Key>>(bytes / bloom_bytes_per_block, mr, stream)));
   });
-  std::shared_ptr<sirius_dynamic_bloom_filter> folded{
+  std::shared_ptr<sirius_dynamic_bloom_filter> filter{
     new sirius_dynamic_bloom_filter{_domain, std::move(empty)}};
-  folded->merge_from(storage(), own, stream);
-  // The same keys: what the publisher estimated for this filter holds for the folded one.
+  filter->_built_from_keys = false;
   if (auto const selectivity = estimated_selectivity()) {
-    folded->set_estimated_selectivity(*selectivity);
+    filter->set_estimated_selectivity(*selectivity);
   }
-  return folded;
+  return filter;
 }
 
 void sirius_dynamic_bloom_filter::replicate_to_devices(

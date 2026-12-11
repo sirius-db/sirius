@@ -553,6 +553,21 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
   [[nodiscard]] std::shared_ptr<sirius_dynamic_bloom_filter> folded_to(
     std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const;
 
+  /// False when the build gave this filter no key (no rows, or NULL keys only): no bit is set, so
+  /// a merge across workers neither folds onto its size nor ORs it. A filter accumulated from
+  /// batches says true: one is made only for a build with rows.
+  [[nodiscard]] bool built_from_keys() const noexcept { return _built_from_keys; }
+
+  /**
+   * @brief An empty filter of @p bytes in this filter's domain, on its GPU, with its selectivity
+   * estimate: what takes the place of a filter built from no keys when filters of another size
+   * are merged into it (merge_from()).
+   *
+   * @throw std::invalid_argument when @p bytes is not a whole number of blocks
+   */
+  [[nodiscard]] std::shared_ptr<sirius_dynamic_bloom_filter> empty_of(
+    std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const;
+
  private:
   [[nodiscard]] std::unique_ptr<cudf::column> compute_mask_impl(
     cudf::column_view const& probe,
@@ -570,6 +585,7 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
   [[nodiscard]] static std::shared_ptr<sirius_dynamic_bloom_filter> make_accumulated(
     membership_key_domain domain, std::unique_ptr<impl> completed);
   std::unique_ptr<impl> _impl;
+  bool _built_from_keys = true;
 };
 
 class sirius_dynamic_filter_set;

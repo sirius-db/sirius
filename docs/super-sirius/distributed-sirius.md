@@ -448,8 +448,9 @@ publication policy every worker shares (`merged_bloom_policy`). Every worker the
    it sends and one from every other worker). The sizes are that cap halved zero or more times,
    so a capped Bloom uses the whole cap, and of any two sizes one is a whole multiple of the
    other. A budget under the Blooms at 2^16 keys plans no merge, and the join publishes nothing;
-2. all-gathers it with a header (key rep, family, scale, size);
-3. folds its own onto the smallest size any worker sent, ORs the others into it, and publishes it.
+2. all-gathers it with a header (key rep, family, scale, size, whether its build gave it a key);
+3. folds its own onto the smallest size any worker with keys sent, ORs the others into it, and
+   publishes it.
 
 The plan's build estimate does not size the Bloom: TPC-H Q21 at SF10000 estimated 120 M keys for
 a build of about 1 B, and its merged Bloom kept 98% of `lineitem`. Workers with nearby row counts
@@ -466,7 +467,9 @@ it the same way, sized by the same rule, so a worker on either path merges with 
 every worker's keys, and one cut far below them passes almost every probe row. Right semi and anti joins plan no
 BUILD_FILTER stage in distributed mode (`distribute_plan()` removes it), so they publish nothing.
 
-A worker with an empty build still merges, contributing an empty Bloom. A worker
+A worker with an empty build still merges, contributing an empty Bloom of the floor size. That
+Bloom does not set the size the others fold onto and is not ORed, and the worker publishes a Bloom
+of the merged size that holds the other workers' keys. A worker
 that never saw a whole build joins each key's all-gather without a filter, so the others drop
 that key at once instead of waiting out the timeout. It does so as soon as its build side ends
 (a finalize listener on the build `CONCAT` closes the join's publication), before its probe side runs, and without

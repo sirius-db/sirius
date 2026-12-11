@@ -36,6 +36,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -57,8 +58,9 @@ bloom_all_gather_merge::bloom_all_gather_merge(std::shared_ptr<exchange::exchang
 void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filter>> membership,
                                    ::cuda::stream_ref stream)
 {
-  // A worker's contribution: rep | family | scale | storage bytes | the Bloom's words, as UINT32.
-  constexpr std::size_t header = 4;
+  // A worker's contribution, as UINT32: rep | family | scale | storage bytes | whether the build
+  // gave the Bloom a key | the Bloom's words.
+  constexpr std::size_t header = 5;
   auto const mr                = _gpu->get_default_allocator();
   // The peers wait on this worker in every key's gather, so however this ends, this worker takes
   // part in the gathers it has not entered. Keys from a failed one on publish nothing: this
@@ -80,7 +82,8 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
         head             = {static_cast<std::uint32_t>(bloom->domain().rep),
                             static_cast<std::uint32_t>(bloom->domain().family),
                             static_cast<std::uint32_t>(bloom->domain().scale),
-                            static_cast<std::uint32_t>(bytes)};
+                            static_cast<std::uint32_t>(bytes),
+                            static_cast<std::uint32_t>(bloom->built_from_keys())};
         auto column      = cudf::make_numeric_column(
           cudf::data_type{cudf::type_id::UINT32},
           static_cast<cudf::size_type>(header + bytes / sizeof(std::uint32_t)),
@@ -129,18 +132,26 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
             heads[r].data(), theirs, sizeof(heads[r]), cudaMemcpyDeviceToHost, stream.get()));
         }
         stream.sync();
-        for (auto const& h : heads) {
-          smallest = std::min<std::size_t>(smallest, h[3]);
+        // A build without keys sent a Bloom with no bit set, of the floor size. It does not set the
+        // size the others fold onto, and is not ORed. With no keys on any worker, each worker
+        // keeps its own empty Bloom.
+        auto const has_keys = [](auto const& h) { return h[4] != 0; };
+        if (std::any_of(heads.begin(), heads.end(), has_keys)) {
+          smallest = std::numeric_limits<std::size_t>::max();
+          for (auto const& h : heads) {
+            if (has_keys(h)) { smallest = std::min<std::size_t>(smallest, h[3]); }
+          }
         }
         // A fold needs a whole multiple of the smallest (sirius_dynamic_bloom_filter::merge_from).
         auto const foldable = [&](std::size_t bytes) {
           return smallest != 0 && bytes % smallest == 0;
         };
         mergeable = std::all_of(heads.begin(), heads.end(), [&](auto const& h) {
-          return h[0] == head[0] && h[1] == head[1] && h[2] == head[2] && foldable(h[3]);
+          return h[0] == head[0] && h[1] == head[1] && h[2] == head[2] &&
+                 (!has_keys(h) || foldable(h[3]));
         });
         for (exchange::worker_t r = 0; r < all.size(); ++r) {
-          if (r == _service->worker()) { continue; }
+          if (r == _service->worker() || !has_keys(heads[r])) { continue; }
           others.emplace_back(
             sirius::get_cudf_table_view(*all[r]).column(0).data<std::uint32_t>() + header,
             heads[r][3]);
@@ -159,14 +170,17 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       try {
         if (bloom->storage_bytes() != smallest) {
           SIRIUS_LOG_INFO(
-            "[publish_dynamic_filters] key {}: folding this worker's {}-byte Bloom onto the "
-            "smallest worker's {} bytes.",
+            "[publish_dynamic_filters] key {}: this worker's {}-byte Bloom {} the smallest "
+            "worker's {} bytes.",
             k,
             bloom->storage_bytes(),
+            head[4] != 0 ? "folds onto" : "holds no keys and takes",
             smallest);
-          auto folded = bloom->folded_to(smallest, stream, mr);
-          bloom       = folded.get();
-          unfolded    = std::exchange(membership[k], std::move(folded));
+          // A Bloom without keys has nothing to fold: an empty one of the merged size replaces it.
+          auto resized = head[4] != 0 ? bloom->folded_to(smallest, stream, mr)
+                                      : bloom->empty_of(smallest, stream, mr);
+          bloom        = resized.get();
+          unfolded     = std::exchange(membership[k], std::move(resized));
         }
         for (auto const& [words, bytes] : others) {
           bloom->merge_from(words, bytes, stream);

@@ -718,6 +718,47 @@ TEST_CASE(
   CHECK(published_bloom(*joins[1]->channel) == nullptr);
 }
 
+TEST_CASE("a worker with an empty build takes the merged size instead of setting it",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // Worker 0 accumulates 6000 rows (12000 keys over 2 workers: 1024 blocks, 32 KiB). Worker 1's
+  // build is empty: its Bloom has the floor's 64 blocks, 2 KiB, onto which nothing folds.
+  workers c(2);
+  accumulating_join accumulated(c.all[0].service, 1024, std::uint64_t{64} << 20);
+  whole_build_join whole(c.all[1].service, 1024, std::uint64_t{64} << 20);
+  on_every_worker(2, [&](worker_t r) {
+    if (r == 0) {
+      accumulated.build({keys_batch(0, 1, 6000)});
+    } else {
+      static_cast<void>(whole.publish(keys_table(0, 1, 0)->view()));
+    }
+  });
+  for (auto const* bloom : {accumulated.bloom(), published_bloom(*whole.channel)}) {
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 32 * KiB);
+    CHECK(members(*bloom, sequence(0, 1, 6000)) == 6000);
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 20);
+  }
+}
+
+TEST_CASE("workers whose builds are all empty publish empty Blooms",
+          "[exchange][collectives][dynamic_filter]")
+{
+  workers c(2);
+  std::vector<std::unique_ptr<whole_build_join>> joins;
+  for (worker_t r = 0; r < 2; ++r) {
+    joins.push_back(std::make_unique<whole_build_join>(c.all[r].service));
+  }
+  on_every_worker(
+    2, [&](worker_t r) { static_cast<void>(joins[r]->publish(keys_table(0, 1, 0)->view())); });
+  for (worker_t r = 0; r < 2; ++r) {
+    auto const* bloom = published_bloom(*joins[r]->channel);
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    CHECK(members(*bloom, sequence(0, 1, 4000)) == 0);
+  }
+}
+
 TEST_CASE("finalizing an empty build CONCAT takes the worker's part in the filter merge",
           "[exchange][collectives][dynamic_filter]")
 {

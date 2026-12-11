@@ -39,9 +39,11 @@ namespace sirius::op {
  *
  * After an exchange a worker's build holds only its share of the keys. Each worker builds a Bloom
  * per key, sized from its own rows (see merged_bloom_policy()), all-gathers it with a header (key
- * rep, family, scale, size), folds its own onto the smallest size any worker sent, and ORs the
- * others into it. A key whose filters cannot all be merged publishes nothing: a worker sent none, a
- * header's kind differs, a size does not fold onto the smallest, or a worker missed the timeout.
+ * rep, family, scale, size, whether its build gave it a key), folds its own onto the smallest size
+ * any worker with keys sent, and ORs the others into it. A worker whose build gave no key sends an
+ * empty Bloom, which sets no size and is not ORed, and ends with one of the merged size holding
+ * the others' keys. A key whose filters cannot all be merged publishes nothing: a worker sent none,
+ * a header's kind differs, a size does not fold onto the smallest, or a worker missed the timeout.
  */
 class bloom_all_gather_merge final : public cross_worker_filter_merge {
  public:

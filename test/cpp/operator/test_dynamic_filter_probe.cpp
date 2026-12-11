@@ -381,6 +381,38 @@ TEST_CASE("a Bloom filter folded to a smaller size keeps its keys and its select
                   std::invalid_argument);
 }
 
+TEST_CASE("a Bloom filter built from no keys takes another size, then another filter's keys",
+          "[dynamic_filter][probe]")
+{
+  // Distributed execution: a worker with an empty build takes the size the others merge at.
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto const mr                   = cudf::get_current_device_resource_ref();
+  std::vector<std::int64_t> keys(1000);
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    keys[i] = static_cast<std::int64_t>(i) * 2;
+  }
+  auto const key_column = make_int64(keys, stream);
+  auto const no_keys    = make_int64({}, stream);
+  sirius_dynamic_bloom_filter const theirs{key_column->view(), 4096, stream, mr};
+  sirius_dynamic_bloom_filter const mine{no_keys->view(), 64, stream, mr};
+  CHECK(theirs.built_from_keys());
+  CHECK_FALSE(mine.built_from_keys());
+  REQUIRE(mine.storage_bytes() < theirs.storage_bytes());
+
+  auto const merged = mine.empty_of(theirs.storage_bytes(), stream, mr);
+  REQUIRE(merged != nullptr);
+  CHECK(merged->storage_bytes() == theirs.storage_bytes());
+  CHECK_FALSE(merged->built_from_keys());
+  merged->merge_from(theirs.storage(), theirs.storage_bytes(), stream);
+  auto const present = merged->compute_mask(key_column->view(), kDevice, stream, mr);
+  REQUIRE(present != nullptr);
+  auto const kept = mask_to_host(present->view(), stream);
+  CHECK(std::all_of(kept.begin(), kept.end(), [](std::uint8_t keep) { return keep == 1; }));
+
+  // A filter is a whole number of blocks.
+  CHECK_THROWS_AS(mine.empty_of(theirs.storage_bytes() + 4, stream, mr), std::invalid_argument);
+}
+
 TEST_CASE("Bloom filters of one requested capacity line up whatever their local key counts",
           "[dynamic_filter][probe]")
 {
