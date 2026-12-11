@@ -102,6 +102,8 @@ std::size_t violations(plan_case const& input, union_plan const& plan)
     }
     expect(std::ranges::is_sorted(std::span{entry.members}.subspan(1)));
     expect(std::ranges::is_sorted(entry.contributors));
+    std::vector<std::vector<std::uint8_t>> sources_by_pos;
+    sources_by_pos.reserve(entry.members.size());
     for (auto const member : entry.members) {
       ++seen[member];
       expect(input.ids[member] == id);
@@ -111,6 +113,39 @@ std::size_t violations(plan_case const& input, union_plan const& plan)
       auto const sources = entry.sources_for(member);
       expect(sources.size() == entry.contributors.size() - (is_contributor ? 1 : 0));
       expect(std::ranges::find(sources, member) == sources.end());
+      // `sources` must be a permutation of `entry.contributors \ {member}`.
+      auto sorted = sources;
+      std::ranges::sort(sorted);
+      std::vector<std::uint8_t> expected_sources;
+      expected_sources.reserve(entry.contributors.size());
+      for (auto const contributor : entry.contributors) {
+        if (contributor != member) { expected_sources.push_back(contributor); }
+      }
+      expect(sorted == expected_sources);
+      sources_by_pos.push_back(sources);
+    }
+    // Wave-level invariants across all chunk owners in this island:
+    // 1. Contributing owners pull from distinct contributors in every step (`step < C - 1`).
+    // 2. Across all owners (contributing + non-contributing), pull counts per contributor in each
+    //    wave differ by at most 1 (so when all members contribute, every wave is strictly 1-to-1).
+    auto const contributor_count = entry.contributors.size();
+    for (std::size_t step = 0; step < contributor_count; ++step) {
+      std::array<std::size_t, max_members> contrib_pulls{};
+      std::array<std::size_t, max_members> total_pulls{};
+      for (std::size_t pos = 0; pos < entry.members.size(); ++pos) {
+        if (step >= sources_by_pos[pos].size()) { continue; }
+        auto const src = sources_by_pos[pos][step];
+        ++total_pulls[src];
+        if (input.contributed[entry.members[pos]]) { ++contrib_pulls[src]; }
+      }
+      std::size_t min_total = entry.members.size();
+      std::size_t max_total = 0;
+      for (auto const contributor : entry.contributors) {
+        if (step + 1 < contributor_count) { expect(contrib_pulls[contributor] == 1); }
+        min_total = std::min(min_total, total_pulls[contributor]);
+        max_total = std::max(max_total, total_pulls[contributor]);
+      }
+      expect(max_total - min_total <= 1);
     }
     for (std::size_t total : {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{10}}) {
       std::size_t sum = 0;
@@ -135,6 +170,16 @@ std::size_t violations(plan_case const& input, union_plan const& plan)
   expect(plan.inputs() == contributing_islands);
   expect(plan.crosses_host() == (distinct >= 2 && contributing_islands >= 1));
   expect(plan.moves_nothing() == (contributing_islands == 0 || input.members == 1));
+  std::size_t total_contributors = 0;
+  std::uint8_t last_contributor  = 0;
+  for (std::size_t member = 0; member < input.members; ++member) {
+    if (input.contributed[member]) {
+      ++total_contributors;
+      last_contributor = static_cast<std::uint8_t>(member);
+    }
+  }
+  expect(plan.sole_contributor() ==
+         (total_contributors == 1 ? std::optional<std::uint8_t>{last_contributor} : std::nullopt));
   return broken;
 }
 }  // namespace
@@ -231,4 +276,24 @@ TEST_CASE("union_plan orders members and counts inputs on the measured machine s
   CHECK_FALSE(plan.crosses_host());
   CHECK(plan.islands.front().members == std::vector<std::uint8_t>{2, 0, 1, 3});
   CHECK(plan.islands.front().owned_chunks(4, 10) == 0);
+
+  // Sparse contributors on a 4-GPU island balance pulls evenly across contributors on every step,
+  // whether contributors are adjacent ({0, 1}) or strided ({0, 2}).
+  for (auto const& sparse : {std::array<bool, 4>{true, true, false, false},
+                             std::array<bool, 4>{true, false, true, false}}) {
+    auto const sparse_plan = union_plan::make(full, sparse, 0);
+    auto const& island     = sparse_plan.islands.front();
+    std::array<std::size_t, 4> wave0{};
+    std::array<std::size_t, 4> wave1{};
+    for (auto const member : island.members) {
+      auto const sources = island.sources_for(member);
+      REQUIRE(!sources.empty());
+      ++wave0[sources[0]];
+      if (sources.size() > 1) { ++wave1[sources[1]]; }
+    }
+    for (auto const contributor : island.contributors) {
+      CHECK(wave0[contributor] == 2);
+      CHECK(wave1[contributor] == 1);
+    }
+  }
 }
