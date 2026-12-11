@@ -343,9 +343,10 @@ unique_ptr<FunctionData> check_workers_bind(ClientContext& context,
                                             vector<LogicalType>& types,
                                             vector<Identifier>& names)
 {
+  // The global values, which the monitor reads: a SET SESSION on the console is not the cluster's.
   auto const setting = [&](char const* name) {
     Value value;
-    context.TryGetCurrentSetting(name, value);
+    DatabaseInstance::GetDatabase(context).TryGetCurrentSetting(name, value);
     return value;
   };
   gateway_of(input).check_workers(

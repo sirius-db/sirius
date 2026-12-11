@@ -1595,7 +1595,8 @@ void gateway_state::log_change(ClientContext& context, std::string const& sql, b
   std::vector<log_entry> log;
   {
     std::lock_guard lock{state_mutex_};
-    if (state_ == cluster_state::failed) { throw IOException(reason_); }
+    // Every worker made the change, so the restart replays it.
+    if (!logged && state_ == cluster_state::failed) { throw IOException(reason_); }
     if (logged) {
       ddl_log_.push_back({sql, secret});
       if (!file.empty()) { log = ddl_log_; }
@@ -1677,7 +1678,16 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
     }
     ran = dispatch(q, out);
   }
+  auto const io = [](std::string const& message) {
+    return duckdb::ErrorData(duckdb::ExceptionType::IO, message);
+  };
   if (auto failed = classify(ran, q, replay || changes); failed.error) { return failed; }
+  // A worker that could not turn GPU execution on again after a catalog read is unfit, as after a
+  // describe: the read runs again on restarted workers.
+  if (!ran.broken.empty() && !replay && !changes) {
+    std::lock_guard lock{state_mutex_};
+    return {failure::worker_lost, io(reason_)};
+  }
   log_change(context, q.sql, !replay && changes);
   return {};
 }
@@ -1810,15 +1820,21 @@ void gateway_state::check_workers(std::string const& sql,
       // Not an answer of the worker: the session behind the call is gone.
       answered = !worker_unreachable(why);
     } else if (answer) {
-      auto const& columns = answer->GetNames();
-      auto const chunk    = answer->Fetch();
-      for (duckdb::idx_t c = 0; chunk && chunk->size() > 0 && c < columns.size(); ++c) {
-        if (chunk->GetValue(c, 0).IsNull()) { continue; }
-        if (columns[c].GetIdentifierName() == "query") {
-          query = chunk->GetValue(c, 0).GetValue<uint64_t>();
-        } else if (columns[c].GetIdentifierName() == "boot_id") {
-          boot = chunk->GetValue(c, 0).ToString();
+      // A health statement of the operator's whose columns do not convert fails this call only:
+      // the worker answered, and the round goes on to the others.
+      try {
+        auto const& columns = answer->GetNames();
+        auto const chunk    = answer->Fetch();
+        for (duckdb::idx_t c = 0; chunk && chunk->size() > 0 && c < columns.size(); ++c) {
+          if (chunk->GetValue(c, 0).IsNull()) { continue; }
+          if (columns[c].GetIdentifierName() == "query") {
+            query = chunk->GetValue(c, 0).GetValue<uint64_t>();
+          } else if (columns[c].GetIdentifierName() == "boot_id") {
+            boot = chunk->GetValue(c, 0).ToString();
+          }
         }
+      } catch (std::exception& e) {
+        why = duckdb::ErrorData(e).RawMessage();
       }
     }
     // No answer: a worker that is still there is busy, not gone. Asked outside the lock.

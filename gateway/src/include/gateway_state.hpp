@@ -425,7 +425,8 @@ class gateway_state {
   /// @param changes Whether the statement changes state.
   verdict classify(run_outcome const& ran, query const& q, bool changes);
   /// Appends a statement that every worker ran to the DDL log, if @p logged, and saves the log.
-  /// @throws duckdb::IOException if the cluster failed since the statement ran.
+  /// A logged statement is kept also if the cluster failed since: the restart replays it.
+  /// @throws duckdb::IOException if the cluster failed since a statement that is not logged ran.
   void log_change(duckdb::ClientContext& context, std::string const& sql, bool logged);
   /// Under state_mutex_: the cluster is failed for @p reason, unless it already was.
   void fail_locked(std::string reason);

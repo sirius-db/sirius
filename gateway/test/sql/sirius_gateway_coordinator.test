@@ -548,8 +548,40 @@ SELECT count(*) FROM sirius_gateway_check_workers() WHERE health LIKE 'the healt
 ----
 2
 
+# A reply whose columns do not convert fails that call only: the worker answered.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT ''x'' AS query';
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health LIKE 'the health call failed:%' AND cluster = 'ready';
+----
+2
+
 statement ok
 SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT 7 AS query';
+
+# The check reads the global settings, as the monitor does: a SET SESSION on the console is not
+# the cluster's. With the global timeout of 0, a worker that cannot be reached is not lost.
+statement ok
+SET SESSION sirius_gateway_health_timeout = 60;
+
+query T
+SELECT state FROM sirius_gateway_test_signal(1, 9) WHERE worker = 1;
+----
+exited
+
+query T
+SELECT DISTINCT cluster FROM sirius_gateway_check_workers();
+----
+ready
+
+statement ok
+RESET SESSION sirius_gateway_health_timeout;
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
 
 # With sirius_gateway_health_timeout set, a worker that cannot be reached is lost at once: the
 # cluster fails before any statement meets the worker, and the next statement restarts the workers.
