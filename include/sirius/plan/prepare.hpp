@@ -20,9 +20,10 @@ class Bindings {
 };
 
 enum class SourceCheck : sirius_source_check {
-  at_open               = SIRIUS_SOURCE_CHECK_AT_OPEN,
-  first_file_at_prepare = SIRIUS_SOURCE_CHECK_FIRST_FILE_AT_PREPARE,
-  all_files_at_prepare  = SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE,
+  /// Check each file only when execution opens it.
+  at_open = SIRIUS_SOURCE_CHECK_AT_OPEN,
+  /// Also read every bound file's footer during preparation. Execution still checks at open.
+  at_prepare = SIRIUS_SOURCE_CHECK_AT_PREPARE,
 };
 
 /// Options specific to one preparation.

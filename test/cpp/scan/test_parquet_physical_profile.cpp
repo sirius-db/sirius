@@ -42,6 +42,7 @@
 #include <initializer_list>
 #include <numeric>
 #include <set>
+#include <span>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -189,7 +190,7 @@ void check_root_profile(pq::FileMetaData const& meta,
 }  // namespace
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
-                 "Parquet prepare checks the selected files and raw field repetition",
+                 "Parquet prepare checks every bound file and raw field repetition",
                  "[prepare][scan][parquet][profile][integration]")
 {
   auto folder = corpus() / "schema_variants" / "prepare-nullability";
@@ -199,17 +200,12 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   const sirius_schema nullable({{"id", SIRIUS_TYPE_INT64, true}});
   using sirius::c_api::verify_parquet_files;
   CHECK_NOTHROW(verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_AT_OPEN));
-  CHECK_NOTHROW(
-    verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_FIRST_FILE_AT_PREPARE));
-  CHECK_THROWS_WITH(
-    verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE),
-    Catch::Matchers::ContainsSubstring("footer does not mark it REQUIRED"));
-  CHECK_NOTHROW(
-    verify_parquet_files(files, nullable, manager, SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE));
-  std::swap(files[0], files[1]);
-  CHECK_THROWS_WITH(
-    verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_FIRST_FILE_AT_PREPARE),
-    Catch::Matchers::ContainsSubstring("footer does not mark it REQUIRED"));
+  // b.parquet marks id REQUIRED; a.parquet does not, so the check must reach the second file.
+  CHECK_NOTHROW(verify_parquet_files(
+    std::span(files).first(1), required, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
+  CHECK_THROWS_WITH(verify_parquet_files(files, required, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE),
+                    Catch::Matchers::ContainsSubstring("footer does not mark it REQUIRED"));
+  CHECK_NOTHROW(verify_parquet_files(files, nullable, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,

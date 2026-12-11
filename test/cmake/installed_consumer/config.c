@@ -32,10 +32,12 @@ int main(void)
   sirius_prepared_plan* prepared  = NULL;
   CHECK(sirius_bindings_local(&bindings, &error) == SIRIUS_SUCCESS);
   CHECK(bindings != NULL && error == NULL);
-  CHECK(sirius_prepare_options_create(99, &options, &error) == SIRIUS_INVALID_ARGUMENT);
+  options = (sirius_prepare_options*)&options; /* sentinel: the call must clear the slot */
+  CHECK(sirius_prepare_options_create(SIRIUS_SOURCE_CHECK_AT_PREPARE + 1, &options, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
   CHECK(options == NULL && error != NULL);
   sirius_error_destroy(error);
-  CHECK(sirius_prepare_options_create(SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE, &options, &error) ==
+  CHECK(sirius_prepare_options_create(SIRIUS_SOURCE_CHECK_AT_PREPARE, &options, &error) ==
         SIRIUS_SUCCESS);
   CHECK(options != NULL && error == NULL);
   CHECK(sirius_context_prepare(NULL, NULL, bindings, &prepared, &error) == SIRIUS_INVALID_ARGUMENT);

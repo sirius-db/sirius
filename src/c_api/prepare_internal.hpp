@@ -12,7 +12,7 @@ class sirius_scan_manager;
 
 namespace sirius::c_api {
 
-/// Verify the selected files from one scan's ordered list of bound files.
+/// Check every bound file of one scan against its schema, unless source_check is at open.
 void verify_parquet_files(std::span<const std::string> bound_files,
                           const sirius_schema& schema,
                           scan_manager::sirius_scan_manager& manager,

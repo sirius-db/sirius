@@ -14,12 +14,11 @@ typedef struct sirius_bindings sirius_bindings;
 typedef struct sirius_prepare_options sirius_prepare_options;
 typedef struct sirius_prepared_plan sirius_prepared_plan;
 
-/** When to verify a bound Parquet file against the declared schema. */
+/** When to check a bound Parquet file against the plan's schema. */
 typedef uint32_t sirius_source_check;
 enum {
-  SIRIUS_SOURCE_CHECK_AT_OPEN               = 0, /**< Defer file verification to execution. */
-  SIRIUS_SOURCE_CHECK_FIRST_FILE_AT_PREPARE = 1, /**< Check the first bound file of each scan. */
-  SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE  = 2  /**< Check all bound files of each scan. */
+  SIRIUS_SOURCE_CHECK_AT_OPEN    = 0, /**< Check each file only when execution opens it. */
+  SIRIUS_SOURCE_CHECK_AT_PREPARE = 1  /**< Also check every bound file during preparation. */
 };
 
 /** A logical worker hosted by this process. The index belongs to the named worker set. */

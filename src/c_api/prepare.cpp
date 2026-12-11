@@ -82,8 +82,7 @@ void verify_parquet_files(std::span<const std::string> files,
                           scan_manager::sirius_scan_manager& manager,
                           sirius_source_check source_check)
 {
-  if (source_check == SIRIUS_SOURCE_CHECK_AT_OPEN || files.empty()) return;
-  if (source_check == SIRIUS_SOURCE_CHECK_FIRST_FILE_AT_PREPARE) files = files.first(1);
+  if (source_check == SIRIUS_SOURCE_CHECK_AT_OPEN) return;
 
   std::vector<std::string> names;
   std::vector<duckdb::LogicalType> types;
@@ -178,7 +177,7 @@ sirius_status sirius_prepare_options_create(sirius_source_check source_check,
 {
   if (out) *out = nullptr;
   return sirius::c_api::invoke(error, [&] {
-    if (!out || source_check > SIRIUS_SOURCE_CHECK_ALL_FILES_AT_PREPARE) {
+    if (!out || source_check > SIRIUS_SOURCE_CHECK_AT_PREPARE) {
       return sirius::c_api::fail(
         SIRIUS_INVALID_ARGUMENT, "Invalid source check or NULL options output", error);
     }

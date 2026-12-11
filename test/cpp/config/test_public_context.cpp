@@ -198,6 +198,19 @@ TEST_CASE("public prepare retains and exposes an immutable filter plan",
   CHECK(sirius::Context::create(*config));
 }
 
+TEST_CASE("public prepare options reject unknown source checks", "[public_context][prepare]")
+{
+  for (sirius_source_check check : {sirius_source_check{SIRIUS_SOURCE_CHECK_AT_PREPARE + 1},
+                                    std::numeric_limits<sirius_source_check>::max()}) {
+    auto* options       = reinterpret_cast<sirius_prepare_options*>(&check);
+    sirius_error* error = nullptr;
+    CHECK(sirius_prepare_options_create(check, &options, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(options == nullptr);
+    CHECK(error != nullptr);
+    sirius_error_destroy(error);
+  }
+}
+
 TEST_CASE("public prepare optionally checks the Parquet footer",
           "[public_context][isolated_context][prepare]")
 {
@@ -227,17 +240,15 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
   auto missing    = make_plan("/missing/sirius-data.parquet", sirius::DataType::int64, true);
   auto remote     = make_plan("s3://example/private", sirius::DataType::int64, true);
 
-  for (auto check :
-       {sirius::SourceCheck::first_file_at_prepare, sirius::SourceCheck::all_files_at_prepare}) {
-    auto options  = sirius::PrepareOptions::defaults().with_source_check(check);
-    auto verified = (*context)->prepare_with(valid, local, options);
-    INFO((verified ? "" : verified.error().message));
-    REQUIRE(verified);
-    for (const auto* plan : {&required, &wrong_type, &missing}) {
-      auto failure = (*context)->prepare_with(*plan, local, options);
-      REQUIRE_FALSE(failure);
-      CHECK(failure.error().code == sirius::ErrorCode::source_mismatch);
-    }
+  auto options =
+    sirius::PrepareOptions::defaults().with_source_check(sirius::SourceCheck::at_prepare);
+  auto verified = (*context)->prepare_with(valid, local, options);
+  INFO((verified ? "" : verified.error().message));
+  REQUIRE(verified);
+  for (const auto* plan : {&required, &wrong_type, &missing}) {
+    auto failure = (*context)->prepare_with(*plan, local, options);
+    REQUIRE_FALSE(failure);
+    CHECK(failure.error().code == sirius::ErrorCode::source_mismatch);
   }
   auto unsupported = (*context)->prepare(remote, local);
   REQUIRE_FALSE(unsupported);
