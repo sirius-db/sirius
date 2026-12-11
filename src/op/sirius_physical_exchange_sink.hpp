@@ -18,6 +18,7 @@
 
 #include "exchange/fabric.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "op/sort_range_layout.hpp"
 
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace sirius::exchange {
@@ -38,9 +40,9 @@ namespace sirius::op {
 struct exchange_spec {
   enum class mode {
     hash,       ///< By a hash of key_columns.
-    range,      ///< By key_columns against range boundaries, set before the first batch. Each
-                ///< input batch must be sorted on key_columns, as ORDER_BY leaves it; each
-                ///< slice stays sorted.
+    range,      ///< By key_columns against the exchange boundaries of the sink's range layout,
+                ///< set before the first batch. Each input batch must be sorted on key_columns,
+                ///< as ORDER_BY leaves it; each slice stays sorted.
     broadcast,  ///< Every row to every worker.
     gather,     ///< Every row to worker `target`.
   };
@@ -103,12 +105,20 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   [[nodiscard]] exchange_spec const& spec() const noexcept { return _spec; }
 
-  /// range: the world size - 1 boundary rows, over key_columns only, ascending in the spec's
-  /// order; worker i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
-  /// @p equal_key_fractions, when given, holds for each boundary the fraction in [0, 1) of the
-  /// rows equal to it that go to the lower worker instead; the rest go to the higher one.
-  void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries,
-                            std::vector<double> equal_key_fractions = {});
+  /// range: the layout whose exchange boundaries route the rows: world size - 1 rows, over
+  /// key_columns only, ascending in the spec's order; worker i gets rows from boundary i - 1
+  /// (inclusive) to boundary i (exclusive). The layout's equal-key fractions, when it has them,
+  /// hold for each boundary the fraction in [0, 1) of the rows equal to it that go to the lower
+  /// worker instead; the rest go to the higher one. Set while planning. Both are read when a
+  /// batch with rows is routed.
+  void set_range_layout(std::shared_ptr<sort_range_layout const> layout)
+  {
+    _range_layout = std::move(layout);
+  }
+  [[nodiscard]] std::shared_ptr<sort_range_layout const> const& range_layout() const noexcept
+  {
+    return _range_layout;
+  }
 
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
@@ -144,10 +154,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   std::shared_ptr<exchange::exchange_service> _service;
   exchange::stream_id _stream;
   exchange_spec _spec;
-  std::mutex _boundaries_mutex;
-  std::shared_ptr<cudf::table const> _boundaries;
-  /// See set_range_boundaries(); empty when every row equal to a boundary goes to one worker.
-  std::vector<double> _boundary_fractions;
+  /// See set_range_layout().
+  std::shared_ptr<sort_range_layout const> _range_layout;
   mutable std::mutex _input_schema_mutex;
   /// Empty, with the columns of the first input batch.
   std::unique_ptr<cudf::table> _input_schema;

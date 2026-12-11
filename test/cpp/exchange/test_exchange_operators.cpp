@@ -211,7 +211,9 @@ std::vector<std::unique_ptr<sirius_physical_exchange_source>> exchange_all(
       std::vector<std::unique_ptr<cudf::column>> cols;
       cols.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64},
                                     std::vector<std::int64_t>{1'500'000, 2'000'100}));
-      sink.set_range_boundaries(std::make_shared<cudf::table>(std::move(cols)));
+      auto layout = std::make_shared<sirius::op::sort_range_layout>();
+      layout->set_exchange_boundaries(std::make_shared<cudf::table>(std::move(cols)));
+      sink.set_range_layout(std::move(layout));
     }
     for (int i = 0; i < batches; ++i) {
       sink_batch(sink, key_value_batch(r, i));
@@ -1364,7 +1366,6 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
                       .key_columns     = {0},
                       .column_order    = {cudf::order::ASCENDING},
                       .null_precedence = {cudf::null_order::BEFORE}};
-  sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[0].service, 12, range);
   auto const boundaries = [](std::vector<std::int64_t> keys, int columns) {
     std::vector<std::unique_ptr<cudf::column>> cols;
     for (int i = 0; i < columns; ++i) {
@@ -1372,23 +1373,35 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
     }
     return std::make_shared<cudf::table const>(std::move(cols));
   };
-  CHECK_THROWS_AS(sink.set_range_boundaries(nullptr), sirius::invalid_input_exception);
-  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1, 2}, 1)),
-                  sirius::invalid_input_exception);
-  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 2)), sirius::invalid_input_exception);
-  CHECK_NOTHROW(sink.set_range_boundaries(boundaries({1}, 1)));
+  // A range sink reads its layout's exchange boundaries when it routes a batch. Routes only:
+  // nothing is sent.
+  auto const route = [&](std::shared_ptr<sirius::op::sort_range_layout> layout) {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[0].service, 12, range);
+    sink.set_range_layout(std::move(layout));
+    pipelineable_operator_data data{
+      std::vector<std::shared_ptr<cucascade::data_batch>>{key_value_batch(0, 0)}};
+    static_cast<void>(sink.execute(data, utils::default_stream()));
+  };
+  auto const route_by = [&](std::shared_ptr<cudf::table const> rows,
+                            std::vector<double> fractions = {}) {
+    auto layout = std::make_shared<sirius::op::sort_range_layout>();
+    layout->set_exchange_boundaries(std::move(rows), std::move(fractions));
+    route(std::move(layout));
+  };
+  CHECK_THROWS_AS(route_by(boundaries({1, 2}, 1)), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(route_by(boundaries({1}, 2)), sirius::invalid_input_exception);
+  CHECK_NOTHROW(route_by(boundaries({1}, 1)));
   // Equal-key fractions: one for each boundary, in [0, 1).
-  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 1), {0.5, 0.5}),
-                  sirius::invalid_input_exception);
-  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 1), {1.0}),
-                  sirius::invalid_input_exception);
-  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 1), {-0.5}),
-                  sirius::invalid_input_exception);
-  CHECK_NOTHROW(sink.set_range_boundaries(boundaries({1}, 1), {0.5}));
+  CHECK_THROWS_AS(route_by(boundaries({1}, 1), {0.5, 0.5}), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(route_by(boundaries({1}, 1), {1.0}), sirius::invalid_input_exception);
+  CHECK_THROWS_AS(route_by(boundaries({1}, 1), {-0.5}), sirius::invalid_input_exception);
+  CHECK_NOTHROW(route_by(boundaries({1}, 1), {0.5}));
 
-  // Without its boundaries, a range sink would send every row to one worker.
-  sirius_physical_exchange_sink unbounded(key_value_types(), 0, c.all[0].service, 13, range);
-  CHECK_THROWS_WITH(sink_batch(unbounded, key_value_batch(0, 0)),
+  // Without its boundaries, a range sink would send every row to one worker: with no layout, and
+  // with a layout whose boundaries are not set.
+  CHECK_THROWS_WITH(route(nullptr),
+                    Catch::Matchers::ContainsSubstring("before its boundaries are set"));
+  CHECK_THROWS_WITH(route(std::make_shared<sirius::op::sort_range_layout>()),
                     Catch::Matchers::ContainsSubstring("before its boundaries are set"));
 }
 
@@ -1572,7 +1585,9 @@ TEST_CASE("range exchange cuts the rows equal to a boundary by its fraction",
     cols.push_back(
       numeric_column(cudf::data_type{cudf::type_id::INT64}, std::vector<std::int64_t>{boundary}));
     // A quarter of the rows equal to the boundary go to worker 0, the rest to worker 1.
-    sink.set_range_boundaries(std::make_shared<cudf::table>(std::move(cols)), {0.25});
+    auto layout = std::make_shared<sirius::op::sort_range_layout>();
+    layout->set_exchange_boundaries(std::make_shared<cudf::table>(std::move(cols)), {0.25});
+    sink.set_range_layout(std::move(layout));
     sink_batch(sink, batch_of(r));
     sink.finalize_operator();
   }
@@ -1632,7 +1647,9 @@ TEST_CASE("range exchange cuts the NULLs equal to a NULL boundary by its fractio
       numeric_column(cudf::data_type{cudf::type_id::INT64}, std::vector<std::int64_t>{0}));
     null_rows(*cols[0], [](cudf::size_type) { return true; });
     // A quarter of the NULLs go to worker 0, after every key, and the rest to worker 1.
-    sink.set_range_boundaries(std::make_shared<cudf::table>(std::move(cols)), {0.25});
+    auto layout = std::make_shared<sirius::op::sort_range_layout>();
+    layout->set_exchange_boundaries(std::make_shared<cudf::table>(std::move(cols)), {0.25});
+    sink.set_range_layout(std::move(layout));
     sink_batch(sink, batch_of(r));
     sink.finalize_operator();
   }

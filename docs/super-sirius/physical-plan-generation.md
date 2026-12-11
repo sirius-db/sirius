@@ -340,7 +340,7 @@ graph LR
 ```
 
 1. **Pipeline 1**: Current pipeline runs ORDER_BY (local sort per batch) and ends in SORT_KEY_SAMPLE, the sink, which keeps key rows of each sorted batch and passes the batch on
-2. **Pipeline 2**: SORT_SAMPLE and SORT_PARTITION run back-to-back in the same `gpu_pipeline_task`. `PIPELINE` barrier from Pipeline 1 — batches arrive as produced; SORT_SAMPLE overrides `get_next_task_hint()` to wait for all the input (or `sort_sample_bytes` of it) before computing boundaries from the key rows SORT_KEY_SAMPLE kept; SORT_PARTITION reads boundaries directly from SORT_SAMPLE via `_sample_op`
+2. **Pipeline 2**: SORT_SAMPLE and SORT_PARTITION run back-to-back in the same `gpu_pipeline_task`. `PIPELINE` barrier from Pipeline 1 — batches arrive as produced; SORT_SAMPLE overrides `get_next_task_hint()` to wait for all the input (or `sort_sample_bytes` of it) before computing boundaries from the key rows SORT_KEY_SAMPLE kept; SORT_PARTITION reads the boundaries from the range layout SORT_SAMPLE writes (`sort_range_layout`), which the planner hands to both
 3. **Pipeline 3**: MERGE_SORT. `FULL` barrier — must wait for all partitions. Downstream pipelines that previously used ORDER_BY as source are updated to use MERGE_SORT
 
 ### HASH_GROUP_BY

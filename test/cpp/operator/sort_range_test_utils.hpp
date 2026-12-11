@@ -190,7 +190,7 @@ inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> con
     types, op::copy_orders(orders), estimated_cardinality, sample.key_sample());
   op::sirius_physical_sort_partition partition(
     types, op::copy_orders(orders), {}, estimated_cardinality);
-  partition.set_sample_op(&sample);
+  partition.set_range_layout(sample.range_layout());
   op::sirius_physical_merge_sort merge(types, op::copy_orders(orders), {}, estimated_cardinality);
   cucascade::shared_data_repository input_repo;
   cucascade::data_repository output_repo;

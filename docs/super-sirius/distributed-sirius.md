@@ -328,7 +328,7 @@ It is used three ways:
   ranges, as a sort in one process cuts it across its ranges. Every boundary comes with the
   fraction of the rows equal to it that precede it in the global sample. The exchange sink sends
   that fraction of a batch's rows equal to an exchange boundary to the lower worker
-  (`set_range_boundaries()`), so each worker's range of the global sample is its equal share of
+  (`set_exchange_boundaries()`), so each worker's range of the global sample is its equal share of
   it, and may start or end inside the rows of one key, or inside one sample row. Every cut is
   placed by its rank in the sample, not at the sample row its boundary was picked from: an
   exchange boundary at i / workers of the sample, a worker's own boundaries evenly between the two
@@ -358,6 +358,9 @@ It is used three ways:
   `distribute_plan()` sets a `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE`
   (`set_cross_worker_boundaries()`), which the operator asks instead of cutting its own sample:
   `share()` in task 1, `ready()` when the task creator asks for a task, `make()` in task 2.
+  The range exchange's boundaries and their fractions go into the sample's range layout
+  (`set_exchange_boundaries()`), which `distribute_plan()` hands to the range `EXCHANGE_SINK`
+  (`set_range_layout()`) to route by.
   `share()` synchronizes its CUDA stream before it returns, since task 2 reads the worker's own
   summary on another stream. It cannot be set again once the first task is claimed. A query that
   fails on any worker fails the gather on every worker. So does the time limit: each worker has
