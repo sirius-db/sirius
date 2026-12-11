@@ -2037,16 +2037,16 @@ static std::unique_ptr<operator_data> resolve_mark_join_result(
       stream,
       cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
                              left_batch.get_memory_space()->get_default_allocator()});
-    null_mask          = std::move(*mask);
-    null_count         = count;
+    null_mask  = std::move(*mask);
+    null_count = count;
   } else {
     auto [mask, count] = cudf::bitmask_and(
       probe_keys,
       stream,
       cudf::memory_resources{left_batch.get_memory_space()->get_default_allocator(),
                              left_batch.get_memory_space()->get_default_allocator()});
-    null_mask          = std::move(mask);
-    null_count         = count;
+    null_mask  = std::move(mask);
+    null_count = count;
   }
   if (null_count > 0) { mark_column->set_null_mask(std::move(null_mask), null_count); }
 
@@ -2144,8 +2144,8 @@ static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
   ::cuda::stream_ref stream,
   const telemetry::batch_telemetry_info& telemetry_info = {})
 {
-  auto const num_rows       = left_full.num_rows();
-  auto mark_column          = make_mark_column(
+  auto const num_rows = left_full.num_rows();
+  auto mark_column    = make_mark_column(
     match_indices, num_rows, stream, left_batch.get_memory_space()->get_default_allocator());
   bool const probe_has_null = probe_in_key.null_count() > 0;
 
@@ -3017,8 +3017,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         stream,
         cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
                                input_batches[0].get_memory_space()->get_default_allocator()});
-      left_indices     = std::move(join_result.first);
-      right_indices    = std::move(join_result.second);
+      left_indices  = std::move(join_result.first);
+      right_indices = std::move(join_result.second);
     } else if (is_left_like(join_type)) {
       auto join_result = cudf::left_join(
         left_keys,
@@ -3027,8 +3027,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         stream,
         cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
                                input_batches[0].get_memory_space()->get_default_allocator()});
-      left_indices     = std::move(join_result.first);
-      right_indices    = std::move(join_result.second);
+      left_indices  = std::move(join_result.first);
+      right_indices = std::move(join_result.second);
     } else if (join_type == duckdb::JoinType::RIGHT) {
       auto join_result = cudf::left_join(
         right_keys,
@@ -3037,8 +3037,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         stream,
         cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
                                input_batches[0].get_memory_space()->get_default_allocator()});
-      right_indices    = std::move(join_result.first);
-      left_indices     = std::move(join_result.second);
+      right_indices = std::move(join_result.first);
+      left_indices  = std::move(join_result.second);
     } else if (join_type == duckdb::JoinType::SEMI) {
       auto filtered_join_object =
         make_right_filtered_join(right_keys,
@@ -3159,8 +3159,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         stream,
         cudf::memory_resources{input_batches[0].get_memory_space()->get_default_allocator(),
                                input_batches[0].get_memory_space()->get_default_allocator()});
-      left_indices     = std::move(join_result.first);
-      right_indices    = std::move(join_result.second);
+      left_indices  = std::move(join_result.first);
+      right_indices = std::move(join_result.second);
     } else {
       throw std::runtime_error("Unsupported join type: " + duckdb::JoinTypeToString(join_type));
     }

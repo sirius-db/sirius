@@ -93,7 +93,7 @@ void publish_top_n_boundary(cudf::table_view sorted,
   auto index  = order.expression->Cast<duckdb::BoundReferenceExpression>().Index();
   auto scalar = cudf::get_element(
     sorted.column(index), limit + offset - 1, stream, cudf::memory_resources{mr, mr});
-  auto value  = top_n_boundary(*scalar, stream);
+  auto value = top_n_boundary(*scalar, stream);
   if (value.IsNull() || value.type() != order.expression->GetReturnType()) return;
   bool ascending = order.type == duckdb::OrderType::ASCENDING;
   duckdb::annotated_lock_guard<duckdb::annotated_shared_mutex> guard(filter->lock);

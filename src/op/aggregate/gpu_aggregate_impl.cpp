@@ -506,7 +506,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
                                    stream,
                                    cudf::memory_resources{memory_space.get_default_allocator(),
                                                           memory_space.get_default_allocator()});
-      request.values = narrow_col->view();
+      request.values  = narrow_col->view();
       temp_struct_cols.push_back(std::move(narrow_col));
     } else if (aggregate_col_id >= widened_sum_key_offset) {
       auto const& col = input_table.column(aggregate_col_id - widened_sum_key_offset);
@@ -522,7 +522,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
                                       stream,
                                       cudf::memory_resources{memory_space.get_default_allocator(),
                                                              memory_space.get_default_allocator()});
-        request.values = widened_col->view();
+        request.values   = widened_col->view();
         temp_struct_cols.push_back(std::move(widened_col));
       }
     } else {

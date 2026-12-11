@@ -207,7 +207,7 @@ std::unique_ptr<cudf::column> copy_column_view_impl(cudf::column_view const& vie
                                cudf::out_of_bounds_policy::DONT_CHECK,
                                stream,
                                cudf::memory_resources{mr, mr});
-  auto cols = gathered->release();
+  auto cols     = gathered->release();
   return std::move(cols[0]);
 }
 

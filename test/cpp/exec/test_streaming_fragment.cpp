@@ -1208,7 +1208,7 @@ TEST_CASE_METHOD(fragment_fixture,
                                cudf::data_type{cudf::type_id::INT64},
                                cudf::get_default_stream(),
                                source.get_memory_space()->get_default_allocator());
-        auto host = sirius::test::operator_utils::copy_column_to_host<std::int64_t>(*wide);
+        auto host   = sirius::test::operator_utils::copy_column_to_host<std::int64_t>(*wide);
         values.insert(values.end(), host.begin(), host.end());
       }
       std::sort(values.begin(), values.end());

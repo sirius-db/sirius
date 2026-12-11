@@ -352,7 +352,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
       pieces[r],
       stream,
       cudf::memory_resources{space->get_default_allocator(), space->get_default_allocator()});
-    slices[r]  = make_data_batch(std::move(owned), *space, stream, batch_telemetry());
+    slices[r] = make_data_batch(std::move(owned), *space, stream, batch_telemetry());
   }
   return slices;
 }

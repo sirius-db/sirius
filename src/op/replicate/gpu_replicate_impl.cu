@@ -230,7 +230,7 @@ plan plan_slices(cudf::table_view const& data,
     caps.max_bytes != 1 && caps.max_bytes != std::numeric_limits<std::size_t>::max();
   auto const bit_counts =
     limit_bytes ? cudf::row_bit_count(data, stream, cudf::memory_resources{mr, mr}) : nullptr;
-  auto const* bits      = bit_counts ? bit_counts->view().data<std::int32_t>() : nullptr;
+  auto const* bits = bit_counts ? bit_counts->view().data<std::int32_t>() : nullptr;
   rmm::device_uvector<std::int64_t> byte_prefix(limit_bytes ? rows : 0, stream, mr);
   if (limit_bytes) {
     auto const copies_bytes_it = thrust::make_transform_iterator(

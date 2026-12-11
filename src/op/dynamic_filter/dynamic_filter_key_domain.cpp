@@ -264,7 +264,7 @@ membership_build_keys prepare_membership_build(std::string_view filter_name,
   if (keys.null_count() > 0) {
     build.compacted =
       cudf::drop_nulls(cudf::table_view{{keys}}, {0}, stream, cudf::memory_resources{mr, mr});
-    build.keys      = build.compacted->view().column(0);
+    build.keys = build.compacted->view().column(0);
   }
   if (cudaGetDevice(&build.source_device) != cudaSuccess) {
     throw std::runtime_error(prefix + " failed to identify source device.");

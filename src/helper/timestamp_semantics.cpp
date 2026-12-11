@@ -72,7 +72,7 @@ std::unique_ptr<cudf::column> finite_mask(cudf::column_view const& input,
     days ? std::numeric_limits<int32_t>::max() : std::numeric_limits<int64_t>::max();
   cudf::numeric_scalar<int64_t> lower(-limit, true, stream, cudf::memory_resources{mr, mr});
   cudf::numeric_scalar<int64_t> upper(limit, true, stream, cudf::memory_resources{mr, mr});
-  auto const bool_type = cudf::data_type{cudf::type_id::BOOL8};
+  auto const bool_type       = cudf::data_type{cudf::type_id::BOOL8};
   auto not_negative_infinity = cudf::binary_operation(ticks,
                                                       lower,
                                                       cudf::binary_operator::NOT_EQUAL,

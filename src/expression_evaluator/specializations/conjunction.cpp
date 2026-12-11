@@ -138,7 +138,7 @@ evaluate_result expression_evaluator::evaluate_filter_set(sirius::ast::conjuncti
                                                           _stream,
                                                           cudf::memory_resources{_mr, _mr})
                           : nullptr;
-      value = evaluate_result(operand_poison.true_where_poisoned(
+      value           = evaluate_result(operand_poison.true_where_poisoned(
         rows ? rows->view() : value.get_column_view(), _stream, _mr));
       poison.merge(std::move(operand_poison), _stream, _mr);
     }

@@ -138,12 +138,12 @@ std::unique_ptr<cudf::column> wide_integer_sum(cudf::column_view const& input,
                                          stream,
                                          cudf::memory_resources{mr, mr});
   }
-  auto result       = cudf::make_fixed_point_column(wide_integer_sum_type(),
+  auto result = cudf::make_fixed_point_column(wide_integer_sum_type(),
                                               1,
                                               cudf::mask_state::UNALLOCATED,
                                               stream,
                                               cudf::memory_resources{mr, mr});
-  auto* sum         = result->mutable_view().data<__int128_t>();
+  auto* sum   = result->mutable_view().data<__int128_t>();
   auto const device =
     cudf::column_device_view::create(input, stream, cudf::memory_resources{mr, mr});
   if (type_id == cudf::type_id::INT32) {

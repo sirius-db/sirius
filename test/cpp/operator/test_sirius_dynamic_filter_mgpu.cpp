@@ -350,7 +350,7 @@ TEST_CASE("Bloom replica built on GPU 0 has no false negatives on GPU 1",
       cudf::numeric_scalar<std::int64_t>(1, true, stream, build_space.get_default_allocator()),
       stream,
       build_space.get_default_allocator());
-    filter                  = std::make_unique<sirius::op::sirius_dynamic_bloom_filter>(
+    filter = std::make_unique<sirius::op::sirius_dynamic_bloom_filter>(
       keys->view(), stream, build_space.get_default_allocator());
     stream.sync();
     keys.reset();  // replication must use filter-owned source material

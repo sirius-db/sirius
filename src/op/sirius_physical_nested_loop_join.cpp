@@ -888,7 +888,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
                                                              std::nullopt,
                                                              stream,
                                                              cudf::memory_resources{mr, mr});
-        auto left_map = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
+        auto left_map     = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
         auto gathered     = cudf::gather(select_left_output(left),
                                      left_map,
                                      cudf::out_of_bounds_policy::NULLIFY,
@@ -906,7 +906,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
                                                              std::nullopt,
                                                              stream,
                                                              cudf::memory_resources{mr, mr});
-        auto left_map = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
+        auto left_map     = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
         auto gathered     = cudf::gather(select_left_output(left),
                                      left_map,
                                      cudf::out_of_bounds_policy::NULLIFY,

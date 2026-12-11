@@ -2477,7 +2477,7 @@ std::unique_ptr<cudf::table> synthesize_metadata_rows(scan_plan const& plan,
       }
     } else {
       if (!repetitions) { repetitions = metadata_column(counts, cudf::type_id::INT32, stream, mr); }
-      auto dictionary = source_dictionary(sources, column.kind, stream, mr);
+      auto dictionary       = source_dictionary(sources, column.kind, stream, mr);
       auto repeated         = cudf::repeat(cudf::table_view{{dictionary->view()}},
                                    repetitions->view(),
                                    stream,
@@ -2539,7 +2539,7 @@ std::unique_ptr<cudf::column> row_lineage_column(
   } else {
     auto dictionary = metadata_column(values, cudf::type_id::INT64, stream, mr);
     if (std::find(known.begin(), known.end(), 0) != known.end()) {
-      auto valid         = metadata_column(known, cudf::type_id::BOOL8, stream, mr);
+      auto valid = metadata_column(known, cudf::type_id::BOOL8, stream, mr);
       auto [mask, nulls] =
         cudf::bools_to_mask(valid->view(), stream, cudf::memory_resources{mr, mr});
       dictionary->set_null_mask(std::move(*mask), nulls);
@@ -3056,7 +3056,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
                                          opts,
                                          stream,
                                          cudf::memory_resources{mr_ref, mr_ref});
-    table = normalize_provenance(std::move(result.tbl),
+    table       = normalize_provenance(std::move(result.tbl),
                                  *_plan,
                                  bindings,
                                  flags,

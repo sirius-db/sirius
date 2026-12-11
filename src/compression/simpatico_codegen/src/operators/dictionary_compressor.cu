@@ -610,7 +610,7 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
                                                cudf::mask_state::UNALLOCATED,
                                                stream,
                                                cudf::memory_resources{mr, mr});
-  auto chars = make_column_data_buffer(static_cast<std::size_t>(total_bytes), stream, mr);
+  auto chars   = make_column_data_buffer(static_cast<std::size_t>(total_bytes), stream, mr);
   {
     auto const kernel = vec ? small_dict_gather<true> : small_dict_gather<false>;
     auto const smem   = static_cast<std::size_t>(small_dict_stage_bytes(max_len)) + table_bytes;

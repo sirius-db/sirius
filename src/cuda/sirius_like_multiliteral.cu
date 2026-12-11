@@ -357,7 +357,7 @@ std::unique_ptr<cudf::column> like_multiliteral(cudf::strings_column_view const&
     input.null_count(),
     stream,
     cudf::memory_resources{mr, mr});
-  auto* out   = result->mutable_view().data<bool>();
+  auto* out = result->mutable_view().data<bool>();
 
   auto const* null_mask = input.null_count() > 0 ? input.null_mask() : nullptr;
   auto const* words     = reinterpret_cast<uint64_t const*>(chars_base);

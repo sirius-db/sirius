@@ -1322,7 +1322,7 @@ TEST_CASE("a NULL in any of several keys sends the row to every worker", "[excha
       }
       for (auto const& batch :
            dynamic_cast<pipelineable_operator_data&>(*data).get_data_batches()) {
-        auto const view  = sirius::get_cudf_table_view(batch->to_read_only());
+        auto const view = sirius::get_cudf_table_view(batch->to_read_only());
         auto const keyed =
           cudf::drop_nulls(
             view, {0, 1}, utils::default_stream(), utils::get_resource_ref(*env().gpu))

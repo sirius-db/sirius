@@ -253,7 +253,7 @@ std::optional<project_sink_result> evaluate_project_sink(
     if (!reg.is_statically_non_null) {
       stg.null_mask = cudf::create_null_mask(
         num_rows, cudf::mask_state::UNINITIALIZED, stream, cudf::memory_resources{mr, mr});
-      stg.mask_ptr  = static_cast<std::uint32_t*>(stg.null_mask.data());
+      stg.mask_ptr = static_cast<std::uint32_t*>(stg.null_mask.data());
     }
     stg.col      = cudf::make_fixed_width_column(reg.device_type,
                                             num_rows,

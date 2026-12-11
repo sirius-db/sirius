@@ -274,7 +274,7 @@ row_lineage row_lineage::validated_copy(int64_t rows,
     if (per_row()) {
       state->copied_column =
         std::make_unique<cudf::column>(per_row()->view(), stream, cudf::memory_resources{mr, mr});
-      state->column        = std::move(state->copied_column);
+      state->column = std::move(state->copied_column);
     }
     state->output = {this->state(), std::move(frozen_domain), runs(), state->column};
     state->output.validate_on(rows, stream, mr);

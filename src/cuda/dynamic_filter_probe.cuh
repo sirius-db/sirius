@@ -335,26 +335,26 @@ template <class KeyT, class Lookup>
   bool preserve_nulls    = false)
 {
   std::unique_ptr<cudf::column> out;
-  auto const n          = probe.size();
-  bool const dispatched = dispatch_probe_adapter<
-    KeyT>(domain, probe, stream, mr, [&](auto adapter) {
-    out              = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
-                                    n,
-                                    cudf::mask_state::UNALLOCATED,
-                                    stream,
-                                    cudf::memory_resources{mr, mr});
-    auto* const outp = out->mutable_view().data<bool>();
-    CUCASCADE_CUDA_TRY(cub::DeviceFor::Bulk(
-      n,
-      membership_probe_functor<decltype(adapter), Lookup>{adapter,
-                                                          lookup,
-                                                          outp,
-                                                          prior_mask_words,
-                                                          prior_keep,
-                                                          probe_validity_of(probe),
-                                                          preserve_nulls},
-      stream.get()));
-  });
+  auto const n = probe.size();
+  bool const dispatched =
+    dispatch_probe_adapter<KeyT>(domain, probe, stream, mr, [&](auto adapter) {
+      out              = cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
+                                      n,
+                                      cudf::mask_state::UNALLOCATED,
+                                      stream,
+                                      cudf::memory_resources{mr, mr});
+      auto* const outp = out->mutable_view().data<bool>();
+      CUCASCADE_CUDA_TRY(cub::DeviceFor::Bulk(
+        n,
+        membership_probe_functor<decltype(adapter), Lookup>{adapter,
+                                                            lookup,
+                                                            outp,
+                                                            prior_mask_words,
+                                                            prior_keep,
+                                                            probe_validity_of(probe),
+                                                            preserve_nulls},
+        stream.get()));
+    });
   if (!dispatched) { return nullptr; }
   return out;
 }

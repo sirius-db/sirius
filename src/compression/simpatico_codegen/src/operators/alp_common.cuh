@@ -54,7 +54,7 @@ alp_exception_columns compact_exceptions(const uint8_t* d_flags,
                                      cuda::std::plus<int64_t>{});
 
   alp_exception_columns out;
-  out.count  = static_cast<cudf::size_type>(exc_count);
+  out.count     = static_cast<cudf::size_type>(exc_count);
   out.values    = cudf::make_fixed_width_column(cudf::data_type(value_type_id),
                                              out.count,
                                              cudf::mask_state::UNALLOCATED,

@@ -378,7 +378,7 @@ class frame_runner {
     if (range.clamp_reversed) {
       // Move the end of a window that ends before it starts up to its start. A window covers
       // rows [i - preceding + 1, i + following], so it is empty when following = -preceding.
-      auto const i32  = cudf::data_type{cudf::type_id::INT32};
+      auto const i32 = cudf::data_type{cudf::type_id::INT32};
       auto const zero =
         cudf::numeric_scalar<cudf::size_type>(0, true, _stream, cudf::memory_resources{_mr, _mr});
       auto negated = cudf::binary_operation(zero,

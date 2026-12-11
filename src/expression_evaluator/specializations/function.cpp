@@ -579,7 +579,7 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
          cudf::lists_column_view{list_view}.offsets().size() - 1 != list_view.size())) {
       normalized =
         std::make_unique<cudf::column>(list_view, _stream, cudf::memory_resources{_mr, _mr});
-      list_view  = normalized->view();
+      list_view = normalized->view();
     }
     auto const lists       = cudf::lists_column_view{list_view};
     auto const empty_child = list_view.is_empty() ? cudf::empty_like(list_view.child(1)) : nullptr;
@@ -926,7 +926,7 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
   auto execute_datetime_extract_func =
     [&](cudf::datetime::datetime_component component) -> evaluate_result {
     D_ASSERT(args.size() == 1);
-    auto input = evaluate_as_column(*args[0]);
+    auto input         = evaluate_as_column(*args[0]);
     auto result_column = cudf::datetime::extract_datetime_component(
       input.get_column_view(), component, _stream, cudf::memory_resources{_mr, _mr});
     // cuDF returns INT16, while SQL extraction returns BIGINT. Restore the declared type before

@@ -391,9 +391,9 @@ TEST_CASE("a batch no tier could ever hold fails at once, naming its size", "[ex
 
 TEST_CASE("a sliced batch is sent as its rows only", "[exchange][batch_io]")
 {
-  auto table          = sample_table(1000);
-  auto slices         = cudf::slice(table->view(), {100, 350});
-  auto sliced         = std::make_unique<cudf::table>(
+  auto table  = sample_table(1000);
+  auto slices = cudf::slice(table->view(), {100, 350});
+  auto sliced = std::make_unique<cudf::table>(
     slices.front(), cudf::get_default_stream(), utils::get_resource_ref(*env().gpu));
   auto const expected = digest(sliced->view());
   // A view batch over the parent's memory keeps its offsets.

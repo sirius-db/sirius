@@ -203,7 +203,7 @@ void substitute_deferred_columns(scan_assembly_state& state,
                                               true,
                                               stream,
                                               cudf::memory_resources{mr, mr});
-        auto const type = cudf::data_type{deferred.rowid_type};
+        auto const type   = cudf::data_type{deferred.rowid_type};
         columns[position] = cudf::binary_operation(base,
                                                    *survivors,
                                                    cudf::binary_operator::ADD,

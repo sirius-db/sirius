@@ -117,23 +117,22 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
           runtime->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
         if (gpu_spaces.empty()) throw internal_exception("Parquet export has no configured GPU");
         duckdb::unique_ptr<duckdb::QueryResult> completion;
-        sink->finish(
-          *gpu_spaces.front(), [&](output::parquet_export_result const& result) {
-            auto collection =
-              duckdb::make_uniq<duckdb::ColumnDataCollection>(context, prepared.prepared->types);
-            duckdb::ColumnDataAppendState append;
-            collection->InitializeAppend(append);
-            duckdb::DataChunk chunk;
-            chunk.Initialize(duckdb::Allocator::Get(context), prepared.prepared->types);
-            chunk.data[0].Append(duckdb::Value::BIGINT(static_cast<int64_t>(result.rows)));
-            chunk.CheckCardinality(1);
-            collection->Append(append, chunk);
-            completion = duckdb::make_uniq<duckdb::QueryResult>(prepared.prepared->statement_type,
-                                                                prepared.prepared->properties,
-                                                                prepared.prepared->names,
-                                                                std::move(collection),
-                                                                context.GetClientProperties());
-          });
+        sink->finish(*gpu_spaces.front(), [&](output::parquet_export_result const& result) {
+          auto collection =
+            duckdb::make_uniq<duckdb::ColumnDataCollection>(context, prepared.prepared->types);
+          duckdb::ColumnDataAppendState append;
+          collection->InitializeAppend(append);
+          duckdb::DataChunk chunk;
+          chunk.Initialize(duckdb::Allocator::Get(context), prepared.prepared->types);
+          chunk.data[0].Append(duckdb::Value::BIGINT(static_cast<int64_t>(result.rows)));
+          chunk.CheckCardinality(1);
+          collection->Append(append, chunk);
+          completion = duckdb::make_uniq<duckdb::QueryResult>(prepared.prepared->statement_type,
+                                                              prepared.prepared->properties,
+                                                              prepared.prepared->names,
+                                                              std::move(collection),
+                                                              context.GetClientProperties());
+        });
         return completion;
       } catch (...) {
         // A failed retirement retains the plan in the lifecycle registry. Leave
