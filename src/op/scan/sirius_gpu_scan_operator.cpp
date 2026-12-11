@@ -19,6 +19,7 @@
 #include "sirius_config.hpp"
 
 #include <cucascade/io/cache/types.hpp>
+#include <data/batch_properties.hpp>
 #include <data/data_batch_utils.hpp>
 #include <helper/numeric_narrowing.hpp>
 #include <log/logging.hpp>
@@ -31,6 +32,7 @@
 #include <op/scan/sirius_gpu_scan_operator_data.hpp>
 #include <op/sirius_physical_operator.hpp>
 #include <pipeline/data_size_estimator.hpp>
+#include <planner/parquet_scan_stats.hpp>
 #include <scan_manager/split_connector.hpp>
 #include <sirius/exception.hpp>
 #include <sirius_context.hpp>
@@ -47,6 +49,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/traits.hpp>
 
 // cucascade
 #include <cucascade/data/data_batch.hpp>
@@ -58,6 +61,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -893,6 +897,76 @@ scan_manager::split_connector& sirius_gpu_scan_operator::get_split_connector()
   return *_split_connector;
 }
 
+data::batch_properties_ptr sirius_gpu_scan_operator::output_ordering(
+  scan_operator_input const& input) const
+{
+  // Filters, decode compaction and keep-masks drop rows without moving them, and carrier casts
+  // keep values, so the pin-time order holds for the output when served slot i is output i.
+  if (!input.ordering || !operator_options().enable_batch_properties ||
+      !_ingestible->output_assembly_is_leading_identity()) {
+    return nullptr;
+  }
+  std::vector<cudf::size_type> source(types.size());
+  std::iota(source.begin(), source.end(), 0);
+  for (auto const pos : deferred_output().output_positions) {
+    if (pos < source.size()) { source[pos] = -1; }
+  }
+  return data::remap_properties(*input.ordering, source);
+}
+
+data::batch_properties_ptr sirius_gpu_scan_operator::checked_key_ordering(
+  cudf::table_view const& output, ::cuda::stream_ref stream) const
+{
+  if (!key_order || !operator_options().enable_batch_properties) { return nullptr; }
+  auto const column = static_cast<cudf::size_type>(key_order->output_column);
+  if (column >= output.num_columns() ||
+      std::ranges::find(deferred_output().output_positions, key_order->output_column) !=
+        deferred_output().output_positions.end()) {
+    return nullptr;
+  }
+  auto const bounds = data::ascending_bounds(output.column(column), stream);
+  if (!bounds) { return nullptr; }
+  auto ordering  = std::make_shared<data::batch_properties>();
+  ordering->keys = {column};
+  ordering->set_bounds(column, *bounds);
+  // The footers bound the key over every row group the scan reads.
+  auto const stream_bounds =
+    column_bounds && key_order->output_column < column_bounds->columns.size()
+      ? column_bounds->columns[key_order->output_column]
+      : std::nullopt;
+  if (stream_bounds && stream_bounds->min <= bounds->min && bounds->max <= stream_bounds->max) {
+    ordering->stream_bounds = stream_bounds;
+  }
+  return ordering;
+}
+
+data::batch_properties_ptr sirius_gpu_scan_operator::with_file_bounds(
+  data::batch_properties_ptr properties, cudf::table_view const& output) const
+{
+  if (!column_bounds || !operator_options().enable_batch_properties) { return properties; }
+  auto out             = properties ? std::make_shared<data::batch_properties>(*properties)
+                                    : std::make_shared<data::batch_properties>();
+  auto const& deferred = deferred_output().output_positions;
+  for (std::size_t c = 0; c < column_bounds->columns.size(); ++c) {
+    auto const& b = column_bounds->columns[c];
+    if (!b || c >= static_cast<std::size_t>(output.num_columns()) ||
+        std::ranges::find(deferred, c) != deferred.end() ||
+        out->bounds_of(static_cast<cudf::size_type>(c))) {
+      continue;
+    }
+    auto const type  = output.column(static_cast<cudf::size_type>(c)).type();
+    auto const scale = column_bounds->scales[c];
+    if (!data::bounds_apply(type) || cudf::is_fixed_point(type) != scale.has_value() ||
+        (scale && type.scale() != *scale)) {
+      continue;
+    }
+    if (out->column_bounds.size() <= c) { out->column_bounds.resize(c + 1); }
+    out->column_bounds[c] = b;
+  }
+  if (out->empty()) { return nullptr; }
+  return out;
+}
+
 //===----------------------------------------------------------------------===//
 // execute()
 //===----------------------------------------------------------------------===//
@@ -947,8 +1021,14 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
   auto const emitted_rows  = static_cast<std::size_t>(output_table->num_rows());
   auto const emitted_bytes = output_table->alloc_size();
   auto* const mem_space    = scan_input->gpu_memory_space;
-  auto batch =
-    sirius::make_data_batch(std::move(output_table), *mem_space, stream, batch_telemetry());
+  auto ordering            = output_ordering(*scan_input);
+  if (!ordering) { ordering = checked_key_ordering(output_table->view(), stream); }
+  ordering = with_file_bounds(std::move(ordering), output_table->view());
+  if (ordering && operator_options().batch_properties_verify) {
+    data::verify_properties(output_table->view(), *ordering, "scan output", stream);
+  }
+  auto batch = sirius::make_data_batch(
+    std::move(output_table), *mem_space, stream, batch_telemetry(), std::move(ordering));
   detail::check_read_checkpoint(detail::read_checkpoint::BATCH);
   auto const batch_id = batch->get_batch_id();
   std::unique_ptr<operator_data> output;

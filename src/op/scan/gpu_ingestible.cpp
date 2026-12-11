@@ -77,6 +77,7 @@ gpu_ingestible::preparation_source gpu_ingestible::make_preparation_source(
   source.bind_wakeup = [this](scan_manager::preparation_wakeup wake) {
     bind_preparation_wakeup(std::move(wake));
   };
+  source.in_claim_order = coalesces_in_claim_order();
   return source;
 }
 

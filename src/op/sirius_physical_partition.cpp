@@ -17,6 +17,7 @@
 #include "op/sirius_physical_partition.hpp"
 
 #include "cudf/cudf_utils.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
@@ -221,15 +222,29 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   if (_input_observer) {
     publication_id = _input_observer->before_transform(input, input_batch_ro, stream);
   }
-  partitioned_results = gpu_partition_impl::hash_partition(input_batch_ro,
-                                                           _spec.key_columns,
-                                                           _spec.key_cast_types,
-                                                           count,
-                                                           stream,
-                                                           *space,
-                                                           batch_telemetry(),
-                                                           cudf::DEFAULT_HASH_SEED,
-                                                           _spec.preserve_input_order);
+  data::batch_properties_policy const ordering_policy{
+    .enabled = operator_options().enable_batch_properties,
+    .verify  = operator_options().batch_properties_verify};
+  if (auto const& boundaries = range_routing(input_batch_ro, count); boundaries) {
+    partitioned_results = gpu_partition_impl::range_partition(input_batch_ro,
+                                                              _spec.key_columns.front(),
+                                                              *boundaries,
+                                                              stream,
+                                                              *space,
+                                                              batch_telemetry(),
+                                                              ordering_policy);
+  } else {
+    partitioned_results = gpu_partition_impl::hash_partition(input_batch_ro,
+                                                             _spec.key_columns,
+                                                             _spec.key_cast_types,
+                                                             count,
+                                                             stream,
+                                                             *space,
+                                                             batch_telemetry(),
+                                                             cudf::DEFAULT_HASH_SEED,
+                                                             _spec.preserve_input_order,
+                                                             ordering_policy);
+  }
   std::vector<std::size_t> destinations(partitioned_results.size());
   std::iota(destinations.begin(), destinations.end(), std::size_t{0});
   auto result =
@@ -237,6 +252,33 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   if (publication_id) { _input_observer->after_transform(*publication_id, *space, stream); }
   record_actual_bytes();
   return result;
+}
+
+std::optional<std::vector<__int128_t>> const& sirius_physical_partition::range_routing(
+  cucascade::read_only_data_batch const& first, int count)
+{
+  std::lock_guard guard(_range_mutex);
+  if (_range_decided) { return _range_boundaries; }
+  _range_decided = true;
+  // Only a partition feeding a merge of partials (preserve_input_order) may route by range: a
+  // join's two sides must hash alike. The first batch's stream bounds cover every batch.
+  if (!operator_options().enable_batch_properties || !_spec.preserve_input_order ||
+      _spec.mode != partition_mode::hash || _spec.key_columns.size() != 1 ||
+      std::ranges::any_of(_spec.key_cast_types,
+                          [](cudf::data_type t) { return t.id() != cudf::type_id::EMPTY; })) {
+    return _range_boundaries;
+  }
+  auto const ordering = data::ordering_of(first);
+  if (!ordering || ordering->keys.front() != _spec.key_columns.front() ||
+      !ordering->stream_bounds) {
+    return _range_boundaries;
+  }
+  _range_boundaries = gpu_partition_impl::range_boundaries(*ordering->stream_bounds, count);
+  SIRIUS_LOG_DEBUG("sirius_physical_partition id {}: range routing over {} on {} partitions",
+                   this->get_operator_id(),
+                   ordering->to_string(),
+                   count);
+  return _range_boundaries;
 }
 
 void sirius_physical_partition::sink(operator_data const& input_data, ::cuda::stream_ref)

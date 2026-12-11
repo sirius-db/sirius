@@ -4563,3 +4563,41 @@ TEST_CASE("cached worker wrapping cannot publish success before startup reports 
     CHECK_FALSE(f.completion.has_error());
   }
 }
+
+TEST_CASE("A source coalescing in claim order hands its inputs over in claim order",
+          "[scan_preparation][coordinator][batch_properties]")
+{
+  bool const in_claim_order = GENERATE(false, true);
+  fixture f(3, 4);
+  auto first            = f.make_hold();
+  auto out              = std::make_shared<sink>();
+  auto source           = make_source(preparation_coordinator::execution_domain::metadata_worker);
+  source.try_claim      = finite_jobs(3, [=](int id) {
+    if (id == 0) first->wait();
+    return std::make_unique<tagged>(id);
+  });
+  source.close          = [out] { out->close(); };
+  source.in_claim_order = in_claim_order;
+  f.register_source(std::move(source), out);
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(first->await());
+  if (in_claim_order) {
+    CHECK_FALSE(out->await(1));
+  } else {
+    REQUIRE(out->await(2));
+  }
+  first->release();
+  REQUIRE(out->await(3));
+  for (int i = 0; i < 3; ++i) {
+    out->consume();
+  }
+  REQUIRE(out->await_closed());
+  f.finish();
+  std::lock_guard lock(out->mutex);
+  if (in_claim_order) {
+    CHECK(out->published == std::vector<int>{0, 1, 2});
+  } else {
+    CHECK(out->published.back() == 0);
+  }
+}

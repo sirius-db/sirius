@@ -19,6 +19,7 @@
 #include "cudf/cudf_utils.hpp"
 #include "cudf/join/distinct_hash_join.hpp"
 #include "cudf/join/filtered_join.hpp"
+#include "data/batch_properties.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/execution/join_hashtable.hpp"
 #include "duckdb/execution/operator/join/perfect_hash_join_executor.hpp"
@@ -580,6 +581,17 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   std::size_t num_equality_conditions = 0;
   std::vector<cudf::size_type> left_key_col_indices;
   std::vector<cudf::size_type> right_key_col_indices;
+
+  /// What an output batch of this join keeps of @p probe's properties (enable_batch_properties):
+  /// the bounds of the probe's columns, which the output holds or nullifies, and with
+  /// @p probe_order_kept (a distinct hash join) the probe's order too, where unique build keys make
+  /// each build column a function of the join key. Null when nothing is kept.
+  [[nodiscard]] data::batch_properties_ptr probe_output_properties(
+    cucascade::read_only_data_batch const& probe, bool probe_order_kept) const;
+
+  /// execute() but for checking the output's properties (batch_properties_verify).
+  std::unique_ptr<operator_data> execute_join(const operator_data& input_data,
+                                              ::cuda::stream_ref stream);
 
   /// Null-matching flag for the equi-keys passed to cuDF joins, cached at
   /// construction (conditions and join_type are fixed thereafter). cuDF applies one

@@ -17,6 +17,7 @@
 #pragma once
 
 // sirius
+#include <data/batch_properties.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/scan_admission_hint.hpp>
@@ -39,6 +40,11 @@ namespace cudf {
 class column;
 class table;
 }  // namespace cudf
+namespace sirius::planner {
+struct scan_key_order;
+struct scan_column_bounds;
+}  // namespace sirius::planner
+
 namespace sirius::scan_manager {
 class split_connector;
 class sirius_scan_manager;
@@ -167,6 +173,18 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
    */
   [[nodiscard]] bool cached_view_possible() const noexcept;
 
+  /// The order of @p input's rows at this scan's output, from the pin-time order the provider
+  /// served (enable_batch_properties); null when it does not map onto the output columns.
+  [[nodiscard]] data::batch_properties_ptr output_ordering(scan_operator_input const& input) const;
+
+  /// The order of @p output on `key_order`'s column when the batch is sorted on it, with its exact
+  /// bounds (enable_batch_properties); null otherwise. Synchronizes @p stream.
+  [[nodiscard]] data::batch_properties_ptr checked_key_ordering(cudf::table_view const& output,
+                                                                ::cuda::stream_ref stream) const;
+  /// @p properties with the bounds of `column_bounds` on each column of @p output they hold for.
+  [[nodiscard]] data::batch_properties_ptr with_file_bounds(data::batch_properties_ptr properties,
+                                                            cudf::table_view const& output) const;
+
   // -----------------------------
   // Source interface
   // -----------------------------
@@ -246,6 +264,12 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   }
 
   [[nodiscard]] bound_table_scan const& scan_contract() const;
+  /// Parquet: the key column each batch is checked ascending on and, when it is, stamped with
+  /// (enable_batch_properties; planner/parquet_scan_stats.hpp).
+  std::shared_ptr<sirius::planner::scan_key_order const> key_order;
+  /// Bounds on its output columns from the files\' statistics (enable_batch_properties).
+  std::shared_ptr<sirius::planner::scan_column_bounds const> column_bounds;
+
   [[nodiscard]] scan_contract_id contract_id() const noexcept { return _contract_id; }
   [[nodiscard]] std::shared_ptr<transparent::read_view_registry> const& read_views() const noexcept
   {

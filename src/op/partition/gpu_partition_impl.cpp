@@ -17,12 +17,14 @@
 #include "op/partition/gpu_partition_impl.hpp"
 
 #include "cudf/hugeint_carrier.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/key_preparation.hpp"
 
 #include <cudf/binaryop.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/hashing.hpp>
@@ -38,6 +40,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -162,6 +165,55 @@ std::unique_ptr<cudf::table> decode_costly_carriers(std::unique_ptr<cudf::table>
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
+/// A column of @p type, a fixed-width non-floating-point type, holding @p values as the integers
+/// that type stores.
+std::unique_ptr<cudf::column> integer_column(cudf::data_type type,
+                                             std::vector<__int128_t> const& values,
+                                             ::cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr)
+{
+  auto const width = cudf::size_of(type);
+  std::vector<std::byte> bytes(values.size() * width);
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    // Little-endian: the low bytes of the two's complement value are the narrower integer.
+    std::memcpy(bytes.data() + i * width, &values[i], width);
+  }
+  auto column = cudf::make_fixed_width_column(
+    type, static_cast<cudf::size_type>(values.size()), cudf::mask_state::UNALLOCATED, stream, mr);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().head<std::byte>(),
+                                bytes.data(),
+                                bytes.size(),
+                                cudaMemcpyHostToDevice,
+                                stream.get()));
+  // The host buffer dies with this frame.
+  stream.sync();
+  return column;
+}
+
+/// The ordering of partition @p p's slice of a batch ordered by @p input, whose leading key the
+/// range partition routed: keys below `boundaries[0]` go to partition 0, and keys in
+/// `[boundaries[p - 1], boundaries[p])` to partition p.
+data::batch_properties_ptr range_slice_ordering(data::batch_properties const& input,
+                                                std::vector<__int128_t> const& boundaries,
+                                                std::size_t p)
+{
+  auto out      = std::make_shared<data::batch_properties>(input);
+  auto const lo = p == 0 ? std::optional<__int128_t>{} : std::optional{boundaries[p - 1]};
+  auto const hi =
+    p == boundaries.size() ? std::optional<__int128_t>{} : std::optional{boundaries[p] - 1};
+  // A slice outside the input's bounds holds no rows, and no bounds.
+  auto const clip = [&](std::optional<data::value_bounds>& b) {
+    if (!b) { return; }
+    if (lo) { b->min = std::max(b->min, *lo); }
+    if (hi) { b->max = std::min(b->max, *hi); }
+    if (b->min > b->max) { b.reset(); }
+  };
+  if (out->ordered() && static_cast<std::size_t>(out->keys.front()) < out->column_bounds.size()) {
+    clip(out->column_bounds[static_cast<std::size_t>(out->keys.front())]);
+  }
+  clip(out->stream_bounds);
+  return out;
+}
 }  // namespace
 
 std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_partition(
@@ -173,12 +225,16 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
   uint32_t seed,
-  bool preserve_input_order)
+  bool preserve_input_order,
+  data::batch_properties_policy ordering_policy)
 {
   // Sanity check.
   if (num_partitions < 2) {
     throw std::runtime_error("`num_partitions` in `hash_partition()` should be at least 2");
   }
+  auto const input_ordering   = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
+  auto const input_properties = ordering_policy.enabled ? data::properties_of(input) : nullptr;
+  auto const input_bounds     = input_properties ? data::unordered(*input_properties) : nullptr;
 
   std::vector<std::unique_ptr<cudf::column>> decoded_keys;
   auto input_table = decode_carrier_keys(get_cudf_table_view(input),
@@ -232,7 +288,16 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   // stable partition, so batches of one input may take different paths. Any other input is
   // partitioned as before.
   bool keep_input_order = false;
-  if (preserve_input_order && effective_key_idx.size() == 1) {
+  // With batch ordering on, a batch sorted on any key prefix keeps its order, so its partitions
+  // stay sorted; the claimed order needs no check.
+  bool const proven_sorted = input_ordering != nullptr;
+  if (preserve_input_order && proven_sorted) {
+    if (ordering_policy.verify) {
+      data::verify_properties(
+        get_cudf_table_view(input), *input_ordering, "partition input", stream);
+    }
+    keep_input_order = true;
+  } else if (preserve_input_order && effective_key_idx.size() == 1) {
     auto const& key  = effective_table.column(effective_key_idx[0]);
     keep_input_order = cudf::is_fixed_width(key.type()) && !cudf::is_floating_point(key.type()) &&
                        keys_ascending(key, stream);
@@ -282,10 +347,126 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
       std::make_unique<cudf::table>(sliced_partition_views[i].select(orig_col_indices),
                                     stream,
                                     memory_space.get_default_allocator());
+    // A stable partition keeps every row order, and a slice's keys stay within the batch's bounds.
+    // Any partition's values stay within the input's column bounds.
     output_batches.push_back(
-      make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
+      make_data_batch(std::move(output_partition),
+                      memory_space,
+                      stream,
+                      telemetry_info,
+                      keep_input_order && proven_sorted ? input_ordering : input_bounds));
   }
 
+  return output_batches;
+}
+
+std::vector<__int128_t> gpu_partition_impl::range_boundaries(data::value_bounds stream_bounds,
+                                                             int num_partitions)
+{
+  std::vector<__int128_t> boundaries;
+  auto const width = stream_bounds.max - stream_bounds.min + 1;
+  for (int p = 1; p < num_partitions; ++p) {
+    boundaries.push_back(stream_bounds.min + width * p / num_partitions);
+  }
+  return boundaries;
+}
+
+std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_partition(
+  const cucascade::read_only_data_batch& input,
+  int key_idx,
+  const std::vector<__int128_t>& boundaries,
+  ::cuda::stream_ref stream,
+  cucascade::memory::memory_space& memory_space,
+  const telemetry::batch_telemetry_info& telemetry_info,
+  data::batch_properties_policy ordering_policy)
+{
+  auto const num_partitions = static_cast<int>(boundaries.size()) + 1;
+  if (num_partitions < 2) {
+    throw std::runtime_error("`range_partition()` needs at least one boundary");
+  }
+  auto const mr          = memory_space.get_default_allocator();
+  auto const temp_mr     = cudf::get_current_device_resource_ref();
+  auto const input_table = get_cudf_table_view(input);
+  auto const key         = input_table.column(key_idx);
+
+  auto const bounds_col       = integer_column(key.type(), boundaries, stream, temp_mr);
+  auto const ordering         = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
+  bool const sorted           = ordering && ordering->keys.front() == key_idx;
+  auto const input_properties = ordering_policy.enabled ? data::properties_of(input) : nullptr;
+  auto const input_bounds     = input_properties ? data::unordered(*input_properties) : nullptr;
+  if (sorted && ordering_policy.verify) {
+    data::verify_properties(input_table, *ordering, "range partition input", stream);
+  }
+
+  // A batch sorted on the key is already in partition order: each partition starts at its lower
+  // boundary. Any other batch is stably sorted by partition, the count of boundaries at or below
+  // each key, which keeps the input order within a partition.
+  std::unique_ptr<cudf::table> reordered;
+  cudf::table_view ordered = input_table;
+  std::unique_ptr<cudf::column> device_offsets;
+  if (sorted) {
+    device_offsets = cudf::lower_bound(cudf::table_view({key}),
+                                       cudf::table_view({bounds_col->view()}),
+                                       {cudf::order::ASCENDING},
+                                       {cudf::null_order::AFTER},
+                                       stream,
+                                       temp_mr);
+  } else {
+    auto const ids       = cudf::upper_bound(cudf::table_view({bounds_col->view()}),
+                                       cudf::table_view({key}),
+                                             {cudf::order::ASCENDING},
+                                             {cudf::null_order::AFTER},
+                                       stream,
+                                       temp_mr);
+    auto const row_order = cudf::stable_sorted_order(
+      cudf::table_view({ids->view()}), {cudf::order::ASCENDING}, {}, stream, temp_mr);
+    reordered = cudf::gather(
+      input_table, row_order->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+    ordered               = reordered->view();
+    auto const sorted_ids = cudf::gather(cudf::table_view({ids->view()}),
+                                         row_order->view(),
+                                         cudf::out_of_bounds_policy::DONT_CHECK,
+                                         stream,
+                                         temp_mr);
+    cudf::numeric_scalar<cudf::size_type> const first_partition(1, true, stream, temp_mr);
+    auto const needles = cudf::sequence(num_partitions - 1, first_partition, stream, temp_mr);
+    device_offsets     = cudf::lower_bound(sorted_ids->view(),
+                                       cudf::table_view({needles->view()}),
+                                           {cudf::order::ASCENDING},
+                                           {cudf::null_order::AFTER},
+                                       stream,
+                                       temp_mr);
+  }
+  std::vector<cudf::size_type> starts(boundaries.size());
+  CUDF_CUDA_TRY(cudaMemcpyAsync(starts.data(),
+                                device_offsets->view().data<cudf::size_type>(),
+                                starts.size() * sizeof(cudf::size_type),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  stream.sync();
+
+  std::vector<cudf::size_type> slice_indices{0};
+  for (auto const start : starts) {
+    slice_indices.push_back(start);
+    slice_indices.push_back(start);
+  }
+  slice_indices.push_back(ordered.num_rows());
+  auto const slices = cudf::slice(ordered, slice_indices, stream);
+  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
+  output_batches.reserve(num_partitions);
+  for (int p = 0; p < num_partitions; ++p) {
+    auto table = std::make_unique<cudf::table>(slices[p], stream, mr);
+    table      = decode_costly_carriers(
+      std::move(table), num_partitions, input.get_data()->get_size_in_bytes(), stream, mr);
+    // A sorted batch's slice keeps its order; any other slice keeps only its column bounds.
+    output_batches.push_back(make_data_batch(
+      std::move(table),
+      memory_space,
+      stream,
+      telemetry_info,
+      sorted ? range_slice_ordering(*ordering, boundaries, static_cast<std::size_t>(p))
+             : input_bounds));
+  }
   return output_batches;
 }
 

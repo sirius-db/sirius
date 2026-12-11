@@ -236,7 +236,9 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
       cudf_aggregate_is_wide_integer_sum,
       split_wide_sums,
       &num_groups,
-      operator_options().enable_low_cardinality_groupby);
+      operator_options().enable_low_cardinality_groupby,
+      {.enabled = operator_options().enable_batch_properties,
+                      .verify  = operator_options().batch_properties_verify});
     _last_batch_groups.store(num_groups, std::memory_order_relaxed);
     results.push_back(std::move(result));
   }

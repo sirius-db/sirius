@@ -32,6 +32,7 @@
 #include "cudf/types.hpp"
 #include "cudf/unary.hpp"
 #include "cudf/utilities/memory_resource.hpp"
+#include "data/batch_properties.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "expression/ast/node.hpp"
@@ -1571,7 +1572,8 @@ static std::unique_ptr<operator_data> gather_join_output_from_maps(
   cudf::column_view const* right_map,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref stream,
-  const telemetry::batch_telemetry_info& telemetry_info)
+  const telemetry::batch_telemetry_info& telemetry_info,
+  data::batch_properties_ptr properties = nullptr)
 {
   bool collect_left =
     (join_type != duckdb::JoinType::RIGHT_SEMI && join_type != duckdb::JoinType::RIGHT_ANTI);
@@ -1605,8 +1607,8 @@ static std::unique_ptr<operator_data> gather_join_output_from_maps(
 
   auto output_cudf_table = std::make_unique<cudf::table>(std::move(out_cols));
   return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{
-      make_data_batch(std::move(output_cudf_table), memory_space, stream, telemetry_info)});
+    std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
+      std::move(output_cudf_table), memory_space, stream, telemetry_info, std::move(properties))});
 }
 
 /// Gather output columns from both sides of a join using row index vectors, then assemble the
@@ -1625,7 +1627,8 @@ static std::unique_ptr<operator_data> gather_join_output(
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref stream,
-  const telemetry::batch_telemetry_info& telemetry_info = {})
+  const telemetry::batch_telemetry_info& telemetry_info = {},
+  data::batch_properties_ptr properties                 = nullptr)
 {
   std::optional<cudf::column_view> left_map, right_map;
   if (left_indices) { left_map = as_gather_map(*left_indices); }
@@ -1639,7 +1642,8 @@ static std::unique_ptr<operator_data> gather_join_output(
                                       right_map ? &*right_map : nullptr,
                                       memory_space,
                                       stream,
-                                      telemetry_info);
+                                      telemetry_info,
+                                      std::move(properties));
 }
 
 // A SINGLE join emits at most one right match per probe row. A left join's pair lists hold one
@@ -1672,7 +1676,8 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_indices,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref stream,
-  const telemetry::batch_telemetry_info& telemetry_info = {})
+  const telemetry::batch_telemetry_info& telemetry_info = {},
+  data::batch_properties_ptr properties                 = nullptr)
 {
   std::vector<std::unique_ptr<cudf::column>> out_cols;
 
@@ -1693,8 +1698,8 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
 
   auto output_cudf_table = std::make_unique<cudf::table>(std::move(out_cols));
   return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{
-      make_data_batch(std::move(output_cudf_table), memory_space, stream, telemetry_info)});
+    std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
+      std::move(output_cudf_table), memory_space, stream, telemetry_info, std::move(properties))});
 }
 
 /// @brief Whether any column of @p keys carries at least one NULL value.
@@ -1840,7 +1845,8 @@ static std::unique_ptr<operator_data> make_mark_join_output(
   std::unique_ptr<cudf::column> mark_column,
   ::cucascade::read_only_data_batch const& left_batch,
   ::cuda::stream_ref stream,
-  const telemetry::batch_telemetry_info& telemetry_info)
+  const telemetry::batch_telemetry_info& telemetry_info,
+  data::batch_properties_ptr properties)
 {
   cudf::table_view left_cols_to_output = left_full.select(lhs_output_col_idxs);
   std::vector<std::unique_ptr<cudf::column>> mark_out_cols;
@@ -1850,8 +1856,12 @@ static std::unique_ptr<operator_data> make_mark_join_output(
   mark_out_cols.push_back(std::move(mark_column));
   auto output_cudf_table = std::make_unique<cudf::table>(std::move(mark_out_cols));
   return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
-      std::move(output_cudf_table), *left_batch.get_memory_space(), stream, telemetry_info)});
+    std::vector<std::shared_ptr<::cucascade::data_batch>>{
+      make_data_batch(std::move(output_cudf_table),
+                      *left_batch.get_memory_space(),
+                      stream,
+                      telemetry_info,
+                      std::move(properties))});
 }
 
 /// @brief the MARK join output from the semi_join matching row indices.
@@ -1897,15 +1907,21 @@ static std::unique_ptr<operator_data> resolve_mark_join_result(
   bool marks_are_definite,
   ::cucascade::read_only_data_batch const& left_batch,
   ::cuda::stream_ref stream,
-  const telemetry::batch_telemetry_info& telemetry_info = {})
+  const telemetry::batch_telemetry_info& telemetry_info = {},
+  data::batch_properties_ptr properties                 = nullptr)
 {
   auto mark_column = make_mark_column(semi_indices, left_full.num_rows(), stream);
 
   // Null-safe comparisons and an empty build both produce definite marks. In particular,
   // NULL IN (empty) is FALSE: there is no build row that can make the comparison UNKNOWN.
   if (marks_are_definite) {
-    return make_mark_join_output(
-      left_full, lhs_output_col_idxs, std::move(mark_column), left_batch, stream, telemetry_info);
+    return make_mark_join_output(left_full,
+                                 lhs_output_col_idxs,
+                                 std::move(mark_column),
+                                 left_batch,
+                                 stream,
+                                 telemetry_info,
+                                 std::move(properties));
   }
 
   // Apply SQL three-valued logic by attaching a null mask: unmatched rows become NULL when the
@@ -1924,8 +1940,13 @@ static std::unique_ptr<operator_data> resolve_mark_join_result(
   }
   if (null_count > 0) { mark_column->set_null_mask(std::move(null_mask), null_count); }
 
-  return make_mark_join_output(
-    left_full, lhs_output_col_idxs, std::move(mark_column), left_batch, stream, telemetry_info);
+  return make_mark_join_output(left_full,
+                               lhs_output_col_idxs,
+                               std::move(mark_column),
+                               left_batch,
+                               stream,
+                               telemetry_info,
+                               std::move(properties));
 }
 
 /// @brief The correlation key columns of a correlated MARK's hash keys when the IN key is hashed
@@ -2009,7 +2030,8 @@ static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
   std::vector<cudf::size_type> const& lhs_output_col_idxs,
   ::cucascade::read_only_data_batch const& left_batch,
   ::cuda::stream_ref stream,
-  const telemetry::batch_telemetry_info& telemetry_info = {})
+  const telemetry::batch_telemetry_info& telemetry_info = {},
+  data::batch_properties_ptr properties                 = nullptr)
 {
   auto const num_rows       = left_full.num_rows();
   auto mark_column          = make_mark_column(match_indices, num_rows, stream);
@@ -2040,8 +2062,13 @@ static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
     if (null_count > 0) { mark_column->set_null_mask(std::move(*null_mask), null_count); }
   }
 
-  return make_mark_join_output(
-    left_full, lhs_output_col_idxs, std::move(mark_column), left_batch, stream, telemetry_info);
+  return make_mark_join_output(left_full,
+                               lhs_output_col_idxs,
+                               std::move(mark_column),
+                               left_batch,
+                               stream,
+                               telemetry_info,
+                               std::move(properties));
 }
 
 /// Bounds on the equality-matched (probe, kept) pairs a residual kept-build probe task filters;
@@ -2219,9 +2246,55 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
 std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator_data& input_data,
                                                                   ::cuda::stream_ref stream)
 {
+  auto output = execute_join(input_data, stream);
+  if (!operator_options().batch_properties_verify) { return output; }
+  auto* batches = dynamic_cast<pipelineable_operator_data*>(output.get());
+  if (batches == nullptr) { return output; }
+  for (auto const& batch : batches->get_data_batches()) {
+    if (auto const properties = batch ? data::properties_of(*batch) : nullptr) {
+      data::verify_properties(
+        get_cudf_table_view(batch->to_read_only()), *properties, "hash join output", stream);
+    }
+  }
+  return output;
+}
+
+data::batch_properties_ptr sirius_physical_hash_join::probe_output_properties(
+  cucascade::read_only_data_batch const& probe, bool probe_order_kept) const
+{
+  using duckdb::JoinType;
+  // Joins whose output starts with the probe's columns.
+  bool const probe_first = join_type == JoinType::INNER || join_type == JoinType::LEFT ||
+                           join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
+                           join_type == JoinType::MARK || join_type == JoinType::SINGLE;
+  if (!operator_options().enable_batch_properties || !probe_first) { return nullptr; }
+  auto const input = data::properties_of(probe);
+  if (!input) { return nullptr; }
+  auto const num_lhs = lhs_output_columns.col_idxs.size();
+  std::vector<cudf::size_type> source(lhs_output_columns.col_idxs);
+  source.resize(num_lhs + rhs_output_columns.col_idxs.size(), -1);
+  auto remapped = data::remap_properties(*input, source);
+  if (!remapped) { return nullptr; }
+  if (!probe_order_kept) { return data::unordered(*remapped); }
+  auto ordering = std::make_shared<data::batch_properties>(*remapped);
+  if (ordering->ordered() && left_key_col_indices.size() == 1 &&
+      left_key_col_indices.front() == input->keys.front()) {
+    for (std::size_t j = num_lhs; j < source.size(); ++j) {
+      ordering->determined.push_back(static_cast<cudf::size_type>(j));
+    }
+  }
+  return ordering;
+}
+
+std::unique_ptr<operator_data> sirius_physical_hash_join::execute_join(
+  const operator_data& input_data, ::cuda::stream_ref stream)
+{
   nvtx_scoped_range nvtx_range{"sirius_physical_hash_join::execute"};
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
+  // An output column from the probe holds the probe column's values, or NULL.
+  auto const probe_bounds =
+    input_batches.empty() ? nullptr : probe_output_properties(input_batches[0], false);
 
   if (is_all_inequality_join) {
     throw std::runtime_error(
@@ -2248,7 +2321,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                     /*marks_are_definite=*/true,
                                     input_batches[0],
                                     stream,
-                                    batch_telemetry());
+                                    batch_telemetry(),
+                                    probe_bounds);
   }
 
   // A kept-build join leaves BUILD_PROBE only when its sizing build input was empty, and an empty
@@ -2275,6 +2349,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
 
   cudf::table_view left_full, right_full;
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices, right_indices;
+  // A distinct hash join's inner join returns probe indices in ascending order.
+  bool probe_order_kept = false;
 
   if (_join_mode == HASH_JOIN_MODE::BUILD_PROBE) {
     // Each partition owns one hash table. The incoming batch carries its partition index
@@ -2407,7 +2483,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                      lhs_output_columns.col_idxs,
                                                      input_batches[0],
                                                      stream,
-                                                     batch_telemetry());
+                                                     batch_telemetry(),
+                                                     probe_bounds);
         }
         auto const build_empty = get_cudf_table_view(slot.build_table.value()).num_rows() == 0;
         auto const nulls =
@@ -2420,7 +2497,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                         nulls.marks_are_definite,
                                         input_batches[0],
                                         stream,
-                                        batch_telemetry());
+                                        batch_telemetry(),
+                                        probe_bounds);
       }
 
       if (join_type == duckdb::JoinType::SEMI || join_type == duckdb::JoinType::ANTI) {
@@ -2440,20 +2518,23 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         if (slot.distinct_hash_table) {
           // Distinct hash join path (unique build keys, INNER or LEFT only).
           if (join_type == duckdb::JoinType::INNER) {
-            auto result   = slot.distinct_hash_table->inner_join(probe_keys, stream);
-            left_indices  = std::move(result.first);
-            right_indices = std::move(result.second);
+            auto result      = slot.distinct_hash_table->inner_join(probe_keys, stream);
+            left_indices     = std::move(result.first);
+            right_indices    = std::move(result.second);
+            probe_order_kept = true;
           } else {
             // LEFT: returns only build indices; probe indices are implicit [0..N-1].
             auto build_indices = slot.distinct_hash_table->left_join(probe_keys, stream);
-            return gather_distinct_left_join_output(left_full,
-                                                    right_full,
-                                                    lhs_output_columns.col_idxs,
-                                                    rhs_output_columns.col_idxs,
-                                                    std::move(build_indices),
-                                                    *input_batches[0].get_memory_space(),
-                                                    stream,
-                                                    batch_telemetry());
+            return gather_distinct_left_join_output(
+              left_full,
+              right_full,
+              lhs_output_columns.col_idxs,
+              rhs_output_columns.col_idxs,
+              std::move(build_indices),
+              *input_batches[0].get_memory_space(),
+              stream,
+              batch_telemetry(),
+              probe_output_properties(input_batches[0], true));
           }
         } else {
           if (join_type == duckdb::JoinType::INNER) {
@@ -2550,7 +2631,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                    lhs_output_columns.col_idxs,
                                                    input_batches[0],
                                                    stream,
-                                                   batch_telemetry());
+                                                   batch_telemetry(),
+                                                   probe_bounds);
       }
       // The constructor rejects any other MARK join with an inequality condition.
       throw std::logic_error(
@@ -2649,9 +2731,10 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       SIRIUS_LOG_DEBUG("sirius_physical_hash_join id {}: using distinct_hash_join (STANDARD)",
                        this->get_operator_id());
       if (join_type == duckdb::JoinType::INNER) {
-        auto result   = dht.inner_join(left_keys, stream);
-        left_indices  = std::move(result.first);
-        right_indices = std::move(result.second);
+        auto result      = dht.inner_join(left_keys, stream);
+        left_indices     = std::move(result.first);
+        right_indices    = std::move(result.second);
+        probe_order_kept = true;
       } else {
         // LEFT: returns only build indices; probe indices are implicit.
         auto build_indices = dht.left_join(left_keys, stream);
@@ -2662,7 +2745,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                 std::move(build_indices),
                                                 *input_batches[0].get_memory_space(),
                                                 stream,
-                                                batch_telemetry());
+                                                batch_telemetry(),
+                                                probe_output_properties(input_batches[0], true));
       }
     } else if (join_type == duckdb::JoinType::INNER) {
       auto join_result = cudf::inner_join(left_keys, right_keys, compare_nulls(), stream);
@@ -2709,7 +2793,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                      lhs_output_columns.col_idxs,
                                                      input_batches[0],
                                                      stream,
-                                                     batch_telemetry());
+                                                     batch_telemetry(),
+                                                     probe_bounds);
         }
         auto const nulls =
           resolve_mark_null_state(table_has_any_null(right_keys), right_keys.num_rows() == 0);
@@ -2721,7 +2806,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                         nulls.marks_are_definite,
                                         input_batches[0],
                                         stream,
-                                        batch_telemetry());
+                                        batch_telemetry(),
+                                        probe_bounds);
       };
       if (mark_join_build_switch_ratio > 0.0 && left_full.num_rows() > 0 &&
           static_cast<double>(right_full.num_rows()) >=
@@ -2768,19 +2854,22 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                         &right_map,
                                         *input_batches[0].get_memory_space(),
                                         stream,
-                                        batch_telemetry());
+                                        batch_telemetry(),
+                                        probe_bounds);
   }
 
-  return gather_join_output(join_type,
-                            left_full,
-                            right_full,
-                            lhs_output_columns.col_idxs,
-                            rhs_output_columns.col_idxs,
-                            std::move(left_indices),
-                            std::move(right_indices),
-                            *input_batches[0].get_memory_space(),
-                            stream,
-                            batch_telemetry());
+  return gather_join_output(
+    join_type,
+    left_full,
+    right_full,
+    lhs_output_columns.col_idxs,
+    rhs_output_columns.col_idxs,
+    std::move(left_indices),
+    std::move(right_indices),
+    *input_batches[0].get_memory_space(),
+    stream,
+    batch_telemetry(),
+    probe_order_kept ? probe_output_properties(input_batches[0], true) : probe_bounds);
 }
 
 void sirius_physical_hash_join::push_data_batch_partitioned(

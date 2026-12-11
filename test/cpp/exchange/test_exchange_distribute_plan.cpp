@@ -27,7 +27,9 @@
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
+#include "op/sirius_physical_table_scan.hpp"
 #include "planner/distributed_plan.hpp"
+#include "planner/parquet_scan_stats.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
@@ -103,19 +105,25 @@ class physical_planner : public sirius::planner::sirius_physical_plan_generator 
  public:
   using sirius_physical_plan_generator::sirius_physical_plan_generator;
 
-  plan lowered(duckdb::unique_ptr<duckdb::LogicalOperator> logical)
+  plan lowered(duckdb::unique_ptr<duckdb::LogicalOperator> logical,
+               std::function<void(sirius_physical_operator&)> before_lowering = {})
   {
     logical->ResolveOperatorTypes();
     duckdb::ColumnBindingResolver resolver;
     resolver.VisitOperator(*logical);
     auto p = create_plan(*logical);
+    if (before_lowering) { before_lowering(*p); }
     insert_gpu_pipeline_operators(p);
     return p;
   }
 };
 
 /// Tables `big` and `big2` (100,000 rows each), `huge` (1,000,000) and `small` (10 rows), with
-/// columns k and v, as Parquet files behind views of one Sirius database.
+/// columns k and v, as Parquet files behind views of one Sirius database. And, for planning from
+/// the Parquet footers, in row groups of 20,000 rows: `ka`, k ascending 0 to 199,999; `kt`, k
+/// ascending over the same keys, three rows each, so a key's rows can straddle row groups; `kn`, as
+/// `ka` with every tenth k NULL; `ku`, 100,000 of `ka`'s keys in no order; and `kd`, 1,000 rows of
+/// an integer, two decimals, a date and a double.
 struct tables {
   sirius::test::scratch_dir scratch{"distribute_plan"};
   std::unique_ptr<sirius::test::shared_test_env> env;
@@ -135,15 +143,43 @@ struct tables {
                            std::to_string(rows) + ")) TO " + path(name) + " (FORMAT PARQUET)");
         REQUIRE_FALSE(r->HasError());
       }
+      for (auto const& [name, select] : std::vector<std::pair<std::string, std::string>>{
+             {"ka", "SELECT range AS k, range % 7 AS v FROM range(200000)"},
+             {"kt", "SELECT range // 3 AS k, range % 7 AS v FROM range(600000)"},
+             {"kn",
+              "SELECT CASE WHEN range % 10 = 0 THEN NULL ELSE range END AS k, range % 7 AS v "
+              "FROM range(200000)"},
+             {"ku", "SELECT (range * 7919) % 200000 AS k, range % 7 AS v FROM range(100000)"},
+             {"kd",
+              "SELECT range AS k, (range - 100)::DECIMAL(15, 2) AS d, range::DECIMAL(38, 3) AS w, "
+              "DATE '1970-01-01' + range::INTEGER AS t, range::DOUBLE AS f FROM range(1000)"}}) {
+        auto r = gen.Query("COPY (" + select + ") TO " + path(name) +
+                           " (FORMAT PARQUET, ROW_GROUP_SIZE 20000)");
+        REQUIRE_FALSE(r->HasError());
+      }
+      std::filesystem::create_directories(scratch.path() / "kf");
+      for (int part : {0, 1, 2, 10}) {
+        auto const file = scratch.path() / "kf" / ("part." + std::to_string(part) + ".parquet");
+        auto r          = gen.Query("COPY (SELECT range + " + std::to_string(part * 10'000) +
+                           " AS k, range % 7 AS v FROM range(10000)) TO " +
+                           sirius::test::sql_literal(file.string()) +
+                           " (FORMAT PARQUET, ROW_GROUP_SIZE 2000)");
+        REQUIRE_FALSE(r->HasError());
+      }
     }
     env      = std::make_unique<sirius::test::shared_test_env>(config);
     auto con = env->make_connection();
-    for (auto const* name : {"big", "big2", "huge", "small"}) {
+    for (auto const* name : {"big", "big2", "huge", "small", "ka", "kt", "kn", "ku", "kd"}) {
       REQUIRE_FALSE(con
                       .Query(std::string{"CREATE VIEW "} + name +
                              " AS SELECT * FROM read_parquet(" + path(name) + ")")
                       ->HasError());
     }
+    REQUIRE_FALSE(
+      con
+        .Query("CREATE VIEW kf AS SELECT * FROM read_parquet(" +
+               sirius::test::sql_literal((scratch.path() / "kf" / "*.parquet").string()) + ")")
+        ->HasError());
   }
 
   [[nodiscard]] std::string path(std::string const& name) const
@@ -181,11 +217,12 @@ struct fixture {
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
   }
 
-  plan lowered(std::string const& sql)
+  plan lowered(std::string const& sql,
+               std::function<void(sirius_physical_operator&)> before_lowering = {})
   {
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
     physical_planner planner(*con->context);
-    auto p = planner.lowered(con->ExtractPlan(sql));
+    auto p = planner.lowered(con->ExtractPlan(sql), std::move(before_lowering));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     return p;
   }
@@ -671,5 +708,160 @@ TEST_CASE("distribute_plan fails on every worker when the workers planned differ
   auto const errors = distribute(plans, c, f);
   for (auto const& error : errors) {
     CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
+  }
+}
+
+namespace {
+
+using key_order_list = std::vector<std::shared_ptr<sirius::planner::scan_key_order const>>;
+
+void collect_key_orders(sirius_physical_operator& node, key_order_list& out)
+{
+  if (node.type == T::TABLE_SCAN) {
+    out.push_back(node.Cast<sirius::op::sirius_physical_table_scan>().key_order);
+  }
+  for (auto& child : node.children) {
+    collect_key_orders(*child, out);
+  }
+}
+
+/// Each scan's key order in @p sql's plan.
+key_order_list key_orders_of(fixture& f,
+                             std::string const& sql,
+                             std::function<bool(std::span<std::string const>)> pinned = {})
+{
+  key_order_list out;
+  auto ctx = f.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  f.lowered(sql, [&](sirius_physical_operator& root) {
+    auto sources = sirius::planner::parquet_scan_sources(ctx->get_scan_manager());
+    if (pinned) { sources.pinned = std::move(pinned); }
+    sirius::planner::plan_scan_key_orders(root, sources);
+    collect_key_orders(root, out);
+  });
+  return out;
+}
+
+/// Each scan's column bounds in @p sql's plan.
+std::vector<std::shared_ptr<sirius::planner::scan_column_bounds const>> column_bounds_of(
+  fixture& f, std::string const& sql)
+{
+  std::vector<std::shared_ptr<sirius::planner::scan_column_bounds const>> out;
+  auto ctx = f.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  f.lowered(sql, [&](sirius_physical_operator& root) {
+    auto const sources = sirius::planner::parquet_scan_sources(ctx->get_scan_manager());
+    sirius::planner::plan_scan_column_bounds(root, sources);
+    auto const visit = [&](auto const& self, sirius_physical_operator& node) -> void {
+      if (node.type == T::TABLE_SCAN) {
+        out.push_back(node.Cast<sirius::op::sirius_physical_table_scan>().column_bounds);
+      }
+      for (auto& child : node.children) {
+        self(self, *child);
+      }
+    };
+    visit(visit, root);
+  });
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("Parquet scans bound their integer, decimal and date columns by the footers",
+          "[exchange][planner][batch_properties]")
+{
+  fixture f;
+  using sirius::data::value_bounds;
+
+  SECTION("each kind of column, decimals unscaled")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k, d, w, t, f FROM kd");
+    REQUIRE(bounds.size() == 1);
+    REQUIRE(bounds.front());
+    auto const& b = *bounds.front();
+    REQUIRE(b.columns.size() == 5);
+    CHECK(b.columns[0] == value_bounds{0, 999});
+    CHECK(b.columns[1] == value_bounds{-10'000, 89'900});
+    CHECK(b.scales[1] == -2);
+    CHECK(b.columns[2] == value_bounds{0, 999'000});
+    CHECK(b.scales[2] == -3);
+    CHECK(b.columns[3] == value_bounds{0, 999});
+    CHECK_FALSE(b.scales[3]);
+    CHECK_FALSE(b.columns[4]);
+  }
+
+  SECTION("a scan of several files, over all of them")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k, v FROM kf");
+    REQUIRE(bounds.size() == 1);
+    REQUIRE(bounds.front());
+    CHECK(bounds.front()->columns.at(0) == value_bounds{0, 109'999});
+    CHECK(bounds.front()->columns.at(1) == value_bounds{0, 6});
+  }
+
+  SECTION("a column with NULLs, by its values")
+  {
+    auto const bounds = column_bounds_of(f, "SELECT k FROM kn");
+    REQUIRE(bounds.size() == 1);
+    REQUIRE(bounds.front());
+    CHECK(bounds.front()->columns.at(0) == value_bounds{1, 199'999});
+  }
+}
+
+TEST_CASE("Parquet scans are checked for order on clustered join and group keys",
+          "[exchange][planner][batch_properties]")
+{
+  fixture f;
+
+  SECTION("both sides of a join on a clustered key")
+  {
+    auto const orders = key_orders_of(f, "SELECT a.v, b.v FROM ka a JOIN kt b ON a.k = b.k");
+    REQUIRE(orders.size() == 2);
+    for (auto const& o : orders) {
+      CHECK(o);
+    }
+  }
+
+  SECTION("not a side whose row groups overlap")
+  {
+    auto const orders = key_orders_of(f, "SELECT a.v, u.v FROM ka a JOIN ku u ON a.k = u.k");
+    REQUIRE(orders.size() == 2);
+    CHECK(std::ranges::count_if(orders, [](auto const& o) { return o != nullptr; }) == 1);
+  }
+
+  SECTION("not a column no join or grouping uses")
+  {
+    auto const orders = key_orders_of(f, "SELECT count(*), sum(k) FROM ka WHERE v > 2");
+    REQUIRE(orders.size() == 1);
+    CHECK_FALSE(orders.front());
+  }
+
+  SECTION("a key with NULLs")
+  {
+    auto const orders = key_orders_of(f, "SELECT k, count(*) FROM kn GROUP BY k");
+    REQUIRE(orders.size() == 1);
+    CHECK(orders.front());
+  }
+
+  SECTION("not a pinned table, whose batches carry the pin's ordering")
+  {
+    auto const pinned_kt = [](std::span<std::string const> files) {
+      return files.size() == 1 && files.front().ends_with("/kt.parquet");
+    };
+    auto const orders =
+      key_orders_of(f, "SELECT a.v, b.v FROM ka a JOIN kt b ON a.k = b.k", pinned_kt);
+    REQUIRE(orders.size() == 2);
+    CHECK(std::ranges::count_if(orders, [](auto const& o) { return o != nullptr; }) == 1);
+  }
+
+  SECTION("a scan of several files, which ranks them by key rather than by name")
+  {
+    auto const orders = key_orders_of(f, "SELECT k, count(*) FROM kf GROUP BY k");
+    REQUIRE(orders.size() == 1);
+    REQUIRE(orders.front());
+    std::vector<std::string> names;
+    for (auto const& file : orders.front()->files) {
+      names.push_back(std::filesystem::path(file).filename().string());
+    }
+    CHECK(names == std::vector<std::string>{
+                     "part.0.parquet", "part.1.parquet", "part.2.parquet", "part.10.parquet"});
   }
 }

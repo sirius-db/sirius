@@ -107,6 +107,10 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// once across scan instances. One file keeps one entry even when this scan owns several of
   /// its ranges: the bound read view requires one entry per bound file.
   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> resolved_file_ranges;
+  /// Indices into @ref resolved_file_paths in the order to claim the files, every index once;
+  /// empty for listed order. When set, the scan also coalesces the files into batches in this
+  /// order instead of as their metadata completes, so the scan's batches keep its key order.
+  std::vector<std::size_t> claim_order;
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
   duckdb::vector<std::string> names;

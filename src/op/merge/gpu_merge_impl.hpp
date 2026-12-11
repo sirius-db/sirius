@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "data/batch_properties.hpp"
 #include "op/aggregate/carried_columns.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -117,6 +118,10 @@ class gpu_merge_impl {
    *        (partial_sums_may_overflow), the column is merged over DECIMAL128 and the output column
    *        is DECIMAL128; otherwise it is merged and returned as INT64. An empty vector marks none.
    *
+   * @param ordering_policy With `enabled`, partials that are each sorted on a unique first key
+   *        (data::batch_properties) and whose key ranges meet at most at their ends are merged by
+   *        regrouping only the rows of each meeting key, and the output carries its ordering.
+   *
    * @return The output data batch, in the input's column layout.
    */
   static std::shared_ptr<cucascade::data_batch> merge_grouped_aggregate(
@@ -128,7 +133,8 @@ class gpu_merge_impl {
     ::cuda::stream_ref stream,
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info = {},
-    const std::vector<bool>& is_wide_integer_sum          = {});
+    const std::vector<bool>& is_wide_integer_sum          = {},
+    data::batch_properties_policy ordering_policy         = {});
 
   /**
    * @brief Perform merge order-by on multiple data batches.

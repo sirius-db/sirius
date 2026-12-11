@@ -82,6 +82,9 @@ struct pinned_column_storage_meta {
   /// Bytes (offsets plus chars) of the keys of a string `dictionary` value root; empty when the
   /// column is compressed without one, or the compressor did not record them.
   std::optional<std::size_t> dictionary_keys_bytes;
+  /// The chunk's values are null-free and ascending, checked at pin time when
+  /// @c pin_materialization_options::check_sorted_columns asked for it. False means unknown.
+  bool ascending{false};
 };
 
 /// Chunk-major stored-column metadata: element [c][i] describes cached column i of chunk c.
@@ -153,6 +156,9 @@ struct pin_materialization_options {
   /// budget rather than a per-column allowance; 0 = a share of the GPU memory space's capacity
   /// (see @c late_mat::exact_uniqueness_byte_cap).
   std::uint64_t unique_exact_max_bytes = 0;
+  /// Check each fixed-width, non-floating-point column of every chunk for ascending order and
+  /// record the result in @c pinned_column_storage_meta::ascending (enable_batch_properties).
+  bool check_sorted_columns = false;
 };
 
 /// Drive @p ingestible 's metadata walk + batch coalescer to completion on @p io_ctx,

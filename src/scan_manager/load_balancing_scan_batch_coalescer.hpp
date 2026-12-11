@@ -17,6 +17,7 @@
 #pragma once
 
 #include "cucascade/data/data_batch.hpp"
+#include "data/batch_properties.hpp"
 #include "exec/try.hpp"
 #include "late_mat/column_origin.hpp"
 #include "op/scan/batch_coalescer.hpp"
@@ -65,6 +66,8 @@ struct databatch_provider {
     /// The identities of dynamic filters attached to this batch's decoder configuration.
     /// Transferred by the coalescer into the scan_operator_input.
     std::vector<op::scan::applied_entry> decode_attached;
+    /// The pin-time order of this chunk's rows, in served-column positions; null when unknown.
+    std::shared_ptr<data::batch_properties const> ordering;
   };
 
   virtual ~databatch_provider()  = default;

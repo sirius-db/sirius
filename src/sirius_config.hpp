@@ -189,6 +189,12 @@ struct operator_params {
   bool enable_late_materialization    = true;
   bool enable_fused_scan_filter       = true;
   bool enable_low_cardinality_groupby = true;
+  /// Carry what is known about each batch's rows (data/batch_properties.hpp): their sort order and
+  /// column bounds, from pins and Parquet footers, so operators skip per-batch checks and use
+  /// range partitions, boundary merges and narrower aggregates.
+  bool enable_batch_properties = false;
+  /// Check every property claim an operator relies on, failing the query when one is wrong.
+  bool batch_properties_verify = false;
 
   /// Connection-local deferral thresholds, copied into each query's planning policy.
   int late_materialization_min_boundaries                  = 4;

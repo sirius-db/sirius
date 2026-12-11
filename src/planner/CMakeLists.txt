@@ -16,6 +16,7 @@ target_sources(
           join_implied_filters.cpp
           join_key_nullability.cpp
           mark_join_conversion.cpp
+          parquet_scan_stats.cpp
           query.cpp
           query_index.cpp
           scan_column_origin.cpp

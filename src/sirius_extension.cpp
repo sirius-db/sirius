@@ -1526,7 +1526,8 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
          .capture_chunk_stats               = capture_chunk_stats,
          .enable_compressed_materialization = compressed_pin,
          .probe_unique_columns              = probe_unique_columns,
-         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes});
+         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes,
+         .check_sorted_columns              = pin_op_params.enable_batch_properties});
       sirius_ctx->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::pin_columns_narrowed,
         count_narrowed_columns(host_result.column_storage));
@@ -1559,7 +1560,8 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
          .capture_chunk_stats               = capture_chunk_stats,
          .enable_compressed_materialization = compressed_pin,
          .probe_unique_columns              = probe_unique_columns,
-         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes});
+         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes,
+         .check_sorted_columns              = pin_op_params.enable_batch_properties});
       sirius_ctx->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::pin_columns_narrowed,
         count_narrowed_columns(dev_result.column_storage));
@@ -1613,7 +1615,8 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
          .capture_chunk_stats               = capture_chunk_stats,
          .enable_compressed_materialization = compressed_pin,
          .probe_unique_columns              = probe_unique_columns,
-         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes});
+         .unique_exact_max_bytes            = unique_cfg->unique_exact_max_bytes,
+         .check_sorted_columns              = pin_op_params.enable_batch_properties});
       sirius_ctx->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::pin_columns_narrowed,
         count_narrowed_columns(mat.column_storage));
@@ -3503,6 +3506,29 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
       }
       get_operator_params(context, scope)->enable_low_cardinality_groupby =
         BooleanValue::Get(value);
+    });
+  config.AddExtensionOption(
+    "enable_batch_properties",
+    "Carry each batch's sort order and column bounds, from pins and Parquet footers, so operators "
+    "skip per-batch checks",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.enable_batch_properties),
+    [](ClientContext& context, SetScope scope, Value& value) {
+      if (value.IsNull()) {
+        throw InvalidInputException("enable_batch_properties must not be NULL");
+      }
+      get_operator_params(context, scope)->enable_batch_properties = BooleanValue::Get(value);
+    });
+  config.AddExtensionOption(
+    "batch_properties_verify",
+    "Check every batch property claim an operator relies on and fail the query when one is wrong",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.batch_properties_verify),
+    [](ClientContext& context, SetScope scope, Value& value) {
+      if (value.IsNull()) {
+        throw InvalidInputException("batch_properties_verify must not be NULL");
+      }
+      get_operator_params(context, scope)->batch_properties_verify = BooleanValue::Get(value);
     });
   config.AddExtensionOption(
     "late_materialization_min_boundaries",
