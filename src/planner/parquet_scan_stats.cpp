@@ -19,12 +19,14 @@
 #include "expression/ast/node.hpp"
 #include "expression/ast/reference.hpp"
 #include "log/logging.hpp"
+#include "op/scan/parquet_byte_range.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_table_scan.hpp"
+#include "planner/key_range_split.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 
@@ -176,7 +178,9 @@ std::optional<std::vector<key_row_group>> key_row_groups(
     if (!lo) { lo = decode(stats.min, type); }
     if (!hi) { hi = decode(stats.max, type); }
     key_row_group g;
-    g.rows = rg.num_rows;
+    g.rows           = rg.num_rows;
+    g.may_have_nulls = !stats.null_count || *stats.null_count > 0;
+    g.start_offset   = op::scan::detail::row_group_start_offset(metadata, i);
     if (!lo || !hi) {
       // A row group of NULL keys alone has no min or max.
       if (stats.null_count && *stats.null_count == rg.num_rows && rg.num_rows > 0) {
@@ -314,9 +318,14 @@ std::size_t plan_scan_key_orders(op::sirius_physical_operator& root, scan_source
     class_rows[c] = std::max(class_rows[c], m->rows);
     if (m->clustered) { candidates.push_back({std::move(*m), c}); }
   }
-  // Prefer the key of most rows.
+  // A split scan's batches are sorted on its split's key; otherwise prefer the key of most rows.
+  auto const rank = [&](candidate const& c) {
+    auto const* split   = c.m.column.scan->key_range.get();
+    bool const on_split = split != nullptr && split->output_column == c.m.column.column;
+    return std::pair{on_split, class_rows.at(c.key_class)};
+  };
   std::stable_sort(candidates.begin(), candidates.end(), [&](auto const& a, auto const& b) {
-    return class_rows.at(a.key_class) > class_rows.at(b.key_class);
+    return rank(a) > rank(b);
   });
 
   std::size_t planned = 0;
@@ -324,11 +333,14 @@ std::size_t plan_scan_key_orders(op::sirius_physical_operator& root, scan_source
     auto const* m = &c.m;
     auto& scan    = *m->column.scan;
     if (scan.key_order) { continue; }
+    auto const* split = scan.key_range.get();
+    if (split != nullptr && split->output_column != m->column.column) { continue; }
     std::vector<std::pair<std::int64_t, std::size_t>> file_mins;
     for (std::size_t f = 0; f < m->row_groups.size(); ++f) {
       std::optional<std::int64_t> file_min;
       for (auto const& g : m->row_groups[f]) {
         if (g.min > g.max) { continue; }  // NULL keys only
+        if (split != nullptr && !split->reads(f, g.start_offset)) { continue; }
         file_min = file_min ? std::min(*file_min, g.min) : g.min;
       }
       if (file_min) { file_mins.emplace_back(*file_min, f); }
@@ -448,14 +460,17 @@ std::optional<__int128_t> decode_integer(std::optional<std::vector<std::uint8_t>
   return static_cast<__int128_t>(v);
 }
 
-/// Bounds on file column @p e over the row groups of @p metadata; nullopt when one lacks exact
-/// statistics.
+/// Bounds on file column @p e over the row groups of @p metadata that @p reads picks; nullopt
+/// when one lacks exact statistics.
+template <typename Reads>
 std::optional<std::optional<data::value_bounds>> row_group_bounds(pq::FileMetaData const& metadata,
-                                                                  pq::SchemaElement const& e)
+                                                                  pq::SchemaElement const& e,
+                                                                  Reads const& reads)
 {
   std::optional<data::value_bounds> out;
   for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
-    auto const& rg    = metadata.row_groups[i];
+    auto const& rg = metadata.row_groups[i];
+    if (!reads(op::scan::detail::row_group_start_offset(metadata, i))) { continue; }
     auto const* chunk = [&]() -> pq::ColumnChunk const* {
       for (auto const& c : rg.columns) {
         if (c.meta_data.path_in_schema.size() == 1 && c.meta_data.path_in_schema[0] == e.name) {
@@ -504,6 +519,7 @@ std::size_t plan_scan_column_bounds(op::sirius_physical_operator& root, scan_sou
       footers.push_back(sources.footer(file));
       if (!footers.back()) { return; }
     }
+    auto const* split = scan.key_range.get();
     auto const num_columns =
       scan.projection_ids.empty() ? scan.column_ids.size() : scan.projection_ids.size();
     auto bounds = std::make_shared<scan_column_bounds>();
@@ -522,7 +538,9 @@ std::size_t plan_scan_column_bounds(op::sirius_physical_operator& root, scan_sou
           known = false;
           break;
         }
-        auto const b = row_group_bounds(*footers[f], *e);
+        auto const b = row_group_bounds(*footers[f], *e, [&](std::int64_t start_offset) {
+          return split == nullptr || split->reads(f, start_offset);
+        });
         if (!b) {
           known = false;
         } else if (*b) {

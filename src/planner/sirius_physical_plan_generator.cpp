@@ -82,6 +82,7 @@
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
+#include "planner/key_range_split.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/parquet_scan_stats.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
@@ -406,10 +407,17 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    auto const listed_bytes = op_params.distributed()
-                                ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
-                                : std::vector<std::optional<std::uint64_t>>{};
-    assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    if (scan_op.key_range && op_params.distributed()) {
+      for (auto const& [file, ranges] : scan_op.key_range->share) {
+        info->resolved_file_paths.push_back(resolved_file_paths.at(file));
+        info->resolved_file_ranges.push_back(ranges);
+      }
+    } else {
+      auto const listed_bytes = op_params.distributed()
+                                  ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
+                                  : std::vector<std::optional<std::uint64_t>>{};
+      assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    }
     if (scan_op.key_order) { info->claim_order = key_claim_order(*info, *scan_op.key_order); }
   }
 
@@ -1067,6 +1075,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
                                                                   sirius_ctx,
                                                                   scan.read_views,
                                                                   consumer);
+  gpu_scan->key_range     = scan.key_range;
   gpu_scan->key_order     = scan.key_order;
   gpu_scan->column_bounds = scan.column_bounds;
   // GPU admission runs on the converted plan, after the table function and bind data are gone;
@@ -2457,6 +2466,14 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
     std::this_thread::sleep_for(
       std::chrono::milliseconds{contract_provenance.injections.pause_after_certify_ms});
   prepare_scan_statement(*plan, op_params, context);
+  bool const key_range_splits =
+    op_params.distributed() && op_params.distributed_key_range_splits && sirius_ctx;
+  if (key_range_splits) {
+    planner::plan_key_range_splits(*plan,
+                                   op_params.exchange_worker,
+                                   op_params.exchange_peers.size(),
+                                   planner::parquet_scan_sources(sirius_ctx->get_scan_manager()));
+  }
   if (op_params.enable_batch_properties && sirius_ctx) {
     auto const sources = planner::parquet_scan_sources(sirius_ctx->get_scan_manager());
     planner::plan_scan_key_orders(*plan, sources);
@@ -2481,7 +2498,8 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       *gpu,
       sirius_ctx->next_distributed_query(context, op_params.distributed_query_id),
       sirius_ctx->get_query_lifecycle_registry(),
-      op_params.distributed_sort_sample_bytes());
+      op_params.distributed_sort_sample_bytes(),
+      key_range_splits);
   }
 }
 

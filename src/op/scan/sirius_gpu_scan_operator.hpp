@@ -41,6 +41,7 @@ class column;
 class table;
 }  // namespace cudf
 namespace sirius::planner {
+struct key_range_split;
 struct scan_key_order;
 struct scan_column_bounds;
 }  // namespace sirius::planner
@@ -264,6 +265,8 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   }
 
   [[nodiscard]] bound_table_scan const& scan_contract() const;
+  /// Distributed: the key-range split this scan reads its share of (planner/key_range_split.hpp).
+  std::shared_ptr<sirius::planner::key_range_split const> key_range;
   /// Parquet: the key column each batch is checked ascending on and, when it is, stamped with
   /// (enable_batch_properties; planner/parquet_scan_stats.hpp).
   std::shared_ptr<sirius::planner::scan_key_order const> key_order;

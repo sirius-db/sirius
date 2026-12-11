@@ -1,0 +1,1212 @@
+# name: test/sql/distributed/key_range.test
+# description: key-range splits on 2 and 4 GPU workers answer as plain DuckDB does
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+# A TPC-H directory whose tables are ordered by their keys, e.g. /datasets/tpch_sf10.
+require-env SIRIUS_TPCH_DIR
+
+require sirius_gateway
+
+require quack
+
+require parquet
+
+test-env SIRIUS_EXTENSION_PATH ../sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+
+set ignore_error_messages
+
+# kt: k = i // 3 in row groups of 2,000 rows, so a key's rows straddle row groups. kt2 the same
+# keys in row groups of 3,001. kn: every seventh key NULL. ku: kt's keys in no order.
+statement ok
+COPY (SELECT i // 3 AS k, i % 7 AS v FROM range(0, 300000) t(i)) TO '{TEST_DIR}/key_range_kt.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2000);
+
+statement ok
+COPY (SELECT i // 3 AS k, i % 5 AS v FROM range(0, 240000) t(i)) TO '{TEST_DIR}/key_range_kt2.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 3001);
+
+statement ok
+COPY (SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE i END AS k, i % 11 AS v FROM range(0, 100000) t(i)) TO '{TEST_DIR}/key_range_kn.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2000);
+
+statement ok
+COPY (SELECT (i * 7919) % 100000 AS k, i % 3 AS v FROM range(0, 100000) t(i)) TO '{TEST_DIR}/key_range_ku.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2000);
+
+statement ok
+CREATE OR REPLACE VIEW customer AS FROM read_parquet('{SIRIUS_TPCH_DIR}/customer/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW lineitem AS FROM read_parquet('{SIRIUS_TPCH_DIR}/lineitem/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW nation AS FROM read_parquet('{SIRIUS_TPCH_DIR}/nation/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW orders AS FROM read_parquet('{SIRIUS_TPCH_DIR}/orders/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW part AS FROM read_parquet('{SIRIUS_TPCH_DIR}/part/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW partsupp AS FROM read_parquet('{SIRIUS_TPCH_DIR}/partsupp/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW region AS FROM read_parquet('{SIRIUS_TPCH_DIR}/region/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW supplier AS FROM read_parquet('{SIRIUS_TPCH_DIR}/supplier/*.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW kt AS FROM read_parquet('{TEST_DIR}/key_range_kt.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW kt2 AS FROM read_parquet('{TEST_DIR}/key_range_kt2.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW kn AS FROM read_parquet('{TEST_DIR}/key_range_kn.parquet');
+
+statement ok
+CREATE OR REPLACE VIEW ku AS FROM read_parquet('{TEST_DIR}/key_range_ku.parquet');
+
+# The runner's DuckDB answers first; every distributed run must match it.
+query IIII rowsort q_3
+select
+  l.l_orderkey,
+  sum(l.l_extendedprice * (1 - l.l_discount)) as revenue,
+  o.o_orderdate,
+  o.o_shippriority
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  c.c_mktsegment = 'HOUSEHOLD'
+  and c.c_custkey = o.o_custkey
+  and l.l_orderkey = o.o_orderkey
+  and o.o_orderdate < date '1995-03-25'
+  and l.l_shipdate > date '1995-03-25'
+group by
+  l.l_orderkey,
+  o.o_orderdate,
+  o.o_shippriority
+order by
+  revenue desc,
+  o.o_orderdate
+limit 10;
+----
+
+query II rowsort q_4
+select
+  o.o_orderpriority,
+  count(*) as order_count
+from
+  orders o
+where
+  o.o_orderdate >= date '1996-10-01'
+  and o.o_orderdate < date '1997-01-01'
+  and
+  exists (
+    select
+      *
+    from
+      lineitem l
+    where
+      l.l_orderkey = o.o_orderkey
+      and l.l_commitdate < l.l_receiptdate
+  )
+group by
+  o.o_orderpriority
+order by
+  o.o_orderpriority;
+----
+
+query III rowsort q_12
+select
+  l.l_shipmode,
+  sum(case
+    when o.o_orderpriority = '1-URGENT'
+      or o.o_orderpriority = '2-HIGH'
+      then 1
+    else 0
+  end) as high_line_count,
+  sum(case
+    when o.o_orderpriority <> '1-URGENT'
+      and o.o_orderpriority <> '2-HIGH'
+      then 1
+    else 0
+  end) as low_line_count
+from
+  orders o,
+  lineitem l
+where
+  o.o_orderkey = l.l_orderkey
+  and l.l_shipmode in ('TRUCK', 'REG AIR')
+  and l.l_commitdate < l.l_receiptdate
+  and l.l_shipdate < l.l_commitdate
+  and l.l_receiptdate >= date '1994-01-01'
+  and l.l_receiptdate < date '1995-01-01'
+group by
+  l.l_shipmode
+order by
+  l.l_shipmode;
+----
+
+query IIIIII rowsort q_18
+select
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice,
+  sum(l.l_quantity)
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  o.o_orderkey in (
+    select
+      l_orderkey
+    from
+      lineitem
+    group by
+      l_orderkey having
+        sum(l_quantity) > 300
+  )
+  and c.c_custkey = o.o_custkey
+  and o.o_orderkey = l.l_orderkey
+group by
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice
+order by
+  o.o_totalprice desc,
+  o.o_orderdate
+limit 100;
+----
+
+query II rowsort q_21
+select
+  s.s_name,
+  count(*) as numwait
+from
+  supplier s,
+  lineitem l1,
+  orders o,
+  nation n
+where
+  s.s_suppkey = l1.l_suppkey
+  and o.o_orderkey = l1.l_orderkey
+  and o.o_orderstatus = 'F'
+  and l1.l_receiptdate > l1.l_commitdate
+  and exists (
+    select
+      *
+    from
+      lineitem l2
+    where
+      l2.l_orderkey = l1.l_orderkey
+      and l2.l_suppkey <> l1.l_suppkey
+  )
+  and not exists (
+    select
+      *
+    from
+      lineitem l3
+    where
+      l3.l_orderkey = l1.l_orderkey
+      and l3.l_suppkey <> l1.l_suppkey
+      and l3.l_receiptdate > l3.l_commitdate
+  )
+  and s.s_nationkey = n.n_nationkey
+  and n.n_name = 'BRAZIL'
+group by
+  s.s_name
+order by
+  numwait desc,
+  s.s_name
+limit 100;
+----
+
+query III rowsort q_tie_group
+SELECT k, count(*), sum(v) FROM kt GROUP BY k;
+----
+
+query III rowsort q_tie_join
+SELECT a.k, count(*), sum(a.v * b.v) FROM kt a JOIN kt2 b ON a.k = b.k GROUP BY a.k;
+----
+
+query III rowsort q_null_group
+SELECT k, count(*), sum(v) FROM kn GROUP BY k;
+----
+
+query II rowsort q_null_join
+SELECT count(*), sum(a.v + b.v) FROM kn a JOIN kt b ON a.k = b.k;
+----
+
+query III rowsort q_null_left_join
+SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JOIN kt b ON a.k = b.k;
+----
+
+query III rowsort q_unsorted_partner
+SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL;
+----
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_sirius_extension = '{SIRIUS_EXTENSION_PATH}';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/key_range_2_false';
+
+# 2 workers on GPU 0, key-range splits off.
+query I
+SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 19870, exchange_base_port := 27870) WHERE state = 'up';
+----
+2
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW customer AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/customer/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW lineitem AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/lineitem/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW nation AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/nation/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW orders AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/orders/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW part AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/part/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW partsupp AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/partsupp/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW region AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/region/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW supplier AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/supplier/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt AS FROM read_parquet(''{TEST_DIR}/key_range_kt.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt2 AS FROM read_parquet(''{TEST_DIR}/key_range_kt2.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kn AS FROM read_parquet(''{TEST_DIR}/key_range_kn.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('SET distributed_key_range_splits = false');
+
+query IIII rowsort q_3
+FROM sirius_gateway_run('select
+  l.l_orderkey,
+  sum(l.l_extendedprice * (1 - l.l_discount)) as revenue,
+  o.o_orderdate,
+  o.o_shippriority
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  c.c_mktsegment = ''HOUSEHOLD''
+  and c.c_custkey = o.o_custkey
+  and l.l_orderkey = o.o_orderkey
+  and o.o_orderdate < date ''1995-03-25''
+  and l.l_shipdate > date ''1995-03-25''
+group by
+  l.l_orderkey,
+  o.o_orderdate,
+  o.o_shippriority
+order by
+  revenue desc,
+  o.o_orderdate
+limit 10');
+----
+
+query II rowsort q_4
+FROM sirius_gateway_run('select
+  o.o_orderpriority,
+  count(*) as order_count
+from
+  orders o
+where
+  o.o_orderdate >= date ''1996-10-01''
+  and o.o_orderdate < date ''1997-01-01''
+  and
+  exists (
+    select
+      *
+    from
+      lineitem l
+    where
+      l.l_orderkey = o.o_orderkey
+      and l.l_commitdate < l.l_receiptdate
+  )
+group by
+  o.o_orderpriority
+order by
+  o.o_orderpriority');
+----
+
+query III rowsort q_12
+FROM sirius_gateway_run('select
+  l.l_shipmode,
+  sum(case
+    when o.o_orderpriority = ''1-URGENT''
+      or o.o_orderpriority = ''2-HIGH''
+      then 1
+    else 0
+  end) as high_line_count,
+  sum(case
+    when o.o_orderpriority <> ''1-URGENT''
+      and o.o_orderpriority <> ''2-HIGH''
+      then 1
+    else 0
+  end) as low_line_count
+from
+  orders o,
+  lineitem l
+where
+  o.o_orderkey = l.l_orderkey
+  and l.l_shipmode in (''TRUCK'', ''REG AIR'')
+  and l.l_commitdate < l.l_receiptdate
+  and l.l_shipdate < l.l_commitdate
+  and l.l_receiptdate >= date ''1994-01-01''
+  and l.l_receiptdate < date ''1995-01-01''
+group by
+  l.l_shipmode
+order by
+  l.l_shipmode');
+----
+
+query IIIIII rowsort q_18
+FROM sirius_gateway_run('select
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice,
+  sum(l.l_quantity)
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  o.o_orderkey in (
+    select
+      l_orderkey
+    from
+      lineitem
+    group by
+      l_orderkey having
+        sum(l_quantity) > 300
+  )
+  and c.c_custkey = o.o_custkey
+  and o.o_orderkey = l.l_orderkey
+group by
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice
+order by
+  o.o_totalprice desc,
+  o.o_orderdate
+limit 100');
+----
+
+query II rowsort q_21
+FROM sirius_gateway_run('select
+  s.s_name,
+  count(*) as numwait
+from
+  supplier s,
+  lineitem l1,
+  orders o,
+  nation n
+where
+  s.s_suppkey = l1.l_suppkey
+  and o.o_orderkey = l1.l_orderkey
+  and o.o_orderstatus = ''F''
+  and l1.l_receiptdate > l1.l_commitdate
+  and exists (
+    select
+      *
+    from
+      lineitem l2
+    where
+      l2.l_orderkey = l1.l_orderkey
+      and l2.l_suppkey <> l1.l_suppkey
+  )
+  and not exists (
+    select
+      *
+    from
+      lineitem l3
+    where
+      l3.l_orderkey = l1.l_orderkey
+      and l3.l_suppkey <> l1.l_suppkey
+      and l3.l_receiptdate > l3.l_commitdate
+  )
+  and s.s_nationkey = n.n_nationkey
+  and n.n_name = ''BRAZIL''
+group by
+  s.s_name
+order by
+  numwait desc,
+  s.s_name
+limit 100');
+----
+
+query III rowsort q_tie_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kt GROUP BY k');
+----
+
+query III rowsort q_tie_join
+FROM sirius_gateway_run('SELECT a.k, count(*), sum(a.v * b.v) FROM kt a JOIN kt2 b ON a.k = b.k GROUP BY a.k');
+----
+
+query III rowsort q_null_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kn GROUP BY k');
+----
+
+query II rowsort q_null_join
+FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v) FROM kn a JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_null_left_join
+FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_unsorted_partner
+FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/key_range_2_true';
+
+# 2 workers on GPU 0, key-range splits on.
+query I
+SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 19880, exchange_base_port := 27880) WHERE state = 'up';
+----
+2
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW customer AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/customer/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW lineitem AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/lineitem/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW nation AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/nation/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW orders AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/orders/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW part AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/part/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW partsupp AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/partsupp/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW region AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/region/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW supplier AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/supplier/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt AS FROM read_parquet(''{TEST_DIR}/key_range_kt.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt2 AS FROM read_parquet(''{TEST_DIR}/key_range_kt2.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kn AS FROM read_parquet(''{TEST_DIR}/key_range_kn.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('SET distributed_key_range_splits = true');
+
+query IIII rowsort q_3
+FROM sirius_gateway_run('select
+  l.l_orderkey,
+  sum(l.l_extendedprice * (1 - l.l_discount)) as revenue,
+  o.o_orderdate,
+  o.o_shippriority
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  c.c_mktsegment = ''HOUSEHOLD''
+  and c.c_custkey = o.o_custkey
+  and l.l_orderkey = o.o_orderkey
+  and o.o_orderdate < date ''1995-03-25''
+  and l.l_shipdate > date ''1995-03-25''
+group by
+  l.l_orderkey,
+  o.o_orderdate,
+  o.o_shippriority
+order by
+  revenue desc,
+  o.o_orderdate
+limit 10');
+----
+
+query II rowsort q_4
+FROM sirius_gateway_run('select
+  o.o_orderpriority,
+  count(*) as order_count
+from
+  orders o
+where
+  o.o_orderdate >= date ''1996-10-01''
+  and o.o_orderdate < date ''1997-01-01''
+  and
+  exists (
+    select
+      *
+    from
+      lineitem l
+    where
+      l.l_orderkey = o.o_orderkey
+      and l.l_commitdate < l.l_receiptdate
+  )
+group by
+  o.o_orderpriority
+order by
+  o.o_orderpriority');
+----
+
+query III rowsort q_12
+FROM sirius_gateway_run('select
+  l.l_shipmode,
+  sum(case
+    when o.o_orderpriority = ''1-URGENT''
+      or o.o_orderpriority = ''2-HIGH''
+      then 1
+    else 0
+  end) as high_line_count,
+  sum(case
+    when o.o_orderpriority <> ''1-URGENT''
+      and o.o_orderpriority <> ''2-HIGH''
+      then 1
+    else 0
+  end) as low_line_count
+from
+  orders o,
+  lineitem l
+where
+  o.o_orderkey = l.l_orderkey
+  and l.l_shipmode in (''TRUCK'', ''REG AIR'')
+  and l.l_commitdate < l.l_receiptdate
+  and l.l_shipdate < l.l_commitdate
+  and l.l_receiptdate >= date ''1994-01-01''
+  and l.l_receiptdate < date ''1995-01-01''
+group by
+  l.l_shipmode
+order by
+  l.l_shipmode');
+----
+
+query IIIIII rowsort q_18
+FROM sirius_gateway_run('select
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice,
+  sum(l.l_quantity)
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  o.o_orderkey in (
+    select
+      l_orderkey
+    from
+      lineitem
+    group by
+      l_orderkey having
+        sum(l_quantity) > 300
+  )
+  and c.c_custkey = o.o_custkey
+  and o.o_orderkey = l.l_orderkey
+group by
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice
+order by
+  o.o_totalprice desc,
+  o.o_orderdate
+limit 100');
+----
+
+query II rowsort q_21
+FROM sirius_gateway_run('select
+  s.s_name,
+  count(*) as numwait
+from
+  supplier s,
+  lineitem l1,
+  orders o,
+  nation n
+where
+  s.s_suppkey = l1.l_suppkey
+  and o.o_orderkey = l1.l_orderkey
+  and o.o_orderstatus = ''F''
+  and l1.l_receiptdate > l1.l_commitdate
+  and exists (
+    select
+      *
+    from
+      lineitem l2
+    where
+      l2.l_orderkey = l1.l_orderkey
+      and l2.l_suppkey <> l1.l_suppkey
+  )
+  and not exists (
+    select
+      *
+    from
+      lineitem l3
+    where
+      l3.l_orderkey = l1.l_orderkey
+      and l3.l_suppkey <> l1.l_suppkey
+      and l3.l_receiptdate > l3.l_commitdate
+  )
+  and s.s_nationkey = n.n_nationkey
+  and n.n_name = ''BRAZIL''
+group by
+  s.s_name
+order by
+  numwait desc,
+  s.s_name
+limit 100');
+----
+
+query III rowsort q_tie_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kt GROUP BY k');
+----
+
+query III rowsort q_tie_join
+FROM sirius_gateway_run('SELECT a.k, count(*), sum(a.v * b.v) FROM kt a JOIN kt2 b ON a.k = b.k GROUP BY a.k');
+----
+
+query III rowsort q_null_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kn GROUP BY k');
+----
+
+query II rowsort q_null_join
+FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v) FROM kn a JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_null_left_join
+FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_unsorted_partner
+FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/key_range_4_false';
+
+# 4 workers on GPU 0, key-range splits off.
+query I
+SELECT count(*) FROM sirius_gateway_start(4, gpus := '0,0,0,0', quack_base_port := 19890, exchange_base_port := 27890) WHERE state = 'up';
+----
+4
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW customer AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/customer/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW lineitem AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/lineitem/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW nation AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/nation/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW orders AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/orders/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW part AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/part/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW partsupp AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/partsupp/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW region AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/region/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW supplier AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/supplier/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt AS FROM read_parquet(''{TEST_DIR}/key_range_kt.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt2 AS FROM read_parquet(''{TEST_DIR}/key_range_kt2.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kn AS FROM read_parquet(''{TEST_DIR}/key_range_kn.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('SET distributed_key_range_splits = false');
+
+query IIII rowsort q_3
+FROM sirius_gateway_run('select
+  l.l_orderkey,
+  sum(l.l_extendedprice * (1 - l.l_discount)) as revenue,
+  o.o_orderdate,
+  o.o_shippriority
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  c.c_mktsegment = ''HOUSEHOLD''
+  and c.c_custkey = o.o_custkey
+  and l.l_orderkey = o.o_orderkey
+  and o.o_orderdate < date ''1995-03-25''
+  and l.l_shipdate > date ''1995-03-25''
+group by
+  l.l_orderkey,
+  o.o_orderdate,
+  o.o_shippriority
+order by
+  revenue desc,
+  o.o_orderdate
+limit 10');
+----
+
+query II rowsort q_4
+FROM sirius_gateway_run('select
+  o.o_orderpriority,
+  count(*) as order_count
+from
+  orders o
+where
+  o.o_orderdate >= date ''1996-10-01''
+  and o.o_orderdate < date ''1997-01-01''
+  and
+  exists (
+    select
+      *
+    from
+      lineitem l
+    where
+      l.l_orderkey = o.o_orderkey
+      and l.l_commitdate < l.l_receiptdate
+  )
+group by
+  o.o_orderpriority
+order by
+  o.o_orderpriority');
+----
+
+query III rowsort q_12
+FROM sirius_gateway_run('select
+  l.l_shipmode,
+  sum(case
+    when o.o_orderpriority = ''1-URGENT''
+      or o.o_orderpriority = ''2-HIGH''
+      then 1
+    else 0
+  end) as high_line_count,
+  sum(case
+    when o.o_orderpriority <> ''1-URGENT''
+      and o.o_orderpriority <> ''2-HIGH''
+      then 1
+    else 0
+  end) as low_line_count
+from
+  orders o,
+  lineitem l
+where
+  o.o_orderkey = l.l_orderkey
+  and l.l_shipmode in (''TRUCK'', ''REG AIR'')
+  and l.l_commitdate < l.l_receiptdate
+  and l.l_shipdate < l.l_commitdate
+  and l.l_receiptdate >= date ''1994-01-01''
+  and l.l_receiptdate < date ''1995-01-01''
+group by
+  l.l_shipmode
+order by
+  l.l_shipmode');
+----
+
+query IIIIII rowsort q_18
+FROM sirius_gateway_run('select
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice,
+  sum(l.l_quantity)
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  o.o_orderkey in (
+    select
+      l_orderkey
+    from
+      lineitem
+    group by
+      l_orderkey having
+        sum(l_quantity) > 300
+  )
+  and c.c_custkey = o.o_custkey
+  and o.o_orderkey = l.l_orderkey
+group by
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice
+order by
+  o.o_totalprice desc,
+  o.o_orderdate
+limit 100');
+----
+
+query II rowsort q_21
+FROM sirius_gateway_run('select
+  s.s_name,
+  count(*) as numwait
+from
+  supplier s,
+  lineitem l1,
+  orders o,
+  nation n
+where
+  s.s_suppkey = l1.l_suppkey
+  and o.o_orderkey = l1.l_orderkey
+  and o.o_orderstatus = ''F''
+  and l1.l_receiptdate > l1.l_commitdate
+  and exists (
+    select
+      *
+    from
+      lineitem l2
+    where
+      l2.l_orderkey = l1.l_orderkey
+      and l2.l_suppkey <> l1.l_suppkey
+  )
+  and not exists (
+    select
+      *
+    from
+      lineitem l3
+    where
+      l3.l_orderkey = l1.l_orderkey
+      and l3.l_suppkey <> l1.l_suppkey
+      and l3.l_receiptdate > l3.l_commitdate
+  )
+  and s.s_nationkey = n.n_nationkey
+  and n.n_name = ''BRAZIL''
+group by
+  s.s_name
+order by
+  numwait desc,
+  s.s_name
+limit 100');
+----
+
+query III rowsort q_tie_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kt GROUP BY k');
+----
+
+query III rowsort q_tie_join
+FROM sirius_gateway_run('SELECT a.k, count(*), sum(a.v * b.v) FROM kt a JOIN kt2 b ON a.k = b.k GROUP BY a.k');
+----
+
+query III rowsort q_null_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kn GROUP BY k');
+----
+
+query II rowsort q_null_join
+FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v) FROM kn a JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_null_left_join
+FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_unsorted_partner
+FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/key_range_4_true';
+
+# 4 workers on GPU 0, key-range splits on.
+query I
+SELECT count(*) FROM sirius_gateway_start(4, gpus := '0,0,0,0', quack_base_port := 19900, exchange_base_port := 27900) WHERE state = 'up';
+----
+4
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW customer AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/customer/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW lineitem AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/lineitem/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW nation AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/nation/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW orders AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/orders/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW part AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/part/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW partsupp AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/partsupp/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW region AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/region/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW supplier AS FROM read_parquet(''{SIRIUS_TPCH_DIR}/supplier/*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt AS FROM read_parquet(''{TEST_DIR}/key_range_kt.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kt2 AS FROM read_parquet(''{TEST_DIR}/key_range_kt2.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW kn AS FROM read_parquet(''{TEST_DIR}/key_range_kn.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW ku AS FROM read_parquet(''{TEST_DIR}/key_range_ku.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('SET distributed_key_range_splits = true');
+
+query IIII rowsort q_3
+FROM sirius_gateway_run('select
+  l.l_orderkey,
+  sum(l.l_extendedprice * (1 - l.l_discount)) as revenue,
+  o.o_orderdate,
+  o.o_shippriority
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  c.c_mktsegment = ''HOUSEHOLD''
+  and c.c_custkey = o.o_custkey
+  and l.l_orderkey = o.o_orderkey
+  and o.o_orderdate < date ''1995-03-25''
+  and l.l_shipdate > date ''1995-03-25''
+group by
+  l.l_orderkey,
+  o.o_orderdate,
+  o.o_shippriority
+order by
+  revenue desc,
+  o.o_orderdate
+limit 10');
+----
+
+query II rowsort q_4
+FROM sirius_gateway_run('select
+  o.o_orderpriority,
+  count(*) as order_count
+from
+  orders o
+where
+  o.o_orderdate >= date ''1996-10-01''
+  and o.o_orderdate < date ''1997-01-01''
+  and
+  exists (
+    select
+      *
+    from
+      lineitem l
+    where
+      l.l_orderkey = o.o_orderkey
+      and l.l_commitdate < l.l_receiptdate
+  )
+group by
+  o.o_orderpriority
+order by
+  o.o_orderpriority');
+----
+
+query III rowsort q_12
+FROM sirius_gateway_run('select
+  l.l_shipmode,
+  sum(case
+    when o.o_orderpriority = ''1-URGENT''
+      or o.o_orderpriority = ''2-HIGH''
+      then 1
+    else 0
+  end) as high_line_count,
+  sum(case
+    when o.o_orderpriority <> ''1-URGENT''
+      and o.o_orderpriority <> ''2-HIGH''
+      then 1
+    else 0
+  end) as low_line_count
+from
+  orders o,
+  lineitem l
+where
+  o.o_orderkey = l.l_orderkey
+  and l.l_shipmode in (''TRUCK'', ''REG AIR'')
+  and l.l_commitdate < l.l_receiptdate
+  and l.l_shipdate < l.l_commitdate
+  and l.l_receiptdate >= date ''1994-01-01''
+  and l.l_receiptdate < date ''1995-01-01''
+group by
+  l.l_shipmode
+order by
+  l.l_shipmode');
+----
+
+query IIIIII rowsort q_18
+FROM sirius_gateway_run('select
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice,
+  sum(l.l_quantity)
+from
+  customer c,
+  orders o,
+  lineitem l
+where
+  o.o_orderkey in (
+    select
+      l_orderkey
+    from
+      lineitem
+    group by
+      l_orderkey having
+        sum(l_quantity) > 300
+  )
+  and c.c_custkey = o.o_custkey
+  and o.o_orderkey = l.l_orderkey
+group by
+  c.c_name,
+  c.c_custkey,
+  o.o_orderkey,
+  o.o_orderdate,
+  o.o_totalprice
+order by
+  o.o_totalprice desc,
+  o.o_orderdate
+limit 100');
+----
+
+query II rowsort q_21
+FROM sirius_gateway_run('select
+  s.s_name,
+  count(*) as numwait
+from
+  supplier s,
+  lineitem l1,
+  orders o,
+  nation n
+where
+  s.s_suppkey = l1.l_suppkey
+  and o.o_orderkey = l1.l_orderkey
+  and o.o_orderstatus = ''F''
+  and l1.l_receiptdate > l1.l_commitdate
+  and exists (
+    select
+      *
+    from
+      lineitem l2
+    where
+      l2.l_orderkey = l1.l_orderkey
+      and l2.l_suppkey <> l1.l_suppkey
+  )
+  and not exists (
+    select
+      *
+    from
+      lineitem l3
+    where
+      l3.l_orderkey = l1.l_orderkey
+      and l3.l_suppkey <> l1.l_suppkey
+      and l3.l_receiptdate > l3.l_commitdate
+  )
+  and s.s_nationkey = n.n_nationkey
+  and n.n_name = ''BRAZIL''
+group by
+  s.s_name
+order by
+  numwait desc,
+  s.s_name
+limit 100');
+----
+
+query III rowsort q_tie_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kt GROUP BY k');
+----
+
+query III rowsort q_tie_join
+FROM sirius_gateway_run('SELECT a.k, count(*), sum(a.v * b.v) FROM kt a JOIN kt2 b ON a.k = b.k GROUP BY a.k');
+----
+
+query III rowsort q_null_group
+FROM sirius_gateway_run('SELECT k, count(*), sum(v) FROM kn GROUP BY k');
+----
+
+query II rowsort q_null_join
+FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v) FROM kn a JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_null_left_join
+FROM sirius_gateway_run('SELECT count(*), count(b.k), sum(a.v) FROM kn a LEFT JOIN kt b ON a.k = b.k');
+----
+
+query III rowsort q_unsorted_partner
+FROM sirius_gateway_run('SELECT u.k % 10, count(*), sum(a.v) FROM kt a JOIN ku u ON a.k = u.k GROUP BY ALL');
+----
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0
