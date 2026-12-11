@@ -2,7 +2,6 @@ target_sources(
   sirius_objects
   PRIVATE aggregate/aggregate_op_util.cpp
           aggregate/stddev.cpp
-          aggregate/group_key_labels.cpp
           aggregate/carried_columns.cpp
           aggregate/gpu_aggregate_impl.cpp
           window/aggregate_plan.cpp
@@ -106,6 +105,7 @@ target_sources(
           sirius_physical_sort_partition.cpp
           sirius_physical_sort_sample.cpp
           sort_key_sample.cpp
+          pipeline_wake.cpp
           distributed/sample_all_gather_boundaries.cpp
           distributed/bloom_all_gather_merge.cpp
           sirius_physical_table_scan.cpp
@@ -116,6 +116,7 @@ target_sources(
           aggregate/average.cu
           aggregate/wide_integer_sum.cu
           join/kept_build_marks.cu
+          join/output_slices.cu
           partition/crc32_partition_hash.cu
           replicate/gpu_replicate_impl.cu
           scan/equality_delete_mask.cu)

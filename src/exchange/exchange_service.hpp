@@ -18,6 +18,7 @@
 
 #include "exchange/transport.hpp"
 
+#include <chrono>
 #include <exception>
 #include <map>
 #include <memory>
@@ -43,8 +44,13 @@ class inbound {
   /// Worker @p from will send no more.
   virtual void on_end(worker_t from) = 0;
   /// The exchange failed. A batch callback already selected for delivery may still run
-  /// concurrently or afterward.
+  /// concurrently or afterward. A throw is logged and goes no further, so the other receivers and
+  /// the peers are still told; on attach() replay it goes to the caller instead.
   virtual void on_error(std::exception_ptr error) = 0;
+  /// The time, from the transport's engine thread, about every transport::options::tick_interval
+  /// while attached: for a receiver that gives up at a deadline. A throw fails the stream's query
+  /// on every worker, as one from on_batch() or on_end() does.
+  virtual void on_tick(std::chrono::steady_clock::time_point /*now*/) {}
 };
 
 /**
@@ -58,6 +64,7 @@ class inbound {
  */
 class exchange_service {
  public:
+  /// @param opts Its on_tick, if set, still runs, before the receivers are told the time.
   exchange_service(fabric& fabric,
                    frame_ring& send,
                    frame_ring& recv,
@@ -122,6 +129,8 @@ class exchange_service {
   };
 
   [[nodiscard]] std::shared_ptr<inbound> receiver_of(stream_id stream, held event);
+  /// Tells every attached receiver the time. Finding them allocates nothing.
+  void tick_receivers(std::chrono::steady_clock::time_point now);
   void throw_if_failed();
   /// The transport, held for the length of a call into it; null once shut down.
   [[nodiscard]] std::shared_ptr<transport> running_transport();

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "../operator/operator_test_utils.hpp"
 #include "cudf/parquet_metadata_compat.hpp"
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
@@ -21,18 +22,27 @@
 
 #include <catch.hpp>
 #include <io/parquet_helpers.hpp>
+#include <op/scan/field_id_mapping.hpp>
 #include <op/scan/parquet_metadata.hpp>
 #include <op/scan/table_scan/parquet_physical_profile.hpp>
 #include <scan_manager/sirius_scan_manager.hpp>
 #include <sirius_context.hpp>
+#include <utils/bound_projection_fixture.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <numeric>
+#include <set>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
 
 namespace {
 using namespace sirius::op::scan;
@@ -94,7 +104,277 @@ struct footer_fixture {
       metadata, encryption, contract, projection, retained, semantic);
   }
 };
+
+pq::FileMetaData one_group_footer(std::initializer_list<std::pair<std::string, pq::Type>> leaves,
+                                  std::string const& struct_name = {})
+{
+  pq::FileMetaData meta{};
+  meta.num_rows     = 1;
+  auto& group       = meta.row_groups.emplace_back();
+  group.num_rows    = 1;
+  auto& root        = meta.schema.emplace_back();
+  root.name         = "schema";
+  root.type         = pq::Type::UNDEFINED;
+  root.num_children = struct_name.empty() ? leaves.size() : 1;
+  if (!struct_name.empty()) {
+    auto& node           = meta.schema.emplace_back();
+    node.name            = struct_name;
+    node.type            = pq::Type::UNDEFINED;
+    node.repetition_type = pq::FieldRepetitionType::OPTIONAL;
+    node.num_children    = leaves.size();
+  }
+  for (auto const& [name, type] : leaves) {
+    auto& field           = meta.schema.emplace_back();
+    field.name            = name;
+    field.type            = type;
+    field.num_children    = 0;
+    field.repetition_type = pq::FieldRepetitionType::OPTIONAL;
+    if (type == pq::Type::FIXED_LEN_BYTE_ARRAY) {
+      field.type_length       = 17;
+      field.converted_type    = pq::ConvertedType::DECIMAL;
+      field.decimal_precision = 39;
+      field.decimal_scale     = 0;
+    }
+    auto& chunk               = group.columns.emplace_back();
+    chunk.schema_idx          = static_cast<int>(meta.schema.size() - 1);
+    chunk.meta_data.type      = type;
+    chunk.meta_data.codec     = pq::Compression::UNCOMPRESSED;
+    chunk.meta_data.encodings = {pq::Encoding::PLAIN};
+    if (!struct_name.empty()) chunk.meta_data.path_in_schema.push_back(struct_name);
+    chunk.meta_data.path_in_schema.push_back(name);
+  }
+  return meta;
+}
+
+// These reads all retain one row group. An empty expected set denotes a type refusal,
+// never a successful empty read.
+void check_root_profile(pq::FileMetaData const& meta,
+                        std::string const& name,
+                        bool natural_read,
+                        std::initializer_list<pq::Type> expected,
+                        duckdb::LogicalType const& bound = duckdb::LogicalType::BIGINT)
+{
+  CAPTURE(name, natural_read);
+  bound_table_scan contract;
+  contract.contract_id = 73;
+  contract.profiles    = std::make_shared<physical_profile_table>();
+  effective_reader_projection projection;
+  projection.names        = {name};
+  projection.bound_types  = {bound};
+  projection.projected    = {0};
+  projection.natural_read = natural_read;
+  std::array<std::size_t, 1> retained{0};
+  auto result =
+    check_parquet_split_profile(meta, {.complete = true}, contract, projection, retained, {true});
+  if (expected.size() == 0) {
+    REQUIRE_FALSE(result.approved);
+    CHECK(result.reason == verdict_reason::parquet_type_unqualified);
+    CHECK(result.type_mismatches == 0);
+    CHECK(result.profile == 0);
+    CHECK_FALSE(contract.profiles->contains(1));
+    return;
+  }
+  REQUIRE(result.approved);
+  REQUIRE(contract.profiles->contains(result.profile));
+  CHECK(result.validation.test(static_cast<unsigned>(later_check::profile_per_file)));
+  std::multiset<pq::Type> actual;
+  for (auto const& column : contract.profiles->get(result.profile).columns) {
+    CHECK(column.checked_chunks == 1);
+    actual.insert(static_cast<pq::Type>(column.type));
+  }
+  CHECK(actual == std::multiset<pq::Type>(expected));
+}
 }  // namespace
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Parquet declared schema rejects INTEGER for a stored Null logical type",
+                 "[scan][parquet][profile][integration]")
+{
+  sirius::test::scratch_dir scratch("declared_null");
+  auto path     = sirius::test::write_bound_projection(scratch, "null");
+  auto& manager = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  auto source   = manager.create_datasource(path);
+  REQUIRE(source);
+  auto footer =
+    resolve_parquet_metadata(*source, 0, path, cudf::io::parquet_reader_options::builder().build());
+  std::array<std::string, 1> names{"n"};
+  std::array<duckdb::LogicalType, 1> types{duckdb::LogicalType::INTEGER};
+  auto result = check_declared_parquet_schema(
+    *footer->file_metadata(), names, types, footer->original_logical_annotations);
+  CHECK_FALSE(result.approved);
+  CHECK(result.reason == verdict_reason::parquet_type_unqualified);
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Parquet declared roots conflict only with exact nested paths",
+                 "[scan][parquet][profile][integration]")
+{
+  sirius::test::scratch_dir scratch("declared_paths");
+  auto& manager = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  auto check    = [&](std::string const& kind, std::vector<std::pair<std::string, bool>> cases) {
+    auto path   = sirius::test::write_bound_projection(scratch, kind);
+    auto source = manager.create_datasource(path);
+    REQUIRE(source);
+    auto footer = resolve_parquet_metadata(
+      *source, 0, path, cudf::io::parquet_reader_options::builder().build());
+    std::unordered_set<std::string_view> candidates, expected;
+    auto const& meta = *footer->file_metadata();
+    for (auto const& [name, ambiguous] : cases) {
+      CAPTURE(name);
+      std::array<std::string, 1> names{name};
+      std::array<duckdb::LogicalType, 1> types{duckdb::LogicalType::BIGINT};
+      candidates.insert(name);
+      if (ambiguous) expected.insert(name);
+      CHECK(sirius::io::parquet_helpers::names_nested_field(meta, name) == ambiguous);
+      auto result =
+        check_declared_parquet_schema(meta, names, types, footer->original_logical_annotations);
+      CHECK(result.approved == !ambiguous);
+      CHECK(result.reason ==
+            (ambiguous ? verdict_reason::parquet_type_unqualified : verdict_reason::none));
+    }
+    CHECK(sirius::io::parquet_helpers::nested_field_paths_among(meta, candidates) == expected);
+    CHECK(sirius::io::parquet_helpers::nested_field_paths_among(meta, {}).empty());
+  };
+  check("paths", {{"a.b.c", true}, {"a.d.e", true}, {"xs.list.element", true}, {"A.b.c", false}});
+  check("near-paths", {{"ab.c", false}, {"a.b", false}});
+}
+
+TEST_CASE("Parquet wide dotted roots are unambiguous unless a nested path matches",
+          "[scan][parquet][profile]")
+{
+  constexpr int width = 4096;
+  pq::FileMetaData meta{};
+  auto& root        = meta.schema.emplace_back();
+  root.name         = "schema";
+  root.num_children = width;
+  std::vector<std::string> names;
+  std::vector<duckdb::LogicalType> types(width, duckdb::LogicalType::BIGINT);
+  for (int i = 0; i < width; ++i) {
+    meta.schema[0].children_idx.push_back(static_cast<int>(meta.schema.size()));
+    auto& field      = meta.schema.emplace_back();
+    field.name       = "group." + std::to_string(i);
+    field.type       = pq::Type::INT64;
+    field.parent_idx = 0;
+    names.push_back(field.name);
+  }
+  auto check    = [&] { return check_declared_parquet_schema(meta, names, types); };
+  auto accepted = check();
+  REQUIRE(accepted.approved);
+  CHECK(accepted.validation.test(static_cast<unsigned>(later_check::schema_per_file)));
+
+  meta.schema[0].children_idx.push_back(width + 1);
+  ++meta.schema[0].num_children;
+  auto& group        = meta.schema.emplace_back();
+  group.name         = "group";
+  group.parent_idx   = 0;
+  group.num_children = 1;
+  group.children_idx.push_back(width + 2);
+  auto& child      = meta.schema.emplace_back();
+  child.name       = "4095";
+  child.type       = pq::Type::INT64;
+  child.parent_idx = width + 1;
+  auto refused     = check();
+  CHECK_FALSE(refused.approved);
+  CHECK(refused.reason == verdict_reason::parquet_type_unqualified);
+  CHECK_FALSE(refused.validation.test(static_cast<unsigned>(later_check::schema_per_file)));
+}
+
+TEST_CASE("Parquet read-name checks distinguish ambiguous paths from near misses",
+          "[scan][parquet][profile][parquet_name_guard]")
+{
+  auto check = [](auto const& meta, std::vector<std::string> names, bool approved) {
+    CAPTURE(names);
+    auto result = check_parquet_read_names(meta, names);
+    CHECK(result.approved == approved);
+    CHECK(result.reason ==
+          (approved ? verdict_reason::none : verdict_reason::parquet_type_unqualified));
+  };
+  auto repeated =
+    one_group_footer({{"x", pq::Type::INT64}, {"X", pq::Type::INT64}, {"k", pq::Type::INT64}});
+  check(repeated, {}, true);
+  check(repeated, {"x"}, false);
+  check(repeated, {"k"}, false);
+
+  auto nested      = one_group_footer({{"b", pq::Type::INT64}}, "a");
+  auto add_literal = [&](std::string name) {
+    auto leaf = nested.schema.back();
+    leaf.name = std::move(name);
+    nested.schema.push_back(std::move(leaf));
+    ++nested.schema.front().num_children;
+  };
+  add_literal("a.b");
+  check(nested, {"a.b"}, false);
+  std::rotate(nested.schema.begin() + 1, nested.schema.end() - 1, nested.schema.end());
+  check(nested, {"a.b"}, false);
+  nested.schema[1].name = "A.b";
+  add_literal("a.bc");
+  check(nested, {"A.b", "a.bc"}, true);
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Parquet footer cache shares one artifact across pandas index settings",
+                 "[scan][parquet][profile][integration]")
+{
+  sirius::test::scratch_dir scratch("pandas_footer");
+  auto path     = sirius::test::write_bound_projection(scratch, "pandas");
+  auto& manager = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  auto source   = manager.create_datasource(path);
+  REQUIRE(source);
+  auto options = cudf::io::parquet_reader_options::builder().build();
+  REQUIRE(options.is_enabled_use_pandas_metadata());
+  bool hit   = true;
+  auto first = resolve_parquet_metadata_with_identity(*source, 0, path, options, &hit);
+  REQUIRE_FALSE(hit);
+  REQUIRE(first.artifact);
+  options.enable_use_pandas_metadata(false);
+  auto next = resolve_parquet_metadata_with_identity(*source, 0, path, options, &hit);
+  CHECK(hit);
+  CHECK(next.identity == first.identity);
+  CHECK(next.artifact == first.artifact);
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Parquet field ID mapping does not prepend a stored pandas index",
+                 "[scan][parquet][profile][integration]")
+{
+  sirius::test::scratch_dir scratch("mapped_index");
+  auto path     = sirius::test::write_bound_projection(scratch, "mapped");
+  auto& manager = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  auto source   = manager.create_datasource(path);
+  REQUIRE(source);
+  bound_table_scan contract;
+  contract.contract_id = 77;
+  contract.profiles    = std::make_shared<physical_profile_table>();
+  auto resolved        = resolve_parquet_metadata_with_identity(
+    *source, contract.contract_id, path, cudf::io::parquet_reader_options::builder().build());
+  auto i64 = cudf::data_type{cudf::type_id::INT64};
+  materialization_program program{contract.contract_id, 1, {i64, i64}, 0, false};
+  program.input_types = program.output_types;
+  auto mapping        = field_id_mapping::compile(
+    resolved.artifact,
+    resolved.identity,
+    program,
+    {{9, duckdb::LogicalType::BIGINT, {}}, {4, duckdb::LogicalType::BIGINT, {}}});
+  REQUIRE(mapping.read_indices() == std::vector<cudf::size_type>{1, 0});
+  auto stream = cudf::get_default_stream();
+  std::array<std::size_t, 1> groups{0};
+  auto batch = materialize_mapped_parquet({source, resolved.artifact->file_metadata(), {0}},
+                                          mapping,
+                                          contract,
+                                          groups,
+                                          stream,
+                                          cudf::get_current_device_resource_ref());
+  auto table = batch.table.view();
+  REQUIRE(table.num_columns() == 2);
+  REQUIRE(table.num_rows() == 2);
+  using sirius::test::operator_utils::copy_column_to_host;
+  for (auto c : {0, 1}) {
+    REQUIRE(table.column(c).type() == i64);
+    REQUIRE(table.column(c).null_count() == 0);
+  }
+  CHECK(copy_column_to_host<int64_t>(table.column(0), stream) == std::vector<int64_t>{17, 31});
+  CHECK(copy_column_to_host<int64_t>(table.column(1), stream) == std::vector<int64_t>{701, 903});
+}
 
 TEST_CASE("Parquet raw footer crypto evidence is complete and bounded", "[scan][parquet][profile]")
 {
@@ -157,6 +437,48 @@ TEST_CASE("Parquet profiles inspect only retained decoded chunks", "[scan][parqu
   CHECK(f.check().reason == verdict_reason::parquet_codec_unsupported);
   f.retained.clear();
   CHECK(f.check().approved);
+}
+
+TEST_CASE("Parquet profiles type every root of a natural read but not an unselected root",
+          "[scan][parquet][profile]")
+{
+  using P = pq::Type;
+  auto wide =
+    one_group_footer({{"id", P::INT64}, {"wide", P::FIXED_LEN_BYTE_ARRAY}, {"flag", P::BOOLEAN}});
+  check_root_profile(wide, "id", false, {P::INT64});
+  check_root_profile(wide, "wide", false, {});
+  check_root_profile(wide, "id", true, {});
+  check_root_profile(wide, "absent", true, {});
+
+  auto readable = one_group_footer({{"id", P::INT64}, {"wide", P::INT32}, {"flag", P::BOOLEAN}});
+  check_root_profile(readable, "id", false, {P::INT64});
+  check_root_profile(readable, "id", true, {P::INT64, P::INT32, P::BOOLEAN});
+  check_root_profile(readable, "absent", true, {P::INT64, P::INT32, P::BOOLEAN});
+}
+
+TEST_CASE("Parquet profiles distinguish duplicate roots from the leaves of one STRUCT",
+          "[scan][parquet][profile]")
+{
+  using P = pq::Type;
+  using T = duckdb::LogicalType;
+  check_root_profile(
+    one_group_footer({{"id", P::INT64}, {"id", P::FIXED_LEN_BYTE_ARRAY}}), "id", false, {});
+  check_root_profile(
+    one_group_footer({{"id", P::FIXED_LEN_BYTE_ARRAY}, {"id", P::INT64}}), "id", false, {});
+  check_root_profile(
+    one_group_footer({{"other", P::BOOLEAN}, {"other", P::FIXED_LEN_BYTE_ARRAY}, {"id", P::INT64}}),
+    "id",
+    false,
+    {P::INT64});
+
+  // By-name SQL reads compare the bound type with the first root, as before.
+  check_root_profile(
+    one_group_footer({{"id", P::INT64}, {"id", P::BOOLEAN}}), "id", false, {P::INT64, P::BOOLEAN});
+  check_root_profile(one_group_footer({{"id", P::INT64}, {"flag", P::BOOLEAN}}, "record"),
+                     "record",
+                     false,
+                     {P::INT64, P::BOOLEAN},
+                     T::STRUCT({{"id", T::BIGINT}, {"flag", T::BOOLEAN}}));
 }
 
 TEST_CASE("Parquet wide schema indexes all leaves and retains one record per signature",

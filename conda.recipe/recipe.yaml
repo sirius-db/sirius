@@ -100,7 +100,7 @@ outputs:
         - zlib
         - asio
         - tomlplusplus
-        - ucx =1.21.0
+        - ucx =1.21.1
       run:
         - libcudf ${{ rapids_version }}.*
         - libcuvs ${{ rapids_version }}.*

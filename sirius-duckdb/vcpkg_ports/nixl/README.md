@@ -6,8 +6,9 @@ environment-provided shared UCX, Abseil, and CUDA runtime libraries. CMake's
 external project downloads, patches, and builds the pinned source during the
 build step. This port uses the static UCX overlay port.
 
-Development builds pin UCX 1.21.0, the newest version compatible with RAPIDS
-26.10 / UCXX 0.52 (which requires UCX <1.22). The static port uses UCX 1.22.0.
+Development builds and the static UCX port both use UCX 1.21.1, the newest
+version compatible with RAPIDS 26.12 / UCXX 0.53 (which requires UCX <1.23,
+excluding 1.22).
 
 Development builds use the transports and dynamically loaded modules provided
 by the environment's UCX package. The static build includes only the transports

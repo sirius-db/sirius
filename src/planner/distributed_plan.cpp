@@ -415,6 +415,12 @@ struct rewriter {
         auto& sink = insert(partition.children[0], std::move(spec), false);
         // The sample, now below the sink, takes its boundaries from every worker's sample.
         install_sort_boundaries(sample, sink, service, stream(), *gpu, sort_sample_bytes);
+        sample.set_query_lifecycle(*lifecycle);
+        // A worker that has its boundaries sends at once, to workers that may not have theirs yet:
+        // SORT_PARTITION gets those rows only once this worker's boundaries are made.
+        expect(*partition.children[0], T::EXCHANGE_SOURCE)
+          .Cast<op::sirius_physical_exchange_source>()
+          .hold_until([&sample] { return sample.boundaries_computed(); });
         return done(placement::ranged);
       }
 
@@ -655,14 +661,16 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              cucascade::memory::memory_space& gpu,
                              std::uint64_t sort_sample_bytes)
 {
-  sample.set_cross_worker_boundaries(
-    std::make_shared<op::sample_all_gather_boundaries>(
-      std::move(service),
-      stream,
-      gpu,
-      sink.spec().column_order,
-      sink.spec().null_precedence,
-      [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }),
-    sort_sample_bytes);
+  sample.set_cross_worker_boundaries(std::make_shared<op::sample_all_gather_boundaries>(
+                                       std::move(service),
+                                       stream,
+                                       gpu,
+                                       sink.spec().column_order,
+                                       sink.spec().null_precedence,
+                                       [&sink](auto boundaries, auto fractions) {
+                                         sink.set_range_boundaries(std::move(boundaries),
+                                                                   std::move(fractions));
+                                       }),
+                                     sort_sample_bytes);
 }
 }  // namespace sirius::planner

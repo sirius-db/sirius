@@ -788,6 +788,7 @@ void transport::run()
   rmm::cuda_set_device_raii const device{rmm::cuda_device_id{e.device}};
   std::vector<fabric_notification> notes;
   auto last_progress = clock::now();
+  auto last_tick     = last_progress;
   try {
     while (true) {
       {
@@ -822,6 +823,10 @@ void transport::run()
         _room.notify_all();
       }
       auto const now = clock::now();
+      if (e.opts.on_tick && now - last_tick >= e.opts.tick_interval) {
+        last_tick = now;
+        e.opts.on_tick(now);
+      }
       if (progress) {
         last_progress = now;
         continue;

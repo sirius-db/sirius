@@ -19,6 +19,7 @@
 #include "exchange/transport.hpp"
 #include "op/sirius_physical_operator.hpp"
 
+#include <functional>
 #include <memory>
 #include <set>
 
@@ -75,8 +76,16 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// Where to make the one empty batch handed on when the stream ends having brought nothing.
   void set_memory_space(cucascade::memory::memory_space& gpu);
 
-  /// Arrivals and the last sender's end schedule this pipeline's source, under a work lease of
-  /// the query lifecycle when there is one.
+  /// Hands out nothing until @p open returns true, for a consumer that needs something this worker
+  /// makes first: SORT_PARTITION cuts by boundaries its SORT_SAMPLE makes, and another worker may
+  /// send rows before this one has them. What arrives meanwhile is kept as usual. A failed
+  /// exchange is still handed on at once. Set while planning. Whatever opens the gate must be a
+  /// task of this worker's producer pipeline: its completion schedules this source, which is when
+  /// the gate is looked at again.
+  void hold_until(std::function<bool()> open);
+
+  /// Once the repository is bound, a closed gate suppresses batch wake-ups. Errors and the last
+  /// sender's end always schedule this source, under a query work lease when there is one.
   void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;
 
   bool is_source() const override { return true; }
@@ -92,8 +101,8 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
-  /// READY with a batch (or an error) to hand out; else WAITING on this worker's unfinished
-  /// producer; else nothing until an arrival schedules it.
+  /// READY with a batch to hand out once the gate of hold_until() is open, or with an error;
+  /// else WAITING on this worker's unfinished producer; else nothing until an arrival schedules it.
   [[nodiscard]] std::optional<task_creation_hint> get_next_task_hint() override;
 
   /// Nothing queued and nothing more to come from any sender. With the base check that this
@@ -119,6 +128,8 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   std::shared_ptr<exchange::exchange_service> _service;
   exchange::stream_id _stream;
   std::shared_ptr<state> _state;
+  /// See hold_until(); none: always open.
+  std::function<bool()> _open;
 };
 
 }  // namespace sirius::op

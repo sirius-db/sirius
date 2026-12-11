@@ -24,6 +24,7 @@
 #include <cuda/stream>
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -42,8 +43,10 @@ struct sort_boundaries {
  * @brief Takes a SORT_SAMPLE's partition boundaries from the samples of every process that runs
  * the same sort, whose inputs hold the rest of its rows.
  *
- * With one set, the operator's boundary task runs even with no input, since the other processes
- * wait for this one's part.
+ * The operator asks in two tasks, so that no thread waits for another process. The first gives
+ * this process's sample (share()). The second makes the boundaries (make()), and is created once
+ * every process has given its sample (ready()). With one set, the first task runs even with no
+ * input, since the other processes wait for this one's part.
  */
 class cross_worker_sort_boundaries {
  public:
@@ -59,15 +62,42 @@ class cross_worker_sort_boundaries {
     //! Partitions this process keeps, at most.
     std::size_t num_parts = 1;
     telemetry::batch_telemetry_info telemetry;
+    //! Whether make() may cut inside the rows equal to a boundary: it then returns
+    //! sort_boundaries::equal_key_fractions.
+    bool split_equal_keys = false;
   };
 
   /**
-   * @brief This process's boundaries, from every process's sample.
+   * @brief Gives this process's sample to every process, without waiting for theirs.
    *
-   * May block until every process has taken part. Runs again when the boundary task is retried
-   * (an OOM): a retry must not take part a second time.
+   * Runs again when the task is retried (an OOM): a retry must not give a second time.
    */
-  virtual sort_boundaries make(request const& request, ::cuda::stream_ref stream) = 0;
+  virtual void share(request const& request, ::cuda::stream_ref stream) = 0;
+
+  //! Whether make() will not wait: every process has shared its sample, or the sharing failed.
+  [[nodiscard]] virtual bool ready() const = 0;
+
+  //! @p wake is called, from any thread, each time ready() may have turned true after share() has
+  //! returned. Set while planning.
+  virtual void on_ready(std::function<void()> wake) = 0;
+
+  //! Throws what made the sharing fail, if it failed. Asked once ready(), before the task that
+  //! calls make() is created: a failure needs no GPU task, so it waits for no memory.
+  virtual void throw_if_failed() const = 0;
+
+  //! GPU bytes make() takes from its task's reservation at its peak, at most, from the samples
+  //! shared so far: what sizes the task that calls it. 0 before share(), once make() has returned,
+  //! and when the sharing failed.
+  [[nodiscard]] virtual std::size_t make_peak_bytes() const = 0;
+
+  /**
+   * @brief This process's boundaries, from every process's sample. Asked once ready().
+   *
+   * Runs again when the task is retried (an OOM), until it has returned.
+   *
+   * @throws what made the sharing fail.
+   */
+  virtual sort_boundaries make(::cuda::stream_ref stream) = 0;
 };
 
 }  // namespace sirius::op
