@@ -353,7 +353,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex 2.0.1",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3111,9 +3111,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "substrait"
-version = "0.66.1"
+version = "0.67.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6334f96ea7f84432f8f9185260b1b1eb0956b79d9625e31f4a12601da1a5752b"
+checksum = "f08c38408817857e4ea3248f4d4518c97d0d08958059ee1d282acb3fe271ae46"
 dependencies = [
  "semver",
  "substrait-extensions",
@@ -3123,9 +3123,9 @@ dependencies = [
 
 [[package]]
 name = "substrait-extensions"
-version = "0.109.1"
+version = "0.110.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dab2f8fa8d1116116dbd3569cc3aa8d2903db34509a541615f23f633ec1b4b1"
+checksum = "dc43e86e7ee8f7b500c36acac5bec773562d3619070a04b7c51ba7d40f746df1"
 dependencies = [
  "heck",
  "include_dir",
@@ -3143,9 +3143,9 @@ dependencies = [
 
 [[package]]
 name = "substrait-prost"
-version = "0.109.1"
+version = "0.110.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "476888931615c0d4ce785adc132d216ac85e66dffaa3d3716bbfa8991ac83edf"
+checksum = "6c143ed4e299e8cc70ad02ab75d79c7bc21db209b70ce4e8e048b9cda000eef1"
 dependencies = [
  "prost",
  "prost-build",
