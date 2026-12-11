@@ -159,6 +159,11 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
 /// lets go of the copy it sent before it allocates the folded one, and the exchange frees that
 /// copy once every worker has it. Empty when the budget does not hold those Blooms at their
 /// smallest size: the join then merges no filters.
+///
+/// Each worker computes the cap from its own budget setting, and the workers do not exchange it.
+/// Workers with the same setting share the cap, so their sizes fold (op::scaled_bloom_keys) and no
+/// Bloom they receive is larger than they counted here. With different settings a peer's Bloom may
+/// be larger than this worker's cap, and the sizes may not fold: the key then publishes nothing.
 [[nodiscard]] std::optional<std::size_t> merged_bloom_key_cap(std::uint64_t budget_bytes,
                                                               std::size_t world,
                                                               std::size_t keys);

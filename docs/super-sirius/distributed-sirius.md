@@ -459,6 +459,12 @@ a build of about 1 B, and its merged Bloom kept 98% of `lineitem`. Workers with 
 pick the same size; when a step of the sizes lies between them, each run of blocks of a larger
 Bloom is ORed into one block of the smallest, which gives the smaller Bloom over the same keys.
 
+Each worker computes the cap of step 1 itself, from its own
+`max_dynamic_filter_bloom_bytes_per_gpu`; the workers do not exchange their caps. Workers with the
+same setting share the cap, so their sizes fold and no Bloom they receive is larger than the cap
+they counted. With different settings a worker can receive a Bloom larger than its own cap, and
+the sizes may not fold onto one another: the key then publishes nothing.
+
 A key whose filters cannot all be merged publishes nothing: a worker sent none, a header's kind
 differs, a size does not fold onto the smallest, a contribution's words do not match its header, or
 a worker missed the 2-minute wait. IN-lists and zone maps are not published in distributed mode.
