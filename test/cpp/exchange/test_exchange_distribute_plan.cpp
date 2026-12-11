@@ -595,7 +595,7 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   // The planned sample stays, now taking its boundaries from every worker's sample: SORT_PARTITION
   // still reads them from it, and its settings are those of the local plan.
   auto const* distributed = &sample->Cast<sirius::op::sirius_physical_sort_sample>();
-  CHECK(distributed->cross_worker_boundaries() != nullptr);
+  REQUIRE(distributed->cross_worker_boundaries() != nullptr);
   CHECK(partition->Cast<sirius::op::sirius_physical_sort_partition>().get_sample_op() == sample);
   auto const local = f.lowered(sql);
   auto const& planned =
