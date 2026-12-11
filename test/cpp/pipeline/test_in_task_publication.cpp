@@ -31,6 +31,8 @@
 #include "telemetry-bridge/gen/quent.hpp"
 #include "utils/telemetry_utils.hpp"
 
+#include <cudf/reduction/distinct_count.hpp>
+
 #include <rmm/aligned.hpp>
 #include <rmm/error.hpp>
 
@@ -562,6 +564,78 @@ TEST_CASE("a PARTITION task over several build batches contributes each once and
   REQUIRE(counters.accumulation_duplicate_contributions == 0);
   REQUIRE(counters.accumulation_publications_finished == 1);
   test.memory.require_members({first, second});
+}
+
+TEST_CASE("a PARTITION task over several batches retried after an OOM deposits each row once",
+          "[pipeline][dynamic_filter][in_task_publication][memory][partition_input_group]")
+{
+  // With the filter, the first allocation of the scatter is refused: both batches have contributed
+  // by then. Without it, the last allocation before the first deposit is: every input is hashed
+  // and all but the last output are built by then.
+  bool const with_filter = GENERATE(true, false);
+  // Runs one task over two batches and refuses its allocation number @p refuse_at (0: none).
+  // Returns the allocations of the first attempt up to its first deposit.
+  auto const run = [&](std::size_t refuse_at) {
+    harness test{1, false, sirius::config::DEFAULT_CONCAT_BATCH_BYTES};
+    if (!with_filter) { test.tree.join->cancel_dynamic_filter_publication(); }
+    auto const first  = test.memory.make_batch(0, 0, 2000);
+    auto const second = test.memory.make_batch(0, 5000, 2000);
+    test.partition->push_data_batch("default", first);
+    test.partition->push_data_batch("default", second);
+    auto record = std::make_shared<retry_record>();
+    auto task   = test.next_task(record);
+    std::atomic<std::size_t> allocations{0};
+    std::atomic<bool> counting{false};
+    std::vector<std::size_t> attempts;
+    test.partition->before_execute = [&](op::operator_data const& input, ::cuda::stream_ref) {
+      attempts.push_back(
+        dynamic_cast<op::pipelineable_operator_data const&>(input).get_data_batches().size());
+      counting.store(record->retries.load() == 0);
+    };
+    test.output.before_deposit        = [&] { counting.store(false); };
+    test.allocations->before_allocate = [&](int, ::cuda::stream_ref, std::size_t) {
+      if (counting.load() && allocations.fetch_add(1) + 1 == refuse_at) {
+        throw rmm::out_of_memory{"refused PARTITION allocation"};
+      }
+    };
+    test.start();
+    absl::Cleanup stop       = [&] { test.scheduler->stop(); };
+    std::size_t const failed = refuse_at == 0 ? 0 : 1;
+    test.schedule(std::move(task));
+    test.wait_completed(1 + failed);
+    sirius::test::retire_scheduler_query(
+      test.lifecycle, *test.scheduler, test.pipeline->get_query_id(), true, test.creator.get());
+    test.allocations->before_allocate = {};
+    REQUIRE(record->retries.load() == failed);
+    // The retry takes the whole group again.
+    REQUIRE(attempts == std::vector<std::size_t>(1 + failed, 2));
+    // One output batch per partition, from the attempt that succeeded alone.
+    REQUIRE(test.output.deposits.load() == 2);
+    cudf::size_type rows = 0;
+    cudf::size_type keys = 0;
+    for (std::size_t partition = 0; partition < test.output.num_partitions(); ++partition) {
+      while (auto batch = test.output.pop_next_data_batch(partition)) {
+        auto const view = sirius::get_cudf_table_view(*batch);
+        rows += view.num_rows();
+        keys += cudf::distinct_count(
+          view.column(0), cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID);
+      }
+    }
+    // The keys of the two batches are all different: none is doubled, none is lost.
+    REQUIRE(rows == 4000);
+    REQUIRE(keys == 4000);
+    if (with_filter) {
+      auto const counters = test.memory.stats.snapshot();
+      REQUIRE(counters.accumulation_completed_contributions == 2);
+      REQUIRE(counters.accumulation_duplicate_contributions == 2 * failed);
+      REQUIRE(counters.accumulation_publications_finished == 1);
+      test.memory.require_members({first, second});
+    }
+    return allocations.load();
+  };
+  auto const refuse_at = with_filter ? std::size_t{1} : run(0);
+  REQUIRE(refuse_at > 0);
+  run(refuse_at);
 }
 
 TEST_CASE("mandatory scatter OOM retries the elected identity through the executor",
