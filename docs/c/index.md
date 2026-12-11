@@ -209,8 +209,8 @@ construction operations return SIRIUS_INVALID_ARGUMENT.
 ## Prepare a plan
 
 sirius_context_prepare() checks that a context can run a plan and binds it, using
-bindings from sirius_bindings_local(). It opens no files unless
-sirius_context_prepare_with() asks for an early source check.
+bindings from sirius_bindings_local(). The local runtime selects GPUs when execution starts.
+Preparation opens no files unless sirius_context_prepare_with() asks for an early source check.
 `<sirius-c/plan/prepare.h>` documents each function.
 
 ## Starting a prepared plan

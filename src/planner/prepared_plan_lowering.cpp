@@ -6,6 +6,7 @@
 #include "op/sirius_physical_filter.hpp"
 #include "planner/prepared_expression_lowering.hpp"
 #include "planner/prepared_plan.hpp"
+#include "sirius/exception.hpp"
 #include "transparent/read_view_registry.hpp"
 
 namespace sirius::planner {
@@ -32,10 +33,12 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_node(
   if (const auto* scan = std::get_if<bound_parquet_scan>(&node.binding)) {
     return make_bound_parquet_scan(
       *scan, {read_views, next_scan_id++, provenance}, options, &runtime);
+  } else if (const auto* filter = std::get_if<prepared_filter>(&node.binding)) {
+    return lower_filter(
+      node, lower_node(*filter->input, options, runtime, read_views, provenance, next_scan_id));
+  } else {
+    throw not_implemented_exception("Execution does not support lowering this prepared plan node");
   }
-  const auto& filter = std::get<prepared_filter>(node.binding);
-  return lower_filter(
-    node, lower_node(*filter.input, options, runtime, read_views, provenance, next_scan_id));
 }
 
 }  // namespace

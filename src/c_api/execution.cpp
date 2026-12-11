@@ -125,8 +125,7 @@ sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
     execution->counts  = std::make_shared<execution_counts>();
     auto graph         = duckdb::make_uniq<discard_sink>(std::move(lowered), execution->counts);
     sirius_engine::execution_inputs inputs{.operator_options = std::move(options),
-                                           .fuse_merges      = false,
-                                           .bound_device     = plan->device_id};
+                                           .fuse_merges      = false};
     execution->worker =
       std::jthread([state = execution.get(), graph = std::move(graph), inputs = std::move(inputs)](
                      std::stop_token stop) mutable {

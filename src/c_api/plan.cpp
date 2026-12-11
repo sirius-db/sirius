@@ -2,6 +2,7 @@
 #include "c_api/error_internal.hpp"
 #include "c_api/plan_internal.hpp"
 #include "io/s3/scope_policy.hpp"
+#include "sirius/exception.hpp"
 
 #include <absl/strings/ascii.h>
 #include <absl/strings/escaping.h>
@@ -34,6 +35,8 @@ sirius_status checked(sirius_error** error, F&& operation) noexcept
       return sirius_status{SIRIUS_SUCCESS};
     } catch (const plan_input_error& e) {
       return sirius::c_api::fail(SIRIUS_INVALID_ARGUMENT, e.what(), error);
+    } catch (const sirius::not_implemented_exception& e) {
+      return sirius::c_api::fail(SIRIUS_UNSUPPORTED, e.what(), error);
     }
   });
 }
@@ -126,10 +129,11 @@ std::string describe(const sirius_plan_node& root)
       } show{result};
       std::visit(show, scan->source());
       node = nullptr;
+    } else if (const auto* value = std::get_if<filter>(&node->value)) {
+      result += "Filter(" + expression_text(*value->predicate, expressions, definitions) + ")\n";
+      node = value->input.get();
     } else {
-      const auto& value = std::get<filter>(node->value);
-      result += "Filter(" + expression_text(*value.predicate, expressions, definitions) + ")\n";
-      node = value.input.get();
+      throw sirius::not_implemented_exception("Plan description does not support this plan node");
     }
     indentation += 2;
   }
@@ -295,9 +299,10 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 }
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
-  return node ? (std::holds_alternative<parquet_scan>(node->value) ? SIRIUS_NODE_PARQUET_SCAN
-                                                                   : SIRIUS_NODE_FILTER)
-              : 0;
+  if (!node) { return 0; }
+  if (std::holds_alternative<parquet_scan>(node->value)) { return SIRIUS_NODE_PARQUET_SCAN; }
+  if (std::holds_alternative<filter>(node->value)) { return SIRIUS_NODE_FILTER; }
+  return 0;
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {

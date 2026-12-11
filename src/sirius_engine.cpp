@@ -362,18 +362,9 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   // Admit the query here, before anything downstream is built, so that the build context,
   // partition->GPU routing and the scan round-robin all derive from this one list. Order
   // matters: task_creator holds it, and create_query later reads it back for scan_manager.
-  auto const runtime_gpu_ids = planner::runtime_gpu_ids(runtime_);
-  auto const full_gpu_count  = runtime_gpu_ids.size();
-  std::vector<int> active_gpu_ids;
-  if (inputs_.bound_device) {
-    if (std::ranges::find(runtime_gpu_ids, *inputs_.bound_device) == runtime_gpu_ids.end()) {
-      throw invalid_input_exception("The bound GPU is not available in this runtime");
-    }
-    active_gpu_ids.push_back(*inputs_.bound_device);
-  } else {
-    active_gpu_ids = planner::admitted_gpu_ids(
-      plan, planner::admission_candidate_gpu_ids(runtime_), *inputs_.operator_options);
-  }
+  auto const full_gpu_count       = planner::runtime_gpu_ids(runtime_).size();
+  std::vector<int> active_gpu_ids = planner::admitted_gpu_ids(
+    plan, planner::admission_candidate_gpu_ids(runtime_), *inputs_.operator_options);
   runtime_.get_task_creator().set_active_gpu_ids(query_id_, active_gpu_ids, full_gpu_count);
   // A scan may have built state at plan time for GPUs the estimate has now left out.
   planner::for_each_gpu_scan(plan, [&](op::sirius_physical_operator const& source) {

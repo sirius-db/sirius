@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-/** Immutable placement of a plan's workers on a context's devices.
+/** Immutable execution placement for a prepared plan.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads are safe. Destruction must
@@ -45,7 +45,7 @@ enum {
   SIRIUS_SOURCE_CHECK_AT_PREPARE = 1  /**< Also check every bound file during preparation. */
 };
 
-/** Place the plan's only worker on the context's first configured GPU.
+/** Use the context's local runtime to select GPUs when execution starts.
  * out_bindings must not be NULL. On success, release *out_bindings with
  * sirius_bindings_destroy().
  * @code{.c}
@@ -101,10 +101,11 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
 /** Check that the engine can run a plan and bind its resources.
  *
  * Preparation currently supports a Parquet scan of a local file with optional filters; S3
- * sources are unsupported. It resolves relative scan paths against the working directory and places
- * the plan's worker as the bindings say. It never changes the plan, builds operators or admits a
- * query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads the footer of every bound Parquet
- * file and compares it with the plan's schema; a required field must be REQUIRED in the file.
+ * sources are unsupported. It resolves relative scan paths against the working directory.
+ * With local bindings, the runtime selects GPUs when execution starts. Preparation never changes
+ * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
+ * the footer of every bound Parquet file and compares it with the plan's schema. A required field
+ * must be REQUIRED in the file.
  * Execution checks each file again when it opens it.
  *
  * All arguments except out_error are required; context, plan, bindings and options are
@@ -112,8 +113,7 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
  * handle. On success, release *out_prepared with sirius_prepared_plan_destroy(). Failures
  * return:
  * - SIRIUS_INVALID_ARGUMENT if a required argument is NULL;
- * - SIRIUS_UNSUPPORTED if the plan has a node or source this engine cannot run, or the
- *   context has no GPU;
+ * - SIRIUS_UNSUPPORTED if the plan has a node or source this engine cannot run;
  * - SIRIUS_BINDING_MISMATCH if a resource cannot be bound;
  * - SIRIUS_SOURCE_MISMATCH if a checked file cannot be read or does not match the plan;
  * - SIRIUS_ALLOCATION_FAILURE if memory runs out;

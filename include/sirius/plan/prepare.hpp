@@ -13,13 +13,13 @@
 
 namespace sirius {
 
-/// Placement of a plan's workers on a context's devices. Values may be copied between threads.
+/// Execution placement for a prepared plan. Values may be copied between threads.
 /// @code{.cpp}
 /// auto prepared = plan->prepare(**context, sirius::Bindings::local());
 /// @endcode
 class Bindings {
  public:
-  /// Place the plan's only worker on the context's first configured GPU.
+  /// Use the context's local runtime to select GPUs when execution starts.
   /// @code{.cpp}
   /// auto bindings = sirius::Bindings::local();
   /// @endcode
