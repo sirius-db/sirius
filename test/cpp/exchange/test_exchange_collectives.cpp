@@ -391,10 +391,11 @@ struct whole_build_join {
 
   explicit whole_build_join(std::shared_ptr<exchange_service> service,
                             std::size_t min_keys = 4096,
-                            std::uint64_t cap    = 64 * KiB)
+                            std::uint64_t cap    = 64 * KiB,
+                            std::size_t max_keys = std::size_t{1} << 30)
     : plan(filter_plan(channel, cap))
   {
-    merge_across_workers(plan, std::move(service), min_keys);
+    merge_across_workers(plan, std::move(service), min_keys, max_keys);
   }
 
   sirius::op::dynamic_filter_publication_outcome publish(cudf::table_view build)
@@ -579,6 +580,8 @@ TEST_CASE("a whole-build Bloom folds onto a smaller accumulated one",
     REQUIRE(bloom != nullptr);
     CHECK(bloom->storage_bytes() == 8 * KiB);
     CHECK(members(*bloom, all_keys) == all_keys.size());
+    // A fold that set more bits than the keys' would also find keys no build holds: 115 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 200);
   }
 }
 
@@ -615,6 +618,8 @@ TEST_CASE("workers whose Blooms differ in size by a power of two fold them onto 
     REQUIRE(bloom != nullptr);
     CHECK(bloom->storage_bytes() == 8 * KiB);
     CHECK(members(*bloom, sequence(0, 1, 4000)) == 4000);
+    // A fold that set more bits than the keys' would also find keys no build holds: 6 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 20);
   }
 }
 
@@ -732,27 +737,72 @@ TEST_CASE("each worker sizes its merged Bloom from its own build rows, not the p
     REQUIRE(bloom != nullptr);
     CHECK(bloom->storage_bytes() == 8 * KiB);
     CHECK(members(*bloom, all_keys) == all_keys.size());
+    // A fold that set more bits than the keys' would also find keys no build holds: 115 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 200);
+  }
+}
+
+TEST_CASE("the smallest Bloom sets the fold size on whichever worker holds it",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // 4000, 1000 and 2000 rows over 3 workers: 12000, 3000 and 6000 keys, so 32, 8 and 16 KiB.
+  // Worker 1 holds the smallest; workers 0 and 2 fold onto it.
+  constexpr std::array<int, 3> rows{4000, 1000, 2000};
+  workers c(3);
+  std::vector<std::unique_ptr<accumulating_join>> joins;
+  for (worker_t r = 0; r < 3; ++r) {
+    joins.push_back(
+      std::make_unique<accumulating_join>(c.all[r].service, 1024, std::uint64_t{64} << 20));
+  }
+  on_every_worker(3, [&](worker_t r) { joins[r]->build({keys_batch(r, 3, rows[r])}); });
+  for (worker_t r = 0; r < 3; ++r) {
+    auto const* bloom = joins[r]->bloom();
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() == 8 * KiB);
+    for (worker_t held = 0; held < 3; ++held) {
+      CHECK(members(*bloom, sequence(held, 3, rows[held])) == static_cast<std::size_t>(rows[held]));
+    }
+    // A fold that set more bits than the keys' would also find keys no build holds: 65 here.
+    CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 130);
   }
 }
 
 TEST_CASE("workers with equal rows size alike, and the cap bounds the size",
           "[exchange][collectives][dynamic_filter]")
 {
-  // 20000 rows each over 2 workers: 40000 keys, 2500 blocks, rounded up to 4096 (128 KiB); with a
-  // cap of 16384 keys, 1024 blocks (32 KiB).
-  for (std::size_t max_keys : {std::size_t{1} << 30, std::size_t{16384}}) {
-    workers c(2);
-    std::vector<std::unique_ptr<accumulating_join>> joins;
-    for (worker_t r = 0; r < 2; ++r) {
-      joins.push_back(std::make_unique<accumulating_join>(
-        c.all[r].service, 1024, std::uint64_t{64} << 20, max_keys));
-    }
-    on_every_worker(2, [&](worker_t r) { joins[r]->build({keys_batch(r, 2, 20000)}); });
-    for (worker_t r = 0; r < 2; ++r) {
-      auto const* bloom = joins[r]->bloom();
-      REQUIRE(bloom != nullptr);
-      CHECK(bloom->storage_bytes() == (max_keys == 16384 ? 32 : 128) * KiB);
-      CHECK(members(*bloom, sequence(0, 1, 40000)) == 40000);
+  // 20000 rows each over 2 workers: 40000 keys, 2500 blocks, on the step of 4096 (128 KiB). A cap
+  // of 16384 keys gives 1024 blocks (32 KiB), and one of 12288 keys its 768 blocks (24 KiB), not
+  // a power of two. Worker 1 accumulates like worker 0, or publishes a whole build.
+  constexpr std::array<std::pair<std::size_t, std::size_t>, 3> caps{
+    {{std::size_t{1} << 30, 128 * KiB}, {16384, 32 * KiB}, {12288, 24 * KiB}}};
+  for (auto const& [max_keys, bytes] : caps) {
+    for (bool const whole_build : {false, true}) {
+      CAPTURE(max_keys, whole_build);
+      workers c(2);
+      accumulating_join worker0(c.all[0].service, 1024, std::uint64_t{64} << 20, max_keys);
+      std::optional<accumulating_join> accumulated;
+      std::optional<whole_build_join> whole;
+      if (whole_build) {
+        whole.emplace(c.all[1].service, 1024, std::uint64_t{64} << 20, max_keys);
+      } else {
+        accumulated.emplace(c.all[1].service, 1024, std::uint64_t{64} << 20, max_keys);
+      }
+      on_every_worker(2, [&](worker_t r) {
+        if (r == 0) {
+          worker0.build({keys_batch(0, 2, 20000)});
+        } else if (whole_build) {
+          static_cast<void>(whole->publish(keys_table(1, 2, 20000)->view()));
+        } else {
+          accumulated->build({keys_batch(1, 2, 20000)});
+        }
+      });
+      for (auto const* bloom :
+           {worker0.bloom(),
+            whole_build ? published_bloom(*whole->channel) : accumulated->bloom()}) {
+        REQUIRE(bloom != nullptr);
+        CHECK(bloom->storage_bytes() == bytes);
+        CHECK(members(*bloom, sequence(0, 1, 40000)) == 40000);
+      }
     }
   }
 }
