@@ -256,6 +256,9 @@ struct rewriter {
   std::map<op::sirius_physical_operator const*, located> cte_scans;
   /// The boundaries of each key-range split (`sirius_gpu_scan_operator::key_range`) of the plan.
   std::map<std::uint32_t, std::vector<std::int64_t>> split_boundaries;
+  /// Set while visiting the scan below a DYNAMIC_FILTER: receives its split, whose row filter the
+  /// DYNAMIC_FILTER then puts above itself.
+  key_range_split const** above_scan_endpoint = nullptr;
 
   [[nodiscard]] bool describing() const noexcept { return described != nullptr; }
 
@@ -595,7 +598,11 @@ struct rewriter {
         auto const& split = node.Cast<op::scan::sirius_gpu_scan_operator>().key_range;
         if (!split) { return placement::spread; }
         split_boundaries.emplace(split->id, split->boundaries);
-        if (!describing()) { keep_key_range(slot, *split); }
+        if (above_scan_endpoint) {
+          *above_scan_endpoint = split.get();
+        } else if (!describing()) {
+          keep_key_range(slot, *split);
+        }
         return located{static_cast<int>(split->output_column), split->id};
       }
       case T::FILTER: {
@@ -615,7 +622,16 @@ struct rewriter {
         return through(in, source);
       }
       // A join-edge dynamic filter: its filter holds every worker's keys (see HASH_JOIN).
-      case T::DYNAMIC_FILTER: return visit(node.children[0]);
+      // A scan's decode and its immediate DYNAMIC_FILTER share one filter consumer: a FILTER
+      // between them leaves the dynamic filter unapplied, so the key range goes above it.
+      case T::DYNAMIC_FILTER: {
+        key_range_split const* split = nullptr;
+        if (node.children[0]->type == T::GPU_SCAN) { above_scan_endpoint = &split; }
+        auto const in       = visit(node.children[0]);
+        above_scan_endpoint = nullptr;
+        if (split && !describing()) { keep_key_range(slot, *split); }
+        return in;
+      }
       // A partial aggregate keeps its input's placement; its merge above decides the exchange. Its
       // output starts with its group columns.
       case T::HASH_GROUP_BY: {
