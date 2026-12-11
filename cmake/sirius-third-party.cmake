@@ -43,6 +43,19 @@ endfunction()
 
 file(REMOVE_RECURSE "${SIRIUS_THIRD_PARTY_BINARY_DIR}")
 
+sirius_third_party_component(
+  "${SIRIUS_THIRD_PARTY_BINARY_DIR}/ducklake"
+  NAME
+  "DuckLake"
+  VERSION
+  "${_ducklake_revision}"
+  LICENSE
+  "MIT"
+  HOMEPAGE
+  "https://github.com/duckdb/ducklake"
+  FILES
+  "${_ducklake_source}/LICENSE")
+
 if(SIRIUS_CUCO_SOURCE_DIR)
   set(cuco_revision "${SIRIUS_CUCO_SOURCE_REF}")
   if(EXISTS "${SIRIUS_CUCO_SOURCE_DIR}/.git")

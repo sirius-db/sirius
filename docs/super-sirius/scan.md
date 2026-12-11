@@ -324,7 +324,7 @@ Currently declined:
 - **Equality deletes outside the supported shape.** A scan is declined when its manifests cannot be read or contradict the inventory, or a partition-scoped delete is stored under a floating-point zero (`iceberg_equality_plan_unproven`); when a key is not a top-level `BOOLEAN`, `INTEGER`, `BIGINT`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NS` or `VARCHAR` column of the bound schema (`iceberg_equality_key_unsupported`); when a ceiling is exceeded (`iceberg_equality_budget`); or when an equality-delete file that applies to a data file has a remote URI no backend reads (`iceberg_equality_remote`) or is not Parquet (`iceberg_equality_file_format`). The spec also allows the other primitive key types except `float` and `double`, struct members, and keys the table has since dropped. See [Equality deletes](#equality-deletes).
 - **`snapshot_from_timestamp` and `version`.** The delete path resolves only by `snapshot_from_id`, so these would read one snapshot's data against another's deletes.
 - **`allow_moved_paths = true`.** It rewrites every data-file path to `<table_path>/data/<name>`, while delete discovery calls `iceberg_metadata()` without the flag and keeps the manifests' original paths; the two would not match and the deletes would be dropped.
-- **Schema changes outside `iceberg_flat_v1`**, including nested transformations, date/timestamp or decimal evolution, files lacking complete field IDs, and missing columns whose partition-constant semantics cannot be proved. Existing matching-schema support for these types is unchanged.
+- **Schema changes outside `iceberg_flat_v1`**, including nested transformations, date/timestamp evolution or decimal precision/scale changes, files lacking complete field IDs, and missing columns whose partition-constant semantics cannot be proved. Existing matching-schema support for these types is unchanged.
 - **A deletion vector whose Puffin footer descriptor contradicts its manifest entry**, or whose decoded position count contradicts the entry's `record_count`.
 - **Unproven row lineage** (`iceberg_row_lineage`). The scan declines when required lineage
   metadata is missing or inconsistent, or when it cannot read the stored lineage safely.
@@ -337,7 +337,14 @@ Any code opening its own `Connection` on this path must bracket it with `SiriusC
 
 Missing-column defaults require proof that partition metadata cannot override them. During lowering, one `LIMIT 0` Avro schema query per distinct data manifest checks for an empty partition record; nonempty or unavailable schemas do not grant this proof. No data-file footer sweep is added. Files with present fields can still map without this proof. This deliberately leaves identity-partition reconstruction outside the profile.
 
-Mapped files disable reader/statistics/null-count pruning and apply residual predicates after normalization. They use per-file reader options, so coalescing ends at their file boundary; row groups within a file still batch normally. Conversion/default buffers are included in the working-set estimate. If every requested field is absent, one physical column carries row count. Unsupported mappings fail before decoding and follow the existing late-failure policy. These choices preserve correctness but add manifest-header work and may reduce pruning/coalescing efficiency; performance acceptance is separate.
+Mapped scans disable reader row filtering, apply residual predicates after normalization and keep original row-group ordinals through pruning. Per-file reader options limit coalescing to one file. Conversion and default buffers count toward the working-set estimate.
+
+| Mapping or statistics | Behavior |
+|---|---|
+| Unchanged scalar field with usable statistics | Prune whole row groups using its physical name. |
+| Cast, default, ambiguous name or missing statistics | Keep affected groups and evaluate residual predicates. |
+| Every requested field is absent | Use a qualified physical row-count carrier and supply defaults; reject if none is available. |
+| Unsupported mapping | Fail before decode and follow the existing recovery policy. |
 
 ## owning_table_view
 
@@ -1079,7 +1086,8 @@ Two reusable entry points additionally exercise this finish contract:
   binds physical names by field ID, reorders fields, fills explicitly typed defaults,
   and permits INT32-to-INT64 or FLOAT32-to-FLOAT64 conversion only when approved at compilation. It checks
   the decoded dtype before conversion and preserves original file row positions.
-  The current core profile accepts flat boolean, integer, float, and string fields.
+  The core mapper accepts flat boolean, integer, float, string and exact DECIMAL
+  fields. Decimal precision and scale must match.
   `materialize_mapped_parquet_runs()` coalesces compatible admitted units and flushes
   at mapping/default/original-schema boundaries. Different object identities can
   coalesce; repeated files retain repeated rows and separate lineage. The caller
@@ -1150,14 +1158,30 @@ backing reservation, or allowing CPU replay. A failed barrier never authorizes r
 execution record reports schema completion and no file-visibility requirements;
 the scan consumer validates contract, generation, layout and requirements before
 finishing filtering/projection. Retry keeps the same input. Legacy affine producers
-retain their serial gate until final input release; their trusted-host entry point
-remains available without a source profile.
+retain their serial gate until final input release.
+
+DuckLake inline reads use the trusted-host entry point with detached batches.
+`import_arrow_host()` consumes one owned `ArrowSchema` and `ArrowArray` record batch.
+The trusted-host path supports flat booleans, signed and unsigned
+integers, FLOAT32/64, UTF8 with 32-bit or 64-bit offsets, DATE32,
+timezone-free timestamps, and
+DECIMAL32/64/128 with maximum precisions 9/18/38. DECIMAL32 and DECIMAL64
+require scale from zero to the declared precision. DECIMAL128 also supports
+negative scales and scales above precision if cuDF can represent the scale.
+Import preserves storage width and scale and checks that values fit the
+precision. The caller reserves output and temporary
+memory. The retirement lane retains input capacity and staging until completion,
+including on failure. Pageable buffers may cause CUDA-internal staging or
+synchronization.
 
 `materialize_arrow_stream()` verifies a sequential source with contiguous batch
-numbers and declared row/byte bounds, delivering directly to a bounded sink.
-Only `nullopt` means EOS; any source, import, validation or sink failure cancels the
-source. An adapter can bridge `ArrowArrayStream`, but these helpers add no public
-Fragment Arrow-input API or Paimon/DuckLake reader.
+numbers and declared row/byte bounds. Producers acquire preparation and output
+capacity and split oversized input before returning an item. The verifier checks
+the declared row count against the imported batch and delivers directly to a
+bounded sink. Only `nullopt` means EOS. Any source, import, validation or sink
+failure cancels the source. An adapter can bridge `ArrowArrayStream` one batch at
+a time. These entry points are internal. See [DuckLake scans](#ducklake-scans) for
+the provider adapter.
 
 A direct GPU reader can supply an owning batch to the same validator and finish
 without an Arrow or CPU-vector round trip. These helpers do not register a new SQL
@@ -1196,6 +1220,24 @@ bound (`scan_source_names`, `src/planner/scan_source_names.hpp`), not by
 (`read_parquet`, `iceberg_scan`) and `sirius_read_parquet` supply the bound names; any other
 bind, or one whose column count differs from the `LogicalGet`'s, falls back to
 `LogicalGet::names`.
+
+## DuckLake scans
+
+Load Sirius from its installation path. Use `INSTALL ducklake FROM core;` followed by `LOAD ducklake;`, or load a compatible local DuckLake build by its full path. The extensions can live in separate directories and load in either order. DuckDB applies its extension-signature policy. Sirius checks the supported provider version, resolves its private entry points and type information from the loaded module, and verifies the bound scan callbacks before GPU execution. These checks identify the loaded module. If you supply a prebuilt DuckLake extension, you are responsible for verifying its origin and compatibility with the pinned source and host patches.
+
+Building the bridge needs the pinned DuckLake headers and the host patches from `duckdb/.github/patches/extensions/ducklake`. The default build gets them through DuckDB's extension configuration. For an offline build, set `SIRIUS_DUCKLAKE_SOURCE_DIR` to a cached, patched Git checkout. Tests load the installed DuckLake extension by name unless `SIRIUS_TEST_DUCKLAKE_EXTENSION` or the CMake setting `SIRIUS_DUCKLAKE_LIBRARY` specifies a local file. The static vcpkg build can use a checkout of the pinned commit via `DUCKDB_DUCKLAKE_DIRECTORY`; it applies the host patches in its own build directory. For offline CI, cache the provider checkout alongside the matching DuckDB submodule, or populate the vcpkg downloads cache while online before building with downloads disabled.
+
+See [DuckLake support and limits](scan-contracts-design.md#ducklake-private-binding-boundary) for supported inputs, schema evolution, memory ownership and failure behavior.
+
+### Snapshot visibility
+
+Ordinary SQL and `CALL gpu_execution(...)` support snapshot-bearing Parquet and Puffin deletes and per-row snapshot-filtered data through the bound table scan. Snapshot visibility follows the original statement binding without an additional setting.
+
+For bound table scans, every referenced delete payload is validated before selecting positions visible at the bound snapshot. Transaction-local deletes bypass the committed-snapshot filter only when the bound read view includes local changes; explicit historical snapshots exclude those changes. Parquet deletes read positions and snapshots together, validate strict position ordering across batches, and check the original row domain even for future deletes. Validated rows and effective deletions have separate counts; inline deletes are combined after snapshot selection.
+
+Partial data requires the exact BIGINT field ID and physical name of `_ducklake_internal_snapshot_id`, without a missing-column default. This hidden column is retained for zero-user-column scans and excluded from output. Inclusive snapshot bounds use shared residual predicates. Reader row-filter pushdown is disabled so positional deletes operate on original file positions before residual filtering and projection; row-group pruning preserves that lineage.
+
+Before decoding data, the adapter compares the opened object's size and parsed footer length with the bound catalog descriptor. A physical-cache identity match does not establish agreement with the statement's descriptor.
 
 ## Key Files
 

@@ -2797,6 +2797,17 @@ std::shared_ptr<cucascade::io::rest::rest_ioctx> sirius_scan_manager::rest_ioctx
   return std::dynamic_pointer_cast<cucascade::io::rest::rest_ioctx>(io_ctx);
 }
 
+std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::capture_s3_context(
+  std::string_view path, cucascade::io::object_store_config config)
+{
+  if (planning_io_backend(path) != cucascade::io::io_context_type::restful) {
+    throw std::invalid_argument("S3 access scope requires an object-store backend");
+  }
+  auto planned = install_s3_config(path, std::move(config));
+  if (!planned) throw std::invalid_argument("S3 access scope requires an object-store path");
+  return io_ctx_for(path, &*planned);
+}
+
 std::optional<sirius_scan_manager::s3_config_snapshot> sirius_scan_manager::install_s3_config(
   std::string_view path, cucascade::io::object_store_config config)
 {

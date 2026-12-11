@@ -617,6 +617,10 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
     throw sirius::not_implemented_exception(
       "distributed execution: a DuckDB table; read the table from Parquet files instead");
   }
+  if (source.function_name == "ducklake_scan") {
+    throw sirius::not_implemented_exception(
+      "distributed execution: a DuckLake scan cannot be split across workers");
+  }
   // One URI, expanded only when read: nothing splits it, so every worker would read all of it.
   if (scan.function.GetName() == "sirius_read_parquet") {
     throw sirius::not_implemented_exception(
