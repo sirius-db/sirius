@@ -683,8 +683,11 @@ Arithmetic on TINYINT, SMALLINT, UTINYINT or USMALLINT is an AST breaker too
 INT32 for such operands, so the result would no longer match a sibling operand of the declared
 type, as in `k % 8 = 0`. cuDF's interpreter rejects an operation whose operands differ in type.
 Its JIT accepts one, but the rule is the same under every strategy. The materialized kernel
-returns the declared type. The standalone translator declines these expressions as well; a scan
-then applies the predicate after decode. Tests are tagged `[narrow_integer_arithmetic]`.
+returns the declared type. For `+ - *` it computes in INT64 and checks the result's range first
+(`require_in_promoted_integer_range`): where a row would overflow, cuDF would wrap and DuckDB
+raises an error, so the query falls back to DuckDB. The standalone translator declines these
+expressions as well; a scan then applies the predicate after decode. Tests are tagged
+`[narrow_integer_arithmetic]`.
 
 ## GPU Expression Translator
 

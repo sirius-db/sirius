@@ -17,6 +17,7 @@
 #include "ast_test_support.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -24,8 +25,10 @@
 #include <catch.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <expression_evaluator/gpu_expression_translator_internal.hpp>
+#include <sirius/exception.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -69,6 +72,18 @@ std::unique_ptr<cudf::table> table_of(std::vector<T> const& values)
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(std::move(column));
   return std::make_unique<cudf::table>(std::move(columns));
+}
+
+/// table_of(values) with row @p row NULL. Its value stays in the column under the mask.
+template <typename T>
+std::unique_ptr<cudf::table> table_with_null_row(std::vector<T> const& values, cudf::size_type row)
+{
+  auto table = table_of(values);
+  auto mask  = cudf::create_null_mask(static_cast<cudf::size_type>(values.size()),
+                                     cudf::mask_state::ALL_VALID);
+  cudf::set_null_mask(static_cast<cudf::bitmask_type*>(mask.data()), row, row + 1, false);
+  table->get_column(0).set_null_mask(std::move(mask), 1);
+  return table;
 }
 
 template <typename T>
@@ -115,6 +130,31 @@ std::unique_ptr<cudf::table> evaluate(ast_node const& expr,
                                          cudf::get_default_stream(),
                                          sirius::expression_query_policy{strategy});
   return evaluator.evaluate(input);
+}
+
+/// `#0 <function> <operand>` on values whose results reach a limit of T, and on one value whose
+/// result passes it by one.
+template <typename T>
+struct limit_case {
+  T operand;
+  std::vector<T> in_range;
+  T overflowing;
+};
+
+template <typename T>
+limit_case<T> limit_case_for(function_id function)
+{
+  using limits = std::numeric_limits<T>;
+  switch (function) {
+    case function_id::add:
+      return {T{1}, {static_cast<T>(limits::max() - 1), limits::min()}, limits::max()};
+    case function_id::sub:
+      return {T{1}, {static_cast<T>(limits::min() + 1), limits::max()}, limits::min()};
+    default:
+      return {T{2},
+              {static_cast<T>(limits::max() / 2), static_cast<T>(limits::min() / 2)},
+              static_cast<T>(limits::max() / 2 + 1)};
+  }
 }
 
 }  // namespace
@@ -215,6 +255,109 @@ TEMPLATE_TEST_CASE("narrow integer arithmetic - nested operations keep the decla
     expected.push_back(static_cast<TestType>(value * 2 + value));
   }
   CHECK(copy_column_to_host<TestType>(result->view().column(0)) == expected);
+}
+
+TEMPLATE_TEST_CASE("narrow integer arithmetic - a result at a limit of its type stays on the GPU",
+                   "[expression_evaluator][narrow_integer_arithmetic]",
+                   int8_t,
+                   int16_t,
+                   uint8_t,
+                   uint16_t)
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  auto const function = GENERATE(function_id::add, function_id::sub, function_id::mul);
+  CAPTURE(strategy, function);
+
+  auto const limit = limit_case_for<TestType>(function);
+  auto const input = table_of(limit.in_range);
+  std::vector<TestType> expected;
+  for (auto value : limit.in_range) {
+    expected.push_back(apply(function, value, limit.operand));
+  }
+
+  // #0 <function> <operand>
+  auto const result =
+    evaluate(*arithmetic<TestType>(function, reference<TestType>(), literal(limit.operand)),
+             input->view(),
+             strategy);
+  REQUIRE(result->get_column(0).type().id() == cudf::type_to_id<TestType>());
+  CHECK(copy_column_to_host<TestType>(result->view().column(0)) == expected);
+
+  // (#0 <function> <operand>) = <the first result>
+  auto const compared = evaluate(
+    *make_cmp(comparison_type::equal,
+              arithmetic<TestType>(function, reference<TestType>(), literal(limit.operand)),
+              literal(expected.front())),
+    input->view(),
+    strategy);
+  std::vector<uint8_t> expected_mask;
+  for (auto value : expected) {
+    expected_mask.push_back(value == expected.front() ? 1 : 0);
+  }
+  CHECK(copy_bool_column_to_host(compared->view().column(0)) == expected_mask);
+}
+
+TEMPLATE_TEST_CASE("narrow integer arithmetic - a result past a limit of its type falls back",
+                   "[expression_evaluator][narrow_integer_arithmetic]",
+                   int8_t,
+                   int16_t,
+                   uint8_t,
+                   uint16_t)
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  auto const function = GENERATE(function_id::add, function_id::sub, function_id::mul);
+  CAPTURE(strategy, function);
+
+  // DuckDB raises an overflow error on the last row. Writing the result in the declared type would
+  // wrap it instead; runtime CPU replay lets DuckDB raise the error.
+  auto const limit = limit_case_for<TestType>(function);
+  auto values      = limit.in_range;
+  values.push_back(limit.overflowing);
+  auto const input   = table_of(values);
+  auto const wrapped = apply(function, limit.overflowing, limit.operand);
+
+  // #0 <function> <operand>
+  CHECK_THROWS_AS(
+    evaluate(*arithmetic<TestType>(function, reference<TestType>(), literal(limit.operand)),
+             input->view(),
+             strategy),
+    sirius::not_implemented_exception);
+  // (#0 <function> <operand>) = <the wrapped result>, which wrapping would make true.
+  CHECK_THROWS_AS(evaluate(*make_cmp(comparison_type::equal,
+                                     arithmetic<TestType>(
+                                       function, reference<TestType>(), literal(limit.operand)),
+                                     literal(wrapped)),
+                           input->view(),
+                           strategy),
+                  sirius::not_implemented_exception);
+}
+
+TEMPLATE_TEST_CASE("narrow integer arithmetic - a NULL row does not overflow",
+                   "[expression_evaluator][narrow_integer_arithmetic]",
+                   int8_t,
+                   int16_t,
+                   uint8_t,
+                   uint16_t)
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  CAPTURE(strategy);
+
+  // Row 0 is NULL over the type's maximum, which + 1 would pass.
+  auto const input = table_with_null_row(
+    std::vector<TestType>{std::numeric_limits<TestType>::max(), TestType{1}}, 0);
+  auto const result =
+    evaluate(*arithmetic<TestType>(function_id::add, reference<TestType>(), literal(TestType{1})),
+             input->view(),
+             strategy);
+  auto const column = result->view().column(0);
+  CHECK(copy_valids_to_host(column) == std::vector<bool>{false, true});
+  CHECK(copy_column_to_host<TestType>(column)[1] == TestType{2});
 }
 
 TEMPLATE_TEST_CASE("narrow integer arithmetic - the standalone translator declines it",

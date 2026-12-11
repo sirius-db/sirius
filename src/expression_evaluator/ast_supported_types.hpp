@@ -64,23 +64,28 @@ inline constexpr std::array<sirius::type_id, 3> supported_ast_cast_types_native{
          });
 }
 
+/// Whether @p type is an 8- or 16-bit integer, which C++ integral promotion widens to INT32.
+[[nodiscard]] inline bool is_promoted_integer_type(logical_type const& type)
+{
+  switch (type.id()) {
+    case type_id::TINYINT:
+    case type_id::SMALLINT:
+    case type_id::UTINYINT:
+    case type_id::USMALLINT: return true;
+    default: return false;
+  }
+}
+
 /// Whether @p call's result or any argument is an 8- or 16-bit integer. cuDF AST arithmetic
 /// follows C++ integral promotion and returns INT32 for such operands, which matches neither the
-/// declared type nor a sibling operand of that type, so such a function is materialized.
+/// declared type nor a sibling operand of that type, so such a function is materialized. There,
+/// + - * check that the result fits the declared type.
 [[nodiscard]] inline bool has_promoted_integer_operand(ast::function_call const& call)
 {
-  auto const promoted = [](logical_type const& type) {
-    switch (type.id()) {
-      case type_id::TINYINT:
-      case type_id::SMALLINT:
-      case type_id::UTINYINT:
-      case type_id::USMALLINT: return true;
-      default: return false;
-    }
-  };
-  return promoted(call.return_type()) ||
-         std::ranges::any_of(call.arguments(),
-                             [&](auto const& arg) { return promoted(arg->return_type()); });
+  return is_promoted_integer_type(call.return_type()) ||
+         std::ranges::any_of(call.arguments(), [](auto const& arg) {
+           return is_promoted_integer_type(arg->return_type());
+         });
 }
 
 /// Whether // or % needs row checks before cuDF can execute it. A nonzero constant other than
