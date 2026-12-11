@@ -78,16 +78,21 @@ std::unique_ptr<cudf::table> merged_key_rows(std::vector<cudf::table_view> const
   return cudf::merge(key_tables, key_indices, column_order, null_precedence, stream, mr);
 }
 
-std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundaries,
+std::optional<std::size_t> count_repeated_boundaries(sort_boundaries const& made,
                                                      ::cuda::stream_ref stream)
 {
+  auto const* boundaries = made.table.get();
   if (!boundaries || boundaries->num_rows() == 0) { return 0; }
   auto const view = boundaries->view();
+  // Boundaries that share one row of the table repeat its key.
+  auto const rows   = static_cast<std::size_t>(view.num_rows());
+  auto const shared = made.rows.size() > rows ? made.rows.size() - rows : std::size_t{0};
   // Diagnostic only. Retrying boundary computation would re-enter the completed collective's
   // hook, which rejects the retry and fails the query. So an error the task would retry on
   // leaves the count unavailable; any other error propagates.
   try {
-    return view.num_rows() - cudf::unique_count(view, cudf::null_equality::EQUAL, stream);
+    return shared + rows -
+           static_cast<std::size_t>(cudf::unique_count(view, cudf::null_equality::EQUAL, stream));
   } catch (rmm::out_of_memory const&) {
     return std::nullopt;
   } catch (thrust::system_error const& error) {
@@ -128,7 +133,7 @@ void drop_repeated_boundaries(sort_boundaries& made,
                               rmm::device_async_resource_ref mr)
 {
   if (!made.table || made.table->num_rows() == 0) { return; }
-  if (!made.equal_key_fractions.empty()) { return; }
+  if (!made.equal_key_fractions.empty() || !made.rows.empty()) { return; }
   std::vector<cudf::size_type> all_columns(made.table->num_columns());
   std::iota(all_columns.begin(), all_columns.end(), 0);
   try {
@@ -588,6 +593,7 @@ void sirius_physical_sort_sample::set_boundaries_without_sample(range_sample_sta
   _num_partitions = 1;
   _partition_boundaries.reset();
   _equal_key_fractions.clear();
+  _boundary_rows.clear();
   stats.num_ranges          = _num_partitions;
   stats.repeated_boundaries = 0;
   stats.split_equal_keys    = equal_key_fractions_enabled();
@@ -622,13 +628,14 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
   auto made = local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
   keep_boundary_keys(made, boundary_key_count());
   // Counted before they are dropped.
-  stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
+  stats.repeated_boundaries = count_repeated_boundaries(made, stream);
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
   // partition boundaries may be read on another stream as soon as the state is DONE.
   stream.sync();
   _num_partitions        = made.num_partitions;
   _partition_boundaries  = std::move(made.table);
   _equal_key_fractions   = std::move(made.equal_key_fractions);
+  _boundary_rows         = std::move(made.rows);
   stats.sample_key_rows  = sample_key_rows;
   stats.num_ranges       = _num_partitions;
   stats.split_equal_keys = equal_key_fractions_enabled();
@@ -690,13 +697,14 @@ void sirius_physical_sort_sample::set_shared_boundaries(cucascade::memory::memor
   auto made = _cross_worker_boundaries->make(stream);
   keep_boundary_keys(made, boundary_key_count());
   // Counted before they are dropped.
-  _range_stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
+  _range_stats.repeated_boundaries = count_repeated_boundaries(made, stream);
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
   // partition boundaries may be read on another stream as soon as the state is DONE.
   stream.sync();
   _num_partitions               = made.num_partitions;
   _partition_boundaries         = std::move(made.table);
   _equal_key_fractions          = std::move(made.equal_key_fractions);
+  _boundary_rows                = std::move(made.rows);
   _range_stats.num_ranges       = _num_partitions;
   _range_stats.split_equal_keys = equal_key_fractions_enabled();
   _range_stats.split_boundaries = count_split_boundaries(_equal_key_fractions);

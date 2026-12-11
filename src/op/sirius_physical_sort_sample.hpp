@@ -214,10 +214,17 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //!
   //! When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
   //! preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
+  //! Boundaries that share one sampled key can share its row: see get_boundary_rows().
   const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
     return _equal_key_fractions;
+  }
+  //! For each of the P-1 boundaries, the row of get_partition_boundaries() that is its key. Empty
+  //! when that table holds one row for each boundary in order.
+  [[nodiscard]] std::vector<cudf::size_type> const& get_boundary_rows() const noexcept
+  {
+    return _boundary_rows;
   }
 
   //! Get the computed number of partitions
@@ -407,6 +414,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Partition boundary rows (P-1 rows containing sort key column values)
   std::unique_ptr<cudf::table> _partition_boundaries;
   std::vector<double> _equal_key_fractions;
+  //! See get_boundary_rows().
+  std::vector<cudf::size_type> _boundary_rows;
   op::split_equal_keys _split_equal_keys;
 
   //! Number of partitions computed from the sample

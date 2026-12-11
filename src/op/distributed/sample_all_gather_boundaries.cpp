@@ -157,20 +157,18 @@ std::size_t sample_all_gather_boundaries::make_peak_bytes() const
   auto const exchange   = memory::saturating_mul(held.bytes, repeats);
   std::size_t own       = _num_parts > 1 ? held.bytes : 0;
   if (_split_equal_keys) {
-    // Cuts can repeat a sample row: as many times as evenly spaced picks can lie in one row of
-    // this worker's part of the sample, also when its whole part is inside one row.
-    auto const kept = own_ranges(*_gather);
-    own             = memory::saturating_mul(held.bytes, kept.copies);
-    if (kept.copies > 1) {
-      // Index and both search positions for every internal boundary.
-      own = memory::saturating_add(own, (kept.parts - 1) * 3 * sizeof(cudf::size_type));
-    }
+    // Its boundaries' keys are rows of the sample, each held once however many boundaries share
+    // it: all of the sample at most, with an index and both search positions for each row.
+    auto const parts = own_ranges(*_gather);
+    own              = parts > 1 ? memory::saturating_add(
+                        held.bytes, std::min(parts - 1, held.rows) * 3 * sizeof(cudf::size_type))
+                                 : 0;
   }
   return memory::saturating_add(memory::saturating_add(copied, merged),
                                 memory::saturating_add(exchange, own));
 }
 
-own_sort_ranges sample_all_gather_boundaries::own_ranges(
+std::size_t sample_all_gather_boundaries::own_ranges(
   exchange::pending_all_gather const& gather) const
 {
   auto const estimates = gather.input_estimates();
@@ -291,7 +289,7 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
   }
   // This worker's ranges, counted before the summaries are copied to the GPU: as
   // make_peak_bytes() counted them for this task's reservation.
-  auto const num_parts = _split_equal_keys ? own_ranges(*gather).parts : _num_parts;
+  auto const num_parts = _split_equal_keys ? own_ranges(*gather) : _num_parts;
   // Every worker's summary, merged in worker order: the same global sample on every worker. Only
   // this task resets _gather, so it outlives the lock.
   auto const gathered = gather->tables(*_gpu, stream.get());
@@ -414,11 +412,17 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   // rows the exchange sends here. So the boundaries are evenly spaced by rank between the range's
   // two ends, and each one's fraction counts the rows equal to it inside the range.
   std::vector<double> ranks(parts_here - 1);
-  std::vector<int32_t> picked(parts_here - 1);
+  // The rows of the global sample that are boundary keys, each once, and which of them every
+  // boundary's key is. With more ranges than sample rows in this worker's range, several
+  // boundaries cut one row's key at different fractions. The ranks rise, so those are neighbours.
+  std::vector<int32_t> picked;
+  std::vector<cudf::size_type> key_of(parts_here - 1);
   for (std::size_t j = 1; j < parts_here; ++j) {
     ranks[j - 1] =
       first + (past - first) * static_cast<double>(j) / static_cast<double>(parts_here);
-    picked[j - 1] = std::min(static_cast<int32_t>(ranks[j - 1]), total - 1);
+    auto const row = std::min(static_cast<int32_t>(ranks[j - 1]), total - 1);
+    if (picked.empty() || picked.back() != row) { picked.push_back(row); }
+    key_of[j - 1] = static_cast<cudf::size_type>(picked.size() - 1);
   }
   auto const rows = sirius_physical_sort_sample::index_column(picked, stream, mr);
   auto boundaries =
@@ -428,9 +432,13 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   bool const fine = past - first >= static_cast<double>(fine_rows_per_range * parts_here);
   std::vector<double> fractions(parts_here - 1);
   for (std::size_t j = 1; j < parts_here; ++j) {
-    fractions[j - 1] = place_cut(ranks[j - 1], runs[j - 1], first, past, fine).fraction;
+    fractions[j - 1] =
+      place_cut(ranks[j - 1], runs[static_cast<std::size_t>(key_of[j - 1])], first, past, fine)
+        .fraction;
   }
-  return {parts_here, std::move(boundaries), std::move(fractions)};
+  // One row for each boundary needs no index.
+  if (picked.size() == key_of.size()) { key_of.clear(); }
+  return {parts_here, std::move(boundaries), std::move(fractions), std::move(key_of)};
 }
 
 }  // namespace sirius::op
