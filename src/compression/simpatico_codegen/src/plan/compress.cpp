@@ -664,11 +664,16 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
   // parallelism is the caller's job (one column per worker thread, each on its
   // own stream). Intermediate device buffers are freed eagerly by the walk.
   // Operators wait only to read device values; the column waits once here, on
-  // every exit, so the caller may free `input` (on any stream) once this returns.
+  // every exit, so the caller may free `input` (on any stream) once this returns. A
+  // kernel that fails as it runs surfaces at the wait, which the success path checks.
   struct stream_wait {
     ::cuda::stream_ref stream;
-    ~stream_wait() { (void)cudaStreamSynchronize(stream.get()); }
-  } const wait_on_exit{stream};
+    bool waited{false};
+    ~stream_wait()
+    {
+      if (!waited) { (void)cudaStreamSynchronize(stream.get()); }
+    }
+  } wait_on_exit{stream};
 
   auto plan_tree = std::make_unique<PlanTree>();
   {
@@ -730,6 +735,14 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
     return nullptr;
   }
 
+  wait_on_exit.waited = true;
+  if (auto const status = cudaStreamSynchronize(stream.get()); status != cudaSuccess) {
+    if (error_out) {
+      *error_out =
+        std::string("compress: encode failed on the device: ") + cudaGetErrorString(status);
+    }
+    return nullptr;
+  }
   if (error_out) error_out->clear();
   return plan_tree;
 }

@@ -229,7 +229,8 @@ class convertible_data_batch : public convertible_data {
    *
    * @return true when the batch now holds a @p Compressed representation; false when
    *         it was not a candidate, or the encode declined or failed, in which case the
-   *         batch is unchanged and the caller spills it uncompressed.
+   *         batch holds its table, as before or rebuilt by a spill that had freed it, and the
+   *         caller spills it uncompressed.
    */
   template <typename Compressed>
   static bool try_spill_compressed(cucascade::mutable_data_batch& mut,
@@ -241,13 +242,24 @@ class convertible_data_batch : public convertible_data {
         !compression::spill_compression_applies(data->get_size_in_bytes())) {
       return false;
     }
+    // Holding the batch exclusively, and installing the result in it, the spill may free the
+    // batch's columns as they encode.
+    compression::scoped_spill_release release(*data);
     try {
       mut.convert_to<Compressed>(sirius::converter_registry::get(), reservation, stream);
       return true;
     } catch (compression::spill_compression_declined const& e) {
       SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
-    } catch (compression::spill_source_released const&) {
-      throw;
+    } catch (compression::spill_source_released const& e) {
+      auto table = release.restored();
+      if (!table) {
+        SIRIUS_LOG_ERROR("[spill_compression] batch lost: {}", e.what());
+        throw;
+      }
+      SIRIUS_LOG_WARN("[spill_compression] {}; spilling the restored batch uncompressed", e.what());
+      auto& space = data->get_memory_space();
+      mut.set_data(
+        std::make_unique<cucascade::gpu_table_representation>(std::move(table), space, stream));
     } catch (std::exception const& e) {
       SIRIUS_LOG_DEBUG("[spill_compression] encode failed, spilling uncompressed: {}", e.what());
     }

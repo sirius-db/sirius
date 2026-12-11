@@ -304,8 +304,7 @@ bool holds(cucascade::data_batch& batch)
 struct direct_spill_input {
   cucascade::representation_converter_registry registry;
   std::shared_ptr<cucascade::data_batch> batch = gpu_batch(compressible_table());
-  // Taken before any conversion: a spill frees the batch's columns as they encode.
-  table_digest const expected = digest(*batch);
+  table_digest const expected                  = digest(*batch);
   std::unique_ptr<sirius::compressed_host_representation> host;
 
   explicit direct_spill_input(bool via_host)
@@ -733,6 +732,36 @@ TEST_CASE("spill compression: batches spill uncompressed when it does not apply"
     move_to(batch, env().gpu);
     CHECK(digest(*batch) == expected);
   }
+  SECTION("a column has a type the spill format cannot record")
+  {
+    scoped_settings settings(enabled_settings());
+    auto stream                    = utils::default_stream();
+    auto mr                        = utils::get_resource_ref(*env().gpu);
+    constexpr cudf::size_type rows = 1 << 20;
+    std::vector<std::int64_t> keys(rows);
+    std::vector<std::int32_t> offsets(rows + 1);
+    std::iota(keys.begin(), keys.end(), std::int64_t{0});
+    std::iota(offsets.begin(), offsets.end(), 0);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys, stream));
+    columns.push_back(cudf::make_lists_column(
+      rows,
+      numeric_column(cudf::data_type{cudf::type_id::INT32}, offsets, stream),
+      numeric_column(cudf::data_type{cudf::type_id::INT32},
+                     std::vector<std::int32_t>(keys.begin(), keys.end()),
+                     stream),
+      0,
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)));
+    auto batch = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    move_to(batch, env().host);
+    CHECK(holds<cucascade::host_data_representation>(*batch));
+    move_to(batch, env().gpu);
+    REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+    auto ro         = batch->to_read_only();
+    auto const view = ro.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
+    CHECK(view.num_rows() == rows);
+    CHECK(view.column(1).type().id() == cudf::type_id::LIST);
+  }
   SECTION("no column has a compressing plan")
   {
     scoped_settings settings(enabled_settings());
@@ -848,7 +877,30 @@ TEST_CASE("spill IO: incorrect counts and failures reject both disk conversion r
   CHECK(observed.inner_bytes == observed.requested_bytes);
   REQUIRE_FALSE(observed.last_path.empty());
   CHECK_FALSE(fs::exists(observed.last_path));
-  CHECK(holds<cucascade::gpu_table_representation>(*input.batch));
+  REQUIRE(holds<cucascade::gpu_table_representation>(*input.batch));
+  CHECK(digest(*input.batch) == input.expected);
+}
+
+TEST_CASE("spill IO: a released batch whose write fails is rebuilt for its spiller",
+          "[compression][spill][io]")
+{
+  if (!has_gpu()) { return; }
+  using context_type = sirius::test::spill_io_test_context;
+  scoped_settings settings(enabled_settings());
+  auto context              = std::make_shared<context_type>();
+  context->write_completion = context_type::completion::failure;
+  scoped_disk_context install(context);
+  direct_spill_input input(false);
+
+  auto ro            = input.batch->to_read_only();
+  auto const& source = *ro.get_data();
+  sirius::compression::scoped_spill_release release(source);
+  REQUIRE_THROWS_AS(input.registry.convert<sirius::compressed_disk_representation>(
+                      source, env().disk, env().stream),
+                    sirius::compression::spill_source_released);
+  auto const restored = release.restored();
+  REQUIRE(restored != nullptr);
+  CHECK(digest(restored->view()) == input.expected);
 }
 
 TEST_CASE("spill IO: unsupported write capabilities reject before submission",
@@ -1059,6 +1111,18 @@ TEST_CASE("spill compression: columns released as they encode", "[compression][s
   move_to(batch, env().gpu);
   REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
   CHECK(digest(*batch) == expected);
+}
+
+TEST_CASE("spill compression: a registered converter leaves its source intact",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  // No scoped_spill_release: a read-only batch, as clone_to converts.
+  direct_spill_input input(true);
+  REQUIRE(input.host != nullptr);
+  REQUIRE(holds<cucascade::gpu_table_representation>(*input.batch));
+  CHECK(digest(*input.batch) == input.expected);
 }
 
 TEST_CASE("spill compression: a reused plan that compresses poorly is chosen afresh",
