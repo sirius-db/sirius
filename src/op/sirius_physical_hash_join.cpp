@@ -18,6 +18,7 @@
 
 #include "creator/task_creator.hpp"
 #include "cudf/binaryop.hpp"
+#include "cudf/column/column_factories.hpp"
 #include "cudf/copying.hpp"
 #include "cudf/groupby.hpp"
 #include "cudf/join/distinct_hash_join.hpp"
@@ -3017,9 +3018,13 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
     // comes before the counts change, and the unmatched rows go out in a task of their own.
     std::unique_ptr<operator_data> output;
     if (_build_counts) {
-      auto empty = build_count_table(
-        rmm::device_uvector<std::int64_t>(0, stream), cudf::slice(right_full, {0, 0})[0], stream);
-      output = std::make_unique<pipelineable_operator_data>(
+      // The two output columns without rows, made without a kernel: libcudf reports a failed
+      // temporary allocation inside one as a CUDA error, which the executor does not retry.
+      std::vector<std::unique_ptr<cudf::column>> columns;
+      columns.push_back(cudf::empty_like(right_full.column(_build_counts->build_key)));
+      columns.push_back(cudf::make_empty_column(cudf::type_id::INT64));
+      auto empty = std::make_unique<cudf::table>(std::move(columns));
+      output     = std::make_unique<pipelineable_operator_data>(
         std::vector<std::shared_ptr<::cucascade::data_batch>>{make_data_batch(
           std::move(empty), *input_batches[0].get_memory_space(), stream, batch_telemetry())});
     } else {

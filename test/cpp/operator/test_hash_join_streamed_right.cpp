@@ -554,7 +554,8 @@ TEST_CASE(
       auto ended     = task_end::clean;
       auto const out = run_one_partition(spec, k_build, probe, true, task, fail_at, &ended);
       INFO("task " << task << ", allocation " << fail_at);
-      if (ended == task_end::failed) { continue; }
+      // Every allocation failure of a task is one the executor retries: none ends the query.
+      REQUIRE(ended != task_end::failed);
       REQUIRE(out.has_value());
       if (spec) {
         REQUIRE(out->counts == expected_counts(k_build, flatten(probe), *spec));
