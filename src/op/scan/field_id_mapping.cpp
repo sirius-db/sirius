@@ -422,7 +422,8 @@ cudf::io::parquet_reader_options validate_mapped_source(parquet_source const& so
                                                         {},
                                               metadata.original_logical_annotations);
   if (!approval.approved) throw std::invalid_argument(approval.text);
-  auto options = cudf::io::parquet_reader_options::builder().build();
+  // The mapping selects every column it reads; pandas metadata must not add index columns.
+  auto options = cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
   if (!projection.names.empty()) options.set_column_indices(mapping.read_indices());
   if (groups.empty()) options.set_num_rows(0);
   return options;
