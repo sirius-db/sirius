@@ -99,10 +99,10 @@ constexpr distributed_query_id distributed_query_limit = distributed_query_id{1}
  *
  * **Failure.** Fail-stop (TODO(#2373): survive a lost peer): a failed write, a malformed
  * notification, a peer's error or a stall longer than options::stall_timeout calls on_error() once,
- * tells every peer, and ends the transport; send() and close() then rethrow. A failed query is
- * narrower: abort() tells every peer, whose on_abort() ends that query's streams, and the transport
- * carries on. So does an on_batch() or on_end() that throws on the engine thread: it aborts its
- * stream's query here and on every peer.
+ * attempts to notify every peer, and ends the transport. send() and close() then rethrow.
+ * A failed query is narrower: abort() tells every peer, whose on_abort() ends that query's
+ * streams, and the transport carries on. So does an on_batch() or on_end() that throws on the
+ * engine thread: it aborts its stream's query here and on every peer.
  *
  * One engine thread drives the fabric and calls on_batch(), on_end() and on_error() for remote
  * senders; for this worker's own batches they run on the caller's thread.
@@ -133,6 +133,9 @@ class transport {
     /// progress before it fails: a lost peer is fail-stop (#2373), so this bounds how long one
     /// hangs a query.
     std::chrono::milliseconds stall_timeout{std::chrono::minutes{10}};
+    /// How long stop() polls fabric::status() for posted writes. wait_sent() can return while
+    /// a write is pending. For TCP lanes, polling ends for a write once the lane owns its data.
+    std::chrono::milliseconds stop_timeout{std::chrono::seconds{10}};
     /// Called on the engine thread, once per batch, when a batch of this many bytes finds no room
     /// on either tier. Must not block. Unset: the batch waits for room to appear.
     std::function<void(std::size_t bytes)> request_room;
@@ -168,14 +171,15 @@ class transport {
   {
   }
 
-  /// Sends the ends and aborts already asked for, then stops the engine; batches still in flight
-  /// are dropped.
+  /// Sends queued ends and aborts, polls posted writes for up to options::stop_timeout, and
+  /// drops batches with unposted frames. If polling detects a failure or a write is still
+  /// pending at the deadline, the transport tries to notify every peer before stopping.
   ~transport();
 
-  /// Stops the engine thread and wakes every sender and wait_sent() waiter; a send() that was
-  /// waiting for room, or that starts afterwards, drops its batch. For an owner that shuts down
-  /// while other threads may still be inside the transport, which they keep alive until they
-  /// return. The destructor calls it.
+  /// Stops the engine thread, as the destructor describes, and wakes every sender and wait_sent()
+  /// waiter; a send() that was waiting for room, or that starts afterwards, drops its batch. For
+  /// an owner that shuts down while other threads may still be inside the transport, which they
+  /// keep alive until they return. The destructor calls it.
   void stop();
 
   transport(transport const&)            = delete;

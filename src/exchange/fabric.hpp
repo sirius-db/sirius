@@ -130,8 +130,9 @@ class fabric {
     return std::numeric_limits<std::size_t>::max();
   }
 
-  /// Where write @p id stands; done or failed forgets it. The send-ring bytes may be reused
-  /// once it is done.
+  /// Returns the status of write @p id and forgets it on done or failed. Once done, the
+  /// send-ring bytes may be reused. For a TCP lane the network write can still be in flight.
+  /// Same-host staging sends the peer's notification when this call observes the copy complete.
   [[nodiscard]] virtual write_status status(std::uint64_t id) = 0;
 
   /// Sends @p peer a notification with no data. Notifications and writes may arrive in any order.
@@ -139,6 +140,10 @@ class fabric {
 
   /// Appends the notifications received since the last call to @p out.
   virtual void poll(std::vector<fabric_notification>& out) = 0;
+
+  /// Drives the receive endpoint while stopping so peers can finish writes into this worker.
+  /// Incoming notifications may be discarded.
+  virtual void progress_shutdown() = 0;
 };
 
 }  // namespace sirius::exchange
