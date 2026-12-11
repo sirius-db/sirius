@@ -19,7 +19,6 @@
 #include <sirius-c/error.h>
 
 #include <memory>
-#include <new>
 #include <string>
 
 namespace sirius {
@@ -62,7 +61,8 @@ struct Error {
   /// Category for programmatic error handling.
   ErrorCode code;
   /// Human-readable diagnostic, including file or setting context when available.
-  /// May be empty when diagnostic storage is unavailable; code still reports the failure.
+  /// May be empty when diagnostic storage is unavailable. If copying the diagnostic fails, code
+  /// keeps the category of the original failure rather than reporting allocation_failure.
   /// Its wording is not a stable interface and should not be parsed.
   std::string message;
 
