@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cassert>
 #include <cstddef>
 #include <limits>
 
@@ -49,13 +50,18 @@ static_assert(bloom_bits_per_block % bloom_target_bits_per_key == 0,
 }
 
 /**
- * @brief The keys a Bloom is sized for when its build holds one part in @p scale of the keys:
- * @p rows times @p scale, at least @p min_keys, at most @p max_keys, rounded up to a power-of-two
- * number of blocks.
+ * @brief The keys a Bloom is sized for when its build holds one part in @p scale of the keys: the
+ * smallest size on the ladder of @p min_keys and @p max_keys that holds @p rows times @p scale, or
+ * the largest when none does.
  *
- * Builds whose rows straddle a power of two get different sizes. Power-of-two block counts let a
- * merge fold the larger Blooms onto the smallest (sirius_dynamic_bloom_filter::merge_from).
- * @p max_keys is taken down to a power-of-two number of blocks, so the result never exceeds it.
+ * The ladder is the cap in blocks, halved zero or more times while it stays at or above the floor.
+ * The cap first drops just enough low bits that every step is an exact half, which costs it less
+ * than one part in the floor's block count. Workers with the same @p min_keys and @p max_keys share
+ * the ladder, so of any two of their sizes one is a whole multiple of the other, and a merge folds
+ * the larger Bloom onto the smaller (sirius_dynamic_bloom_filter::merge_from). The result never
+ * exceeds @p max_keys, and the smallest size is under twice the floor.
+ *
+ * @pre @p max_keys holds at least one block of keys, and @p min_keys <= @p max_keys.
  */
 [[nodiscard]] constexpr std::size_t scaled_bloom_keys(std::size_t rows,
                                                       std::size_t scale,
@@ -63,13 +69,21 @@ static_assert(bloom_bits_per_block % bloom_target_bits_per_key == 0,
                                                       std::size_t max_keys) noexcept
 {
   constexpr std::size_t keys_per_block = bloom_bits_per_block / bloom_target_bits_per_key;
-  auto const max_blocks = std::bit_floor(std::max<std::size_t>(max_keys / keys_per_block, 1));
-  auto const parts      = std::max<std::size_t>(scale, 1);
-  auto const all_rows   = rows > std::numeric_limits<std::size_t>::max() / parts
-                            ? std::numeric_limits<std::size_t>::max()
-                            : rows * parts;
-  auto const blocks     = bloom_blocks_for(std::max(all_rows, min_keys));
-  return (blocks >= max_blocks ? max_blocks : std::bit_ceil(blocks)) * keys_per_block;
+  assert(max_keys >= keys_per_block && min_keys <= max_keys);
+  auto const cap_blocks = std::max<std::size_t>(max_keys / keys_per_block, 1);
+  auto const min_blocks = std::min(bloom_blocks_for(min_keys), cap_blocks);
+  // The halvings between the cap and the floor.
+  auto const steps    = static_cast<std::size_t>(std::bit_width(cap_blocks / min_blocks) - 1);
+  auto size           = (cap_blocks >> steps) << steps;
+  auto const parts    = std::max<std::size_t>(scale, 1);
+  auto const all_rows = rows > std::numeric_limits<std::size_t>::max() / parts
+                          ? std::numeric_limits<std::size_t>::max()
+                          : rows * parts;
+  auto const blocks   = bloom_blocks_for(std::max(all_rows, min_keys));
+  for (std::size_t step = 0; step < steps && size / 2 >= blocks; ++step) {
+    size /= 2;
+  }
+  return size * keys_per_block;
 }
 
 }  // namespace sirius::op

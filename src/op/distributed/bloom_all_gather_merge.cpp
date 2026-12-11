@@ -34,7 +34,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdint>
 #include <exception>
 #include <utility>
@@ -114,7 +113,7 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       }
       if (!bloom) { continue; }
       // Each worker sized its Bloom from its own rows (scaled_bloom_keys), so the sizes may differ
-      // by powers of two; every worker folds them all onto the smallest, the same on every worker
+      // by whole factors; every worker folds them all onto the smallest, the same on every worker
       // since every worker reads every header.
       std::vector<std::pair<std::uint32_t const*, std::size_t>> others;
       std::size_t smallest = head[3];
@@ -133,11 +132,9 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
         for (auto const& h : heads) {
           smallest = std::min<std::size_t>(smallest, h[3]);
         }
-        // A fold needs a power-of-two number of blocks (sirius_dynamic_bloom_filter::merge_from).
-        auto const folds    = std::has_single_bit(smallest / bloom_bytes_per_block);
+        // A fold needs a whole multiple of the smallest (sirius_dynamic_bloom_filter::merge_from).
         auto const foldable = [&](std::size_t bytes) {
-          return smallest != 0 && bytes % smallest == 0 && std::has_single_bit(bytes / smallest) &&
-                 (bytes == smallest || folds);
+          return smallest != 0 && bytes % smallest == 0;
         };
         mergeable = std::all_of(heads.begin(), heads.end(), [&](auto const& h) {
           return h[0] == head[0] && h[1] == head[1] && h[2] == head[2] && foldable(h[3]);

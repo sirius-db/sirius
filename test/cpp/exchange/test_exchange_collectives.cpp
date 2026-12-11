@@ -48,6 +48,7 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -437,6 +438,30 @@ std::vector<std::int64_t> sequence(std::int64_t first, std::int64_t step, int co
   return keys;
 }
 
+/// What two workers' merges leave of the Blooms they are handed: worker r's is sized for
+/// @p capacity[r] keys and holds @p rows keys, the even ones on worker 0 and the odd ones on
+/// worker 1. No join with one cap sizes its Blooms apart like this (scaled_bloom_keys).
+std::vector<std::shared_ptr<sirius::op::sirius_dynamic_filter>> merge_blooms_sized(
+  std::array<std::size_t, 2> capacity, int rows)
+{
+  workers c(2);
+  auto const plan =
+    filter_plan(std::make_shared<sirius::op::sirius_dynamic_filter_set>(), 64 * KiB);
+  auto const stream = utils::default_stream();
+  std::vector<std::shared_ptr<sirius::op::sirius_dynamic_filter>> filters;
+  for (worker_t r = 0; r < 2; ++r) {
+    auto const keys = numeric_column(cudf::data_type{cudf::type_id::INT64}, sequence(r, 2, rows));
+    auto bloom      = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
+      keys->view(), capacity[r], stream, env().gpu->get_default_allocator());
+    stream.sync();
+    REQUIRE(bloom->storage_bytes() == capacity[r] * 2);
+    filters.push_back(std::move(bloom));
+  }
+  on_every_worker(
+    2, [&](worker_t r) { merge_over(c.all[r].service, plan)->merge({&filters[r], 1}, stream); });
+  return filters;
+}
+
 }  // namespace
 
 TEST_CASE("a merged Bloom's largest size keeps every worker's copy within one GPU's Bloom budget",
@@ -592,26 +617,29 @@ TEST_CASE("workers whose Blooms differ in size by a power of two fold them onto 
   }
 }
 
-TEST_CASE("workers whose Blooms are not a power-of-two number of blocks publish nothing",
+TEST_CASE("Blooms a whole multiple apart fold onto the smallest, whatever its number of blocks",
           "[exchange][collectives][dynamic_filter]")
 {
-  // 48 and 96 keys: 3 and 6 blocks. One is twice the other, but 3 blocks do not take a fold. No
-  // join sizes a Bloom so (scaled_bloom_keys), so the merge is handed these Blooms itself.
-  workers c(2);
-  auto const plan =
-    filter_plan(std::make_shared<sirius::op::sirius_dynamic_filter_set>(), 64 * KiB);
-  auto const stream = utils::default_stream();
-  std::vector<std::shared_ptr<sirius::op::sirius_dynamic_filter>> filters;
-  for (worker_t r = 0; r < 2; ++r) {
-    auto const keys = numeric_column(cudf::data_type{cudf::type_id::INT64}, sequence(r, 2, 20));
-    auto bloom      = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
-      keys->view(), std::size_t{48} << r, stream, env().gpu->get_default_allocator());
-    stream.sync();
-    REQUIRE(bloom->storage_bytes() == (std::size_t{96} << r));
-    filters.push_back(std::move(bloom));
+  // 192 blocks (6 KiB) on worker 0 and 2 or 3 times that on worker 1: none is a power of two.
+  for (std::size_t factor : {2, 3}) {
+    auto const filters = merge_blooms_sized({3072, 3072 * factor}, 1000);
+    for (auto const& filter : filters) {
+      auto const* bloom =
+        dynamic_cast<sirius::op::sirius_dynamic_bloom_filter const*>(filter.get());
+      REQUIRE(bloom != nullptr);
+      CHECK(bloom->storage_bytes() == 6 * KiB);
+      CHECK(members(*bloom, sequence(0, 1, 2000)) == 2000);
+      // A fold that set more bits than the keys' would also find these.
+      CHECK(members(*bloom, sequence(1'000'000, 1, 4000)) < 20);
+    }
   }
-  on_every_worker(
-    2, [&](worker_t r) { merge_over(c.all[r].service, plan)->merge({&filters[r], 1}, stream); });
+}
+
+TEST_CASE("workers whose Blooms are not a whole multiple apart publish nothing",
+          "[exchange][collectives][dynamic_filter]")
+{
+  // 48 and 80 keys: 3 and 5 blocks.
+  auto const filters = merge_blooms_sized({48, 80}, 20);
   CHECK(filters[0] == nullptr);
   CHECK(filters[1] == nullptr);
 }

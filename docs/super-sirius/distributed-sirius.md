@@ -445,15 +445,16 @@ publication policy every worker shares (`merged_bloom_policy`). Every worker the
 1. builds a Bloom for each key, sized for its own build rows times the number of workers (a
    hash-exchanged build holds about one part in that many of the keys), within [2^16, 2^30]
    keys and within one GPU's Bloom budget (while it merges, a worker holds its own Bloom, the copy
-   it sends and one from every other worker), as a power-of-two number of blocks. A budget under
-   the Blooms at 2^16 keys plans no merge, and the join publishes nothing;
+   it sends and one from every other worker). The sizes are that cap halved zero or more times,
+   so a capped Bloom uses the whole cap, and of any two sizes one is a whole multiple of the
+   other. A budget under the Blooms at 2^16 keys plans no merge, and the join publishes nothing;
 2. all-gathers it with a header (key rep, family, scale, size);
 3. folds its own onto the smallest size any worker sent, ORs the others into it, and publishes it.
 
 The plan's build estimate does not size the Bloom: TPC-H Q21 at SF10000 estimated 120 M keys for
 a build of about 1 B, and its merged Bloom kept 98% of `lineitem`. Workers with nearby row counts
-pick the same size; when a power of two lies between them, each run of blocks of a larger Bloom
-is ORed into one block of the smallest, which gives the smaller Bloom over the same keys.
+pick the same size; when a step of the sizes lies between them, each run of blocks of a larger
+Bloom is ORed into one block of the smallest, which gives the smaller Bloom over the same keys.
 
 A key whose filters cannot all be merged publishes nothing: a worker sent none, a header's kind
 differs, a size does not fold onto the smallest, or a worker missed the 2-minute wait. IN-lists and

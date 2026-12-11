@@ -376,7 +376,7 @@ TEST_CASE("a Bloom filter folded to a smaller size keeps its keys and its select
   auto const passed = mask_to_host(absent->view(), stream);
   CHECK(std::count(passed.begin(), passed.end(), std::uint8_t{1}) < 100);
 
-  // Three quarters of the size is not the size over a power of two.
+  // The size is not a whole multiple of three quarters of it.
   CHECK_THROWS_AS(filter.folded_to(filter.storage_bytes() / 4 * 3, stream, mr),
                   std::invalid_argument);
 }

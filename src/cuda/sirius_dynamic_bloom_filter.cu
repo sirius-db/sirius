@@ -55,7 +55,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -497,15 +496,10 @@ void sirius_dynamic_bloom_filter::merge_from(void const* words,
                                              ::cuda::stream_ref stream)
 {
   auto const own = storage_bytes();
-  if (own == 0 || bytes % own != 0 || !std::has_single_bit(bytes / own) ||
-      own % bloom_bytes_per_block != 0) {
+  if (own == 0 || bytes == 0 || bytes % own != 0 || own % bloom_bytes_per_block != 0) {
     throw std::invalid_argument("[sirius_dynamic_bloom_filter] merging a filter of another size");
   }
   auto const fold = bytes / own;
-  if (fold > 1 && !std::has_single_bit(own / bloom_bytes_per_block)) {
-    throw std::invalid_argument(
-      "[sirius_dynamic_bloom_filter] folding needs a power-of-two number of blocks");
-  }
   // Distributed workers run on one GPU each, so a merged filter has no other replica to update.
   if (replica_count() > 1) {
     throw std::logic_error("[sirius_dynamic_bloom_filter] merge_from on a filter on several GPUs");
@@ -529,9 +523,7 @@ std::shared_ptr<sirius_dynamic_bloom_filter> sirius_dynamic_bloom_filter::folded
   std::size_t bytes, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
 {
   auto const own = storage_bytes();
-  if (bytes == 0 || bytes % bloom_bytes_per_block != 0 ||
-      !std::has_single_bit(bytes / bloom_bytes_per_block) || own % bytes != 0 ||
-      !std::has_single_bit(own / bytes)) {
+  if (bytes == 0 || bytes % bloom_bytes_per_block != 0 || own % bytes != 0) {
     throw std::invalid_argument(
       "[sirius_dynamic_bloom_filter] folding to a size that does not fold");
   }
