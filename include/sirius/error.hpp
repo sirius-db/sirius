@@ -40,6 +40,12 @@ enum class ErrorCode {
   internal_error,
   /// Hardware resolution or engine initialization failed.
   context_initialization,
+  /// The engine or its devices cannot run the plan.
+  unsupported,
+  /// A plan resource could not be bound.
+  binding_mismatch,
+  /// A bound source is unreadable or mismatches the plan.
+  source_mismatch,
 };
 
 /// @brief A failure returned through std::expected by the public API.
@@ -79,6 +85,9 @@ struct Error {
       case SIRIUS_ALLOCATION_FAILURE: code = ErrorCode::allocation_failure; break;
       case SIRIUS_INVALID_ARGUMENT: code = ErrorCode::invalid_argument; break;
       case SIRIUS_CONTEXT_INITIALIZATION: code = ErrorCode::context_initialization; break;
+      case SIRIUS_UNSUPPORTED: code = ErrorCode::unsupported; break;
+      case SIRIUS_BINDING_MISMATCH: code = ErrorCode::binding_mismatch; break;
+      case SIRIUS_SOURCE_MISMATCH: code = ErrorCode::source_mismatch; break;
       default: break;
     }
     try {
@@ -94,6 +103,8 @@ struct Error {
   friend class PlanNode;
   friend class Plan;
   friend class Context;
+  friend class PreparedPlan;
+  friend class Execution;
   friend class ObjectStoreConfigBuilder;
   friend class ObjectStoreRegistry;
 };

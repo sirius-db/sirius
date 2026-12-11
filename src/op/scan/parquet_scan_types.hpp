@@ -132,6 +132,8 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// The bound schema is a caller's declaration, not what a binder read from the files: every
   /// file is checked against all of it at open, whether or not a column is read.
   bool validate_declared_schema = false;
+  /// Optional P-space nullability contract for a declared schema.
+  std::vector<uint8_t> declared_nullable;
   /// A pinned table is matched by file set and column names; it knows neither the scan's byte
   /// ranges nor a declared type.
   bool cached_rows_allowed = true;
