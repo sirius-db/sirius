@@ -669,7 +669,8 @@ TEST_CASE("an exchange source held by a gate keeps what arrives until the gate o
   source.add_port("default",
                   std::make_unique<sirius::op::sirius_physical_operator::port>(
                     sirius::op::MemoryBarrierType::PIPELINE, &repo, nullptr, nullptr));
-  // The first arrival still wakes the creator to bind the spillable repository.
+  // The port is wired after the pipeline is set here, so the first arrival wakes the creator to
+  // bind the spillable repository.
   sink_batch(sink, key_value_batch(0, 0));
   REQUIRE(creator.wakes.exchange(0) == 1);
   REQUIRE(source.get_next_task_hint().has_value());
@@ -870,7 +871,6 @@ TEST_CASE("an ordered gather's batches spill while they wait, and come out in Du
   auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
     sirius::pipeline::pipeline_build_context{nullptr, true});
   pipeline->set_query_id(query);
-  source.set_pipeline(pipeline);
 
   exchange_spec spec;
   spec.routing = mode::gather;
@@ -907,13 +907,16 @@ TEST_CASE("an ordered gather's batches spill while they wait, and come out in Du
     }
   };
 
-  // Worker 0's own batch arrives before the port is wired; wiring moves it to the repository.
+  // In a query's order: a round arrives once the plan is built, then the port is wired, then the
+  // pipeline is set. Setting it moves worker 0's own batch, already here, to the repository, and
+  // later arrivals go straight there. Nothing asks the source for a task until after the spill.
   send_round(0);
   auto port  = std::make_unique<sirius::op::sirius_physical_operator::port>();
   port->type = sirius::op::MemoryBarrierType::PIPELINE;
   port->repo = repo;
   source.add_port("default", std::move(port));
-  REQUIRE(source.get_next_task_hint().has_value());
+  source.set_pipeline(pipeline);
+  REQUIRE(repo->get_positions(0) == std::vector<std::size_t>{position_of(partition_sent(0, 0))});
   send_round(1);
   send_round(2);
   wait_for([&] { return repo->total_size() == 3 * world; });

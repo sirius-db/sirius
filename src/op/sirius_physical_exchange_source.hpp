@@ -88,8 +88,10 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// the gate is looked at again.
   void hold_until(std::function<bool()> open);
 
-  /// Once the repository is bound, a closed gate suppresses batch wake-ups. Errors and the last
-  /// sender's end always schedule this source, under a query work lease when there is one.
+  /// Binds the port's repository, which is wired by now, and moves what has arrived to it, so
+  /// arrivals can spill before the task creator first asks for a task. Once the repository is
+  /// bound, a closed gate suppresses batch wake-ups. Errors and the last sender's end always
+  /// schedule this source, under a query work lease when there is one.
   void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;
 
   bool is_source() const override { return true; }

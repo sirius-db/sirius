@@ -572,10 +572,11 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   connection's distributed query is refused until that one closes. With `max_concurrent_queries`
   above 1, other connections can run local queries alongside it (#2378).
 - **Unspillable buffers:** an `EXCHANGE_SOURCE` keeps arrivals in its port's repository, where
-  they spill like any port's batches. Arrivals before the port is wired and batches held for a
-  stream not yet attached stay outside any repository and cannot spill. Exchange sinks' sends
-  block once a worker's queued sends exceed 1 GiB (`transport::options::max_queued_bytes`;
-  #2376); an all-gather's tables are queued over it.
+  they spill like any port's batches. It binds that repository when the query sets its pipeline,
+  before any task is asked of it, and moves there what arrived earlier. Until then those
+  arrivals, and batches held for a stream not yet attached, stay outside any repository and
+  cannot spill. Exchange sinks' sends block once a worker's queued sends exceed 1 GiB
+  (`transport::options::max_queued_bytes`; #2376); an all-gather's tables are queued over it.
 - **Blocking collectives:** a Bloom merge blocks a GPU worker thread until every worker's
   contribution arrives (#2375). `SORT_SAMPLE` no longer does.
 - **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
