@@ -964,6 +964,8 @@ std::vector<std::vector<leaf_desc>> compressed_table::describe(::cuda::stream_re
 
 // ─── In-memory (pinned host) serialization ──────────────────────────────────
 
+bool has_serialization_tag(cudf::data_type type) noexcept { return dtype_to_tag(type) != 255; }
+
 std::string build_compressed_column_record(compressed_column const& col,
                                            compressed_column_record& out,
                                            ::cuda::stream_ref stream)
@@ -1053,7 +1055,8 @@ std::string build_compressed_column_record(compressed_column const& col,
 std::vector<std::uint8_t> assemble_compressed_table_header(
   std::span<compressed_column_record const> records,
   std::vector<payload_buffer_ref>& out_buffers,
-  std::uint64_t& out_payload_bytes)
+  std::uint64_t& out_payload_bytes,
+  std::span<std::uint64_t const> column_offsets)
 {
   std::vector<std::uint8_t> hdr;
   hdr.push_back('H');
@@ -1065,9 +1068,11 @@ std::vector<std::uint8_t> assemble_compressed_table_header(
 
   out_buffers.clear();
   std::uint64_t base = 0;
+  std::uint64_t end  = 0;
   for (std::size_t ci = 0; ci < records.size(); ++ci) {
     auto const& record = records[ci];
-    auto const start   = hdr.size();
+    if (!column_offsets.empty()) { base = column_offsets[ci]; }
+    auto const start = hdr.size();
     hdr.insert(hdr.end(), record.bytes.begin(), record.bytes.end());
     for (auto const field : record.offset_fields) {
       std::uint64_t offset = 0;
@@ -1081,8 +1086,9 @@ std::vector<std::uint8_t> assemble_compressed_table_header(
       out_buffers.push_back(buffer);
     }
     base += record.payload_bytes;
+    end = std::max(end, base);
   }
-  out_payload_bytes = base;
+  out_payload_bytes = end;
   return hdr;
 }
 
@@ -1166,6 +1172,62 @@ compressed_table read_compressed_table_subset_from_memory(
     if (!parse_hpln_header(duplicate_reader, duplicate_records, error_out)) return {};
     selected.push_back(std::move(duplicate_records[idx]));
   }
+  return reconstruct_from_records(
+    selected, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
+}
+
+struct parsed_compressed_columns::impl {
+  std::vector<ColRecord> records;
+  std::vector<char> taken;
+};
+
+parsed_compressed_columns::parsed_compressed_columns() : _impl(std::make_unique<impl>()) {}
+parsed_compressed_columns::~parsed_compressed_columns() = default;
+parsed_compressed_columns::parsed_compressed_columns(parsed_compressed_columns&&) noexcept =
+  default;
+parsed_compressed_columns& parsed_compressed_columns::operator=(
+  parsed_compressed_columns&&) noexcept = default;
+
+std::size_t parsed_compressed_columns::size() const noexcept
+{
+  return _impl ? _impl->records.size() : 0;
+}
+
+parsed_compressed_columns parse_compressed_columns(std::span<const std::uint8_t> header,
+                                                   std::string* error_out)
+{
+  parsed_compressed_columns parsed;
+  Reader r{header.data(), header.size()};
+  if (!parse_hpln_header(r, parsed.state().records, error_out)) {
+    parsed.state().records.clear();
+    return parsed;
+  }
+  parsed.state().taken.assign(parsed.state().records.size(), 0);
+  return parsed;
+}
+
+compressed_table read_parsed_compressed_column(
+  parsed_compressed_columns& parsed,
+  std::size_t column,
+  payload_fetch_fn const& fetch,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  std::string* error_out,
+  payload_flush_fn const& flush,
+  std::optional<rmm::device_async_resource_ref> leaf_mr)
+{
+  nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory,parsed]"};
+  auto& state = parsed.state();
+  if (column >= state.records.size() || state.taken[column]) {
+    if (error_out) {
+      *error_out = "read_parsed_compressed_column: column " + std::to_string(column) +
+                   " is out of range or already read";
+    }
+    return {};
+  }
+  state.taken[column] = 1;
+  std::vector<ColRecord> selected;
+  selected.push_back(std::move(state.records[column]));
   return reconstruct_from_records(
     selected, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
 }

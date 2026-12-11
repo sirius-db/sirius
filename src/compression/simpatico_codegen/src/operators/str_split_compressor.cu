@@ -55,7 +55,7 @@ std::unique_ptr<cudf::column> str_split_compressed_representation::release_strin
   return cudf::make_strings_column(
     num_rows,
     std::move(offsets),
-    std::move(*chars->release().data),
+    strings_data_buffer(std::move(*chars->release().data)),
     /*null_count=*/0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr()));
 }

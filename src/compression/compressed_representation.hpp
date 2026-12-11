@@ -59,18 +59,12 @@ struct compressed_device_blob;  // defined in device_compressed_blob.hpp
 /// the pool when the last owner drops.
 struct pinned_compressed_blob {
   std::vector<std::uint8_t> header;
-  /// The payload, or its first part when it is held in several.
   cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation payload;
   std::uint64_t payload_bytes = 0;
-  /// The payload's later parts, in order, each holding the payload's bytes from its offset on.
-  std::vector<
-    std::pair<std::uint64_t,
-              cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation>>
-    more_payload;
 };
 
-/// Add to @p batch the copies of @p size bytes of @p blob's payload at logical byte offset
-/// @p offset into @p dst_device.
+/// Add to @p batch the copies of @p size bytes of @p blob's payload at byte offset @p offset
+/// into @p dst_device.
 void add_pinned_payload_to_device(cuda::device_copy_batch& batch,
                                   pinned_compressed_blob const& blob,
                                   std::uint64_t offset,

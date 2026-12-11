@@ -53,6 +53,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -123,6 +124,9 @@ struct compressed_column_record {
   std::uint64_t payload_bytes = 0;
 };
 
+/// Whether an .hpln header can record a column of @p type.
+[[nodiscard]] bool has_serialization_tag(cudf::data_type type) noexcept;
+
 /// Build @p column's header record into @p out. Returns an empty string on success.
 std::string build_compressed_column_record(compressed_column const& column,
                                            compressed_column_record& out,
@@ -130,12 +134,14 @@ std::string build_compressed_column_record(compressed_column const& column,
 
 /// The .hpln header of a table whose columns, in order, have @p records, with the columns'
 /// payloads laid out one after another: what build_compressed_table_header builds for the
-/// table. @p out_buffers receives every buffer at its offset in that layout, and
-/// @p out_payload_bytes the payload's size. Reads no device memory.
+/// table. With @p column_offsets, column i's payload starts at column_offsets[i] instead.
+/// @p out_buffers receives every buffer at its offset in that layout, and
+/// @p out_payload_bytes the end of the payload's last byte. Reads no device memory.
 std::vector<std::uint8_t> assemble_compressed_table_header(
   std::span<compressed_column_record const> records,
   std::vector<payload_buffer_ref>& out_buffers,
-  std::uint64_t& out_payload_bytes);
+  std::uint64_t& out_payload_bytes,
+  std::span<std::uint64_t const> column_offsets = {});
 
 /// Copies @p size bytes of the external payload at logical @p offset into the
 /// pre-allocated device buffer @p dst_device, enqueued on @p stream.
@@ -186,6 +192,44 @@ compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::uint8_t> header,
   payload_fetch_fn const& fetch,
   std::span<const std::size_t> selected_columns,
+  ::cuda::stream_ref stream         = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  std::string* error_out            = nullptr,
+  payload_flush_fn const& flush     = {},
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
+
+/// The column records of an .hpln header, parsed once so that a caller decoding its columns
+/// one by one, or on threads of their own, does not parse the whole header for each.
+class parsed_compressed_columns {
+ public:
+  parsed_compressed_columns();
+  ~parsed_compressed_columns();
+  parsed_compressed_columns(parsed_compressed_columns&&) noexcept;
+  parsed_compressed_columns& operator=(parsed_compressed_columns&&) noexcept;
+  parsed_compressed_columns(parsed_compressed_columns const&)            = delete;
+  parsed_compressed_columns& operator=(parsed_compressed_columns const&) = delete;
+
+  [[nodiscard]] std::size_t size() const noexcept;
+
+  struct impl;
+  [[nodiscard]] impl& state() noexcept { return *_impl; }
+
+ private:
+  std::unique_ptr<impl> _impl;
+};
+
+/// Parse @p header's column records. On failure writes an error to @p error_out (if non-null)
+/// and returns no columns.
+parsed_compressed_columns parse_compressed_columns(std::span<const std::uint8_t> header,
+                                                   std::string* error_out = nullptr);
+
+/// Like @ref read_compressed_table_subset_from_memory for the single column @p column of
+/// @p parsed, whose record it consumes: each column reads once, but different columns may
+/// read concurrently.
+compressed_table read_parsed_compressed_column(
+  parsed_compressed_columns& parsed,
+  std::size_t column,
+  payload_fetch_fn const& fetch,
   ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out            = nullptr,

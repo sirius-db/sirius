@@ -480,55 +480,73 @@ std::unique_ptr<cudf::table> decompress_host_columns_on_workers(
   auto const slab_ready = stream.record_event();
   auto const header     = rep.header();
   auto const& blob      = rep.blob();
+  std::string parse_error;
+  auto parsed = simpatico::parse_compressed_columns(header, &parse_error);
+  if (parsed.size() != n) {
+    throw std::runtime_error(
+      "[compression_converters] reconstruct failed: " +
+      (parse_error.empty() ? std::string("column count mismatch") : parse_error));
+  }
   std::vector<std::unique_ptr<cudf::column>> columns(n);
   std::vector<std::exception_ptr> errors(n);
   caller_allocations caller(n);
   std::latch done(static_cast<std::ptrdiff_t>(n));
   for (std::size_t i = 0; i < n; ++i) {
-    column_decode_pool().schedule([&, i] {
-      std::optional<::cuda::stream_ref> lane;
-      if (reserved) { t_caller_allocations = &caller; }
-      try {
-        rmm::cuda_set_device_raii const on_device{rmm::cuda_device_id{space.get_device_id()}};
-        lane = ::cuda::stream_ref{simpatico::thread_device_stream_pool(1).streams.front()};
-        lane->wait(slab_ready);
-        cuda::device_copy_batch copies;
-        simpatico::payload_fetch_fn const fetch =
-          [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
-            add_pinned_payload_to_device(copies, blob, off, dst, sz);
+    try {
+      column_decode_pool().schedule([&, i] {
+        std::optional<::cuda::stream_ref> lane;
+        if (reserved) { t_caller_allocations = &caller; }
+        try {
+          rmm::cuda_set_device_raii const on_device{rmm::cuda_device_id{space.get_device_id()}};
+          lane = ::cuda::stream_ref{simpatico::thread_device_stream_pool(1).streams.front()};
+          lane->wait(slab_ready);
+          cuda::device_copy_batch copies;
+          simpatico::payload_fetch_fn const fetch =
+            [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
+              add_pinned_payload_to_device(copies, blob, off, dst, sz);
+            };
+          simpatico::payload_flush_fn const flush = [&](::cuda::stream_ref s) {
+            CUDF_CUDA_TRY(copies.enqueue(s));
+            copies.clear();
           };
-        simpatico::payload_flush_fn const flush = [&](::cuda::stream_ref s) {
-          CUDF_CUDA_TRY(copies.enqueue(s));
-          copies.clear();
-        };
-        std::string read_error;
-        auto const column = simpatico::read_compressed_table_subset_from_memory(
-          header,
-          fetch,
-          std::span{&i, 1},
-          *lane,
-          mr,
-          &read_error,
-          flush,
-          rmm::device_async_resource_ref{leaf_mr});
-        if (!read_error.empty()) {
-          throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
+          std::string read_error;
+          auto const column =
+            simpatico::read_parsed_compressed_column(parsed,
+                                                     i,
+                                                     fetch,
+                                                     *lane,
+                                                     mr,
+                                                     &read_error,
+                                                     flush,
+                                                     rmm::device_async_resource_ref{leaf_mr});
+          if (!read_error.empty()) {
+            throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
+          }
+          std::size_t const only = 0;
+          // The decode waits for its stream before it returns.
+          columns[i] =
+            std::move(simpatico::decompress(column, std::span{&only, 1}, std::span{&*lane, 1}, mr)
+                        ->release()
+                        .front());
+        } catch (...) {
+          errors[i] = std::current_exception();
+          // Copies into the slab may still be queued.
+          if (lane) { (void)cudaStreamSynchronize(lane->get()); }
         }
-        std::size_t const only = 0;
-        // The decode waits for its stream before it returns.
-        columns[i] =
-          std::move(simpatico::decompress(column, std::span{&only, 1}, std::span{&*lane, 1}, mr)
-                      ->release()
-                      .front());
-      } catch (...) {
-        errors[i] = std::current_exception();
-        // Copies into the slab may still be queued.
-        if (lane) { (void)cudaStreamSynchronize(lane->get()); }
+        t_caller_allocations = nullptr;
+        caller.worker_done();
+        done.count_down();
+      });
+    } catch (...) {
+      // The columns no worker took fail here; the taken ones still run, and allocate through
+      // `caller`, before the state they share goes.
+      for (std::size_t j = i; j < n; ++j) {
+        errors[j] = std::current_exception();
+        caller.worker_done();
+        done.count_down();
       }
-      t_caller_allocations = nullptr;
-      caller.worker_done();
-      done.count_down();
-    });
+      break;
+    }
   }
   caller.serve();
   done.wait();
