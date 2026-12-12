@@ -1,0 +1,160 @@
+# name: test/sql/distributed/cancel.test
+# description: a read that times out while its plan is made is cancelled on two GPU workers, which keep serving
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+# The workers take a test option that holds a plan, so that the cancel comes at a known step.
+require-env SIRIUS_ENABLE_TEST_OPTIONS
+
+require sirius_gateway
+
+require quack
+
+require parquet
+
+# Where the Sirius build put its extension, seen from gateway/.
+test-env SIRIUS_EXTENSION_PATH ../sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+# Four files, so that each of the two workers scans its own share, and enough rows that joining the
+# table with itself three times runs for seconds on two workers.
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(0, 25000000) t(i)) TO '{TEST_DIR}/distributed_cancel_fact_0.parquet';
+
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(25000000, 50000000) t(i)) TO '{TEST_DIR}/distributed_cancel_fact_1.parquet';
+
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(50000000, 75000000) t(i)) TO '{TEST_DIR}/distributed_cancel_fact_2.parquet';
+
+statement ok
+COPY (SELECT i AS k, i * 3 AS v FROM range(75000000, 100000000) t(i)) TO '{TEST_DIR}/distributed_cancel_fact_3.parquet';
+
+# The runner's own DuckDB reads the same files: its answers are the expected ones.
+statement ok
+CREATE VIEW fact AS FROM read_parquet('{TEST_DIR}/distributed_cancel_fact_*.parquet');
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_sirius_extension = '{SIRIUS_EXTENSION_PATH}';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/distributed_cancel';
+
+# Two workers on GPU 0. A worker does not fall back to the CPU, so an answer is the GPUs' answer.
+query I
+SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 19960, exchange_base_port := 27960) WHERE state = 'up';
+----
+2
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW fact AS FROM read_parquet(''{TEST_DIR}/distributed_cancel_fact_*.parquet'')');
+
+# A first read, so that the one to cancel does not spend its second on a worker's first plan.
+query III nosort some
+FROM sirius_gateway_run('SELECT count(*), sum(v), max(k) FROM fact WHERE k >= 49000000 AND k < 51000000');
+----
+
+query III nosort some
+SELECT count(*), sum(v), max(k) FROM fact WHERE k >= 49000000 AND k < 51000000;
+----
+
+# The workers' processes: a worker that restarts has another.
+statement ok
+SET VARIABLE pids = (SELECT list(pid ORDER BY worker) FROM sirius_gateway_status());
+
+# Each worker holds a plan for five seconds, so the read is past its second while its plan is
+# made: here on worker 0, which describes the plan. The gateway cancels by the query's number, and
+# the planner stops at the cancel when the hold ends.
+statement ok
+FROM sirius_gateway_run('SET sirius_test_pause_after_certify_ms = 5000');
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v + c.v + d.v) FROM fact a JOIN fact b ON a.k = b.k JOIN fact c ON b.k = c.k JOIN fact d ON c.k = d.k');
+----
+cancelled on every worker
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+statement ok
+FROM sirius_gateway_run('SET sirius_test_pause_after_certify_ms = 0');
+
+# Both workers stopped the read and keep serving: nothing restarted.
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+query I
+SELECT list(pid ORDER BY worker) = getvariable('pids') FROM sirius_gateway_status();
+----
+true
+
+# The next read starts on worker 0 before the gateway sets its number: a cancel of the number
+# before does not reach it.
+query III nosort some
+FROM sirius_gateway_run('SELECT count(*), sum(v), max(k) FROM fact WHERE k >= 49000000 AND k < 51000000');
+----
+
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
+# The same with no shared plan: each worker plans the read, and the workers compare their plans
+# before any row moves.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = '';
+
+statement ok
+FROM sirius_gateway_run('SET sirius_test_pause_after_certify_ms = 5000');
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v + c.v + d.v) FROM fact a JOIN fact b ON a.k = b.k JOIN fact c ON b.k = c.k JOIN fact d ON c.k = d.k');
+----
+cancelled on every worker
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+statement ok
+FROM sirius_gateway_run('SET sirius_test_pause_after_certify_ms = 0');
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+query I
+SELECT list(pid ORDER BY worker) = getvariable('pids') FROM sirius_gateway_status();
+----
+true
+
+query III nosort some
+FROM sirius_gateway_run('SELECT count(*), sum(v), max(k) FROM fact WHERE k >= 49000000 AND k < 51000000');
+----
+
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	false
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'auto';
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0

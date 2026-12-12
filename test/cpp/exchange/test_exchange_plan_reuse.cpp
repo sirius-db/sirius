@@ -18,20 +18,28 @@
 // a failed window's abort reaching the other workers.
 
 #include "exchange/all_gather.hpp"
+#include "exchange/distributed_session.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_context.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <duckdb/execution/column_binding_resolver.hpp>
+#include <duckdb/planner/logical_operator.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <vector>
 
 using window = duckdb::SiriusContext::StandaloneQueryScope;
@@ -107,6 +115,32 @@ TEST_CASE("a failed distributed window aborts its query on the other workers",
                                                  std::chrono::seconds{60}),
                     Catch::Matchers::ContainsSubstring("worker 0 failed"));
   CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
+
+  // A gateway's cancel of the query that worker 0 runs, on a second connection, ends the wait
+  // that worker 1 is in.
+  auto const cancelled = ctx->next_distributed_query(*con.context);
+  {
+    window w(*ctx, *con.context, "cancelled");
+    auto control       = sirius::test::g_integration_env->make_connection();
+    auto cancel        = std::async(std::launch::async, [&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds{200});
+      auto result = control.Query("SELECT cancelled FROM sirius_worker_cancel(" +
+                                  std::to_string(cancelled) + ")");
+      auto chunk  = result->HasError() ? nullptr : result->Fetch();
+      return chunk && chunk->size() == 1 && chunk->GetValue(0, 0).GetValue<bool>();
+    });
+    auto const waiting = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
+                                                   sirius::exchange::make_stream_id(cancelled, 1),
+                                                   nullptr,
+                                                   gpu,
+                                                   ::cuda::stream_ref{cudaStream_t{}},
+                                                   std::chrono::seconds{60}),
+                      Catch::Matchers::ContainsSubstring("cancelled by the gateway"));
+    CHECK(std::chrono::steady_clock::now() - waiting < std::chrono::seconds{30});
+    CHECK(cancel.get());
+    CHECK(con.context->IsInterrupted());
+  }
 
   ctx->set_exchange_service_for_testing(nullptr);
   services.clear();
@@ -199,6 +233,181 @@ TEST_CASE("numbers a gateway skips retire on this worker; a prepared query's num
   CHECK_THROWS_WITH(ctx->next_distributed_query(*con.context, later),
                     Catch::Matchers::ContainsSubstring("retry the statement"));
 
+  ctx->set_exchange_service_for_testing(nullptr);
+  services.clear();
+}
+
+namespace {
+
+class physical_planner : public sirius::planner::sirius_physical_plan_generator {
+ public:
+  using sirius_physical_plan_generator::sirius_physical_plan_generator;
+
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan(
+    duckdb::unique_ptr<duckdb::LogicalOperator> logical)
+  {
+    logical->ResolveOperatorTypes();
+    duckdb::ColumnBindingResolver resolver;
+    resolver.VisitOperator(*logical);
+    return create_plan(*logical);
+  }
+};
+
+}  // namespace
+
+TEST_CASE("a worker plans a query from the description it was given for the query's number",
+          "[exchange][query_windows]")
+{
+  using namespace sirius::test::exchange_utils;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  sirius::test::scratch_dir scratch{"worker_use_plan"};
+  auto const scan_of = [&](std::string const& name, int rows = 1000) {
+    auto const file = sirius::test::sql_literal((scratch.path() / (name + ".parquet")).string());
+    {
+      sirius::test::scoped_sirius_disable disable_sirius;
+      duckdb::DuckDB db(nullptr);
+      duckdb::Connection gen(db);
+      REQUIRE_FALSE(gen
+                      .Query("COPY (SELECT range AS k FROM range(" + std::to_string(rows) +
+                             ")) TO " + file + " (FORMAT PARQUET)")
+                      ->HasError());
+    }
+    return "SELECT k FROM read_parquet(" + file + ")";
+  };
+  auto const sql = scan_of("t");
+  auto con       = sirius::test::g_integration_env->make_connection();
+  auto ctx       = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  auto& gpu = *ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
+
+  // This process is worker 0 of a loopback exchange; nobody plans as worker 1.
+  loopback_hub hub(2);
+  std::vector<std::unique_ptr<frame_ring>> rings;
+  std::vector<std::unique_ptr<fabric>> fabrics;
+  std::vector<std::shared_ptr<sirius::exchange::exchange_service>> services;
+  for (worker_t r = 0; r < 2; ++r) {
+    rings.push_back(std::make_unique<frame_ring>(4, 64 << 10));
+    rings.push_back(std::make_unique<frame_ring>(8, 64 << 10));
+    fabrics.push_back(hub.attach(r, *rings[2 * r], *rings[2 * r + 1]));
+    services.push_back(std::make_shared<sirius::exchange::exchange_service>(
+      *fabrics.back(), *rings[2 * r], *rings[2 * r + 1], gpu, nullptr));
+  }
+  ctx->set_exchange_service_for_testing(services[0]);
+  REQUIRE_FALSE(con.Query("SET gpu_execution = false")->HasError());
+  REQUIRE_FALSE(con.Query("SET sirius_exchange_worker = 0")->HasError());
+  REQUIRE_FALSE(con.Query("SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'")->HasError());
+
+  // As a gateway does: worker 0's description of a statement, as hex for the statement that
+  // gives it to a worker under the number of the query to come.
+  auto const described = [&](std::string const& statement) {
+    auto result = con.Query("SELECT hex(description) FROM sirius_worker_describe(" +
+                            sirius::test::sql_literal(statement) + ")");
+    REQUIRE_FALSE(result->HasError());
+    auto chunk = result->Fetch();
+    REQUIRE(chunk);
+    REQUIRE(chunk->size() == 1);
+    return chunk->GetValue(0, 0).ToString();
+  };
+  auto const query = ctx->next_distributed_query(*con.context) + 1;
+  auto const use   = [&](std::string const& description) {
+    REQUIRE_FALSE(con
+                    .Query("CALL sirius_worker_use_plan(" + std::to_string(query) + ", from_hex('" +
+                           description + "'))")
+                    ->HasError());
+    REQUIRE_FALSE(
+      con.Query("SET sirius_distributed_query_id = " + std::to_string(query))->HasError());
+  };
+  // Lowers the statement on this connection; returns its plan, or null and what lowering threw.
+  auto const lowered = [&](std::string& error) {
+    REQUIRE_FALSE(con.Query("BEGIN TRANSACTION READ ONLY")->HasError());
+    physical_planner planner(*con.context);
+    auto plan = planner.plan(con.ExtractPlan(sql));
+    try {
+      planner.insert_gpu_pipeline_operators(plan);
+    } catch (std::exception const& e) {
+      error = e.what();
+      plan.reset();
+    }
+    REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+    return plan;
+  };
+  std::string error;
+
+  SECTION("the plan is built from the description, and no worker's description is waited for")
+  {
+    auto const description = described(sql);
+    REQUIRE_FALSE(description.empty());
+    use(description);
+    // Without the description this would wait for worker 1's, in the all-gather.
+    auto const plan = lowered(error);
+    REQUIRE(error.empty());
+    REQUIRE(plan);
+    // One scan, gathered to worker 0.
+    REQUIRE(plan->type == sirius::op::SiriusPhysicalOperatorType::EXCHANGE_SOURCE);
+    CHECK(plan->children.at(0)->type == sirius::op::SiriusPhysicalOperatorType::EXCHANGE_SINK);
+    // Taken under the query's number.
+    CHECK_FALSE(ctx->distributed()->take_plan(query));
+  }
+
+  SECTION("a description of a scan of other files is refused, and the other workers are told")
+  {
+    use(described(scan_of("other")));
+    CHECK(lowered(error) == nullptr);
+    CHECK_THAT(error,
+               Catch::Matchers::ContainsSubstring(
+                 "lists other files for a scan than the plan's description"));
+    // Worker 1 follows the description and waits for worker 0's rows; the abort ends the wait.
+    auto const started = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
+                                                   sirius::exchange::make_stream_id(query, 1),
+                                                   nullptr,
+                                                   gpu,
+                                                   ::cuda::stream_ref{cudaStream_t{}},
+                                                   std::chrono::seconds{60}),
+                      Catch::Matchers::ContainsSubstring("than the plan's description"));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
+  }
+
+  SECTION("a file of the description's name and another size is refused, and the others are told")
+  {
+    auto const description = described(sql);
+    // The same path now holds another file, as on a worker with its own copy of the table.
+    // Before: this worker cut that file at the described file's offsets, with no error.
+    scan_of("t", 5000);
+    use(description);
+    CHECK(lowered(error) == nullptr);
+    CHECK_THAT(error, Catch::Matchers::ContainsSubstring("bytes on this worker and"));
+    auto const started = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
+                                                   sirius::exchange::make_stream_id(query, 1),
+                                                   nullptr,
+                                                   gpu,
+                                                   ::cuda::stream_ref{cudaStream_t{}},
+                                                   std::chrono::seconds{60}),
+                      Catch::Matchers::ContainsSubstring("bytes in the plan's description"));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
+  }
+
+  SECTION("a statement that fails while it holds the number tells the other workers")
+  {
+    REQUIRE_FALSE(
+      con.Query("SET sirius_distributed_query_id = " + std::to_string(query))->HasError());
+    // A bind error on this worker only: its query is never numbered here. Before: worker 1
+    // waited for worker 0's rows until the gateway's statement timeout.
+    REQUIRE(con.Query("SELECT k FROM no_such_table")->HasError());
+    auto const started = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
+                                                   sirius::exchange::make_stream_id(query, 1),
+                                                   nullptr,
+                                                   gpu,
+                                                   ::cuda::stream_ref{cudaStream_t{}},
+                                                   std::chrono::seconds{60}),
+                      Catch::Matchers::ContainsSubstring("no_such_table"));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
+  }
+
+  REQUIRE_FALSE(con.Query("RESET sirius_distributed_query_id")->HasError());
   ctx->set_exchange_service_for_testing(nullptr);
   services.clear();
 }

@@ -23,7 +23,8 @@ The engine assumes a single process pinning the configured subset of visible GPU
 set). This document covers that one process. Running one query across several processes and
 machines, one GPU each, is [Distributed Execution](distributed-sirius.md), behind the
 [distributed gateway](distributed-gateway.md), which forwards each statement to every process and
-[plans nothing](distributed-gateway.md#gateway-not-coordinator); see the [distributed quick start](distributed-quickstart.md).
+[cuts no plan into stages](distributed-gateway.md#what-the-coordinator-does-and-what-it-leaves-to-the-workers);
+see the [distributed quick start](distributed-quickstart.md).
 
 ## Tier Hierarchy
 

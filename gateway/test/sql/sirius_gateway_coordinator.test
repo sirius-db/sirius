@@ -1,0 +1,1191 @@
+# name: test/sql/sirius_gateway_coordinator.test
+# description: the query coordinator over CPU workers: the life of a statement, and the switch that turns the coordinator off
+# group: [sirius_gateway]
+
+require sirius_gateway
+
+require quack
+
+require parquet
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway_coordinator';
+
+# A worker that gives no answer to a health call is only reported, until a section sets the
+# timeout.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 0;
+
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 1;
+
+# Two threads for each worker: a statement that does not end leaves the host room for the cancel.
+statement ok
+SET GLOBAL sirius_gateway_worker_init = 'SET threads = 2';
+
+query I
+SELECT count(*) FROM sirius_gateway_start(2, quack_base_port := 19600) WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# The monitor starts with the workers: they have health calls before any statement. These workers
+# have no sirius_worker_info() to answer with, and one that takes long over its first call is late.
+statement ok
+SELECT sleep_ms(4000);
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE health LIKE 'the health call failed:%' OR health LIKE 'late:%';
+----
+2
+
+# From here the monitor makes no round of health calls on its own: the test asks for each.
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 0;
+
+# Each statement is a query with a record: its number, where it is in its life, how often it ran.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW v AS SELECT 42 AS x');
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
+query ITIT
+SELECT query, phase, attempts, sql FROM sirius_gateway_queries() ORDER BY query;
+----
+1	done	1	CREATE VIEW v AS SELECT 42 AS x
+2	done	1	FROM v
+
+# A statement that fails on every worker ends as failed, with the kind of its failure.
+statement error
+FROM sirius_gateway_run('FROM missing_table');
+----
+missing_table
+
+query ITT
+SELECT query, phase, failure FROM sirius_gateway_queries() WHERE sql = 'FROM missing_table';
+----
+3	failed	statement_error
+
+# A text of several statements is refused: it gets no number and reaches no worker.
+statement error
+FROM sirius_gateway_run('SELECT 1; SELECT 2');
+----
+takes one statement
+
+query ITTI
+SELECT query, phase, failure, attempts FROM sirius_gateway_queries() WHERE sql = 'SELECT 1; SELECT 2';
+----
+NULL	failed	refused	0
+
+query I
+SELECT DISTINCT last_query_id FROM sirius_gateway_status();
+----
+3
+
+# A statement with credentials is not shown.
+statement ok
+FROM sirius_gateway_run('SET VARIABLE my_token = ''hidden''');
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql LIKE '%hidden%';
+----
+0
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql = '-- not shown: this statement carries credentials';
+----
+1
+
+# With the coordinator off a statement runs as it did without one, and leaves no record.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query I
+FROM sirius_gateway_run('SELECT x + 1 FROM v');
+----
+43
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql LIKE '%x + 1%';
+----
+0
+
+query I
+SELECT DISTINCT last_query_id FROM sirius_gateway_status();
+----
+5
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+query I
+FROM sirius_gateway_run('SELECT x + 2 FROM v');
+----
+44
+
+query IT
+SELECT query, phase FROM sirius_gateway_queries() WHERE sql LIKE '%x + 2%';
+----
+6	done
+
+# The gateway binds each statement before the workers see it, against its own copy of their views,
+# macros, types, sequences, schemas and variables, which it makes from the DDL log.
+query I
+FROM sirius_gateway_run('SELECT x - 2 FROM v');
+----
+40
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT x - 2 FROM v';
+----
+done	NULL
+
+# A statement with an error of its own is refused: it gets no number and reaches no worker.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM v');
+----
+no_such_column
+
+statement error
+FROM sirius_gateway_run('SELEC 1');
+----
+syntax error
+
+query ITTI
+SELECT query, phase, failure, attempts FROM sirius_gateway_queries() WHERE sql IN ('SELECT no_such_column FROM v', 'SELEC 1');
+----
+NULL	failed	refused	0
+NULL	failed	refused	0
+
+query I
+SELECT max(last_query_id) = getvariable('before') FROM sirius_gateway_status();
+----
+true
+
+# The gateway keeps no tables: a statement over one is not bound, the status says why, and the
+# workers bind it as they did. Its errors are the workers'.
+statement ok
+FROM sirius_gateway_run('CREATE TABLE t AS SELECT 7 AS k');
+
+query I
+FROM sirius_gateway_run('SELECT k FROM t');
+----
+7
+
+query T
+SELECT phase FROM sirius_gateway_queries() WHERE sql = 'SELECT k FROM t' AND unbound LIKE '%the gateway keeps no tables, and t is one%';
+----
+done
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM t');
+----
+worker 0:
+
+query TT
+SELECT phase, failure FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM t';
+----
+failed	statement_error
+
+# The copy follows the DDL log: a view that is replaced, a macro, a type and a setting.
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW v AS SELECT 42 AS x, 1 AS y');
+
+statement ok
+FROM sirius_gateway_run('CREATE MACRO twice(a) AS a * 2');
+
+statement ok
+FROM sirius_gateway_run('CREATE TYPE mood AS ENUM (''sad'', ''ok'')');
+
+statement ok
+FROM sirius_gateway_run('SET VARIABLE offset_by = 100');
+
+query IIT
+FROM sirius_gateway_run('SELECT twice(x) + getvariable(''offset_by''), y, ''ok''::mood FROM v');
+----
+184	1	ok
+
+query T
+SELECT unbound FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT twice(x)%';
+----
+NULL
+
+# A view over a table cannot be made in the copy, and the older view of that name does not stay
+# there: a statement over it is not bound.
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW v AS SELECT k AS x FROM t');
+
+query I
+FROM sirius_gateway_run('SELECT x + 0 FROM v');
+----
+7
+
+query I
+SELECT unbound IS NOT NULL FROM sirius_gateway_queries() WHERE sql = 'SELECT x + 0 FROM v';
+----
+true
+
+# A view that is dropped leaves the copy too.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW w AS SELECT 5 AS five');
+
+statement ok
+FROM sirius_gateway_run('DROP VIEW w');
+
+statement error
+FROM sirius_gateway_run('SELECT five FROM w');
+----
+worker 0:
+
+query I
+SELECT unbound IS NOT NULL FROM sirius_gateway_queries() WHERE sql = 'SELECT five FROM w';
+----
+true
+
+# A read that the gateway planned has its schema from that plan, so it runs when the client starts
+# to read it, and its rows are passed on as worker 0 sends them: here more than one chunk of them.
+query II
+SELECT count(*), sum(i) FROM sirius_gateway_run('SELECT i FROM range(100000) r(i)');
+----
+100000	4999950000
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT i FROM range(100000) r(i)';
+----
+done	NULL
+
+# A client that stops reading ends the query on the workers, and the next statement runs.
+query I
+SELECT count(*) FROM (FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i)') LIMIT 3);
+----
+3
+
+query T
+SELECT phase FROM sirius_gateway_queries() WHERE sql = 'SELECT i FROM range(1000000) r(i)';
+----
+cancelled
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+# A read that the gateway bound can still fail when the workers run it: the error is theirs, the
+# statement ends as failed, and the next one runs.
+statement error
+FROM sirius_gateway_run('SELECT (''x'' || i)::INTEGER AS n FROM range(3) r(i)');
+----
+Could not convert string
+
+query TTT
+SELECT phase, failure, unbound FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT (''x'' || i)::INTEGER%';
+----
+failed	statement_error	NULL
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+# The client was told the schema of a read when the gateway bound it. If a statement that ran
+# before the read got the turn changed that schema, the read fails. Here one statement binds the
+# read, then replaces its view, then starts the read.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW shape AS SELECT 1 AS x');
+
+statement error
+SELECT * FROM sirius_gateway_run('SELECT x FROM shape') AS bound_first, sirius_gateway_run('CREATE OR REPLACE VIEW shape AS SELECT ''one'' AS x') AS run_first;
+----
+the catalog changed while the statement waited
+
+query ITT
+SELECT query, phase, failure FROM sirius_gateway_queries() WHERE sql = 'SELECT x FROM shape';
+----
+NULL	failed	refused
+
+query T
+FROM sirius_gateway_run('SELECT x FROM shape');
+----
+one
+
+# The bind sees what the parser cannot: a SELECT that moves a sequence changes state, so it is in
+# the DDL log, and fresh workers get the sequence where it stood.
+statement ok
+FROM sirius_gateway_run('CREATE SEQUENCE ticket');
+
+query I
+FROM sirius_gateway_run('SELECT nextval(''ticket'')');
+----
+1
+
+query I
+SELECT count(*) FROM sirius_gateway_log() WHERE sql = 'SELECT nextval(''ticket'')';
+----
+1
+
+statement ok
+FROM sirius_gateway_restart();
+
+query I
+FROM sirius_gateway_run('SELECT nextval(''ticket'')');
+----
+2
+
+# An EXPLAIN runs nothing, whatever it explains: it is no state change, and not in the DDL log.
+statement ok
+FROM sirius_gateway_run('EXPLAIN CREATE VIEW never AS SELECT 1 AS one');
+
+query I
+SELECT count(*) FROM sirius_gateway_log() WHERE sql LIKE 'EXPLAIN%';
+----
+0
+
+# A view over two Parquet files. The gateway's copy of the catalog reads no file, so it has no
+# such view: a read over it is not bound, and the workers bind it.
+statement ok
+COPY (SELECT 1 AS a) TO '{TEST_DIR}/sirius_gateway_coordinator/one.parquet';
+
+statement ok
+COPY (SELECT 2 AS a) TO '{TEST_DIR}/sirius_gateway_coordinator/two.parquet';
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW files AS FROM read_parquet(''{TEST_DIR}/sirius_gateway_coordinator/*.parquet'')');
+
+query I
+FROM sirius_gateway_run('SELECT sum(a) FROM files');
+----
+3
+
+query I
+SELECT unbound IS NOT NULL FROM sirius_gateway_queries() WHERE sql = 'SELECT sum(a) FROM files';
+----
+true
+
+# A catalog read needs no turn: worker 0 answers it on a second session, beside whatever statement
+# runs, so it gets no number and does not wait in the queue.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT count(*) FROM duckdb_views() WHERE view_name = ''files''');
+----
+1
+
+query ITI
+SELECT query, phase, attempts FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT count(*) FROM duckdb_views()%';
+----
+NULL	done	0
+
+query I
+SELECT max(last_query_id) = getvariable('before') FROM sirius_gateway_status();
+----
+true
+
+# A row without a number stands among rows with one, and each column reads as it is.
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE unbound IS NULL AND sql LIKE 'SELECT count(*) FROM duckdb_views()%';
+----
+1
+
+query ITITT
+SELECT query, phase, attempts, failure, unbound IS NULL FROM sirius_gateway_queries() WHERE query IS NULL AND sql LIKE 'SELECT count(*) FROM duckdb_views()%';
+----
+NULL	done	0	NULL	true
+
+# An error of its own is the gateway's to refuse, once worker 0 has not answered the read.
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM duckdb_views()');
+----
+no_such_column
+
+query IT
+SELECT query, failure FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM duckdb_views()';
+----
+NULL	refused
+
+# One that fails when worker 0 runs it is given the usual way, which takes a turn: the error is
+# the workers'.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement error
+FROM sirius_gateway_run('SELECT error(''this catalog read fails'') FROM duckdb_views()');
+----
+this catalog read fails
+
+query IT
+SELECT query = getvariable('before') + 1, failure FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT error(''this catalog read fails'')%';
+----
+true	statement_error
+
+# A catalog read that the bind shows to change state takes a turn like any statement, and every
+# worker runs it: the statement after it fails on a worker whose sequence did not move.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT nextval(''ticket'') FROM duckdb_tables() WHERE table_name = ''t''');
+----
+3
+
+query IT
+SELECT query = getvariable('before') + 1, phase FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT nextval(''ticket'') FROM duckdb_tables()%';
+----
+true	done
+
+query I
+FROM sirius_gateway_run('SELECT CASE WHEN nextval(''ticket'') = 4 THEN 4 ELSE error(''the sequence of this worker did not move'') END');
+----
+4
+
+# So does a catalog read that the gateway cannot bind: the copy cannot tell what it changes. Here
+# the sequence is in a database that only the workers attached.
+statement ok
+FROM sirius_gateway_run('ATTACH '':memory:'' AS side');
+
+statement ok
+FROM sirius_gateway_run('CREATE SEQUENCE side.main.ticket');
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT nextval(''side.main.ticket'') FROM duckdb_tables() WHERE table_name = ''t''');
+----
+1
+
+query ITI
+SELECT query = getvariable('before') + 1, phase, unbound IS NOT NULL FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT nextval(''side.main.ticket'') FROM duckdb_tables()%';
+----
+true	done	true
+
+query I
+FROM sirius_gateway_run('SELECT CASE WHEN nextval(''side.main.ticket'') = 2 THEN 2 ELSE error(''the sequence of this worker did not move'') END');
+----
+2
+
+# Catalog reads and refused statements from several clients, while reads run that the gateway
+# passes on. Each client gets its own answer, and only the reads take a query number.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW pair AS SELECT 1 AS a UNION ALL SELECT 2');
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+concurrentloop i 0 4
+
+loop j 0 5
+
+statement ok
+FROM sirius_gateway_run('SELECT count(*) FROM duckdb_tables()');
+
+query I
+SELECT answer - {i} FROM sirius_gateway_run('SELECT sum(a) + {i} AS answer FROM pair');
+----
+3
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM pair');
+----
+no_such_column
+
+endloop
+
+endloop
+
+query I
+SELECT max(last_query_id) - getvariable('before') FROM sirius_gateway_status();
+----
+20
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM pair' AND (failure <> 'refused' OR query IS NOT NULL);
+----
+0
+
+# The queue is empty again, and the status counts it.
+query I
+SELECT DISTINCT queued FROM sirius_gateway_status();
+----
+0
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE phase NOT IN ('done', 'failed', 'cancelled');
+----
+0
+
+# A prepared read keeps its bind data after an EXECUTE, but not the turn: the end of the
+# execution ends a read that was not read to its end. A second EXECUTE finds it read.
+statement ok
+PREPARE p AS FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i) ORDER BY i') LIMIT 3;
+
+query I
+EXECUTE p;
+----
+0
+1
+2
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+statement error
+EXECUTE p;
+----
+this result was read already
+
+statement ok
+DEALLOCATE p;
+
+# On the console, a second passed-on read in one statement would wait for the turn that the first
+# holds until the statement ends: it fails at once.
+statement error
+SELECT * FROM (FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i)') LIMIT 3) UNION ALL (FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i)') LIMIT 3);
+----
+run the two reads as two statements
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+# The monitor asks each worker how it is, on the worker's second session, and the status shows the
+# answer: whether the worker answered, and the query it says it runs. A CPU worker has no
+# sirius_worker_info(), so the health call is a stand-in here, and the test asks for each round.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT 7 AS query';
+
+query TI
+SELECT DISTINCT health, worker_query FROM sirius_gateway_check_workers();
+----
+ok	7
+
+# A health call that fails is reported. The worker answered, so nothing else happens.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'FROM no_such_function()';
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health LIKE 'the health call failed:%' AND cluster = 'ready';
+----
+2
+
+# A reply whose columns do not convert fails that call only: the worker answered.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT ''x'' AS query';
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health LIKE 'the health call failed:%' AND cluster = 'ready';
+----
+2
+
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT 7 AS query';
+
+# The check reads the global settings, as the monitor does: a SET SESSION on the console is not
+# the cluster's. With the global timeout of 0, a worker that cannot be reached is not lost.
+statement ok
+SET SESSION sirius_gateway_health_timeout = 60;
+
+query T
+SELECT state FROM sirius_gateway_test_signal(1, 9) WHERE worker = 1;
+----
+exited
+
+query T
+SELECT DISTINCT cluster FROM sirius_gateway_check_workers();
+----
+ready
+
+statement ok
+RESET SESSION sirius_gateway_health_timeout;
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+# With sirius_gateway_health_timeout set, a worker that cannot be reached is lost at once: the
+# cluster fails before any statement meets the worker, and the next statement restarts the workers.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 60;
+
+query T
+SELECT state FROM sirius_gateway_test_signal(1, 9) WHERE worker = 1;
+----
+exited
+
+query TT
+SELECT DISTINCT cluster, error LIKE 'worker 1 (worker_1) does not answer its health call%restarts the workers%' FROM sirius_gateway_check_workers();
+----
+failed	true
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+# A worker that is there but gives no answer is lost once it has given none for that long.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 1;
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health = 'ok' AND cluster = 'ready';
+----
+2
+
+statement ok
+FROM sirius_gateway_test_signal(0, 19);
+
+query T
+SELECT DISTINCT cluster FROM sirius_gateway_check_workers();
+----
+failed
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE worker = 0 AND last_error LIKE 'lost: worker 0 (worker_0) does not answer its health call (no answer within%';
+----
+1
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 0;
+
+# With a timeout of 0 the same worker is only reported: the status says for how long it has been
+# late, and the cluster stays ready. The worker goes on by itself after 3 s.
+statement ok
+FROM sirius_gateway_test_signal(0, 19, resume_after_ms := 3000);
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE worker = 0 AND health LIKE 'late: no answer for % s' AND cluster = 'ready';
+----
+1
+
+# A read that loses a worker runs again once (sirius_gateway_read_retries): the workers restart
+# and replay the DDL log first, and the read takes a new number. The test hook kills worker 1 when
+# the next statement is about to go to the workers.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW seven AS SELECT 7 AS s');
+
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+query I
+FROM sirius_gateway_run('SELECT s + 100 FROM seven');
+----
+107
+
+query TITT
+SELECT phase, attempts, failure, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 100 FROM seven';
+----
+done	2	NULL	NULL
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# So does a read that the gateway did not bind: the parser says that it is a read.
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+query I
+FROM sirius_gateway_run('SELECT k + 100 FROM t');
+----
+107
+
+query TI
+SELECT phase, attempts FROM sirius_gateway_queries() WHERE sql = 'SELECT k + 100 FROM t';
+----
+done	2
+
+# A statement that changes state does not run again: some workers may have made the change. The
+# workers restart before the next statement, and the change is on none of them.
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+statement error
+FROM sirius_gateway_run('INSERT INTO t VALUES (8)');
+----
+lost worker 1
+
+query TIT
+SELECT phase, attempts, failure FROM sirius_gateway_queries() WHERE sql = 'INSERT INTO t VALUES (8)';
+----
+failed	1	worker_lost
+
+query I
+FROM sirius_gateway_run('SELECT count(*) FROM t');
+----
+1
+
+# Without retries the read fails, and the next statement restarts the workers.
+statement ok
+SET sirius_gateway_read_retries = 0;
+
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+statement error
+FROM sirius_gateway_run('SELECT s + 200 FROM seven');
+----
+lost worker 1
+
+statement ok
+SET sirius_gateway_read_retries = 1;
+
+query I
+FROM sirius_gateway_run('SELECT s + 300 FROM seven');
+----
+307
+
+# The monitor makes its rounds on its own, every sirius_gateway_health_interval seconds. A worker
+# that stops when a read starts gives no answer, but its process is there: the monitor reports
+# it as late for longer than sirius_gateway_health_timeout and does not end the read. The worker
+# goes on after 6 s, and the read ends on its first run. Both workers answer first, so that the
+# time without an answer counts from here.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 2;
+
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 1;
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health = 'ok' AND cluster = 'ready';
+----
+2
+
+statement ok
+FROM sirius_gateway_test_signal(1, 19, at_next_statement := true, resume_after_ms := 6000);
+
+query I
+FROM sirius_gateway_run('SELECT s + 400 FROM seven');
+----
+407
+
+query TITT
+SELECT phase, attempts, failure, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 400 FROM seven';
+----
+done	1	NULL	NULL
+
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 0;
+
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 0;
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# A client that holds a result open and does not read on must not hold the turn past the statement
+# timeout. The monitor ends the result, with or without rounds of health calls, and the client's
+# next read says so. Here the client sleeps on the first row, which worker 0 sent at once.
+statement ok
+SET sirius_gateway_statement_timeout = 2;
+
+statement error
+SELECT count(*) FROM sirius_gateway_run('SELECT s + 450 FROM seven') WHERE sleep_ms(5000) IS NULL;
+----
+timed out after 2 s, while its result was read
+
+query TT
+SELECT phase, failure FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 450 FROM seven';
+----
+cancelled	cancelled
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+query I
+FROM sirius_gateway_run('SELECT s + 460 FROM seven');
+----
+467
+
+# A cancel names its query: the gateway calls each worker on the worker's second session with the
+# query's number, so a cancel that comes late finds nothing to stop. A Sirius worker has
+# sirius_worker_cancel(K) for that (test/cpp/exchange/test_exchange_query_windows.cpp). A CPU worker
+# has not, so a stand-in only records the call here: the workers do not stop, and are killed after
+# the grace period.
+statement ok
+SET GLOBAL sirius_gateway_worker_cancel_sql = 'COPY (SELECT {query} AS k, (SELECT port FROM quack_server_list()) AS port, true AS called) TO ''{TEST_DIR}/sirius_gateway_coordinator/cancels'' (FORMAT csv, PARTITION_BY (k, port), OVERWRITE_OR_IGNORE)';
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement ok
+SET sirius_gateway_cancel_grace = 5;
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement error
+FROM sirius_gateway_run('SELECT sum(i) FROM range(1000000000000) r(i)');
+----
+did not stop within 5 s of the cancel
+
+# Each worker was called, with that query's number and no other.
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_coordinator/cancels/k=*/port=*/*.csv') WHERE file LIKE '%/k=' || (getvariable('before') + 1) || '/port=1960_/%';
+----
+2
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_coordinator/cancels/k=*/port=*/*.csv');
+----
+2
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+# The next statement has another number, and nothing cancels it.
+query I
+FROM sirius_gateway_run('SELECT s FROM seven');
+----
+7
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_coordinator/cancels/k=*/port=*/*.csv');
+----
+2
+
+# auto, the default: quack_cancel for workers without Sirius, which stops them.
+statement ok
+SET GLOBAL sirius_gateway_worker_cancel_sql = 'auto';
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT sum(i) FROM range(1000000000000) r(i)');
+----
+cancelled on every worker
+
+query TT
+SELECT phase, failure FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT sum(i) FROM range(1000000000000)%' ORDER BY query DESC LIMIT 1;
+----
+cancelled	cancelled
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+statement ok
+SET sirius_gateway_cancel_grace = 30;
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# One worker decides the plan of a read, and every worker follows it. The gateway asks worker 0 to
+# describe its plan, once, and gives the description to every worker with the query's number, on
+# the worker's second session, before it sends the read. A Sirius worker has
+# sirius_worker_describe(sql) and sirius_worker_use_plan(K, description) for that
+# (test/cpp/exchange/test_exchange_query_windows.cpp). A CPU worker has neither, so stand-ins here:
+# a description names the worker that made it, the query's number, which worker 0's session holds
+# while it describes, and the read, and each worker keeps what it is given in a table.
+statement ok
+FROM sirius_gateway_run('CREATE TABLE plans (k UBIGINT, description BLOB)');
+
+# The plan that a worker has for the query it runs. A worker that has none, or one that worker 0
+# (port 19600) did not make, fails the statement.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW my_plan AS SELECT CASE WHEN count(*) = 1 THEN decode(any_value(description)) ELSE error(''this worker has no plan for its query'') END AS plan FROM plans WHERE k = getvariable(''sirius_query_id'') AND decode(description) LIKE ''plan by 19600 %''');
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''plan by '' || (SELECT port FROM quack_server_list()) || '' for query '' || getvariable(''sirius_query_id'') || '' of '' || {sql}) AS description';
+
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'INSERT INTO plans VALUES ({query}, {description})';
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query T
+SELECT replace(plan, 'query ' || (getvariable('before') + 1) || ' ', 'query N ') FROM sirius_gateway_run('SELECT plan FROM my_plan');
+----
+plan by 19600 for query N of SELECT plan FROM my_plan
+
+query II
+SELECT shared_plan, attempts FROM sirius_gateway_queries() WHERE sql = 'SELECT plan FROM my_plan';
+----
+true	1
+
+# A statement that changes state is not described, and its workers are given nothing.
+statement error
+FROM sirius_gateway_run('CREATE TABLE kept AS SELECT plan FROM my_plan');
+----
+this worker has no plan for its query
+
+query TI
+SELECT failure, shared_plan FROM sirius_gateway_queries() WHERE sql = 'CREATE TABLE kept AS SELECT plan FROM my_plan';
+----
+statement_error	false
+
+# Nor is a statement that changes nothing and is no SELECT. An EXPLAIN ANALYZE runs its read, which
+# finds no plan.
+statement error
+FROM sirius_gateway_run('EXPLAIN ANALYZE SELECT plan FROM my_plan');
+----
+this worker has no plan for its query
+
+# An EXPLAIN and a transaction statement leave no plan on worker 0: of the queries that follow,
+# only the read that counts them has one.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement ok
+FROM sirius_gateway_run('EXPLAIN SELECT plan FROM my_plan');
+
+statement ok
+FROM sirius_gateway_run('BEGIN');
+
+statement ok
+FROM sirius_gateway_run('COMMIT');
+
+query I
+SELECT k - getvariable('before') FROM sirius_gateway_run('SELECT k FROM plans') WHERE k > getvariable('before');
+----
+4
+
+query TI
+SELECT sql, shared_plan FROM sirius_gateway_queries() WHERE query > getvariable('before') ORDER BY query;
+----
+EXPLAIN SELECT plan FROM my_plan	false
+BEGIN	false
+COMMIT	false
+SELECT k FROM plans	true
+
+# A read that the gateway planned, and passes on as worker 0 sends it, shares its plan the same
+# way. The next read shows what worker 0 was given for it: the row before that read's own.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT s + 500 FROM seven');
+----
+507
+
+query I
+SELECT shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 500 FROM seven';
+----
+true
+
+query T
+SELECT replace(plan, 'query ' || (getvariable('before') + 1) || ' ', 'query N ') FROM sirius_gateway_run('SELECT decode(description) AS plan FROM plans ORDER BY k DESC LIMIT 1 OFFSET 1');
+----
+plan by 19600 for query N of SELECT s + 500 FROM seven
+
+# A read that lost a worker runs again on the same description, under its new number: worker 0 is
+# not asked again. Had it been, the description would name that new number, not the first one.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+query T
+SELECT replace(again, 'query ' || (getvariable('before') + 1) || ' ', 'query N ') FROM sirius_gateway_run('SELECT plan AS again FROM my_plan');
+----
+plan by 19600 for query N of SELECT plan AS again FROM my_plan
+
+query III
+SELECT query > getvariable('before') + 2, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT plan AS again FROM my_plan';
+----
+true	2	true
+
+# A read whose first run lost worker 0, so got no description, asks for one when it runs again.
+statement ok
+FROM sirius_gateway_test_signal(0, 9, at_next_statement := true);
+
+query T
+SELECT regexp_replace(late, 'query [0-9]+ ', 'query N ') FROM sirius_gateway_run('SELECT plan AS late FROM my_plan');
+----
+plan by 19600 for query N of SELECT plan AS late FROM my_plan
+
+query II
+SELECT attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT plan AS late FROM my_plan';
+----
+2	true
+
+# A describe that fails is not reported: every worker plans the read itself, as without a
+# description.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT error(''worker 0 cannot describe this'')';
+
+query I
+FROM sirius_gateway_run('SELECT s + 600 FROM seven');
+----
+607
+
+query II
+SELECT attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 600 FROM seven';
+----
+1	false
+
+statement error
+FROM sirius_gateway_run('SELECT plan FROM my_plan');
+----
+this worker has no plan for its query
+
+# The statement timeout covers the describe: one that does not end is cancelled on worker 0, and
+# its statement ends as cancelled.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(sum(i)::VARCHAR) AS description FROM range(1000000000000) r(i)';
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT s + 800 FROM seven');
+----
+timed out after 1 s; cancelled on every worker
+
+query TTII
+SELECT phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 800 FROM seven';
+----
+cancelled	cancelled	1	false
+
+# The timeout counts from the start of the describe, not again from the start of the read: a
+# describe of 1.5 s and a read of 2.9 s do not fit in 3 s, though each alone does. The read was
+# reached: every worker had taken the description.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''a slow plan'') AS description FROM (SELECT sleep_ms(1500) AS slept) WHERE slept IS NULL';
+
+statement ok
+SET sirius_gateway_statement_timeout = 3;
+
+statement error
+FROM sirius_gateway_run('SELECT s + 900 FROM seven WHERE sleep_ms(2900) IS NULL');
+----
+timed out after 3 s; cancelled on every worker
+
+query TTII
+SELECT phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT s + 900 FROM seven%';
+----
+cancelled	cancelled	1	true
+
+# It also counts while the workers are given the description: here each worker takes 2.5 s to
+# take it, and the read is not sent.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''a quick plan'') AS description';
+
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'SELECT {query}, {description} FROM (SELECT sleep_ms(2500) AS slept) WHERE slept IS NULL';
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT s + 950 FROM seven');
+----
+timed out after 1 s; the statement was not sent to the workers
+
+query TTII
+SELECT phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 950 FROM seven';
+----
+cancelled	cancelled	1	false
+
+# The calls that got no answer in time end on their own.
+statement ok
+SELECT sleep_ms(3000);
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'INSERT INTO plans VALUES ({query}, {description})';
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''plan by '' || (SELECT port FROM quack_server_list()) || '' for query '' || getvariable(''sirius_query_id'') || '' of '' || {sql}) AS description';
+
+# A worker keeps a description for a query's number. Without a setting that carries the number to
+# the workers no plan is shared, and worker 0 is not asked for one.
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = '';
+
+query I
+FROM sirius_gateway_run('SELECT s + 960 FROM seven');
+----
+967
+
+query II
+SELECT attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 960 FROM seven';
+----
+1	false
+
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
+
+# A description that one worker does not take, here worker 1, is one that no worker may follow:
+# the read takes a new number, for which no worker has a description, and runs as without one.
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'INSERT INTO plans SELECT {query}, CASE WHEN (SELECT port FROM quack_server_list()) = 19600 THEN {description} ELSE error(''this worker takes no plan'') END';
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT s + 700 FROM seven');
+----
+707
+
+query III
+SELECT query = getvariable('before') + 2, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 700 FROM seven';
+----
+true	1	false
+
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'INSERT INTO plans VALUES ({query}, {description})';
+
+query I
+SELECT plan LIKE 'plan by 19600 for query % of SELECT plan FROM my_plan' FROM sirius_gateway_run('SELECT plan FROM my_plan');
+----
+true
+
+# auto, the default: a worker without Sirius has no plan to describe, so nothing is sent.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'auto';
+
+statement error
+FROM sirius_gateway_run('SELECT plan FROM my_plan');
+----
+this worker has no plan for its query
+
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'CALL sirius_worker_use_plan({query}, {description})';
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+query I
+SELECT state FROM sirius_gateway_stop();
+----
+stopped

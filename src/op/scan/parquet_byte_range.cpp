@@ -65,4 +65,20 @@ std::vector<cudf::size_type> row_groups_in_byte_range(
   return owned;
 }
 
+void require_row_groups_in_file(cudf::io::parquet::FileMetaData const& metadata,
+                                std::uint64_t file_bytes)
+{
+  for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
+    auto const rg_start = static_cast<std::uint64_t>(row_group_start_offset(metadata, i));
+    if (rg_start >= file_bytes) {
+      throw sirius::invalid_input_exception(
+        "parquet row group {} starts at byte {}, at or past the end of its file of {} bytes; no "
+        "byte range would own it",
+        i,
+        rg_start,
+        file_bytes);
+    }
+  }
+}
+
 }  // namespace sirius::op::scan::detail

@@ -17,6 +17,8 @@
 // Scans a distributed plan cannot split are refused while lowering, before the plan is
 // distributed: no exchange is connected, so none of this needs NIXL or a second process.
 
+#include <cudf/types.hpp>
+
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/common/multi_file/multi_file_reader.hpp>
@@ -219,6 +221,174 @@ TEST_CASE("a distributed plan refuses scans it cannot split", "[planner][distrib
   }
 }
 
+TEST_CASE("a plan description is the same after its bytes", "[planner][distributed]")
+{
+  using sirius::op::exchange_spec;
+  using sirius::planner::decode;
+  using sirius::planner::encode;
+  using sirius::planner::plan_description;
+
+  plan_description description;
+  description.fingerprint = 0xfedcba9876543210ULL;
+  exchange_spec hashed;
+  hashed.key_columns               = {2, 0};
+  hashed.key_cast_types            = {cudf::data_type{cudf::type_id::INT64},
+                                      cudf::data_type{cudf::type_id::DECIMAL64, -2}};
+  hashed.hash_seed                 = 7;
+  hashed.null_keys_to_every_worker = true;
+  exchange_spec ranged;
+  ranged.routing         = exchange_spec::mode::range;
+  ranged.key_columns     = {1, 4};
+  ranged.column_order    = {cudf::order::DESCENDING, cudf::order::ASCENDING};
+  ranged.null_precedence = {cudf::null_order::AFTER, cudf::null_order::BEFORE};
+  exchange_spec gathered;
+  gathered.routing      = exchange_spec::mode::gather;
+  gathered.target       = 3;
+  gathered.ordered      = true;
+  description.exchanges = {{hashed, false},
+                           {exchange_spec{.routing = exchange_spec::mode::broadcast}, false},
+                           {ranged, false},
+                           {gathered, true}};
+  description.joins     = {{.broadcast = true},
+                           {.filters = plan_description::join::filter_publication::cancelled},
+                           {.filters        = plan_description::join::filter_publication::merged,
+                            .bloom_keys     = std::uint64_t{1} << 20,
+                            .filter_streams = 2}};
+  description.sorts     = {{.sample_bytes = 201 << 20}};
+  description.scans     = {{.files  = {"/data/t/part.0.parquet", "/data/t/part.1.parquet"},
+                            .bytes  = {7, 0},
+                            .shards = {{{0, 0, 4}}, {{0, 4, 3}}}},
+                           {.files = {"s3://bucket/a", ""}, .bytes = {}, .shards = {{{1, 0, 0}}}}};
+
+  auto const bytes = encode(description);
+  CHECK(decode(bytes) == description);
+  // An empty description has bytes too: a plan of one scan gathered to worker 0 has few records.
+  CHECK(decode(encode(plan_description{})) == plan_description{});
+  // What differs in one record differs in the bytes: the workers compare them.
+  auto other = description;
+  other.joins[2].bloom_keys += 1;
+  CHECK(encode(other) != bytes);
+
+  SECTION("bytes that are not a whole description are refused")
+  {
+    // Every prefix, the empty one too: cut within a number, within a text, or after a record.
+    for (std::size_t size = 0; size < bytes.size(); ++size) {
+      CAPTURE(size);
+      CHECK_THROWS_AS(decode(std::string_view{bytes}.substr(0, size)),
+                      sirius::invalid_input_exception);
+    }
+    CHECK_THROWS_AS(decode(bytes + std::string(8, '\0')), sirius::invalid_input_exception);
+    // A count of records that the bytes cannot hold.
+    auto many = encode(plan_description{});
+    many[16]  = '\x7f';
+    many[23]  = '\x7f';
+    CHECK_THROWS_AS(decode(many), sirius::invalid_input_exception);
+    // Another layout.
+    auto later = bytes;
+    later[0]   = '\x03';
+    CHECK_THROWS_WITH(decode(later), Catch::Matchers::ContainsSubstring("layout 3"));
+  }
+
+  SECTION("a value that encode cannot write is refused")
+  {
+    // Numbers of 8 bytes: the layout, the fingerprint and the count of exchanges come first.
+    auto const refused = [](plan_description const& of, std::size_t number, char value) {
+      auto altered           = encode(of);
+      altered.at(8 * number) = value;
+      CHECK_THROWS_WITH(decode(altered),
+                        Catch::Matchers::ContainsSubstring("where the largest value is"));
+    };
+    exchange_spec one_key;
+    one_key.routing         = exchange_spec::mode::range;
+    one_key.key_columns     = {0};
+    one_key.column_order    = {cudf::order::ASCENDING};
+    one_key.null_precedence = {cudf::null_order::AFTER};
+    plan_description one_exchange;
+    one_exchange.exchanges = {{one_key, false}};
+    REQUIRE(decode(encode(one_exchange)) == one_exchange);
+    refused(one_exchange, 3, 4);   // the routing
+    refused(one_exchange, 10, 2);  // the key's order
+    refused(one_exchange, 12, 2);  // its NULL order
+    plan_description one_join;
+    one_join.joins.emplace_back();
+    refused(one_join, 5, 3);  // what becomes of the join's filters
+    // A scan has the size of each of its files, or of none.
+    plan_description one_scan;
+    one_scan.scans = {{.files = {"/data/a", "/data/b"}, .bytes = {7}}};
+    CHECK_THROWS_WITH(decode(encode(one_scan)),
+                      Catch::Matchers::ContainsSubstring("1 sizes for a scan of 2 files"));
+    // A split names one of the scan's files.
+    one_scan.scans = {{.files = {"/data/a"}, .bytes = {7}, .shards = {{{1, 0, 7}}}}};
+    CHECK_THROWS_WITH(decode(encode(one_scan)),
+                      Catch::Matchers::ContainsSubstring("a split of file 1 of a scan of 1 files"));
+  }
+}
+
+TEST_CASE("a scan's record holds every worker's shard, and a follower must make the same record",
+          "[planner][distributed]")
+{
+  using sirius::planner::build_shards;
+  using sirius::planner::file_byte_range;
+  using sirius::planner::plan_description;
+  using sirius::planner::plan_scans;
+  std::vector<std::string> const files{"/t/a", "/t/b"};
+  auto const record = build_shards(files, {{4}, {8}}, 2);
+  // The 12 bytes, cut once for both workers: the first 6, then the last 6.
+  CHECK(record.bytes == std::vector<std::uint64_t>{4, 8});
+  REQUIRE(record.shards.size() == 2);
+  CHECK(record.shards[0] == std::vector<file_byte_range>{{0, 0, 4}, {1, 0, 2}});
+  CHECK(record.shards[1] == std::vector<file_byte_range>{{1, 2, 6}});
+  // A file of no bytes is in the record with its size, and in no worker's shard.
+  auto const hollow = build_shards(files, {{0}, {8}}, 2);
+  CHECK(hollow.bytes == std::vector<std::uint64_t>{0, 8});
+  CHECK(hollow.shards[0] == std::vector<file_byte_range>{{1, 0, 4}});
+  CHECK(hollow.shards[1] == std::vector<file_byte_range>{{1, 4, 4}});
+  // Remote files are sized by no worker and dealt whole: file i to worker i mod 2.
+  auto const remote = build_shards({"s3://b/0", "s3://b/1", "s3://b/2"}, {}, 2);
+  CHECK(remote.bytes.empty());
+  CHECK(remote.shards[0] == std::vector<file_byte_range>{{0, 0, 0}, {2, 0, 0}});
+  CHECK(remote.shards[1] == std::vector<file_byte_range>{{1, 0, 0}});
+
+  SECTION("without a description, the record joins this worker's own")
+  {
+    plan_scans scans;
+    CHECK(scans.bind(record) == record);
+    CHECK(scans.made == std::vector<plan_description::scan>{record});
+  }
+
+  SECTION("with one, a scan takes the record of its own place, which its own must equal")
+  {
+    std::vector<plan_description::scan> const given{record, remote};
+    auto const follow = [&](plan_description::scan own) {
+      plan_scans scans;
+      scans.given = &given;
+      return scans.bind(std::move(own));
+    };
+    CHECK(follow(record) == record);
+    // Before: a worker cut its own /t/b at the offsets of the described one, and the query
+    // returned a wrong answer with no error.
+    CHECK_THROWS_WITH(follow(build_shards(files, {{4}, {9}}, 2)),
+                      Catch::Matchers::ContainsSubstring(
+                        "/t/b has 9 bytes on this worker and 8 bytes in the plan's description"));
+    // The first record is not the one of these files, though the second is.
+    CHECK_THROWS_WITH(follow(remote),
+                      Catch::Matchers::ContainsSubstring(
+                        "lists other files for a scan than the plan's description"));
+    // A description made for another number of workers gives other shards.
+    CHECK_THROWS_WITH(follow(build_shards(files, {{4}, {8}}, 3)),
+                      Catch::Matchers::ContainsSubstring("gives 2 workers their shards"));
+    // Each record is taken once, in order, and a scan after the last has none.
+    plan_scans scans;
+    scans.given = &given;
+    CHECK(scans.bind(record) == record);
+    CHECK(scans.bind(remote) == remote);
+    CHECK(scans.bound == 2);
+    CHECK(scans.made.empty());
+    CHECK_THROWS_WITH(scans.bind(record),
+                      Catch::Matchers::ContainsSubstring("more scans than the 2"));
+  }
+}
+
 TEST_CASE("assign_files_to_worker takes this worker's share of a table's files",
           "[planner][distributed]")
 {
@@ -264,6 +434,38 @@ TEST_CASE("assign_files_to_worker takes this worker's share of a table's files",
     REQUIRE(info.resolved_file_ranges.size() == 1);
     CHECK(info.resolved_file_ranges[0] ==
           std::vector<std::pair<std::uint64_t, std::uint64_t>>{{2, 6}});
+    // The scan gets the size the range was cut from, to refuse another file at read time.
+    CHECK(info.resolved_file_bytes == std::vector<std::uint64_t>{8});
+  }
+
+  SECTION("a scan reads the shard of the record that its plan's scans bind")
+  {
+    using sirius::planner::build_shards;
+    using sirius::planner::plan_scans;
+    as_worker(1, 2);
+    std::vector<std::string> const files{"/no/such/a", "/no/such/b"};
+    plan_scans own;
+    sirius::op::scan::parquet_ingestible_table_info info;
+    assign_files_to_worker(info, files, params, {{4}, {8}}, &own);
+    CHECK(info.resolved_file_paths == std::vector<std::string>{"/no/such/b"});
+    // The record joins this worker's own description, and another worker follows it.
+    REQUIRE(own.made == std::vector{build_shards(files, {{4}, {8}}, 2)});
+    plan_scans follower;
+    follower.given = &own.made;
+    sirius::op::scan::parquet_ingestible_table_info same;
+    assign_files_to_worker(same, files, params, {{4}, {8}}, &follower);
+    CHECK(same.resolved_file_ranges == info.resolved_file_ranges);
+    CHECK(follower.bound == 1);
+    CHECK(follower.made.empty());
+  }
+
+  SECTION("a file that the file system cannot size is refused as a list of other files is")
+  {
+    // That kind of error is what tells the other workers; before, this was a filesystem_error.
+    as_worker(1, 2);
+    sirius::op::scan::parquet_ingestible_table_info info;
+    CHECK_THROWS_WITH(assign_files_to_worker(info, {"/no/such/a", "/no/such/b"}, params),
+                      Catch::Matchers::ContainsSubstring("cannot size /no/such/a"));
   }
 
   SECTION("local files are split by byte range, and a worker may get none")

@@ -116,6 +116,7 @@ FROM sirius_gateway_test_worker_setup('10.0.0.1:27000,10.0.0.2:27001', 1);
 8	SET sirius_exchange_peers = '10.0.0.1:27000,10.0.0.2:27001'
 9	SET sirius_exchange_worker = 1
 10	SET threads = 2
+11	SET gpu_execution = true
 
 statement ok
 RESET GLOBAL sirius_gateway_worker_init;
@@ -433,6 +434,64 @@ SET VARIABLE n = (SELECT count(*) FROM sirius_worker_exit());
 ----
 gateway's console
 
+# Nor in SQL that a function is given as a string: the router does not read it, and the workers
+# would run it.
+statement error con2
+FROM query('FROM sirius_worker_exit()');
+----
+cannot run through the gateway
+
+statement error con2
+CALL query('FROM sirius_worker_exit()');
+----
+cannot run through the gateway
+
+statement error con2
+SELECT (SELECT count(*) FROM query_table('t'));
+----
+cannot run through the gateway
+
+statement error con2
+FROM json_execute_serialized_sql('{}');
+----
+cannot run through the gateway
+
+statement error con2
+PRAGMA json_execute_serialized_sql('{}');
+----
+cannot run through the gateway
+
+statement error con2
+CREATE TABLE t_query AS FROM query('FROM sirius_worker_exit()');
+----
+cannot run through the gateway
+
+statement error con2
+INSERT INTO t SELECT count(*) FROM query('FROM sirius_worker_exit()');
+----
+cannot run through the gateway
+
+statement error con2
+COPY (FROM query('FROM sirius_worker_exit()')) TO '/dev/null';
+----
+cannot run through the gateway
+
+statement error con2
+CREATE VIEW v_query AS FROM query('FROM sirius_worker_exit()');
+----
+cannot run through the gateway
+
+statement error con2
+CREATE MACRO m_query() AS TABLE FROM query('FROM sirius_worker_exit()');
+----
+cannot run through the gateway
+
+# Such a name that is not called passes: here as a column.
+query I con2
+SELECT query FROM (SELECT 1 AS query);
+----
+1
+
 # A function clients may call still runs on the gateway only.
 statement error con2
 CREATE TABLE t_status AS FROM sirius_gateway_status();
@@ -447,6 +506,23 @@ query T con2
 SELECT quack_note FROM t_names;
 ----
 sirius_worker_exit()
+
+# A client sees how each statement fared, but neither its text nor why the gateway did not bind
+# it: the statements are every client's. The console sees both.
+query I con2
+SELECT count(*) > 0 FROM sirius_gateway_queries() WHERE sql IS NULL AND unbound IS NULL;
+----
+true
+
+query I con2
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql IS NOT NULL OR unbound IS NOT NULL;
+----
+0
+
+query I
+SELECT count(*) > 0 FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT quack_note FROM t_names%' AND unbound LIKE '%the gateway keeps no tables, and t_names is one%';
+----
+true
 
 # A statement that runs on the gateway reads nothing there but the gateway's own functions.
 statement error con2
