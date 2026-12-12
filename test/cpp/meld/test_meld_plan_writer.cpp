@@ -72,7 +72,7 @@ ast::aggregate aggregate(sirius::aggregate_id id, std::unique_ptr<ast::node> arg
   auto return_type = argument ? f64 : logical_type::make(type_id::BIGINT);
   std::vector<std::unique_ptr<ast::node>> arguments;
   if (argument) { arguments.push_back(std::move(argument)); }
-  return ast::aggregate(id, std::move(arguments), return_type, false, {});
+  return ast::aggregate(id, std::move(arguments), return_type, false, {}, false);
 }
 
 using partial = sirius::meld::meld_chain::partial;
@@ -792,7 +792,7 @@ TEST_CASE("partials_of does not hand Meld an ordered aggregate", "[meld_plan_wri
   arguments.push_back(ref(0));
   arguments.push_back(ref(1));
   ast::aggregate min(
-    sirius::aggregate_id::min, std::move(arguments), f64, false, {ast::order_modifier{}});
+    sirius::aggregate_id::min, std::move(arguments), f64, false, {ast::order_modifier{}}, false);
   std::string why;
   CHECK_FALSE(sirius::meld::partials_of({&min}, why));
   CHECK(why.find("ordered") != std::string::npos);

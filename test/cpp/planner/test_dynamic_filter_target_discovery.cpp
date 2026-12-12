@@ -222,8 +222,13 @@ set_operation_all_plan make_set_operation_all(std::size_t tag_count)
   for (std::size_t tag = 0; tag < tag_count; ++tag) {
     std::vector<std::unique_ptr<sirius::ast::node>> arguments;
     arguments.push_back(make_reference(static_cast<std::uint32_t>(kSetOpAllKeyCount + tag)));
-    sums.push_back(std::make_unique<sirius::ast::node>(sirius::ast::aggregate{
-      sirius::aggregate_id::sum, std::move(arguments), bigint, /*distinct=*/false, /*order=*/{}}));
+    sums.push_back(
+      std::make_unique<sirius::ast::node>(sirius::ast::aggregate{sirius::aggregate_id::sum,
+                                                                 std::move(arguments),
+                                                                 bigint,
+                                                                 /*distinct=*/false,
+                                                                 /*order=*/{},
+                                                                 /*filtered=*/false}));
   }
   duckdb::vector<sirius::logical_type> aggregate_types(kSetOpAllKeyCount, int_type());
   aggregate_types.insert(aggregate_types.end(), tag_count, bigint);

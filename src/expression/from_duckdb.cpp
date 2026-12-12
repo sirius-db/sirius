@@ -536,11 +536,16 @@ std::unique_ptr<node> translate_function(duckdb::BoundFunctionExpression const& 
 
 std::unique_ptr<node> translate_aggregate(duckdb::BoundAggregateExpression const& aggr)
 {
-  // FILTERed aggregates have already been consumed and translated
-  if (aggr.GetFilter()) { return nullptr; }
   auto agg_id_opt =
     sirius::from_duckdb_aggregate_name(aggr.Function().GetName().GetIdentifierName());
   if (!agg_id_opt.has_value()) { return nullptr; }
+  // The planner consumes every FILTER except a FIRST's, which it leaves as a BOOLEAN reference.
+  auto const& filter = aggr.GetFilter();
+  if (filter && (*agg_id_opt != aggregate_id::first ||
+                 filter->GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF ||
+                 filter->GetReturnType().id() != duckdb::LogicalTypeId::BOOLEAN)) {
+    return nullptr;
+  }
   if (*agg_id_opt == aggregate_id::count && aggr.GetChildren().empty()) {
     // DuckDB's window-to-aggregate rewrite keeps the nullary overload named count.
     // It counts rows, including NULLs, just like count_star.
@@ -559,12 +564,18 @@ std::unique_ptr<node> translate_aggregate(duckdb::BoundAggregateExpression const
       order.push_back(*modifier);
     }
   }
+  if (filter) {
+    auto mask = from_duckdb(*filter);
+    if (!mask) { return nullptr; }
+    arguments->push_back(std::move(mask));
+  }
   auto return_type = sirius::from_duckdb(aggr.GetReturnType());
   return std::make_unique<node>(aggregate{*agg_id_opt,
                                           std::move(*arguments),
                                           std::move(return_type),
                                           aggr.IsDistinct(),
-                                          std::move(order)});
+                                          std::move(order),
+                                          filter != nullptr});
 }
 
 std::unique_ptr<node> translate_operator(duckdb::BoundOperatorExpression const& expr)

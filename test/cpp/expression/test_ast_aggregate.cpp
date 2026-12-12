@@ -43,6 +43,7 @@
 #include <duckdb/function/scalar_function.hpp>
 #include <duckdb/planner/bound_result_modifier.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
+#include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
@@ -157,7 +158,8 @@ TEST_CASE("ast_aggregate - direct node construction reads back fields", "[ast_ag
                                      std::move(args),
                                      sirius::logical_type::make(sirius::type_id::BIGINT),
                                      /*distinct=*/true,
-                                     /*order=*/{}});
+                                     /*order=*/{},
+                                     /*filtered=*/false});
 
   REQUIRE(agg_node->holds<aggregate>());
   auto const& agg = agg_node->get<aggregate>();
@@ -181,12 +183,37 @@ TEST_CASE("ast_aggregate - ORDER BY keys are trailing arguments", "[ast_aggregat
   std::vector<order_modifier> const order{{sort_direction::descending, null_placement::first},
                                           {sort_direction::ascending, null_placement::last}};
 
-  aggregate const agg{aggregate_id::first, make_arguments(3), integer, false, order};
+  aggregate const agg{aggregate_id::first, make_arguments(3), integer, false, order, false};
   REQUIRE(agg.arguments().size() == 3);
   REQUIRE(agg.order() == order);
 
   // Two keys need a value argument ahead of them.
-  REQUIRE_THROWS_AS((aggregate{aggregate_id::first, make_arguments(2), integer, false, order}),
+  REQUIRE_THROWS_AS(
+    (aggregate{aggregate_id::first, make_arguments(2), integer, false, order, false}),
+    sirius::internal_exception);
+}
+
+TEST_CASE("ast_aggregate - a FILTER mask is the last argument", "[ast_aggregate][row_selector]")
+{
+  auto const integer  = sirius::logical_type::make(sirius::type_id::INTEGER);
+  auto make_arguments = [&](std::size_t count) {
+    std::vector<std::unique_ptr<node>> args;
+    for (std::size_t i = 0; i < count; ++i) {
+      args.push_back(std::make_unique<node>(reference{static_cast<std::uint32_t>(i), integer}));
+    }
+    return args;
+  };
+  std::vector<order_modifier> const order{{sort_direction::ascending, null_placement::last}};
+
+  aggregate const agg{aggregate_id::first, make_arguments(3), integer, false, order, true};
+  CHECK(agg.filtered());
+  CHECK(agg.order() == order);
+
+  // A key and a mask need a value argument ahead of them; so does a mask alone.
+  REQUIRE_THROWS_AS(
+    (aggregate{aggregate_id::first, make_arguments(2), integer, false, order, true}),
+    sirius::internal_exception);
+  REQUIRE_THROWS_AS((aggregate{aggregate_id::first, make_arguments(1), integer, false, {}, true}),
                     sirius::internal_exception);
 }
 
@@ -396,5 +423,67 @@ TEST_CASE("ast_aggregate - an unresolved ORDER BY modifier yields nullptr",
     duckdb::make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 1));
   expr->GetOrderBysMutable() = std::move(order_bys);
 
+  REQUIRE(sirius::ast::from_duckdb(*expr) == nullptr);
+}
+
+TEST_CASE("ast_aggregate - a FILTER that reads a BOOLEAN column translates to a trailing mask",
+          "[ast_aggregate][row_selector]")
+{
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> children;
+  children.push_back(duckdb::make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+  auto fn   = make_dummy_aggregate("first", {LogicalType::INTEGER}, LogicalType::INTEGER);
+  auto expr = duckdb::make_uniq<BoundAggregateExpression>(
+    duckdb::BoundAggregateFunction(fn),
+    std::move(children),
+    duckdb::make_uniq<BoundReferenceExpression>(LogicalType::BOOLEAN, 4),
+    nullptr,
+    AggregateType::NON_DISTINCT);
+  auto order_bys = duckdb::make_uniq<duckdb::BoundOrderModifier>();
+  order_bys->orders.emplace_back(
+    duckdb::OrderType::ASCENDING,
+    duckdb::OrderByNullType::NULLS_LAST,
+    duckdb::make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 2));
+  expr->GetOrderBysMutable() = std::move(order_bys);
+
+  auto out = sirius::ast::from_duckdb(*expr);
+  REQUIRE(out);
+  auto const& agg = out->get<aggregate>();
+  CHECK(agg.filtered());
+  REQUIRE(agg.arguments().size() == 3);
+  CHECK(agg.arguments()[1]->get<reference>().column_index == 2);
+  CHECK(agg.arguments()[2]->get<reference>().column_index == 4);
+}
+
+TEST_CASE("ast_aggregate - any other surviving FILTER yields nullptr",
+          "[ast_aggregate][row_selector]")
+{
+  enum class surviving_filter { constant, integer_reference, boolean_reference_on_sum };
+  auto const shape = GENERATE(surviving_filter::constant,
+                              surviving_filter::integer_reference,
+                              surviving_filter::boolean_reference_on_sum);
+  CAPTURE(shape);
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> children;
+  children.push_back(duckdb::make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+  auto fn =
+    make_dummy_aggregate(shape == surviving_filter::boolean_reference_on_sum ? "sum" : "first",
+                         {LogicalType::INTEGER},
+                         LogicalType::INTEGER);
+  duckdb::unique_ptr<duckdb::Expression> filter;
+  switch (shape) {
+    case surviving_filter::constant:
+      filter = duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BOOLEAN(true));
+      break;
+    case surviving_filter::integer_reference:
+      filter = duckdb::make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 1);
+      break;
+    case surviving_filter::boolean_reference_on_sum:
+      filter = duckdb::make_uniq<BoundReferenceExpression>(LogicalType::BOOLEAN, 1);
+      break;
+  }
+  auto expr = duckdb::make_uniq<BoundAggregateExpression>(duckdb::BoundAggregateFunction(fn),
+                                                          std::move(children),
+                                                          std::move(filter),
+                                                          nullptr,
+                                                          AggregateType::NON_DISTINCT);
   REQUIRE(sirius::ast::from_duckdb(*expr) == nullptr);
 }

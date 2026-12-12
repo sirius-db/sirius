@@ -174,6 +174,10 @@ aggregate_layout build_aggregate_layout(
       throw not_implemented_exception(
         "Aggregates with an ORDER BY are not supported in the ungrouped GPU aggregate");
     }
+    if (agg.filtered()) {
+      throw not_implemented_exception(
+        "Aggregates with a FILTER mask are not supported in the ungrouped GPU aggregate");
+    }
     if (children.size() > 1) {
       throw not_implemented_exception("Aggregates with multiple children not supported yet");
     }

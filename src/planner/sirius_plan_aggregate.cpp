@@ -21,6 +21,7 @@
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/aggregate/distributive_function_utils.hpp"
+#include "duckdb/function/aggregate/distributive_functions.hpp"
 #include "duckdb/function/create_sort_key.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar/generic_functions.hpp"
@@ -30,8 +31,10 @@
 #include "duckdb/planner/bound_result_modifier.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -49,6 +52,7 @@
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
+#include "planner/aggregate_binding.hpp"
 #include "planner/decimal_sum_input_bounds.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -56,11 +60,14 @@
 #include "sirius_context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace sirius::planner {
 
@@ -98,6 +105,8 @@ duckdb::vector<std::unique_ptr<sirius::ast::node>> translate_expressions(
 void throw_if_aggregate_filter_unsupported(duckdb::BoundAggregateExpression const& aggr)
 {
   auto const id = sirius::from_duckdb_aggregate_name(aggr.Function().GetName().GetIdentifierName());
+  // A FIRST's FILTER becomes its row selector's eligibility mask, which masks no input.
+  if (id == sirius::aggregate_id::first) { return; }
   bool supported = id.has_value() && !aggr.GetOrderBys() &&
                    (!aggr.IsDistinct() || *id == sirius::aggregate_id::count);
   if (supported) {
@@ -109,7 +118,7 @@ void throw_if_aggregate_filter_unsupported(duckdb::BoundAggregateExpression cons
       case sirius::aggregate_id::min:
       case sirius::aggregate_id::max:
       case sirius::aggregate_id::avg: supported = aggr.GetChildren().size() == 1; break;
-      default: supported = false; break;  // first, and any future id
+      default: supported = false; break;  // any future id
     }
   }
   supported =
@@ -243,27 +252,58 @@ bool is_builtin_overload(duckdb::FunctionSignature const& signature,
   });
 }
 
-bool is_arg_min_null(duckdb::BoundAggregateExpression const& aggregate)
+using builtin_set = duckdb::AggregateFunctionSet const& (*)();
+
+template <class FUNCTION>
+duckdb::AggregateFunctionSet const& builtin_overloads()
 {
-  static auto const builtins = duckdb::ArgMinNullFun::GetFunctions();
-  return aggregate.Function().GetName().GetIdentifierName() == "arg_min_null" &&
-         is_builtin_overload(aggregate.Function().GetDefinition()->GetSignature(), builtins);
+  static auto const functions = FUNCTION::GetFunctions();
+  return functions;
 }
 
-bool is_arg_max_null(duckdb::BoundAggregateExpression const& aggregate)
+// f(v, t) that returns v from the row with the smallest t, or the largest when `reverse`, and so
+// decodes to an ordered FIRST. DuckDB names each alias's binding after the alias.
+struct selector_function {
+  std::string_view name;
+  bool reverse;           // True for the max forms, which rank t descending
+  bool skips_null_value;  // A row whose v is NULL is never chosen
+  builtin_set overloads;  // DuckDB's own overloads of the function
+  builtin_set collated;   // min or max when DuckDB binds it as this function over a collation key
+};
+
+constexpr std::array<selector_function, 8> selector_functions{{
+  {"arg_min", false, true, builtin_overloads<duckdb::ArgMinFun>, builtin_overloads<duckdb::MinFun>},
+  {"argmin", false, true, builtin_overloads<duckdb::ArgMinFun>, nullptr},
+  {"min_by", false, true, builtin_overloads<duckdb::ArgMinFun>, nullptr},
+  {"arg_max", true, true, builtin_overloads<duckdb::ArgMaxFun>, builtin_overloads<duckdb::MaxFun>},
+  {"argmax", true, true, builtin_overloads<duckdb::ArgMaxFun>, nullptr},
+  {"max_by", true, true, builtin_overloads<duckdb::ArgMaxFun>, nullptr},
+  {"arg_min_null", false, false, builtin_overloads<duckdb::ArgMinNullFun>, nullptr},
+  {"arg_max_null", true, false, builtin_overloads<duckdb::ArgMaxNullFun>, nullptr},
+}};
+
+// The two-argument form of a selector function, which DuckDB also produces from first, last and
+// any_value under an ORDER BY. Matched by name and by DuckDB's own overloads.
+selector_function const* find_selector_function(duckdb::BoundAggregateExpression const& aggregate)
 {
-  static auto const builtins = duckdb::ArgMaxNullFun::GetFunctions();
-  return aggregate.Function().GetName().GetIdentifierName() == "arg_max_null" &&
-         is_builtin_overload(aggregate.Function().GetDefinition()->GetSignature(), builtins);
+  if (aggregate.GetChildren().size() != 2) { return nullptr; }
+  auto const& name = aggregate.Function().GetName().GetIdentifierName();
+  auto const found = std::ranges::find_if(
+    selector_functions, [&](selector_function const& function) { return function.name == name; });
+  if (found == selector_functions.end()) { return nullptr; }
+  auto const& signature = aggregate.Function().GetDefinition()->GetSignature();
+  // Only a collated bind pairs two children with min's or max's one-parameter definition.
+  bool const builtin = is_builtin_overload(signature, found->overloads()) ||
+                       (found->collated && signature.GetParameterCount() == 1 &&
+                        is_builtin_overload(signature, found->collated()));
+  return builtin ? &*found : nullptr;
 }
 
-// DuckDB rewrites first(v ORDER BY ...) to arg_min_null(v, sort_key) and last(v ORDER BY ...) to
-// arg_max_null(v, sort_key). One with its own ORDER BY, which breaks ties on the sort key, is not a
-// decodable FIRST.
-bool is_unordered_arg_min_or_max_null(duckdb::BoundAggregateExpression const& aggregate)
+bool is_any_value(duckdb::BoundAggregateExpression const& aggregate)
 {
-  return (is_arg_min_null(aggregate) || is_arg_max_null(aggregate)) &&
-         aggregate.GetChildren().size() == 2 && !aggregate.GetOrderBys();
+  return aggregate.Function().GetName().GetIdentifierName() == "any_value" &&
+         is_builtin_overload(aggregate.Function().GetDefinition()->GetSignature(),
+                             builtin_overloads<duckdb::AnyValueFun>());
 }
 
 // DuckDB's create_sort_key(k1, 'm1', ...) with every modifier a non-NULL constant.
@@ -300,10 +340,11 @@ std::size_t count_references(duckdb::Expression const& expression, duckdb::idx_t
   return count;
 }
 
-// DuckDB's common-subexpression pass moves a create_sort_key that several ordered FIRSTs or LASTs
-// share into the projection below, leaving arg_min_null(v, #i) or arg_max_null(v, #i). When only
-// such aggregates read #i, puts the sort key back inline over key columns: #i becomes the first
-// key, the others are appended, and a key already projected elsewhere reads that column.
+// DuckDB's common-subexpression pass moves a create_sort_key that several ordered FIRSTs, LASTs or
+// ANY_VALUEs share into the projection below, leaving arg_min_null(v, #i), arg_max_null(v, #i) or
+// arg_min(v, #i). When only such aggregates read #i, puts the sort key back inline over key
+// columns: #i becomes the first key, the others are appended, and a key already projected elsewhere
+// reads that column.
 void inline_shared_sort_keys(duckdb::LogicalAggregate& op)
 {
   if (op.children[0]->type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION) { return; }
@@ -312,7 +353,7 @@ void inline_shared_sort_keys(duckdb::LogicalAggregate& op)
   std::map<duckdb::idx_t, std::vector<duckdb::BoundAggregateExpression*>> readers;
   for (auto& expression : op.expressions) {
     auto& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
-    if (!is_unordered_arg_min_or_max_null(aggregate)) { continue; }
+    if (find_selector_function(aggregate) == nullptr) { continue; }
     auto const& key = *aggregate.GetChildren()[1];
     if (key.GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) { continue; }
     auto const index = key.Cast<duckdb::BoundReferenceExpression>().Index();
@@ -361,26 +402,45 @@ void inline_shared_sort_keys(duckdb::LogicalAggregate& op)
   }
 }
 
-// Rebuilds DuckDB's rewrite of first(v ORDER BY k1 m1, ...), arg_min_null(v, create_sort_key(k1,
-// 'm1', ...)), as that first. The sort key is never NULL and orders rows as the ORDER BY does.
-// arg_max_null becomes a first under the reverse of every direction and NULL placement. Other
-// expressions are left alone.
-void decode_ordered_first(duckdb::ClientContext& context,
-                          duckdb::unique_ptr<duckdb::Expression>& expression)
+// Whether the eligibility FILTER may test @p input for NULL: it evaluates the input a second time,
+// and cuDF's AST, which evaluates the mask, cannot test a nested value for NULL.
+bool can_test_for_null(duckdb::Expression const& input)
 {
-  auto& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
-  auto& children  = aggregate.GetChildrenMutable();
-  if (!is_unordered_arg_min_or_max_null(aggregate) || !is_decodable_sort_key(*children[1])) {
-    return;
-  }
-  auto& terms        = children[1]->Cast<duckdb::BoundFunctionExpression>().GetChildrenMutable();
-  bool const reverse = is_arg_max_null(aggregate);
+  return can_share_expression(input) && !input.GetReturnType().IsNested();
+}
 
-  auto order_bys = duckdb::make_uniq<duckdb::BoundOrderModifier>();
-  for (std::size_t i = 0; i < terms.size(); i += 2) {
-    auto modifiers = duckdb::OrderModifiers::Parse(
-      terms[i + 1]->Cast<duckdb::BoundConstantExpression>().GetValue().ToString());
-    if (reverse) {
+duckdb::unique_ptr<duckdb::Expression> is_not_null(duckdb::unique_ptr<duckdb::Expression> input)
+{
+  auto test = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+    duckdb::ExpressionType::OPERATOR_IS_NOT_NULL, duckdb::LogicalType::BOOLEAN);
+  test->GetChildrenMutable().push_back(std::move(input));
+  return test;
+}
+
+// The ORDER BY and FILTER of the first(v) an aggregate decodes to. The FILTER terms are AND-ed.
+struct decoded_first {
+  duckdb::unique_ptr<duckdb::BoundOrderModifier> order_by;
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> filter_terms;
+};
+
+// An ORDER BY with no keys orders nothing, so it counts as none.
+bool has_order_by(duckdb::BoundAggregateExpression const& aggregate)
+{
+  return aggregate.GetOrderBys() && !aggregate.GetOrderBys()->orders.empty();
+}
+
+// Decodes f(v, t) [ORDER BY o]. It orders by t, or by a create_sort_key's terms, reversed for the
+// max forms, then by o. Its FILTER terms are t IS NOT NULL unless t is a sort key, and v IS NOT
+// NULL unless f is a _null form. Moves t, or its terms, and o out of @p aggregate.
+decoded_first decode_selector_function(selector_function const& function,
+                                       duckdb::BoundAggregateExpression& aggregate)
+{
+  auto& children = aggregate.GetChildrenMutable();
+  decoded_first decoded;
+  decoded.order_by   = duckdb::make_uniq<duckdb::BoundOrderModifier>();
+  auto const add_key = [&](duckdb::OrderModifiers modifiers,
+                           duckdb::unique_ptr<duckdb::Expression> key) {
+    if (function.reverse) {
       modifiers.order_type = modifiers.order_type == duckdb::OrderType::ASCENDING
                                ? duckdb::OrderType::DESCENDING
                                : duckdb::OrderType::ASCENDING;
@@ -388,21 +448,122 @@ void decode_ordered_first(duckdb::ClientContext& context,
                                ? duckdb::OrderByNullType::NULLS_LAST
                                : duckdb::OrderByNullType::NULLS_FIRST;
     }
-    order_bys->orders.emplace_back(modifiers.order_type, modifiers.null_type, std::move(terms[i]));
+    decoded.order_by->orders.emplace_back(
+      modifiers.order_type, modifiers.null_type, std::move(key));
+  };
+  if (is_decodable_sort_key(*children[1])) {
+    auto& terms = children[1]->Cast<duckdb::BoundFunctionExpression>().GetChildrenMutable();
+    for (std::size_t i = 0; i < terms.size(); i += 2) {
+      add_key(duckdb::OrderModifiers::Parse(
+                terms[i + 1]->Cast<duckdb::BoundConstantExpression>().GetValue().ToString()),
+              std::move(terms[i]));
+    }
+  } else {
+    decoded.filter_terms.push_back(is_not_null(children[1]->Copy()));
+    add_key({duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST},
+            std::move(children[1]));
+  }
+  // The function's own ORDER BY breaks ties on t, in its own direction.
+  if (auto& own = aggregate.GetOrderBysMutable()) {
+    for (auto& key : own->orders) {
+      decoded.order_by->orders.push_back(std::move(key));
+    }
+  }
+  if (function.skips_null_value) {
+    decoded.filter_terms.push_back(is_not_null(children[0]->Copy()));
+  }
+  return decoded;
+}
+
+// Decodes any_value(v [ORDER BY o]): ORDER BY o when o has keys, and the FILTER term
+// v IS NOT NULL. Moves o out of @p aggregate when it has keys.
+decoded_first decode_any_value(duckdb::BoundAggregateExpression& aggregate)
+{
+  decoded_first decoded;
+  if (has_order_by(aggregate)) { decoded.order_by = std::move(aggregate.GetOrderBysMutable()); }
+  decoded.filter_terms.push_back(is_not_null(aggregate.GetChildren()[0]->Copy()));
+  return decoded;
+}
+
+// Binds min(v) [FILTER p] in place of any_value(v) [FILTER p]. Both return a non-NULL v of the
+// group, so either answer is right. Returns null when min would order v by a collation key, as it
+// does for a collated VARCHAR.
+duckdb::unique_ptr<duckdb::Expression> any_value_as_min(
+  duckdb::ClientContext& context, duckdb::BoundAggregateExpression const& aggregate)
+{
+  auto const& value  = *aggregate.GetChildren()[0];
+  auto const& filter = aggregate.GetFilter();
+  auto min           = bind_builtin_aggregate(
+    context, "min", value.GetReturnType(), value.Copy(), filter ? filter->Copy() : nullptr);
+  if (min->GetChildren().size() != 1) { return nullptr; }
+  min->SetAlias(aggregate.GetAlias());
+  min->SetQueryLocation(aggregate.GetQueryLocation());
+  return min;
+}
+
+// Binds first(v) with @p decoded's ORDER BY and its FILTER terms AND-ed with the aggregate's own
+// FILTER, keeping the aggregate's alias and query location. Moves v and that FILTER out.
+duckdb::unique_ptr<duckdb::Expression> bind_first(duckdb::ClientContext& context,
+                                                  duckdb::BoundAggregateExpression& aggregate,
+                                                  decoded_first decoded)
+{
+  if (auto& filter = aggregate.GetFilterMutable()) {
+    decoded.filter_terms.push_back(std::move(filter));
+  }
+  duckdb::unique_ptr<duckdb::Expression> eligibility;
+  if (!decoded.filter_terms.empty()) {
+    eligibility = duckdb::BoundConjunctionExpression::Create(
+      duckdb::ExpressionType::CONJUNCTION_AND, std::move(decoded.filter_terms));
   }
   duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> value;
-  value.push_back(std::move(children[0]));
+  value.push_back(std::move(aggregate.GetChildrenMutable()[0]));
   auto const value_type = value[0]->GetReturnType();
   duckdb::FunctionBinder binder(context);
   // DISTINCT never changes the row first picks, so the first is bound without it.
   auto first = binder.BindAggregateFunction(duckdb::FirstFunctionGetter::GetFunction(value_type),
                                             std::move(value),
-                                            std::move(aggregate.GetFilterMutable()),
+                                            std::move(eligibility),
                                             duckdb::AggregateType::NON_DISTINCT);
-  first->GetOrderBysMutable() = std::move(order_bys);
+  first->GetOrderBysMutable() = std::move(decoded.order_by);
   first->SetAlias(aggregate.GetAlias());
   first->SetQueryLocation(aggregate.GetQueryLocation());
-  expression = std::move(first);
+  return first;
+}
+
+// Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
+// (its NULL checks [AND p]), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any
+// other any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND
+// p]). Other expressions, an exported state, an unordered any_value over a nested v, and f or any
+// other any_value over an input the FILTER would test for NULL that is volatile or nested, are left
+// alone.
+void decode_row_selector(duckdb::ClientContext& context,
+                         duckdb::unique_ptr<duckdb::Expression>& expression)
+{
+  auto& aggregate      = expression->Cast<duckdb::BoundAggregateExpression>();
+  auto const& children = aggregate.GetChildren();
+  auto const* function = find_selector_function(aggregate);
+  bool const any_value = is_any_value(aggregate) && children.size() == 1;
+  if ((function == nullptr && !any_value) ||
+      aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
+    return;
+  }
+  if (any_value && !has_order_by(aggregate)) {
+    if (children[0]->GetReturnType().IsNested()) { return; }
+    if (auto min = any_value_as_min(context, aggregate)) {
+      expression = std::move(min);
+      return;
+    }
+  }
+  bool const skips_null_value = function == nullptr || function->skips_null_value;
+  if ((skips_null_value && !can_test_for_null(*children[0])) ||
+      (function != nullptr && !is_decodable_sort_key(*children[1]) &&
+       !can_test_for_null(*children[1]))) {
+    return;
+  }
+  expression = bind_first(context,
+                          aggregate,
+                          function != nullptr ? decode_selector_function(*function, aggregate)
+                                              : decode_any_value(aggregate));
 }
 
 duckdb::AggregateFunctionCatalogEntry& builtin_count_entry(duckdb::ClientContext& context)
@@ -415,7 +576,8 @@ duckdb::AggregateFunctionCatalogEntry& builtin_count_entry(duckdb::ClientContext
 // Hoist groups and aggregate inputs, consuming every supported FILTER into a nullable CASE input.
 // Structurally equal generated masks share one projected column only when the whole expression is
 // consistent, nonvolatile, and does not require ordered execution. Filtered COUNT(*) is rebound to
-// COUNT over its boolean mask before generic expression translation.
+// COUNT over its boolean mask before generic expression translation, and a FIRST's FILTER becomes a
+// reference to its boolean mask.
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expressions(
   duckdb::ClientContext& context,
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
@@ -429,8 +591,9 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
   // Keys borrow immutable heap nodes owned by expressions; moving their unique_ptrs does not move
   // the nodes. Clear the maps before translation drains those owners.
   duckdb::expression_map_t<duckdb::idx_t> masked_inputs;
-  // Equal ORDER BY keys share one projected column, so FIRSTs with equal orders get equal slots.
-  duckdb::expression_map_t<duckdb::idx_t> order_inputs;
+  // Equal shareable FIRST values and ORDER BY keys share one projected column, so FIRSTs with equal
+  // orders get equal slots and a value that is also its own key is carried once.
+  duckdb::expression_map_t<duckdb::idx_t> first_inputs;
   auto project_input = [&](duckdb::unique_ptr<duckdb::Expression> expression, bool masked) {
     bool const shareable = masked && can_share_expression(*expression);
     if (shareable) {
@@ -444,11 +607,14 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     if (shareable) { masked_inputs.emplace(*expressions.back(), index); }
     return index;
   };
-  auto project_order_key = [&](duckdb::unique_ptr<duckdb::Expression> key) {
-    auto const found = order_inputs.find(*key);
-    if (found != order_inputs.end()) { return found->second; }
-    auto const index = project_input(std::move(key), false);
-    order_inputs.emplace(*expressions[index], index);
+  auto project_first_input = [&](duckdb::unique_ptr<duckdb::Expression> input) {
+    bool const shareable = can_share_expression(*input);
+    if (shareable) {
+      auto const found = first_inputs.find(*input);
+      if (found != first_inputs.end()) { return found->second; }
+    }
+    auto const index = project_input(std::move(input), false);
+    if (shareable) { first_inputs.emplace(*expressions[index], index); }
     return index;
   };
 
@@ -485,21 +651,35 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     auto& bound_aggr = aggr->Cast<duckdb::BoundAggregateExpression>();
     if (bound_aggr.GetFilterMutable()) { throw_if_aggregate_filter_unsupported(bound_aggr); }
     auto filter = std::move(bound_aggr.GetFilterMutable());  // consumes the filter
+    // A FIRST keeps every row's value. Its row selector skips the rows the mask leaves NULL.
+    duckdb::unique_ptr<duckdb::Expression> eligibility;
+    if (is_first(bound_aggr)) { eligibility = std::move(filter); }
 
     // aggregates that have an argument
     for (auto& child_expr : bound_aggr.GetChildrenMutable()) {
       if (filter) { child_expr = make_filter_mask(filter->Copy(), std::move(child_expr)); }
       auto const type  = child_expr->GetReturnType();
-      auto const index = project_input(std::move(child_expr), filter != nullptr);
+      auto const index = is_first(bound_aggr)
+                           ? project_first_input(std::move(child_expr))
+                           : project_input(std::move(child_expr), filter != nullptr);
       child_expr       = duckdb::make_uniq<duckdb::BoundReferenceExpression>(type, index);
     }
 
     if (auto& order_bys = bound_aggr.GetOrderBysMutable()) {
       for (auto& key : order_bys->orders) {
         auto const type  = key.expression->GetReturnType();
-        auto const index = project_order_key(std::move(key.expression));
+        auto const index = project_first_input(std::move(key.expression));
         key.expression   = duckdb::make_uniq<duckdb::BoundReferenceExpression>(type, index);
       }
+    }
+
+    if (eligibility) {
+      auto mask = make_filter_mask(
+        std::move(eligibility),
+        duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BOOLEAN(true)));
+      auto const index = project_input(std::move(mask), true);
+      bound_aggr.GetFilterMutable() =
+        duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::BOOLEAN, index);
     }
 
     // FILTERed aggregates with  no argument (currently, only COUNT(*))
@@ -523,7 +703,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     }
   }
   masked_inputs.clear();
-  order_inputs.clear();
+  first_inputs.clear();
   if (expressions.empty()) { return child; }
   child       = project_shared_filter_predicates(std::move(child), expressions, masked_columns);
   auto inputs = translate_expressions(std::move(expressions));
@@ -1186,7 +1366,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
 
   inline_shared_sort_keys(op);
   for (auto& expression : op.expressions) {
-    decode_ordered_first(context, expression);
+    decode_row_selector(context, expression);
   }
 
   // Validate FILTER lowering before child planning; DISTINCT remains supported only in COUNT.
@@ -1219,34 +1399,28 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
     }
   }
 
-  // A FIRST's ORDER BY runs only grouped, one ORDER BY per aggregate list. A FILTER on FIRST is
-  // refused above because FIRST does not skip NULLs.
-  duckdb::BoundAggregateExpression const* first_ordered = nullptr;
+  // A FIRST's ORDER BY and FILTER run only grouped.
+  std::string const counts_as_first =
+    "; an ordered last(), an ordered or collated any_value(), arg_min(), arg_max() and their "
+    "aliases, mode(), and a collated min() or max() count as first(): ";
   for (auto const& expression : op.expressions) {
     auto const& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
     if (!is_first(aggregate)) { continue; }
+    // The selector returns the row's value, where DuckDB returns the aggregate's state.
+    if ((aggregate.GetOrderBys() || aggregate.GetFilter()) &&
+        aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
+      throw duckdb::NotImplementedException(
+        "first() with an ORDER BY or FILTER and EXPORT_STATE is not supported on the GPU (falling "
+        "back to CPU): " +
+        aggregate.ToString());
+    }
     if (auto const& order = aggregate.GetOrderBys()) {
-      // The selector returns the row's value, where DuckDB returns the sorted aggregate's state.
-      if (aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
-        throw duckdb::NotImplementedException(
-          "first() with an ORDER BY and EXPORT_STATE is not supported on the GPU (falling back to "
-          "CPU): " +
-          aggregate.ToString());
-      }
       if (op.groups.empty()) {
         throw duckdb::NotImplementedException(
           "first() with an ORDER BY clause and no GROUP BY is not supported on the GPU (falling "
-          "back to CPU): " +
-          aggregate.ToString());
+          "back to CPU)" +
+          counts_as_first + aggregate.ToString());
       }
-      if (first_ordered &&
-          !duckdb::BoundOrderModifier::Equals(*first_ordered->GetOrderBys(), *order)) {
-        throw duckdb::NotImplementedException(
-          "first() with different ORDER BYs in one GROUP BY is not supported on the GPU (falling "
-          "back to CPU); an ordered last() counts as first() under the reversed order: " +
-          first_ordered->ToString() + " vs " + aggregate.ToString());
-      }
-      first_ordered = &aggregate;
       for (auto const& key : order->orders) {
         reject_nested_column_operation(*key.expression, "an aggregate ORDER BY");
         // Until #2598 is fixed: the GPU lower() and upper() map some characters differently from
@@ -1254,18 +1428,24 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
         if (reads_case_mapping(*key.expression, *op.children[0])) {
           throw duckdb::NotImplementedException(
             "first() with a NOCASE-collated, lower() or upper() ORDER BY key is not supported on "
-            "the GPU (falling back to CPU); an ordered last() counts as first(): " +
-            aggregate.ToString());
+            "the GPU (falling back to CPU)" +
+            counts_as_first + aggregate.ToString());
         }
       }
+    }
+    if (aggregate.GetFilter() && op.groups.empty()) {
+      throw duckdb::NotImplementedException(
+        "first() with a FILTER clause and no GROUP BY is not supported on the GPU (falling back "
+        "to CPU)" +
+        counts_as_first + aggregate.ToString());
     }
     // One carried row per key answers one grouping set, and the set expansion copies no carried
     // columns.
     if (has_grouping_sets) {
       throw duckdb::NotImplementedException(
         "grouped FIRST is not supported over several grouping sets or beside a grouping function "
-        "(falling back to CPU); an ordered last() counts as first(): " +
-        aggregate.ToString());
+        "(falling back to CPU)" +
+        counts_as_first + aggregate.ToString());
     }
   }
 

@@ -70,8 +70,8 @@ std::unique_ptr<sirius::ast::node> aggregate(aggregate_id kind,
   if (kind != aggregate_id::count_star) {
     children.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{0, input}));
   }
-  return std::make_unique<sirius::ast::node>(
-    sirius::ast::aggregate{kind, std::move(children), result, distinct, /*order=*/{}});
+  return std::make_unique<sirius::ast::node>(sirius::ast::aggregate{
+    kind, std::move(children), result, distinct, /*order=*/{}, /*filtered=*/false});
 }
 
 expressions count_star()

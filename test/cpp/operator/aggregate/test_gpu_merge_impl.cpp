@@ -43,8 +43,12 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <tuple>
+#include <type_traits>
+#include <variant>
 
 using namespace sirius;
 using namespace cucascade;
@@ -938,6 +942,27 @@ std::shared_ptr<data_batch> make_int64_batch(std::vector<std::vector<int64_t>> c
                                  sirius::telemetry::batch_telemetry_info{});
 }
 
+/// One any-row selector over carried positions `[0, num_carried)`.
+std::vector<carried_selector> any_row(cudf::size_type num_carried)
+{
+  carried_selector selector;
+  selector.positions.resize(static_cast<std::size_t>(num_carried));
+  std::iota(selector.positions.begin(), selector.positions.end(), cudf::size_type{0});
+  return {selector};
+}
+
+/// One selector over carried positions `[0, num_carried)` under @p order, skipping rows whose
+/// carried @p eligibility column is not true.
+std::vector<carried_selector> one_selector(cudf::size_type num_carried,
+                                           carried_row_order order,
+                                           std::optional<cudf::size_type> eligibility = {})
+{
+  auto selectors                    = any_row(num_carried);
+  selectors[0].order                = std::move(order);
+  selectors[0].eligibility_position = eligibility;
+  return selectors;
+}
+
 /// Columns `[k, w, a, b]` over three keys, with `a % 10 == k`, `b == -a` and `a` distinct across
 /// every row starting at `first_row`: a carried `(a, b)` pair names its group and a single row.
 std::vector<std::vector<int64_t>> make_carried_columns(int num_rows, int first_row)
@@ -995,22 +1020,24 @@ TEST_CASE("Carried row selector keeps its identity when another request follows 
     requests.push_back(std::move(request));
   };
   if (preceding_request) { append_auxiliary_request(); }
-  auto selector = sirius::op::detail::append_carried_row_selector(
-    requests, input_view.select({1, 2}), {}, stream, mr);
+  auto const carried = any_row(2).front();
+  auto selector      = sirius::op::detail::append_carried_selector_request(
+    requests, input_view.select({1, 2}), carried, stream, mr);
   append_auxiliary_request();
   REQUIRE(selector.request_idx == static_cast<std::size_t>(preceding_request));
   REQUIRE(selector.request_idx + 1 < requests.size());
 
   cudf::groupby::groupby groupby(input_view.select({0}), cudf::null_policy::INCLUDE);
-  auto result         = groupby.aggregate(requests, stream, mr);
-  auto output_columns = result.first->release();
-  auto carried        = sirius::op::detail::gather_carried_columns(
+  auto result          = groupby.aggregate(requests, stream, mr);
+  auto output_columns  = result.first->release();
+  auto carried_columns = sirius::op::detail::gather_carried_columns(
     input_view.select({1, 2}),
+    carried,
     selector,
     result.second[selector.request_idx].results.front()->view(),
     stream,
     mr);
-  for (auto& column : carried) {
+  for (auto& column : carried_columns) {
     output_columns.push_back(std::move(column));
   }
   auto output = std::make_unique<cudf::table>(std::move(output_columns));
@@ -1032,7 +1059,7 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
   std::vector<int> const group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> const aggregates = {cudf::aggregation::Kind::SUM};
   std::vector<int> const aggregate_idx                  = {1};
-  std::vector<int> const carried_idx                    = {2, 3};
+  std::vector<int> const carried_source_columns         = {2, 3};
   constexpr int num_batches                             = 3;
   constexpr int rows_per_batch                          = 20;
 
@@ -1053,8 +1080,8 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
                                                                  aggregates,
                                                                  aggregate_idx,
                                                                  {},
-                                                                 carried_idx,
-                                                                 /*carried_order=*/{},
+                                                                 carried_source_columns,
+                                                                 any_row(2),
                                                                  cudf::get_default_stream(),
                                                                  *mem_space));
   }
@@ -1076,7 +1103,7 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
                                                                 static_cast<int>(group_idx.size()),
                                                                 aggregates,
                                                                 /*num_carried=*/2,
-                                                                /*carried_order=*/{},
+                                                                any_row(2),
                                                                 cudf::get_default_stream(),
                                                                 *mem_space);
     ro_batches.clear();
@@ -1093,7 +1120,7 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
                                                               static_cast<int>(group_idx.size()),
                                                               aggregates,
                                                               /*num_carried=*/1,
-                                                              /*carried_order=*/{},
+                                                              any_row(1),
                                                               cudf::get_default_stream(),
                                                               *mem_space),
                       std::runtime_error);
@@ -1108,7 +1135,7 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
                                                                   aggregate_idx,
                                                                   {},
                                                                   {4},
-                                                                  {},
+                                                                  any_row(1),
                                                                   cudf::get_default_stream(),
                                                                   *mem_space),
                       std::runtime_error);
@@ -1125,7 +1152,7 @@ TEST_CASE("Grouped aggregate carries columns beside an M2 state",
   std::vector<int> const group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> const aggregates = {cudf::aggregation::Kind::M2};
   std::vector<int> const aggregate_idx                  = {1};
-  std::vector<int> const carried_idx                    = {2, 3};
+  std::vector<int> const carried_source_columns         = {2, 3};
   constexpr int num_batches                             = 3;
   constexpr int rows_per_batch                          = 24;
   constexpr int num_groups                              = 3;
@@ -1160,8 +1187,8 @@ TEST_CASE("Grouped aggregate carries columns beside an M2 state",
                                                                  aggregates,
                                                                  aggregate_idx,
                                                                  {},
-                                                                 carried_idx,
-                                                                 /*carried_order=*/{},
+                                                                 carried_source_columns,
+                                                                 any_row(2),
                                                                  cudf::get_default_stream(),
                                                                  *mem_space));
   }
@@ -1201,7 +1228,7 @@ TEST_CASE("Grouped aggregate carries columns beside an M2 state",
                                                                 static_cast<int>(group_idx.size()),
                                                                 aggregates,
                                                                 /*num_carried=*/2,
-                                                                /*carried_order=*/{},
+                                                                any_row(2),
                                                                 cudf::get_default_stream(),
                                                                 *mem_space);
     ro_batches.clear();
@@ -1227,7 +1254,7 @@ TEST_CASE("Grouped aggregate with no request keeps one row per key",
                                                                 {},
                                                                 {},
                                                                 {2, 2, 0},
-                                                                {},
+                                                              any_row(3),
                                                               cudf::get_default_stream(),
                                                               *mem_space);
 
@@ -1261,7 +1288,7 @@ TEST_CASE("Grouped aggregate with no request keeps one row per key",
                                                           static_cast<int>(group_idx.size()),
                                                           aggregates,
                                                           /*num_carried=*/1,
-                                                          /*carried_order=*/{},
+                                                          any_row(1),
                                                           cudf::get_default_stream(),
                                                           *mem_space);
     ro_batches.clear();
@@ -1284,7 +1311,7 @@ namespace {
 /// A single-key ascending row order over carried position @p position, NULLs last.
 carried_row_order ascending_order(cudf::size_type position)
 {
-  return {.positions       = {position},
+  return {.key_positions   = {position},
           .column_order    = {cudf::order::ASCENDING},
           .null_precedence = {cudf::null_order::AFTER}};
 }
@@ -1316,14 +1343,16 @@ TEST_CASE("Ordered selector maps each group's minimum rank back to its row",
   auto const input_view = sirius::get_cudf_table_view(*input);
 
   std::vector<cudf::groupby::aggregation_request> requests;
-  auto selector = sirius::op::detail::append_carried_row_selector(
-    requests, input_view.select({1, 2}), ascending_order(1), stream, mr);
+  auto const carried = one_selector(2, ascending_order(1)).front();
+  auto selector      = sirius::op::detail::append_carried_selector_request(
+    requests, input_view.select({1, 2}), carried, stream, mr);
   REQUIRE(selector.permutation != nullptr);
   cudf::groupby::groupby groupby(input_view.select({0}), cudf::null_policy::INCLUDE);
   auto result = groupby.aggregate(requests, stream, mr);
   auto output = result.first->release();
   for (auto& column : sirius::op::detail::gather_carried_columns(
          input_view.select({1, 2}),
+         carried,
          selector,
          result.second[selector.request_idx].results.front()->view(),
          stream,
@@ -1351,8 +1380,15 @@ TEST_CASE("Ordered grouped aggregate with no request keeps each group's first ro
   }
   auto input    = make_int64_batch(columns, *mem_space);
   auto ro_batch = input->to_read_only();
-  auto output   = gpu_aggregate_impl::local_grouped_aggregate(
-    ro_batch, {0}, {}, {}, {}, {1, 2}, ascending_order(1), cudf::get_default_stream(), *mem_space);
+  auto output   = gpu_aggregate_impl::local_grouped_aggregate(ro_batch,
+                                                              {0},
+                                                              {},
+                                                              {},
+                                                              {},
+                                                              {1, 2},
+                                                            one_selector(2, ascending_order(1)),
+                                                            cudf::get_default_stream(),
+                                                            *mem_space);
   CHECK(sirius::get_cudf_table_view(*output).num_columns() == 3);
   CHECK(carried_value_by_key(*output) == std::map<int64_t, int64_t>{{0, 9}, {1, 10}, {2, 11}});
 }
@@ -1392,8 +1428,13 @@ TEST_CASE("Ordered grouped merge keeps each group's first row across partials",
   auto const aggregates = with_request
                             ? std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::SUM}
                             : std::vector<cudf::aggregation::Kind>{};
-  auto output           = gpu_merge_impl::merge_grouped_aggregate(
-    ro_batches, 1, aggregates, /*num_carried=*/2, order, cudf::get_default_stream(), *mem_space);
+  auto output           = gpu_merge_impl::merge_grouped_aggregate(ro_batches,
+                                                        1,
+                                                        aggregates,
+                                                        /*num_carried=*/2,
+                                                        one_selector(2, order),
+                                                        cudf::get_default_stream(),
+                                                        *mem_space);
   ro_batches.clear();
 
   auto const view = sirius::get_cudf_table_view(*output);
@@ -1439,12 +1480,12 @@ TEST_CASE("Ordered grouped aggregate honors NULL placement, direction and every 
       to_cudf_sort_order({sort_direction::descending, null_placement::first});
     auto const [t2_order, t2_nulls] =
       to_cudf_sort_order({sort_direction::ascending, null_placement::last});
-    carried_row_order const order{.positions       = {1, 2},
+    carried_row_order const order{.key_positions   = {1, 2},
                                   .column_order    = {t1_order, t2_order},
                                   .null_precedence = {t1_nulls, t2_nulls}};
     auto ro_batch = input->to_read_only();
     auto output   = gpu_aggregate_impl::local_grouped_aggregate(
-      ro_batch, {0}, {}, {}, {}, {1, 2, 3}, order, stream, *mem_space);
+      ro_batch, {0}, {}, {}, {}, {1, 2, 3}, one_selector(3, order), stream, *mem_space);
     CHECK(carried_value_by_key(*output) == std::map<int64_t, int64_t>{{0, 2}, {1, 5}});
   }
 
@@ -1473,10 +1514,10 @@ TEST_CASE("Ordered grouped aggregate honors NULL placement, direction and every 
     auto const [d_order, d_nulls] = to_cudf_sort_order(
       {desc ? sort_direction::descending : sort_direction::ascending, null_placement::last});
     carried_row_order const order{
-      .positions = {1}, .column_order = {d_order}, .null_precedence = {d_nulls}};
+      .key_positions = {1}, .column_order = {d_order}, .null_precedence = {d_nulls}};
     auto ro_batch = input->to_read_only();
     auto output   = gpu_aggregate_impl::local_grouped_aggregate(
-      ro_batch, {0}, {}, {}, {}, {1, 2}, order, stream, *mem_space);
+      ro_batch, {0}, {}, {}, {}, {1, 2}, one_selector(2, order), stream, *mem_space);
     auto const expected = desc ? std::map<int64_t, int64_t>{{0, 1}, {1, 6}}
                                : std::map<int64_t, int64_t>{{0, 2}, {1, 5}};
     CHECK(carried_value_by_key(*output) == expected);
@@ -1495,7 +1536,7 @@ TEST_CASE("Ordered grouped aggregate refuses an order position outside the carri
                                                                 {},
                                                                 {},
                                                                 {2, 3},
-                                                                ascending_order(2),
+                                                                one_selector(2, ascending_order(2)),
                                                                 cudf::get_default_stream(),
                                                                 *mem_space),
                     std::runtime_error);
@@ -1519,10 +1560,293 @@ TEST_CASE("Ordered grouped merge refuses an order position outside the carried c
                                                             1,
                                                             {},
                                                             /*num_carried=*/2,
-                                                            ascending_order(2),
+                                                            one_selector(2, ascending_order(2)),
                                                             cudf::get_default_stream(),
                                                             *mem_space),
                     std::runtime_error);
+}
+
+namespace {
+
+/// A nullable column for a row-selector batch: INT64, DOUBLE or BOOL8 values, NULL where unset.
+struct selector_column {
+  std::variant<std::vector<int64_t>, std::vector<double>, std::vector<bool>> values;
+  std::vector<bool> valid;  ///< Empty: every row valid
+};
+
+std::shared_ptr<data_batch> make_selector_batch(std::vector<selector_column> const& columns,
+                                                memory_space& mem_space)
+{
+  using sirius::test::vector_to_cudf_column;
+  using sirius::test::operator_utils::gpu_type_traits;
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = mem_space.get_default_allocator();
+  std::vector<std::unique_ptr<cudf::column>> device_columns;
+  for (auto const& column : columns) {
+    auto device = std::visit(
+      [&](auto const& values) {
+        using value_type = typename std::decay_t<decltype(values)>::value_type;
+        return vector_to_cudf_column<gpu_type_traits<value_type>>(values, stream, mr);
+      },
+      column.values);
+    if (!column.valid.empty()) {
+      device =
+        sirius::test::operator_utils::with_nulls(std::move(device), column.valid, stream, mr);
+    }
+    device_columns.push_back(std::move(device));
+  }
+  return sirius::make_data_batch(std::make_unique<cudf::table>(std::move(device_columns)),
+                                 mem_space,
+                                 stream,
+                                 sirius::telemetry::batch_telemetry_info{});
+}
+
+/// Reads INT64 key column 0 and INT64 column @p value_column: each key's value, nullopt for NULL.
+std::map<int64_t, std::optional<int64_t>> nullable_value_by_key(data_batch& output,
+                                                                cudf::size_type value_column)
+{
+  auto const view = sirius::get_cudf_table_view(output);
+  std::vector<std::vector<int64_t>> actual(2);
+  copy_data_to_host(view.select({0, value_column}), actual);
+  auto const valid = sirius::test::operator_utils::copy_validity_to_host(view.column(value_column));
+  std::map<int64_t, std::optional<int64_t>> by_key;
+  for (std::size_t r = 0; r < valid.size(); ++r) {
+    CHECK(
+      by_key.emplace(actual[0][r], valid[r] ? std::optional{actual[1][r]} : std::nullopt).second);
+  }
+  return by_key;
+}
+
+}  // namespace
+
+TEST_CASE("Eligible selector skips ineligible rows and nulls a group with none",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // Key 0's first row under t (t = 1) is ineligible, so it keeps v = 10 (t = 2). Key 1 holds one
+  // FALSE and one NULL eligibility, so its carried columns are NULL. The keys are out of order, so
+  // the batch takes the hash path, with or without an M2 request beside the selector.
+  auto* mem_space    = get_shared_mem_space();
+  bool const with_m2 = GENERATE(false, true);
+  CAPTURE(with_m2);
+  std::vector<selector_column> columns{
+    {std::vector<int64_t>{1, 0, 1, 0}},
+    {std::vector<int64_t>{12, 10, 13, 11}},
+    {std::vector<int64_t>{4, 2, 3, 1}},
+    {std::vector<bool>{false, true, false, false}, {true, true, false, true}}};
+  if (with_m2) { columns.push_back({std::vector<double>{1.0, 2.0, 3.0, 4.0}}); }
+  auto input        = make_selector_batch(columns, *mem_space);
+  auto ro_batch     = input->to_read_only();
+  auto const kinds  = with_m2 ? std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::M2}
+                              : std::vector<cudf::aggregation::Kind>{};
+  auto const inputs = with_m2 ? std::vector<int>{4} : std::vector<int>{};
+  auto output       = gpu_aggregate_impl::local_grouped_aggregate(ro_batch,
+                                                                  {0},
+                                                            kinds,
+                                                            inputs,
+                                                                  {},
+                                                                  {1, 2, 3},
+                                                            one_selector(3, ascending_order(1), 2),
+                                                            cudf::get_default_stream(),
+                                                            *mem_space);
+  auto const value  = static_cast<cudf::size_type>(with_m2 ? 2 : 1);
+  CHECK(nullable_value_by_key(*output, value) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, 10}, {1, std::nullopt}});
+  // The eligibility column comes back TRUE for a winner and NULL for a group without one.
+  auto const eligibility = sirius::get_cudf_table_view(*output).column(value + 2);
+  CHECK(eligibility.type().id() == cudf::type_id::BOOL8);
+  CHECK(eligibility.null_count() == 1);
+}
+
+TEST_CASE("Eligible selector tells FALSE and NULL eligibility apart from NULL and NaN keys",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // One group: NaN (eligible), 1.0 (NULL eligibility), NULL (eligible), 5.0 (FALSE), 7.0
+  // (eligible). NaN sorts after every number, so NULLS LAST keeps v = 5 and NULLS FIRST keeps v
+  // = 3. Under NULLS LAST, NaN placed first would keep v = 1, a NULL eligibility taken as true v =
+  // 2, and a FALSE one v = 4.
+  auto* mem_space        = get_shared_mem_space();
+  bool const nulls_first = GENERATE(false, true);
+  CAPTURE(nulls_first);
+  auto const nan = std::numeric_limits<double>::quiet_NaN();
+  auto input     = make_selector_batch(
+    {{std::vector<int64_t>{0, 0, 0, 0, 0}},
+         {std::vector<int64_t>{1, 2, 3, 4, 5}},
+         {std::vector<double>{nan, 1.0, 0.0, 5.0, 7.0}, {true, true, false, true, true}},
+         {std::vector<bool>{true, true, true, false, true}, {true, false, true, true, true}}},
+    *mem_space);
+  auto const [order, nulls] = to_cudf_sort_order(
+    {sirius::ast::sort_direction::ascending,
+     nulls_first ? sirius::ast::null_placement::first : sirius::ast::null_placement::last});
+  carried_row_order const key{
+    .key_positions = {1}, .column_order = {order}, .null_precedence = {nulls}};
+  auto ro_batch = input->to_read_only();
+  auto output   = gpu_aggregate_impl::local_grouped_aggregate(ro_batch,
+                                                              {0},
+                                                              {},
+                                                              {},
+                                                              {},
+                                                              {1, 2, 3},
+                                                            one_selector(3, key, 2),
+                                                            cudf::get_default_stream(),
+                                                            *mem_space);
+  CHECK(nullable_value_by_key(*output, 1) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, nulls_first ? 3 : 5}});
+}
+
+TEST_CASE("Eligible selector with no request does not take the any-row shortcut",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // cudf::distinct would keep an arbitrary row of key 0 and a row of key 1, which has none
+  // eligible.
+  auto* mem_space = get_shared_mem_space();
+  auto input      = make_selector_batch({{std::vector<int64_t>{0, 0, 1}},
+                                         {std::vector<int64_t>{1, 2, 3}},
+                                         {std::vector<bool>{false, true, false}}},
+                                   *mem_space);
+  auto ro_batch   = input->to_read_only();
+  auto output     = gpu_aggregate_impl::local_grouped_aggregate(ro_batch,
+                                                                {0},
+                                                                {},
+                                                                {},
+                                                                {},
+                                                                {1, 2},
+                                                            one_selector(2, {}, 1),
+                                                            cudf::get_default_stream(),
+                                                            *mem_space);
+  CHECK(nullable_value_by_key(*output, 1) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, 2}, {1, std::nullopt}});
+}
+
+TEST_CASE("Eligible merge ranks only partial rows whose eligibility is TRUE",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // Partials `[k, v, t, e]`. Key 0 has an eligible winner in both, and the second ranks first. Key
+  // 1's only eligible row is in the second partial; the first partial's row is a NULL-gathered
+  // local group whose NULL key would rank first under NULLS FIRST. Key 2 has no eligible row.
+  auto* mem_space = get_shared_mem_space();
+  auto first      = make_selector_batch({{std::vector<int64_t>{0, 1, 2}},
+                                         {std::vector<int64_t>{10, 0, 0}, {true, false, false}},
+                                         {std::vector<int64_t>{5, 0, 0}, {true, false, false}},
+                                         {std::vector<bool>{true, true, true}, {true, false, false}}},
+                                   *mem_space);
+  auto second     = make_selector_batch({{std::vector<int64_t>{0, 1, 2}},
+                                         {std::vector<int64_t>{20, 30, 0}, {true, true, false}},
+                                         {std::vector<int64_t>{3, 9, 0}, {true, true, false}},
+                                         {std::vector<bool>{true, true, true}, {true, true, false}}},
+                                    *mem_space);
+  std::vector<read_only_data_batch> ro_batches;
+  ro_batches.push_back(first->to_read_only());
+  ro_batches.push_back(second->to_read_only());
+  auto const [order, nulls] = to_cudf_sort_order(
+    {sirius::ast::sort_direction::ascending, sirius::ast::null_placement::first});
+  carried_row_order const key{
+    .key_positions = {1}, .column_order = {order}, .null_precedence = {nulls}};
+  auto output = gpu_merge_impl::merge_grouped_aggregate(ro_batches,
+                                                        1,
+                                                        {},
+                                                        /*num_carried=*/3,
+                                                        one_selector(3, key, 2),
+                                                        cudf::get_default_stream(),
+                                                        *mem_space);
+  ro_batches.clear();
+  CHECK(nullable_value_by_key(*output, 1) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, 20}, {1, 30}, {2, std::nullopt}});
+}
+
+TEST_CASE("Two selectors pick their own rows through the merge",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // Partials `[k, a, b, t, u]`: selector 0 fills a and t and takes the smallest t, selector 1 fills
+  // b and u and takes the largest u. The rows that win differ, so one shared selector returns a
+  // and b from one partial. Positions interleave, so each gather must land at its own positions.
+  auto* mem_space = get_shared_mem_space();
+  std::vector<std::shared_ptr<data_batch>> partials;
+  for (auto const& [a, t, b, u] : std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>>{
+         {1, 5, 10, 1}, {2, 3, 20, 2}, {3, 4, 30, 9}}) {
+    partials.push_back(make_int64_batch({{0}, {a}, {b}, {t}, {u}}, *mem_space));
+  }
+  std::vector<read_only_data_batch> ro_batches;
+  for (auto& batch : partials) {
+    ro_batches.push_back(batch->to_read_only());
+  }
+  auto const [descending, descending_nulls] = to_cudf_sort_order(
+    {sirius::ast::sort_direction::descending, sirius::ast::null_placement::last});
+  std::vector<carried_selector> const selectors{
+    {.positions = {0, 2}, .order = ascending_order(2)},
+    {.positions = {1, 3},
+     .order     = {
+           .key_positions = {3}, .column_order = {descending}, .null_precedence = {descending_nulls}}}};
+  auto output = gpu_merge_impl::merge_grouped_aggregate(ro_batches,
+                                                        1,
+                                                        {},
+                                                        /*num_carried=*/4,
+                                                        selectors,
+                                                        cudf::get_default_stream(),
+                                                        *mem_space);
+  ro_batches.clear();
+  auto const view = sirius::get_cudf_table_view(*output);
+  REQUIRE(view.num_columns() == 5);
+  std::vector<std::vector<int64_t>> actual(5);
+  copy_data_to_host(view, actual);
+  REQUIRE(view.num_rows() == 1);
+  CHECK(std::vector<int64_t>{actual[1][0], actual[2][0], actual[3][0], actual[4][0]} ==
+        std::vector<int64_t>{2, 30, 3, 9});
+}
+
+TEST_CASE("Grouped aggregate refuses selectors that do not partition the carried columns",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  using sirius::op::detail::require_valid_selectors;
+  auto const check = [](std::vector<carried_selector> const& selectors, std::size_t num_carried) {
+    REQUIRE_THROWS_AS(require_valid_selectors(selectors, num_carried, "test"), std::runtime_error);
+  };
+  SECTION("overlap") { check({{.positions = {0, 1}}, {.positions = {1}}}, 2); }
+  SECTION("gap") { check({{.positions = {0}}}, 2); }
+  SECTION("no selector for carried columns") { check({}, 1); }
+  SECTION("a selector with no position") { check({{.positions = {0}}, {}}, 1); }
+  SECTION("a key another selector fills")
+  {
+    check({{.positions = {0}, .order = ascending_order(1)}, {.positions = {1}}}, 2);
+  }
+  SECTION("an eligibility position another selector fills")
+  {
+    check({{.positions = {0}, .eligibility_position = 1}, {.positions = {1}}}, 2);
+  }
+  SECTION("a valid partition passes")
+  {
+    REQUIRE_NOTHROW(require_valid_selectors(
+      std::vector<carried_selector>{{.positions = {1}},
+                                    {.positions = {0, 2}, .eligibility_position = 2}},
+      3,
+      "test"));
+  }
+  SECTION("a non-BOOL8 eligibility column")
+  {
+    auto* mem_space = get_shared_mem_space();
+    auto input      = make_int64_batch({{0, 1}, {1, 2}, {1, 0}}, *mem_space);
+    auto ro_batch   = input->to_read_only();
+    REQUIRE_THROWS_AS(gpu_aggregate_impl::local_grouped_aggregate(ro_batch,
+                                                                  {0},
+                                                                  {},
+                                                                  {},
+                                                                  {},
+                                                                  {1, 2},
+                                                                  one_selector(2, {}, 1),
+                                                                  cudf::get_default_stream(),
+                                                                  *mem_space),
+                      std::runtime_error);
+  }
+}
+
+TEST_CASE("Only a lone any-row selector lets a kernel keep an arbitrary row",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  using sirius::op::detail::keeps_any_row;
+  CHECK(keeps_any_row(any_row(2)));
+  CHECK_FALSE(keeps_any_row({}));
+  CHECK_FALSE(keeps_any_row(one_selector(2, ascending_order(1))));
+  CHECK_FALSE(keeps_any_row(one_selector(2, {}, 1)));
+  CHECK_FALSE(keeps_any_row(std::vector<carried_selector>{{.positions = {0}}, {.positions = {1}}}));
 }
 
 namespace {
