@@ -311,7 +311,8 @@ jobs:
             exit "$status"
           }
           python3 scripts/run_unit_tests.py --require-gpus 2 \
-            --failure-summary "$GITHUB_STEP_SUMMARY" -- --abort --reporter console
+            --failure-summary "$GITHUB_STEP_SUMMARY" --slowest-cases "$GITHUB_STEP_SUMMARY" \
+            -- --abort --reporter console
 
       - name: Run Rust bindings tests
         run: |
