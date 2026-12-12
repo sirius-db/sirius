@@ -45,7 +45,7 @@ TEST_CASE("spill io stats count stores by target tier in stored bytes", "[spill_
   CHECK(after.compressed_output_bytes - before.compressed_output_bytes == 250);
 }
 
-TEST_CASE("spill io stats count encodes, fallbacks, reloads and payload copies", "[spill_io_stats]")
+TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stats]")
 {
   auto& stats       = io_stats::get();
   auto const before = stats.snapshot();
@@ -59,8 +59,6 @@ TEST_CASE("spill io stats count encodes, fallbacks, reloads and payload copies",
   stats.record_reload(Tier::DISK, 7, 70);
   stats.record_reload(Tier::DISK, 9, 90, 300, true);
   stats.record_reload(Tier::GPU, 1, 1);  // a move between GPUs reads nothing back
-  stats.record_payload_load(Tier::HOST, 11);
-  stats.record_payload_load(Tier::DISK, 13);
   auto const after = stats.snapshot();
 
   CHECK(after.declined_no_headroom - before.declined_no_headroom == 2);
@@ -82,21 +80,17 @@ TEST_CASE("spill io stats count encodes, fallbacks, reloads and payload copies",
   CHECK(after.from_disk_compressed_stored_bytes - before.from_disk_compressed_stored_bytes == 9);
   CHECK(after.from_disk_compressed_micros - before.from_disk_compressed_micros == 300);
   CHECK(after.from_host_compressed_batches == before.from_host_compressed_batches);
-  CHECK(after.payload_host_loads - before.payload_host_loads == 1);
-  CHECK(after.payload_host_bytes - before.payload_host_bytes == 11);
-  CHECK(after.payload_disk_loads - before.payload_disk_loads == 1);
-  CHECK(after.payload_disk_bytes - before.payload_disk_bytes == 13);
 }
 
 TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]")
 {
   sirius::spill::io_totals totals;
-  totals.to_disk_stored_bytes = 123456;
-  totals.from_disk_batches    = 7;
-  totals.payload_disk_bytes   = 99;
-  auto const line             = sirius::spill::format_io_totals(totals);
+  totals.to_disk_stored_bytes        = 123456;
+  totals.from_disk_batches           = 7;
+  totals.from_disk_compressed_micros = 99;
+  auto const line                    = sirius::spill::format_io_totals(totals);
   CHECK(line.find("to_disk_stored_bytes=123456 ") != std::string::npos);
   CHECK(line.find("from_disk_batches=7 ") != std::string::npos);
   CHECK(line.find("to_host_batches=0 ") == 0);
-  CHECK(line.ends_with("payload_disk_bytes=99"));
+  CHECK(line.ends_with("from_disk_compressed_micros=99"));
 }

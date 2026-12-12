@@ -60,11 +60,6 @@ struct io_totals {
   std::uint64_t encode_reserved_bytes{0};
   std::uint64_t encode_peak_bytes{0};
   std::uint64_t encodes_over_reservation{0};
-  // Encodes that waited for another encode to give headroom back: how many, how many of them
-  // got their reservation, and how long they waited.
-  std::uint64_t encode_waits{0};
-  std::uint64_t encode_waits_granted{0};
-  std::uint64_t encode_wait_micros{0};
   // Whole batches converted back to the GPU tier: the bytes read from the tier they were in
   // and the device bytes they decoded to.
   std::uint64_t from_host_batches{0};
@@ -82,11 +77,6 @@ struct io_totals {
   std::uint64_t from_disk_compressed_batches{0};
   std::uint64_t from_disk_compressed_stored_bytes{0};
   std::uint64_t from_disk_compressed_micros{0};
-  // Compressed payloads a row-range reader copied whole to the device.
-  std::uint64_t payload_host_loads{0};
-  std::uint64_t payload_host_bytes{0};
-  std::uint64_t payload_disk_loads{0};
-  std::uint64_t payload_disk_bytes{0};
 };
 
 /**
@@ -95,11 +85,15 @@ struct io_totals {
  * The downgrade executor's request lines count the bytes a downgrade frees in the tier it
  * relieves, which for a compressed batch is not what reaches the host pool or the disk, and
  * nothing else counts a batch that is converted back to the GPU. These counters record both
- * sides in stored bytes, so the traffic of a query can be read from one log line
- * (SiriusContext logs and resets them at the end of every query).
+ * sides in stored bytes. SiriusContext logs them as one line at the end of every query and
+ * resets them.
  *
- * Row ranges the windowed merge reads in place are not counted here: the merge reports them
- * in its own statistics (refill_bytes_*).
+ * The counters belong to the process, not to a query: a line holds what moved since the line
+ * before it. With one query at a time that is the query's own traffic; with queries running at
+ * the same time it is whatever any of them moved.
+ *
+ * Counted are the conversions of convertible_data_batch::convert, which the downgrade
+ * executor runs, and the conversion to the GPU in lock_and_prepare_batch.
  *
  * Thread-safe; every counter is a relaxed atomic, so a snapshot taken while batches move is
  * not a consistent cut.
@@ -126,9 +120,6 @@ class io_stats {
   /// An encode that reserved @p reserved_bytes of GPU memory allocated @p peak_bytes at most.
   void record_encode(std::size_t reserved_bytes, std::size_t peak_bytes) noexcept;
 
-  /// An encode waited @p micros for headroom and got it, or not.
-  void record_encode_wait(std::uint64_t micros, bool granted) noexcept;
-
   /// A whole batch held in @p source (HOST or DISK) as @p stored_bytes was converted to a GPU
   /// table of @p device_bytes, in @p micros. @p compressed marks a batch that was decoded.
   void record_reload(cucascade::memory::Tier source,
@@ -136,9 +127,6 @@ class io_stats {
                      std::size_t device_bytes,
                      std::uint64_t micros = 0,
                      bool compressed      = false) noexcept;
-
-  /// A row-range reader copied a compressed payload of @p bytes from @p source to the device.
-  void record_payload_load(cucascade::memory::Tier source, std::size_t bytes) noexcept;
 
   [[nodiscard]] io_totals snapshot() const noexcept;
 
@@ -168,9 +156,6 @@ class io_stats {
     std::atomic<std::uint64_t> encode_reserved_bytes{0};
     std::atomic<std::uint64_t> encode_peak_bytes{0};
     std::atomic<std::uint64_t> encodes_over_reservation{0};
-    std::atomic<std::uint64_t> encode_waits{0};
-    std::atomic<std::uint64_t> encode_waits_granted{0};
-    std::atomic<std::uint64_t> encode_wait_micros{0};
     std::atomic<std::uint64_t> from_host_batches{0};
     std::atomic<std::uint64_t> from_host_stored_bytes{0};
     std::atomic<std::uint64_t> from_host_device_bytes{0};
@@ -185,10 +170,6 @@ class io_stats {
     std::atomic<std::uint64_t> from_disk_compressed_batches{0};
     std::atomic<std::uint64_t> from_disk_compressed_stored_bytes{0};
     std::atomic<std::uint64_t> from_disk_compressed_micros{0};
-    std::atomic<std::uint64_t> payload_host_loads{0};
-    std::atomic<std::uint64_t> payload_host_bytes{0};
-    std::atomic<std::uint64_t> payload_disk_loads{0};
-    std::atomic<std::uint64_t> payload_disk_bytes{0};
   };
 
   template <bool Reset>
