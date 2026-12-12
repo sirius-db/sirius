@@ -76,9 +76,9 @@ publication separates them for LIMIT's one-batch claims.
 | WINDOW, REPLICATE | `NO_ORDER` |
 | HASH_JOIN, NESTED_LOOP_JOIN, DENSE_COUNT_JOIN | `NO_ORDER` |
 | HASH_GROUP_BY, UNGROUPED_AGGREGATE, MERGE_GROUP_BY, MERGE_AGGREGATE | `NO_ORDER` |
-| GPU_SCAN, UNORDERED_STREAMING_LIMIT | `NO_ORDER` |
+| GPU_SCAN, GENERATOR, UNORDERED_STREAMING_LIMIT | `NO_ORDER` |
 | PROJECTION, FILTER, DYNAMIC_FILTER, BUILD_FILTER, STREAMING_LIMIT | `INSERTION_ORDER` |
-| PASSTHROUGH_SINK, CTE, materialized RESULT_COLLECTOR | `INSERTION_ORDER` |
+| PASSTHROUGH_SINK, DISCARD_SINK, CTE, materialized RESULT_COLLECTOR | `INSERTION_ORDER` |
 | TABLE_SCAN, COLUMN_DATA_SCAN (including CTE_SCAN), GPU_VALUES | `INSERTION_ORDER` |
 | DUMMY_SCAN, EMPTY_RESULT | `INSERTION_ORDER` |
 | STREAMING_SOURCE, STREAMING_SINK (all routing modes) | `NO_ORDER` |
@@ -236,6 +236,32 @@ Key design facts:
   bypasses routing entirely. `no_history_peak_memory_estimate()` stays 0 for N = 1. For N > 1 it is 2× the input
   for hash (hash_partition holds a reordered copy + slices) and N× the input for broadcast (the
   original + N−1 clones stay resident until each repository drains).
+
+### `sirius_physical_generator` — `GENERATOR`
+**Files:** `src/op/sirius_physical_generator.hpp`, `src/op/scan/generator/`
+
+The source behind the `sirius_generate` table function: synthetic rows produced on the GPU, for
+benchmarks and tests that need input without a file.
+
+```sql
+SELECT k, s FROM sirius_generate(
+  num_batches := 8, rows_per_batch := 1000000, seed := 42,
+  columns := [{name: 'k', type: 'BIGINT', dist: 'uniform', p1: 0, p2: 1000000, null_fraction: 0.0},
+              {name: 's', type: 'VARCHAR', dist: 'uniform', p1: 3, p2: 9, null_fraction: 0.1}]);
+```
+
+- **Columns.** Types are INTEGER, BIGINT, DOUBLE and VARCHAR; distributions are `uniform`,
+  `normal`, `zipf`, `few_distinct`, `sequential` and `sequential_desc`. What `p1`, `p2`,
+  `cardinality` and `null_fraction` mean for each is in `generator_spec.hpp`. The bind rejects a
+  spec the kernels would not accept.
+- **Deterministic.** Every value is a hash of `(seed, batch, row, column)`, so a batch depends
+  only on the spec and its index: it can be generated in any order, on any GPU, and again after
+  an out-of-memory retry.
+- **One task per batch.** Like GPU_VALUES the operator is an input-free source. Each task input
+  is an `input_free_operator_data` whose sequence number is the batch index.
+- **Only referenced columns are generated.** A column keeps the values it has in the full spec.
+- **No CPU body.** The table function throws when DuckDB executes it, and its scan contract
+  forbids a CPU replay, so a query that reads it runs on the GPU or fails.
 
 ### `sirius_physical_dummy_scan` — `DUMMY_SCAN`
 **File:** `src/op/sirius_physical_dummy_scan.hpp`
@@ -763,6 +789,41 @@ Merges pre-sorted partitions using `gpu_merge_impl::merge_order_by()` (multi-way
 
 The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp` for both a query `ORDER BY` and the input of a framed window (`build_window_sort_exchange` appends `WINDOW_INDEX` above `MERGE_SORT` for full-key framed windows). Its `sort_exchange_options` requires an explicit `split_equal_keys` policy: query `ORDER BY` and full-key framed windows pass `yes`, while partition-prefix cuts pass `no`.
 
+#### Bounded k-way merge kernel
+
+**Files:** `src/op/merge/bounded_kway_merge.hpp`, `src/op/merge/detail/kway_*`
+
+`merge::bounded_kway_merge()` merges up to `kMaxKwayMergeInputs` (4096) sorted *windows*, each a
+row range of one sorted run, and emits only the rows whose place in the output is already final.
+MERGE_SORT does not call it; it merges with `gpu_merge_impl::merge_order_by()`.
+
+1. **Safe bound.** A window is *truncated* when its run has unread rows beyond it. The call emits
+   `target = min(max_rows, r_safe, Σ window rows)` rows, where `r_safe` is the smallest, over the
+   truncated windows, of the rank of the window's last row in the combined order, plus one
+   (`detail::safe_target()`). Every emitted row therefore orders at or before every unread row.
+2. **Co-rank.** `detail::corank_split()` finds, for an output rank `r`, how many rows of each
+   window are among the first `r` rows of the merged order. It is evaluated at every tile boundary
+   (`detail::bounded_merge_tile_rows()`) and at `target`.
+3. **Tile merge.** `detail::tile_merge()` merges each tile independently and writes an
+   `(input, row)` gather map of `target` entries. A tile is split into sub-tiles, one thread
+   each with a tournament tree in shared memory (`detail::tile_merge_launch_shape()`).
+4. **Gather.** `detail::gather_kway()` copies the selected rows of all columns, with null masks
+   and STRING data, into the output table. The null counts, the STRING sizes and the consumed
+   counts come back to the host in one read.
+
+The co-ranks at `target` are the rows consumed from each window, returned beside the output.
+
+The kernel never materializes the `k × n` window rows, and it breaks ties by window index and
+then row, so the result matches a stable merge. Nested key types are not supported. A window's
+`null_count()` may be an upper bound: the kernel reads the masks.
+
+A single fixed-width key column (integers, BOOL8, floating point, timestamps, durations,
+decimals) is compared through `kway_fixed_key_device_view<T>`: one load of the storage type and
+one unsigned compare of the normalised value, with the generic comparator's order, ties included.
+Every other key uses the generic comparator. `detail::kway_tuning` (environment
+`SIRIUS_KWAY_TUNING`) switches the specialised paths off for A/B measurements; no switch changes
+a result.
+
 ### `sirius_physical_window_index` — `WINDOW_INDEX`
 **File:** `src/op/sirius_physical_window_index.hpp`
 
@@ -824,6 +885,35 @@ Final sink that materializes query results into a `ColumnDataCollection`. The GP
 The materialized collector builds local collections in parallel. For positioned input, it combines
 them by ascending position in `get_result()`, independently of task completion order.
 
+### `sirius_physical_discard_sink` — `DISCARD_SINK`
+**Files:** `src/op/sirius_physical_discard_sink.hpp`, `src/op/discard_copy_function.hpp`
+
+Runs a query without returning or keeping its rows. It exists for benchmarks and validation, and
+is reached only through the `sirius_discard` COPY format:
+
+```sql
+COPY (SELECT ... ORDER BY k) TO '/dev/null' (FORMAT sirius_discard);
+COPY (SELECT ... ORDER BY k) TO 'ignored' (FORMAT sirius_discard, check_order true);
+```
+
+The path is never opened. The result is COPY's: one BIGINT row, the row count. With
+`gpu_execution = false` (or after a runtime fallback) DuckDB's copy function for the format
+counts and drops the rows on the CPU.
+
+- **Plan.** `query → DISCARD_SINK → UNGROUPED_AGGREGATE(SUM) → MERGE_AGGREGATE → PROJECTION`. The
+  sink emits one row per task (the task's row count, at the input's position), so its declared
+  output type is one BIGINT, not the schema it drops (`input_types()`).
+- **Streaming input.** `input_barrier_for` returns `PIPELINE` for any producer, so each batch is
+  dropped as it arrives and the query's output never accumulates.
+- **`check_order`** is a validation mode. It is on only when the query's root is an ORDER BY
+  whose keys are all plain output columns; otherwise the planner logs the reason at WARN and
+  leaves it off. Each batch is checked with `cudf::is_sorted`, and the first and last key rows of
+  each task are copied to the host. When the pipeline finishes (`on_finalize_operator` →
+  `finish()`), the tasks are walked in position order and every seam is compared with a host
+  comparator that follows cudf's row order.
+- `finish()` logs `[discard_sink] rows=… bytes=… order_violations=… order_checked=…
+  ranges_checked=…` at INFO, once.
+
 ### `sirius_physical_empty_result` — `EMPTY_RESULT`
 **File:** `src/op/sirius_physical_empty_result.hpp`
 
@@ -837,6 +927,7 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 |----------|----------|-----------|
 | GPU_SCAN | Scan | Unified GPU scan source served by `sirius_scan_manager` via a per-format `gpu_ingestible` |
 | STREAMING_SOURCE | Scan | Exchange-input source; drains an `exec::batch_stream` |
+| GENERATOR | Scan | `sirius_generate`: synthetic batches generated on the GPU, one per task |
 | DUMMY_SCAN | Scan | Generates 1 row |
 | COLUMN_DATA_SCAN | Scan | Constant rows; replaced by GPU_VALUES at plan time |
 | FILTER | Relational | `expression_evaluator::select()` |
@@ -867,3 +958,4 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | RESULT_COLLECTOR | Result | Final result materialization |
 | EMPTY_RESULT | Result | Empty result set |
 | STREAMING_SINK | Result | Terminal operator of a streaming fragment |
+| DISCARD_SINK | Result | Counts and drops each batch (`FORMAT sirius_discard`); optional `cudf::is_sorted` order check |
