@@ -42,6 +42,8 @@ namespace {
 using status_fault = sirius::test::scoped_cuda_status_fault;
 
 std::atomic<cudaError_t> acquisition_status{cudaSuccess};
+// Acquisitions that still succeed before the armed acquisition fault fires
+std::atomic<std::size_t> acquisition_skip{0};
 
 struct submitted_stream {
   cudaStream_t stream = nullptr;
@@ -160,9 +162,11 @@ scoped_cuda_status_fault::scoped_cuda_status_fault(operation op,
     throw std::invalid_argument("CUDA fault must inject an error, delay, or callback");
   }
   if (op == acquire_stream) {
-    if (skip != 0 || matching_stream != nullptr || delay.count() != 0 || on_match) {
-      throw std::invalid_argument("CUDA stream acquisition fault only accepts an error");
+    if (matching_stream != nullptr || delay.count() != 0 || on_match) {
+      throw std::invalid_argument(
+        "CUDA stream acquisition fault only accepts an error and a skip count");
     }
+    acquisition_skip.store(skip);
     auto expected = cudaSuccess;
     if (!acquisition_status.compare_exchange_strong(expected, status)) {
       throw std::logic_error("a CUDA stream acquisition fault is already armed");
@@ -538,7 +542,13 @@ wrap_stream_acquire(stream_pool*, stream_pool::stream_acquire_policy) asm(
 extern "C" cucascade::memory::borrowed_stream wrap_stream_acquire(
   stream_pool* pool, stream_pool::stream_acquire_policy policy)
 {
-  auto status = acquisition_status.exchange(cudaSuccess);
-  RMM_CUDA_TRY(status);
+  if (acquisition_status.load() != cudaSuccess) {
+    auto left = acquisition_skip.load();
+    while (left > 0 && !acquisition_skip.compare_exchange_weak(left, left - 1)) {}
+    if (left == 0) {
+      auto status = acquisition_status.exchange(cudaSuccess);
+      RMM_CUDA_TRY(status);
+    }
+  }
   return real_stream_acquire(pool, policy);
 }
