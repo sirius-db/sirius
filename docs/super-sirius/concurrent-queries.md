@@ -33,9 +33,10 @@ contract. Multiple connections to one DatabaseInstance use the shared runtime de
 
 ## Admission, planning and maintenance
 
-Queries receive scheduling IDs from their arrival tickets. Within each device-preference bucket,
-tasks favor older queries. A ready GPU takes an exact-device task before considering unbound
-tasks. Running kernels are not preempted. Blocking GPU reservation and synchronous downgrade
+Queries receive scheduling IDs from their arrival tickets. A ready GPU takes the task with the
+lowest priority value among its exact-device tasks and the unbound tasks, so tasks favor older
+queries across both device-preference buckets; an exact-device task wins a tie.
+Running kernels are not preempted. Blocking GPU reservation and synchronous downgrade
 waits retain reserved worker capacity in this baseline. The later memory-progress PR (#2001)
 introduces worker release during reservation retries. Equal GPU shares are not promised.
 IDs fail explicitly at the 31-bit scheduling limit rather than wrapping.

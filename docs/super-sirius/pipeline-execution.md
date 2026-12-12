@@ -203,9 +203,10 @@ if (evt->kind == task_request_kind::device_ready) {
 
 `schedule()` pushes directly into the task queue and also publishes `task_available`. The queue push wakes a matcher waiting for work while a device is already ready; the channel event wakes it when it is waiting for a device signal.
 
-**Per-device match.** The scheduler first selects the highest-priority exact-device task and
-considers the unbound bucket only if no exact-device task is available. Priority ordering applies
-within each bucket; the two bucket heads are not compared. Retry backoff sleeps in the worker
+**Per-device match.** The scheduler compares the head of the device's exact-device bucket with the
+head of the unbound bucket and takes the one with the lower priority value; on a tie the
+exact-device task wins. An unbound task therefore never waits behind a stream of lower-ranked
+pinned tasks. Retry backoff sleeps in the worker
 before resubmission, rather than attaching a deadline to a queued task. A device preference remains binding;
 another GPU cannot claim that task. The creator confines tasks to their query's admitted GPU set.
 There is no equal-share or round-robin guarantee.
@@ -277,8 +278,8 @@ while running:
        (schedule_lookahead(first ready device) — speculatively warms up a
        not-yet-activated scan; no-op unless strategy is `lookahead`)
     3. For each ready device, select a compatible queued task:
-       a. pop the highest-priority exact-preference task
-       b. if none exists, pop the highest-priority unbound task
+       pop the lower-valued head of the exact-preference and unbound buckets
+       (exact preference on a tie)
     4. Dispatch; consume readiness only if the executor accepts the task
 ```
 
