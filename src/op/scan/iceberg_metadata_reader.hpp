@@ -163,6 +163,8 @@ inline constexpr int64_t kMaxEqualityDeleteRowsPerStatement  = 64LL * 1024 * 102
 inline constexpr int64_t kMaxEqualityDeleteBytesPerStatement = 1024LL * 1024 * 1024;
 /// Not a memory bound: every batch is probed once per applicable delete group.
 inline constexpr std::size_t kMaxEqualityDeleteFilesPerDataFile = 64;
+/// Position-delete files of one scan that are read and held decoded at the same time.
+inline constexpr std::size_t kPositionDeleteFilesReadAtOnce = 16;
 /// What one plan may spend on key bounds: the `iceberg_equality_key_*` operator parameters.
 struct equality_key_bounds_limits {
   std::size_t max_bytes        = config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES;
@@ -293,6 +295,8 @@ struct IcebergDeleteData {
   /// @ref iceberg_delete_discovery::exact_data_files, for matching the keys above to scanned
   /// files.
   std::unordered_set<std::string> exact_data_files;
+  /// Data files whose positions the load had to sort because they did not already ascend.
+  std::size_t position_sets_sorted = 0;
 
   /// One per GPU the query can be admitted to, none when no group applies to a data file. Each
   /// is released with its device current. Mutable: admission releases the ones it leaves out
@@ -349,6 +353,37 @@ struct equality_build_resources {
   /// entries through it; null stages such a copy on the host, which then needs a space as well.
   cucascade::memory::memory_space const* space = nullptr;
 };
+
+/// The positions one worker read for one data file out of one row group of a position-delete file.
+struct position_delete_run {
+  uint64_t row_group;
+  std::string data_file;
+  std::vector<int64_t> positions;
+};
+
+/// The runs one worker reads: one per data file per row group, also when the rows of a row group
+/// are not grouped by data file.
+class position_delete_run_builder {
+ public:
+  /// The positions of @p data_file in @p row_group. A worker finishes a row group before it
+  /// starts the next.
+  std::vector<int64_t>& positions_of(uint64_t row_group, std::string data_file);
+
+  std::vector<position_delete_run> runs;
+
+ private:
+  /// The runs of the row group being read, by data file.
+  std::unordered_map<std::string, std::size_t> current_;
+};
+
+/// Appends @p runs to @p positions_by_data_file in row-group order, the order the delete file
+/// stores them in. The runs of one row group must already be in the order they were read.
+void append_position_delete_runs(
+  std::vector<position_delete_run> runs,
+  std::unordered_map<std::string, std::vector<int64_t>>& positions_by_data_file);
+
+/// Sorts @p positions unless they already ascend. Returns whether it sorted.
+bool sort_delete_positions_if_unordered(std::vector<int64_t>& positions);
 
 /**
  * @brief Load immutable legacy delete payloads from this scan's supplied discovery.
