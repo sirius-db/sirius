@@ -346,6 +346,11 @@ set(TEST_SOURCES
     test/cpp/operator/test_physical_single_join.cpp
     test/cpp/operator/test_physical_mixed_filter_join.cpp
     test/cpp/operator/test_physical_merge_sort.cpp
+    test/cpp/operator/merge/test_kway_comparator.cpp
+    test/cpp/operator/merge/test_kway_corank.cpp
+    test/cpp/operator/merge/test_kway_tile_merge.cpp
+    test/cpp/operator/merge/test_kway_gather.cpp
+    test/cpp/operator/merge/test_bounded_kway_merge.cpp
     test/cpp/operator/test_physical_order.cpp
     test/cpp/operator/test_physical_partition.cpp
     test/cpp/operator/test_physical_projection.cpp
