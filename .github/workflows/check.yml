@@ -96,6 +96,11 @@ jobs:
           global-environments: |
             pre-commit --with python=3.14
 
+      - name: Test Paimon conformance harness
+        run: |
+          pixi run --locked python3 -m unittest discover \
+            -s test/cpp/integration/data/paimon_conformance -p 'test_*.py' -v
+
       - run: |
           set -o pipefail
           pre-commit run --show-diff-on-failure --all-files 2>&1 | tee /tmp/lint.log
