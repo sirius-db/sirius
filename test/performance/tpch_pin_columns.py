@@ -24,10 +24,9 @@ import sys
 
 # Columns each TPC-H query reads from each table it references.
 # Must be a SUPERSET of every column the planner pulls (filter, join,
-# projection, group-by, aggregation). A missing column makes
-# create_provider_for throw and silently fall back to parquet_split_provider
-# (see sirius_scan_manager.cpp:138-178 — exception is caught and logged
-# as "not all the columns are pinned for this query").
+# projection, group-by, aggregation). A pinned entry missing a requested
+# column is skipped without a log line and the scan reads disk; the scan
+# operator then has no "assigned pinned entry" line in sirius.log.
 QUERY_COLUMNS: dict[int, dict[str, list[str]]] = {
     1: {
         "lineitem": [

@@ -533,7 +533,7 @@ grep -c 'duckdb_native_gpu_ingestible::materialize_table] decoded split' /tmp/na
 grep -c 'duckdb_native_metadata] refused'                       /tmp/native_verify/sirius_*.log   # expect 0
 ```
 
-> **Note:** `--pinning-mode per-query` and `--pinning-mode pinned-hot` are parquet-only — `run_tpch_duckdb.sh` does not accept `--pinning-mode`, so do not combine either with `--data-source duckdb` or `duckdb-native`. This limitation is specific to the **shell runners**. The Python harness `performance_test.py` **does** support the duckdb native scan via its own `--data-source duckdb`, including pinning with `--pin gpu|host` (which emits `CALL pin_table(format='duckdb', name=<table>, cols=[...])`). To confirm a Python-harness duckdb run hit the pinned cache, grep the per-query log `<bench>/sirius/q<N>/sirius.log` for `using cached_split_provider` (cache hit) vs `not all the columns are pinned` (fell through to disk).
+> **Note:** `--pinning-mode per-query` and `--pinning-mode pinned-hot` are parquet-only — `run_tpch_duckdb.sh` does not accept `--pinning-mode`, so do not combine either with `--data-source duckdb` or `duckdb-native`. This limitation is specific to the **shell runners**. The Python harness `performance_test.py` **does** support the duckdb native scan via its own `--data-source duckdb`, including pinning with `--pin gpu|host` (which emits `CALL pin_table(format='duckdb', name=<table>, cols=[...])`). To confirm a Python-harness duckdb run hit the pinned cache, check the per-query log `<bench>/sirius/q<N>/sirius.log` for an `[sirius_scan_manager] assigned pinned entry '<name>' to operator '<id>'` line for each scan operator, matched by operator ID; a scan operator without one read from disk. `pinned entry '...' cannot serve operator` only means the next pinned entry is tried, and an entry missing a requested column is skipped without a log line.
 
 #### `--pinning-mode per-query | pinned-hot` (PR #721 pin_table)
 
@@ -554,7 +554,7 @@ Output layout (under `--output` root, default `test/performance/output/`):
 ./test/performance/benchmark_and_validate.sh --pinning-mode pinned-hot --iterations 5 100
 ```
 
-To verify a query actually hit the cache, grep `runs/.../sirius/q<N>/sirius.log` for `using cached_split_provider`; the matching-fallback log line is `not all the columns are pinned for this query`.
+To verify a query actually hit the cache, check `runs/.../sirius/q<N>/sirius.log` for an `[sirius_scan_manager] assigned pinned entry '<name>' to operator '<id>'` line for each scan operator, matched by operator ID; a scan operator without one read from disk. `pinned entry '...' cannot serve operator` only means the next pinned entry is tried, and an entry missing a requested column is skipped without a log line.
 
 Tier override: the helper defaults to `tier='gpu'`. Both `gpu` and `host` are supported in `src/sirius_extension.cpp`; set `SIRIUS_PIN_TIER=host` to pin into NUMA-local pinned host memory instead. Any other tier throws `NotImplementedException` at bind time (`src/sirius_extension.cpp:811-813`).
 
@@ -874,7 +874,8 @@ tables — debug only), `--pin-layout <json>` (mixed-tier pin entries; see above
 once, then validate against them without the replay; see above), `--staged-refresh/--no-staged-refresh`
 (pre-stage update sets as native tables, untimed; see above — spec-legal per clause 2.5.3.1),
 `--refresh-write-config/--no-refresh-write-config` (write-path settings on the refresh cursors;
-defaults to following `--staged-refresh`), `--baseline-pass/--no-baseline-pass`,
+defaults to following `--staged-refresh`), `--baseline-pass/--no-baseline-pass` (default on: a clean pre-RF1 pass, timed but not in the metric,
+that isolates the delta/mask cost),
 `--warmup-pass/--no-warmup-pass` (burn one discarded pass so JIT/first-touch cost lands nowhere;
 recommended with `ast_jit`), `--duckdb-memory-limit <size>` (default `32GB` for the benchmark
 connection — DuckDB's default is ~80% of system RAM, which the Sirius pools already own; at

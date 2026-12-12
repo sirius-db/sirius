@@ -32,7 +32,7 @@ Same SQL doesn't guarantee same plan. Compare the operator inventory between the
 
 ```bash
 # Quick visual check:
-python3 -c "
+pixi run python -c "
 import json
 a = json.load(open('<good_folder>/pipeline_plan.json'))
 b = json.load(open('<bad_folder>/pipeline_plan.json'))

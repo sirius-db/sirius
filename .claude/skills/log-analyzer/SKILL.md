@@ -30,7 +30,7 @@ If the user is bringing a log file to you, **default to offering to parse it fir
 `tools/log_analyzer/parse_logs.py` is the parser. Run it once per log file.
 
 ```bash
-python3 tools/log_analyzer/parse_logs.py <log_file> [--out <dir>]
+pixi run python tools/log_analyzer/parse_logs.py <log_file> [--out <dir>]
 ```
 
 - Hard precondition: the log must contain `[trace]` and `[debug]` lines (set `SIRIUS_LOG_LEVEL=trace` when running Sirius). The script errors out otherwise.
@@ -133,7 +133,7 @@ If outputs match for every pipeline but the final result still differs, the dive
 
 Produce **both**:
 
-1. **An inline conversational summary** — 4–8 bullets at most, lead with the most actionable finding (e.g. "Pipeline 8 dominates 73% of execution time; HASH_JOIN id=13 builds 1.2GB hash table — likely the bottleneck"). Cite specific pipeline IDs and operator IDs so the user can navigate the artifacts.
+1. **An inline conversational summary** — lead with the most actionable finding (e.g. "Pipeline 8 dominates 73% of execution time; HASH_JOIN id=13 builds 1.2GB hash table — likely the bottleneck"). Cite specific pipeline IDs and operator IDs so the user can navigate the artifacts.
 2. **A saved markdown report** at `<parser_output>/REPORT.md` (or `<parser_output>/REPORT_<query_ts>.md` for a single-query report; `<parser_output>/COMPARE_<good_ts>_vs_<bad_ts>.md` for a comparison). This is what race-check / validate / runtime-errors will pick up when handing off. Use this template:
 
    ```markdown
