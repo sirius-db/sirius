@@ -286,6 +286,37 @@ inline uint64_t accumulate_scan_bytes(uint64_t running, uint64_t rows, uint64_t 
   return running + scan_bytes;
 }
 
+/**
+ * @brief Whether this process's GPUs can keep its part of a RIGHT_SEMI / RIGHT_ANTI kept side.
+ *
+ * @p kept_bytes estimates the whole kept side. A distributed plan hash-exchanges that side, so
+ * each of the @p workers keeps one share of it; one process alone keeps all of it.
+ * @p budget_bytes is the residency budget of this process's GPUs.
+ */
+inline bool kept_side_fits(uint64_t kept_bytes, std::size_t workers, uint64_t budget_bytes)
+{
+  return kept_bytes / std::max<std::size_t>(1, workers) < budget_bytes;
+}
+
+/**
+ * @brief Rows of a scan that a filter keeps which holds one column from @p low to @p high, both
+ * included, where the column's values run from @p min to @p max and are spread evenly.
+ */
+inline uint64_t rows_in_value_range(
+  uint64_t scan_rows, __int128 min, __int128 max, __int128 low, __int128 high)
+{
+  low  = std::max(low, min);
+  high = std::min(high, max);
+  if (high < low) { return 0; }
+  // Exact ceiling division. The bounds come from columns of at most 64 bits, so each width is at
+  // most 2^64 and the product fits in 128 bits; the kept width is at most the whole, so the result
+  // is at most scan_rows. A double would round a count near 2^64 up to a value no uint64_t holds.
+  auto const kept  = static_cast<unsigned __int128>(high - low + 1);
+  auto const whole = static_cast<unsigned __int128>(max - min + 1);
+  return static_cast<uint64_t>((static_cast<unsigned __int128>(scan_rows) * kept + whole - 1) /
+                               whole);
+}
+
 /// Size of one input of the plan, a GPU scan or a streaming source: a row count and per-row
 /// width to estimate it from, or the bytes that were counted.
 struct scan_estimate {

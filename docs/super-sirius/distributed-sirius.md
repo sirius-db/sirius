@@ -409,6 +409,17 @@ NULL build key makes an unmatched probe row's mark NULL rather than false, on wh
 row is. Each worker also sends one row of its build input to every worker, so a worker's share is empty
 only when the whole build is: a NULL probe key's mark is NULL against any non-empty build. That
 row matches nothing off its home worker, since every probe row with its key hashes there.
+A `RIGHT_SEMI` or `RIGHT_ANTI` join builds on its kept side, and streams its probe side instead of
+collecting it, when one worker's share of the kept side fits that worker's
+`max_build_probe_resident_bytes` budget: the estimate of the whole kept side divided by the workers.
+Where the kept side is one Parquet scan under a constant range on an integer or `DATE` column, its
+rows are the footers' row count times the range's share of the column's min to max, when that is
+below DuckDB's estimate (a fifth of the scan for any range). A scan with supplied
+`column_statistics` has its footers left unread, so there the row count is DuckDB's estimate of the
+unfiltered scan and the min and max are the supplied ones.
+The share takes the column's values as spread evenly from min to max, so one value far from the
+rest widens that span and makes the estimate too low. An integer column wider than 64 bits and a
+`DATE` column whose min or max is `infinity` keep DuckDB's estimate.
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
 

@@ -31,6 +31,7 @@
 
 namespace duckdb {
 class LogicalGet;
+class Value;
 }  // namespace duckdb
 
 namespace duckdb_parquet {
@@ -79,6 +80,11 @@ struct footer_read_limits {
 /// \brief The limits in force for a planning on \p context: the connection's settings, and the
 /// engine configuration where the connection has set none.
 [[nodiscard]] footer_read_limits footer_read_limits_of(duckdb::ClientContext& context);
+
+/// \brief The integer a statistics bound or a constant holds, or nullopt for a type that is not
+/// stored as an integer of up to 64 bits. A DECIMAL gives its unscaled value and a DATE its day
+/// number, which count values as well as the values themselves do.
+[[nodiscard]] std::optional<__int128> integer_of(duckdb::Value const& value);
 
 /// \brief The number of rows in all files of \p get, a Parquet scan add_parquet_footer_statistics
 /// covered (a one-file scan too), or nullopt. Exact and unfiltered: the sum of the footers' row
