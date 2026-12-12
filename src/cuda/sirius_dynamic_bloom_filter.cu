@@ -15,6 +15,7 @@
  */
 
 #include "cuda/device_copy_batch.hpp"
+#include "memory/held_gpu_memory.hpp"
 #include "memory/pool_peer_access.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
@@ -548,13 +549,15 @@ void sirius_dynamic_bloom_filter::replicate_to_devices(
 
           bytes = source_bloom->block_extent() * filter_type::words_per_block *
                   sizeof(typename filter_type::word_type);
-          auto reservation = detail::scoped_replica_reservation::try_acquire(
-            target, detail::tracked_replica_allocation_bytes(bytes), stream);
-          if (!reservation) { return std::unique_ptr<bloom_replica>{}; }
+          auto& destination_space = target.get_gpu_space();
+          auto const lease        = sirius::memory::held_gpu_memory::try_charge_exact(
+            destination_space, detail::tracked_replica_allocation_bytes(bytes), stream);
+          if (!lease) { return std::unique_ptr<bloom_replica>{}; }
 
-          auto destination_bloom = make_bloom<filter_type>(source_bloom->block_extent(),
-                                                           reservation->allocator(),
-                                                           ::cuda::stream_ref{stream.get()});
+          auto destination_bloom =
+            make_bloom<filter_type>(source_bloom->block_extent(),
+                                    destination_space.get_default_allocator(),
+                                    ::cuda::stream_ref{stream.get()});
           auto result = std::make_unique<bloom_replica>(device_id, std::move(destination_bloom));
           auto& destination = *std::get<bloom_owner<filter_type>>(result->bloom);
           copy_filter_storage(*source_bloom,
@@ -1010,13 +1013,14 @@ std::optional<accumulated_bloom_builder> accumulated_bloom_builder::try_create(
     auto owned =
       std::make_unique<impl::partial>(space, target.get_host_staging_space(), state->leak_storage);
     {
-      // Detach the lease before `owned` can be destroyed, so its frees cannot credit that tracker.
-      auto lease = scoped_replica_reservation::try_acquire(space, lease_bytes, owned->stream_ref());
+      // End the lease before `owned` can be destroyed, so its frees cannot be credited to it.
+      auto const lease =
+        sirius::memory::held_gpu_memory::try_charge_exact(space, lease_bytes, owned->stream_ref());
       if (!lease) { return std::nullopt; }
       owned->arrays.reserve(state->keys.size());
       for (std::size_t index = 0; index < state->keys.size(); ++index) {
         owned->arrays.push_back(std::make_unique<rmm::device_buffer>(
-          geometry.raw_bytes, owned->stream_ref(), lease->allocator()));
+          geometry.raw_bytes, owned->stream_ref(), space.get_default_allocator()));
         check_cuda(cudaMemsetAsync(
                      owned->arrays.back()->data(), 0, geometry.raw_bytes, owned->stream->value()),
                    "cudaMemsetAsync(accumulated Bloom)");
