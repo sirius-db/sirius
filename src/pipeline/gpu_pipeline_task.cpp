@@ -31,6 +31,8 @@
 #include "telemetry/nvtx.hpp"
 #include "telemetry/telemetry_context.hpp"
 
+#include <cudf/utilities/error.hpp>
+
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
@@ -318,6 +320,22 @@ std::unique_ptr<op::operator_data> run_one_operator(
                     op.get_name(),
                     op.get_operator_id(),
                     ex.what());
+    // libcudf 26.12 hands CUB its temporary memory resource through the env API, and CUB's
+    // temporary-storage allocation catches every exception from that resource and returns
+    // cudaErrorMemoryAllocation. cuDF rethrows that as a plain cudf::cuda_error, so an allocation
+    // refused by the task adaptor no longer arrives as rmm::out_of_memory and skips the OOM
+    // reschedule below. Translate it back. The refused size and error kind are lost with the
+    // original exception, so the retry runs without a requested-bytes hint.
+    if (auto const* cuda_err = dynamic_cast<cudf::cuda_error const*>(&ex);
+        cuda_err != nullptr && cuda_err->error_code() == cudaErrorMemoryAllocation) {
+      SIRIUS_LOG_WARN(
+        "Pipeline {}: {} (id={}) failed a libcudf temporary allocation as a cuda_error; "
+        "retrying it as an out-of-memory",
+        pipeline->get_pipeline_id(),
+        op.get_name(),
+        op.get_operator_id());
+      throw rmm::out_of_memory(ex.what());
+    }
     throw;
   } catch (...) {
     synchronize_after_exception(stream, pipeline);
