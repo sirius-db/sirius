@@ -423,22 +423,29 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   // The encoder allocates from the same GPU pool the batch is being evicted from, so
   // it runs only under a reservation of its headroom, which keeps it from taking
   // memory that other tasks are about to reserve.
-  bool reserved = false;
+  bool reserved              = false;
+  std::size_t reserved_bytes = 0;
   if (settings.encode_reserve_fraction > 0.0) {
     auto const bytes = static_cast<std::size_t>(settings.encode_reserve_fraction *
                                                 static_cast<double>(out.uncompressed_bytes));
     auto reservation = space.make_reservation_or_null(bytes);
     if (!reservation) {
-      throw spill_compression_declined("no GPU headroom for a " + std::to_string(bytes) +
-                                       " byte encode");
+      throw spill_compression_declined(
+        "no GPU headroom for a " + std::to_string(bytes) + " byte encode",
+        spill::encode_outcome::no_headroom);
     }
     if (!gpu_mr->attach_reservation_to_tracker(stream, std::move(reservation))) {
-      throw spill_compression_declined("the allocation tracker already holds a reservation");
+      throw spill_compression_declined("the allocation tracker already holds a reservation",
+                                       spill::encode_outcome::no_headroom);
     }
-    reserved = true;
+    reserved       = true;
+    reserved_bytes = bytes;
   }
   absl::Cleanup detach = [&] {
-    if (reserved) { gpu_mr->reset_stream_reservation(stream); }
+    if (!reserved) { return; }
+    // What the encode allocated at most under its reservation, also when it failed.
+    spill::io_stats::get().record_encode(reserved_bytes, gpu_mr->get_peak_allocated_bytes(stream));
+    gpu_mr->reset_stream_reservation(stream);
   };
 
   std::string plan;
