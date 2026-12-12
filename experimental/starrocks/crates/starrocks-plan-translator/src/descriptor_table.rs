@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use starrocks_thrift::descriptors::TDescriptorTable;
+use starrocks_thrift::types::TTypeDesc;
 use substrait::proto::r#type;
 use substrait::proto::{NamedStruct, Type};
 
@@ -9,21 +10,21 @@ use crate::type_mapper;
 
 /// Normalized StarRocks slot metadata used while translating row references.
 #[derive(Clone, Debug)]
-pub struct SlotInfo {
+pub struct SlotInfo<T = Type> {
     /// StarRocks slot identifier from `TSlotDescriptor.id`.
     pub slot_id: i32,
     /// Stable output name for the slot, falling back to `col_<slot_id>`.
     pub col_name: String,
-    /// Substrait type mapped from the StarRocks slot type and nullability.
+    /// Target type mapped from the StarRocks slot type and nullability.
     ///
     /// This is only populated for materialized slots, because unused
     /// descriptor slots should not make otherwise supported fragments fail.
-    pub substrait_type: Option<Type>,
+    pub slot_type: Option<T>,
     /// Whether StarRocks marks the slot as materialized for this fragment.
     pub is_materialized: bool,
 }
 
-impl SlotInfo {
+impl<T> SlotInfo<T> {
     /// Returns the slot's stable output name.
     pub fn output_name(&self) -> String {
         if self.col_name.is_empty() {
@@ -74,9 +75,9 @@ impl SlotKey {
 
 /// Lookup structure for StarRocks descriptor-table ids.
 #[derive(Clone, Debug)]
-pub struct DescriptorTable {
+pub struct DescriptorTable<T = Type> {
     /// Slots keyed by [`SlotKey`] (owning tuple + slot id).
-    slots: HashMap<SlotKey, SlotInfo>,
+    slots: HashMap<SlotKey, SlotInfo<T>>,
     /// Tuples keyed by StarRocks tuple id.
     tuples: HashMap<i32, TupleInfo>,
     /// Tables keyed by StarRocks table id.
@@ -88,6 +89,16 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
 
     /// Builds descriptor lookups from the StarRocks Thrift descriptor table.
     fn try_from(desc_tbl: &TDescriptorTable) -> Result<Self> {
+        Self::from_thrift(desc_tbl, type_mapper::map_type_desc)
+    }
+}
+
+impl<T> DescriptorTable<T> {
+    /// Index the FE's tuple/slot identities and map materialized fields to the target types.
+    pub(crate) fn from_thrift(
+        desc_tbl: &TDescriptorTable,
+        map_type: impl Fn(&TTypeDesc, bool) -> Result<T>,
+    ) -> Result<Self> {
         let tables = desc_tbl
             .table_descriptors
             .as_deref()
@@ -135,7 +146,7 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
                 field: "parent",
             })?;
             let is_materialized = slot.is_materialized.unwrap_or(true);
-            let substrait_type = if is_materialized {
+            let slot_type = if is_materialized {
                 let slot_type = slot
                     .slot_type
                     .as_ref()
@@ -143,10 +154,7 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
                         context: "TSlotDescriptor",
                         field: "slotType",
                     })?;
-                Some(type_mapper::map_type_desc(
-                    slot_type,
-                    slot.is_nullable.unwrap_or(true),
-                )?)
+                Some(map_type(slot_type, slot.is_nullable.unwrap_or(true))?)
             } else {
                 None
             };
@@ -159,7 +167,7 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
                         .col_name
                         .clone()
                         .unwrap_or_else(|| format!("col_{slot_id}")),
-                    substrait_type,
+                    slot_type,
                     is_materialized,
                 },
             );
@@ -186,11 +194,9 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
             tables,
         })
     }
-}
 
-impl DescriptorTable {
     /// Looks up a StarRocks slot by its owning tuple and slot id; ids are unique only per tuple.
-    pub fn slot(&self, tuple_id: i32, slot_id: i32) -> Result<&SlotInfo> {
+    pub fn slot(&self, tuple_id: i32, slot_id: i32) -> Result<&SlotInfo<T>> {
         self.slots
             .get(&SlotKey::new(tuple_id, slot_id))
             .ok_or_else(|| {
@@ -220,7 +226,9 @@ impl DescriptorTable {
             })
             .collect())
     }
+}
 
+impl DescriptorTable {
     /// Builds the Substrait schema for a StarRocks tuple.
     pub fn named_struct(&self, tuple_id: i32) -> Result<NamedStruct> {
         self.named_struct_for_tuples(&[tuple_id])
@@ -237,14 +245,10 @@ impl DescriptorTable {
             for slot_id in self.materialized_slot_ids(tuple_id)? {
                 let slot = self.slot(tuple_id, slot_id)?;
                 names.push(slot.output_name());
-                types.push(
-                    slot.substrait_type
-                        .clone()
-                        .ok_or(TranslateError::MissingField {
-                            context: "materialized TSlotDescriptor",
-                            field: "slotType",
-                        })?,
-                );
+                types.push(slot.slot_type.clone().ok_or(TranslateError::MissingField {
+                    context: "materialized TSlotDescriptor",
+                    field: "slotType",
+                })?);
             }
         }
 

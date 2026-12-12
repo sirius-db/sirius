@@ -626,7 +626,7 @@ fn translate_aggregation(
             continue;
         };
         let slot = ctx.desc.slot(output_tuple, *slot_id)?;
-        let Some(slot_type) = slot.substrait_type.as_ref() else {
+        let Some(slot_type) = slot.slot_type.as_ref() else {
             continue;
         };
         let kind_of = |ty: &substrait::proto::Type| ty.kind.as_ref().map(std::mem::discriminant);
@@ -665,7 +665,7 @@ fn translate_aggregation(
         let output_type = ctx
             .desc
             .slot(output_tuple, *slot_id)?
-            .substrait_type
+            .slot_type
             .clone()
             .ok_or(TranslateError::MissingField {
                 context: "aggregate output slot",

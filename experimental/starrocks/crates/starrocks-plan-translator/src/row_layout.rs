@@ -10,7 +10,7 @@ impl RowLayout {
         Self(columns.into_iter().collect())
     }
 
-    pub(crate) fn from_tuples(desc: &DescriptorTable, tuples: &[i32]) -> Result<Self> {
+    pub(crate) fn from_tuples<T>(desc: &DescriptorTable<T>, tuples: &[i32]) -> Result<Self> {
         let mut columns = Vec::new();
         for &tuple_id in tuples {
             columns.extend(
