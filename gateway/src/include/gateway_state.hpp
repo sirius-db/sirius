@@ -40,6 +40,7 @@ struct start_options {
   std::string worker_init;
   /// The exchange settings every worker takes before it connects (`sirius_gateway_exchange_*`).
   std::string host_staging = "auto";
+  bool shared_memory       = true;
   uint32_t tcp_lanes       = 0;
   std::string mnnvl        = "auto";
   uint64_t frame_bytes     = 8ull << 20;

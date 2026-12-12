@@ -31,6 +31,7 @@ distributed_session::settings distributed_session::settings::from(operator_param
   return {.peers                = params.exchange_peers,
           .worker               = params.exchange_worker,
           .host_staging         = params.exchange_host_staging,
+          .shared_memory        = params.exchange_shared_memory,
           .mnnvl                = params.exchange_mnnvl,
           .frame_bytes          = params.exchange_frame_bytes,
           .send_frames          = params.exchange_send_frames,

@@ -4121,16 +4121,27 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     config,
     option_visibility::distributed,
     "sirius_exchange_host_staging",
-    "Distributed execution: how the exchange's writes reach a peer; auto and never take the "
-    "NVLink fabric first where it reaches (sirius_exchange_mnnvl). auto: over TCP lanes to "
-    "workers on other hosts, and through a pinned shared-memory mirror to same-host GPUs without "
-    "peer access, or, from a GPU without NVLink on a host of more than two workers, to same-host "
-    "peers that keep a mirror; always: the mirror for every same-host peer; never: NIXL to "
-    "every peer; remote: TCP lanes to every peer. Same on every worker; set before "
-    "sirius_exchange_worker, which connects",
+    "Distributed execution: auto uses the NVLink fabric where reachable, direct NIXL to other "
+    "hosts with UCX_TLS unset, all, or an explicit RDMA profile, and staged lanes to other hosts "
+    "otherwise. Same-host staging depends on GPU topology. 'always' stages writes to every peer. "
+    "'never' uses direct writes over the NVLink fabric or NIXL. Set the same policy on every "
+    "worker before sirius_exchange_worker, which connects.",
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
+    "sirius_exchange_shared_memory",
+    "Allow pinned shared-memory mirrors for staged writes between workers on one host. "
+    "When disabled, staged writes use NIXL lanes. Set the same value on every worker "
+    "before sirius_exchange_worker, which connects.",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.exchange_shared_memory),
+    [](ClientContext& context, SetScope scope, Value& parameter) {
+      refuse_null("sirius_exchange_shared_memory", parameter);
+      get_operator_params(context, scope)->exchange_shared_memory = BooleanValue::Get(parameter);
+    });
   add_sirius_option(
     config,
     option_visibility::distributed,

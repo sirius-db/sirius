@@ -41,7 +41,6 @@
 #include <atomic>
 #include <bit>
 #include <charconv>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -83,7 +82,7 @@ constexpr std::chrono::seconds lane_give_up{10};
 // bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror and decides host
 // staging) | u32 receive ring in fabric memory | u32 NVLink clique id | 16-byte NVLink cluster UUID
 // (all zero: no NVLink domain) | the host's boot id, NUL-padded (tells workers on other hosts
-// apart)
+// apart) | u64 RDMA preference for auto staging
 struct hello {
   worker_t worker;
   std::uint32_t device;
@@ -96,6 +95,7 @@ struct hello {
   std::uint32_t clique_id;
   std::uint8_t cluster_uuid[16];
   char boot_id[40];
+  std::uint64_t rdma;
 };
 
 struct lane_header {
@@ -640,6 +640,8 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
     throw sirius::invalid_input_exception(
       "exchange NIXL: {} TCP lanes of {} send slots each", cfg.lanes, cfg.slots_per_lane);
   }
+  _rdma                   = configured_ucx_rdma();
+  _host.use_shared_memory = cfg.use_shared_memory;
   RMM_CUDA_TRY(cudaGetDevice(&_device));
   _peers.resize(cfg.peers.size());
   for (worker_t r = 0; r < _peers.size(); ++r) {
@@ -734,7 +736,8 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   // Fetch every peer's metadata from its listener and send it a hello. A peer that is not up
   // yet refuses the fetch, so fetches repeat until the deadline. The listener serves metadata
   // from the agent's start, before its rings are registered, so a peer is ready only once the
-  // metadata loaded here covers the receive ring its hello names; until then it is fetched again.
+  // metadata loaded here covers the receive ring its hello names. NIXL merges a refresh into
+  // the existing descriptors, preserving connections already in progress.
   auto const deadline = std::chrono::steady_clock::now() + cfg.connect_timeout;
   hello mine{_worker,
              static_cast<std::uint32_t>(_device),
@@ -747,7 +750,8 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
              _peers[_worker].fabric_ring ? 1u : 0u,
              _peers[_worker].domain.clique_id,
              {},
-             {}};
+             {},
+             _rdma ? 1u : 0u};
   std::memcpy(mine.pci_bus_id, bus_id, sizeof(mine.pci_bus_id));
   std::memcpy(mine.cluster_uuid, _peers[_worker].domain.cluster_uuid.data(), 16);
   std::strncpy(mine.boot_id, _peers[_worker].boot_id.c_str(), sizeof(mine.boot_id) - 1);
@@ -809,7 +813,6 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
           ++waiting;
           continue;
         }
-        if (fetch) { static_cast<void>(_agent->invalidateRemoteMD(p.agent)); }
       }
       if (fetch && (!known || p.hello)) {
         nixl_opt_args_t at;
@@ -859,7 +862,7 @@ void nixl_fabric::choose_route(worker_t r)
     _staging != host_staging::automatic || !same_host || peer_access(self.pci_bus_id, p.pci_bus_id);
   auto me   = endpoint_of(self, _worker);
   me.mirror = !_mirror_name.empty();
-  p.route   = choose_path(me, endpoint_of(p, r), _staging, _mnnvl, direct, _host);
+  p.route   = choose_path(me, endpoint_of(p, r), _staging, _mnnvl, direct, _host, _rdma);
   if (p.route == path::shared_memory) {
     try {
       map_mirror(r);
@@ -1129,6 +1132,13 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
         _recv.bytes(),
         _recv.frame_bytes());
     }
+    if (_staging == host_staging::automatic && _rdma != (h.rdma != 0)) {
+      throw sirius::invalid_input_exception(
+        "exchange: workers {} and {} have different UCX_TLS profiles for auto host staging. "
+        "Use one profile on every worker",
+        _worker,
+        from);
+    }
     p.recv_base  = h.base;
     p.recv_bytes = h.bytes;
     p.device     = h.device;
@@ -1169,7 +1179,8 @@ void nixl_fabric::take(worker_t from, std::string const& agent, std::string body
     if (p.route != path::tcp_lanes || h.mirror_base == 0 || h.mirror_bytes != _recv.bytes()) {
       throw sirius::invalid_input_exception(
         "exchange NIXL: {} offers TCP lanes, but this worker reaches it another way (set "
-        "sirius_exchange_host_staging and sirius_exchange_mnnvl alike on every worker)",
+        "sirius_exchange_host_staging, sirius_exchange_mnnvl and sirius_exchange_shared_memory "
+        "alike on every worker)",
         agent);
     }
     p.mirror_base = h.mirror_base;

@@ -44,32 +44,51 @@ constexpr int nvlink_probe_tries = 8;
 constexpr double nvlink_probe_slow_seconds = 10;
 
 /**
- * @brief Times writes, as large as the transport's largest, to each peer on the NVLink fabric
- * path, until one reaches the bar. UCX takes another transport without a word when `cuda_ipc`
- * cannot map the peer's memory; this says so at connect instead of in a slow query.
+ * @brief Time remote direct NIXL writes and check NVLink bandwidth before starting the transport.
  *
- * Runs before the transport starts: each write lands in this worker's own credit frames on the
- * peer, which no other worker writes, and carries no notification. Does nothing when the
- * transport's largest write is under 32 MiB.
- * @throws sirius::internal_exception on a slow peer when opts.mnnvl is require, or when a write
- *         fails or does not finish (nixl_fabric::timed_write()).
+ * Each write lands in this worker's own credit frames on the peer and carries no notification.
+ * Skip the NVLink bandwidth check when the transport's largest write is under 32 MiB.
+ * @throws sirius::internal_exception when a write fails or times out, or a peer falls below
+ *         the bandwidth target with MNNVL required.
  */
-void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
+void probe_exchange_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
 {
   auto const frames =
     std::max<std::uint32_t>(1, std::min(opts.recv_frames_per_peer, opts.send_frames) / 2);
-  auto const bytes = std::size_t{frames} * opts.frame_bytes;
-  if (bytes < nvlink_probe_min_bytes) { return; }
-  auto const gbps_of = [bytes](double seconds) {
-    return static_cast<double>(bytes) / seconds / 1e9;
+  auto const bytes   = std::size_t{frames} * opts.frame_bytes;
+  auto const gbps_of = [](std::size_t written, double seconds) {
+    return static_cast<double>(written) / seconds / 1e9;
   };
   // Each worker starts at its next neighbour, so the workers do not all write worker 0 first.
   for (worker_t step = 1; step < fab.world_size(); ++step) {
-    auto const peer = (fab.worker() + step) % fab.world_size();
-    if (fab.path_to(peer) != path::nvlink_fabric) { continue; }
-    auto const slot = fab.worker() < peer ? fab.worker() : fab.worker() - 1;
-    auto const dst  = std::size_t{slot} * opts.recv_frames_per_peer * opts.frame_bytes;
-    double gbps     = 0;
+    auto const peer  = (fab.worker() + step) % fab.world_size();
+    auto const route = fab.path_to(peer);
+    auto const slot  = fab.worker() < peer ? fab.worker() : fab.worker() - 1;
+    auto const dst   = std::size_t{slot} * opts.recv_frames_per_peer * opts.frame_bytes;
+    if (route == path::nixl && !fab.same_host(peer)) {
+      double seconds;
+      try {
+        // Warm up the endpoint before timing a full frame.
+        static_cast<void>(
+          fab.timed_write(peer, dst, std::min<std::size_t>(opts.frame_bytes, 4096)));
+        seconds = fab.timed_write(peer, dst, opts.frame_bytes);
+      } catch (std::exception const& e) {
+        throw sirius::internal_exception(
+          "exchange: NIXL startup write from worker {} to worker {} failed: {} "
+          "(check UCX_TLS and UCX_NET_DEVICES)",
+          fab.worker(),
+          peer,
+          e.what());
+      }
+      SIRIUS_LOG_INFO(
+        "exchange: direct write to worker {} on another host: {} bytes at {:.1f} GB/s",
+        peer,
+        opts.frame_bytes,
+        gbps_of(opts.frame_bytes, seconds));
+      continue;
+    }
+    if (route != path::nvlink_fabric || bytes < nvlink_probe_min_bytes) { continue; }
+    double gbps = 0;
     // The first write also maps the peer's memory.
     if (fab.timed_write(peer, dst, bytes) < nvlink_probe_slow_seconds) {
       // Every worker connects to its peers and maps their rings at the same time, and a write
@@ -81,7 +100,7 @@ void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
           gbps = 0;
           break;
         }
-        gbps = std::max(gbps, gbps_of(seconds));
+        gbps = std::max(gbps, gbps_of(bytes, seconds));
       }
     }
     if (gbps >= nvlink_probe_min_gbps) {
@@ -145,11 +164,12 @@ std::shared_ptr<exchange_service> make_nixl_exchange(worker_t worker,
       b->recv->why_not_fabric());
   }
   nixl_fabric::config cfg{worker, std::move(peers)};
-  cfg.staging = opts.staging;
-  cfg.mnnvl   = opts.mnnvl;
-  cfg.lanes   = opts.tcp_lanes;
-  b->fabric   = std::make_unique<nixl_fabric>(std::move(cfg), *b->send, *b->recv);
-  probe_nvlink_peers(*b->fabric, opts);
+  cfg.staging           = opts.staging;
+  cfg.mnnvl             = opts.mnnvl;
+  cfg.lanes             = opts.tcp_lanes;
+  cfg.use_shared_memory = opts.use_shared_memory;
+  b->fabric             = std::make_unique<nixl_fabric>(std::move(cfg), *b->send, *b->recv);
+  probe_exchange_peers(*b->fabric, opts);
   b->service = std::make_unique<exchange_service>(
     *b->fabric, *b->send, *b->recv, gpu, host, std::move(opts.transport_options));
   return std::shared_ptr<exchange_service>(b, b->service.get());

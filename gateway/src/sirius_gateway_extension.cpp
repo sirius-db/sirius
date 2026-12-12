@@ -36,10 +36,9 @@ void check_host_staging(ClientContext&, SetScope, Value& parameter)
 {
   refuse_null(parameter);
   auto const value = StringValue::Get(parameter);
-  if (value != "auto" && value != "always" && value != "never" && value != "remote") {
+  if (value != "auto" && value != "always" && value != "never") {
     throw InvalidInputException(
-      "sirius_gateway_exchange_host_staging must be auto, always, never or remote, not '%s'",
-      value);
+      "sirius_gateway_exchange_host_staging must be auto, always or never, not '%s'", value);
   }
 }
 
@@ -506,13 +505,22 @@ void LoadInternal(ExtensionLoader& loader)
          "SQL each worker's session runs after the exchange settings",
          LogicalType::VARCHAR,
          Value(""));
-  option("sirius_gateway_exchange_host_staging",
-         "sirius_exchange_host_staging for every worker: auto (the NVLink fabric where it "
-         "reaches, else TCP lanes to other hosts), always, never (the fabric, else NIXL "
-         "to every peer) or remote",
-         LogicalType::VARCHAR,
-         Value("auto"),
-         check_host_staging);
+  option(
+    "sirius_gateway_exchange_host_staging",
+    "Host-staging policy applied to every worker. auto uses the NVLink fabric where "
+    "reachable, direct NIXL to other hosts with UCX_TLS unset, all, or an explicit RDMA profile, "
+    "and staged lanes to other hosts otherwise. Same-host staging depends on GPU topology. "
+    "'always' stages writes to every peer. 'never' uses direct writes over the NVLink fabric or "
+    "NIXL.",
+    LogicalType::VARCHAR,
+    Value("auto"),
+    check_host_staging);
+  option("sirius_gateway_exchange_shared_memory",
+         "Allow pinned shared-memory mirrors for same-host staged writes on every worker. "
+         "When disabled, staged writes use NIXL lanes.",
+         LogicalType::BOOLEAN,
+         Value::BOOLEAN(true),
+         [](ClientContext&, SetScope, Value& parameter) { refuse_null(parameter); });
   option("sirius_gateway_exchange_tcp_lanes",
          "sirius_exchange_tcp_lanes for every worker: TCP lanes per worker to "
          "other hosts; 0 shares 16 among the workers of a host",

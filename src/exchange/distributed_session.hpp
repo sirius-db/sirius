@@ -53,6 +53,7 @@ class distributed_session {
     std::vector<std::string> peers;
     std::uint32_t worker = 0;
     exchange::host_staging host_staging{};
+    bool shared_memory = true;
     exchange::mnnvl_mode mnnvl{};
     std::uint64_t frame_bytes              = 0;
     std::uint32_t send_frames              = 0;

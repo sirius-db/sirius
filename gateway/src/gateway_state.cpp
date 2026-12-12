@@ -62,6 +62,15 @@ std::string setting(ClientContext& context, char const* name, std::string fallba
   return fallback;
 }
 
+bool boolean_setting(ClientContext& context, char const* name, bool fallback)
+{
+  duckdb::Value value;
+  if (context.TryGetCurrentSetting(name, value) && !value.IsNull()) {
+    return duckdb::BooleanValue::Get(value);
+  }
+  return fallback;
+}
+
 /// Words in setting and option names that hold credentials.
 constexpr std::array<char const*, 7> credential_words{
   "secret", "token", "password", "key_id", "access_key", "connection_string", "credential"};
@@ -473,11 +482,12 @@ std::vector<std::string> worker_setup_sql(start_options const& options,
   std::vector<std::string> sql;
   if (!options.sirius_extension.empty()) {
     sql.push_back("SET enable_duckdb_fallback = false");
-    // The same on every worker: two workers that would reach each other in different ways never
-    // finish connecting. With 'auto', workers tell other hosts apart by boot id and reach them
-    // over the NVLink fabric where it reaches, else over TCP lanes.
+    // Apply the same exchange policy on every worker before setting its index, which connects
+    // it to its peers.
     sql.push_back("SET sirius_exchange_host_staging = " +
                   KeywordHelper::WriteQuoted(options.host_staging));
+    sql.push_back(std::string{"SET sirius_exchange_shared_memory = "} +
+                  (options.shared_memory ? "true" : "false"));
     sql.push_back("SET sirius_exchange_tcp_lanes = " + std::to_string(options.tcp_lanes));
     sql.push_back("SET sirius_exchange_mnnvl = " + KeywordHelper::WriteQuoted(options.mnnvl));
     sql.push_back("SET sirius_exchange_frame_bytes = " + std::to_string(options.frame_bytes));
@@ -497,6 +507,8 @@ void read_settings(ClientContext& context, start_options& options)
   options.sirius_extension = setting(context, "sirius_gateway_sirius_extension", "");
   options.worker_init      = setting(context, "sirius_gateway_worker_init", "");
   options.host_staging     = setting(context, "sirius_gateway_exchange_host_staging", "auto");
+  options.shared_memory =
+    boolean_setting(context, "sirius_gateway_exchange_shared_memory", options.shared_memory);
   options.tcp_lanes =
     static_cast<uint32_t>(std::stoull(setting(context, "sirius_gateway_exchange_tcp_lanes", "0")));
   options.mnnvl = setting(context, "sirius_gateway_exchange_mnnvl", "auto");
@@ -684,8 +696,7 @@ gateway_state::worker_plan gateway_state::plan_workers(start_options const& opti
   }
   // Sirius workers refuse this pair when they connect to a peer, after the running workers stopped.
   if (!options.sirius_extension.empty() && options.workers + registered.size() > 1 &&
-      options.mnnvl == "require" &&
-      (options.host_staging == "always" || options.host_staging == "remote")) {
+      options.mnnvl == "require" && options.host_staging == "always") {
     throw InvalidInputException(
       "sirius_gateway_exchange_mnnvl is require, but sirius_gateway_exchange_host_staging = %s "
       "stages every peer",

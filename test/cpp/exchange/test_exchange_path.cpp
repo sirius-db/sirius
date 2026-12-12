@@ -21,12 +21,14 @@
 #include "exchange/fabric.hpp"
 #include "exchange/path_choice.hpp"
 #include "sirius/exception.hpp"
+#include "util/env_guard.hpp"
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -92,6 +94,54 @@ TEST_CASE("off the NVLink fabric, the path is what it was", "[exchange][path]")
     path::nixl);
 }
 
+TEST_CASE("unset and explicit all UCX_TLS both prefer direct writes", "[exchange][path]")
+{
+  SECTION("unset")
+  {
+    sirius::util::env_guard const tls{"UCX_TLS", std::nullopt};
+    CHECK(configured_ucx_rdma());
+  }
+  SECTION("all")
+  {
+    sirius::util::env_guard const tls{"UCX_TLS", "all"};
+    CHECK(configured_ucx_rdma());
+  }
+}
+
+TEST_CASE("an explicit RDMA UCX profile selects direct writes between hosts", "[exchange][path]")
+{
+  for (auto const tls : {"srd,sm,self,cuda_copy,cuda_ipc",
+                         "rc,sm,self,cuda_copy,cuda_ipc",
+                         "cuda,rc_x",
+                         "dc_mlx5,cuda",
+                         " ib ,cuda"}) {
+    CHECK(ucx_tls_uses_rdma(tls));
+  }
+  for (auto const tls : {"",
+                         "cuda_copy,cuda_ipc,tcp,self",
+                         "rc, tcp,cuda",
+                         "tcp,srd",
+                         "all,srd",
+                         " ^tcp,srd",
+                         "rc,\\tcp",
+                         "cuda_copy,self"}) {
+    CHECK_FALSE(ucx_tls_uses_rdma(tls));
+  }
+
+  auto const me          = endpoint{0, "0000:01:00.0", true, domain(7, 1), "boot-a", true};
+  auto const near        = endpoint{1, "0000:02:00.0", false, {}, "boot-a", true};
+  auto const far         = endpoint{1, "0000:02:00.0", false, {}, "boot-b", true};
+  auto const fabric_peer = endpoint{1, "0000:02:00.0", true, domain(7, 1), "boot-b", true};
+  auto const pick        = [&](endpoint const& peer, host_staging staging, bool peer_access) {
+    return choose_path(me, peer, staging, mnnvl_mode::automatic, peer_access, {}, true);
+  };
+  CHECK(pick(fabric_peer, host_staging::automatic, false) == path::nvlink_fabric);
+  CHECK(pick(far, host_staging::automatic, false) == path::nixl);
+  CHECK(pick(far, host_staging::always, false) == path::tcp_lanes);
+  CHECK(pick(near, host_staging::automatic, false) == path::shared_memory);
+  CHECK(pick(near, host_staging::automatic, true) == path::nixl);
+}
+
 TEST_CASE("a peer on another host gets TCP lanes unless the NVLink fabric reaches it",
           "[exchange][path]")
 {
@@ -122,10 +172,14 @@ TEST_CASE("a peer on another host gets TCP lanes unless the NVLink fabric reache
           path::nvlink_fabric);
     CHECK(choose_path(me, far_fab, host_staging::always, mnnvl_mode::automatic, peer_access) ==
           path::tcp_lanes);
-    // remote: lanes to every peer, even on this host or on the fabric.
+    // Forced host staging without shared memory uses lanes for every peer.
     for (auto const& peer : {near, far, far_fab}) {
-      CHECK(choose_path(me, peer, host_staging::remote, mnnvl_mode::automatic, peer_access) ==
-            path::tcp_lanes);
+      CHECK(choose_path(me,
+                        peer,
+                        host_staging::always,
+                        mnnvl_mode::automatic,
+                        peer_access,
+                        {.use_shared_memory = false}) == path::tcp_lanes);
     }
     CHECK(choose_path(me, near, host_staging::always, mnnvl_mode::automatic, peer_access) ==
           path::shared_memory);
@@ -134,13 +188,23 @@ TEST_CASE("a peer on another host gets TCP lanes unless the NVLink fabric reache
   CHECK(choose_path(me, near, host_staging::automatic, mnnvl_mode::automatic, true) == path::nixl);
   CHECK(choose_path(me, near, host_staging::automatic, mnnvl_mode::automatic, false) ==
         path::shared_memory);
+  CHECK(choose_path(me,
+                    near,
+                    host_staging::automatic,
+                    mnnvl_mode::automatic,
+                    false,
+                    {.use_shared_memory = false}) == path::tcp_lanes);
+  CHECK(choose_path(me,
+                    near,
+                    host_staging::automatic,
+                    mnnvl_mode::automatic,
+                    true,
+                    {.use_shared_memory = false}) == path::nixl);
   CHECK_THROWS_WITH(choose_path(me, far, host_staging::automatic, mnnvl_mode::require, true),
                     Catch::Matchers::ContainsSubstring("cannot write worker 1"));
   // require cannot hold where every peer is staged, even for a peer the fabric reaches.
-  for (auto const staging : {host_staging::always, host_staging::remote}) {
-    CHECK_THROWS_WITH(choose_path(me, far_fab, staging, mnnvl_mode::require, true),
-                      Catch::Matchers::ContainsSubstring("stages every peer"));
-  }
+  CHECK_THROWS_WITH(choose_path(me, far_fab, host_staging::always, mnnvl_mode::require, true),
+                    Catch::Matchers::ContainsSubstring("stages every peer"));
   CHECK(std::string{describe(path::tcp_lanes)} == "host-staged over TCP lanes");
 }
 
@@ -176,7 +240,6 @@ TEST_CASE("on a host with more than two workers, GPUs joined only by PCIe stage 
     };
     CHECK(with(host_staging::never, near, true) == path::nixl);
     CHECK(with(host_staging::always, bare, true) == path::shared_memory);
-    CHECK(with(host_staging::remote, near, true) == path::tcp_lanes);
     CHECK(with(host_staging::automatic, bare, false) == path::shared_memory);
     CHECK(choose_path(me,
                       bare,
@@ -195,12 +258,12 @@ TEST_CASE("on a host with more than two workers, GPUs joined only by PCIe stage 
 
 TEST_CASE("a worker keeps a mirror where a same-host peer stages to it", "[exchange][path]")
 {
-  // always: every same-host peer stages. never and remote: no peer maps a named mirror.
+  // Every same-host peer can stage to a mirror when staging is forced and mirrors are enabled.
   CHECK(keeps_mirror(host_staging::always, 2, {.workers = 2, .nvlink = true}, false));
   CHECK_FALSE(keeps_mirror(host_staging::always, 1, {}, false));
-  for (auto const staging : {host_staging::never, host_staging::remote}) {
-    CHECK_FALSE(keeps_mirror(staging, 8, {.workers = 8}, true));
-  }
+  CHECK_FALSE(keeps_mirror(host_staging::never, 8, {.workers = 8}, true));
+  CHECK_FALSE(keeps_mirror(host_staging::always, 2, {.use_shared_memory = false}, true));
+  CHECK_FALSE(keeps_mirror(host_staging::automatic, 2, {.use_shared_memory = false}, true));
   // auto: a GPU without peer access to this one, or a crowded host of GPUs without NVLink.
   CHECK_FALSE(keeps_mirror(host_staging::automatic, 2, {.workers = 2}, false));
   CHECK(keeps_mirror(host_staging::automatic, 2, {.workers = 2}, true));

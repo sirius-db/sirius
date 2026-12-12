@@ -30,6 +30,7 @@ class DistributedConfig(unittest.TestCase):
     def test_exports(self):
         done = self.read(
             "sirius:\n  distributed:\n    cluster: a b\n    node: { gpus: [0, 1] }\n"
+            "    exchange: { shared_memory: false }\n"
         )
         self.assertEqual(done.returncode, 0)
         self.assertEqual(
@@ -37,6 +38,8 @@ class DistributedConfig(unittest.TestCase):
             [
                 "export SIRIUS_CLUSTER=${SIRIUS_CLUSTER:-'a b'}",
                 "export SIRIUS_NODE_GPUS=${SIRIUS_NODE_GPUS:-0,1}",
+                "export SIRIUS_GATEWAY_EXCHANGE_SHARED_MEMORY="
+                "${SIRIUS_GATEWAY_EXCHANGE_SHARED_MEMORY:-false}",
             ],
         )
 
@@ -110,17 +113,25 @@ class LauncherEnv(unittest.TestCase):
                 text=True,
             )
 
-    def test_rails_write_over_nixl(self):
+    def test_rails_default_to_rc_without_overriding_staging(self):
         done = self.source("mlx5_0:1,mlx5_1:1", {"SIRIUS_UCX_RAILS": "1"})
-        self.assertEqual(done.stdout, "all mlx5_0:1,mlx5_1:1 never\n", done.stderr)
+        self.assertEqual(
+            done.stdout,
+            "rc,sm,self,cuda_copy,cuda_ipc mlx5_0:1,mlx5_1:1 unset\n",
+            done.stderr,
+        )
 
     def test_rails_keep_a_set_host_staging(self):
         env = {
             "SIRIUS_UCX_RAILS": "true",
-            "SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING": "auto",
+            "SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING": "always",
         }
         done = self.source("mlx5_0:1,mlx5_1:1", env)
-        self.assertEqual(done.stdout, "all mlx5_0:1,mlx5_1:1 auto\n", done.stderr)
+        self.assertEqual(
+            done.stdout,
+            "rc,sm,self,cuda_copy,cuda_ipc mlx5_0:1,mlx5_1:1 always\n",
+            done.stderr,
+        )
 
     def test_tcp_leaves_host_staging_to_the_gateway(self):
         done = self.source("mlx5_0:1,mlx5_1:1", {"UCX_NET_DEVICES": "bond0"})
@@ -131,7 +142,17 @@ class LauncherEnv(unittest.TestCase):
     def test_rails_keep_set_ucx_values(self):
         env = {"SIRIUS_UCX_RAILS": "1", "UCX_TLS": "rc", "UCX_NET_DEVICES": "mlx5_0:1"}
         done = self.source("mlx5_0:1,mlx5_1:1", env)
-        self.assertEqual(done.stdout, "rc mlx5_0:1 never\n", done.stderr)
+        self.assertEqual(done.stdout, "rc mlx5_0:1 unset\n", done.stderr)
+
+    def test_keep_explicit_srd_profile(self):
+        env = {
+            "UCX_TLS": "srd,sm,self,cuda_copy,cuda_ipc",
+            "UCX_NET_DEVICES": "all",
+        }
+        done = self.source("", env)
+        self.assertEqual(
+            done.stdout, "srd,sm,self,cuda_copy,cuda_ipc all unset\n", done.stderr
+        )
 
     def test_rails_takes_0_or_1(self):
         done = self.source("mlx5_0:1,mlx5_1:1", {"SIRIUS_UCX_RAILS": "rails"})

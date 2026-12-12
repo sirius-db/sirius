@@ -144,10 +144,13 @@ whose storage NICs sit on the GPUs' PCIe switches. The bound is set by that stal
 of one socket there move 32 GB/s per GPU direct and 24 staged. Two workers on a host write each
 other directly (48 GB/s each way there), and so, where the two GPUs have peer access, does a worker
 whose peer has no mirror or whose mirror it cannot map.
-`SET sirius_exchange_host_staging = 'always'` (or `'never'`) overrides the choice (default `auto`). Each worker logs
-its path to every peer at start. Staging maps the peer's mirror from this host's `/dev/shm`, so it
-works only between workers on one host that share `/dev/shm`; workers in separate IPC namespaces on one
-host need `never`. A worker that crashes or is killed leaves its mirror in `/dev/shm`, as the workers
+`SET sirius_exchange_host_staging = 'always'` stages writes to every peer. `'never'` uses direct
+writes to every peer. Each worker logs its path to every peer at start. Workers must share
+`/dev/shm` to use pinned shared-memory mirrors. To exercise host-staged lanes between every pair
+of workers, including within a host, set `sirius_exchange_host_staging = 'always'` and
+`sirius_exchange_shared_memory = false` on every worker before connecting the exchange. Use
+`UCX_TLS` to select the transport for the lanes.
+A worker that crashes or is killed leaves its mirror in `/dev/shm`, as the workers
 of a `sirius_slurm.sbatch` job do when it ends; the launchers in `scripts/` remove mirrors whose
 worker is gone before they start. A worker holds a file lock on its mirror, so a launcher in
 another PID namespace, which does not see the worker's process, leaves the mirror too.
@@ -155,8 +158,9 @@ another PID namespace, which does not see the worker's process, leaves the mirro
 **TCP lanes.** Between hosts, UCX's TCP transport moves host memory directly but emulates a put of
 GPU memory, at about 0.2 GB/s, and one TCP connection is bound by the core that copies its socket.
 The hello therefore also carries the host's kernel boot id, and with `auto` a worker reaches a peer
-with another boot id, which the NVLink fabric does not reach (below), over *lanes*: extra NIXL agents, each with its own UCX worker, connection and
-thread, pinned to the CPUs NVML places next to the GPU. A lane's metadata travels in a notification
+with another boot id over *lanes* when the NVLink fabric cannot reach it and the UCX profile
+uses host staging. Lanes are extra NIXL agents, each with its own UCX worker, connection and
+thread pinned to the CPUs NVML places next to the GPU. A lane's metadata travels in a notification
 of the main agent, so lanes need no listener ports. A lane initiates its own writes, into the
 peer's lane of the same number, not through the writer agent. Each lane owns pinned send slots of
 one frame, so the transport sends such a peer one frame per write instead of a run of frames.
@@ -165,8 +169,8 @@ lane thread writes the slot into the peer's receive mirror; the peer lands it as
 write. A worker makes its mirror, if it has none yet, when it first chooses this path for a peer.
 `sirius_exchange_tcp_lanes` sets the lanes per worker (default 16 shared by the workers on the host,
 at least 2), and `sirius_exchange_recv_frames_per_peer` the frames a peer may have in flight (a
-lane carries one). Every worker must use the same `sirius_exchange_host_staging` and
-`sirius_exchange_mnnvl`; a worker offered
+lane carries one). Use the same `sirius_exchange_host_staging`, `sirius_exchange_mnnvl`, and
+`sirius_exchange_shared_memory` across workers. A worker offered
 lanes by a peer it reaches another way fails to connect, saying so. On two GB200 nodes over one
 200 Gb/s port (`[nixl_bandwidth]`, 16 receive frames per peer), 1+1 workers with 16 lanes moved
 19.0 GB/s each way instead of 0.19, and 4+4 workers with 4 lanes about 10 GB/s per worker, 23 GB/s
@@ -176,16 +180,32 @@ and 4 lanes per worker moved 8.9 GB/s per worker over `tcp` on bond0 (8 receive 
 GB/s across the link each way), and 33 to 38 GB/s per worker with the lanes on the rail NICs
 (`SIRIUS_UCX_RAILS=1`), where UCX carries them over RDMA.
 
-On a cluster with RDMA between hosts and no fabric memory, set
-`sirius_exchange_host_staging = 'never'`: direct NIXL writes over the RDMA NICs are faster than
-lanes there, and `auto` does not yet tell such a cluster from one with TCP only. The launch
-scripts set `never` for the gateway's workers when `SIRIUS_UCX_RAILS=1` puts UCX on the rail
-NICs, unless `SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING` is set. A lane is a UCX connection, so on
-the rails it is RDMA of the host copy, not TCP. On two GB200 nodes with 4 workers each, the fabric
-off (`[nixl_bandwidth]`, every worker to every other), `never` moved 64.8 GB/s per worker and `auto`
-33.0; with all traffic across the link both ways (`[nixl_pairs]`, 4 pairs) 380 GB/s against 277.
-One way only, `never` was 2 to 27% slower, and TPC-H at SF3000 ran the same with both (73.0
-and 73.7 s warm).
+**Direct RDMA between hosts.** With `sirius_exchange_host_staging = 'auto'`, Sirius uses the
+NVLink fabric where it reaches the peer. Outside that fabric, writes between hosts use direct
+NIXL or host-staged lanes according to the UCX profile. The local policy uses NVML to choose
+CUDA IPC or pinned shared memory. Set the same transport profile on every worker. With
+`auto` staging, workers reject mismatched routing preferences in their exchange hellos.
+
+- EFA uses `UCX_TLS=srd,sm,self,cuda_copy,cuda_ipc`. See the [AWS EFA runbook](distributed-experiments-aws.md).
+- InfiniBand uses `UCX_TLS=rc,sm,self,cuda_copy,cuda_ipc`. On GPU rail NICs,
+  `SIRIUS_UCX_RAILS=1` sets this profile and selects the devices.
+- TCP uses `UCX_TLS=cuda_copy,cuda_ipc,tcp,self`, the launcher default.
+
+Select the intended devices with `UCX_NET_DEVICES`. An unset `UCX_TLS` uses UCX's default
+of `all`. Both forms select direct NIXL writes and let UCX choose the transport. An explicit
+allow list that includes an RDMA transport and excludes TCP also selects direct writes. TCP
+profiles and deny lists use host-staged lanes outside the NVLink fabric. A lane uses the
+UCX transports available to it, which can include RDMA of the host copy.
+
+Before starting the exchange, Sirius warms up each direct remote NIXL route with a small
+GPU write, then times a full frame and logs GB/s for that peer. This also runs with
+`sirius_exchange_host_staging = 'never'`. An error or timeout stops startup. Use
+`UCX_PROTO_INFO=y` or adapter counters to verify the protocol used by workload transfers.
+
+On two GB200 nodes with four workers each and the NVLink fabric disabled, direct RDMA moved
+64.8 GB/s per worker and host-staged lanes moved 33.0 GB/s per worker in the all-to-all test.
+Four pairs both ways moved 380 GB/s direct and 277 GB/s staged. Direct RDMA was 2 to 27%
+slower one way. TPC-H at SF3000 took 73.0 and 73.7 s warm, respectively.
 
 ### NVLink between nodes (MNNVL)
 
@@ -518,7 +538,7 @@ pixi run build-distributed
 
 | Variable | Default | Why |
 |---|---|---|
-| `UCX_TLS`, `UCX_NET_DEVICES` | `cuda_copy,cuda_ipc,tcp,self` on the interface of the worker's address | The transports tested on one host and on two. Left to itself, UCX also picks the host's InfiniBand ports, and on multi-rail GB200 hosts the workers then fail to connect ("Endpoint timeout"). `SIRIUS_UCX_RAILS=1` takes every UCX transport on the GPU rail NICs (`sirius_rail_devices` in `scripts/sirius_net.sh`: active RDMA ports in no bond, at the highest link speed). They carry UCX's notifications over RC, which the exchange over NVLink needs at full speed: 4 GPU pairs both ways moved 5.8 TB/s, against 4.9 to 5.2 with tcp on bond0 |
+| `UCX_TLS`, `UCX_NET_DEVICES` | `cuda_copy,cuda_ipc,tcp,self` on the interface of the worker's address | The transports tested on one host and on two. Left to itself, UCX also picks the host's InfiniBand ports, and on multi-rail GB200 hosts the workers then fail to connect ("Endpoint timeout"). `SIRIUS_UCX_RAILS=1` defaults to RC and local UCX transports on the GPU rail NICs (`sirius_rail_devices` in `scripts/sirius_net.sh`: active RDMA ports in no bond, at the highest link speed). They carry UCX's notifications over RC, which the exchange over NVLink needs at full speed: 4 GPU pairs both ways moved 5.8 TB/s, against 4.9 to 5.2 with tcp on bond0 |
 | `DUCKDB_AGENT_MODE` | 0 | DuckDB changes its output when an AI coding tool runs it; the workers and the scripts parse that output |
 
 ## Running TPC-H Q12 on 4 GPUs
