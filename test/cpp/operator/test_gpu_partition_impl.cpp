@@ -19,13 +19,21 @@
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
+#include "operator/operator_test_utils.hpp"
 #include "operator/operator_type_traits.hpp"
+#include "operator/partition_test_utils.hpp"
 #include "scan/test_utils.hpp"
 #include "utils/data_utils.hpp"
+#include "utils/scan_resource_test_utils.hpp"
 #include "utils/utils.hpp"
+
+#include <cudf/copying.hpp>
+#include <cudf/partitioning.hpp>
+#include <cudf/unary.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <limits>
 #include <map>
 
 using namespace sirius;
@@ -170,6 +178,227 @@ TEST_CASE("Hash partition basic", "[operator][hash_partition]")
       ro, partition_key_idx, num_partitions, cudf::get_default_stream(), *mem_space);
   }
   validate_hash_partition(*input_batch, output_batches, num_partitions);
+}
+
+TEST_CASE("Hash partition releases reordered columns while retaining shared input",
+          "[operator][hash_partition][partition_memory]")
+{
+  auto const column_count = GENERATE(1, 4, 8);
+  auto const stream       = cudf::get_default_stream();
+  sirius::test::tracked_scan_resource tracked{get_shared_mem_space()->get_default_allocator(),
+                                              stream};
+  memory_space space{gpu_memory_space_config{
+    .device_id       = 0,
+    .memory_capacity = std::size_t{1} << 30,
+    .mr_factory_fn   = [tracked](int, std::size_t) {
+      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{tracked};
+    }}};
+  constexpr int rows       = 65536;
+  constexpr int partitions = 8;
+  std::vector<cudf::data_type> types(column_count, cudf::data_type{cudf::type_id::INT64});
+  std::vector<std::optional<std::pair<int, int>>> ranges(column_count, std::nullopt);
+  auto batch       = create_batch_with_random_data(rows, types, ranges, space);
+  auto other_owner = batch;
+  auto ro          = batch->to_read_only();
+  auto const input = get_cudf_table_view(ro);
+  std::vector<std::vector<int64_t>> original;
+  copy_data_to_host_by_rows(input, original);
+  auto const input_bytes = tracked.state->live;
+
+  // Reference the original whole-table cloning strategy with the same allocator and input.
+  std::vector<std::vector<std::vector<int64_t>>> expected(partitions);
+  tracked.state->peak = input_bytes;
+  {
+    auto reordered = cudf::hash_partition(input,
+                                          {0},
+                                          partitions,
+                                          cudf::hash_id::HASH_MURMUR3,
+                                          cudf::DEFAULT_HASH_SEED,
+                                          stream,
+                                          space.get_default_allocator());
+    std::vector<cudf::size_type> indices;
+    for (int i = 0; i < partitions; ++i) {
+      indices.push_back(reordered.second[i]);
+      indices.push_back(i + 1 == partitions ? rows : reordered.second[i + 1]);
+    }
+    auto views = cudf::slice(reordered.first->view(), indices, stream);
+    std::vector<std::unique_ptr<cudf::table>> outputs;
+    for (int i = 0; i < partitions; ++i) {
+      outputs.push_back(
+        std::make_unique<cudf::table>(views[i], stream, space.get_default_allocator()));
+      copy_data_to_host_by_rows(outputs.back()->view(), expected[i]);
+      std::sort(expected[i].begin(), expected[i].end());
+    }
+  }
+  auto const reference_peak = tracked.state->peak;
+  REQUIRE(tracked.state->live == input_bytes);
+  tracked.state->peak = input_bytes;
+  {
+    auto outputs           = gpu_partition_impl::hash_partition(ro, {0}, partitions, stream, space);
+    auto const column_peak = tracked.state->peak;
+    INFO("columns=" << column_count << " input=" << input_bytes
+                    << " reference_peak=" << reference_peak << " column_peak=" << column_peak);
+    // Counts payload allocations through the space; cuDF's global scratch resource is separate.
+    CHECK(reference_peak >= 3 * input_bytes);
+    CHECK(column_peak <= 2 * input_bytes + input_bytes / column_count + 65536);
+    if (column_count > 1) { CHECK(column_peak < reference_peak); }
+    sirius_physical_partition partitioner(
+      duckdb::vector<logical_type>(column_count, logical_type::make(type_id::BIGINT)),
+      rows,
+      partition_spec{{0}});
+    partitioner.set_fixed_layout(sirius::test::operator_utils::fixed_hash_layout(partitions));
+    auto const reservation = partitioner.no_history_peak_memory_estimate({1, input_bytes});
+    // The reservation excludes the resident input, even when another owner retains it.
+    CHECK(reservation >= column_peak - input_bytes);
+    if (column_count > 1) { CHECK(reservation < 2 * input_bytes); }
+    REQUIRE(outputs.size() == partitions);
+    for (int i = 0; i < partitions; ++i) {
+      std::vector<std::vector<int64_t>> actual;
+      copy_data_to_host_by_rows(get_cudf_table_view(*outputs[i]), actual);
+      std::sort(actual.begin(), actual.end());
+      CHECK(actual == expected[i]);
+    }
+  }
+  CHECK(tracked.state->live == input_bytes);
+  std::vector<std::vector<int64_t>> after;
+  copy_data_to_host_by_rows(get_cudf_table_view(*other_owner), after);
+  CHECK(after == original);
+  CHECK_FALSE(tracked.state->wrong_stream);
+}
+
+TEST_CASE("Hash partition allocation failures preserve input for retry",
+          "[operator][hash_partition][partition_memory]")
+{
+  auto const stream = cudf::get_default_stream();
+  sirius::test::tracked_scan_resource tracked{get_shared_mem_space()->get_default_allocator(),
+                                              stream};
+  memory_space space{gpu_memory_space_config{
+    .device_id       = 0,
+    .memory_capacity = std::size_t{1} << 30,
+    .mr_factory_fn   = [tracked](int, std::size_t) {
+      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{tracked};
+    }}};
+  std::vector<cudf::data_type> types(4, cudf::data_type{cudf::type_id::INT64});
+  std::vector<std::optional<std::pair<int, int>>> ranges(types.size(), std::nullopt);
+  auto batch               = create_batch_with_random_data(128, types, ranges, space);
+  auto ro                  = batch->to_read_only();
+  auto const original_view = get_cudf_table_view(ro);
+  std::vector<std::vector<int64_t>> original;
+  copy_data_to_host_by_rows(original_view, original);
+  auto const input_bytes  = tracked.state->live;
+  tracked.state->attempts = 0;
+  {
+    auto outputs = gpu_partition_impl::hash_partition(ro, {0, 1}, 4, stream, space);
+    validate_hash_partition(*batch, outputs, 4);
+  }
+  auto const allocation_count = tracked.state->attempts;
+  REQUIRE(allocation_count > types.size());
+  REQUIRE(tracked.state->live == input_bytes);
+  // Includes failures after previous reordered columns have already been freed.
+  for (std::size_t fail_at = 0; fail_at < allocation_count; ++fail_at) {
+    CAPTURE(fail_at);
+    tracked.state->attempts = 0;
+    tracked.state->fail_at  = fail_at;
+    REQUIRE_THROWS_AS(gpu_partition_impl::hash_partition(ro, {0, 1}, 4, stream, space),
+                      rmm::out_of_memory);
+    stream.sync();
+    REQUIRE(tracked.state->live == input_bytes);
+    auto const after_view = get_cudf_table_view(ro);
+    for (int c = 0; c < original_view.num_columns(); ++c) {
+      CHECK(after_view.column(c).head<int64_t>() == original_view.column(c).head<int64_t>());
+    }
+    std::vector<std::vector<int64_t>> after;
+    copy_data_to_host_by_rows(after_view, after);
+    REQUIRE(after == original);
+    tracked.state->fail_at = std::numeric_limits<std::size_t>::max();
+    {
+      auto retry = gpu_partition_impl::hash_partition(ro, {0, 1}, 4, stream, space);
+      validate_hash_partition(*batch, retry, 4);
+    }
+    REQUIRE(tracked.state->live == input_bytes);
+  }
+}
+
+TEST_CASE("Hash partition column cloning preserves nulls strings and cast-key routing",
+          "[operator][hash_partition]")
+{
+  using namespace sirius::test::operator_utils;
+  auto* space       = get_shared_mem_space();
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = space->get_default_allocator();
+  std::vector<int32_t> keys{1, 1, 2, 3, 2, 1, 3};
+  std::vector<std::string> strings{"a", "", "b", "cccc", "e", "f", "gg"};
+  std::vector<int64_t> ids{0, 1, 2, 3, 4, 5, 6};
+  auto key  = sirius::test::vector_to_cudf_column<gpu_type_traits<int32_t>>(keys, stream, mr);
+  auto text = sirius::test::vector_to_cudf_column<gpu_type_traits<string_tag>>(strings, stream, mr);
+  auto add_nulls = [&](cudf::column& column, cudf::bitmask_type bits) {
+    auto mask = cudf::create_null_mask(column.size(), cudf::mask_state::ALL_VALID, stream, mr);
+    REQUIRE(
+      cudaMemcpyAsync(mask.data(), &bits, sizeof(bits), cudaMemcpyHostToDevice, stream.get()) ==
+      cudaSuccess);
+    stream.sync();
+    column.set_null_mask(std::move(mask), 2);
+  };
+  add_nulls(*key, 0b1011011);
+  add_nulls(*text, 0b1101101);
+  auto const key_valid  = copy_validity_to_host(key->view());
+  auto const text_valid = copy_validity_to_host(text->view());
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(std::move(key));
+  columns.push_back(std::move(text));
+  columns.push_back(sirius::test::vector_to_cudf_column<gpu_type_traits<int64_t>>(ids, stream, mr));
+  auto batch =
+    make_data_batch(std::make_unique<cudf::table>(std::move(columns)), *space, stream, {});
+  auto ro          = batch->to_read_only();
+  auto const input = get_cudf_table_view(ro);
+  auto cast        = cudf::cast(input.column(0), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+  // More destinations than rows also exercises empty string/null-mask slices.
+  constexpr int partitions = 16;
+  auto reference           = cudf::hash_partition(
+    cudf::table_view{{input.column(0), input.column(1), input.column(2), cast->view()}},
+    {3, 1},
+    partitions,
+    cudf::hash_id::HASH_MURMUR3,
+    cudf::DEFAULT_HASH_SEED,
+    stream,
+    mr);
+  auto const reference_ids = copy_column_to_host<int64_t>(reference.first->view().column(2));
+  auto outputs             = gpu_partition_impl::hash_partition(
+    ro,
+    {0, 1},
+    {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::EMPTY}},
+    partitions,
+    stream,
+    *space);
+  REQUIRE(outputs.size() == partitions);
+  for (int p = 0; p < partitions; ++p) {
+    auto const output = get_cudf_table_view(*outputs[p]);
+    REQUIRE(output.num_columns() == 3);
+    REQUIRE(output.column(0).type() == input.column(0).type());
+    auto actual_ids        = copy_column_to_host<int64_t>(output.column(2));
+    auto actual_keys       = copy_column_to_host<int32_t>(output.column(0));
+    auto actual_text       = copy_column_to_host<std::string>(output.column(1));
+    auto actual_key_valid  = copy_validity_to_host(output.column(0));
+    auto actual_text_valid = copy_validity_to_host(output.column(1));
+    for (std::size_t row = 0; row < actual_ids.size(); ++row) {
+      auto const id = actual_ids[row];
+      REQUIRE(id >= 0);
+      REQUIRE(id < static_cast<int64_t>(ids.size()));
+      CHECK(actual_key_valid[row] == key_valid[id]);
+      CHECK(actual_text_valid[row] == text_valid[id]);
+      if (key_valid[id]) { CHECK(actual_keys[row] == keys[id]); }
+      if (text_valid[id]) { CHECK(actual_text[row] == strings[id]); }
+    }
+    auto const end = p + 1 == partitions ? ids.size() : reference.second[p + 1];
+    std::vector<int64_t> expected(reference_ids.begin() + reference.second[p],
+                                  reference_ids.begin() + end);
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual_ids.begin(), actual_ids.end());
+    CHECK(actual_ids == expected);
+  }
+  CHECK(copy_column_to_host<int32_t>(get_cudf_table_view(ro).column(0)) == keys);
+  CHECK(copy_validity_to_host(get_cudf_table_view(ro).column(0)) == key_valid);
+  CHECK(copy_validity_to_host(get_cudf_table_view(ro).column(1)) == text_valid);
 }
 
 namespace {

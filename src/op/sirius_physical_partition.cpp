@@ -27,6 +27,10 @@
 #include "sirius_context.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/utilities/traits.hpp>
+
+#include <rmm/aligned.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -502,7 +506,53 @@ std::size_t sirius_physical_partition::no_history_peak_memory_estimate(
       (resolved->mode != partition_mode::hash || resolved->placement->num_partitions() == 1)) {
     return 0;
   }
-  return sirius::memory::saturating_mul(stats.bytes, std::size_t{2});
+  auto const fallback = memory::saturating_mul(stats.bytes, std::size_t{2});
+  // These statistics contain total bytes, not per-column sizes. Variable-width columns,
+  // key normalization, and stable sorting can expand the temporary; retain the old estimate
+  // when the schema alone cannot describe the column-cloning working set.
+  if (!resolved || types.size() < 2 || _spec.preserve_input_order ||
+      std::any_of(get_alternate_physical_types().begin(),
+                  get_alternate_physical_types().end(),
+                  [](auto const& type) { return type.has_value(); })) {
+    return fallback;
+  }
+  std::size_t row_width     = 0;
+  std::size_t largest_width = 0;
+  for (std::size_t c = 0; c < types.size(); ++c) {
+    auto const physical = has_physical_overrides()
+                            ? std::optional<cudf::data_type>{get_physical_types()[c]}
+                            : get_cudf_type(types[c]);
+    if (!physical || !cudf::is_fixed_width(*physical)) { return fallback; }
+    for (std::size_t k = 0; k < _spec.key_cast_types.size(); ++k) {
+      if (_spec.key_columns[k] == static_cast<int>(c) &&
+          _spec.key_cast_types[k].id() != cudf::type_id::EMPTY &&
+          _spec.key_cast_types[k] != *physical) {
+        return fallback;
+      }
+    }
+    auto const width = static_cast<std::size_t>(cudf::size_of(*physical));
+    row_width        = memory::saturating_add(row_width, width);
+    largest_width    = std::max(largest_width, width);
+  }
+  if (row_width == 0 || stats.bytes == 0) { return fallback; }
+
+  // Byte-derived rows deliberately include any masks/padding in the input. Allow one
+  // validity bit per row for the largest column and alignment for data/mask buffers in
+  // the reordered table and every nonempty output partition.
+  auto const rows    = stats.bytes / row_width + (stats.bytes % row_width != 0);
+  auto const mask    = rows / 8 + (rows % 8 != 0);
+  auto const largest = std::min(
+    stats.bytes, memory::saturating_add(memory::saturating_mul(rows, largest_width), mask));
+  auto const partitions = std::min(rows, resolved->placement->num_partitions());
+  auto const padding    = memory::saturating_mul(
+    memory::saturating_mul(memory::saturating_add(partitions, 1), types.size()),
+    std::size_t{2} * rmm::CUDA_ALLOCATION_ALIGNMENT);
+  // Additional allocations only: the remaining reordered columns and completed outputs
+  // total roughly N, with at most one column's source and destination overlapping. Input
+  // materialization is charged separately by the executor. Like the old 2N estimate, this
+  // is a cold-start heuristic; execution history and OOM retry floors still handle scratch.
+  return std::min(fallback,
+                  memory::saturating_add(memory::saturating_add(stats.bytes, largest), padding));
 }
 
 }  // namespace op

@@ -64,6 +64,66 @@ constexpr std::size_t mib = std::size_t{1} << 20;
 
 }  // namespace
 
+TEST_CASE("Partition cold reservation follows column widths and excludes resident input",
+          "[physical_partition][partition_memory]")
+{
+  auto const bigint           = sirius::logical_type::make(sirius::type_id::BIGINT);
+  auto const tinyint          = sirius::logical_type::make(sirius::type_id::TINYINT);
+  constexpr std::size_t bytes = 16 * mib;
+  sirius_physical_partition equal({bigint, bigint, bigint, bigint}, 0, partition_spec{{0}});
+  equal.set_fixed_layout(fixed_hash_layout(8));
+  auto const equal_estimate = equal.no_history_peak_memory_estimate({1, bytes});
+  CHECK(equal_estimate >= bytes + bytes / 4);
+  CHECK(equal_estimate < bytes + bytes / 3);
+
+  sirius_physical_partition skewed({bigint, tinyint, tinyint, tinyint}, 0, partition_spec{{0}});
+  skewed.set_fixed_layout(fixed_hash_layout(8));
+  auto const skewed_estimate = skewed.no_history_peak_memory_estimate({1, bytes});
+  CHECK(skewed_estimate >= bytes + bytes * 8 / 11);
+  CHECK(skewed_estimate < 2 * bytes);
+  CHECK(skewed_estimate > equal_estimate);
+
+  // Physical carriers, not logical types, determine the column proportions.
+  skewed.set_physical_types(std::vector<cudf::data_type>(4, cudf::data_type{cudf::type_id::INT64}));
+  CHECK(skewed.no_history_peak_memory_estimate({1, bytes}) == equal_estimate);
+  sirius_physical_partition normalized(
+    {bigint, bigint, bigint, bigint},
+    0,
+    partition_spec{{0}, {cudf::data_type{cudf::type_id::INT64}}});
+  normalized.set_fixed_layout(fixed_hash_layout(8));
+  CHECK(normalized.no_history_peak_memory_estimate({1, bytes}) == equal_estimate);
+
+  CHECK(equal.no_history_peak_memory_estimate({1, 0}) == 0);
+  CHECK(equal.no_history_peak_memory_estimate({1, 32}) == 64);
+  CHECK(equal.no_history_peak_memory_estimate({1, std::numeric_limits<std::size_t>::max()}) ==
+        std::numeric_limits<std::size_t>::max());
+}
+
+TEST_CASE("Partition cold reservation keeps fallback for unknown temporary representations",
+          "[physical_partition][partition_memory]")
+{
+  auto const bigint           = sirius::logical_type::make(sirius::type_id::BIGINT);
+  constexpr std::size_t bytes = 16 * mib;
+  duckdb::vector<sirius::logical_type> types{bigint, bigint, bigint, bigint};
+  partition_spec spec{{0}};
+  bool resolved  = true;
+  bool alternate = false;
+  SECTION("unresolved layout") { resolved = false; }
+  SECTION("one column") { types = {bigint}; }
+  SECTION("strings") { types[1] = sirius::logical_type::make(sirius::type_id::VARCHAR); }
+  SECTION("actual key cast") { spec.key_cast_types = {cudf::data_type{cudf::type_id::FLOAT64}}; }
+  SECTION("stable partition") { spec.preserve_input_order = true; }
+  SECTION("alternate carrier") { alternate = true; }
+  sirius_physical_partition partitioner(types, 0, spec);
+  if (resolved) { partitioner.set_fixed_layout(fixed_hash_layout(8)); }
+  if (alternate) {
+    std::vector<std::optional<cudf::data_type>> carriers(types.size());
+    carriers[0] = cudf::data_type{cudf::type_id::DECIMAL128};
+    partitioner.set_alternate_physical_types(std::move(carriers));
+  }
+  CHECK(partitioner.no_history_peak_memory_estimate({1, bytes}) == 2 * bytes);
+}
+
 TEST_CASE("sirius_physical_partition barrier hook preserves producer precedence",
           "[physical_partition][partition_barrier]")
 {

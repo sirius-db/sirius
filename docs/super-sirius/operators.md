@@ -624,6 +624,22 @@ Complex join keys are materialized into columns before this description is const
 - **Order-preserving hash partition:** a `HASH` partition whose single fixed-width, non-floating-point key is ascending uses a stable partition (`src/op/partition/gpu_partition_impl.cpp`), so rows keep their input order within each partition and sorted partials stay sorted for the merge; any other input uses `cudf::hash_partition`. Both assign rows by MurmurHash3 row hash modulo the partition count, so a key lands in one partition whichever path a batch takes. See [Order-Preserving Partition and Sorted Merge](optimizations.md#order-preserving-partition-and-sorted-merge).
 - **Fixed layout:** `set_fixed_layout()` supplies the destination count/placement without a sizing
   consumer. Conflicting changes to an installed layout are rejected.
+- **Hash partition memory:** the reordered temporary is cloned one column at a time into all
+  destination partitions. Each temporary column is released after its copies are submitted on
+  the same CUDA stream. The original input remains read-only and available for an ordinary
+  operator retry if allocation fails. For size-preserving columns, the cloning phase needs
+  approximately `2N + L` live payload bytes including the input, where `N` is the input size and
+  `L` is its largest column, instead of `3N`. Hashing workspace, casts, dictionary decoding,
+  output representation changes, and allocation overhead can raise the overall peak.
+- **Cold reservation estimate:** for fixed-width columns with a known hash layout, no actual
+  key casts, no alternate carriers, and no order-preservation request, reserve approximately
+  `N + L` additional bytes. Infer row count and the largest column from input bytes and physical
+  column widths, allowing for a validity mask and per-partition buffer alignment; cap at the old
+  `2N` estimate. Variable-width columns, representation changes, unresolved layouts, and the
+  order-preserving path retain the `2N` fallback. Forwarding layouts need no partition workspace.
+  Resident input is already accounted for; the executor adds input materialization separately
+  when needed. This is a cold-start payload heuristic, not an upper bound on cuDF scratch;
+  measured execution history and allocation-failure retry floors still apply.
 - **Adaptive layout:** explicitly bound input policies resolve count, placement, and consumer
   execution requirements once through `partition_exchange`, before any input claim. PARTITION
   contains no join/groupby type dispatch or sibling-role discovery. A bound input that is not the
