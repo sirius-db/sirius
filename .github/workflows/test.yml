@@ -275,26 +275,6 @@ jobs:
           echo "::error::Could not install the avro, iceberg, ducklake and httpfs extensions after 3 attempts." >&2
           exit 1
 
-      - name: Test Simpatico cache across processes
-        run: |
-          pixi run -e ${{ matrix.cuda.pixi-environment }} \
-            build/release/simpatico_codegen/tests/cache/test_cache_environment
-          pixi run -e ${{ matrix.cuda.pixi-environment }} \
-            build/release/simpatico_codegen/test_jit_kernel_cache_single_flight
-          pixi run -e ${{ matrix.cuda.pixi-environment }} python \
-            src/compression/simpatico_codegen/tests/cache/test_cache_process.py \
-            --worker build/release/simpatico_codegen/tests/cache/test_cache_worker \
-            --project-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_project \
-            --cccl-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_cccl \
-            --version-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_version
-
-      - name: Test Simpatico serialization and selected decode
-        run: |
-          pixi run -e ${{ matrix.cuda.pixi-environment }} \
-            build/release/simpatico_codegen/test_compressed_table_io
-          pixi run -e ${{ matrix.cuda.pixi-environment }} \
-            build/release/simpatico_codegen/test_masked_decode_variants
-
       - name: Run C++ unit tests
         id: cpp-tests
         env:
@@ -312,12 +292,6 @@ jobs:
           }
           python3 scripts/run_unit_tests.py --require-gpus 2 \
             --failure-summary "$GITHUB_STEP_SUMMARY" -- --abort --reporter console
-
-      - name: Run Rust bindings tests
-        run: |
-          export LD_LIBRARY_PATH="$PWD/build/release:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
-            --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
 
       - name: Scan smoke in no-export hosts (as linked)
         id: smoke
@@ -380,6 +354,92 @@ jobs:
         env:
           UNIT_TEST_LOGS_URL: ${{ steps.unit-test-logs.outputs.artifact-url }}
         run: printf '[Full C++ test logs](%s)\n' "$UNIT_TEST_LOGS_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  # The test steps that are not the C++ unit tests or the GPU smoke checks. They run beside
+  # test-run, so that the two jobs are each shorter than one job with all the steps.
+  test-extra:
+    needs: build
+    strategy:
+      matrix:
+        cuda:
+          - version: "13"
+            pixi-environment: default
+            runner: ubuntu-24.04
+            run-on-pr: true
+          - version: "12"
+            pixi-environment: cuda12
+            runner: ubuntu-22.04
+            run-on-pr: false
+        exclude:
+          # On PRs, drop non-PR CUDA variants; otherwise, run the full matrix.
+          - cuda:
+              run-on-pr: ${{ case(github.event_name == 'pull_request', false, 'no-match') }}
+      fail-fast: false
+    runs-on: ${{ fromJSON(format('["self-hosted", "{0}", "{1}"]', matrix.cuda.runner, github.event_name == 'pull_request' && 'pr-gpu-2xt4' || 'gpu-2xt4')) }}
+    timeout-minutes: 60
+    env:
+      CUDA_CACHE_PATH: /home/runner/actions-runner/_work/.cuda-cache
+      SIRIUS_LOG_LEVEL: trace
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          cache: false
+          locked: true
+          pixi-version: v0.84.2
+          environments: ${{ matrix.cuda.pixi-environment }}
+          activate-environment: ${{ matrix.cuda.pixi-environment }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-cuda-${{ matrix.cuda.version }}
+
+      - name: Extract build artifacts
+        run: tar -xf build.tar
+
+      - name: Configure shared library lookup
+        # Downloaded binaries may contain paths from a different build runner.
+        run: echo "LD_LIBRARY_PATH=$PWD/build/release/install/lib:$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Provision DuckDB extensions the tests load
+        # Tests LOAD without INSTALL so they never reach the network; provision them here.
+        run: |
+          for attempt in 1 2 3; do
+            if ./sirius-duckdb/build/release/duckdb -c "INSTALL avro; INSTALL iceberg; INSTALL ducklake; INSTALL httpfs;"; then
+              exit 0
+            fi
+            echo "::warning::Extension install attempt ${attempt} failed; retrying in $((attempt * 10))s"
+            sleep $((attempt * 10))
+          done
+          echo "::error::Could not install the avro, iceberg, ducklake and httpfs extensions after 3 attempts." >&2
+          exit 1
+
+      - name: Test Simpatico cache across processes
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/tests/cache/test_cache_environment
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_jit_kernel_cache_single_flight
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python \
+            src/compression/simpatico_codegen/tests/cache/test_cache_process.py \
+            --worker build/release/simpatico_codegen/tests/cache/test_cache_worker \
+            --project-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_project \
+            --cccl-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_cccl \
+            --version-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_version
+
+      - name: Test Simpatico serialization and selected decode
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_compressed_table_io
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_masked_decode_variants
+
+      - name: Run Rust bindings tests
+        run: |
+          export LD_LIBRARY_PATH="$PWD/build/release:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
+            --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
 
       - name: S3 integration tests
         run: make s3-test
@@ -510,16 +570,18 @@ jobs:
 
   test:
     runs-on: ubuntu-slim
-    needs: [test-run, test-benchmarks]
+    needs: [test-run, test-extra, test-benchmarks]
     if: always()
     steps:
       - name: Test workflow ok
         if: >-
           contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) &&
+          contains(fromJSON('["success", "skipped"]'), needs['test-extra'].result) &&
           contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 0
       - name: Test workflow failed
         if: >-
           !contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) ||
+          !contains(fromJSON('["success", "skipped"]'), needs['test-extra'].result) ||
           !contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 1
