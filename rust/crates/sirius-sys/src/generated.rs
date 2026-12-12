@@ -71,6 +71,10 @@ const _: () = {
 pub type sirius_plan_node_kind = u32;
 pub const SIRIUS_NODE_PARQUET_SCAN: _bindgen_ty_3 = 1;
 pub const SIRIUS_NODE_FILTER: _bindgen_ty_3 = 2;
+pub const SIRIUS_NODE_AGGREGATE: _bindgen_ty_3 = 3;
+pub const SIRIUS_NODE_PROJECT: _bindgen_ty_3 = 4;
+pub const SIRIUS_NODE_SORT: _bindgen_ty_3 = 5;
+pub const SIRIUS_NODE_TOP_N: _bindgen_ty_3 = 6;
 pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;
@@ -114,6 +118,122 @@ const _: () = {
     [
         "Offset of field: sirius_case_branch::value",
     ][::core::mem::offset_of!(sirius_case_branch, value) - 8usize];
+};
+/** Borrowed descriptor of one output column of a project node: an expression and its name, as
+ for a field name.*/
+#[repr(C)]
+pub struct sirius_named_expression {
+    pub expression: *const sirius_expression,
+    pub name: *const ::core::ffi::c_char,
+    pub name_size: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of sirius_named_expression",
+    ][::core::mem::size_of::<sirius_named_expression>() - 24usize];
+    [
+        "Alignment of sirius_named_expression",
+    ][::core::mem::align_of::<sirius_named_expression>() - 8usize];
+    [
+        "Offset of field: sirius_named_expression::expression",
+    ][::core::mem::offset_of!(sirius_named_expression, expression) - 0usize];
+    [
+        "Offset of field: sirius_named_expression::name",
+    ][::core::mem::offset_of!(sirius_named_expression, name) - 8usize];
+    [
+        "Offset of field: sirius_named_expression::name_size",
+    ][::core::mem::offset_of!(sirius_named_expression, name_size) - 16usize];
+};
+/// Fixed-width aggregate function selector.
+pub type sirius_aggregate_function = u32;
+pub const SIRIUS_AGGREGATE_COUNT_STAR: _bindgen_ty_7 = 1;
+pub const SIRIUS_AGGREGATE_SUM: _bindgen_ty_7 = 2;
+pub const SIRIUS_AGGREGATE_AVG: _bindgen_ty_7 = 3;
+pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_7 = 4;
+pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_7 = 5;
+pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_7 = 6;
+pub type _bindgen_ty_7 = ::core::ffi::c_uint;
+/** Fixed-width selector of what an aggregate computes from its input.
+ SIRIUS_AGGREGATE_SINGLE, the only phase, computes the final value of each measure from the
+ rows of the input.*/
+pub type sirius_aggregate_phase = u32;
+pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_8 = 1;
+pub type _bindgen_ty_8 = ::core::ffi::c_uint;
+/** Borrowed description of one aggregate output column. name follows the rules of a field
+ name; factories copy it.
+
+ COUNT_STAR counts the rows of a group and ignores column. It is Int64 and not nullable. Every
+ other function reads the input column at column:
+ - COUNT counts the values that are not NULL, of a column of any type. It is Int64 and not
+   nullable.
+ - MIN and MAX give the least and the greatest value of a column of any type, where false is
+   less than true. They have the column's type and are nullable. What they give over a Float64
+   column that holds NaN is not specified yet.
+ - SUM adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an Int64
+   column is Int64, the sum of a Float64 column is Float64, and both are nullable. A sum of
+   integers that does not fit in Int64 fails the query. A selector of the overflow behaviour,
+   an error or wrapping to begin with, is a later addition, as for sirius_expression_binary().
+ - AVG gives the mean of an Int32, Int64 or Float64 column. It is Float64 and nullable.
+
+ A SUM or an AVG of a column of another type is refused.*/
+#[repr(C)]
+pub struct sirius_measure {
+    pub function: sirius_aggregate_function,
+    pub column: usize,
+    pub name: *const ::core::ffi::c_char,
+    pub name_size: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of sirius_measure"][::core::mem::size_of::<sirius_measure>() - 32usize];
+    ["Alignment of sirius_measure"][::core::mem::align_of::<sirius_measure>() - 8usize];
+    [
+        "Offset of field: sirius_measure::function",
+    ][::core::mem::offset_of!(sirius_measure, function) - 0usize];
+    [
+        "Offset of field: sirius_measure::column",
+    ][::core::mem::offset_of!(sirius_measure, column) - 8usize];
+    [
+        "Offset of field: sirius_measure::name",
+    ][::core::mem::offset_of!(sirius_measure, name) - 16usize];
+    [
+        "Offset of field: sirius_measure::name_size",
+    ][::core::mem::offset_of!(sirius_measure, name_size) - 24usize];
+};
+/// Fixed-width selector of the direction of a sort key: least value first, or greatest.
+pub type sirius_sort_direction = u32;
+pub const SIRIUS_SORT_ASCENDING: _bindgen_ty_9 = 0;
+pub const SIRIUS_SORT_DESCENDING: _bindgen_ty_9 = 1;
+pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+/// Fixed-width selector of where the NULLs of a sort key go: after every value, or before.
+pub type sirius_null_order = u32;
+pub const SIRIUS_NULLS_LAST: _bindgen_ty_10 = 0;
+pub const SIRIUS_NULLS_FIRST: _bindgen_ty_10 = 1;
+pub type _bindgen_ty_10 = ::core::ffi::c_uint;
+/** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
+ its NULLs go.*/
+#[repr(C)]
+pub struct sirius_sort_key {
+    pub column: usize,
+    pub direction: sirius_sort_direction,
+    pub nulls: sirius_null_order,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of sirius_sort_key"][::core::mem::size_of::<sirius_sort_key>() - 16usize];
+    [
+        "Alignment of sirius_sort_key",
+    ][::core::mem::align_of::<sirius_sort_key>() - 8usize];
+    [
+        "Offset of field: sirius_sort_key::column",
+    ][::core::mem::offset_of!(sirius_sort_key, column) - 0usize];
+    [
+        "Offset of field: sirius_sort_key::direction",
+    ][::core::mem::offset_of!(sirius_sort_key, direction) - 8usize];
+    [
+        "Offset of field: sirius_sort_key::nulls",
+    ][::core::mem::offset_of!(sirius_sort_key, nulls) - 12usize];
 };
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
@@ -552,6 +672,79 @@ unsafe extern "C" {
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Compute one output column per expression, in the given order, for each row of the input.
+ Column references must belong to this exact input node. An output column has its
+ expression's type and nullability. column_count is at least 1 and names are unique.
+ ```c
+ sirius_named_expression columns[] = {{area, "area", 4}};
+ sirius_plan_node *projected = NULL;
+ sirius_status status = sirius_plan_project(filtered, columns, 1, &projected, NULL);
+ ```*/
+    pub fn sirius_plan_project(
+        input: *const sirius_plan_node,
+        columns: *const sirius_named_expression,
+        column_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Create a grouped aggregation, which computes final values from the rows of the input. phase
+ is SIRIUS_AGGREGATE_SINGLE; any other value is refused. keys are distinct zero-based input
+ column positions. The output schema is the key columns in the given order, as the input
+ declares them, followed by one column per measure. At least one key or measure is required,
+ and output names must be unique. With keys and no measure, the aggregate gives the distinct
+ keys: the output schema is the keys. Without keys the output is exactly one row, also over an
+ input of no rows: there a COUNT_STAR and a COUNT are 0 and every other measure is NULL. With
+ keys, an input of no rows gives no rows. input and out_node must not be NULL; keys may be
+ NULL when key_count is zero, and measures when measure_count is zero.
+ ```c
+ size_t key = 0;
+ sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+ sirius_plan_node *counted = NULL;
+ sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_SINGLE, &key, 1,
+ &count, 1, &counted, NULL);
+ ```*/
+    pub fn sirius_plan_aggregate(
+        input: *const sirius_plan_node,
+        phase: sirius_aggregate_phase,
+        keys: *const usize,
+        key_count: usize,
+        measures: *const sirius_measure,
+        measure_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Order the rows of the input by the keys, the first key most significant. The node keeps
+ its input's schema. key_count is at least 1, and a column is a key at most once.
+ ```c
+ sirius_sort_key keys[] = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST},
+                           {1, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_FIRST}};
+ sirius_plan_node *sorted = NULL;
+ sirius_status status = sirius_plan_sort(merged, keys, 2, &sorted, NULL);
+ ```*/
+    pub fn sirius_plan_sort(
+        input: *const sirius_plan_node,
+        keys: *const sirius_sort_key,
+        key_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Keep the first limit rows of the input in the order of the keys, the first key most
+ significant. The node keeps its input's schema. key_count and limit are at least 1, and a
+ column is a key at most once.
+ ```c
+ sirius_sort_key keys[] = {{0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_LAST},
+                           {1, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
+ sirius_plan_node *first = NULL;
+ sirius_status status = sirius_plan_top_n(merged, 100, keys, 2, &first, NULL);
+ ```*/
+    pub fn sirius_plan_top_n(
+        input: *const sirius_plan_node,
+        limit: u64,
+        keys: *const sirius_sort_key,
+        key_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Return the expression result type; zero for NULL.
  ```c
  sirius_data_type type = sirius_expression_type(predicate);
@@ -571,7 +764,7 @@ unsafe extern "C" {
     pub fn sirius_plan_node_get_kind(
         node: *const sirius_plan_node,
     ) -> sirius_plan_node_kind;
-    /** Borrow the input of a filter; NULL for a scan or NULL node. The returned node is
+    /** Borrow the input of a node that has one; NULL for a scan or a NULL node. The returned node is
  owned by node. Retain it before releasing node if it is needed independently.
  ```c
  sirius_plan_node *input = sirius_plan_node_input(filtered);
@@ -623,8 +816,10 @@ unsafe extern "C" {
     /** Borrow a NUL-terminated, human-readable description until plan is released.
  Returns an empty string for NULL. Names and local paths are escaped. Only a scan location
  accepted as S3 is shown as `s3://<redacted>` instead of its bucket or key; a local path that
- resembles an S3 URI is still displayed as a path. Formatting is diagnostic, not a
- serialization format or stable machine-readable interface.
+ resembles an S3 URI is still displayed as a path. A plan of one file scan and filters is
+ printed as an indented chain; any other plan is printed as a tree, one operator per line,
+ root first. Both end with a line that gives the output schema of the root. Formatting is
+ diagnostic, not a serialization format or stable machine-readable interface.
  ```c
  const char *description = sirius_plan_describe(plan);
  ```*/

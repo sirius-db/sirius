@@ -20,11 +20,12 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * A plan is a Parquet scan of a local file or of an S3 object, and filters over it. Expressions
- * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests,
- * casts and calls of the builtin functions `like`, `year` and `substring`. Each node retains
- * its input. Nodes are never fused or reordered. Node chains and expression trees are limited
- * to 256 levels to bound traversal and destruction stack use.
+ * A plan is a tree of nodes. Its leaf is a Parquet scan of a local file or of an S3 object. Over
+ * it are filters, project nodes, aggregates, sorts and top-N nodes. Expressions are column
+ * references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests, casts and
+ * calls of the builtin functions `like`, `year` and `substring`. Each node retains its input.
+ * Nodes are never fused or reordered. Node chains and expression trees are limited to 256
+ * levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -43,7 +44,14 @@ typedef struct sirius_expression sirius_expression;
 typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
-enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2 };
+enum {
+  SIRIUS_NODE_PARQUET_SCAN = 1,
+  SIRIUS_NODE_FILTER       = 2,
+  SIRIUS_NODE_AGGREGATE    = 3,
+  SIRIUS_NODE_PROJECT      = 4,
+  SIRIUS_NODE_SORT         = 5,
+  SIRIUS_NODE_TOP_N        = 6
+};
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
 enum {
@@ -353,6 +361,134 @@ SIRIUS_EXPORT sirius_status sirius_expression_call(const char* name,
                                                    size_t argument_count,
                                                    sirius_expression** out_expression,
                                                    sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrowed descriptor of one output column of a project node: an expression and its name, as
+ * for a field name. */
+typedef struct sirius_named_expression {
+  const sirius_expression* expression;
+  const char* name;
+  size_t name_size;
+} sirius_named_expression;
+/** Compute one output column per expression, in the given order, for each row of the input.
+ * Column references must belong to this exact input node. An output column has its
+ * expression's type and nullability. column_count is at least 1 and names are unique.
+ * @code{.c}
+ * sirius_named_expression columns[] = {{area, "area", 4}};
+ * sirius_plan_node *projected = NULL;
+ * sirius_status status = sirius_plan_project(filtered, columns, 1, &projected, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_project(const sirius_plan_node* input,
+                                                const sirius_named_expression* columns,
+                                                size_t column_count,
+                                                sirius_plan_node** out_node,
+                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width aggregate function selector. */
+typedef uint32_t sirius_aggregate_function;
+enum {
+  SIRIUS_AGGREGATE_COUNT_STAR = 1,
+  SIRIUS_AGGREGATE_SUM        = 2,
+  SIRIUS_AGGREGATE_AVG        = 3,
+  SIRIUS_AGGREGATE_MIN        = 4,
+  SIRIUS_AGGREGATE_MAX        = 5,
+  SIRIUS_AGGREGATE_COUNT      = 6
+};
+/** Fixed-width selector of what an aggregate computes from its input.
+ * SIRIUS_AGGREGATE_SINGLE, the only phase, computes the final value of each measure from the
+ * rows of the input. */
+typedef uint32_t sirius_aggregate_phase;
+enum { SIRIUS_AGGREGATE_SINGLE = 1 };
+/** Borrowed description of one aggregate output column. name follows the rules of a field
+ * name; factories copy it.
+ *
+ * COUNT_STAR counts the rows of a group and ignores column. It is Int64 and not nullable. Every
+ * other function reads the input column at column:
+ * - COUNT counts the values that are not NULL, of a column of any type. It is Int64 and not
+ *   nullable.
+ * - MIN and MAX give the least and the greatest value of a column of any type, where false is
+ *   less than true. They have the column's type and are nullable. What they give over a Float64
+ *   column that holds NaN is not specified yet.
+ * - SUM adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an Int64
+ *   column is Int64, the sum of a Float64 column is Float64, and both are nullable. A sum of
+ *   integers that does not fit in Int64 fails the query. A selector of the overflow behaviour,
+ *   an error or wrapping to begin with, is a later addition, as for sirius_expression_binary().
+ * - AVG gives the mean of an Int32, Int64 or Float64 column. It is Float64 and nullable.
+ *
+ * A SUM or an AVG of a column of another type is refused.
+ */
+typedef struct sirius_measure {
+  sirius_aggregate_function function;
+  size_t column;
+  const char* name;
+  size_t name_size;
+} sirius_measure;
+/** Create a grouped aggregation, which computes final values from the rows of the input. phase
+ * is SIRIUS_AGGREGATE_SINGLE; any other value is refused. keys are distinct zero-based input
+ * column positions. The output schema is the key columns in the given order, as the input
+ * declares them, followed by one column per measure. At least one key or measure is required,
+ * and output names must be unique. With keys and no measure, the aggregate gives the distinct
+ * keys: the output schema is the keys. Without keys the output is exactly one row, also over an
+ * input of no rows: there a COUNT_STAR and a COUNT are 0 and every other measure is NULL. With
+ * keys, an input of no rows gives no rows. input and out_node must not be NULL; keys may be
+ * NULL when key_count is zero, and measures when measure_count is zero.
+ * @code{.c}
+ * size_t key = 0;
+ * sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+ * sirius_plan_node *counted = NULL;
+ * sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_SINGLE, &key, 1,
+ * &count, 1, &counted, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
+                                                  sirius_aggregate_phase phase,
+                                                  const size_t* keys,
+                                                  size_t key_count,
+                                                  const sirius_measure* measures,
+                                                  size_t measure_count,
+                                                  sirius_plan_node** out_node,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of the direction of a sort key: least value first, or greatest. */
+typedef uint32_t sirius_sort_direction;
+enum { SIRIUS_SORT_ASCENDING = 0, SIRIUS_SORT_DESCENDING = 1 };
+/** Fixed-width selector of where the NULLs of a sort key go: after every value, or before. */
+typedef uint32_t sirius_null_order;
+enum { SIRIUS_NULLS_LAST = 0, SIRIUS_NULLS_FIRST = 1 };
+/** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
+ * its NULLs go. */
+typedef struct sirius_sort_key {
+  size_t column;
+  sirius_sort_direction direction;
+  sirius_null_order nulls;
+} sirius_sort_key;
+/** Order the rows of the input by the keys, the first key most significant. The node keeps
+ * its input's schema. key_count is at least 1, and a column is a key at most once.
+ * @code{.c}
+ * sirius_sort_key keys[] = {{0, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST},
+ *                           {1, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_FIRST}};
+ * sirius_plan_node *sorted = NULL;
+ * sirius_status status = sirius_plan_sort(merged, keys, 2, &sorted, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_sort(const sirius_plan_node* input,
+                                             const sirius_sort_key* keys,
+                                             size_t key_count,
+                                             sirius_plan_node** out_node,
+                                             sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Keep the first limit rows of the input in the order of the keys, the first key most
+ * significant. The node keeps its input's schema. key_count and limit are at least 1, and a
+ * column is a key at most once.
+ * @code{.c}
+ * sirius_sort_key keys[] = {{0, SIRIUS_SORT_DESCENDING, SIRIUS_NULLS_LAST},
+ *                           {1, SIRIUS_SORT_ASCENDING, SIRIUS_NULLS_LAST}};
+ * sirius_plan_node *first = NULL;
+ * sirius_status status = sirius_plan_top_n(merged, 100, keys, 2, &first, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_top_n(const sirius_plan_node* input,
+                                              uint64_t limit,
+                                              const sirius_sort_key* keys,
+                                              size_t key_count,
+                                              sirius_plan_node** out_node,
+                                              sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);
@@ -374,7 +510,7 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a filter; NULL for a scan or NULL node. The returned node is
+/** Borrow the input of a node that has one; NULL for a scan or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);
@@ -427,8 +563,10 @@ SIRIUS_EXPORT sirius_plan_node* sirius_plan_root(const sirius_plan* plan) SIRIUS
 /** Borrow a NUL-terminated, human-readable description until plan is released.
  * Returns an empty string for NULL. Names and local paths are escaped. Only a scan location
  * accepted as S3 is shown as `s3://<redacted>` instead of its bucket or key; a local path that
- * resembles an S3 URI is still displayed as a path. Formatting is diagnostic, not a
- * serialization format or stable machine-readable interface.
+ * resembles an S3 URI is still displayed as a path. A plan of one file scan and filters is
+ * printed as an indented chain; any other plan is printed as a tree, one operator per line,
+ * root first. Both end with a line that gives the output schema of the root. Formatting is
+ * diagnostic, not a serialization format or stable machine-readable interface.
  * @code{.c}
  * const char *description = sirius_plan_describe(plan);
  * @endcode
