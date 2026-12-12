@@ -22,17 +22,21 @@
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/key_preparation.hpp"
 
-#include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/filling.hpp>
-#include <cudf/hashing.hpp>
 #include <cudf/partitioning.hpp>
-#include <cudf/scalar/scalar.hpp>
-#include <cudf/search.hpp>
-#include <cudf/sorting.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/version_config.hpp>
+
+#if CUDF_VERSION_LT(27, 2, 0)
+#include <cudf/binaryop.hpp>
+#include <cudf/filling.hpp>
+#include <cudf/hashing.hpp>
+#include <cudf/scalar/scalar.hpp>
+#include <cudf/search.hpp>
+#include <cudf/sorting.hpp>
+#endif
 
 #include <cuda_runtime.h>
 
@@ -46,6 +50,7 @@ namespace op {
 
 namespace {
 
+#if CUDF_VERSION_LT(27, 2, 0)
 /// The reordered table and the start offset of each partition, as `cudf::hash_partition` returns
 /// them.
 using hash_partition_result = std::pair<std::unique_ptr<cudf::table>, std::vector<cudf::size_type>>;
@@ -117,6 +122,7 @@ hash_partition_result stable_hash_partition(cudf::table_view const& input,
   stream.sync();
   return {std::move(reordered), std::move(offsets)};
 }
+#endif
 
 /// @p input with its dictionary carriers in @p key_indices decoded, so their rows hash as they do
 /// in batches that carry their strings. The decoded columns are appended to @p owners.
@@ -146,6 +152,7 @@ bool costly_carrier(cudf::column const& column, int num_partitions, std::size_t 
          dictionary_keys_bytes(column) * static_cast<std::size_t>(num_partitions) > batch_bytes / 8;
 }
 
+#if CUDF_VERSION_LT(27, 2, 0)
 /// @p table with its costly carriers (see costly_carrier) decoded.
 std::unique_ptr<cudf::table> decode_costly_carriers(std::unique_ptr<cudf::table> table,
                                                     int num_partitions,
@@ -161,6 +168,7 @@ std::unique_ptr<cudf::table> decode_costly_carriers(std::unique_ptr<cudf::table>
   }
   return std::make_unique<cudf::table>(std::move(columns));
 }
+#endif
 
 }  // namespace
 
@@ -180,13 +188,154 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
     throw std::runtime_error("`num_partitions` in `hash_partition()` should be at least 2");
   }
 
+  auto const mr = memory_space.get_default_allocator();
   std::vector<std::unique_ptr<cudf::column>> decoded_keys;
-  auto input_table = decode_carrier_keys(get_cudf_table_view(input),
-                                         partition_key_idx,
-                                         decoded_keys,
-                                         stream,
-                                         memory_space.get_default_allocator());
+  auto input_table =
+    decode_carrier_keys(get_cudf_table_view(input), partition_key_idx, decoded_keys, stream, mr);
 
+  auto cast_hash_key = [&](cudf::column_view const& key,
+                           cudf::data_type target_type) -> std::unique_ptr<cudf::column> {
+    // A HUGEINT key (DECIMAL128, scale 0) hashes as its INT64 wrap, like a BIGINT key; that is
+    // a hash-only conversion, not a carrier restore.
+    bool const hugeint_to_int64 =
+      key.type() == hugeint_carrier_type() && target_type.id() == cudf::type_id::INT64;
+    return hugeint_to_int64 ? cudf::cast(key, target_type, stream, mr)
+                            : restore_prepared_key(key, target_type, stream, mr);
+  };
+
+#if !CUDF_VERSION_LT(27, 2, 0)
+  std::vector<std::unique_ptr<cudf::column>> owned_cast_cols;
+  std::vector<cudf::column_view> key_views;
+  key_views.reserve(partition_key_idx.size());
+  for (auto const idx : partition_key_idx) {
+    key_views.push_back(input_table.column(idx));
+  }
+  for (size_t i = 0; i < partition_key_cast_types.size(); i++) {
+    if (partition_key_cast_types[i].id() != cudf::type_id::EMPTY) {
+      auto cast_col =
+        cast_hash_key(input_table.column(partition_key_idx[i]), partition_key_cast_types[i]);
+      if (!cast_col) { continue; }
+      key_views[i] = cast_col->view();
+      owned_cast_cols.push_back(std::move(cast_col));
+    }
+  }
+
+  // Clear any stale sticky CUDA error before CUB dispatch inside hash_partition_indices.
+  (void)cudaGetLastError();
+
+  bool keep_input_order = false;
+  if (preserve_input_order && key_views.size() == 1) {
+    auto const& key  = key_views[0];
+    keep_input_order = cudf::is_fixed_width(key.type()) && !cudf::is_floating_point(key.type()) &&
+                       keys_ascending(key, stream);
+  }
+  auto const order =
+    keep_input_order ? cudf::partition_order::STABLE : cudf::partition_order::UNSTABLE;
+  auto [gather_map, offsets] = cudf::hash_partition_indices(cudf::table_view(key_views),
+                                                            num_partitions,
+                                                            order,
+                                                            cudf::hash_id::HASH_MURMUR3,
+                                                            seed,
+                                                            stream,
+                                                            mr);
+  owned_cast_cols.clear();
+
+  std::vector<cudf::size_type> slice_indices;
+  slice_indices.reserve(static_cast<std::size_t>(num_partitions) * 2);
+  for (int i = 0; i < num_partitions; ++i) {
+    slice_indices.push_back(offsets[i]);
+    slice_indices.push_back(offsets[i + 1]);
+  }
+  auto const map_slices = cudf::slice(gather_map->view(), slice_indices, stream);
+
+  // Decode non-key dictionary carriers whose key buffer would be duplicated too many times across
+  // partitions, probing one non-empty partition so key size is known without a device sync.
+  std::vector<cudf::column_view> gather_cols(input_table.begin(), input_table.end());
+  std::vector<std::unique_ptr<cudf::column>> decoded_carriers;
+  if (input_table.num_rows() > 0) {
+    int probe_part = -1;
+    for (int i = 0; i < num_partitions; ++i) {
+      if (offsets[i + 1] > offsets[i]) {
+        probe_part = i;
+        break;
+      }
+    }
+    auto const batch_bytes = input.get_data()->get_size_in_bytes();
+    for (cudf::size_type c = 0; probe_part >= 0 && c < input_table.num_columns(); ++c) {
+      if (gather_cols[c].type().id() != cudf::type_id::DICTIONARY32) { continue; }
+      auto probe = cudf::gather(cudf::table_view({gather_cols[c]}),
+                                map_slices[probe_part],
+                                cudf::out_of_bounds_policy::DONT_CHECK,
+                                stream,
+                                mr);
+      if (costly_carrier(probe->get_column(0), num_partitions, batch_bytes)) {
+        probe.reset();
+        decoded_carriers.push_back(decode_dictionary_carrier(gather_cols[c], stream, mr));
+        gather_cols[c] = decoded_carriers.back()->view();
+      }
+    }
+  }
+  cudf::table_view const gather_table(gather_cols);
+
+  auto const num_cols = gather_table.num_columns();
+  std::vector<cudf::size_type> col_major_idx;
+  std::vector<cudf::size_type> batched_idx;
+  col_major_idx.reserve(static_cast<std::size_t>(num_cols));
+  batched_idx.reserve(static_cast<std::size_t>(num_cols));
+  for (cudf::size_type c = 0; c < num_cols; ++c) {
+    auto const& col = gather_table.column(c);
+    if (cudf::is_fixed_width(col.type()) && !col.nullable()) {
+      col_major_idx.push_back(c);
+    } else {
+      batched_idx.push_back(c);
+    }
+  }
+
+  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
+  output_batches.reserve(num_partitions);
+  if (col_major_idx.empty()) {
+    for (int i = 0; i < num_partitions; ++i) {
+      auto output_partition = cudf::gather(
+        gather_table, map_slices[i], cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+      output_batches.push_back(
+        make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
+    }
+    return output_batches;
+  }
+
+  std::vector<std::vector<std::unique_ptr<cudf::column>>> output_columns(num_partitions);
+  for (auto& cols : output_columns) {
+    cols.resize(static_cast<std::size_t>(num_cols));
+  }
+  // Gather non-nullable fixed-width columns one column at a time across all partitions so each
+  // column stays resident in L2 without per-call bitmask or string offset syncs.
+  for (auto const c : col_major_idx) {
+    cudf::table_view const single({gather_table.column(c)});
+    for (int i = 0; i < num_partitions; ++i) {
+      auto gathered =
+        cudf::gather(single, map_slices[i], cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+      output_columns[i][c] = std::move(gathered->release()[0]);
+    }
+  }
+  if (!batched_idx.empty()) {
+    auto const batched_view = gather_table.select(batched_idx);
+    for (int i = 0; i < num_partitions; ++i) {
+      auto gathered = cudf::gather(
+        batched_view, map_slices[i], cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+      auto cols = gathered->release();
+      for (std::size_t k = 0; k < batched_idx.size(); ++k) {
+        output_columns[i][batched_idx[k]] = std::move(cols[k]);
+      }
+    }
+  }
+  gather_map.reset();
+  for (int i = 0; i < num_partitions; ++i) {
+    auto output_partition = std::make_unique<cudf::table>(std::move(output_columns[i]));
+    output_batches.push_back(
+      make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
+  }
+  return output_batches;
+#else
   // When a join condition has mixed key types (e.g. INT32 vs INT64), cuDF's murmur3 hash
   // produces different values for the same integer in different representations. We apply the
   // same cast that the join condition uses so both sides hash identically. Cast key columns are
@@ -201,17 +350,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   std::vector<int> effective_key_idx = partition_key_idx;
   for (size_t i = 0; i < partition_key_cast_types.size(); i++) {
     if (partition_key_cast_types[i].id() != cudf::type_id::EMPTY) {
-      auto const key = input_table.column(partition_key_idx[i]);
-      // A HUGEINT key (DECIMAL128, scale 0) hashes as its INT64 wrap, like a BIGINT key; that is
-      // a hash-only conversion, not a carrier restore.
-      bool const hugeint_to_int64 = key.type() == hugeint_carrier_type() &&
-                                    partition_key_cast_types[i].id() == cudf::type_id::INT64;
       auto cast_col =
-        hugeint_to_int64
-          ? cudf::cast(
-              key, partition_key_cast_types[i], stream, memory_space.get_default_allocator())
-          : restore_prepared_key(
-              key, partition_key_cast_types[i], stream, memory_space.get_default_allocator());
+        cast_hash_key(input_table.column(partition_key_idx[i]), partition_key_cast_types[i]);
       if (!cast_col) { continue; }
       effective_key_idx[i] = static_cast<int>(all_col_views.size());
       all_col_views.push_back(cast_col->view());
@@ -287,6 +427,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   }
 
   return output_batches;
+#endif
 }
 
 std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::evenly_partition(
