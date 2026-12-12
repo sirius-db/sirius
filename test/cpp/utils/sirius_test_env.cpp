@@ -33,13 +33,20 @@
 
 namespace sirius::test {
 
+std::filesystem::path test_project_root()
+{
+  if (auto const* root = std::getenv("SIRIUS_TEST_PROJECT_ROOT"); root && *root) {
+    return std::filesystem::absolute(root);
+  }
+  return SIRIUS_PROJECT_ROOT;
+}
+
 std::filesystem::path integration_config_path()
 {
   if (auto const* path = std::getenv("SIRIUS_TEST_INTEGRATION_CONFIG"); path && *path) {
     return std::filesystem::absolute(path);
   }
-  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "integration" /
-         "integration.yaml";
+  return test_project_root() / "test" / "cpp" / "integration" / "integration.yaml";
 }
 
 namespace {

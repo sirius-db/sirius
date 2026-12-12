@@ -225,7 +225,7 @@ int main(int argc, char* argv[])
   auto scan_config_path =
     child_config_override != nullptr
       ? std::filesystem::path(child_config_override)
-      : std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "scan" / "memory.yaml";
+      : sirius::test::test_project_root() / "test" / "cpp" / "scan" / "memory.yaml";
   sirius::test::shared_test_env scan_env(scan_config_path);
   scan_env.pause();
   sirius::test::g_shared_env = &scan_env;
@@ -239,8 +239,8 @@ int main(int argc, char* argv[])
 
   // 2-GPU integration env. The listener activates it for [integration][multi_gpu]
   // cases and keeps it active across adjacent cases.
-  auto integration_config_2gpu_path = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" /
-                                      "integration" / "integration-2gpu.yaml";
+  auto integration_config_2gpu_path =
+    sirius::test::test_project_root() / "test" / "cpp" / "integration" / "integration-2gpu.yaml";
   int _dev_count = 0;
   cudaGetDeviceCount(&_dev_count);
   std::optional<sirius::test::shared_test_env> integration_env_2gpu_holder;
