@@ -1520,3 +1520,57 @@ TEST_CASE("C++ exchange ports carry the states of a partial aggregate to a final
             .aggregate(AggregatePhase::final, keys, merged),
           "Final aggregate input has no states");
 }
+
+TEST_CASE("C++ runtime filter sinks and sources name a filter and a column of their input",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field line_fields[]  = {{"l_orderkey", DataType::int64, true},
+                          {"l_suppkey", DataType::int64, true}};
+  Field order_fields[] = {{"o_orderkey", DataType::int64, true},
+                          {"o_custkey", DataType::int64, true}};
+  auto lines           = split_scan("lineitem", line_fields);
+  auto orders          = split_scan("orders", order_fields);
+
+  // Two sources over one scan, each of another filter. A source keeps the columns of its input.
+  auto waited = lines.runtime_filter_source(2, 1, FilterWait::build).value();
+  CHECK(waited.kind() == PlanNodeKind::runtime_filter_source);
+  CHECK(waited.input().value().kind() == PlanNodeKind::parquet_split_scan);
+  auto nested = waited.runtime_filter_source(5, 0, FilterWait::never).value();
+  CHECK(nested.input().value().kind() == PlanNodeKind::runtime_filter_source);
+  CHECK(columns_of(nested) == "l_orderkey? l_suppkey?");
+
+  // The sink of filter 5 lets its rows pass, with their columns, to the join that reads them.
+  auto held = orders.runtime_filter_sink(5, 0).value();
+  CHECK(held.kind() == PlanNodeKind::runtime_filter_sink);
+  CHECK(held.input().value().kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(columns_of(held) == "o_orderkey? o_custkey?");
+  std::size_t key[] = {0};
+  auto joined = nested.hash_join(held, JoinType::inner, JoinBuildSide::right, key, key).value();
+  CHECK(columns_of(joined) == "l_orderkey? l_suppkey? o_orderkey? o_custkey?");
+  CHECK(describe(joined) ==
+        "HashJoin inner [l_orderkey] = [o_orderkey] build=right\n"
+        "├─ RuntimeFilterSource filter=5 column=l_orderkey wait=never\n"
+        "│  └─ RuntimeFilterSource filter=2 column=l_suppkey wait=build\n"
+        "│     └─ Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits\n"
+        "└─ RuntimeFilterSink filter=5 column=o_orderkey\n"
+        "   └─ Scan orders [o_orderkey, o_custkey]  shards=explicit_splits\n"
+        "Output: \"l_orderkey\": Int64?, \"l_suppkey\": Int64?, \"o_orderkey\": Int64?, "
+        "\"o_custkey\": Int64?\n");
+  // A plan can hold a source and no sink of its filter.
+  CHECK(describe(waited) ==
+        "RuntimeFilterSource filter=2 column=l_suppkey wait=build\n"
+        "└─ Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits\n"
+        "Output: \"l_orderkey\": Int64?, \"l_suppkey\": Int64?\n");
+
+  // A column the input has not, a wait that is neither of the two, and a terminal as the input.
+  refused(orders.runtime_filter_sink(5, 2), "Runtime filter column is out of range");
+  refused(lines.runtime_filter_source(5, 2, FilterWait::never),
+          "Runtime filter column is out of range");
+  refused(lines.runtime_filter_source(5, 0, static_cast<FilterWait>(2)),
+          "Unknown runtime filter wait");
+  auto const result = joined.output("result").value();
+  refused(result.runtime_filter_sink(5, 0), "A terminal node cannot be an input");
+  refused(result.runtime_filter_source(5, 0, FilterWait::never),
+          "A terminal node cannot be an input");
+}
