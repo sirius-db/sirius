@@ -229,7 +229,7 @@ The builtin cucascade fast converter submits an entire batch's GPU→HOST copies
 
 ### Spill Compression
 
-**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`
+**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`, `src/downgrade/spill_io_stats.hpp`
 
 With `compression.enable_spill_compression` on, `convertible_data_batch::convert` first offers a GPU batch of at least `spill_min_batch_bytes` to the Simpatico converters when it moves to the HOST or DISK tier, and falls back to the uncompressed converters when they decline or fail, so the feature can only change how a batch is stored, never whether it spills:
 
@@ -250,6 +250,21 @@ after the last owner is destroyed. Compression gates, uncompressed fallback and 
 OOM decoding are unchanged.
 
 The compressed host representation decodes with the converter `pin_table` already uses. Each column's plan follows from its type and a prefix sample: fixed-width columns up to 8 GiB are bitpacked (bitpack's encode scratch holds a column at full width as 2^31 32-bit words at most; larger ones are stored as is). Integer-valued columns up to 64 bits (integers, decimals, chrono types) copy a 64K-row prefix to the host and estimate the size of bitpack, delta → bitpack and delta → rle → bitpack from per-1024-value-chunk bit widths; a delta plan is used when it is estimated at least 10% smaller, which is the case for sorted join and group keys, especially those with repeats. The choice is made per batch, not cached: it costs about a millisecond per column. Strings are dictionary-encoded when a sample has few distinct values and otherwise split into ans-coded chars and delta → bitpack offsets, anything else is stored as is. The encode allocates from the GPU pool the batch is being evicted from, so it runs under a reservation of `spill_encode_reserve_fraction` of the batch's size, attached to the allocation tracker for the encode's duration. Under per-thread tracking the reservation covers the column-parallel encode on the stream pool; under per-stream tracking it covers only the downgrade stream, so the encode runs on that stream alone. The batch spills uncompressed when the reservation is not grantable, when every column's plan stores it as is (the encode would only copy the batch), or when the compressed form exceeds `spill_max_compressed_fraction` of the batch. A spilled compressed batch reports its compressed size from `get_size_in_bytes()`, so code that sizes GPU work from waiting batches (the PARTITION operator's partition count, CONCAT's `concat_batch_bytes` grouping) uses `get_uncompressed_data_size_in_bytes()`, the size the task will decode to. Decoding back to the GPU reserves the batch's uncompressed size, and a decode that runs out of device memory or streams throws `rmm::out_of_memory`, which the executor reschedules like any other OOM.
+
+**Counters.** The downgrade executor's request lines count the bytes a downgrade frees in the
+tier it relieves, which for a batch stored compressed is not what reaches the host pool or the
+disk. `sirius::spill::io_stats` (`src/downgrade/spill_io_stats.hpp`) counts both directions in
+stored bytes: batches moved to host and to disk (source and stored bytes, so a compressed file
+counts as its file size), GPU batches stored compressed (input and output bytes), batches that
+qualified and were stored uncompressed (no headroom, too small a saving, failed encode), what
+the encodes reserved and the peak they allocated, and whole batches converted back to the GPU
+from host and from disk (stored and decoded bytes). `SiriusContext` logs them as one
+`[spill_io]` line at the end of every query and resets them. The counters belong to the
+process, not to a query: with queries running at the same time, a line holds what any of them
+moved since the line before it. They cover the conversions of
+`convertible_data_batch::convert` and the conversion to the GPU in `lock_and_prepare_batch`.
+A scan's decode of pinned data, the memory prefetcher and the conversion to a HOST space in
+`lock_and_prepare_batch` are not counted.
 
 ### Candidate Selection Strategy
 
