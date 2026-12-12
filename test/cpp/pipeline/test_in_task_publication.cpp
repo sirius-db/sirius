@@ -27,8 +27,11 @@
 #include "pipeline/query_retirement_test_utils.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/task_scheduler.hpp"
+#include "sirius_config.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "utils/telemetry_utils.hpp"
+
+#include <cudf/reduction/distinct_count.hpp>
 
 #include <rmm/aligned.hpp>
 #include <rmm/error.hpp>
@@ -228,7 +231,9 @@ struct harness {
   std::unique_ptr<sirius::creator::task_creator> creator;
   std::uint64_t next_task_id = 1;
 
-  explicit harness(std::size_t devices = 1, bool per_stream = false)
+  explicit harness(std::size_t devices              = 1,
+                   bool per_stream                  = false,
+                   std::uint64_t concat_batch_bytes = 0)
     : memory{{.devices             = devices,
               .per_stream_tracking = per_stream,
               .gpu_resource_factory =
@@ -259,7 +264,11 @@ struct harness {
     receiver->operator_id  = 3;
     partition->set_fixed_layout(sirius::test::operator_utils::fixed_hash_layout(2));
 
-    pipeline = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
+    // concat_batch_bytes 0 keeps one batch per task: most tests schedule each contribution alone.
+    auto params                = std::make_shared<sirius::operator_params>();
+    params->concat_batch_bytes = concat_batch_bytes;
+    pipeline                   = std::make_shared<pl::sirius_pipeline>(
+      pl::pipeline_build_context{nullptr, 1, std::move(params)});
     pipeline->set_pipeline_id(7);
     pl::sirius_pipeline_build_state state;
     state.set_pipeline_source(*pipeline, *partition);
@@ -294,6 +303,17 @@ struct harness {
     }
   }
 
+  auto next_task(std::shared_ptr<retry_record> record = std::make_shared<retry_record>())
+  {
+    auto data = partition->get_next_task_input_data();
+    REQUIRE(data);
+    return std::make_unique<observed_task>(
+      next_task_id++,
+      std::make_unique<pl::gpu_pipeline_task_local_state>(std::move(data)),
+      global,
+      std::move(record));
+  }
+
   auto tasks(std::vector<acc::batch_ptr> const& batches,
              std::shared_ptr<retry_record> record = std::make_shared<retry_record>())
   {
@@ -302,13 +322,7 @@ struct harness {
     }
     std::vector<std::unique_ptr<observed_task>> result;
     for (std::size_t i = 0; i < batches.size(); ++i) {
-      auto data = partition->get_next_task_input_data();
-      REQUIRE(data);
-      result.push_back(std::make_unique<observed_task>(
-        next_task_id++,
-        std::make_unique<pl::gpu_pipeline_task_local_state>(std::move(data)),
-        global,
-        record));
+      result.push_back(next_task(record));
     }
     REQUIRE(memory.stats.snapshot().accumulations_started == 1);
     return result;
@@ -513,6 +527,115 @@ TEST_CASE("the elected PARTITION task publishes before its first repository depo
   REQUIRE(test.memory.stats.snapshot().accumulation_completed_contributions == 2);
   REQUIRE(test.memory.stats.snapshot().accumulation_publications_finished == 1);
   test.memory.require_members({first, second});
+}
+
+TEST_CASE("a PARTITION task over several build batches contributes each once and publishes",
+          "[pipeline][dynamic_filter][in_task_publication]")
+{
+  harness test{1, false, sirius::config::DEFAULT_CONCAT_BATCH_BYTES};
+  auto const first  = test.memory.make_batch(0, 0, 2000);
+  auto const second = test.memory.make_batch(0, 5000, 2000);
+  test.partition->push_data_batch("default", first);
+  test.partition->push_data_batch("default", second);
+  auto task = test.next_task();
+  std::atomic<std::size_t> task_batches{0};
+  test.partition->before_execute = [&](op::operator_data const& input, ::cuda::stream_ref) {
+    task_batches.store(
+      dynamic_cast<op::pipelineable_operator_data const&>(input).get_data_batches().size());
+  };
+  std::vector<std::pair<bool, std::size_t>> snapshots;
+  test.output.before_deposit = [&] {
+    auto snapshot = test.memory.channel->snapshot();
+    snapshots.emplace_back(snapshot.terminal(), snapshot.entries().size());
+  };
+  test.start();
+  absl::Cleanup stop = [&] { test.scheduler->stop(); };
+  test.schedule(std::move(task));
+  test.wait_completed(1);
+  sirius::test::retire_scheduler_query(
+    test.lifecycle, *test.scheduler, test.pipeline->get_query_id(), true, test.creator.get());
+  REQUIRE(task_batches.load() == 2);
+  // One output batch per partition, each deposited after the publication.
+  REQUIRE(snapshots.size() == 2);
+  REQUIRE((snapshots[0] == std::pair<bool, std::size_t>{true, 2}));
+  REQUIRE((snapshots[1] == std::pair<bool, std::size_t>{true, 2}));
+  auto const counters = test.memory.stats.snapshot();
+  REQUIRE(counters.accumulation_completed_contributions == 2);
+  REQUIRE(counters.accumulation_duplicate_contributions == 0);
+  REQUIRE(counters.accumulation_publications_finished == 1);
+  test.memory.require_members({first, second});
+}
+
+TEST_CASE("a PARTITION task over several batches retried after an OOM deposits each row once",
+          "[pipeline][dynamic_filter][in_task_publication][memory][partition_input_group]")
+{
+  // With the filter, the first allocation of the scatter is refused: both batches have contributed
+  // by then. Without it, the last allocation before the first deposit is: every input is hashed
+  // and all but the last output are built by then.
+  bool const with_filter = GENERATE(true, false);
+  // Runs one task over two batches and refuses its allocation number @p refuse_at (0: none).
+  // Returns the allocations of the first attempt up to its first deposit.
+  auto const run = [&](std::size_t refuse_at) {
+    harness test{1, false, sirius::config::DEFAULT_CONCAT_BATCH_BYTES};
+    if (!with_filter) { test.tree.join->cancel_dynamic_filter_publication(); }
+    auto const first  = test.memory.make_batch(0, 0, 2000);
+    auto const second = test.memory.make_batch(0, 5000, 2000);
+    test.partition->push_data_batch("default", first);
+    test.partition->push_data_batch("default", second);
+    auto record = std::make_shared<retry_record>();
+    auto task   = test.next_task(record);
+    std::atomic<std::size_t> allocations{0};
+    std::atomic<bool> counting{false};
+    std::vector<std::size_t> attempts;
+    test.partition->before_execute = [&](op::operator_data const& input, ::cuda::stream_ref) {
+      attempts.push_back(
+        dynamic_cast<op::pipelineable_operator_data const&>(input).get_data_batches().size());
+      counting.store(record->retries.load() == 0);
+    };
+    test.output.before_deposit        = [&] { counting.store(false); };
+    test.allocations->before_allocate = [&](int, ::cuda::stream_ref, std::size_t) {
+      if (counting.load() && allocations.fetch_add(1) + 1 == refuse_at) {
+        throw rmm::out_of_memory{"refused PARTITION allocation"};
+      }
+    };
+    test.start();
+    absl::Cleanup stop       = [&] { test.scheduler->stop(); };
+    std::size_t const failed = refuse_at == 0 ? 0 : 1;
+    test.schedule(std::move(task));
+    test.wait_completed(1 + failed);
+    sirius::test::retire_scheduler_query(
+      test.lifecycle, *test.scheduler, test.pipeline->get_query_id(), true, test.creator.get());
+    test.allocations->before_allocate = {};
+    REQUIRE(record->retries.load() == failed);
+    // The retry takes the whole group again.
+    REQUIRE(attempts == std::vector<std::size_t>(1 + failed, 2));
+    // One output batch per partition, from the attempt that succeeded alone.
+    REQUIRE(test.output.deposits.load() == 2);
+    cudf::size_type rows = 0;
+    cudf::size_type keys = 0;
+    for (std::size_t partition = 0; partition < test.output.num_partitions(); ++partition) {
+      while (auto batch = test.output.pop_next_data_batch(partition)) {
+        auto const view = sirius::get_cudf_table_view(*batch);
+        rows += view.num_rows();
+        keys += cudf::distinct_count(
+          view.column(0), cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID);
+      }
+    }
+    // The keys of the two batches are all different: none is doubled, none is lost.
+    REQUIRE(rows == 4000);
+    REQUIRE(keys == 4000);
+    if (with_filter) {
+      auto const counters = test.memory.stats.snapshot();
+      REQUIRE(counters.accumulation_completed_contributions == 2);
+      REQUIRE(counters.accumulation_duplicate_contributions == 2 * failed);
+      REQUIRE(counters.accumulation_publications_finished == 1);
+      test.memory.require_members({first, second});
+    }
+    return allocations.load();
+  };
+  auto const refuse_at = with_filter ? std::size_t{1} : run(0);
+  REQUIRE(refuse_at > 0);
+  run(refuse_at);
 }
 
 TEST_CASE("mandatory scatter OOM retries the elected identity through the executor",

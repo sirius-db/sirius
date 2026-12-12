@@ -26,6 +26,7 @@
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <algorithm>
 #include <map>
 
 using namespace sirius;
@@ -265,6 +266,122 @@ TEMPLATE_TEST_CASE("Hash partition keeps the order of a sorted key and places ke
       REQUIRE(partition_of_key.at(row[0]) == partition_idx);
     }
   }
+}
+
+TEST_CASE("Hash partition of several batches leaves one batch per partition with every row",
+          "[operator][hash_partition]")
+{
+  auto* mem_space              = get_shared_mem_space();
+  constexpr int num_partitions = 5;
+  // Different sizes and orders, and one batch with no rows.
+  std::vector<std::shared_ptr<data_batch>> inputs{make_key_row_batch(60, false, *mem_space),
+                                                  make_key_row_batch(0, false, *mem_space),
+                                                  make_key_row_batch(25, true, *mem_space),
+                                                  make_key_row_batch(140, false, *mem_space)};
+
+  // What partitioning each batch alone puts in every partition.
+  std::vector<std::vector<std::vector<int64_t>>> expected(num_partitions);
+  for (auto const& input : inputs) {
+    if (sirius::get_cudf_table_view(*input).num_rows() == 0) { continue; }
+    auto const alone = partition_by_key(*input, num_partitions, *mem_space);
+    for (int p = 0; p < num_partitions; ++p) {
+      expected[p].insert(expected[p].end(), alone[p].begin(), alone[p].end());
+    }
+  }
+
+  std::vector<partitioned_batch> outputs;
+  {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, num_partitions, cudf::get_default_stream(), *mem_space);
+  }
+  REQUIRE(outputs.size() == num_partitions);
+  for (int p = 0; p < num_partitions; ++p) {
+    CAPTURE(p);
+    REQUIRE(outputs[p].partition == static_cast<std::size_t>(p));
+    std::vector<std::vector<int64_t>> rows;
+    copy_data_to_host_by_rows(sirius::get_cudf_table_view(*outputs[p].batch), rows);
+    // The scatter does not fix the order of a batch's rows within a partition.
+    std::sort(rows.begin(), rows.end());
+    std::sort(expected[p].begin(), expected[p].end());
+    CHECK(rows == expected[p]);
+  }
+}
+
+TEST_CASE("Hash partition of several batches keeps batches of different column types apart",
+          "[operator][hash_partition]")
+{
+  auto* mem_space              = get_shared_mem_space();
+  constexpr int num_partitions = 3;
+  // The key column is INT64 in two batches and INT32 in one, as the partials of a wide integer
+  // SUM differ batch by batch: such tables cannot be concatenated.
+  std::vector<std::shared_ptr<data_batch>> inputs{
+    make_key_row_batch<int64_t>(50, false, *mem_space),
+    make_key_row_batch<int32_t>(30, false, *mem_space),
+    make_key_row_batch<int64_t>(40, true, *mem_space)};
+  std::vector<partitioned_batch> outputs;
+  {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, num_partitions, cudf::get_default_stream(), *mem_space);
+  }
+  std::size_t wide_rows   = 0;
+  std::size_t narrow_rows = 0;
+  std::size_t last        = 0;
+  for (auto const& output : outputs) {
+    // In partition order, and no partition is left out.
+    CHECK(output.partition >= last);
+    CHECK(output.partition <= last + 1);
+    last            = output.partition;
+    auto const view = sirius::get_cudf_table_view(*output.batch);
+    auto const rows = static_cast<std::size_t>(view.num_rows());
+    if (view.column(0).type().id() == cudf::type_id::INT64) {
+      wide_rows += rows;
+    } else {
+      REQUIRE(view.column(0).type().id() == cudf::type_id::INT32);
+      narrow_rows += rows;
+    }
+  }
+  CHECK(last == num_partitions - 1);
+  CHECK(wide_rows == 90);
+  CHECK(narrow_rows == 30);
+  // At most one batch per column type and partition.
+  CHECK(outputs.size() <= 2 * num_partitions);
+}
+
+TEST_CASE("Hash partition of several batches gives a partition without rows an empty batch",
+          "[operator][hash_partition]")
+{
+  auto* mem_space = get_shared_mem_space();
+  // Two keys cannot fill sixteen partitions.
+  std::vector<std::shared_ptr<data_batch>> inputs{make_key_row_batch(8, false, *mem_space),
+                                                  make_key_row_batch(6, true, *mem_space)};
+  std::vector<partitioned_batch> outputs;
+  {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, 16, cudf::get_default_stream(), *mem_space);
+  }
+  REQUIRE(outputs.size() == 16);
+  std::size_t rows  = 0;
+  std::size_t empty = 0;
+  for (auto const& output : outputs) {
+    auto const view = sirius::get_cudf_table_view(*output.batch);
+    CHECK(view.num_columns() == 2);
+    rows += static_cast<std::size_t>(view.num_rows());
+    empty += view.num_rows() == 0 ? 1 : 0;
+  }
+  CHECK(rows == 14);
+  CHECK(empty >= 14);
 }
 
 TEST_CASE("Hash partition of a batch with no rows", "[operator][hash_partition]")

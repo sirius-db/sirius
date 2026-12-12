@@ -35,6 +35,7 @@ class hash_join_partition_observer final : public partition_input_observer {
   void on_arrival(std::string_view, cucascade::data_batch&) override;
   bool before_claim() override;
   std::optional<uint64_t> before_transform(pipelineable_operator_data const&,
+                                           std::size_t,
                                            cucascade::read_only_data_batch const&,
                                            ::cuda::stream_ref) override;
   void after_transform(uint64_t, cucascade::memory::memory_space&, ::cuda::stream_ref) override;

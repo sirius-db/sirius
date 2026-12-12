@@ -636,6 +636,11 @@ Complex join keys are materialized into columns before this description is const
 - **Projected sizing:** aggregate fanout can latch a projected input size under a `PARTIAL`
   ingress; measurements floor the projection. See
   [data management](data-management.md#runtime-data-size-estimation).
+- **Input groups:** a hash PARTITION of two or more partitions takes the batches waiting at its
+  port, up to `concat_batch_bytes` and at most 2 GiB, as one task (`claim_input_group()`), and
+  their rows of one partition leave as one batch. A group holds batches of one memory space and
+  never waits for more input. A partition that keeps a single sorted key's row order (above), an
+  ordered input and `concat_batch_bytes: 0` keep one batch per task.
 - **Dynamic filters:** a hash-join build-input observer records arrivals, certifies before claims,
   contributes before scatter, publishes after successful scatter, and closes on finalization.
 

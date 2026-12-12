@@ -130,7 +130,9 @@ struct operator_options : block_base<operator_options> {
   config_option<ubytes> concat_batch_bytes =
     option<ubytes>("concat_batch_bytes")
       .mark_production()
-      .describe("target output batch size for CONCAT and REPLICATE")
+      .describe(
+        "target output batch size for CONCAT and REPLICATE, and the input a hash PARTITION "
+        "takes per task")
       .build();
   config_option<ubytes> cross_join_task_bytes =
     option<ubytes>("cross_join_task_bytes")

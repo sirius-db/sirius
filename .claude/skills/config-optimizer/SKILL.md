@@ -28,7 +28,7 @@ prepared-table policy between configurations.
 | `sirius.executor.duckdb_scan.num_threads` | 1–10 | Number of threads for DuckDB scan operator |
 | `sirius.executor.duckdb_scan.cache` | `none`, `parquet`, `table_gpu`, `table_host` | Cache mode: none, parquet row groups in pinned memory, scanned table on GPU, scanned table in pinned memory |
 | `sirius.operator_params.scan_task_batch_size` | 500MB–5GB | Batch size in bytes for scan tasks |
-| `sirius.operator_params.concat_batch_bytes` | 500MB–5GB | Batch size in bytes for concatenation tasks |
+| `sirius.operator_params.concat_batch_bytes` | 500MB–5GB | Batch size in bytes for concatenation tasks, and the input a hash PARTITION takes per task (up to 2 GiB) |
 | `sirius.operator_params.hash_partition_bytes` | 500MB–5GB | Batch size in bytes for hash partition tasks |
 
 ## Workflow
