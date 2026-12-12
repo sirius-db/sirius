@@ -1,5 +1,31 @@
 # siriusfuzz: differential fuzzing for Sirius
 
+## Campaign coverage and yield
+
+Every campaign writes a coverage and budget table to `summary.txt`, machine-readable
+`coverage`, `accounting`, and `budget` sections to `summary.json`, and one row to
+`yield.jsonl` in the output root. Run `pixi run fuzz coverage-check <run-dir>`
+against a completed campaign. Each yield row identifies its execution backend (`cpu`
+for a CPU-only harness check or `gpu` for Sirius). CPU-only runs record the second
+execution under `cpu_repeat_run`. The comparison budget counts completed baselines,
+including those followed by a failing setting variant. Per-feature coverage records
+the observed verdict and counts quarantined queries separately under `known_issues`.
+
+The coverage check counts features in the final emitted SQL tree
+and requires every claimed feature at least once and at least once per 1,000 queries.
+
+| Gap switch | Withheld behavior | Issue |
+|---|---|---|
+| `features.joins.any_mixed` | mixed arithmetic ANY operands | #2153 |
+| `features.casts.float_to_int` | FLOAT to integer rounding | #2152 |
+| `features.casts.integer_narrowing`, `integer_sign_change`, `integer_out_of_range` | integer casts outside the target range | #2580 |
+| `features.casts.decimal_scale` | explicit and implicit DECIMAL scale reduction | #2590 |
+| `features.casts.timestamp_units` | casts to second/millisecond timestamp units | #2594 |
+| `data.edge_values.nan_inf`, `features.aggregates.float_division_minmax` | nonfinite MIN/MAX inputs, including computed NaN | #2085, #2592 |
+| `data.edge_values.unicode_case` | Unicode case mappings | #2598 |
+| `data.edge_values.date_beyond_ns` | DATE values outside the nanosecond timestamp range (years 1 and 9999) | #2631 |
+| `features.scalar_functions.regexp_backreferences` | repeated match backreferences after multibyte text | #2650 |
+
 `siriusfuzz` generates SQL, runs it on both DuckDB (CPU) and Sirius (GPU), and saves every
 disagreement as a replayable finding. It is a plain command-line tool; no AI agent is required.
 
@@ -120,10 +146,12 @@ left. `2` invalid setup or input, incomplete campaign, failed readiness check. `
    runs on DuckDB CPU, then on Sirius with `enable_duckdb_fallback = false`, so a fallback
    surfaces as an error instead of a silent CPU run. After a match, the query is rerun under
    randomized Sirius settings and compared with the GPU baseline.
-3. **Compare.** Rows compare as a multiset unless `ORDER BY` covers every output column.
-   FLOAT/DOUBLE use relative and absolute tolerances; everything else compares exactly, including
-   DECIMAL and NULL. A mismatch whose CPU result changes when the input rows are reordered is
-   classified as *ambiguous* rather than a bug.
+3. **Compare.** Rows compare as a multiset unless `ORDER BY` covers every output column and
+   none of its keys is a computed FLOAT/DOUBLE (an average or arithmetic result sorts near-ties
+   differently on the two sides, so such queries also get no `LIMIT`). FLOAT/DOUBLE use relative
+   and absolute tolerances; everything else compares exactly, including DECIMAL and NULL. A
+   mismatch whose CPU result changes when the input rows are reordered is classified as
+   *ambiguous* rather than a bug.
 4. **Save.** Findings are grouped by signature, shrunk, and reported with verdict counts.
 
 Generated tables live in an `ATTACH`ed file-backed database and are `CHECKPOINT`ed, because
@@ -157,6 +185,45 @@ respawns marks the run `incomplete`.
 
 ## Configuration
 
+The shipped configuration draws 15% of queries from targeted templates
+(`features.targeted_query_share`). Two small fixture tables give them stable row
+IDs, tied scores, NULL-only groups and missing correlation groups. They are loaded
+alongside the random tables and excluded from random table selection. Set the share
+to 1 for a focused run or 0 to omit the queries and fixtures.
+
+The templates project `IN` and `NOT IN` with 16, 17 or 400 constants, compare
+partitioned `ROWS` and peer-aware `RANGE` frames, select ordered `DISTINCT ON`
+winners, and generate ordered `first` and `last` in separate grouped queries.
+The aggregate options `first_ordered`, `last_ordered` and `list` enable those
+ordered aggregates and scalar consumers of grouped, global or empty `list(v)`.
+Correlated `<> ANY` and `= ALL` expose three-valued marks in the result.
+Two `UNION ALL` templates repeat a join with identical or different input filters.
+Their verdicts check results. Sirius's `[equal_join_sharing]` C++ tests also
+check whether the physical join was shared.
+
+Join sampling uses `features.subqueries.correlated_in_share` (0.2 by default,
+1.0 in gaps mode) for correlated `IN`. A zero share also disables the targeted
+quantified comparisons. `features.joins.cartesian_max_rows` bounds cross and inequality-only
+joins by the product of their input row counts; derived inputs require a `LIMIT`.
+Negated subqueries are counted separately as `subquery:not_in` and
+`subquery:not_exists`.
+The join switches `any_join`, `any_mixed`, `self_join`, `grouped_inputs`, `expression_keys`,
+and `on_filters` add those shapes when enabled. `any_mixed` and `on_filters` are
+gaps-only because mixed arithmetic ANY joins can hit a GPU AST type error
+(#2153) and outer ON filters can hit an arbitrary-join planner decline.
+`max_tables` permits rare five
+and six table chains, and `star_share` chooses joins back to the first table.
+Four-or-more-table chains use semi/anti joins on `k` and no fact table: default
+tables repeat `k`, so equality alone does not bound their fan-out.
+`any_join_share` controls the share of eligible INNER joins that use an ANY
+condition, so a focused acceptance run can collect enough samples.
+`self_join_share` similarly controls explicit self joins. Grouped joins carry
+`join:grouped_g` or `join:grouped_agg` for their exact join key.
+`aggregates.float_division_minmax` is gaps-only: finite inputs can produce NaN
+through division, and GPU MIN/MAX then differ from DuckDB (#2085, #2592).
+Each `queries.jsonl` record includes `generator_tags`, allowing per-shape
+verdict and fallback rates to be counted without inferring them from SQL text.
+
 There is one configuration file, `config/default.toml`; every command loads it unless `--config`
 names another. Its `[features]` flags mark what Sirius runs on the GPU today: every enabled
 feature is expected to stay on the GPU, so a plan-time fallback is a finding. When Sirius gains a
@@ -165,6 +232,96 @@ feature, flip its flag to `true` there. `--set key.path=value` overrides any key
 
 `known_issues.toml` quarantines confirmed divergences by regex; every entry carries an issue link.
 
+**Window functions, aggregate filters and set operations.**
+`features.window_functions` generates whole-partition `sum`, `avg`,
+`count`, `min`, and `max`; ordered `rank`, `dense_rank`, and `row_number`; and running
+`sum`, `count`, `min`, and `max` with an explicit unbounded-preceding ROWS frame. It also
+generates multiple window specifications and a derived-table top-N-per-group filter. These
+queries use direct base-table inputs. `features.window_cast_tiebreaks` adds exact cast
+order keys for unsigned and narrow DECIMAL columns; otherwise scopes without
+complete order keys use `rank` instead of order-sensitive running windows.
+`features.window_gaps` adds declined default and bounded frames and running `avg` in gaps mode.
+
+`features.aggregates.filter` adds `FILTER (WHERE ...)` to roughly one fifth of grouped and
+ungrouped aggregates, including `count(DISTINCT x)`. The generated predicate uses the same
+input scope as the aggregate; `features.aggregates.filter_subquery` allows experimental
+`IN`/`EXISTS` predicates in gaps mode. `features.set_ops.except` and `.intersect` each cover
+distinct and `ALL` forms, including pairs of projections over the same table. By default the
+generator keeps computed floating-point results out of exact DISTINCT, set-membership,
+grouping, and window keys. `features.float_exact_keys` restores those shapes in gaps mode so
+the known last-bit rounding issue stays measurable. `EXCEPT ALL` and `INTERSECT ALL` exclude
+floating-point keys because Sirius does not admit those keys for the `ALL` forms.
+
+**Float-to-integer casts.** `features.casts.float_to_int` is off by default and on in gaps mode. A one-expression `CAST(FLOAT AS BIGINT)` check differs at negative half values (#2152), so default runs do not emit those casts.
+
+**Expressions and edge-value data.** The scalar function list includes `upper`,
+`round` (FLOAT/DOUBLE with optional constant INTEGER precision), and date arithmetic.
+`features.scalar_functions.gap_enabled` adds `lower`, `abs`, and unary minus in gaps
+mode; those missed the initial per-shape 95% admission gate.
+`features.expressions.simple_case` adds `CASE x WHEN value`;
+`features.aggregates.expression_args` adds `sum` and `count` over CASE and `min`/`max`
+over casts in gaps mode while aggregate-expression acceptance is investigated. Accepted functions also reach filters, CASE branches, and grouping keys;
+`features.scalar_functions.window_args` adds them to window arguments in gaps mode.
+`features.scalar_functions.join_neighbours` tries `upper` on
+non-key join comparisons in gaps mode. The generator keeps computed floating-point
+values out of exact grouping and ordering keys by default.
+
+`features.casts.integer_to_varchar`, `.decimal_to_integer`, `.integer_to_decimal`,
+`.decimal_to_double`, `.date_timestamp`, and `.try_cast` control cast boundary
+shapes. Integer narrowing and sign changes remain in gaps mode while overflow
+behavior differs; decimal scale reduction and timestamp second/millisecond
+casts also remain in gaps mode because one-expression checks found mismatches.
+`data.edge_values.unicode_case` exposes Unicode case-mapping differences in
+gaps mode. NaN/infinity data is also gaps-only because floating aggregates
+mismatch on it (#2085, #2592); negative zero and date extremes stay on
+by default. Rounding ties such as `0.125` and strings over 64 KiB have their
+own gaps switches. The long-string switch inserts at most one such value per small dataset;
+DuckDB-native GPU scans currently decline overflow strings.
+
+**Type switches.** `types.decimal_widths` chooses the concrete DECIMAL
+widths used for generated columns. The type probe found native scan, filter,
+group, and join matches for `(9,2)`, `(9,9)`, `(12,2)`, `(18,0)`, `(18,4)`, and
+`(18,18)`; widths of 19 digits or more and `(4,0)` declined at scan. The
+shipped list includes all six widths after DECIMAL acceptance. Mixed
+scale arithmetic, comparisons, and join keys use DuckDB's exact result width.
+Default DECIMAL `COALESCE` and `CASE` result arms share one exact type:
+mixing scales introduces an implicit scale-reducing cast that reproduces
+the #2590 rounding mismatch (`a3dc45ec` for `CASE`).
+Gaps mode also selects `(4,0)` and widths of 19–38 digits to measure their
+native-scan declines.
+`types.hugeint` and `types.uhugeint` add 128-bit integer columns in gaps mode;
+native scan declines both. `features.aggregates.hugeint_sum` leaves
+`sum(BIGINT)` at DuckDB's natural HUGEINT result in gaps mode. Its isolated
+acceptance had 55 OK and no planner declines in 56 tagged queries, but a
+combined default run had six planner declines in 100 tags (94% non-fallback),
+below the 95% admission gate. The declines involved 128-bit GPU VALUES carriers.
+`features.joins.mixed_integer_keys` tests INTEGER/BIGINT,
+SMALLINT/UINTEGER, and BIGINT/UBIGINT equality keys in gaps mode. The
+BIGINT/UBIGINT pair had 35/38 non-fallback, below the 95% gate.
+`types.array` adds fixed `INTEGER[3]` columns by default and projects them only in a simple scan; the probe found
+array scan/projection matches, while array range filters declined. Focused
+acceptance had 31/31 tagged projections OK.
+
+`data.strings.charset=utf8` includes accented Latin, CJK, and emoji. The
+repeated-match regexp backreference path is quarantined under #2650; the
+separate case-mapping gaps remain controlled by
+`data.edge_values.unicode_case`.
+`data.strings.max_len` is a byte ceiling; lengths near 4,095 are rare so most
+strings remain short. The probe accepted 4,095 bytes and declined 4,096.
+UTF-8 and long-string tags require the referenced source column to contain
+that content in the generated dataset.
+`data.null_density_extremes` adds rare all-NULL and no-NULL columns by
+default, tagged when referenced.
+`features.scalar_functions.variable_divisors` allows column or expression
+denominators for integer division and modulo in gaps mode. Default queries
+use nonzero literal divisors to avoid CPU division-by-zero skips.
+`features.scalar_functions.regexp_backreferences` keeps repeated match
+backreferences such as `\0\0` in gaps mode. The CPU duplicates the match but
+the GPU does not when multi-byte characters precede it (#2650).
+TIME, TIMESTAMPTZ, INTERVAL, UUID, BLOB, ENUM, LIST, and STRUCT are not
+generated: the native scan declined every one of them in the
+probe, so their `types.*` switches are reserved for a future decoder pass.
+
 **Sirius YAML.** `--sirius-config` selects it (repeat the flag to alternate across workers);
 otherwise the configuration's `sirius.configs` applies, and with `sirius.configs = []` the run
 uses whatever Sirius itself would pick up (`SIRIUS_CONFIG_FILE`, `./sirius.yaml`,
@@ -172,6 +329,26 @@ uses whatever Sirius itself would pick up (`SIRIUS_CONFIG_FILE`, `./sirius.yaml`
 and into every finding, so a replay elsewhere restores it.
 
 ---
+
+### Large dimension/fact datasets
+
+`data.large.fraction` selects the large tier per dataset. It defaults to `0.0`,
+so existing campaigns keep the small tables. Set it to `1.0` to use only the
+large tier or `0.3` for a mixed campaign. The large tier has `data.large.dims`
+dimension tables (`t0`, ...), each with a dense unique `k`, and
+`data.large.fact_tables` fact tables (`f0`, ...). Each fact has a unique `k`,
+one `fk_tN` per dimension, and typed payload columns. `data.large.fact_rows`
+sets the row-count range. The SQL-generated facts use seeded arithmetic and
+pool values, so saved `dataset.sql` files replay without materializing Python
+tuples. `Dataset.data_sql(permutation_seed)` inserts the same fact rows in a
+different order for ambiguity checks.
+
+`data.large.null_fk_ratio`, `dangling_fk_ratio`, and `skew` control foreign-key
+NULLs, keys absent from their dimension, and concentration on hot dimension
+keys. `data.large.fact_bias` is the chance that a top-level FROM clause starts
+at a fact table. Large-tier joins use the `fk_tN = tN.k` relationship. The fuzzer skips
+fact cross joins and inequality-only fact joins because they make the CPU
+reference unbounded.
 
 ## Finding unsupported features
 
@@ -290,8 +467,8 @@ pixi run fuzz recheck /path/run-dir             # every finding of a run
 
 Replay restores the saved TOML, YAML, baseline session settings, comparison mode and the exact
 failing setting variant; it never picks a new variant or invents a dataset. Each replay runs in
-its own shell with `--timeout` (default 180 s) as the query deadline, writes a new attempt
-directory and leaves the finding unchanged. Custom SQL compares as a multiset unless `--ordered`;
+its own shell. `--timeout` (default 180 s) sets the deadline for each CPU and GPU
+query. Replay writes its results in a new attempt directory. Custom SQL compares as a multiset unless `--ordered`;
 `--cpu-only` runs without a GPU and proves nothing about it. The ambiguity filter is not rerun
 for SQL-only replays, so a replay is evidence for investigation, not automatic confirmation.
 
