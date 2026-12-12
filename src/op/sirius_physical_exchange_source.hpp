@@ -47,6 +47,10 @@ namespace sirius::op {
  * i-th range, and its sink numbers its batches by MERGE_SORT's positions (exchange_spec::ordered),
  * or in send order when they carry none.
  *
+ * Either way arrivals wait in the repository of the sink's port (see set_query_lifecycle), where
+ * they can be spilled. An ordered gather's batch is there at partition = sender worker, position =
+ * batch number.
+ *
  * The stream ends once every expected sender has ended. A failed exchange surfaces as the
  * exception of the next task this source hands out.
  */
@@ -68,9 +72,9 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   [[nodiscard]] exchange::stream_id stream() const noexcept { return _stream; }
   [[nodiscard]] bool ordered() const noexcept;
 
-  /// Unordered arrivals land in this source's port repository, where they can be spilled, only
-  /// while @p lifecycle grants this query work; once it stops, arrivals are dropped. Without
-  /// one they stay in a private queue.
+  /// Arrivals land in this source's port repository, where they can be spilled, only while
+  /// @p lifecycle grants this query work; once it stops, arrivals are dropped. Without one they
+  /// stay in a private queue.
   void set_query_lifecycle(exec::query_lifecycle_registry& lifecycle);
 
   /// Where to make the one empty batch handed on when the stream ends having brought nothing.
@@ -84,8 +88,10 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// the gate is looked at again.
   void hold_until(std::function<bool()> open);
 
-  /// Once the repository is bound, a closed gate suppresses batch wake-ups. Errors and the last
-  /// sender's end always schedule this source, under a query work lease when there is one.
+  /// Binds the port's repository, which is wired by now, and moves what has arrived to it, so
+  /// arrivals can spill before the task creator first asks for a task. Once the repository is
+  /// bound, a closed gate suppresses batch wake-ups. Errors and the last sender's end always
+  /// schedule this source, under a query work lease when there is one.
   void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;
 
   bool is_source() const override { return true; }
@@ -122,7 +128,7 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   struct state;
   struct receiver;
 
-  /// Unordered: queues arrivals in the port's repository from now on. Under the state mutex.
+  /// Keeps arrivals in the port's repository from now on. Under the state mutex.
   void bind_repository();
 
   std::shared_ptr<exchange::exchange_service> _service;
