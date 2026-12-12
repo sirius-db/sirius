@@ -124,6 +124,8 @@ BUILT: probe_size>0 → READY
 
 Overrides both task-driver methods. The CONCAT inputs are PARTIAL barriers; newly arrived batch IDs extend the per-partition pair schedule in `join_cross_schedule`. Each build/probe pair is issued once, and a batch is retired once the opposite side of its partition is complete (the opposite producer finished, or its CONCAT pushed its last batch for that partition) and all its pairings have been issued.
 
+A LEFT or ANTI join keeps the build of a partition in batches (see [Streamed build](operators.md#partial-barrier-scheduling-standard--mixed_join)). It issues the pairs of a partition only once that partition's build side is complete. Where the build is several batches, a probe batch stays in the repository after its last pair, and gets one more task, its last step, once all its pairs have completed. Nothing else polls the join after its inputs close, so the pair that completes a probe batch re-schedules the join.
+
 ### NESTED_LOOP_JOIN
 
 Both join inputs are PARTIAL barriers. Readiness and input selection discover newly arrived batch IDs and use `join_cross_schedule` to claim each pair once. `concat_all` still folds build for LEFT/SEMI/ANTI/MARK, probe for RIGHT, and both for FULL OUTER. A missing probe is nominated once build data exists. Cross products retain a pending pair until all slices have been issued. Empty producers use orphan tasks after both producers finish; the surviving input is prepared normally before empty-side execution. Repository retirement waits for opposite-side completion and all required pair/slice claims.

@@ -57,6 +57,10 @@ struct partition_cross_schedule {
   bool probe_complete = false;
   /// Build counterpart of `probe_complete`.
   bool build_complete = false;
+  /// The consumer retires this partition's probe batches itself, so pairing never frees them. A
+  /// hash join sets it for a partition whose probe batches each need one more task after their
+  /// last pair (see sirius_physical_hash_join::streams_build).
+  bool retain_probe = false;
 };
 
 /// Merge newly discovered IDs into a partition, preserving first-seen order and existing pairing
@@ -92,7 +96,8 @@ struct cross_schedule_pair {
 /// Collect (and mark popped) every batch that is now fully consumed: a probe batch once its
 /// partition's build side is complete (`build_complete`, or the whole build producer finished) and
 /// the batch has been paired with every known build batch (build side has >= 1 batch), and
-/// symmetrically for build batches. Idempotent.
+/// symmetrically for build batches. Probe batches of a `retain_probe` partition are never
+/// collected. Idempotent.
 [[nodiscard]] std::vector<cross_schedule_discard> collect_cross_schedule_discards(
   std::vector<partition_cross_schedule>& cross, bool probe_finished, bool build_finished);
 
@@ -106,9 +111,14 @@ struct cross_schedule_pair {
 
 /// Find and claim the next unscheduled (probe,build) pair across partitions, marking it scheduled
 /// and bumping the paired counts. If none is schedulable now, reports whether to wait on the build
-/// or probe producer, or that the operator is done. Pure over `cross`.
+/// or probe producer, or that the operator is done. With @p complete_build_only, a partition is
+/// skipped until its build side is complete, so the number of build batches a probe batch will be
+/// paired with is known when its first pair is claimed. Pure over `cross`.
 [[nodiscard]] cross_schedule_pair next_cross_schedule_pair(
-  std::vector<partition_cross_schedule>& cross, bool probe_finished, bool build_finished);
+  std::vector<partition_cross_schedule>& cross,
+  bool probe_finished,
+  bool build_finished,
+  bool complete_build_only = false);
 
 /// A surviving batch of a partition whose OPPOSITE side finished with zero batches (empty table).
 /// It is emitted as a single-side "orphan" task so execute() can produce the correct NULL-padded /
@@ -135,8 +145,12 @@ struct cross_schedule_orphan {
                                             bool build_finished);
 
 /// Non-mutating classification for get_next_task_hint: READY (emit_pair, including pending orphan
-/// work), WAITING (wait_build / wait_probe), or complete (done).
+/// work), WAITING (wait_build / wait_probe), or complete (done). @p complete_build_only as in
+/// next_cross_schedule_pair.
 [[nodiscard]] cross_schedule_kind peek_cross_schedule_kind(
-  std::vector<partition_cross_schedule> const& cross, bool probe_finished, bool build_finished);
+  std::vector<partition_cross_schedule> const& cross,
+  bool probe_finished,
+  bool build_finished,
+  bool complete_build_only = false);
 
 }  // namespace sirius::op

@@ -31,6 +31,7 @@
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/dynamic_filter_stats.hpp"
+#include "op/join/probe_match_tracker.hpp"
 #include "op/join_cross_schedule.hpp"
 #include "op/partition/partition_sizing.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
@@ -210,6 +211,43 @@ struct correlated_mark_build {
   std::mutex groups_mutex;
 };
 
+/// What a task of a hash join that streams its build does (see
+/// sirius_physical_hash_join::streams_build).
+enum class match_task_kind : std::uint8_t {
+  /// Joins a probe batch with one build batch, returns the matches a LEFT join outputs, and
+  /// records which probe rows matched.
+  pair,
+  /// Returns the rows of a probe batch that no build batch matched.
+  last_step,
+};
+
+/// Task input of a hash join that streams its build: a probe batch and a build batch for a pair
+/// task, the probe batch alone for its last step.
+class hash_join_match_task_data : public partitioned_operator_data {
+ public:
+  hash_join_match_task_data(std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+                            std::size_t partition_idx,
+                            partition_placement const& placement,
+                            match_task_kind kind)
+    : partitioned_operator_data(std::move(batches), partition_idx, placement), kind(kind)
+  {
+  }
+
+  //! Keeps the kind; see `pipelineable_operator_data::with_batches_preserving_rows`.
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const override;
+
+  match_task_kind kind;
+
+ private:
+  //! A replacement, which takes its partition from the task input it replaces.
+  hash_join_match_task_data(std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+                            match_task_kind kind)
+    : partitioned_operator_data(std::move(batches)), kind(kind)
+  {
+  }
+};
+
 class sirius_physical_hash_join : public sirius_physical_partition_consumer_operator {
  public:
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
@@ -347,6 +385,23 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   {
     return _kept_build_streaming &&
            (join_type == duckdb::JoinType::RIGHT_SEMI || join_type == duckdb::JoinType::RIGHT_ANTI);
+  }
+
+  /// A LEFT or ANTI join does not need the build of a partition as one batch. It pairs a probe
+  /// batch with each build batch of the partition, remembers which probe rows matched, and
+  /// returns the unmatched rows once every pair has completed. SINGLE is excluded: it keeps one
+  /// match per probe row, which tasks that run at the same time cannot agree on. Fixed at
+  /// construction, so the planner can ask before the join has picked its mode.
+  [[nodiscard]] bool can_stream_build() const
+  {
+    return join_type == duckdb::JoinType::LEFT || join_type == duckdb::JoinType::ANTI;
+  }
+
+  /// Whether this join runs that way: @ref can_stream_build and no kept hash table, which needs
+  /// the build of a partition whole.
+  [[nodiscard]] bool streams_build() const
+  {
+    return can_stream_build() && _join_mode != HASH_JOIN_MODE::BUILD_PROBE;
   }
 
   /// SINGLE is a LEFT join that keeps one right match per probe row (DuckDB's join for
@@ -673,6 +728,28 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// Kept-build: issue the emit task for the first slot whose probe stream is complete. Must be
   /// called with op_state_mutex held.
   std::unique_ptr<operator_data> next_kept_build_emit_task();
+
+  /// Which probe rows matched, per probe batch of a partition whose build is several batches (see
+  /// streams_build). Has its own lock and takes no other, so execute() may call it while holding
+  /// batch locks, which rules out op_state_mutex there.
+  join::probe_match_tracker _probe_matches;
+
+  /// Streamed build: issue the last-step task of the probe batch whose pairs completed first. It
+  /// takes the batch out of the probe repository, where the batch stayed spillable until now. Must
+  /// be called with op_state_mutex held.
+  std::unique_ptr<operator_data> next_last_step_task();
+
+  /// Streamed build: a pair task (see match_task_kind::pair).
+  std::unique_ptr<operator_data> execute_match_pair(
+    hash_join_match_task_data const& task,
+    std::vector<cucascade::read_only_data_batch> const& input_batches,
+    ::cuda::stream_ref stream);
+
+  /// Streamed build: a last-step task (see match_task_kind::last_step).
+  std::unique_ptr<operator_data> execute_last_step(
+    hash_join_match_task_data const& task,
+    std::vector<cucascade::read_only_data_batch> const& input_batches,
+    ::cuda::stream_ref stream);
 };
 
 }  // namespace op
