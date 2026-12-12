@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -232,6 +233,8 @@ const sirius_plan_node* input_of(const sirius_plan_node& node)
 {
   if (auto value = std::get_if<filter>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<aggregate>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<exchange_sink>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<output>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<project>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<sort>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<top_n>(&node.value)) { return value->input.get(); }
@@ -244,6 +247,11 @@ const sirius_plan_node* right_of(const sirius_plan_node& node)
   if (auto value = std::get_if<hash_join>(&node.value)) { return value->right.get(); }
   if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->right.get(); }
   return nullptr;
+}
+bool is_terminal(const sirius_plan_node& node)
+{
+  return std::holds_alternative<exchange_sink>(node.value) ||
+         std::holds_alternative<output>(node.value);
 }
 /// The build side a join @p node states; AUTO for a node that is not a join.
 sirius_join_build_side build_side_of(const sirius_plan_node& node)
@@ -267,6 +275,21 @@ std::string column_names(const sirius_schema& schema, const std::vector<size_t>*
     result += absl::CHexEscape(schema.fields[columns ? (*columns)[i] : i].name);
   }
   return result;
+}
+/// The contract of @p port over the columns of @p schema, as
+/// `edge=2 hash=murmur3 keys=[a, b] partitions=4 senders=2`.
+std::string port_text(const sirius_schema& schema, const port& port)
+{
+  constexpr std::array hashes{"murmur3"};
+  std::string scheme = "broadcast";
+  if (port.scheme == SIRIUS_PARTITION_SINGLE) { scheme = "single"; }
+  if (port.scheme == SIRIUS_PARTITION_HASH) {
+    scheme = std::string("hash=") + hashes[port.hash - SIRIUS_HASH_MURMUR3] + " keys=[" +
+             column_names(schema, &port.keys) + "]";
+  }
+  return "edge=" + std::to_string(port.edge_id) + " " + scheme +
+         " partitions=" + std::to_string(port.partition_count) +
+         " senders=" + std::to_string(port.sender_count);
 }
 /// The keys of a sort or a top-N over @p schema, as `a asc, b desc nulls first`.
 std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_key>& keys)
@@ -297,6 +320,18 @@ std::string describer::node_text(const sirius_plan_node& node)
   if (auto value = std::get_if<filter>(&node.value)) {
     return "Filter(" + label_of(*value->predicate) + ")";
   }
+  if (auto scan = std::get_if<parquet_split_scan>(&node.value)) {
+    return "Scan " + absl::CHexEscape(scan->table) + " [" + column_names(*node.schema) +
+           "]  shards=explicit_splits";
+  }
+  if (auto sink = std::get_if<exchange_sink>(&node.value)) {
+    return "ExchangeSink " + port_text(*node.schema, sink->port);
+  }
+  if (auto source = std::get_if<exchange_source>(&node.value)) {
+    return "ExchangeSource " + port_text(*node.schema, source->port) +
+           " partition=" + std::to_string(source->partition);
+  }
+  if (auto result = std::get_if<output>(&node.value)) { return "Output " + quote(result->name); }
   if (auto value = std::get_if<project>(&node.value)) {
     std::string columns;
     for (size_t i = 0; i < value->columns.size(); ++i) {
@@ -394,6 +429,35 @@ std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
                       keys[i].direction == SIRIUS_SORT_DESCENDING,
                       keys[i].nulls == SIRIUS_NULLS_FIRST});
   }
+  return result;
+}
+/// The contract @p stated states for an edge of @p columns columns, checked by the rules of
+/// sirius_port.
+port port_of(const sirius_port& stated, size_t columns)
+{
+  port result{
+    stated.edge_id, stated.scheme, stated.hash, {}, stated.partition_count, stated.sender_count};
+  if (stated.scheme == SIRIUS_PARTITION_HASH) {
+    require(stated.hash != 0, "A hash port states its hash function");
+    require(stated.hash == SIRIUS_HASH_MURMUR3, "Unknown hash function");
+    require(stated.keys && stated.key_count, "A hash port needs a key");
+    for (size_t i = 0; i < stated.key_count; ++i) {
+      auto key = stated.keys[i];
+      require(key < columns, "Key column is out of range");
+      require(std::find(result.keys.begin(), result.keys.end(), key) == result.keys.end(),
+              "Duplicate key column");
+      result.keys.push_back(key);
+    }
+  } else {
+    require(stated.scheme == SIRIUS_PARTITION_SINGLE || stated.scheme == SIRIUS_PARTITION_BROADCAST,
+            "Unknown partition scheme");
+    require(stated.key_count == 0, "Only a hash port takes keys");
+    require(stated.hash == 0, "Only a hash port takes a hash function");
+  }
+  require(stated.partition_count != 0, "A port has at least one partition");
+  require(stated.scheme != SIRIUS_PARTITION_SINGLE || stated.partition_count == 1,
+          "A single port has one partition");
+  require(stated.sender_count != 0, "A port has at least one sender");
   return result;
 }
 std::string describer::text(const sirius_plan_node& root)
@@ -494,6 +558,42 @@ sirius_status sirius_plan_scan_parquet(const char* location,
     require(schema != nullptr, "Schema is NULL");
     auto scan = parquet_scan::parse_scan_source(location, location_size);
     return new sirius_plan_node(acquire(schema), std::move(scan), 1);
+  });
+}
+sirius_status sirius_plan_scan_parquet_splits(const char* table,
+                                              size_t table_size,
+                                              const sirius_scan_split* splits,
+                                              size_t split_count,
+                                              const sirius_schema* schema,
+                                              sirius_plan_node** out_node,
+                                              sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(schema != nullptr, "Schema is NULL");
+    auto name = bytes(table, table_size);
+    require(is_valid_utf8(name), "Table name is not UTF-8");
+    require(splits && split_count, "Expected a nonempty list of splits");
+    std::vector<split> result;
+    std::map<std::string_view, std::vector<std::pair<uint64_t, uint64_t>>> ranges;
+    result.reserve(split_count);
+    for (size_t i = 0; i < split_count; ++i) {
+      auto path = bytes(splits[i].path, splits[i].path_size);
+      require(!has_uri_scheme(path), "Expected a local file path without a URI scheme");
+      require(splits[i].length != 0, "Split length is zero");
+      require(splits[i].offset <= UINT64_MAX - splits[i].length, "Split range overflows");
+      result.push_back({std::move(path), splits[i].offset, splits[i].length});
+    }
+    for (const auto& item : result) {
+      ranges[item.path].emplace_back(item.offset, item.offset + item.length);
+    }
+    for (auto& [path, spans] : ranges) {
+      std::sort(spans.begin(), spans.end());
+      for (size_t i = 1; i < spans.size(); ++i) {
+        require(spans[i - 1].second <= spans[i].first, "Two splits of one file overlap");
+      }
+    }
+    return new sirius_plan_node(
+      acquire(schema), parquet_split_scan{std::move(name), std::move(result)}, 1);
   });
 }
 sirius_status sirius_expression_column(const sirius_plan_node* input,
@@ -841,6 +941,7 @@ sirius_status sirius_plan_filter(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input && predicate, "Filter input or predicate is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
     require(predicate->type == SIRIUS_TYPE_BOOLEAN, "Filter predicate is not Boolean");
     require(!predicate->scope || predicate->scope.get() == input,
             "Filter predicate belongs to another input scope");
@@ -857,6 +958,7 @@ sirius_status sirius_plan_project(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Project input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
     require(columns && column_count, "Expected at least one output column");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     project value{acquire(input), {}};
@@ -888,6 +990,7 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Aggregate input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
     require(phase == SIRIUS_AGGREGATE_SINGLE, "Unknown aggregate phase");
     require(key_count || measure_count, "Expected at least one key or measure");
     require((keys || !key_count) && (measures || !measure_count), "Keys or measures are NULL");
@@ -943,6 +1046,7 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* left,
 {
   return create(out_node, out_error, [&] {
     require(left && right, "Join input is NULL");
+    require(!is_terminal(*left) && !is_terminal(*right), "A terminal node cannot be an input");
     require(type >= SIRIUS_JOIN_INNER && type <= SIRIUS_JOIN_RIGHT, "Unknown join type");
     require(build_side <= SIRIUS_JOIN_BUILD_RIGHT, "Unknown join build side");
     require(left_keys && right_keys && key_count, "Expected at least one pair of join keys");
@@ -990,6 +1094,7 @@ sirius_status sirius_plan_nested_loop_join(const sirius_plan_node* left,
 {
   return create(out_node, out_error, [&] {
     require(left && right, "Join input is NULL");
+    require(!is_terminal(*left) && !is_terminal(*right), "A terminal node cannot be an input");
     require(build_side <= SIRIUS_JOIN_BUILD_RIGHT, "Unknown join build side");
     auto depth = 1 + std::max(left->depth, right->depth);
     require(depth <= max_depth, "Plan node depth exceeds 256");
@@ -1012,6 +1117,7 @@ sirius_status sirius_plan_sort(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Sort input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     sort value{acquire(input), sort_keys_of(*input, keys, key_count)};
     return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
@@ -1026,10 +1132,56 @@ sirius_status sirius_plan_top_n(const sirius_plan_node* input,
 {
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Top-N input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
     require(limit != 0, "A top-N keeps at least one row");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     top_n value{acquire(input), sort_keys_of(*input, keys, key_count), limit};
     return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
+  });
+}
+sirius_status sirius_plan_exchange_sink(const sirius_plan_node* input,
+                                        const sirius_port* port,
+                                        sirius_plan_node** out_node,
+                                        sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input && port, "Sink input or port is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    return new sirius_plan_node(
+      acquire(input->schema.get()),
+      exchange_sink{acquire(input), port_of(*port, input->schema->fields.size())},
+      input->depth + 1);
+  });
+}
+sirius_status sirius_plan_exchange_source(const sirius_schema* schema,
+                                          const sirius_port* port,
+                                          uint32_t partition,
+                                          sirius_plan_node** out_node,
+                                          sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(schema && port, "Source schema or port is NULL");
+    auto contract = port_of(*port, schema->fields.size());
+    require(partition < contract.partition_count, "Partition is out of range");
+    return new sirius_plan_node(
+      acquire(schema), exchange_source{std::move(contract), partition}, 1);
+  });
+}
+sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                 const char* name,
+                                 size_t name_size,
+                                 sirius_plan_node** out_node,
+                                 sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Output input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    auto text = bytes(name, name_size);
+    require(is_valid_utf8(text), "Output name is not UTF-8");
+    return new sirius_plan_node(
+      acquire(input->schema.get()), output{acquire(input), std::move(text)}, input->depth + 1);
   });
 }
 sirius_data_type sirius_expression_type(const sirius_expression* value) noexcept
@@ -1043,14 +1195,18 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
   if (!node) { return 0; }
-  constexpr std::array<sirius_plan_node_kind, 8> kinds{SIRIUS_NODE_PARQUET_SCAN,
-                                                       SIRIUS_NODE_FILTER,
-                                                       SIRIUS_NODE_AGGREGATE,
-                                                       SIRIUS_NODE_PROJECT,
-                                                       SIRIUS_NODE_SORT,
-                                                       SIRIUS_NODE_HASH_JOIN,
-                                                       SIRIUS_NODE_TOP_N,
-                                                       SIRIUS_NODE_NESTED_LOOP_JOIN};
+  constexpr std::array<sirius_plan_node_kind, 12> kinds{SIRIUS_NODE_PARQUET_SCAN,
+                                                        SIRIUS_NODE_FILTER,
+                                                        SIRIUS_NODE_PARQUET_SPLIT_SCAN,
+                                                        SIRIUS_NODE_AGGREGATE,
+                                                        SIRIUS_NODE_EXCHANGE_SINK,
+                                                        SIRIUS_NODE_EXCHANGE_SOURCE,
+                                                        SIRIUS_NODE_OUTPUT,
+                                                        SIRIUS_NODE_PROJECT,
+                                                        SIRIUS_NODE_SORT,
+                                                        SIRIUS_NODE_HASH_JOIN,
+                                                        SIRIUS_NODE_TOP_N,
+                                                        SIRIUS_NODE_NESTED_LOOP_JOIN};
   return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept

@@ -20,12 +20,16 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * A plan is a tree of nodes. Its leaves are Parquet scans of a local file or of an S3 object. Over
- * them are filters, project nodes, aggregates, sorts, top-N nodes, hash joins of seven types and
- * nested-loop joins. Expressions are column references, literals, comparisons, AND, OR and NOT,
- * arithmetic, CASE, NULL tests, casts and calls of the builtin functions `like`, `year` and
- * `substring`. Each node retains its inputs. Nodes are never fused or reordered. Node chains and
- * expression trees are limited to 256 levels to bound traversal and destruction stack use.
+ * A plan is a tree of nodes. Its leaves are Parquet scans, of a local file, of an S3 object or of
+ * a list of byte-range splits of local files, and exchange sources. Over them are filters,
+ * project nodes, aggregates, sorts, top-N nodes, hash joins of seven types and nested-loop joins.
+ * The root can be a terminal, an exchange sink or a named output, which is the input of no node.
+ * An exchange sink and an exchange source are the ports of a plan: each states the contract of
+ * its edge, and nothing in this API connects two ports or compares their contracts. Expressions
+ * are column references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests,
+ * casts and calls of the builtin functions `like`, `year` and `substring`. Each node retains its
+ * inputs. Nodes are never fused or reordered. Node chains and expression trees are limited to
+ * 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -45,14 +49,18 @@ typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
 enum {
-  SIRIUS_NODE_PARQUET_SCAN     = 1,
-  SIRIUS_NODE_FILTER           = 2,
-  SIRIUS_NODE_AGGREGATE        = 3,
-  SIRIUS_NODE_PROJECT          = 4,
-  SIRIUS_NODE_SORT             = 5,
-  SIRIUS_NODE_TOP_N            = 6,
-  SIRIUS_NODE_HASH_JOIN        = 7,
-  SIRIUS_NODE_NESTED_LOOP_JOIN = 8
+  SIRIUS_NODE_PARQUET_SCAN       = 1,
+  SIRIUS_NODE_FILTER             = 2,
+  SIRIUS_NODE_AGGREGATE          = 3,
+  SIRIUS_NODE_PROJECT            = 4,
+  SIRIUS_NODE_SORT               = 5,
+  SIRIUS_NODE_TOP_N              = 6,
+  SIRIUS_NODE_HASH_JOIN          = 7,
+  SIRIUS_NODE_NESTED_LOOP_JOIN   = 8,
+  SIRIUS_NODE_PARQUET_SPLIT_SCAN = 9,
+  SIRIUS_NODE_EXCHANGE_SINK      = 10,
+  SIRIUS_NODE_EXCHANGE_SOURCE    = 11,
+  SIRIUS_NODE_OUTPUT             = 12
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -100,6 +108,37 @@ SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet(const char* location,
                                                      const sirius_schema* schema,
                                                      sirius_plan_node** out_node,
                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrowed description of one split: the byte range [offset, offset + length) of one local
+ * Parquet file. path follows the rules of sirius_plan_scan_parquet. length is nonzero and
+ * offset + length does not overflow. A split owns the row groups that start inside its range,
+ * so splits that cover a file without overlap read each of its rows once. Factories copy paths.
+ */
+typedef struct sirius_scan_split {
+  const char* path;
+  size_t path_size;
+  uint64_t offset;
+  uint64_t length;
+} sirius_scan_split;
+/** Describe a scan of local Parquet files by an explicit, nonempty list of splits. table is a
+ * nonempty UTF-8 display name for the source. schema names the columns the scan reads, in output
+ * order; they are matched to file columns by name, and other file columns are not read. Two
+ * splits of one path must not overlap. No file is opened; preparation must bind the files and
+ * check their schemas. splits, schema, and out_node must not be NULL.
+ * @code{.c}
+ * sirius_scan_split split = {"data.parquet", 12, 0, 4096};
+ * sirius_plan_node *scan = NULL;
+ * sirius_status status =
+ *   sirius_plan_scan_parquet_splits("weather", 7, &split, 1, schema, &scan, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet_splits(const char* table,
+                                                            size_t table_size,
+                                                            const sirius_scan_split* splits,
+                                                            size_t split_count,
+                                                            const sirius_schema* schema,
+                                                            sirius_plan_node** out_node,
+                                                            sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Create a reference scoped to input at a zero-based column position. Its type and
  * nullability come from the schema. input and out_expression must not be NULL.
  * @code{.c}
@@ -587,6 +626,75 @@ SIRIUS_EXPORT sirius_status sirius_plan_top_n(const sirius_plan_node* input,
                                               size_t key_count,
                                               sirius_plan_node** out_node,
                                               sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** How the rows of an edge are spread over its partitions. HASH: a row goes to the partition
+ * chosen by the hash of its key columns, so rows with equal keys reach one partition. SINGLE: the
+ * edge has one partition, which gets every row. BROADCAST: every partition gets every row. */
+typedef uint32_t sirius_partition_scheme;
+enum { SIRIUS_PARTITION_HASH = 1, SIRIUS_PARTITION_SINGLE = 2, SIRIUS_PARTITION_BROADCAST = 3 };
+/** The hash function of a HASH scheme. SIRIUS_HASH_MURMUR3: the 32-bit MurmurHash3 of the key
+ * columns, modulo the partition count. */
+typedef uint32_t sirius_hash_function;
+enum { SIRIUS_HASH_MURMUR3 = 1 };
+/** Borrowed contract of one end of an edge. The sink and every source of an edge state the same
+ * contract. edge_id is the number the ends of the edge share. keys are the key columns of a HASH
+ * scheme: one or more distinct zero-based positions in the columns that cross the edge; hash is
+ * its hash function. SINGLE and BROADCAST take no keys and hash 0. partition_count is the number
+ * of partitions, at least 1, and 1 for SINGLE. sender_count is the number of sinks that send on
+ * the edge, at least 1. Factories copy the keys. */
+typedef struct sirius_port {
+  uint32_t edge_id;
+  sirius_partition_scheme scheme;
+  sirius_hash_function hash;
+  const size_t* keys;
+  size_t key_count;
+  uint32_t partition_count;
+  uint32_t sender_count;
+} sirius_port;
+/** Send the rows of input on an edge. The node is a terminal: it keeps its input's schema, which
+ * is what crosses the edge, and cannot be the input of another node. The key positions of a HASH
+ * scheme are columns of input. A port that breaks a rule of sirius_port is refused. input, port
+ * and out_node must not be NULL.
+ * @code{.c}
+ * size_t key = 0;
+ * sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2};
+ * sirius_plan_node *sink = NULL;
+ * sirius_status status = sirius_plan_exchange_sink(counted, &port, &sink, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_sink(const sirius_plan_node* input,
+                                                      const sirius_port* port,
+                                                      sirius_plan_node** out_node,
+                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** The rows of one partition of an edge. schema declares the columns that arrive, by position;
+ * the key positions of a HASH scheme are columns of schema. partition is the partition this
+ * source receives, less than port->partition_count. The source ends once port->sender_count
+ * senders have ended the edge. A port that breaks a rule of sirius_port is refused. schema, port
+ * and out_node must not be NULL.
+ * @code{.c}
+ * size_t key = 0;
+ * sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2};
+ * sirius_plan_node *source = NULL;
+ * sirius_status status = sirius_plan_exchange_source(schema, &port, 3, &source, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(const sirius_schema* schema,
+                                                        const sirius_port* port,
+                                                        uint32_t partition,
+                                                        sirius_plan_node** out_node,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Give the rows of input as a result of the plan, under a nonempty UTF-8 name. The node is a
+ * terminal: it keeps its input's schema and cannot be the input of another node. input and
+ * out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *result = NULL;
+ * sirius_status status = sirius_plan_output(source, "result", 6, &result, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                               const char* name,
+                                               size_t name_size,
+                                               sirius_plan_node** out_node,
+                                               sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);
@@ -609,7 +717,7 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
 /** Borrow the input of a node that has one, or the left input of a hash join or a nested-loop
- * join; NULL for a scan or a NULL node. The returned node is
+ * join; NULL for a scan, an exchange source or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);
