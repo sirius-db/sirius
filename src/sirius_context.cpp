@@ -42,6 +42,7 @@
 #include "memory/resource_ref_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
+#include "op/discard_copy_function.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
@@ -2249,6 +2250,7 @@ namespace {
 // COPY FROM (including IMPORT DATABASE), CSV and single-file exports are
 // DuckDB-only operations, not failed GPU attempts. Keep this eligibility gate
 // separate from the option/schema validation of a GPU multipart Parquet COPY.
+// The discard format writes nothing: the planner ends its query in a discard sink.
 bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
 {
   if (!prepared.physical_plan) return false;
@@ -2257,6 +2259,7 @@ bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
     root = &root->Cast<PhysicalExecute>().plan;
   if (root->type != PhysicalOperatorType::COPY_TO_FILE) return false;
   auto const& copy = root->Cast<PhysicalCopyToFile>();
+  if (copy.function.name == sirius::op::kDiscardCopyFormat) return true;
   return copy.per_thread_output &&
          StringUtil::Lower(copy.function.name.GetIdentifierName()) == "parquet";
 }

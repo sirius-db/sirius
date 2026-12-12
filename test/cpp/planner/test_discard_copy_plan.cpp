@@ -19,15 +19,13 @@
  * @brief Planning of `COPY (query) TO … (FORMAT sirius_discard)`: the query's plan ends in
  *        DISCARD_SINK → ungrouped SUM of the per-batch counts → the result collector, the sink's
  *        input port streams (PIPELINE barrier), `check_order` carries the ORDER BY keys into the
- *        sink or is turned off with a WARN, the planned MERGE_SORT gets its device-budget provider,
- *        and every other COPY format still declines to DuckDB.
+ *        sink or is turned off with a WARN, and every other COPY format still declines to DuckDB.
  */
 
 #include "catch.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_discard_sink.hpp"
-#include "op/sirius_physical_merge_sort.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -48,6 +46,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -232,24 +231,8 @@ TEST_CASE("sirius_discard COPY of an ORDER BY plans MERGE_SORT into a streaming 
     CHECK(sink.children.front()->types.size() == 2);
     CHECK(sink.input_types().size() == 2);
     CHECK(sink.get_types() == physical->types);
-    // Without the order check, batches that spilled while they waited are counted where they are.
-    CHECK_FALSE(sink.input_residency_policy("default").materialize_inputs_on_gpu);
     CHECK_FALSE(sink.is_sink());
     CHECK_FALSE(sink.is_source());
-  }
-
-  SECTION("the MERGE_SORT sizes its windows from the context's device budget")
-  {
-    // Without the provider the operator falls back to a space hint and the default executor
-    // width, so the configured num_threads and the real GPU budget would never reach the sort.
-    auto physical = fixture.plan(sql);
-    REQUIRE(physical);
-    auto* node = physical.get();
-    while (node->type != T::MERGE_SORT) {
-      REQUIRE(node->children.size() == 1);
-      node = node->children.front().get();
-    }
-    CHECK(node->Cast<sirius::op::sirius_physical_merge_sort>().has_device_budget_provider());
   }
 
   SECTION("the MERGE_SORT -> DISCARD_SINK port is a PIPELINE barrier")
@@ -297,8 +280,6 @@ TEST_CASE("sirius_discard check_order carries the ORDER BY keys into the sink",
     CHECK(sink.options().key_columns == std::vector<cudf::size_type>{1, 0});
     CHECK(sink.options().column_order ==
           std::vector<cudf::order>{cudf::order::DESCENDING, cudf::order::ASCENDING});
-    // The order check reads the keys on the GPU.
-    CHECK(sink.input_residency_policy("default").materialize_inputs_on_gpu);
     CHECK(violations_in(sink, fixture.batch({1, 2, 0}, {9, 9, 5}), 0) == 0);
     // k1 ascending: the first key's direction.
     CHECK(violations_in(sink, fixture.batch({0, 1, 2}, {5, 9, 9}), 1) == 1);
@@ -445,7 +426,7 @@ TEST_CASE("sirius_discard COPY plan returns the query's row count",
         rows = result->Collection().GetRows().GetValue(0, 0).GetValue<std::int64_t>();
       },
       window.query_id());
-    window.finish();
+    std::move(window).finish();
     return rows;
   };
   auto const source = std::string("SELECT k2, k1 FROM ") + kSource;

@@ -82,7 +82,6 @@ class discard_sink_input final : public pipelineable_operator_data {
   {
     auto replacement = std::make_unique<discard_sink_input>(std::move(batches), get_position());
     replacement->adopt_row_identity(*this);
-    replacement->set_materialize_on_gpu(materializes_on_gpu());
     replacement->_task_space = _task_space;
     return replacement;
   }
@@ -338,19 +337,12 @@ MemoryBarrierType sirius_physical_discard_sink::input_barrier_for(
   return MemoryBarrierType::PIPELINE;
 }
 
-port_residency_policy sirius_physical_discard_sink::input_residency_policy(
-  std::string_view /*port_id*/) const
-{
-  return {.materialize_inputs_on_gpu = order_checked(), .downgrade_priority = -100};
-}
-
 std::unique_ptr<operator_data> sirius_physical_discard_sink::get_next_task_input_data()
 {
   auto input = sirius_physical_operator::get_next_task_input_data();
   if (input == nullptr) { return nullptr; }
   auto const& popped = dynamic_cast<const pipelineable_operator_data&>(*input);
   auto own = std::make_unique<discard_sink_input>(popped.get_data_batches(), popped.get_position());
-  own->set_materialize_on_gpu(popped.materializes_on_gpu());
   if (auto const device = popped.get_preferred_device_id()) {
     own->set_preferred_device_id(*device);
   }

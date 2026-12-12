@@ -14,6 +14,7 @@ target_sources(
           window/ranking.cpp
           window/whole_partition.cpp
           merge/gpu_merge_impl.cpp
+          discard_copy_function.cpp
           order/gpu_order_impl.cpp
           partition/gpu_partition_impl.cpp
           partition/partition_exchange.cpp
@@ -103,6 +104,7 @@ target_sources(
           sirius_physical_partition.cpp
           sirius_physical_partition_consumer_operator.cpp
           sirius_physical_passthrough_sink.cpp
+          sirius_physical_discard_sink.cpp
           sirius_physical_projection.cpp
           sirius_physical_replicate.cpp
           sirius_physical_parquet_sink.cpp

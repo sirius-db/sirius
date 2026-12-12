@@ -24,13 +24,12 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-
-#include <cucascade/data/data_repository.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -425,12 +424,13 @@ TEST_CASE("sirius_physical_discard_sink order check refuses a key type it cannot
                                                       default_stream(),
                                                       space.get_default_allocator()));
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(cudf::make_structs_column(static_cast<cudf::size_type>(values.size()),
-                                                std::move(children),
-                                                0,
-                                                {},
-                                                default_stream(),
-                                                space.get_default_allocator()));
+    columns.push_back(
+      cudf::make_structs_column(static_cast<cudf::size_type>(values.size()),
+                                std::move(children),
+                                0,
+                                cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                default_stream(),
+                                space.get_default_allocator()));
     return sirius::make_data_batch(
       std::make_unique<cudf::table>(std::move(columns)), space, default_stream(), {});
   };
@@ -596,111 +596,6 @@ TEST_CASE("sirius_physical_discard_sink logs its summary once even without an or
            "[discard_sink] rows=4 bytes=32 order_violations=0 order_checked=0 ranges_checked=0";
   });
   CHECK(summary == 1);
-}
-
-namespace {
-
-/// Wires a "default" input port to @p sink the way the repository wiring does, policy included.
-void attach_input_port(sirius_physical_discard_sink& sink, cucascade::shared_data_repository& repo)
-{
-  auto port           = std::make_unique<sirius_physical_operator::port>();
-  port->type          = MemoryBarrierType::PIPELINE;
-  port->repo          = &repo;
-  port->src_pipeline  = nullptr;
-  port->dest_pipeline = nullptr;
-  port->residency     = sink.input_residency_policy("default");
-  repo.set_downgrade_priority(port->residency.downgrade_priority);
-  sink.add_port("default", std::move(port));
-}
-
-}  // namespace
-
-TEST_CASE(
-  "sirius_physical_discard_sink input port skips GPU materialization unless it checks order",
-  "[physical_discard_sink]")
-{
-  auto const counting = make_sink(duckdb::LogicalType::BIGINT).input_residency_policy("default");
-  CHECK_FALSE(counting.materialize_inputs_on_gpu);
-  // Spilled last: below the default priority (0).
-  CHECK(counting.downgrade_priority < 0);
-
-  auto const checking =
-    make_sink(duckdb::LogicalType::BIGINT, check_first_column()).input_residency_policy("default");
-  CHECK(checking.materialize_inputs_on_gpu);
-  CHECK(checking.downgrade_priority == counting.downgrade_priority);
-
-  // `check_order` without key columns checks nothing, so it needs nothing on the GPU.
-  auto const keyless =
-    make_sink(duckdb::LogicalType::BIGINT, {.check_order = true}).input_residency_policy("default");
-  CHECK_FALSE(keyless.materialize_inputs_on_gpu);
-}
-
-TEST_CASE("sirius_physical_discard_sink counts a task whose batches all spilled, without an upload",
-          "[physical_discard_sink]")
-{
-  tiered_memory_fixture fixture;
-  REQUIRE(fixture.setup());
-  rmm::cuda_stream stream;
-  auto const rows = tiered_memory_fixture::default_num_rows;
-
-  auto sink = make_sink(duckdb::LogicalType::BIGINT);
-  cucascade::shared_data_repository repo;
-  attach_input_port(sink, repo);
-
-  auto host_batch = fixture.make_host_batch(stream);
-  sink.push_data_batch_at_position("default", host_batch, 6);
-
-  auto input = sink.get_next_task_input_data();
-  REQUIRE(input != nullptr);
-  CHECK(sink.get_next_task_input_data() == nullptr);
-  auto const& task_input = dynamic_cast<const pipelineable_operator_data&>(*input);
-  CHECK_FALSE(task_input.materializes_on_gpu());
-  CHECK(task_input.get_position() == std::optional<std::size_t>{6});
-
-  // What the task does: prepare for its GPU memory space, then run.
-  input->prepare_for_processing(fixture.gpu0, stream);
-  CHECK(host_batch->to_read_only().get_current_tier() == cucascade::memory::Tier::HOST);
-  auto output = sink.execute(*input, stream);
-  CHECK(host_batch->to_read_only().get_current_tier() == cucascade::memory::Tier::HOST);
-  CHECK(sink.rows_discarded() == rows);
-  CHECK(sink.bytes_discarded() == rows * sizeof(std::int64_t));
-
-  // The count row is in the task's memory space, not derived from an input batch.
-  auto const& counted = dynamic_cast<const pipelineable_operator_data&>(*output);
-  CHECK(counted.get_position() == std::optional<std::size_t>{6});
-  REQUIRE(counted.get_data_batches().size() == 1);
-  auto const count_row = counted.get_data_batches().front()->to_read_only();
-  CHECK(count_row.get_current_tier() == cucascade::memory::Tier::GPU);
-  CHECK(count_row.get_memory_space() == fixture.gpu0);
-  auto const view = sirius::get_cudf_table_view(count_row);
-  REQUIRE(view.num_rows() == 1);
-  CHECK(copy_column_to_host<std::int64_t>(view.column(0)).front() ==
-        static_cast<std::int64_t>(rows));
-}
-
-TEST_CASE("sirius_physical_discard_sink order check has its spilled input brought to the GPU",
-          "[physical_discard_sink]")
-{
-  tiered_memory_fixture fixture;
-  REQUIRE(fixture.setup());
-  rmm::cuda_stream stream;
-  auto const rows = tiered_memory_fixture::default_num_rows;
-
-  auto sink = make_sink(duckdb::LogicalType::BIGINT, check_first_column());
-  cucascade::shared_data_repository repo;
-  attach_input_port(sink, repo);
-
-  auto host_batch = fixture.make_host_batch(stream);
-  sink.push_data_batch_at_position("default", host_batch, 0);
-
-  auto input = sink.get_next_task_input_data();
-  REQUIRE(input != nullptr);
-  CHECK(dynamic_cast<const pipelineable_operator_data&>(*input).materializes_on_gpu());
-  input->prepare_for_processing(fixture.gpu0, stream);
-  auto output = sink.execute(*input, stream);
-  CHECK(sink.rows_discarded() == rows);
-  // The fixture's batch holds random values, so the check ran and found it unsorted.
-  CHECK(sink.order_violations() == 1);
 }
 
 TEST_CASE("sirius_physical_discard_sink declares the count it emits, not the schema it drops",
