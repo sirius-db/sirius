@@ -152,7 +152,7 @@ Pipeline tasks acquire memory reservations before execution to prevent GPU OOM:
 3. During execution, operators allocate within the reservation
 4. Reservations are released when the task completes
 
-Multi-partition dynamic filters allocate persistent per-GPU Bloom arrays under exact non-blocking initialization leases on an untracked creator thread. Publication runs inside the final PARTITION task: its bounded scratch uses that task's allocator, reservation accounting, and recorded peak. The existing ignore-limit policy can admit scratch beyond the reservation against global capacity; a safely recoverable refusal skips the optional filter. After build tasks and retries drain, the eligible build PARTITION finalizer closes accumulation before releasing retained arrays and completed wrappers without crediting a task tracker; hash-join finalization repeats this cleanup as a fallback. Input batches may spill and re-upgrade with stable original identity; the raw Bloom arrays cannot spill. See [Dynamic Filters](dynamic-filters.md#multi-partition-build-accumulation).
+Multi-partition dynamic filters allocate persistent per-GPU Bloom arrays under exact non-blocking initialization leases (`held_gpu_memory::try_charge_exact`, [below](#memory-an-operator-holds-across-tasks)) on an untracked creator thread. Publication runs inside the final PARTITION task: its bounded scratch uses that task's allocator, reservation accounting, and recorded peak. The existing ignore-limit policy can admit scratch beyond the reservation against global capacity; a safely recoverable refusal skips the optional filter. After build tasks and retries drain, the eligible build PARTITION finalizer closes accumulation before releasing retained arrays and completed wrappers without crediting a task tracker; hash-join finalization repeats this cleanup as a fallback. Input batches may spill and re-upgrade with stable original identity; the raw Bloom arrays cannot spill. See [Dynamic Filters](dynamic-filters.md#multi-partition-build-accumulation).
 
 ### `reservation_aware_resource_adaptor`
 
@@ -160,6 +160,24 @@ Wraps RMM device memory resource. On each allocation:
 - Checks if the reservation has sufficient capacity
 - If exhausted → fails gracefully, triggering `oom_reschedule_exception`
 - Enables predictable memory usage per task
+
+### Memory an operator holds across tasks
+
+**File:** `src/memory/held_gpu_memory.hpp`
+
+A task's reservation is released when the task ends. Memory a task leaves behind for later tasks, such as a join's hash table, would therefore be charged to the task that allocates it and counted in its recorded peak, which sizes later reservations. Freed inside a later task, it would be credited to that task's reservation, which never held it, so the space's total stays high until that task ends.
+
+`held_gpu_memory` gives such memory two kinds of scope, one to allocate under a lease and one to free, built on cuCascade's `override_reservation`:
+
+- `try_charge(space, bytes, stream)`: while the scope lives, the thread's allocations are charged to a lease of `bytes` taken from `space`, not to the running task. The lease is an estimate with a soft limit: allocations past it are still made and counted in the space's total. They come out of the space's free capacity, which the running task's unused reservation counts against, so they can fail where the same allocation charged to the task would not. When the scope ends, the unused part of the lease is released, and what is still allocated stays counted and is owned by no reservation. A refused lease returns no scope, and the caller allocates as before, charged to its task. A lease charges only what the space's allocator hands out, so the caller passes that allocator to calls that would otherwise take the current device resource.
+- `try_charge_exact(space, bytes, stream)`: the same scope for memory whose size is known before it is allocated and that the caller can do without. The lease is a hard limit: an allocation past it throws `rmm::out_of_memory`, and a failed allocation is not retried after defragmenting.
+- `uncharged(space, stream)`: while the scope lives, the thread's frees are credited to no reservation, so the bytes leave the total at once. This is right for memory allocated either way, once the task that allocated it has ended.
+
+The hash join is the first user. A BUILD_PROBE slot's table (`hash_join`, `distinct_hash_join` or `filtered_join`), a kept build's match flags and table, and the group filter a correlated MARK builds on first use are allocated under a lease of `config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW` bytes per build row, the size cuDF's tables were measured at, plus a byte per row for the match flags. They are allocated from the allocator of the build's space, whatever device resource is current. A correlated MARK's BUILD_PROBE slot also keeps a filter over the build rows with a NULL IN key, leased by their count, and a copy of their group keys, which is not sized. A build that runs out of memory under a granted lease runs once more charged to its task. The emit task and `on_finalize_operator` free them uncharged; a join that is destroyed without being finalized, as after a failed query, frees them as before. A refused or outgrown lease is logged at info level. Key columns cast for the build and kept with the table are still charged to the build task; they are freed uncharged with the rest.
+
+Dynamic filters take exact leases: for the Bloom arrays a multi-partition build accumulates into, and for the copy of a published filter on each other GPU. A refused lease skips the optional filter or that copy. The filter code guards where this memory is freed itself and does not use `uncharged` (see [Dynamic Filters](dynamic-filters.md#multi-partition-build-accumulation)).
+
+With the non-default `per_stream_reservation: true` the hash join does not use the scopes, so its kept memory is charged to the build task and credited to whichever reservation a free lands on. A scope there would follow one stream, which tasks can share, and a free is keyed by the stream the memory was allocated on.
 
 ### Caller reservations for HOST conversions
 
@@ -338,4 +356,5 @@ SF1-sized pressure config.
 | `src/downgrade/downgrade_executor.cpp` | Processing loop, tiered candidate fetching |
 | `src/memory/defragmenter_oom_policy.hpp` | Pool defragmentation policy |
 | `src/memory/defragmenter_oom_policy.cpp` | Fragmentation detection and trimming |
+| `src/memory/held_gpu_memory.hpp` | Scopes for GPU memory an operator holds across tasks |
 | `src/pipeline/pipeline_memory_history.hpp` | Per-pipeline memory consumption history |

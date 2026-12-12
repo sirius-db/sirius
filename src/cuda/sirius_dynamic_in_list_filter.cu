@@ -15,6 +15,7 @@
  */
 
 // sirius
+#include "memory/held_gpu_memory.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
 #include <log/logging.hpp>
@@ -284,12 +285,13 @@ void sirius_dynamic_in_list_filter::replicate_to_devices(
           // Cover cuco's allocator-side alignment slot without depending on its private layout.
           auto const reservation_bytes =
             detail::tracked_replica_allocation_bytes(bytes) + rmm::CUDA_ALLOCATION_ALIGNMENT;
-          auto reservation =
-            detail::scoped_replica_reservation::try_acquire(target, reservation_bytes, stream);
-          if (!reservation) { return std::unique_ptr<set_replica>{}; }
+          auto& destination_space = target.get_gpu_space();
+          auto const lease        = sirius::memory::held_gpu_memory::try_charge_exact(
+            destination_space, reservation_bytes, stream);
+          if (!lease) { return std::unique_ptr<set_replica>{}; }
 
-          auto destination_set =
-            make_set<key_type>(capacity, reservation->allocator(), cuda::stream_ref{stream.get()});
+          auto destination_set = make_set<key_type>(
+            capacity, destination_space.get_default_allocator(), cuda::stream_ref{stream.get()});
           if (destination_set->capacity() != capacity) {
             throw std::logic_error("destination static_set capacity changed during replication");
           }

@@ -15,6 +15,7 @@
  */
 
 // sirius
+#include "memory/held_gpu_memory.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
 #include <log/logging.hpp>
@@ -259,9 +260,10 @@ void sirius_dynamic_small_in_list_filter::replicate_to_devices(
       auto stream_lease = sirius::memory::runtime_stream_pool::acquire(target_space);
       auto const stream = stream_lease.get();
 
-      auto reservation = detail::scoped_replica_reservation::try_acquire(
-        target, detail::tracked_replica_allocation_bytes(bytes), stream);
-      if (!reservation) {
+      auto& destination_space = target.get_gpu_space();
+      auto const lease        = sirius::memory::held_gpu_memory::try_charge_exact(
+        destination_space, detail::tracked_replica_allocation_bytes(bytes), stream);
+      if (!lease) {
         SIRIUS_LOG_WARN(
           "[sirius_dynamic_small_in_list_filter] replica GPU {} -> GPU {} skipped: destination "
           "reservation for {} bytes unavailable.",
@@ -272,7 +274,7 @@ void sirius_dynamic_small_in_list_filter::replicate_to_devices(
       }
 
       auto replica = std::make_unique<needle_store::needle_replica>(
-        device_id, rmm::device_buffer{bytes, stream, reservation->allocator()});
+        device_id, rmm::device_buffer{bytes, stream, destination_space.get_default_allocator()});
       detail::enqueue_replica_copy(replica->needles.data(),
                                    rmm::cuda_device_id{device_id},
                                    source->needles.data(),

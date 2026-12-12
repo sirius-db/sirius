@@ -21,6 +21,7 @@
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_projection.hpp"
 #include "operator/aggregate/aggregate_test_utils.hpp"
+#include "operator/dynamic_filter_accumulation_test_utils.hpp"
 #include "operator/partition_test_utils.hpp"
 #include "operator_test_utils.hpp"
 #include "operator_type_traits.hpp"
@@ -33,7 +34,6 @@
 #include <rmm/error.hpp>
 
 #include <catch.hpp>
-#include <op/dynamic_filter/dynamic_filter_replica_reservation.hpp>
 #include <op/dynamic_filter/dynamic_filter_stats.hpp>
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/sirius_physical_hash_join.hpp>
@@ -871,9 +871,8 @@ TEST_CASE("a final contributor rescheduled before its scatter publishes once on 
   pipelineable_operator_data const input({second});
   auto const stream = fixture.gpu->acquire_stream();
   {
-    auto task_lease =
-      sirius::op::detail::scoped_replica_reservation::try_acquire(*fixture.gpu, mib, stream);
-    REQUIRE(task_lease);
+    using sirius::test::accumulation::task_reservation;
+    task_reservation const task{*fixture.gpu, mib, stream, task_reservation::beyond::REFUSED};
     REQUIRE_THROWS_AS(fixture.tree.build_partition->execute(input, stream), rmm::out_of_memory);
     // The task path retires its stream before it releases the input.
     stream.sync();
@@ -914,9 +913,8 @@ TEST_CASE("the build PARTITION's finalize releases storage a task thread retired
   // partial arrays itself.
   auto const stream = fixture.gpu->acquire_stream();
   {
-    auto task_lease =
-      sirius::op::detail::scoped_replica_reservation::try_acquire(*fixture.gpu, mib, stream);
-    REQUIRE(task_lease);
+    using sirius::test::accumulation::task_reservation;
+    task_reservation const task{*fixture.gpu, mib, stream, task_reservation::beyond::REFUSED};
     (void)fixture.tree.build_partition->execute(pipelineable_operator_data({first, nullptr}),
                                                 stream);
     stream.sync();
