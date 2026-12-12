@@ -15,7 +15,9 @@
  */
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
+#include "operator/merge/merge_test_utils.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -52,7 +54,7 @@ namespace {
 
 using sirius::op::merge::detail::gather_kway;
 
-rmm::cuda_stream_view test_stream() { return cudf::get_default_stream(); }
+::cuda::stream_ref test_stream() { return cudf::get_default_stream(); }
 
 rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
 
@@ -74,8 +76,9 @@ rmm::device_uvector<T> to_device(std::vector<T> const& host)
 }
 
 /// Null mask and null count of @p validity (true == valid); an empty mask when it is empty.
-std::pair<rmm::device_buffer, cudf::size_type> make_mask(std::vector<bool> const& validity)
+std::pair<sirius::bitmask_buffer, cudf::size_type> make_mask(std::vector<bool> const& validity)
 {
+  if (validity.empty()) { return {sirius::test::merge_utils::no_null_mask(), 0}; }
   std::vector<cudf::bitmask_type> words((validity.size() + 31) / 32, 0);
   cudf::size_type null_count = 0;
   for (std::size_t i = 0; i < validity.size(); ++i) {
@@ -85,7 +88,9 @@ std::pair<rmm::device_buffer, cudf::size_type> make_mask(std::vector<bool> const
       ++null_count;
     }
   }
-  return {to_device_buffer(words), null_count};
+  return {
+    sirius::test::merge_utils::make_null_mask(words, static_cast<cudf::size_type>(validity.size())),
+    null_count};
 }
 
 /// A fixed-width column of @p type over @p values (its storage representation); nullable when
@@ -118,7 +123,7 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& value
   auto offsets_column     = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                                        static_cast<cudf::size_type>(offsets.size()),
                                                        to_device_buffer(offsets),
-                                                       rmm::device_buffer{},
+                                                       sirius::test::merge_utils::no_null_mask(),
                                                        0);
   auto [mask, null_count] = make_mask(validity);
   return cudf::make_strings_column(
@@ -143,7 +148,7 @@ std::unique_ptr<cudf::column> make_large_strings(std::vector<std::string> const&
   auto offsets_column     = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
                                                        static_cast<cudf::size_type>(offsets.size()),
                                                        to_device_buffer(offsets),
-                                                       rmm::device_buffer{},
+                                                       sirius::test::merge_utils::no_null_mask(),
                                                        0);
   auto [mask, null_count] = make_mask(validity);
   return cudf::make_strings_column(
@@ -313,7 +318,7 @@ std::unique_ptr<cudf::table> run_gather(std::vector<cudf::table_view> const& win
   auto const input = to_device(map.input);
   auto const row   = to_device(map.row);
   auto result      = gather_kway(windows, input, row, test_stream(), test_mr());
-  test_stream().synchronize();
+  test_stream().sync();
   return result;
 }
 
@@ -711,7 +716,8 @@ TEST_CASE("gather_kway rejects mismatched and unsupported schemas", "[kway_gathe
     make_fixed(cudf::data_type{cudf::type_id::DECIMAL64, -2}, std::vector<std::int64_t>{1, 2}));
   auto const decimal3 = table_of(
     make_fixed(cudf::data_type{cudf::type_id::DECIMAL64, -3}, std::vector<std::int64_t>{1, 2}));
-  auto const nested = table_of(cudf::make_structs_column(0, {}, 0, rmm::device_buffer{}));
+  auto const nested =
+    table_of(cudf::make_structs_column(0, {}, 0, sirius::test::merge_utils::no_null_mask()));
 
   host_map const map{{0, 1}, {1, 0}};
   auto const gather = [&map](std::vector<cudf::table_view> const& windows) {

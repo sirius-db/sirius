@@ -20,8 +20,9 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
@@ -92,7 +93,7 @@ bounded_merge_result bounded_kway_merge(std::span<const cudf::table_view> window
                                         const merge_key_spec& keys,
                                         std::span<const std::uint8_t> truncated,
                                         cudf::size_type max_rows,
-                                        rmm::cuda_stream_view stream,
+                                        ::cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op::merge

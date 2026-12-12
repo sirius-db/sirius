@@ -21,8 +21,9 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstdint>
 #include <memory>
@@ -96,7 +97,7 @@ class kway_key_comparator {
   static kway_key_comparator create(std::span<const cudf::table_view> key_windows,
                                     std::span<const cudf::order> column_order,
                                     std::span<const cudf::null_order> null_precedence,
-                                    rmm::cuda_stream_view stream,
+                                    ::cuda::stream_ref stream,
                                     rmm::device_async_resource_ref mr);
 
   kway_key_comparator(kway_key_comparator&&) noexcept;
@@ -134,7 +135,7 @@ void corank_split(const kway_key_comparator& cmp,
                   cudf::device_span<const cudf::size_type> lengths,
                   cudf::device_span<const cudf::size_type> ranks,
                   cudf::device_span<cudf::size_type> out,
-                  rmm::cuda_stream_view stream);
+                  ::cuda::stream_ref stream);
 
 /**
  * @brief target = min(max_rows, r_safe, Σ lengths) as defined on bounded_kway_merge.
@@ -152,7 +153,7 @@ cudf::size_type safe_target(const kway_key_comparator& cmp,
                             cudf::device_span<const cudf::size_type> lengths,
                             cudf::device_span<const std::uint8_t> truncated,
                             cudf::size_type max_rows,
-                            rmm::cuda_stream_view stream);
+                            ::cuda::stream_ref stream);
 
 /// Default output rows per tile of tile_merge.
 inline constexpr cudf::size_type kDefaultTileRows = 2048;
@@ -185,7 +186,7 @@ void tile_merge(const kway_key_comparator& cmp,
                 cudf::size_type tile_rows,
                 cudf::device_span<std::int32_t> out_input,
                 cudf::device_span<cudf::size_type> out_row,
-                rmm::cuda_stream_view stream);
+                ::cuda::stream_ref stream);
 
 /// How tile_merge launches its kernel for one round.
 struct tile_merge_shape {
@@ -291,7 +292,7 @@ struct gather_read_back {
 std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windows,
                                          cudf::device_span<const std::int32_t> src_input,
                                          cudf::device_span<const cudf::size_type> src_row,
-                                         rmm::cuda_stream_view stream,
+                                         ::cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr,
                                          gather_read_back read_back = {});
 
@@ -303,7 +304,7 @@ void compare_pairs_for_test(const kway_key_comparator& cmp,
                             cudf::device_span<const int32_t> ib,
                             cudf::device_span<const cudf::size_type> rb,
                             cudf::device_span<uint8_t> out,
-                            rmm::cuda_stream_view stream);
+                            ::cuda::stream_ref stream);
 
 /// Test-only: tile_merge with @p sub_tiles sub-tiles per tile instead of the count chosen from
 /// the device (still capped as in tile_merge).
@@ -315,6 +316,6 @@ void tile_merge_with_sub_tiles_for_test(const kway_key_comparator& cmp,
                                         cudf::device_span<std::int32_t> out_input,
                                         cudf::device_span<cudf::size_type> out_row,
                                         std::int32_t sub_tiles,
-                                        rmm::cuda_stream_view stream);
+                                        ::cuda::stream_ref stream);
 
 }  // namespace sirius::op::merge::detail

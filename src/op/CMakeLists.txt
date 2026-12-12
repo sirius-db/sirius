@@ -14,6 +14,11 @@ target_sources(
           window/ranking.cpp
           window/whole_partition.cpp
           merge/gpu_merge_impl.cpp
+          merge/bounded_kway_merge.cu
+          merge/detail/kway_comparator.cu
+          merge/detail/kway_corank.cu
+          merge/detail/kway_tile_merge.cu
+          merge/detail/kway_gather.cu
           discard_copy_function.cpp
           order/gpu_order_impl.cpp
           partition/gpu_partition_impl.cpp

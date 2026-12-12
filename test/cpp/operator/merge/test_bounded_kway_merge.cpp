@@ -112,11 +112,7 @@ void set_nulls(cudf::column& column, const std::vector<std::uint8_t>& valids)
       ++null_count;
     }
   }
-  rmm::device_buffer mask(words.data(),
-                          words.size() * sizeof(cudf::bitmask_type),
-                          cudf::get_default_stream(),
-                          cudf::get_current_device_resource_ref());
-  column.set_null_mask(std::move(mask), null_count);
+  column.set_null_mask(sirius::test::merge_utils::make_null_mask(words, rows), null_count);
 }
 
 template <typename T>
@@ -379,7 +375,7 @@ std::unique_ptr<cudf::column> storage_column(cudf::data_type type,
                                                            typed.size() * sizeof(T),
                                                            cudf::get_default_stream(),
                                                            cudf::get_current_device_resource_ref()),
-                                        rmm::device_buffer{},
+                                        sirius::test::merge_utils::no_null_mask(),
                                         0);
 }
 
@@ -968,8 +964,12 @@ TEST_CASE("bounded_kway_merge runs on a non-default stream", "[bounded_kway_merg
   const auto expected = run_oracle(input, none, 3000);
 
   rmm::cuda_stream stream;
-  const auto actual = bounded_kway_merge(
-    input.windows, input.keys, none, 3000, stream.view(), cudf::get_current_device_resource_ref());
+  const auto actual = bounded_kway_merge(input.windows,
+                                         input.keys,
+                                         none,
+                                         3000,
+                                         ::cuda::stream_ref{stream.value()},
+                                         cudf::get_current_device_resource_ref());
   // The call returns after its last sync, so the output is ready without waiting on the stream.
   REQUIRE(actual.output->num_rows() == expected.output->num_rows());
   REQUIRE(actual.consumed == expected.consumed);

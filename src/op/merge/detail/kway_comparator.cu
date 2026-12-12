@@ -26,6 +26,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
 
@@ -198,7 +199,7 @@ void reset_kway_tuning_for_test()
 kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view> key_windows,
                                                 std::span<const cudf::order> column_order,
                                                 std::span<const cudf::null_order> null_precedence,
-                                                rmm::cuda_stream_view stream,
+                                                ::cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr)
 {
   if (key_windows.empty()) {
@@ -248,8 +249,10 @@ kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view
   const std::size_t padded_bytes = view_bytes + alignof(cudf::column_device_view);
   auto staging = cudf::detail::make_pinned_vector_async<std::int8_t>(padded_bytes, stream);
   rmm::device_buffer views(padded_bytes, stream, mr);
-  auto* const h_begin = cudf::detail::align_ptr_for_type<cudf::column_device_view>(staging.data());
-  auto* const d_begin = cudf::detail::align_ptr_for_type<cudf::column_device_view>(views.data());
+  auto* const h_begin = static_cast<cudf::column_device_view*>(
+    cuda::align_up(static_cast<void*>(staging.data()), alignof(cudf::column_device_view)));
+  auto* const d_begin = static_cast<cudf::column_device_view*>(
+    cuda::align_up(views.data(), alignof(cudf::column_device_view)));
   // Places the column views at h_begin and their children's views behind them, with the child
   // pointers already relative to d_begin.
   const auto* const d_columns =
@@ -340,7 +343,7 @@ void compare_pairs_for_test(const kway_key_comparator& cmp,
                             cudf::device_span<const int32_t> ib,
                             cudf::device_span<const cudf::size_type> rb,
                             cudf::device_span<uint8_t> out,
-                            rmm::cuda_stream_view stream)
+                            ::cuda::stream_ref stream)
 {
   if (ia.size() != out.size() || ra.size() != out.size() || ib.size() != out.size() ||
       rb.size() != out.size()) {
