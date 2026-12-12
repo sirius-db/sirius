@@ -294,6 +294,7 @@ set(TEST_SOURCES
     test/cpp/memory/test_resident_gpu_placement.cpp
     test/cpp/operator/test_build_probe_scheduling.cpp
     test/cpp/operator/test_build_probe_reclaim.cpp
+    test/cpp/operator/test_hash_join_streamed_right.cpp
     test/cpp/operator/test_ungrouped_aggregate_empty_input.cpp
     test/cpp/integration/test_gpu_execution_join_empty_sides.cpp
     test/cpp/operator/test_partition_placement.cpp
@@ -373,6 +374,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
     test/cpp/planner/test_bound_parquet_scan.cpp
     test/cpp/planner/test_build_filter_evidence.cpp
+    test/cpp/planner/test_narrow_outer_join_counts.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
     test/cpp/planner/test_duckdb_host_reference_symbols.cpp
