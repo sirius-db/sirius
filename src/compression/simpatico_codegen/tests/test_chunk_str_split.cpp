@@ -172,9 +172,9 @@ std::int64_t check_span(str_split_column& column,
                         std::size_t budget,
                         std::string const& what)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto const begin                   = static_cast<std::size_t>(first);
-  auto& access                       = column.access;
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto const begin                = static_cast<std::size_t>(first);
+  auto& access                    = column.access;
 
   // Rows that fit the budget.
   auto const fit_end       = std::upper_bound(offsets.begin() + first + 1,
@@ -217,7 +217,7 @@ std::int64_t check_span(str_split_column& column,
         what + "rows differ from the oracle");
 
   // Nothing before the append point, nothing after the rows written.
-  stream.synchronize();
+  stream.sync();
   check(untouched(chars, 0, dst_byte) && untouched(chars, dst_byte + chars_written, chars.size()),
         what + "chars outside the appended rows were written");
   auto const offsets_written = got == 0 ? 0 : (static_cast<std::size_t>(got) + 1) * offset_width;
@@ -446,9 +446,9 @@ void test_span_edges()
 {
   constexpr cudf::size_type kRows = 5000;
   str_split_column column{make_strings(kRows, 0.1, 5, 16)};
-  auto const offsets                 = host_offsets(column.oracle->view());
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto& access                       = column.access;
+  auto const offsets              = host_offsets(column.oracle->view());
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto& access                    = column.access;
 
   auto chars       = sentinel_buffer(static_cast<std::size_t>(offsets.back()) + 64);
   auto dst_offsets = sentinel_buffer((kRows + 1) * 8 + 64);
@@ -538,7 +538,7 @@ void test_span_edges()
   dst.dst_byte_offset = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) - 3;
   check(column.decoder->decode(access, span_of(row, 10), dst, stream) == 0,
         "span edges: 4-byte offsets took chars past INT32_MAX");
-  stream.synchronize();
+  stream.sync();
   check(untouched(fresh_chars, 0, 64) && untouched(fresh_offsets, 0, 64),
         "span edges: a refused decode wrote bytes");
 }
@@ -582,10 +582,10 @@ void test_refusals()
   for (auto& leaf : short_chars.leaves) {
     if (auto* meta = std::get_if<leaf_meta::ans>(&leaf.meta)) { meta->uncompressed_size -= 1; }
   }
-  auto decoder                       = chunk::make_str_split_decoder(short_chars);
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto out_chars                     = sentinel_buffer(64 * 1024);
-  auto dst_offsets                   = sentinel_buffer(64);
+  auto decoder                    = chunk::make_str_split_decoder(short_chars);
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto out_chars                  = sentinel_buffer(64 * 1024);
+  auto dst_offsets                = sentinel_buffer(64);
   column_write_target dst;
   dst.data          = out_chars.data();
   dst.data_capacity = out_chars.size();
@@ -594,7 +594,7 @@ void test_refusals()
   check(throws<std::runtime_error>(
           [&] { decoder->decode(access, span_of(strings->size() - 1, 1), dst, stream); }),
         "refusals: offsets past the declared chars were not reported as corrupt");
-  stream.synchronize();
+  stream.sync();
   check(untouched(out_chars, 0, out_chars.size()) && untouched(dst_offsets, 0, dst_offsets.size()),
         "refusals: a decode with corrupt offsets wrote bytes");
 }

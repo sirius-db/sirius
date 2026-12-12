@@ -96,7 +96,7 @@ inline void check(nvcompStatus_t s, char const* what)
 // of one call never outlives its buffers.
 void* ensure(std::optional<rmm::device_buffer>& buffer,
              std::size_t bytes,
-             rmm::cuda_stream_view stream,
+             ::cuda::stream_ref stream,
              rmm::device_async_resource_ref mr)
 {
   if (!buffer.has_value() || buffer->size() < bytes) {
@@ -132,7 +132,7 @@ namespace {
 
 void delete_ans_state(ans_state* state) { delete state; }
 
-void parse_frame_header(leaf_access& leaves, ans_state& state, rmm::cuda_stream_view stream)
+void parse_frame_header(leaf_access& leaves, ans_state& state, ::cuda::stream_ref stream)
 {
   auto const corrupt = [](char const* what) {
     return std::runtime_error(std::string("chunk ANS decode: corrupt frame (") + what + ")");
@@ -221,7 +221,7 @@ void decode_ans_range(leaf_access& leaves,
                       std::uint64_t byte_begin,
                       std::uint64_t byte_end,
                       void* dst,
-                      rmm::cuda_stream_view stream)
+                      ::cuda::stream_ref stream)
 {
   if (byte_begin > byte_end || byte_end > state.uncompressed_bytes) {
     throw std::out_of_range("chunk ANS decode: byte range [" + std::to_string(byte_begin) + ", " +
@@ -231,7 +231,7 @@ void decode_ans_range(leaf_access& leaves,
   if (byte_begin == byte_end) { return; }
   if (!state.header_parsed) { parse_frame_header(leaves, state, stream); }
 
-  cudaStream_t const s            = stream.value();
+  cudaStream_t const s            = stream.get();
   auto const mr                   = leaves.mr();
   std::uint64_t const block_bytes = state.block_bytes;
   std::uint64_t const first_block = byte_begin / block_bytes;

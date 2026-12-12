@@ -95,7 +95,7 @@ void write_validity(leaf_access& leaves,
                     std::int64_t row_begin,
                     std::int64_t rows,
                     column_write_target const& dst,
-                    rmm::cuda_stream_view stream)
+                    ::cuda::stream_ref stream)
 {
   auto const& column = leaves.column();
   if (row_begin < 0 || rows < 0 || row_begin > column.num_rows ||

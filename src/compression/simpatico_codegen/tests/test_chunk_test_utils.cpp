@@ -97,7 +97,7 @@ destination make_string_destination(cudf::column_view oracle,
                                     std::uint8_t offset_width,
                                     bool with_mask)
 {
-  rmm::cuda_stream_view stream = cudf::get_default_stream();
+  ::cuda::stream_ref stream = cudf::get_default_stream();
   cudf::strings_column_view const strings{oracle};
   auto const n = static_cast<std::size_t>(oracle.size());
   std::vector<std::int64_t> offsets(n + 1);
@@ -188,7 +188,7 @@ void test_compare_fixed_width()
   constexpr cudf::size_type kBegin = 1037;
   constexpr cudf::size_type kRows  = 777;
   constexpr cudf::size_type kDst   = 45;  // not a multiple of 32: the mask starts mid-word
-  rmm::cuda_stream_view stream     = cudf::get_default_stream();
+  ::cuda::stream_ref stream        = cudf::get_default_stream();
   auto const width                 = static_cast<std::size_t>(cudf::size_of(view.type()));
 
   {
@@ -254,7 +254,7 @@ void test_compare_strings(std::uint8_t offset_width)
   constexpr cudf::size_type kRows  = 901;
   constexpr cudf::size_type kDst   = 70;
   constexpr std::size_t kBytes     = 1234;
-  rmm::cuda_stream_view stream     = cudf::get_default_stream();
+  ::cuda::stream_ref stream        = cudf::get_default_stream();
 
   {
     auto d = make_string_destination(view, kBegin, kRows, kDst, kBytes, offset_width, true);
@@ -311,8 +311,8 @@ void test_request_log_helpers()
   auto const input = make_random_column(cudf::type_id::INT32, {.rows = 10000, .seed = 3});
   auto const table = compress_column_with_plan(input->view(), kBitpackPlan);
   device_leaf_access access{table, 0};
-  rmm::cuda_stream_view stream = cudf::get_default_stream();
-  auto const& buffers          = access.column().leaves.at(0).buffers;
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto const& buffers       = access.column().leaves.at(0).buffers;
   // Find the largest buffer (the packed bits).
   std::size_t big = 0;
   for (std::size_t b = 0; b < buffers.size(); ++b) {

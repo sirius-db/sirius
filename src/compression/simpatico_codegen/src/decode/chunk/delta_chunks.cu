@@ -208,7 +208,7 @@ struct delta_state {
               std::int64_t lo,
               std::int64_t hi,
               Out* out,
-              rmm::cuda_stream_view stream)
+              ::cuda::stream_ref stream)
   {
     // delta_first and the counts of exactly the chunks decoded, read by the kernel in place.
     auto const c0            = static_cast<std::uint64_t>(chunk_begin);
@@ -249,7 +249,7 @@ struct delta_state {
       in.counts       = count_bytes + done * sizeof(std::int32_t);
       in.first_chunk  = begin;
       delta_kernel<Src, Out>
-        <<<static_cast<unsigned>(end - begin), kChunkThreads, 0, stream.value()>>>(
+        <<<static_cast<unsigned>(end - begin), kChunkThreads, 0, stream.get()>>>(
           in, static_cast<std::int64_t>(done) * kChunkRows, lo, hi, out);
       throw_if_cuda_error(cudaGetLastError(), "delta chunk decode: delta kernel launch");
     }
@@ -281,7 +281,7 @@ class delta_decoder final : public chunk_decoder {
   std::int64_t decode(leaf_access& leaves,
                       chunk_span const& span,
                       column_write_target const& dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     if (span.take <= 0) { return 0; }
     // Only the chunks the rows touch, which may be fewer than the span offers.
@@ -400,7 +400,7 @@ void decode_delta_chunks(leaf_access& leaves,
                          std::int64_t chunk_begin,
                          std::int64_t chunk_end,
                          std::int64_t* out,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   state.check_range(chunk_begin, chunk_end);
   if (chunk_end == chunk_begin) { return; }

@@ -116,7 +116,7 @@ class str_split_decoder final : public chunk_decoder {
   std::int64_t decode(leaf_access& leaves,
                       chunk_span const& span,
                       column_write_target const& dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     auto const num_rows  = leaves.column().num_rows;
     auto const first_row = span.first_row();
@@ -145,7 +145,7 @@ class str_split_decoder final : public chunk_decoder {
 
     if (_record.size() == 0) { _record = rmm::device_buffer(sizeof(cut_record), stream, mr); }
     auto* const record = static_cast<cut_record*>(_record.data());
-    throw_if_cuda_error(cudaMemsetAsync(record, 0, sizeof(cut_record), stream.value()),
+    throw_if_cuda_error(cudaMemsetAsync(record, 0, sizeof(cut_record), stream.get()),
                         "str_split chunk decode: clearing the cut record");
     // No valid offset is past the chars, so a budget that holds them all cuts nothing.
     bool const all_fit = budget >= _chars_bytes;

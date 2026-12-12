@@ -20,11 +20,11 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -77,7 +77,7 @@ inline constexpr char const* kStoredPlan = "input -> identity\n";
 inline compressed_table compress_column_with_plan(
   cudf::column_view column,
   std::string plan_dsl,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
+  ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
   ::cuda::stream_ref const sref = stream;
@@ -88,7 +88,7 @@ inline compressed_table compress_column_with_plan(
 inline std::unique_ptr<cudf::column> full_decode(
   compressed_table const& table,
   std::size_t column,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
+  ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
   std::array<std::size_t, 1> const selected{column};
@@ -98,7 +98,7 @@ inline std::unique_ptr<cudf::column> full_decode(
     throw std::runtime_error("full_decode: decompress did not return one column");
   }
   auto columns = decoded->release();
-  stream.synchronize();
+  stream.sync();
   return std::move(columns.front());
 }
 
@@ -113,7 +113,7 @@ inline std::unique_ptr<cudf::column> full_decode(
 inline hpln_column_description describe_from_table(
   compressed_table const& table,
   std::size_t column,
-  rmm::cuda_stream_view stream = cudf::get_default_stream())
+  ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   if (column >= table.columns.size()) {
     throw std::out_of_range("describe_from_table: column out of range");
@@ -188,7 +188,7 @@ inline std::uint64_t payload_size(hpln_column_description const& column)
 inline rmm::device_buffer flatten_payload(
   compressed_table const& table,
   std::size_t column,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
+  ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
 {
   auto const description        = describe_from_table(table, column, stream);
@@ -200,7 +200,7 @@ inline rmm::device_buffer flatten_payload(
   auto* const base = static_cast<std::byte*>(payload.data());
   auto copy        = [&](std::uint64_t offset, void const* src, std::uint64_t size) {
     if (size == 0) { return; }
-    cuda_check(cudaMemcpyAsync(base + offset, src, size, cudaMemcpyDeviceToDevice, stream.value()));
+    cuda_check(cudaMemcpyAsync(base + offset, src, size, cudaMemcpyDeviceToDevice, stream.get()));
   };
   if (description.validity == hpln_validity::mask) {
     copy(description.validity_payload_offset, tree.validity.mask.data(), description.validity_size);
@@ -211,7 +211,7 @@ inline rmm::device_buffer flatten_payload(
       copy(range.payload_offset, leaves[l].buffers[b].device_ptr, range.size);
     }
   }
-  stream.synchronize();
+  stream.sync();
   return payload;
 }
 
@@ -219,14 +219,14 @@ inline rmm::device_buffer flatten_payload(
 template <typename T>
 std::vector<T> read_device(void const* src,
                            std::size_t count,
-                           rmm::cuda_stream_view stream = cudf::get_default_stream())
+                           ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   std::vector<T> host(count);
   if (count != 0) {
     cuda_check(
-      cudaMemcpyAsync(host.data(), src, count * sizeof(T), cudaMemcpyDeviceToHost, stream.value()));
+      cudaMemcpyAsync(host.data(), src, count * sizeof(T), cudaMemcpyDeviceToHost, stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
   return host;
 }
 
@@ -234,7 +234,7 @@ std::vector<T> read_device(void const* src,
 inline std::vector<std::byte> flatten_payload_host(
   compressed_table const& table,
   std::size_t column,
-  rmm::cuda_stream_view stream = cudf::get_default_stream())
+  ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   auto const payload = flatten_payload(table, column, stream);
   return read_device<std::byte>(payload.data(), payload.size(), stream);
@@ -268,7 +268,7 @@ class device_leaf_access : public chunk::leaf_access {
   /// Describes and flattens column `column` of `table`.
   device_leaf_access(compressed_table const& table,
                      std::size_t column,
-                     rmm::cuda_stream_view stream      = cudf::get_default_stream(),
+                     ::cuda::stream_ref stream         = cudf::get_default_stream(),
                      rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref())
     : device_leaf_access(
         describe_from_table(table, column, stream), flatten_payload(table, column, stream, mr), mr)
@@ -281,7 +281,7 @@ class device_leaf_access : public chunk::leaf_access {
                                 std::size_t buffer,
                                 std::uint64_t offset,
                                 std::uint64_t size,
-                                rmm::cuda_stream_view /*stream*/) override
+                                ::cuda::stream_ref /*stream*/) override
   {
     auto const* bytes = locate(leaf, buffer, offset, size);
     _device_requests.emplace_back(leaf, buffer, offset, size);
@@ -294,20 +294,20 @@ class device_leaf_access : public chunk::leaf_access {
                   std::uint64_t offset,
                   std::uint64_t size,
                   void* dst,
-                  rmm::cuda_stream_view stream) override
+                  ::cuda::stream_ref stream) override
   {
     auto const* bytes = locate(leaf, buffer, offset, size);
     _host_requests.emplace_back(leaf, buffer, offset, size);
     _requests.emplace_back(leaf, buffer, offset, size);
     if (size != 0) {
-      cuda_check(cudaMemcpyAsync(dst, bytes, size, cudaMemcpyDeviceToHost, stream.value()));
+      cuda_check(cudaMemcpyAsync(dst, bytes, size, cudaMemcpyDeviceToHost, stream.get()));
     }
-    stream.synchronize();
+    stream.sync();
   }
 
   const std::byte* validity_bytes(std::uint64_t offset,
                                   std::uint64_t size,
-                                  rmm::cuda_stream_view /*stream*/) override
+                                  ::cuda::stream_ref /*stream*/) override
   {
     if (_column.validity != hpln_validity::mask) {
       throw std::logic_error("device_leaf_access: the column stores no validity mask");
@@ -400,7 +400,7 @@ class device_leaf_access : public chunk::leaf_access {
 template <typename T>
 std::vector<T> read_buffer(device_leaf_access const& access,
                            chunk::buffer_ref ref,
-                           rmm::cuda_stream_view stream)
+                           ::cuda::stream_ref stream)
 {
   auto const& range = access.column().leaves.at(ref.leaf).buffers.at(ref.buffer);
   return read_device<T>(
@@ -440,12 +440,12 @@ inline chunk::chunk_span span_of(std::int64_t first, std::int64_t take)
 
 inline rmm::device_buffer sentinel_buffer(std::size_t bytes)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   rmm::device_buffer buffer(bytes, stream);
   if (bytes != 0) {
-    cuda_check(cudaMemsetAsync(buffer.data(), kSentinelByte, bytes, stream.value()));
+    cuda_check(cudaMemsetAsync(buffer.data(), kSentinelByte, bytes, stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
   return buffer;
 }
 
@@ -500,7 +500,7 @@ inline bool range_ok(cudf::column_view oracle, cudf::size_type row_begin, cudf::
 inline std::vector<bool> read_mask_bits(cudf::bitmask_type const* mask,
                                         std::size_t bit_begin,
                                         std::size_t bits,
-                                        rmm::cuda_stream_view stream = cudf::get_default_stream())
+                                        ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   std::vector<bool> out(bits);
   if (bits == 0) { return out; }
@@ -522,12 +522,12 @@ inline bool compare_null_mask(cudf::column_view oracle,
                               std::size_t dst_bit_offset,
                               cudf::size_type row_begin,
                               cudf::size_type rows,
-                              rmm::cuda_stream_view stream = cudf::get_default_stream())
+                              ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   if (!detail::range_ok(oracle, row_begin, rows)) {
     return detail::mismatch("null mask: row range outside the oracle");
   }
-  stream.synchronize();
+  stream.sync();
   auto const expected = host_validity_bits(oracle);
   auto const got = read_mask_bits(mask, dst_bit_offset, static_cast<std::size_t>(rows), stream);
   for (cudf::size_type i = 0; i < rows; ++i) {
@@ -547,8 +547,8 @@ inline bool compare_fixed_width_rows(cudf::column_view oracle,
                                      std::size_t dst_row_offset,
                                      cudf::size_type row_begin,
                                      cudf::size_type rows,
-                                     rmm::cuda_stream_view stream = cudf::get_default_stream(),
-                                     compare_options options      = {})
+                                     ::cuda::stream_ref stream = cudf::get_default_stream(),
+                                     compare_options options   = {})
 {
   if (!detail::range_ok(oracle, row_begin, rows)) {
     return detail::mismatch("fixed width: row range outside the oracle");
@@ -584,8 +584,8 @@ inline bool compare_string_rows(cudf::column_view oracle,
                                 std::size_t dst_byte_offset,
                                 cudf::size_type row_begin,
                                 cudf::size_type rows,
-                                rmm::cuda_stream_view stream = cudf::get_default_stream(),
-                                compare_options options      = {})
+                                ::cuda::stream_ref stream = cudf::get_default_stream(),
+                                compare_options options   = {})
 {
   if (!detail::range_ok(oracle, row_begin, rows)) {
     return detail::mismatch("string: row range outside the oracle");
@@ -670,8 +670,8 @@ inline bool compare_rows(cudf::column_view oracle,
                          column_write_target const& dst,
                          cudf::size_type row_begin,
                          cudf::size_type rows,
-                         rmm::cuda_stream_view stream = cudf::get_default_stream(),
-                         compare_options options      = {})
+                         ::cuda::stream_ref stream = cudf::get_default_stream(),
+                         compare_options options   = {})
 {
   if (!detail::range_ok(oracle, row_begin, rows)) {
     return detail::mismatch("row range outside the oracle");
@@ -682,7 +682,7 @@ inline bool compare_rows(cudf::column_view oracle,
       return false;
     }
   } else {
-    stream.synchronize();
+    stream.sync();
     auto const valid = host_validity_bits(oracle);
     for (cudf::size_type i = 0; i < rows; ++i) {
       if (!valid[static_cast<std::size_t>(row_begin + i)]) {
@@ -743,13 +743,13 @@ inline std::unique_ptr<cudf::column> make_fixed_width_column_from_host(
   cudf::size_type rows,
   void const* bytes,
   std::vector<bool> const& valid,
-  rmm::cuda_stream_view stream = cudf::get_default_stream())
+  ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   auto column = cudf::make_fixed_width_column(dtype, rows, cudf::mask_state::UNALLOCATED, stream);
   auto const size = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cudf::size_of(dtype));
   if (size != 0) {
     cuda_check(cudaMemcpyAsync(
-      column->mutable_view().head<void>(), bytes, size, cudaMemcpyHostToDevice, stream.value()));
+      column->mutable_view().head<void>(), bytes, size, cudaMemcpyHostToDevice, stream.get()));
   }
   if (!valid.empty()) {
     if (valid.size() != static_cast<std::size_t>(rows)) {
@@ -765,14 +765,14 @@ inline std::unique_ptr<cudf::column> make_fixed_width_column_from_host(
         ++nulls;
       }
     }
-    rmm::device_buffer mask(mask_bytes, stream);
+    auto mask = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, stream);
     if (mask_bytes != 0) {
       cuda_check(cudaMemcpyAsync(
-        mask.data(), words.data(), mask_bytes, cudaMemcpyHostToDevice, stream.value()));
+        mask.data(), words.data(), mask_bytes, cudaMemcpyHostToDevice, stream.get()));
     }
     column->set_null_mask(std::move(mask), nulls);
   }
-  stream.synchronize();
+  stream.sync();
   return column;
 }
 
@@ -782,7 +782,7 @@ std::unique_ptr<cudf::column> make_fixed_width_column(
   cudf::data_type dtype,
   std::vector<T> const& values,
   std::vector<bool> const& valid = {},
-  rmm::cuda_stream_view stream   = cudf::get_default_stream())
+  ::cuda::stream_ref stream      = cudf::get_default_stream())
 {
   if (sizeof(T) != static_cast<std::size_t>(cudf::size_of(dtype))) {
     throw std::invalid_argument("make_fixed_width_column: element size != size_of(dtype)");
@@ -828,7 +828,7 @@ std::vector<T> draw_values(column_options const& options, std::mt19937_64& rng, 
 inline std::unique_ptr<cudf::column> make_random_column(
   cudf::type_id id,
   column_options const& options = {},
-  rmm::cuda_stream_view stream  = cudf::get_default_stream())
+  ::cuda::stream_ref stream     = cudf::get_default_stream())
 {
   std::mt19937_64 rng{options.seed};
   auto const valid = random_validity(options.rows, options.null_fraction, options.seed);

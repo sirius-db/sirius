@@ -16,10 +16,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -198,12 +198,12 @@ class recording_source final : public payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     expect(offset + size <= _bytes.size(), "recording_source: read past the payload");
     reads.emplace_back(offset, size);
     cuda_check(
-      cudaMemcpyAsync(dst, _bytes.data() + offset, size, cudaMemcpyHostToDevice, stream.value()));
+      cudaMemcpyAsync(dst, _bytes.data() + offset, size, cudaMemcpyHostToDevice, stream.get()));
   }
 
   std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
@@ -215,16 +215,13 @@ class recording_source final : public payload_source {
 /// Device-resident payload; any read through it is a failure.
 class device_source final : public payload_source {
  public:
-  device_source(std::vector<std::uint8_t> const& bytes, rmm::cuda_stream_view stream)
+  device_source(std::vector<std::uint8_t> const& bytes, ::cuda::stream_ref stream)
     : _bytes{bytes.data(), bytes.size(), stream}
   {
-    stream.synchronize();
+    stream.sync();
   }
 
-  void read_to_device(std::uint64_t, std::uint64_t, void*, rmm::cuda_stream_view) override
-  {
-    ++reads;
-  }
+  void read_to_device(std::uint64_t, std::uint64_t, void*, ::cuda::stream_ref) override { ++reads; }
 
   [[nodiscard]] const std::byte* device_base() const noexcept override
   {
@@ -241,9 +238,9 @@ bool device_equals(const std::byte* device,
                    std::vector<std::uint8_t> const& payload,
                    std::uint64_t offset,
                    std::uint64_t size,
-                   rmm::cuda_stream_view stream)
+                   ::cuda::stream_ref stream)
 {
-  stream.synchronize();
+  stream.sync();
   std::vector<std::uint8_t> host(size);
   cuda_check(cudaMemcpy(host.data(), device, size, cudaMemcpyDeviceToHost));
   return std::equal(
@@ -388,7 +385,7 @@ std::shared_ptr<const hpln_description> staging_description()
 
 void test_staging()
 {
-  auto const stream  = rmm::cuda_stream_default;
+  auto const stream  = ::cuda::stream_ref{cudaStream_t{}};
   auto const payload = pattern_bytes(kPayloadSize);
   auto source        = std::make_shared<recording_source>(payload);
   auto access        = chunk::make_staged_leaf_access(
@@ -499,7 +496,7 @@ void test_staging()
 // decoder points into them for its whole life. Everything else of the column is freed.
 void test_kept_dictionary_keys()
 {
-  auto const stream  = rmm::cuda_stream_default;
+  auto const stream  = ::cuda::stream_ref{cudaStream_t{}};
   auto const payload = pattern_bytes(kPayloadSize);
   auto source        = std::make_shared<recording_source>(payload);
   auto const desc    = describe(dictionary_column());
@@ -532,7 +529,7 @@ void test_kept_dictionary_keys()
 
 void test_device_resident()
 {
-  auto const stream  = rmm::cuda_stream_default;
+  auto const stream  = ::cuda::stream_ref{cudaStream_t{}};
   auto const payload = pattern_bytes(kPayloadSize);
   auto source        = std::make_shared<device_source>(payload, stream);
   auto access        = chunk::make_staged_leaf_access(
@@ -559,7 +556,7 @@ void test_device_resident()
 
 void test_span_validation()
 {
-  auto const stream = rmm::cuda_stream_default;
+  auto const stream = ::cuda::stream_ref{cudaStream_t{}};
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   auto source       = std::make_shared<recording_source>(pattern_bytes(kPayloadSize));
   auto const desc   = describe(for_column());  // 3000 rows of INT32, not chunk-decodable
@@ -686,7 +683,7 @@ constexpr std::size_t kWalkFootprintSlack = 4096;
 // device bytes the cursor held between calls.
 std::size_t walk_footprint(real_case const& c, cudf::size_type rows)
 {
-  rmm::cuda_stream_view const stream{cudf::get_default_stream()};
+  ::cuda::stream_ref const stream{cudf::get_default_stream()};
   auto const mr     = rmm::mr::get_current_device_resource_ref();
   auto options      = c.options;
   options.rows      = rows;

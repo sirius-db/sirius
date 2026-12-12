@@ -8,8 +8,9 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <algorithm>
 #include <cstddef>
@@ -37,7 +38,7 @@ class leaf_access {
                                         std::size_t buffer,
                                         std::uint64_t offset,
                                         std::uint64_t size,
-                                        rmm::cuda_stream_view stream) = 0;
+                                        ::cuda::stream_ref stream) = 0;
 
   /// Synchronous host copy of the same bytes (small per-chunk metadata only). Waits for the
   /// stream and stages nothing: keep it off the per-call path.
@@ -46,12 +47,12 @@ class leaf_access {
                           std::uint64_t offset,
                           std::uint64_t size,
                           void* dst,
-                          rmm::cuda_stream_view stream) = 0;
+                          ::cuda::stream_ref stream) = 0;
 
   /// Device pointer to validity-mask bytes [offset, offset + size).
   virtual const std::byte* validity_bytes(std::uint64_t offset,
                                           std::uint64_t size,
-                                          rmm::cuda_stream_view stream) = 0;
+                                          ::cuda::stream_ref stream) = 0;
 
   /// Resource for decoder state and scratch.
   [[nodiscard]] virtual rmm::device_async_resource_ref mr() const noexcept = 0;
@@ -95,7 +96,7 @@ class chunk_decoder {
   virtual std::int64_t decode(leaf_access& leaves,
                               chunk_span const& span,
                               column_write_target const& dst,
-                              rmm::cuda_stream_view stream) = 0;
+                              ::cuda::stream_ref stream) = 0;
 
   /// Device bytes of decoder-owned state, the state of the primitives it uses included (counted
   /// in the cursor's device_bytes_held()).
@@ -130,7 +131,7 @@ void write_validity(leaf_access& leaves,
                     std::int64_t row_begin,
                     std::int64_t rows,
                     column_write_target const& dst,
-                    rmm::cuda_stream_view stream);
+                    ::cuda::stream_ref stream);
 
 // ─── Plan-tree lookups ──────────────────────────────────────────────────────
 
@@ -215,7 +216,7 @@ void unpack_bitpack_chunks(leaf_access& leaves,
                            std::int64_t chunk_begin,
                            std::int64_t chunk_end,
                            std::int64_t* out,
-                           rmm::cuda_stream_view stream);
+                           ::cuda::stream_ref stream);
 /// Device bytes `state` holds between calls.
 [[nodiscard]] std::size_t bitpack_state_bytes(bitpack_state const& state) noexcept;
 /// For a node that holds one value per row: throws std::runtime_error unless each of the first
@@ -236,7 +237,7 @@ void decode_delta_chunks(leaf_access& leaves,
                          std::int64_t chunk_begin,
                          std::int64_t chunk_end,
                          std::int64_t* out,
-                         rmm::cuda_stream_view stream);
+                         ::cuda::stream_ref stream);
 /// Device bytes `state` holds between calls, its bitpack children included.
 [[nodiscard]] std::size_t delta_state_bytes(delta_state const& state) noexcept;
 
@@ -250,7 +251,7 @@ void decode_ans_range(leaf_access& leaves,
                       std::uint64_t byte_begin,
                       std::uint64_t byte_end,
                       void* dst,
-                      rmm::cuda_stream_view stream);
+                      ::cuda::stream_ref stream);
 /// Device bytes `state` holds between calls.
 [[nodiscard]] std::size_t ans_state_bytes(ans_state const& state) noexcept;
 

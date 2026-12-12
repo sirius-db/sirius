@@ -56,9 +56,9 @@ void test_fixed_width(cudf::type_id id, cudf::size_type rows, double null_fracti
   options.seed          = 100 + static_cast<std::uint64_t>(id);
   options.null_fraction = null_fraction;
   stored_column column{make_random_column(id, options)};
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto const width = static_cast<std::size_t>(cudf::size_of(column.oracle->type()));
-  auto const what  = "fixed width type " + std::to_string(static_cast<int>(id)) + ": ";
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto const width                = static_cast<std::size_t>(cudf::size_of(column.oracle->type()));
+  auto const what = "fixed width type " + std::to_string(static_cast<int>(id)) + ": ";
 
   std::mt19937_64 rng{options.seed};
   std::vector<std::pair<std::int64_t, std::int64_t>> spans{
@@ -117,7 +117,7 @@ void test_fixed_width(cudf::type_id id, cudf::size_type rows, double null_fracti
   check(throws<std::invalid_argument>(
           [&] { column.decoder->decode(column.access, span_of(rows - 1, 2), dst, stream); }),
         what + "a span past the column did not throw");
-  stream.synchronize();
+  stream.sync();
   check(untouched(buffer, 0, buffer.size()), what + "a rejected decode wrote bytes");
 }
 
@@ -141,8 +141,8 @@ void check_string_span(device_leaf_access& access,
                        std::size_t budget,
                        std::string const& what)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto const begin                   = static_cast<std::size_t>(first);
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto const begin                = static_cast<std::size_t>(first);
 
   // Rows that fit the budget.
   std::int64_t expected = 0;
@@ -183,7 +183,7 @@ void check_string_span(device_leaf_access& access,
         what + "rows differ from the oracle");
 
   // Nothing before the append point, nothing after the rows written.
-  stream.synchronize();
+  stream.sync();
   check(untouched(chars, 0, dst_byte) && untouched(chars, dst_byte + chars_written, chars.size()),
         what + "chars outside the appended rows were written");
   auto const offsets_written = got == 0 ? 0 : (static_cast<std::size_t>(got) + 1) * offset_width;
@@ -292,9 +292,9 @@ void test_string(cudf::size_type rows,
   // above with budget 0); one past it must also give 0 rows, not a wrapped budget.
   // Null-free only: a null row 0 has length 0 and would fit the clamped budget of 0.
   if (min_length > 0 && null_fraction == 0.0) {
-    rmm::cuda_stream_view const stream = cudf::get_default_stream();
-    auto chars                         = sentinel_buffer(64);
-    auto dst_offsets                   = sentinel_buffer(64);
+    ::cuda::stream_ref const stream = cudf::get_default_stream();
+    auto chars                      = sentinel_buffer(64);
+    auto dst_offsets                = sentinel_buffer(64);
     column_write_target dst;
     dst.data            = chars.data();
     dst.data_capacity   = 8;
@@ -305,7 +305,7 @@ void test_string(cudf::size_type rows,
     check(throws<std::invalid_argument>(
             [&] { column.decoder->decode(column.access, span_of(rows - 1, 2), dst, stream); }),
           what + "a span past the column did not throw");
-    stream.synchronize();
+    stream.sync();
     check(untouched(chars, 0, 64) && untouched(dst_offsets, 0, 64),
           what + "a decode of 0 rows wrote bytes");
   }
@@ -347,11 +347,11 @@ void test_string_wide_stored_offsets()
   buffers[0].payload_offset = pad;
   buffers[1].payload_offset = pad + count * 8;
 
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   rmm::device_buffer device(wide.size(), stream);
-  cuda_check(cudaMemcpyAsync(
-    device.data(), wide.data(), wide.size(), cudaMemcpyHostToDevice, stream.value()));
-  stream.synchronize();
+  cuda_check(
+    cudaMemcpyAsync(device.data(), wide.data(), wide.size(), cudaMemcpyHostToDevice, stream.get()));
+  stream.sync();
 
   device_leaf_access access{description, std::move(device)};
   auto decoder = chunk::make_stored_decoder(access.column());
@@ -381,11 +381,11 @@ void test_string_corrupt_offsets()
   poke(0, -1);     // the first row starts before the chars
   poke(2000, 17);  // row 1999 ends before it starts
 
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   rmm::device_buffer device(payload.size(), stream);
   cuda_check(cudaMemcpyAsync(
-    device.data(), payload.data(), payload.size(), cudaMemcpyHostToDevice, stream.value()));
-  stream.synchronize();
+    device.data(), payload.data(), payload.size(), cudaMemcpyHostToDevice, stream.get()));
+  stream.sync();
   device_leaf_access access{description, std::move(device)};
   auto decoder = chunk::make_stored_decoder(access.column());
 
@@ -405,7 +405,7 @@ void test_string_corrupt_offsets()
         "corrupt offsets: a row ending before it starts was not reported");
   check(decoder->decode(access, span_of(1, 1000), dst, stream) == 1000,
         "corrupt offsets: the rows between the corrupt offsets did not decode");
-  stream.synchronize();
+  stream.sync();
 }
 
 /// A description that does not have the stored layout is refused, not misread.

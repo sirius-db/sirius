@@ -55,7 +55,7 @@ struct delta_layout {
 bitpack_child read_child(device_leaf_access const& access,
                          std::uint32_t node,
                          std::string name,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   auto const loc = chunk::find_bitpack(access.column(), node);
   expect(loc.has_value(), ("layout: " + name + " is not a bitpack leaf").c_str());
@@ -76,7 +76,7 @@ bitpack_child read_child(device_leaf_access const& access,
 
 delta_layout read_layout(device_leaf_access const& access,
                          std::uint32_t delta_node,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   auto const& column = access.column();
   expect(delta_node < column.nodes.size() && column.nodes[delta_node].op == "delta",
@@ -208,7 +208,7 @@ struct root_fixture {
   delta_layout layout;
   std::unique_ptr<chunk::chunk_decoder> decoder;
 
-  root_fixture(std::string name, cudf::column_view input, bool rle, rmm::cuda_stream_view stream)
+  root_fixture(std::string name, cudf::column_view input, bool rle, ::cuda::stream_ref stream)
     : label(std::move(name) + (rle ? " [delta rle]" : " [delta]")),
       with_rle(rle),
       table(
@@ -236,7 +236,7 @@ struct root_fixture {
 void check_span(root_fixture& fx,
                 chunk::chunk_span const& span,
                 cudf::size_type dst_row_offset,
-                rmm::cuda_stream_view stream)
+                ::cuda::stream_ref stream)
 {
   auto const what = fx.label + " span [" + std::to_string(span.chunk_begin) + ", " +
                     std::to_string(span.chunk_end) + ") skip " + std::to_string(span.skip_head) +
@@ -246,9 +246,9 @@ void check_span(root_fixture& fx,
     static_cast<std::size_t>(dst_row_offset) + static_cast<std::size_t>(span.take) + kGuardRows;
   std::vector<std::uint8_t> const fill(total * width, kGuardByte);
   rmm::device_buffer buffer(fill.size(), stream);
-  cuda_check(cudaMemcpyAsync(
-    buffer.data(), fill.data(), fill.size(), cudaMemcpyHostToDevice, stream.value()));
-  stream.synchronize();
+  cuda_check(
+    cudaMemcpyAsync(buffer.data(), fill.data(), fill.size(), cudaMemcpyHostToDevice, stream.get()));
+  stream.sync();
 
   column_write_target dst;
   dst.data           = buffer.data();
@@ -257,7 +257,7 @@ void check_span(root_fixture& fx,
 
   fx.access.clear_requests();
   auto const written = fx.decoder->decode(fx.access, span, dst, stream);
-  stream.synchronize();
+  stream.sync();
   expect(written == span.take, (what + ": rows written != take").c_str());
   expect(compare_fixed_width_rows(fx.oracle->view(),
                                   buffer.data(),
@@ -292,7 +292,7 @@ void check_span(root_fixture& fx,
 /// boundary) plus `random_spans` seeded random ones.
 void check_spans(root_fixture& fx,
                  std::uint64_t seed,
-                 rmm::cuda_stream_view stream,
+                 ::cuda::stream_ref stream,
                  int random_spans = 10)
 {
   auto const rows = fx.rows();
@@ -337,7 +337,7 @@ void check_spans(root_fixture& fx,
 // ---------------------------------------------------------------------------
 
 /// The oracle's fixed-width values widened to int64 (by the type's signedness).
-std::vector<std::int64_t> oracle_values(cudf::column_view oracle, rmm::cuda_stream_view stream)
+std::vector<std::int64_t> oracle_values(cudf::column_view oracle, ::cuda::stream_ref stream)
 {
   auto const width = static_cast<std::size_t>(cudf::size_of(oracle.type()));
   auto const bytes = read_device<std::uint8_t>(
@@ -364,7 +364,7 @@ int check_primitive(device_leaf_access& access,
                     delta_layout const& layout,
                     std::vector<std::int64_t> const& expected,
                     std::string const& label,
-                    rmm::cuda_stream_view stream)
+                    ::cuda::stream_ref stream)
 {
   auto const nc = layout.num_chunks;
   expect(nc == (static_cast<std::int64_t>(expected.size()) + kChunkRows - 1) / kChunkRows,
@@ -382,13 +382,13 @@ int check_primitive(device_leaf_access& access,
     std::vector<std::int64_t> const fill(slots, kSentinel);
     rmm::device_buffer out(slots * sizeof(std::int64_t), stream);
     cuda_check(
-      cudaMemcpyAsync(out.data(), fill.data(), out.size(), cudaMemcpyHostToDevice, stream.value()));
-    stream.synchronize();
+      cudaMemcpyAsync(out.data(), fill.data(), out.size(), cudaMemcpyHostToDevice, stream.get()));
+    stream.sync();
 
     access.clear_requests();
     chunk::decode_delta_chunks(
       access, *state, c0, c1, static_cast<std::int64_t*>(out.data()), stream);
-    stream.synchronize();
+    stream.sync();
     auto const got = read_device<std::int64_t>(out.data(), slots, stream);
     for (std::size_t i = 0; i + 1 < slots; ++i) {
       auto const element = static_cast<std::size_t>(c0 * kChunkRows) + i;
@@ -413,7 +413,7 @@ int check_primitive(device_leaf_access& access,
 int check_column(std::string const& label,
                  cudf::column_view input,
                  std::uint64_t seed,
-                 rmm::cuda_stream_view stream)
+                 ::cuda::stream_ref stream)
 {
   for (bool const rle : {false, true}) {
     root_fixture fx{label, input, rle, stream};
@@ -435,7 +435,7 @@ cudf::data_type type_of(cudf::type_id id)
 }
 
 /// Sorted, nearly sorted and run-heavy INT32, INT64, TIMESTAMP_MICROSECONDS and DECIMAL64 columns.
-int test_shapes(rmm::cuda_stream_view stream)
+int test_shapes(::cuda::stream_ref stream)
 {
   int cases          = 0;
   std::uint64_t seed = 100;
@@ -495,7 +495,7 @@ int test_shapes(rmm::cuda_stream_view stream)
 }
 
 /// Differences that are all negative, random, constant, or wrap the element's range.
-int test_differences(rmm::cuda_stream_view stream)
+int test_differences(::cuda::stream_ref stream)
 {
   int cases         = 0;
   auto int32_column = [&](std::vector<std::int32_t> const& host) {
@@ -556,7 +556,7 @@ int test_differences(rmm::cuda_stream_view stream)
 }
 
 /// Row counts around the chunk grid: one row, a last chunk of one row, exact multiples.
-int test_row_counts(rmm::cuda_stream_view stream)
+int test_row_counts(::cuda::stream_ref stream)
 {
   int cases = 0;
   for (cudf::size_type const rows : {1, 2, 700, 1023, 1024, 1025, 2048, 2049, 3 * 1024 + 1023}) {
@@ -574,7 +574,7 @@ int test_row_counts(rmm::cuda_stream_view stream)
 }
 
 /// The other element widths and signedness, chrono and decimal storage.
-int test_types(rmm::cuda_stream_view stream)
+int test_types(::cuda::stream_ref stream)
 {
   int cases          = 0;
   std::uint64_t seed = 400;
@@ -605,7 +605,7 @@ int test_types(rmm::cuda_stream_view stream)
 }
 
 /// More chunks than one decode pass holds: the passes line up on the destination.
-int test_many_chunks(rmm::cuda_stream_view stream)
+int test_many_chunks(::cuda::stream_ref stream)
 {
   column_options options;
   options.rows       = 2049 * 1024 + 17;
@@ -622,7 +622,7 @@ int test_many_chunks(rmm::cuda_stream_view stream)
 }
 
 /// Chunk ranges outside the node are rejected before anything is requested.
-int test_range_checks(rmm::cuda_stream_view stream)
+int test_range_checks(::cuda::stream_ref stream)
 {
   column_options options;
   options.rows     = 2 * 1024 + 5;
@@ -662,7 +662,7 @@ int test_range_checks(rmm::cuda_stream_view stream)
 }
 
 /// Plans and columns the factories do not handle are reported as unsupported up front.
-int test_factory_rejects(rmm::cuda_stream_view stream)
+int test_factory_rejects(::cuda::stream_ref stream)
 {
   column_options options;
   options.rows     = 2000;
@@ -734,7 +734,7 @@ int test_factory_rejects(rmm::cuda_stream_view stream)
 }
 
 /// decode_delta_chunks over ranges that cross the 2048-chunk pass boundary.
-int test_many_chunks_primitive(rmm::cuda_stream_view stream)
+int test_many_chunks_primitive(::cuda::stream_ref stream)
 {
   column_options options;
   options.rows       = 2050 * 1024 + 3;
@@ -780,7 +780,7 @@ int test_many_chunks_primitive(rmm::cuda_stream_view stream)
 
 /// A decode after a decoder's first reads nothing back to the host, and the device bytes its
 /// state holds follow the window decoded, not the column.
-int test_steady_state(rmm::cuda_stream_view stream)
+int test_steady_state(::cuda::stream_ref stream)
 {
   constexpr std::int64_t kColumnChunks = 200;
   constexpr std::int64_t kWindow       = 4;  // chunks per decode
@@ -848,8 +848,8 @@ int main()
   }
 
   try {
-    rmm::cuda_stream_view const stream = cudf::get_default_stream();
-    int cases                          = 0;
+    ::cuda::stream_ref const stream = cudf::get_default_stream();
+    int cases                       = 0;
     cases += test_shapes(stream);
     cases += test_differences(stream);
     cases += test_row_counts(stream);

@@ -47,7 +47,7 @@ class stored_fixed_decoder final : public chunk_decoder {
   std::int64_t decode(leaf_access& leaves,
                       chunk_span const& span,
                       column_write_target const& dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     check_span(span, leaves.column().num_rows);
     if (span.take == 0) { return 0; }
@@ -150,7 +150,7 @@ class stored_string_decoder final : public chunk_decoder {
   std::int64_t decode(leaf_access& leaves,
                       chunk_span const& span,
                       column_write_target const& dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     check_span(span, leaves.column().num_rows);
     if (span.take == 0) { return 0; }
@@ -175,7 +175,7 @@ class stored_string_decoder final : public chunk_decoder {
       _record = rmm::device_buffer(sizeof(cut_record), stream, leaves.mr());
     }
     auto* const record = static_cast<cut_record*>(_record.data());
-    throw_if_cuda_error(cudaMemsetAsync(record, 0, sizeof(cut_record), stream.value()),
+    throw_if_cuda_error(cudaMemsetAsync(record, 0, sizeof(cut_record), stream.get()),
                         "stored chunk decode: clearing the cut record");
     auto* const dst_offsets = static_cast<std::byte*>(dst.offsets) +
                               static_cast<std::size_t>(dst.dst_row_offset) * dst.offset_width;

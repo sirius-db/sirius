@@ -61,7 +61,7 @@ class staged_ranges {
   const std::byte* stage(payload_source& payload,
                          std::uint64_t begin,
                          std::uint64_t size,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr)
   {
     if (auto const* staged = find(begin, size)) { return staged; }
@@ -86,7 +86,7 @@ class staged_ranges {
                                               (pos - it->first),
                                             upto - pos,
                                             cudaMemcpyDeviceToDevice,
-                                            stream.value()),
+                                            stream.get()),
                             "chunk decode: copy of staged bytes");
         pos = upto;
       }
@@ -166,7 +166,7 @@ class staged_leaf_access final : public leaf_access {
                                 std::size_t buffer,
                                 std::uint64_t offset,
                                 std::uint64_t size,
-                                rmm::cuda_stream_view stream) override
+                                ::cuda::stream_ref stream) override
   {
     auto const& range = buffer_range(leaf, buffer);
     check_range(offset, size, range.size, "leaf buffer");
@@ -197,7 +197,7 @@ class staged_leaf_access final : public leaf_access {
                   std::uint64_t offset,
                   std::uint64_t size,
                   void* dst,
-                  rmm::cuda_stream_view stream)
+                  ::cuda::stream_ref stream)
   {
     auto const& range = buffer_range(leaf, buffer);
     check_range(offset, size, range.size, "leaf buffer");
@@ -210,7 +210,7 @@ class staged_leaf_access final : public leaf_access {
       _payload->read_to_device(begin, size, dst, stream);
       return;
     }
-    throw_if_cuda_error(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, stream.value()),
+    throw_if_cuda_error(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, stream.get()),
                         "chunk decode: copy of leaf bytes");
   }
 
@@ -222,7 +222,7 @@ class staged_leaf_access final : public leaf_access {
                   std::uint64_t offset,
                   std::uint64_t size,
                   void* dst,
-                  rmm::cuda_stream_view stream) override
+                  ::cuda::stream_ref stream) override
   {
     auto const& range = buffer_range(leaf, buffer);
     check_range(offset, size, range.size, "leaf buffer");
@@ -244,7 +244,7 @@ class staged_leaf_access final : public leaf_access {
 
   const std::byte* validity_bytes(std::uint64_t offset,
                                   std::uint64_t size,
-                                  rmm::cuda_stream_view stream) override
+                                  ::cuda::stream_ref stream) override
   {
     auto const& col = column();
     check_range(offset, size, col.validity_size, "validity mask");
@@ -363,7 +363,7 @@ const std::byte* unstaged_leaf_bytes(leaf_access& leaves,
                                      std::size_t buffer,
                                      std::uint64_t offset,
                                      std::uint64_t size,
-                                     rmm::cuda_stream_view stream)
+                                     ::cuda::stream_ref stream)
 {
   if (auto const* staged = dynamic_cast<staged_leaf_access const*>(&leaves)) {
     return staged->resident_bytes(leaf, buffer, offset, size);
@@ -377,7 +377,7 @@ void read_leaf_bytes(leaf_access& leaves,
                      std::uint64_t offset,
                      std::uint64_t size,
                      void* dst,
-                     rmm::cuda_stream_view stream)
+                     ::cuda::stream_ref stream)
 {
   if (auto* staged = dynamic_cast<staged_leaf_access*>(&leaves)) {
     staged->read_bytes(leaf, buffer, offset, size, dst, stream);
@@ -385,7 +385,7 @@ void read_leaf_bytes(leaf_access& leaves,
   }
   if (size == 0) { return; }
   auto const* src = leaves.device_bytes(leaf, buffer, offset, size, stream);
-  throw_if_cuda_error(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, stream.value()),
+  throw_if_cuda_error(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, stream.get()),
                       "chunk decode: copy of leaf bytes");
 }
 
@@ -462,7 +462,7 @@ compressed_column_cursor::compressed_column_cursor(
   std::shared_ptr<const hpln_description> description,
   std::size_t column,
   std::shared_ptr<payload_source> payload,
-  rmm::cuda_stream_view /*stream*/,  // nothing is staged eagerly
+  ::cuda::stream_ref /*stream*/,  // nothing is staged eagerly
   rmm::device_async_resource_ref mr)
 {
   chunk::check_cursor_arguments(description, column, payload);
@@ -516,7 +516,7 @@ cudf::size_type decompress_column_chunks(compressed_column_cursor& cursor,
                                          cudf::size_type skip_head,
                                          cudf::size_type take,
                                          column_write_target const& dst,
-                                         rmm::cuda_stream_view stream)
+                                         ::cuda::stream_ref stream)
 {
   auto const& col = cursor.column();
   chunk::chunk_span const span{chunk_begin, chunk_end, skip_head, take};

@@ -182,10 +182,10 @@ void launch_unpack(staged_chunks const& in,
                    std::int64_t first_pos,
                    std::int64_t n,
                    Out* out,
-                   rmm::cuda_stream_view stream)
+                   ::cuda::stream_ref stream)
 {
   auto const blocks = static_cast<unsigned>((n + kThreadsPerBlock - 1) / kThreadsPerBlock);
-  unpack_kernel<Src, Out><<<blocks, kThreadsPerBlock, 0, stream.value()>>>(in, first_pos, n, out);
+  unpack_kernel<Src, Out><<<blocks, kThreadsPerBlock, 0, stream.get()>>>(in, first_pos, n, out);
   throw_if_cuda_error(cudaGetLastError(), "bitpack chunk decode: unpack kernel launch");
 }
 
@@ -246,7 +246,7 @@ struct bitpack_state {
 
   /// Reads the whole node's chunk_count / chunk_bits and builds the word prefix. The only host
   /// readback (and stream wait) of the state.
-  void load(leaf_access& leaves, shape const& s, rmm::cuda_stream_view stream)
+  void load(leaf_access& leaves, shape const& s, ::cuda::stream_ref stream)
   {
     auto const n = static_cast<std::size_t>(s.num_chunks);
     std::vector<std::int32_t> node_counts(n);
@@ -284,7 +284,7 @@ struct bitpack_state {
   staged_chunks stage(leaf_access& leaves,
                       std::int64_t chunk_begin,
                       std::int64_t chunk_end,
-                      rmm::cuda_stream_view stream)
+                      ::cuda::stream_ref stream)
   {
     if (!loaded) {
       auto const s = describe(leaves.column());
@@ -320,7 +320,7 @@ struct bitpack_state {
                                         word_prefix.data() + c0,
                                         n * sizeof(std::int64_t),
                                         cudaMemcpyHostToDevice,
-                                        stream.value()),
+                                        stream.get()),
                         "bitpack chunk decode: word prefix upload");
     out.word_begin = static_cast<const std::int64_t*>(word_begin.data());
     out.word_base  = word_prefix[c0];
@@ -375,7 +375,7 @@ class bitpack_decoder final : public chunk_decoder {
   std::int64_t decode(leaf_access& leaves,
                       chunk_span const& span,
                       column_write_target const& dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     if (span.take <= 0) { return 0; }
     // Only the chunks the rows touch, which may be fewer than the span offers.
@@ -408,7 +408,7 @@ class bitpack_decoder final : public chunk_decoder {
       default: {
         auto const blocks =
           static_cast<unsigned>((span.take + kThreadsPerBlock - 1) / kThreadsPerBlock);
-        unpack_kernel_128<<<blocks, kThreadsPerBlock, 0, stream.value()>>>(
+        unpack_kernel_128<<<blocks, kThreadsPerBlock, 0, stream.get()>>>(
           staged, span.skip_head, span.take, reinterpret_cast<std::uint64_t*>(out));
         throw_if_cuda_error(cudaGetLastError(), "bitpack chunk decode: unpack kernel launch");
         break;
@@ -472,7 +472,7 @@ void unpack_bitpack_chunks(leaf_access& leaves,
                            std::int64_t chunk_begin,
                            std::int64_t chunk_end,
                            std::int64_t* out,
-                           rmm::cuda_stream_view stream)
+                           ::cuda::stream_ref stream)
 {
   if (chunk_end == chunk_begin) { return; }
   auto const staged = state.stage(leaves, chunk_begin, chunk_end, stream);

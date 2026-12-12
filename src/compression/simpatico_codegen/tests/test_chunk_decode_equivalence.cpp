@@ -151,10 +151,7 @@ class device_source final : public payload_source {
   {
   }
 
-  void read_to_device(std::uint64_t, std::uint64_t, void*, rmm::cuda_stream_view) override
-  {
-    ++reads;
-  }
+  void read_to_device(std::uint64_t, std::uint64_t, void*, ::cuda::stream_ref) override { ++reads; }
 
   [[nodiscard]] const std::byte* device_base() const noexcept override
   {
@@ -175,14 +172,14 @@ class staging_source final : public payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     check(offset <= _bytes->size() && size <= _bytes->size() - offset,
           "staging_source: read past the payload");
     bytes_read += size;
     if (size != 0) {
-      cuda_check(cudaMemcpyAsync(
-        dst, _bytes->data() + offset, size, cudaMemcpyHostToDevice, stream.value()));
+      cuda_check(
+        cudaMemcpyAsync(dst, _bytes->data() + offset, size, cudaMemcpyHostToDevice, stream.get()));
     }
   }
 
@@ -204,7 +201,7 @@ struct column_context {
   std::vector<std::int64_t> offsets;  ///< STRING: the oracle's rows + 1 offsets, from 0
   std::shared_ptr<const rmm::device_buffer> device_payload;
   std::shared_ptr<const pinned_payload> host_payload;
-  rmm::cuda_stream_view stream;
+  ::cuda::stream_ref stream;
 
   [[nodiscard]] cudf::size_type rows() const { return oracle.size(); }
   [[nodiscard]] cudf::size_type chunks() const
@@ -348,10 +345,10 @@ class staging_watch {
 
 // ─── Destination helpers ────────────────────────────────────────────────────
 
-rmm::device_buffer filled(std::size_t bytes, rmm::cuda_stream_view stream)
+rmm::device_buffer filled(std::size_t bytes, ::cuda::stream_ref stream)
 {
   rmm::device_buffer buffer(bytes, stream);
-  if (bytes != 0) { cuda_check(cudaMemsetAsync(buffer.data(), kFill, bytes, stream.value())); }
+  if (bytes != 0) { cuda_check(cudaMemsetAsync(buffer.data(), kFill, bytes, stream.get())); }
   return buffer;
 }
 
@@ -359,7 +356,7 @@ rmm::device_buffer filled(std::size_t bytes, rmm::cuda_stream_view stream)
 bool untouched(rmm::device_buffer const& buffer,
                std::size_t begin,
                std::size_t end,
-               rmm::cuda_stream_view stream)
+               ::cuda::stream_ref stream)
 {
   if (end <= begin) { return true; }
   auto const bytes = read_device<std::uint8_t>(
@@ -371,7 +368,7 @@ bool untouched(rmm::device_buffer const& buffer,
 bool outside_bits_kept(rmm::device_buffer const& mask,
                        std::size_t begin,
                        std::size_t end,
-                       rmm::cuda_stream_view stream)
+                       ::cuda::stream_ref stream)
 {
   auto const words =
     read_device<std::uint32_t>(mask.data(), mask.size() / sizeof(std::uint32_t), stream);
@@ -388,7 +385,7 @@ bool outside_bits_kept(rmm::device_buffer const& mask,
 std::int64_t read_offset(void const* offsets,
                          std::uint8_t width,
                          std::size_t index,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   if (width == 8) {
     return read_device<std::int64_t>(static_cast<std::int64_t const*>(offsets) + index, 1, stream)
@@ -700,9 +697,9 @@ double check_small_window_staging(column_context const& ctx, std::mt19937_64& rn
 
 void run_table(cudf::size_type rows, double null_fraction, std::uint64_t seed)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  ::cuda::stream_ref const sref      = stream;
-  auto const cases                   = column_cases();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const sref   = stream;
+  auto const cases                = column_cases();
   auto const table_label =
     "rows=" + std::to_string(rows) + " nulls=" + std::to_string(null_fraction).substr(0, 4);
 
@@ -732,12 +729,12 @@ void run_table(cudf::size_type rows, double null_fraction, std::uint64_t seed)
                                buffer.device_ptr,
                                buffer.size_bytes,
                                cudaMemcpyDeviceToHost,
-                               stream.value()));
+                               stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
   auto device_payload =
     std::make_shared<rmm::device_buffer>(host_payload->data(), host_payload->size(), stream);
-  stream.synchronize();
+  stream.sync();
 
   auto description = std::make_shared<const hpln_description>(describe_hpln_header(
     std::span<const std::byte>{reinterpret_cast<std::byte const*>(header.data()), header.size()}));

@@ -183,7 +183,7 @@ class dictionary_decoder final : public chunk_decoder {
   std::int64_t decode(leaf_access& leaves,
                       chunk_span const& span,
                       column_write_target const& dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     auto const num_rows = leaves.column().num_rows;
     if (span.take < 0 || span.skip_head < 0 || span.first_row() < 0 ||
@@ -216,7 +216,7 @@ class dictionary_decoder final : public chunk_decoder {
 
     if (_record.size() == 0) { _record = rmm::device_buffer(sizeof(call_record), stream, mr); }
     auto* const record = static_cast<call_record*>(_record.data());
-    throw_if_cuda_error(cudaMemsetAsync(record, 0, sizeof(call_record), stream.value()),
+    throw_if_cuda_error(cudaMemsetAsync(record, 0, sizeof(call_record), stream.get()),
                         "dictionary chunk decode: clearing the call record");
 
     auto* const dst_offsets = static_cast<std::byte*>(dst.offsets) +
@@ -311,14 +311,14 @@ class dictionary_decoder final : public chunk_decoder {
   static void reserve(rmm::device_buffer& buffer,
                       std::size_t bytes,
                       leaf_access& leaves,
-                      rmm::cuda_stream_view stream)
+                      ::cuda::stream_ref stream)
   {
     if (buffer.size() < bytes) { buffer = rmm::device_buffer(bytes, stream, leaves.mr()); }
   }
 
   /// Reads the keys on the first call: the offsets are validated on the host, and offsets and
   /// chars are staged whole, to stay with the leaf_access as long as the cursor lives.
-  void load_keys(leaf_access& leaves, rmm::cuda_stream_view stream)
+  void load_keys(leaf_access& leaves, ::cuda::stream_ref stream)
   {
     if (_keys_loaded) { return; }
     std::size_t const width = _loc.keys_offsets_width;

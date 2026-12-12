@@ -55,16 +55,16 @@ using payload_edit = std::function<void(hpln_column_description&, std::vector<st
 /// A leaf_access over column 0 of `table` with `edit` applied to its description and payload.
 device_leaf_access edited_access(compressed_table const& table, payload_edit const& edit)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto description                   = describe_from_table(table, 0);
-  auto payload                       = flatten_payload_host(table, 0);
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto description                = describe_from_table(table, 0);
+  auto payload                    = flatten_payload_host(table, 0);
   if (edit) { edit(description, payload); }
   rmm::device_buffer device(payload.size(), stream);
   if (!payload.empty()) {
     cuda_check(cudaMemcpyAsync(
-      device.data(), payload.data(), payload.size(), cudaMemcpyHostToDevice, stream.value()));
+      device.data(), payload.data(), payload.size(), cudaMemcpyHostToDevice, stream.get()));
   }
-  stream.synchronize();
+  stream.sync();
   return device_leaf_access{std::move(description), std::move(device)};
 }
 
@@ -169,9 +169,9 @@ void check_span(dictionary_column& column,
                 bool first_call,
                 std::string const& what)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto const begin                   = static_cast<std::size_t>(first);
-  auto& access                       = column.access;
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto const begin                = static_cast<std::size_t>(first);
+  auto& access                    = column.access;
 
   // Rows that fit the budget.
   std::int64_t expected = 0;
@@ -213,7 +213,7 @@ void check_span(dictionary_column& column,
         what + "rows differ from the oracle");
 
   // Nothing before the append point, nothing after the rows written.
-  stream.synchronize();
+  stream.sync();
   check(untouched(chars, 0, dst_byte) && untouched(chars, dst_byte + chars_written, chars.size()),
         what + "chars outside the appended rows were written");
   auto const offsets_written = got == 0 ? 0 : (static_cast<std::size_t>(got) + 1) * offset_width;
@@ -357,9 +357,9 @@ void test_column(cudf::size_type rows,
   }
 
   // Bad spans and destinations are refused before anything is written.
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto chars                         = sentinel_buffer(64);
-  auto dst_offsets                   = sentinel_buffer(64);
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto chars                      = sentinel_buffer(64);
+  auto dst_offsets                = sentinel_buffer(64);
   column_write_target dst;
   dst.data          = chars.data();
   dst.data_capacity = 64;
@@ -384,7 +384,7 @@ void test_column(cudf::size_type rows,
     check(column.decoder->decode(column.access, span_of(0, 1), dst, stream) == 0,
           what + "a full destination took rows");
   }
-  stream.synchronize();
+  stream.sync();
   check(untouched(chars, 0, 64) && untouched(dst_offsets, 0, 64),
         what + "a refused decode wrote bytes");
 }
@@ -393,9 +393,9 @@ void test_column(cudf::size_type rows,
 void test_span_edges()
 {
   dictionary_column column{make_strings(5000, 12, 0.1, 1, 16)};
-  auto const offsets                 = host_offsets(column.oracle->view());
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto& access                       = column.access;
+  auto const offsets              = host_offsets(column.oracle->view());
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto& access                    = column.access;
 
   auto chars       = sentinel_buffer(static_cast<std::size_t>(offsets.back()) + 64);
   auto dst_offsets = sentinel_buffer(5001 * 8 + 64);
@@ -459,7 +459,7 @@ void test_span_edges()
   check(
     throws<std::invalid_argument>([&] { column.decoder->decode(access, short_span, dst, stream); }),
     "span edges: a span without chunks did not throw");
-  stream.synchronize();
+  stream.sync();
   check(untouched(fresh_chars, 0, 64) && untouched(fresh_offsets, 0, 64),
         "span edges: a refused span wrote bytes");
 }
@@ -588,8 +588,8 @@ void test_wide_key_offsets()
 /// copies no chars; a null chars buffer that claims capacity is refused.
 void test_no_chars_buffer()
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto dst_offsets                   = sentinel_buffer(2001 * 8);
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto dst_offsets                = sentinel_buffer(2001 * 8);
   column_write_target dst;
   dst.data         = nullptr;
   dst.offsets      = dst_offsets.data();
@@ -611,7 +611,7 @@ void test_no_chars_buffer()
   check(throws<std::invalid_argument>(
           [&] { strings.decoder->decode(strings.access, span_of(0, 5), dst, stream); }),
         "no chars buffer: a null chars buffer with capacity did not throw");
-  stream.synchronize();
+  stream.sync();
   check(untouched(fresh, 0, 64), "no chars buffer: a refused decode wrote offsets");
 }
 
@@ -619,9 +619,9 @@ void test_no_chars_buffer()
 /// requests nothing.
 void test_zero_rows()
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto const input                   = make_strings(0, 4, 0.0, 1, 8);
-  auto const table                   = compress_column_with_plan(input->view(), kDictionaryPlan);
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto const input                = make_strings(0, 4, 0.0, 1, 8);
+  auto const table                = compress_column_with_plan(input->view(), kDictionaryPlan);
   device_leaf_access access{table, 0};
   check(access.column().num_rows == 0, "zero rows: the description has rows");
   check(chunk::classify_value_plan(access.column()) == chunk::value_plan::dictionary,
@@ -641,18 +641,18 @@ void test_zero_rows()
 /// index chunk shorter than its rows before anything is written; an index outside the keys.
 void test_corrupt_payloads()
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  constexpr cudf::size_type kRows    = 5000;
-  auto const make                    = [&] { return make_strings(kRows, 12, 0.0, 1, 16); };
-  auto chars                         = sentinel_buffer(256 * 1024);
-  auto dst_offsets                   = sentinel_buffer((kRows + 1) * 8);
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  constexpr cudf::size_type kRows = 5000;
+  auto const make                 = [&] { return make_strings(kRows, 12, 0.0, 1, 16); };
+  auto chars                      = sentinel_buffer(256 * 1024);
+  auto dst_offsets                = sentinel_buffer((kRows + 1) * 8);
   column_write_target dst;
   dst.data          = chars.data();
   dst.data_capacity = chars.size();
   dst.offsets       = dst_offsets.data();
   dst.offset_width  = 8;
   auto const clean  = [&] {
-    stream.synchronize();
+    stream.sync();
     return untouched(chars, 0, chars.size()) && untouched(dst_offsets, 0, dst_offsets.size());
   };
 
@@ -755,7 +755,7 @@ void test_corrupt_payloads()
     check(reports_corrupt(
             [&] { column.decoder->decode(column.access, span_of(2040, 100), dst, stream); }),
           "corrupt: an index outside the keys was not reported under a small budget");
-    stream.synchronize();
+    stream.sync();
   }
 }
 

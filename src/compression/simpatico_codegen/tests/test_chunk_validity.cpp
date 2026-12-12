@@ -11,9 +11,9 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -78,11 +78,11 @@ struct destination {
     for (auto& w : before) {
       w = static_cast<cudf::bitmask_type>(rng());
     }
-    rmm::cuda_stream_view const stream = cudf::get_default_stream();
+    ::cuda::stream_ref const stream = cudf::get_default_stream();
     device = rmm::device_buffer(words * sizeof(cudf::bitmask_type), stream);
     cuda_check(cudaMemcpyAsync(
-      device.data(), before.data(), device.size(), cudaMemcpyHostToDevice, stream.value()));
-    stream.synchronize();
+      device.data(), before.data(), device.size(), cudaMemcpyHostToDevice, stream.get()));
+    stream.sync();
   }
 
   [[nodiscard]] cudf::bitmask_type* mask()
@@ -110,7 +110,7 @@ void check_span(compressed_column const& column,
                 std::int64_t rows,
                 cudf::size_type dst_row_offset)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   // Two spare words past the range so writes past its end would show.
   destination dst_mask(static_cast<std::size_t>(dst_row_offset + rows) / 32 + 3,
                        static_cast<std::uint64_t>(row_begin * 131 + rows * 7 + dst_row_offset));
@@ -120,7 +120,7 @@ void check_span(compressed_column const& column,
 
   access.clear_requests();
   chunk::write_validity(access, row_begin, rows, dst, stream);
-  stream.synchronize();
+  stream.sync();
 
   check(compare_null_mask(column.oracle->view(),
                           dst.null_mask,
@@ -221,8 +221,8 @@ void test_mask_absent()
   device_leaf_access access{column.table, 0};
   check(access.column().validity == hpln_validity::mask, "mask absent: the column stores a mask");
 
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
-  auto write                         = [&](std::int64_t row_begin, std::int64_t rows) {
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto write                      = [&](std::int64_t row_begin, std::int64_t rows) {
     access.clear_requests();
     chunk::write_validity(access, row_begin, rows, column_write_target{}, stream);
   };
@@ -275,7 +275,7 @@ void test_short_mask()
   auto const column = random_column(0.3, 37);
   device_leaf_access const whole{column.table, 0};
   check(whole.column().validity == hpln_validity::mask, "short mask: the column stores a mask");
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
 
   auto truncated = [&](std::uint64_t validity_size) {
     auto description          = whole.column();
@@ -308,7 +308,7 @@ void test_short_mask()
         check(corrupt,
               label("short mask: a truncated mask is not reported as corrupt", row_begin, rows, 5));
       }
-      stream.synchronize();
+      stream.sync();
       check(access->validity_requests().empty(),
             label("short mask: bytes of a truncated mask were requested", row_begin, rows, 5));
       check(dst_mask.others_preserved(0, 0),
@@ -324,7 +324,7 @@ void test_edges()
 {
   auto const column = random_column(0.3, 31);
   device_leaf_access access{column.table, 0};
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
 
   // Zero rows: nothing read, nothing written, with or without a mask.
   destination dst_mask(4, 5);
@@ -335,7 +335,7 @@ void test_edges()
   chunk::write_validity(access, 100, 0, dst, stream);
   chunk::write_validity(access, kRows, 0, dst, stream);
   chunk::write_validity(access, 100, 0, column_write_target{}, stream);
-  stream.synchronize();
+  stream.sync();
   check(access.validity_requests().empty(), "zero rows: no bytes requested");
   check(dst_mask.others_preserved(0, 0), "zero rows: destination untouched");
 
