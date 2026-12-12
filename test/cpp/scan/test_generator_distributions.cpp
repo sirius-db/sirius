@@ -32,9 +32,9 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -90,22 +90,22 @@ std::unique_ptr<cudf::table> generate(const generator_spec& spec, std::uint64_t 
 template <typename T>
 std::vector<T> download(const void* device,
                         std::size_t count,
-                        rmm::cuda_stream_view stream = cudf::get_default_stream())
+                        ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   std::vector<T> host(count);
   if (count > 0 &&
       ::cudaMemcpyAsync(
-        host.data(), device, count * sizeof(T), ::cudaMemcpyDeviceToHost, stream.value()) !=
+        host.data(), device, count * sizeof(T), ::cudaMemcpyDeviceToHost, stream.get()) !=
         cudaSuccess) {
     throw std::runtime_error("cudaMemcpyAsync failed");
   }
-  stream.synchronize();
+  stream.sync();
   return host;
 }
 
 /// The validity words of a column; empty when it has no null mask.
-std::vector<cudf::bitmask_type> mask_words(
-  cudf::column_view column, rmm::cuda_stream_view stream = cudf::get_default_stream())
+std::vector<cudf::bitmask_type> mask_words(cudf::column_view column,
+                                           ::cuda::stream_ref stream = cudf::get_default_stream())
 {
   if (!column.nullable()) { return {}; }
   return download<cudf::bitmask_type>(
@@ -1082,7 +1082,7 @@ struct stream_image {
   friend bool operator==(const stream_image&, const stream_image&) = default;
 };
 
-stream_image image_of(const cudf::table& table, rmm::cuda_stream_view stream)
+stream_image image_of(const cudf::table& table, ::cuda::stream_ref stream)
 {
   stream_image image;
   for (cudf::size_type i = 0; i < table.num_columns(); ++i) {
@@ -1148,9 +1148,9 @@ TEST_CASE("generator: batches generated concurrently on their own streams match 
         try {
           rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
           for (int repeat = 0; repeat < 4; ++repeat) {
-            const auto table = generate_batch(spec, b, stream.view(), mr);
+            const auto table = generate_batch(spec, b, ::cuda::stream_ref{stream.value()}, mr);
             stream.synchronize();
-            actual[b] = image_of(*table, stream.view());
+            actual[b] = image_of(*table, ::cuda::stream_ref{stream.value()});
             if (!(actual[b] == expected[b])) { break; }
           }
         } catch (...) {

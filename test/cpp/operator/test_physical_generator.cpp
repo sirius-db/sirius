@@ -32,7 +32,8 @@
 #include <cudf/table/table_view.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
+
+#include <cuda/stream>
 
 #include <algorithm>
 #include <cstdint>

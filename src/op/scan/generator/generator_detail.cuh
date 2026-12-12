@@ -20,6 +20,7 @@
 // tests. The hash helpers define the generator's determinism; changing them changes every
 // generated value. The public entry point, generate_batch, is declared in generator_batch.hpp.
 
+#include "cudf/bitmask_buffer.hpp"
 #include "op/scan/generator/generator_batch.hpp"
 #include "op/scan/generator/generator_spec.hpp"
 
@@ -27,10 +28,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
@@ -119,7 +120,7 @@ struct drawn_column {
   rmm::device_uvector<std::int64_t> ints;    // int64 / varchar (the key before formatting)
   rmm::device_uvector<std::int32_t> ints32;  // int32
   rmm::device_uvector<double> doubles;       // float64
-  rmm::device_buffer null_mask;              // empty when null_fraction == 0
+  sirius::bitmask_buffer null_mask;          // empty when null_fraction == 0
   cudf::size_type null_count{0};
 };
 
@@ -128,20 +129,20 @@ struct drawn_column {
 drawn_column draw_column(const generator_spec& spec,
                          std::size_t column_index,
                          std::uint64_t batch_index,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr);
 
 /// Formats `keys` into a STRING column of `keys.size()` rows (see "VARCHAR" in
 /// generator_spec.hpp), taking ownership of the null mask. Negative keys are clamped to 0 here,
 /// so the caller passes the raw draw. Defined in generator_strings.cu.
 std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_t> keys,
-                                             rmm::device_buffer null_mask,
+                                             sirius::bitmask_buffer null_mask,
                                              cudf::size_type null_count,
                                              const column_spec& column,
                                              std::uint64_t seed,
                                              std::uint64_t batch_index,
                                              std::uint32_t column_index,
-                                             rmm::cuda_stream_view stream,
+                                             ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op::scan::generator::detail

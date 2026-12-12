@@ -86,13 +86,13 @@ struct format_varchar_fn {
 }  // namespace
 
 std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_t> keys,
-                                             rmm::device_buffer null_mask,
+                                             sirius::bitmask_buffer null_mask,
                                              cudf::size_type null_count,
                                              const column_spec& column,
                                              std::uint64_t seed,
                                              std::uint64_t batch_index,
                                              std::uint32_t column_index,
-                                             rmm::cuda_stream_view stream,
+                                             ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {
   // generate_batch has validated the column already; this guards direct callers.
@@ -109,7 +109,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
     throw std::invalid_argument("generator: VARCHAR null count out of range");
   }
   if (null_count > 0 &&
-      null_mask.size() < cudf::num_bitmask_words(rows) * sizeof(cudf::bitmask_type)) {
+      null_mask.size() < static_cast<std::size_t>(cudf::num_bitmask_words(rows))) {
     throw std::invalid_argument("generator: VARCHAR null mask is too small for the row count");
   }
   if (rows == 0) { return cudf::make_empty_column(cudf::type_id::STRING); }
@@ -127,11 +127,13 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
 
   auto [offsets, chars] = cudf::strings::detail::make_strings_children(fn, rows, stream, mr);
   // A mask that marks no row null is dropped: the column is simply non-nullable.
-  return cudf::make_strings_column(rows,
-                                   std::move(offsets),
-                                   chars.release(),
-                                   null_count,
-                                   null_count > 0 ? std::move(null_mask) : rmm::device_buffer{});
+  return cudf::make_strings_column(
+    rows,
+    std::move(offsets),
+    chars.release(),
+    null_count,
+    null_count > 0 ? std::move(null_mask)
+                   : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
 }  // namespace sirius::op::scan::generator::detail

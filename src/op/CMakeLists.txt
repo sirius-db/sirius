@@ -51,6 +51,9 @@ target_sources(
           scan/row_lineage.cu
           scan/positional_visibility.cpp
           scan/positional_visibility.cu
+          scan/generator/generator_batch.cu
+          scan/generator/generator_strings.cu
+          scan/generator/generate_function.cpp
           scan/field_id_mapping.cpp
           scan/arrow_materializer.cpp
           scan/parquet_materialize.cpp
@@ -83,6 +86,7 @@ target_sources(
           sirius_physical_dense_count_join.cpp
           sirius_physical_empty_result.cpp
           sirius_physical_filter.cpp
+          sirius_physical_generator.cpp
           sirius_physical_gpu_values.cpp
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp

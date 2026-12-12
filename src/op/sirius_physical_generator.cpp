@@ -25,8 +25,6 @@
 
 #include <cudf/table/table.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
 #include <cuda/stream>
 
 #include <cucascade/memory/memory_space.hpp>
@@ -156,8 +154,8 @@ std::unique_ptr<operator_data> sirius_physical_generator::execute(const operator
 
   // The batch depends only on (spec, output columns, batch index), so an OOM retry of the same
   // input regenerates identical data.
-  auto output_table = scan::generator::generate_batch(
-    _spec, _output_columns, *batch_index, rmm::cuda_stream_view{stream.get()}, mr);
+  auto output_table =
+    scan::generator::generate_batch(_spec, _output_columns, *batch_index, stream, mr);
 
   auto batch =
     sirius::make_data_batch(std::move(output_table), *mem_space, stream, batch_telemetry());

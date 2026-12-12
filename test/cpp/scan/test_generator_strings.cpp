@@ -76,17 +76,21 @@ std::vector<T> download(const void* device, std::size_t count)
   return host;
 }
 
-rmm::device_buffer make_null_mask(const std::vector<bool>& valid)
+auto make_null_mask(const std::vector<bool>& valid)
 {
   const auto rows = static_cast<cudf::size_type>(valid.size());
   std::vector<cudf::bitmask_type> words(cudf::num_bitmask_words(rows), 0);
   for (cudf::size_type i = 0; i < rows; ++i) {
     if (valid[i]) { cudf::set_bit_unsafe(words.data(), i); }
   }
-  return rmm::device_buffer{words.data(),
-                            words.size() * sizeof(cudf::bitmask_type),
-                            cudf::get_default_stream(),
-                            cudf::get_current_device_resource_ref()};
+  auto mask = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED);
+  if (!words.empty()) {
+    REQUIRE(cudaMemcpy(mask.data(),
+                       words.data(),
+                       words.size() * sizeof(cudf::bitmask_type),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+  }
+  return mask;
 }
 
 /// Copies a STRING column to the host; null rows become nullopt.
@@ -142,7 +146,7 @@ std::unique_ptr<cudf::column> format_column(const format_args& args)
                        args.keys.size() * sizeof(std::int64_t),
                        cudaMemcpyHostToDevice) == cudaSuccess);
   }
-  rmm::device_buffer mask;
+  auto mask                  = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
   cudf::size_type null_count = 0;
   if (!args.valid.empty()) {
     REQUIRE(args.valid.size() == args.keys.size());

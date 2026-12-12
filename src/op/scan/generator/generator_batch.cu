@@ -358,7 +358,7 @@ namespace detail {
 drawn_column draw_column(const generator_spec& spec,
                          std::size_t column_index,
                          std::uint64_t batch_index,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr)
 {
   if (column_index >= spec.columns.size()) {
@@ -377,7 +377,7 @@ drawn_column draw_column(const generator_spec& spec,
       size_if(column.type == value_type::int64 || column.type == value_type::varchar), stream, mr),
     rmm::device_uvector<std::int32_t>(size_if(column.type == value_type::int32), stream, mr),
     rmm::device_uvector<double>(size_if(column.type == value_type::float64), stream, mr),
-    rmm::device_buffer{0, stream, mr},
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
     0};
   const thrust::counting_iterator<std::int64_t> first_row{0};
   switch (column.type) {
@@ -399,7 +399,7 @@ drawn_column draw_column(const generator_spec& spec,
     out.null_mask    = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, stream, mr);
     auto* const bits = static_cast<cudf::bitmask_type*>(out.null_mask.data());
     // Every word of the (padded) allocation is written; bits past `rows` are 0.
-    const auto words = static_cast<std::int64_t>(out.null_mask.size() / sizeof(cudf::bitmask_type));
+    const auto words = static_cast<std::int64_t>(out.null_mask.size());
     thrust::transform(policy,
                       first_row,
                       first_row + words,
@@ -415,7 +415,7 @@ drawn_column draw_column(const generator_spec& spec,
 
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             std::uint64_t batch_index,
-                                            rmm::cuda_stream_view stream,
+                                            ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   return generate_batch(spec, all_columns(spec), batch_index, stream, mr);
@@ -424,7 +424,7 @@ std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             const std::vector<std::size_t>& output_columns,
                                             std::uint64_t batch_index,
-                                            rmm::cuda_stream_view stream,
+                                            ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   if (batch_index >= spec.num_batches) {
