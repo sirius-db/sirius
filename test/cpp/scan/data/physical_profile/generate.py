@@ -216,6 +216,14 @@ schema_pair(
     ),
 )
 schema_pair(
+    "prepare-nullability",
+    pa.table({"id": pa.array([1, 2], type=pa.int64())}),
+    pa.Table.from_arrays(
+        [pa.array([3, 4], type=pa.int64())],
+        schema=pa.schema([pa.field("id", pa.int64(), nullable=False)]),
+    ),
+)
+schema_pair(
     "pair-decimal-scale",
     pa.table({"x": pa.array([Decimal("1.20")], type=pa.decimal128(8, 2))}),
     pa.table({"x": pa.array([Decimal("2.300")], type=pa.decimal128(8, 3))}),

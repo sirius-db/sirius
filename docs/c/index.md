@@ -10,6 +10,7 @@ The public C API provides a C ABI for embedding Sirius. Include the headers unde
 - `<sirius-c/object_store/config_builder.h>` builds immutable object-store configurations.
 - `<sirius-c/object_store/registry.h>` maps URI prefixes to object-store configurations.
 - `<sirius-c/context/context.h>` creates and owns an engine context.
+- `<sirius-c/plan/prepare.h>` binds and inspects plans.
 - `<sirius-c/schema.h>` constructs and inspects immutable typed schemas.
 - `<sirius-c/plan/plan.h>` constructs and inspects immutable physical plans.
 - `<sirius-c/error.h>` defines fixed-width status codes and owned diagnostics.
@@ -139,8 +140,9 @@ Construct plans without a context, a GPU, or any file or network access. The ini
 supports Boolean and Int64 fields, a Parquet scan of a local file or an S3 object with an
 explicit schema, typed column references and literals, comparisons, and filters. Each factory
 returns a complete immutable object or an error. Schema names and column types are checked
-during construction. Field names are case-sensitive; file schemas and engine support
-belong to future preparation.
+during construction. Field names are case-sensitive. Preparation checks engine
+support. The scan verifies each file's schema at open. An opt-in mode also
+verifies it during preparation.
 
 ```text
 ParquetScan(schema, location) → Filter(predicate) → Plan
@@ -176,7 +178,7 @@ Borrowed inspection handles may be retained independently.
 A scan source is a nonempty byte string without NUL, denoting a local path or an S3
 location. Its bytes are stored as given and identify a single literal file or object; glob
 characters are never expanded. Relative local paths are resolved using the working
-directory at future preparation time; the same relative description can therefore refer to
+directory at preparation time; the same relative description can therefore refer to
 different files in different directories.
 
 For example, `s3//b/k`, a name consisting of a space followed by `s3://b/k`, and `"s3://b/k"`
@@ -193,17 +195,22 @@ expressed. Any other URI scheme or malformed S3 location returns SIRIUS_INVALID_
 diagnostic does not repeat the input.
 
 A scan takes no credentials or object-store configuration, and construction does not select
-a store. Store selection belongs to future preparation and can refuse a location that
-construction accepts: object-store prefix matching currently cannot serve a key that contains
-`%`, an empty, `.` or `..` segment, or a trailing slash. For the scan source,
+a store. Preparation currently refuses S3 sources. Once it supports them, it can still refuse
+a location that construction accepts: object-store prefix matching cannot serve a key that
+contains `%`, an empty, `.` or `..` segment, or a trailing slash. For the scan source,
 `sirius_plan_describe()` shows `s3://<redacted>` only for a location accepted as S3; it does
 not print that location's bucket or key.
 
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported
-construction operations return SIRIUS_INVALID_ARGUMENT. Plans do not yet have a
-public preparation or execution operation. C++ builders and Rust wrappers can use
-these same C primitives in subsequent additions.
+construction operations return SIRIUS_INVALID_ARGUMENT.
+
+## Prepare a plan
+
+sirius_context_prepare() checks that a context can run a plan and binds it, using
+bindings from sirius_bindings_local(). It opens no files unless
+sirius_context_prepare_with() asks for an early source check.
+`<sirius-c/plan/prepare.h>` documents each function.
 
 ## Ownership and errors
 
@@ -214,6 +221,8 @@ Status values 1–3 report configuration errors.
   release each owning reference exactly once. Inspection returns borrowed handles unless
   documented otherwise; retain one before using it independently of its owner.
 - Destroy engine context handles with sirius_context_destroy().
+- Destroy preparation handles with sirius_bindings_destroy(),
+  sirius_prepare_options_destroy(), and sirius_prepared_plan_destroy().
 - Destroy error diagnostics with sirius_error_destroy(). Never use `free()` on Sirius handles.
 - Fallible operations return a status, clear their output slots, and optionally provide
   an owned diagnostic. Release previous results before reusing their output slots.

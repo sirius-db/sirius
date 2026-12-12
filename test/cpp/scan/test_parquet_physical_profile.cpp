@@ -15,7 +15,9 @@
  */
 
 #include "../operator/operator_test_utils.hpp"
+#include "c_api/prepare_internal.hpp"
 #include "cudf/parquet_metadata_compat.hpp"
+#include "planner/bound_parquet_scan.hpp"
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
@@ -185,6 +187,29 @@ void check_root_profile(pq::FileMetaData const& meta,
   CHECK(actual == std::multiset<pq::Type>(expected));
 }
 }  // namespace
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Parquet prepare checks every bound file and raw field repetition",
+                 "[prepare][scan][parquet][profile][integration]")
+{
+  auto folder = corpus() / "schema_variants" / "prepare-nullability";
+  sirius::planner::bound_parquet_scan scan{
+    {{(folder / "b.parquet").string(), {}}, {(folder / "a.parquet").string(), {}}},
+    {{"id", sirius::logical_type::make(sirius::type_id::BIGINT), false}},
+    {0}};
+  auto& manager = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  using sirius::c_api::verify_parquet_files;
+  CHECK_NOTHROW(sirius::planner::validate_bound_parquet_scan(scan));
+  CHECK_NOTHROW(verify_parquet_files(scan, manager, SIRIUS_SOURCE_CHECK_AT_OPEN));
+  // b.parquet marks id REQUIRED. The check must reach a.parquet to find the mismatch.
+  auto first_file = scan;
+  first_file.files.resize(1);
+  CHECK_NOTHROW(verify_parquet_files(first_file, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
+  CHECK_THROWS_WITH(verify_parquet_files(scan, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE),
+                    Catch::Matchers::ContainsSubstring("footer does not mark it REQUIRED"));
+  scan.columns.front().nullable = true;
+  CHECK_NOTHROW(verify_parquet_files(scan, manager, SIRIUS_SOURCE_CHECK_AT_PREPARE));
+}
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "Parquet declared schema rejects INTEGER for a stored Null logical type",

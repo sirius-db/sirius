@@ -1447,7 +1447,8 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
                                          resolved_metadata->original_schema,
                                          resolved_metadata->arrow_schema,
                                          resolved_metadata->original_logical_annotations,
-                                         resolved_metadata->built_for_identity);
+                                         resolved_metadata->built_for_identity,
+                                         resolved_metadata->original_required_fields);
     file_metadata = resolved_metadata->file_metadata();
   }
   if (_info->injections.strip_encryption_evidence) encryption = {};
@@ -1622,8 +1623,13 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       _info->contract_id, file_path, named.reason, named.text + ": " + file_path);
   };
   if (_info->validate_declared_schema) {
-    auto const declared = check_declared_parquet_schema(
-      metadata, _info->names, _info->bound_types, resolved_metadata->original_logical_annotations);
+    auto const declared =
+      check_declared_parquet_schema(metadata,
+                                    _info->names,
+                                    _info->bound_types,
+                                    resolved_metadata->original_logical_annotations,
+                                    _info->declared_nullable,
+                                    resolved_metadata->original_required_fields);
     if (!declared.approved) {
       if (_info->profiles->counters) _info->profiles->counters->record(declared.reason);
       throw unsupported_physical_input(
