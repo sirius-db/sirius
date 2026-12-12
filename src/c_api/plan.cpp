@@ -235,7 +235,27 @@ const sirius_plan_node* input_of(const sirius_plan_node& node)
   if (auto value = std::get_if<project>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<sort>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<top_n>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<hash_join>(&node.value)) { return value->left.get(); }
+  if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->left.get(); }
   return nullptr;
+}
+const sirius_plan_node* right_of(const sirius_plan_node& node)
+{
+  if (auto value = std::get_if<hash_join>(&node.value)) { return value->right.get(); }
+  if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->right.get(); }
+  return nullptr;
+}
+/// The build side a join @p node states; AUTO for a node that is not a join.
+sirius_join_build_side build_side_of(const sirius_plan_node& node)
+{
+  if (auto value = std::get_if<hash_join>(&node.value)) { return value->build_side; }
+  if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->build_side; }
+  return SIRIUS_JOIN_BUILD_AUTO;
+}
+const char* build_side_text(sirius_join_build_side side)
+{
+  constexpr std::array sides{" build=auto", " build=left", " build=right"};
+  return sides[side];
 }
 /// The names of @p schema's fields, or of those at @p columns, as `a, b`.
 std::string column_names(const sirius_schema& schema, const std::vector<size_t>* columns = nullptr)
@@ -293,6 +313,17 @@ std::string describer::node_text(const sirius_plan_node& node)
     return "TopN " + std::to_string(value->limit) + " [" +
            sort_keys_text(*node.schema, value->keys) + "]";
   }
+  if (auto value = std::get_if<hash_join>(&node.value)) {
+    constexpr std::array types{
+      "inner", "left_semi", "left", "right_semi", "right_anti", "null_aware_left_anti", "right"};
+    return std::string("HashJoin ") + types[value->type - SIRIUS_JOIN_INNER] + " [" +
+           column_names(*value->left->schema, &value->left_keys) + "] = [" +
+           column_names(*value->right->schema, &value->right_keys) + "]" +
+           build_side_text(value->build_side);
+  }
+  if (auto value = std::get_if<nested_loop_join>(&node.value)) {
+    return std::string("NestedLoopJoin inner") + build_side_text(value->build_side);
+  }
   const auto& value = std::get<aggregate>(node.value);
   const auto& input = *value.input->schema;
   std::string measures;
@@ -314,7 +345,12 @@ std::string describer::tree_text(const sirius_plan_node& node,
                                  const std::string& rest)
 {
   auto result = first + node_text(node) + '\n';
-  if (auto* input = input_of(node)) { result += tree_text(*input, rest + "└─ ", rest + "   "); }
+  if (auto* right = right_of(node)) {
+    result += tree_text(*input_of(node), rest + "├─ ", rest + "│  ");
+    result += tree_text(*right, rest + "└─ ", rest + "   ");
+  } else if (auto* input = input_of(node)) {
+    result += tree_text(*input, rest + "└─ ", rest + "   ");
+  }
   return result;
 }
 /// The type of @p function over an input column of type @p input; nullopt where the function
@@ -895,6 +931,79 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
     return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
   });
 }
+sirius_status sirius_plan_hash_join(const sirius_plan_node* left,
+                                    const sirius_plan_node* right,
+                                    sirius_join_type type,
+                                    sirius_join_build_side build_side,
+                                    const size_t* left_keys,
+                                    const size_t* right_keys,
+                                    size_t key_count,
+                                    sirius_plan_node** out_node,
+                                    sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(left && right, "Join input is NULL");
+    require(type >= SIRIUS_JOIN_INNER && type <= SIRIUS_JOIN_RIGHT, "Unknown join type");
+    require(build_side <= SIRIUS_JOIN_BUILD_RIGHT, "Unknown join build side");
+    require(left_keys && right_keys && key_count, "Expected at least one pair of join keys");
+    // NOT IN over a row of keys is NULL by a rule of its own, which the engine's join has not.
+    require(type != SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI || key_count == 1,
+            "A null-aware left anti join has one key");
+    auto depth = 1 + std::max(left->depth, right->depth);
+    require(depth <= max_depth, "Plan node depth exceeds 256");
+    hash_join value{acquire(left), acquire(right), {}, {}, type, build_side};
+    const auto& left_columns  = left->schema->fields;
+    const auto& right_columns = right->schema->fields;
+    for (size_t i = 0; i < key_count; ++i) {
+      require(left_keys[i] < left_columns.size() && right_keys[i] < right_columns.size(),
+              "Join key column is out of range");
+      require(left_columns[left_keys[i]].type == right_columns[right_keys[i]].type,
+              "Join key types differ");
+      value.left_keys.push_back(left_keys[i]);
+      value.right_keys.push_back(right_keys[i]);
+    }
+    std::vector<field> output;
+    if (type != SIRIUS_JOIN_RIGHT_SEMI && type != SIRIUS_JOIN_RIGHT_ANTI) { output = left_columns; }
+    if (type == SIRIUS_JOIN_RIGHT) {
+      for (auto& column : output) {
+        column.nullable = true;
+      }
+    }
+    if (type != SIRIUS_JOIN_LEFT_SEMI && type != SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI) {
+      for (const auto& column : right_columns) {
+        output.push_back({column.name, column.type, column.nullable || type == SIRIUS_JOIN_LEFT});
+      }
+    }
+    std::set<std::string> names;
+    for (const auto& column : output) {
+      require(names.insert(column.name).second, "Duplicate output column name");
+    }
+    owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(std::move(schema), std::move(value), depth);
+  });
+}
+sirius_status sirius_plan_nested_loop_join(const sirius_plan_node* left,
+                                           const sirius_plan_node* right,
+                                           sirius_join_build_side build_side,
+                                           sirius_plan_node** out_node,
+                                           sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(left && right, "Join input is NULL");
+    require(build_side <= SIRIUS_JOIN_BUILD_RIGHT, "Unknown join build side");
+    auto depth = 1 + std::max(left->depth, right->depth);
+    require(depth <= max_depth, "Plan node depth exceeds 256");
+    auto output = left->schema->fields;
+    output.insert(output.end(), right->schema->fields.begin(), right->schema->fields.end());
+    std::set<std::string> names;
+    for (const auto& column : output) {
+      require(names.insert(column.name).second, "Duplicate output column name");
+    }
+    owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(
+      std::move(schema), nested_loop_join{acquire(left), acquire(right), build_side}, depth);
+  });
+}
 sirius_status sirius_plan_sort(const sirius_plan_node* input,
                                const sirius_sort_key* keys,
                                size_t key_count,
@@ -934,17 +1043,27 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
   if (!node) { return 0; }
-  constexpr std::array<sirius_plan_node_kind, 6> kinds{SIRIUS_NODE_PARQUET_SCAN,
+  constexpr std::array<sirius_plan_node_kind, 8> kinds{SIRIUS_NODE_PARQUET_SCAN,
                                                        SIRIUS_NODE_FILTER,
                                                        SIRIUS_NODE_AGGREGATE,
                                                        SIRIUS_NODE_PROJECT,
                                                        SIRIUS_NODE_SORT,
-                                                       SIRIUS_NODE_TOP_N};
+                                                       SIRIUS_NODE_HASH_JOIN,
+                                                       SIRIUS_NODE_TOP_N,
+                                                       SIRIUS_NODE_NESTED_LOOP_JOIN};
   return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {
   return node ? const_cast<sirius_plan_node*>(input_of(*node)) : nullptr;
+}
+sirius_plan_node* sirius_plan_node_right_input(const sirius_plan_node* node) noexcept
+{
+  return node ? const_cast<sirius_plan_node*>(right_of(*node)) : nullptr;
+}
+sirius_join_build_side sirius_plan_node_join_build_side(const sirius_plan_node* node) noexcept
+{
+  return node ? build_side_of(*node) : sirius_join_build_side{SIRIUS_JOIN_BUILD_AUTO};
 }
 sirius_schema* sirius_plan_node_schema(const sirius_plan_node* node) noexcept
 {

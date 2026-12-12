@@ -32,12 +32,14 @@ enum class Comparison : sirius_comparison {
 /// bool is_scan = scan->kind() == sirius::PlanNodeKind::parquet_scan;
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
-  parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
-  filter       = SIRIUS_NODE_FILTER,
-  aggregate    = SIRIUS_NODE_AGGREGATE,
-  project      = SIRIUS_NODE_PROJECT,
-  sort         = SIRIUS_NODE_SORT,
-  top_n        = SIRIUS_NODE_TOP_N
+  parquet_scan     = SIRIUS_NODE_PARQUET_SCAN,
+  filter           = SIRIUS_NODE_FILTER,
+  aggregate        = SIRIUS_NODE_AGGREGATE,
+  project          = SIRIUS_NODE_PROJECT,
+  sort             = SIRIUS_NODE_SORT,
+  top_n            = SIRIUS_NODE_TOP_N,
+  hash_join        = SIRIUS_NODE_HASH_JOIN,
+  nested_loop_join = SIRIUS_NODE_NESTED_LOOP_JOIN
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -57,6 +59,38 @@ enum class AggregateFunction : sirius_aggregate_function {
 /// auto phase = sirius::AggregatePhase::single;
 /// @endcode
 enum class AggregatePhase : sirius_aggregate_phase { single = SIRIUS_AGGREGATE_SINGLE };
+/// The rows PlanNode::hash_join() returns, where left is the joined node and right its
+/// argument: inner gives the pairs of rows with equal keys, left_semi each left row that has a
+/// match in right, one time, left, a left outer join, each left row with each of its matches,
+/// or one time with NULL right columns if it has none, right_semi each right row that has a
+/// match in left, one time, right_anti each right row that has none, null_aware_left_anti,
+/// SQL's NOT IN, each left row that has no match in right, or no row if a right key is NULL,
+/// and right, a right outer join, each right row with each of its matches, or one time with
+/// NULL left columns if it has none.
+/// @code{.cpp}
+/// auto type = sirius::JoinType::left_semi;
+/// @endcode
+enum class JoinType : sirius_join_type {
+  inner                = SIRIUS_JOIN_INNER,
+  left_semi            = SIRIUS_JOIN_LEFT_SEMI,
+  left                 = SIRIUS_JOIN_LEFT,
+  right_semi           = SIRIUS_JOIN_RIGHT_SEMI,
+  right_anti           = SIRIUS_JOIN_RIGHT_ANTI,
+  null_aware_left_anti = SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI,
+  right                = SIRIUS_JOIN_RIGHT
+};
+/// The build side of PlanNode::hash_join() or PlanNode::nested_loop_join(): the input whose
+/// rows the join holds, a hash join in its hash table, while it reads the other input. left is
+/// the joined node and right its argument; auto_ states no side and leaves the choice to
+/// preparation. The build side changes neither the rows a join returns nor its columns.
+/// @code{.cpp}
+/// auto side = sirius::JoinBuildSide::right;
+/// @endcode
+enum class JoinBuildSide : sirius_join_build_side {
+  auto_ = SIRIUS_JOIN_BUILD_AUTO,
+  left  = SIRIUS_JOIN_BUILD_LEFT,
+  right = SIRIUS_JOIN_BUILD_RIGHT
+};
 /// One aggregate measure. count_star counts rows, ignores the column and is Int64. Every other
 /// function reads the input column:
 /// - count counts the values that are not NULL, of a column of any type, and is Int64.
@@ -711,6 +745,108 @@ class PlanNode {
     }
   }
 
+  /// Hash join of this node, the left input, with @p right. An inner join gives the row pairs
+  /// with equal, non-NULL keys: this node's columns, then those of @p right. A left semi join
+  /// gives each row of this node that has such a match, one time: this node's columns only. A
+  /// left join gives the inner join's rows and each row of this node without a match, one
+  /// time, with NULL columns of @p right: the inner join's columns, those of @p right
+  /// nullable. A right semi join gives each row of @p right that has a match in this node, one
+  /// time: the columns of @p right only. A right anti join gives each row of @p right that has
+  /// no match in this node: the columns of @p right only. A null-aware left anti join is SQL's
+  /// NOT IN: each row of this node that has no match, but no row at all if a key of @p right
+  /// is NULL, and no row of this node whose key is NULL unless @p right has no row: this
+  /// node's columns only. It has one key, and it must read every row of @p right, not a part
+  /// of them. A right join gives the inner join's rows and each row
+  /// of @p right without a match, one time, with NULL columns of this node: the inner join's
+  /// columns, this node's nullable. The inputs are not swapped.
+  ///
+  /// @p build_side names the input whose rows make the hash table: this node for
+  /// JoinBuildSide::left and @p right for JoinBuildSide::right. JoinBuildSide::auto_ leaves
+  /// the choice to preparation. Every type takes each of the three.
+  ///
+  /// Key spans of different sizes or no key, a key out of range, keys of different types,
+  /// more than one key of a null-aware left anti join, or, where the columns of both inputs
+  /// are in the output, a column name on both returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// std::size_t order_key[] = {0}, line_key[] = {0};
+  /// auto joined = orders->hash_join(
+  ///   *lines, sirius::JoinType::inner, sirius::JoinBuildSide::right, order_key, line_key);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> hash_join(
+    const PlanNode& right,
+    JoinType type,
+    JoinBuildSide build_side,
+    std::span<const std::size_t> left_keys,
+    std::span<const std::size_t> right_keys) const noexcept
+  {
+    if (left_keys.size() != right_keys.size())
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_hash_join(handle_,
+                                              right.handle_,
+                                              static_cast<sirius_join_type>(type),
+                                              static_cast<sirius_join_build_side>(build_side),
+                                              left_keys.data(),
+                                              right_keys.data(),
+                                              left_keys.size(),
+                                              &result,
+                                              &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Inner nested-loop join of this node, the left input, with @p right: each row of this node
+  /// with each row of @p right, this node's columns, then those of @p right. The inputs are
+  /// not swapped. A condition on the pairs is a filter() of the result, whose predicate reads
+  /// the result's columns. @p build_side names the input whose rows the join holds while it
+  /// reads the other, as for hash_join(). The join pairs the rows it reads, so it must read
+  /// every row of the input it holds, not a part of them. A column name on both inputs
+  /// returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto pairs = sums->nested_loop_join(*total, sirius::JoinBuildSide::right);
+  /// auto above = pairs->filter(*predicate);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> nested_loop_join(
+    const PlanNode& right, JoinBuildSide build_side) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_nested_loop_join(handle_,
+                                   right.handle_,
+                                   static_cast<sirius_join_build_side>(build_side),
+                                   &result,
+                                   &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Share ownership of the right input, the argument of hash_join() or nested_loop_join(),
+  /// of a hash join or a nested-loop join. An empty optional for any other node. input() gives
+  /// the left input.
+  /// @code{.cpp}
+  /// auto right = joined->right_input();
+  /// @endcode
+  [[nodiscard]] std::optional<PlanNode> right_input() const noexcept
+  {
+    auto* borrowed = sirius_plan_node_right_input(handle_);
+    if (!borrowed) return std::nullopt;
+    sirius_plan_node_retain(borrowed);
+    return PlanNode(borrowed);
+  }
+
+  /// The build side that a hash join or a nested-loop join states. Any other node states none
+  /// and also gives JoinBuildSide::auto_, so check kind() to tell a join that leaves the choice
+  /// to preparation from a node that is not a join.
+  /// @code{.cpp}
+  /// auto side = joined->join_build_side();
+  /// @endcode
+  [[nodiscard]] JoinBuildSide join_build_side() const noexcept
+  {
+    return static_cast<JoinBuildSide>(sirius_plan_node_join_build_side(handle_));
+  }
+
   /// Order this node's rows by the keys, the first key most significant. The result keeps
   /// this node's schema. No key, a key column out of range or a repeated key column returns
   /// ErrorCode::invalid_argument.
@@ -789,7 +925,8 @@ class PlanNode {
     return Schema(borrowed);
   }
   /// Share ownership of the input node, or return an empty optional for a scan. A filter, a
-  /// project node, an aggregate, a sort and a top-N have one.
+  /// project node, an aggregate, a sort and a top-N have one, and a hash join and a nested-loop
+  /// join give their left input.
   /// @code{.cpp}
   /// auto input = filtered->input();
   /// @endcode

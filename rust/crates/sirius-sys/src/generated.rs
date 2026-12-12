@@ -75,6 +75,8 @@ pub const SIRIUS_NODE_AGGREGATE: _bindgen_ty_3 = 3;
 pub const SIRIUS_NODE_PROJECT: _bindgen_ty_3 = 4;
 pub const SIRIUS_NODE_SORT: _bindgen_ty_3 = 5;
 pub const SIRIUS_NODE_TOP_N: _bindgen_ty_3 = 6;
+pub const SIRIUS_NODE_HASH_JOIN: _bindgen_ty_3 = 7;
+pub const SIRIUS_NODE_NESTED_LOOP_JOIN: _bindgen_ty_3 = 8;
 pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;
@@ -201,16 +203,35 @@ const _: () = {
         "Offset of field: sirius_measure::name_size",
     ][::core::mem::offset_of!(sirius_measure, name_size) - 24usize];
 };
+/// Fixed-width selector of the rows a hash join returns, named by its left and right input.
+pub type sirius_join_type = u32;
+pub const SIRIUS_JOIN_INNER: _bindgen_ty_9 = 1;
+pub const SIRIUS_JOIN_LEFT_SEMI: _bindgen_ty_9 = 2;
+pub const SIRIUS_JOIN_LEFT: _bindgen_ty_9 = 3;
+pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_9 = 4;
+pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_9 = 5;
+pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_9 = 6;
+pub const SIRIUS_JOIN_RIGHT: _bindgen_ty_9 = 7;
+pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+/** Fixed-width selector of the build side of a join: the input whose rows the join holds, a
+ hash join in its hash table, while it reads the other input. SIRIUS_JOIN_BUILD_AUTO states no
+ side and leaves the choice to preparation. The build side changes neither the rows a join
+ returns nor its output columns.*/
+pub type sirius_join_build_side = u32;
+pub const SIRIUS_JOIN_BUILD_AUTO: _bindgen_ty_10 = 0;
+pub const SIRIUS_JOIN_BUILD_LEFT: _bindgen_ty_10 = 1;
+pub const SIRIUS_JOIN_BUILD_RIGHT: _bindgen_ty_10 = 2;
+pub type _bindgen_ty_10 = ::core::ffi::c_uint;
 /// Fixed-width selector of the direction of a sort key: least value first, or greatest.
 pub type sirius_sort_direction = u32;
-pub const SIRIUS_SORT_ASCENDING: _bindgen_ty_9 = 0;
-pub const SIRIUS_SORT_DESCENDING: _bindgen_ty_9 = 1;
-pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+pub const SIRIUS_SORT_ASCENDING: _bindgen_ty_11 = 0;
+pub const SIRIUS_SORT_DESCENDING: _bindgen_ty_11 = 1;
+pub type _bindgen_ty_11 = ::core::ffi::c_uint;
 /// Fixed-width selector of where the NULLs of a sort key go: after every value, or before.
 pub type sirius_null_order = u32;
-pub const SIRIUS_NULLS_LAST: _bindgen_ty_10 = 0;
-pub const SIRIUS_NULLS_FIRST: _bindgen_ty_10 = 1;
-pub type _bindgen_ty_10 = ::core::ffi::c_uint;
+pub const SIRIUS_NULLS_LAST: _bindgen_ty_12 = 0;
+pub const SIRIUS_NULLS_FIRST: _bindgen_ty_12 = 1;
+pub type _bindgen_ty_12 = ::core::ffi::c_uint;
 /** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
  its NULLs go.*/
 #[repr(C)]
@@ -713,6 +734,86 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Join two inputs on equal keys. left is the first input and right the second: `left_keys[i]`
+ and `right_keys[i]` are zero-based columns of one type, and key_count is at least 1. The inputs
+ are not swapped.
+
+ SIRIUS_JOIN_INNER returns the pairs of rows whose keys are equal and not NULL: the output is
+ left's columns, then right's, and their names are unique together. SIRIUS_JOIN_LEFT_SEMI
+ returns each left row that has such a match in right, one time: the output is left's columns
+ only. SIRIUS_JOIN_LEFT, a left outer join, returns each left row with each of its matches,
+ and one time with NULL right columns if it has none: the output is the inner join's, with
+ right's columns nullable. SIRIUS_JOIN_RIGHT_SEMI returns each right row that has a match in
+ left, one time: the output is right's columns only. SIRIUS_JOIN_RIGHT_ANTI returns each right
+ row that has no match in left: the output is right's columns only.
+ SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it returns each left row that has no match
+ in right, but no row at all if a right key is NULL, and no left row whose key is NULL unless
+ right is empty. Its output is left's columns only and key_count is 1. A NULL right key counts
+ only where the join reads it, so the join must read every right row, not a part of them.
+ SIRIUS_JOIN_RIGHT, a right outer join, returns each right row with each of its
+ matches, and one time with NULL left columns if it has none: the output is the inner join's,
+ with left's columns nullable. Any other type is refused.
+
+ build_side names the input whose rows make the hash table: left for SIRIUS_JOIN_BUILD_LEFT and
+ right for SIRIUS_JOIN_BUILD_RIGHT. SIRIUS_JOIN_BUILD_AUTO leaves the choice to preparation.
+ Any other value is refused. Every type takes each of the three: construction checks types,
+ not what an engine supports. left, right and out_node must not be NULL.
+ ```c
+ size_t order_key = 0, line_key = 0;
+ sirius_plan_node *joined = NULL;
+ sirius_status status =
+   sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_RIGHT, &order_key,
+                         &line_key, 1, &joined, NULL);
+ ```*/
+    pub fn sirius_plan_hash_join(
+        left: *const sirius_plan_node,
+        right: *const sirius_plan_node,
+        type_: sirius_join_type,
+        build_side: sirius_join_build_side,
+        left_keys: *const usize,
+        right_keys: *const usize,
+        key_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Pair each row of left, the first input, with each row of right, the second: an inner
+ nested-loop join without a condition. The output is left's columns, then right's, and their
+ names are unique together. The inputs are not swapped. A condition on the pairs is a filter
+ over this node (sirius_plan_filter()), whose predicate reads the output columns. build_side
+ names the input whose rows the join holds while it reads the other, as for
+ sirius_plan_hash_join(): any of the three values is accepted and any other is refused. The
+ join pairs the rows it reads, so it must read every row of the input it holds, not a part of
+ them. left, right and out_node must not be NULL.
+ ```c
+ sirius_plan_node *pairs = NULL;
+ sirius_status status =
+   sirius_plan_nested_loop_join(sums, total, SIRIUS_JOIN_BUILD_RIGHT, &pairs, NULL);
+ ```*/
+    pub fn sirius_plan_nested_loop_join(
+        left: *const sirius_plan_node,
+        right: *const sirius_plan_node,
+        build_side: sirius_join_build_side,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Borrow the right input, the second, of a hash join or a nested-loop join; NULL for any other
+ node and for a NULL node. sirius_plan_node_input() gives the left input. The returned node is
+ owned by node. Retain it before releasing node if it is needed independently.
+ ```c
+ sirius_plan_node *right = sirius_plan_node_right_input(joined);
+ ```*/
+    pub fn sirius_plan_node_right_input(
+        node: *const sirius_plan_node,
+    ) -> *mut sirius_plan_node;
+    /** Return the build side that a hash join or a nested-loop join states. Any other node and a
+ NULL node state none and also give SIRIUS_JOIN_BUILD_AUTO, so check the node kind to tell a
+ join that leaves the choice to preparation from a node that is not a join.
+ ```c
+ sirius_join_build_side side = sirius_plan_node_join_build_side(joined);
+ ```*/
+    pub fn sirius_plan_node_join_build_side(
+        node: *const sirius_plan_node,
+    ) -> sirius_join_build_side;
     /** Order the rows of the input by the keys, the first key most significant. The node keeps
  its input's schema. key_count is at least 1, and a column is a key at most once.
  ```c
@@ -764,7 +865,8 @@ unsafe extern "C" {
     pub fn sirius_plan_node_get_kind(
         node: *const sirius_plan_node,
     ) -> sirius_plan_node_kind;
-    /** Borrow the input of a node that has one; NULL for a scan or a NULL node. The returned node is
+    /** Borrow the input of a node that has one, or the left input of a hash join or a nested-loop
+ join; NULL for a scan or a NULL node. The returned node is
  owned by node. Retain it before releasing node if it is needed independently.
  ```c
  sirius_plan_node *input = sirius_plan_node_input(filtered);
