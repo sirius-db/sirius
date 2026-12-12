@@ -98,6 +98,10 @@ class cross_worker_sort_boundaries {
    * @throws what made the sharing fail.
    */
   virtual sort_boundaries make(::cuda::stream_ref stream) = 0;
+
+  //! The processes that run the sort. The plan's row estimate counts the rows of all of them;
+  //! each sorts its share.
+  [[nodiscard]] virtual std::size_t processes() const { return 1; }
 };
 
 }  // namespace sirius::op

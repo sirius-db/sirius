@@ -548,8 +548,16 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
       sizing.estimated_total_bytes = std::max(*summary.projected_bytes, summary.bytes);
     } else if (summary.rows > 0 && estimated_cardinality > 0) {
       sizing.est_source = "planner";
+      // The plan's estimate counts every worker's rows. Behind a range exchange this worker sorts
+      // its share, so ranges sized for all of them would be that many times too small.
+      std::size_t const processes =
+        _cross_worker_boundaries ? std::max<std::size_t>(_cross_worker_boundaries->processes(), 1)
+                                 : 1;
+      // Rounded up; a saturated estimate must not wrap.
+      auto const estimated_rows =
+        estimated_cardinality / processes + (estimated_cardinality % processes != 0 ? 1 : 0);
       auto const scaled =
-        std::ceil(static_cast<long double>(summary.bytes) * estimated_cardinality / summary.rows);
+        std::ceil(static_cast<long double>(summary.bytes) * estimated_rows / summary.rows);
       auto const limit = static_cast<long double>(std::numeric_limits<std::size_t>::max());
       sizing.estimated_total_bytes =
         std::max(scaled >= limit ? std::numeric_limits<std::size_t>::max()

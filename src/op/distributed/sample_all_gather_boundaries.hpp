@@ -139,6 +139,8 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! boundaries.
   [[nodiscard]] bool holds_gathered_samples() const;
 
+  [[nodiscard]] std::size_t processes() const override;
+
  private:
   //! What make() does with the summaries: sets the range exchange's boundaries and returns this
   //! worker's, from @p gathered.
