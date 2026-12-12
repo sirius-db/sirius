@@ -659,3 +659,71 @@ TEST_CASE("hash_join kept build allocates its match flags from the build's space
   CHECK(allocator->get_total_allocated_bytes() - before >= rows + key_copy_bytes);
   CHECK(ambient.allocated_bytes() < 1024);
 }
+
+// The bits a join records matches in outlive the pair task that allocates them, as a kept build's
+// flags do. They come from the allocator of the batch's space, where their lease is, whatever
+// device resource is current, and the batch's last step frees them.
+TEST_CASE("hash_join allocates its match bits from the batch's space",
+          "[hash_join][outer_join][held_gpu_state]")
+{
+  constexpr std::size_t mib        = std::size_t{1} << 20;
+  constexpr std::size_t rows       = std::size_t{1} << 20;
+  constexpr std::size_t bits_bytes = rows / 8;
+
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = sirius::test::operator_utils::default_stream();
+  sirius::test::ambient_device_resource ambient;
+
+  // A RIGHT join records which build rows matched and keeps no hash table.
+  auto h              = make_reclaim_join_harness(duckdb::JoinType::RIGHT);
+  auto const strategy = h->hash_join->get_partition_strategy(measured_build_sizing(1024));
+  REQUIRE_FALSE(strategy.build_probe);
+  REQUIRE(strategy.num_partitions == 1);
+  h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+  REQUIRE(h->hash_join->records_matches());
+
+  std::vector<int32_t> build_keys(rows);
+  std::iota(build_keys.begin(), build_keys.end(), 0);
+  h->hash_join->push_data_batch_partitioned(
+    "build", make_numeric_batch<int32_t>(*space, build_keys, cudf::type_id::INT32), 0);
+  h->hash_join->push_data_batch_partitioned(
+    "default",
+    sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
+      *space, {1, 2, 3}, {10, 20, 30}, cudf::type_id::INT32, std::nullopt, cudf::type_id::INT32),
+    0);
+  h->probe_src_pipeline->finished = true;
+  h->build_src_pipeline->finished = true;
+  ambient.install();
+
+  // Each task runs under a reservation attached to its thread, as a pipeline task's is. The
+  // inputs stay alive past the measurements, so freeing them does not move the total.
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  auto const run_next_task = [&] {
+    REQUIRE(allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(mib)));
+    auto const hint = h->hash_join->get_next_task_hint();
+    REQUIRE(hint.has_value());
+    REQUIRE(hint->hint == TaskCreationHint::READY);
+    inputs.push_back(h->hash_join->get_next_task_input_data());
+    REQUIRE(inputs.back() != nullptr);
+    REQUIRE(h->hash_join->execute(*inputs.back(), stream) != nullptr);
+    allocator->reset_stream_reservation(stream);
+  };
+
+  // The pair task. The bits, one a row, are counted in the space and are not with the current
+  // resource.
+  auto const before = allocator->get_total_allocated_bytes();
+  run_next_task();
+  auto const with_bits = allocator->get_total_allocated_bytes();
+  CHECK(with_bits - before >= bits_bytes);
+  CHECK(ambient.allocated_bytes() < 1024);
+
+  // The build batch's last step, which frees them.
+  run_next_task();
+  CHECK(with_bits - allocator->get_total_allocated_bytes() >= bits_bytes);
+  CHECK(allocator->get_total_reserved_bytes() == 0);
+}
