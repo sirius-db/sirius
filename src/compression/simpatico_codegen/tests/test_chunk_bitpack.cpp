@@ -685,6 +685,37 @@ int test_short_chunk_count(::cuda::stream_ref stream)
   return 1;
 }
 
+/// A bitpack whose encoder folded a common divisor into each chunk stores the divisors in a
+/// `chunk_divisors` buffer and decodes as chunk_min + divisor * residual. The chunk decoders do
+/// not apply divisors, so such a column is unsupported.
+int test_divisor_plan(::cuda::stream_ref stream)
+{
+  constexpr cudf::size_type rows = 3000;
+  std::vector<std::int32_t> values(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    values[static_cast<std::size_t>(i)] = 100 * ((i * 37) % 977);
+  }
+  auto const input = make_fixed_width_column_from_host(
+    cudf::data_type{cudf::type_id::INT32}, rows, values.data(), {}, stream);
+  auto const table = compress_column_with_plan(
+    input->view(), "input -> bitpack_gcd -> chunk_min, chunk_count, chunk_bits, packed\n", stream);
+  device_leaf_access access{table, 0, stream};
+
+  bool stored = false;
+  for (auto const& leaf : access.column().leaves) {
+    for (auto const& buffer : leaf.buffers) {
+      stored = stored || (buffer.name == "chunk_divisors" && buffer.size != 0);
+    }
+  }
+  expect(stored, "divisor: the encoder stored no divisors");
+  expect(chunk::classify_value_plan(access.column()) == chunk::value_plan::unsupported,
+         "divisor: a bitpack with folded divisors is classified as decodable");
+  expect(
+    throws<unsupported_chunk_decode>([&] { (void)chunk::make_bitpack_decoder(access.column()); }),
+    "divisor: the factory accepted a bitpack with folded divisors");
+  return 1;
+}
+
 }  // namespace
 
 int main()
@@ -706,6 +737,7 @@ int main()
     cases += test_factory_rejects(stream);
     cases += test_zero_rows(stream);
     cases += test_short_chunk_count(stream);
+    cases += test_divisor_plan(stream);
     std::printf("test_chunk_bitpack: PASS (%d cases)\n", cases);
     return 0;
   } catch (std::exception const& e) {

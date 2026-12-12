@@ -166,7 +166,9 @@ struct bitpack_locator {
 }
 
 /// Locates the buffers of the bitpack node `node_index`: its own-rep Bitpack leaf with all of
-/// chunk_min / chunk_count / chunk_bits / packed. nullopt if the node has no such leaf.
+/// chunk_min / chunk_count / chunk_bits / packed. nullopt if the node has no such leaf, or if the
+/// leaf stores per-chunk divisors: those values are chunk_min + divisor * residual, which the
+/// chunk decoders do not compute.
 [[nodiscard]] inline std::optional<bitpack_locator> find_bitpack(
   hpln_column_description const& column, std::uint32_t node_index)
 {
@@ -193,6 +195,8 @@ struct bitpack_locator {
       } else if (name == "packed") {
         loc.packed = ref;
         found |= 8U;
+      } else if (name == "chunk_divisors" && leaf.buffers[b].size != 0) {
+        return std::nullopt;
       }
     }
     if (found == 15U) { return loc; }
