@@ -45,6 +45,21 @@ std::unique_ptr<cudf::column> str_split_compressed_representation::decompress(
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
+std::unique_ptr<cudf::column> str_split_compressed_representation::release_strings(
+  decode_frame& frame)
+{
+  if (num_rows == 0 || !channels_[0]) { return decompress(frame); }
+  auto offsets = std::move(channels_[0]);
+  auto chars   = std::move(channels_[1]);
+  channels_.clear();
+  return cudf::make_strings_column(
+    num_rows,
+    std::move(offsets),
+    strings_data_buffer(std::move(*chars->release().data)),
+    /*null_count=*/0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr()));
+}
+
 std::unique_ptr<compressed_representation> str_split_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,

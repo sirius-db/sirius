@@ -177,7 +177,6 @@ std::unique_ptr<cudf::column> copy_column_view_impl(cudf::column_view const& vie
                         static_cast<size_t>(view.offset()) * elem_bytes;
       cudaMemcpyAsync(
         col->mutable_view().head<void>(), src, bytes, cudaMemcpyDeviceToDevice, stream.get());
-      cudaStreamSynchronize(stream.get());
     }
     return col;
   }
@@ -236,7 +235,6 @@ std::unique_ptr<cudf::column> copy_column_view_as_uint8(cudf::column_view const&
                       static_cast<size_t>(data_view.offset()) * elem_size;
     cudaMemcpyAsync(
       col->mutable_view().head<void>(), src, total_bytes, cudaMemcpyDeviceToDevice, stream.get());
-    cudaStreamSynchronize(stream.get());
   }
   return col;
 }

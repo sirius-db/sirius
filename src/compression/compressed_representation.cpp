@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace sirius {
@@ -61,6 +62,46 @@ void copy_device_to_pinned_blocks(
   }
 }
 
+void add_device_to_pinned_blocks(
+  cuda::device_copy_batch& batch,
+  const void* src_device,
+  cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& dst,
+  std::uint64_t dst_offset,
+  std::size_t size)
+{
+  const std::size_t bs = dst.block_size();
+  std::size_t d_idx    = dst_offset / bs;
+  std::size_t d_off    = dst_offset % bs;
+  const auto* src      = static_cast<const std::byte*>(src_device);
+  for (std::size_t copied = 0; copied < size;) {
+    const std::size_t chunk = std::min(size - copied, bs - d_off);
+    batch.add(dst.at(d_idx).data() + d_off, src + copied, chunk);
+    copied += chunk;
+    d_off = 0;
+    ++d_idx;
+  }
+}
+
+void add_pinned_blocks_to_device(
+  cuda::device_copy_batch& batch,
+  const cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& src,
+  std::uint64_t src_offset,
+  void* dst_device,
+  std::size_t size)
+{
+  const std::size_t bs = src.block_size();
+  std::size_t s_idx    = src_offset / bs;
+  std::size_t s_off    = src_offset % bs;
+  auto* dst            = static_cast<std::byte*>(dst_device);
+  for (std::size_t copied = 0; copied < size;) {
+    const std::size_t chunk = std::min(size - copied, bs - s_off);
+    batch.add(dst + copied, src.at(s_idx).data() + s_off, chunk);
+    copied += chunk;
+    s_off = 0;
+    ++s_idx;
+  }
+}
+
 void copy_pinned_blocks_to_device(
   const cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& src,
   std::uint64_t src_offset,
@@ -84,6 +125,33 @@ void copy_pinned_blocks_to_device(
       ++s_idx;
       s_off = 0;
     }
+  }
+}
+
+void add_pinned_payload_to_device(cuda::device_copy_batch& batch,
+                                  pinned_compressed_blob const& blob,
+                                  std::uint64_t offset,
+                                  void* dst_device,
+                                  std::size_t size)
+{
+  if (size == 0) { return; }
+  if (blob.payload == nullptr || offset + size > blob.payload_bytes) {
+    throw std::out_of_range("pinned payload has no bytes at offset " + std::to_string(offset));
+  }
+  add_pinned_blocks_to_device(batch, *blob.payload, offset, dst_device, size);
+}
+
+void for_each_pinned_payload_span(
+  pinned_compressed_blob const& blob,
+  std::function<void(std::byte const* data, std::size_t size)> const& fn)
+{
+  if (blob.payload == nullptr) { return; }
+  std::size_t const block_size = blob.payload->block_size();
+  auto bytes                   = blob.payload_bytes;
+  for (std::size_t block = 0; bytes > 0; ++block) {
+    auto const n = std::min<std::uint64_t>(block_size, bytes);
+    fn(blob.payload->at(block).data(), n);
+    bytes -= n;
   }
 }
 

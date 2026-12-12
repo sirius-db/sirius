@@ -53,6 +53,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -112,10 +113,45 @@ std::string build_compressed_table_header(compressed_table const& table,
                                           std::uint64_t& out_payload_bytes,
                                           ::cuda::stream_ref stream = cudf::get_default_stream());
 
+/// One column's record of an .hpln header, built while the column's buffers are alive so that
+/// they can be staged out and released before the header is assembled.
+struct compressed_column_record {
+  std::vector<std::uint8_t> bytes;
+  /// Positions in @c bytes of the payload offsets, which count from the column's first buffer.
+  std::vector<std::size_t> offset_fields;
+  /// The column's payload buffers, at offsets counted from its first; column_index is unset.
+  std::vector<payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+};
+
+/// Whether an .hpln header can record a column of @p type.
+[[nodiscard]] bool has_serialization_tag(cudf::data_type type) noexcept;
+
+/// Build @p column's header record into @p out. Returns an empty string on success.
+std::string build_compressed_column_record(compressed_column const& column,
+                                           compressed_column_record& out,
+                                           ::cuda::stream_ref stream = cudf::get_default_stream());
+
+/// The .hpln header of a table whose columns, in order, have @p records, with the columns'
+/// payloads laid out one after another: what build_compressed_table_header builds for the
+/// table. With @p column_offsets, column i's payload starts at column_offsets[i] instead.
+/// @p out_buffers receives every buffer at its offset in that layout, and
+/// @p out_payload_bytes the end of the payload's last byte. Reads no device memory.
+std::vector<std::uint8_t> assemble_compressed_table_header(
+  std::span<compressed_column_record const> records,
+  std::vector<payload_buffer_ref>& out_buffers,
+  std::uint64_t& out_payload_bytes,
+  std::span<std::uint64_t const> column_offsets = {});
+
 /// Copies @p size bytes of the external payload at logical @p offset into the
 /// pre-allocated device buffer @p dst_device, enqueued on @p stream.
 using payload_fetch_fn = std::function<void(
   std::uint64_t offset, std::size_t size, void* dst_device, ::cuda::stream_ref stream)>;
+
+/// Submits the copies a payload_fetch_fn deferred instead of enqueuing them when called. The
+/// reader calls it before any work it enqueues on @p stream reads a fetched buffer, and before
+/// it returns.
+using payload_flush_fn = std::function<void(::cuda::stream_ref stream)>;
 
 /// Reconstruct a compressed_table from a header produced by
 /// build_compressed_table_header plus a payload accessor. Re-parses the plan
@@ -133,7 +169,8 @@ compressed_table read_compressed_table_from_memory(
   ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out            = nullptr,
-  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt,
+  payload_flush_fn const& flush                         = {});
 
 /// Give every Bitpack rep of @p table that owns its chunk_count and chunk_bits the per-chunk word
 /// offsets the encoder computed but the header does not store, so each later decode skips its
@@ -150,12 +187,53 @@ std::vector<std::size_t> keep_bitpack_word_offsets(
 /// order the caller wants them). Only those columns' payload buffers are fetched,
 /// so serving a projection of a wide pin does not pull every column to the GPU.
 /// Out-of-range indices write an error to @p error_out and return an empty table.
+/// @p leaf_mr places the fetched leaf buffers as in @ref read_compressed_table_from_memory.
 compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::uint8_t> header,
   payload_fetch_fn const& fetch,
   std::span<const std::size_t> selected_columns,
   ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr);
+  std::string* error_out            = nullptr,
+  payload_flush_fn const& flush     = {},
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
+
+/// The column records of an .hpln header, parsed once so that a caller decoding its columns
+/// one by one, or on threads of their own, does not parse the whole header for each.
+class parsed_compressed_columns {
+ public:
+  parsed_compressed_columns();
+  ~parsed_compressed_columns();
+  parsed_compressed_columns(parsed_compressed_columns&&) noexcept;
+  parsed_compressed_columns& operator=(parsed_compressed_columns&&) noexcept;
+  parsed_compressed_columns(parsed_compressed_columns const&)            = delete;
+  parsed_compressed_columns& operator=(parsed_compressed_columns const&) = delete;
+
+  [[nodiscard]] std::size_t size() const noexcept;
+
+  struct impl;
+  [[nodiscard]] impl& state() noexcept { return *_impl; }
+
+ private:
+  std::unique_ptr<impl> _impl;
+};
+
+/// Parse @p header's column records. On failure writes an error to @p error_out (if non-null)
+/// and returns no columns.
+parsed_compressed_columns parse_compressed_columns(std::span<const std::uint8_t> header,
+                                                   std::string* error_out = nullptr);
+
+/// Like @ref read_compressed_table_subset_from_memory for the single column @p column of
+/// @p parsed, whose record it consumes: each column reads once, but different columns may
+/// read concurrently.
+compressed_table read_parsed_compressed_column(
+  parsed_compressed_columns& parsed,
+  std::size_t column,
+  payload_fetch_fn const& fetch,
+  ::cuda::stream_ref stream         = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
+  std::string* error_out            = nullptr,
+  payload_flush_fn const& flush     = {},
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
 
 }  // namespace simpatico
