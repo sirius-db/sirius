@@ -172,6 +172,7 @@ sirius:
     scan_task_batch_size: 64MiB
     max_sort_partition_bytes: 128MiB
     max_sort_partition_memory_fraction: 0.25
+    sort_partition_auto_sizing: false
     sort_merge_mode: windowed
     sort_merge_window_rows: 2048
     sort_merge_output_bytes: 64MiB

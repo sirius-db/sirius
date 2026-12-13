@@ -240,7 +240,8 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.fs_sources", o.fused_scan.max_membership_sources)("op.swar", o.like_swar_fastpath)(
     "op.expr", o.expression_strategy)("op.regex", o.enable_regex_jit)(
     "op.scan_batch", o.scan_task_batch_size)("op.sort_bytes", o.max_sort_partition_bytes)(
-    "op.sort_fraction", o.max_sort_partition_memory_fraction)(
+    "op.sort_fraction", o.max_sort_partition_memory_fraction)("op.sort_auto",
+                                                              o.sort_partition_auto_sizing)(
     "op.merge_mode", std::string(sirius::to_string(o.sort_merge_mode_setting)))(
     "op.merge_window", o.sort_merge_window_rows)("op.merge_output", o.sort_merge_output_bytes)(
     "op.merge_fraction", o.sort_merge_one_shot_max_fraction)(
@@ -622,6 +623,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.scan_task_batch_size == 64 * MiB);
   CHECK(o.max_sort_partition_bytes == 128 * MiB);
   CHECK(o.max_sort_partition_memory_fraction == 0.25);
+  CHECK_FALSE(o.sort_partition_auto_sizing);
   CHECK(o.sort_merge_mode_setting == sirius::sort_merge_mode::windowed);
   CHECK(o.sort_merge_window_rows == 2048);
   CHECK(o.sort_merge_output_bytes == 64 * MiB);

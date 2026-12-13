@@ -2947,6 +2947,14 @@ static void SetSortCoalesceStringKeys(ClientContext& context, SetScope scope, Va
                    params->sort_coalesce_string_keys);
 }
 
+static void SetSortPartitionAutoSizing(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                       = get_operator_params(context, scope);
+  params->sort_partition_auto_sizing = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config sort_partition_auto_sizing to {}",
+                   params->sort_partition_auto_sizing);
+}
+
 static void SetExchangePeers(ClientContext& context, SetScope scope, Value& parameter)
 {
   std::vector<std::string> peers;
@@ -4304,8 +4312,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "sort_input_backpressure",
-    "Schedule a coalescing local sort of ORDER BY ahead of the tasks producing its input, and "
-    "hold that producer back while unsorted input waits",
+    "Schedule a coalescing local sort and the range partitioning of ORDER BY ahead of the tasks "
+    "producing their input, and hold that producer back while input waits",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(operator_defaults.sort_input_backpressure),
     SetSortInputBackpressure);
@@ -4316,6 +4324,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             LogicalType::BOOLEAN,
                             Value::BOOLEAN(operator_defaults.sort_coalesce_string_keys),
                             SetSortCoalesceStringKeys);
+
+  config.AddExtensionOption(
+    "sort_partition_auto_sizing",
+    "Choose the number of sort ranges of an ORDER BY from the GPU memory limit and the merge "
+    "route (false = from the GPU memory free when the range boundaries are chosen)",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.sort_partition_auto_sizing),
+    SetSortPartitionAutoSizing);
 
   // Logging configuration
   config.AddExtensionOption("sirius_log_backend",

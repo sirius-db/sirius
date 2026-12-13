@@ -16,10 +16,12 @@
 
 #include "op/sirius_physical_sort_sample.hpp"
 
+#include "creator/task_creator.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "helper/cuda_launch_error.hpp"
 #include "log/logging.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/input_free_operator_data.hpp"
 #include "op/pipeline_wake.hpp"
@@ -379,6 +381,49 @@ bool sirius_physical_sort_sample::all_ports_empty()
   return sirius_physical_operator::all_ports_empty();
 }
 
+void sirius_physical_sort_sample::schedule_next_task()
+{
+  if (!runs_ahead_of_producer()) { return; }
+  if (auto pipeline = get_pipeline()) {
+    if (auto* creator = pipeline->get_task_creator()) { creator->schedule(this); }
+  }
+}
+
+bool sirius_physical_sort_sample::input_backlogged(std::string_view /*port_id*/)
+{
+  if (!runs_ahead_of_producer() || boundary_state() != BoundaryState::DONE) { return false; }
+  auto port_ids = get_port_ids();
+  if (port_ids.empty()) { return false; }
+  auto* p = get_port(port_ids[0]);
+  if (!p || !p->repo || !p->src_pipeline || p->src_pipeline->is_pipeline_finished()) {
+    return false;
+  }
+  std::size_t waiting = 0;
+  std::size_t runs    = 0;
+  for (std::size_t part = 0; part < p->repo->num_partitions(); ++part) {
+    for (auto batch_id : p->repo->get_batch_ids(part)) {
+      auto batch = p->repo->get_data_batch_by_id(batch_id, part);
+      if (!batch) { continue; }
+      // A run that is being moved between tiers is exclusively locked: do not wait for it.
+      auto const read_only = batch->try_to_read_only();
+      if (!read_only || !read_only->get_data()) { continue; }
+      waiting = memory::saturating_add(
+        waiting, read_only->get_data()->get_uncompressed_data_size_in_bytes());
+      ++runs;
+    }
+  }
+  // A producer task counts as finished before this operator is scheduled for its output, so the
+  // request that follows the last of them sees only the parked runs, and every parked run gets
+  // a task, each of which schedules this operator again.
+  if (runs != 0) {
+    auto const created    = p->src_pipeline->get_tasks_created();
+    auto const completed  = p->src_pipeline->get_tasks_completed();
+    auto const unfinished = created - std::min(created, completed);
+    waiting = memory::saturating_add(waiting, memory::saturating_mul(unfinished, waiting / runs));
+  }
+  return waiting >= _input_backlog_bytes;
+}
+
 void sirius_physical_sort_sample::set_boundary_key_count(std::size_t count)
 {
   if (count == 0 || count > orders.size()) {
@@ -568,16 +613,23 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
 
   sizing.estimated_total_rows = rows_for_sizing;
   auto const available_memory = space.get_available_memory(stream);
-  sizing.target_range_bytes   = _max_partition_bytes_override > 0
-                                  ? _max_partition_bytes_override
-                                  : static_cast<std::size_t>(static_cast<double>(available_memory) *
-                                                           _max_partition_memory_fraction);
-  sizing.num_parts            = choose_sort_range_count(
-    sizing.estimated_total_bytes, rows_for_sizing, sizing.target_range_bytes, summary.rows);
+  auto const choice           = choose_sort_ranges(
+    {.total_bytes         = sizing.estimated_total_bytes,
+               .total_rows          = rows_for_sizing,
+               .sample_rows         = summary.rows,
+               .avg_batch_bytes     = summary.batches == 0 ? 0 : summary.bytes / summary.batches,
+               .gpu_limit_bytes     = space.get_max_memory(),
+               .gpu_available_bytes = available_memory,
+               .max_range_bytes     = _max_partition_bytes_override,
+               .memory_fraction     = _max_partition_memory_fraction,
+               .policy              = _range_policy});
+  sizing.target_range_bytes = choice.target_range_bytes;
+  sizing.num_parts          = choice.num_ranges;
+  sizing.rule               = choice.rule;
   SIRIUS_LOG_DEBUG(
     "Sort sample: est_source={}, complete_input={}, sample_rows={}, sample_bytes={}, "
-    "bytes_for_sizing={}, rows_for_sizing={}, available_memory={}, max_partition_bytes={}, "
-    "num_partitions={}",
+    "bytes_for_sizing={}, rows_for_sizing={}, available_memory={}, gpu_limit={}, "
+    "max_partition_bytes={}, num_partitions={}, rule={}, auto_sizing={}",
     sizing.est_source,
     summary.complete_input,
     summary.rows,
@@ -585,8 +637,11 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
     sizing.estimated_total_bytes,
     rows_for_sizing,
     available_memory,
+    space.get_max_memory(),
     sizing.target_range_bytes,
-    sizing.num_parts);
+    sizing.num_parts,
+    sizing.rule,
+    _range_policy.auto_sizing);
   return sizing;
 }
 
@@ -723,6 +778,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
   auto const* input =
     no_input ? nullptr : &dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto const pass_on = [&]() -> std::unique_ptr<operator_data> {
+    schedule_next_task();
     if (!input) {
       return std::make_unique<pipelineable_operator_data>(
         std::vector<std::shared_ptr<::cucascade::data_batch>>{});

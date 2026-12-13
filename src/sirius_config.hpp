@@ -92,8 +92,16 @@ constexpr uint64_t BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW = 16;
 /// cross-device overhead; above it, the multi-GPU floor of `num_gpus` partitions kicks in.
 constexpr uint64_t PARTITION_SMALL_TABLE_BYTES_PER_GPU = 16ULL * 1024 * 1024;  // 16 MB
 
-/// Fraction of available GPU memory used per sort partition when max_sort_partition_bytes is 0.
+/// Fraction of a GPU's memory limit used per sort partition when max_sort_partition_bytes is 0.
+/// With sort_partition_auto_sizing off, and for the sort under a framed window: of the GPU memory
+/// free when the range boundaries are chosen.
 constexpr double DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION = 0.33;
+
+/// Default for sort_partition_auto_sizing: SORT_SAMPLE derives the number of sort ranges of an
+/// ORDER BY from the GPU memory limit, the merge route and the number of GPUs
+/// (op::choose_sort_ranges). Off: the data size over max_sort_partition_memory_fraction of the
+/// GPU memory free at that moment.
+constexpr bool DEFAULT_SORT_PARTITION_AUTO_SIZING = true;
 
 /// Default for sort_coalesce_memory_fraction: the share of one GPU's memory that the inputs of the
 /// local sorts running at the same time may add up to. One sorted run is at most this fraction
@@ -337,8 +345,14 @@ struct operator_params {
   /// Maximum bytes per sort partition (0 = auto based on max_sort_partition_memory_fraction).
   uint64_t max_sort_partition_bytes = 0;
 
-  /// Fraction of available GPU memory per sort partition when max_sort_partition_bytes is 0.
+  /// Fraction of GPU memory per sort partition when max_sort_partition_bytes is 0: of a GPU's
+  /// limit with sort_partition_auto_sizing, of the memory free at that moment without it.
   double max_sort_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION;
+
+  /// Whether SORT_SAMPLE derives the number of sort ranges of an ORDER BY from the GPU memory
+  /// limit and the merge route (SET sort_partition_auto_sizing); false = from the GPU memory free
+  /// when the boundaries are chosen.
+  bool sort_partition_auto_sizing = config::DEFAULT_SORT_PARTITION_AUTO_SIZING;
 
   /// Merge path for MERGE_SORT (SET sort_merge_mode): auto, windowed or one_shot.
   sort_merge_mode sort_merge_mode_setting = sort_merge_mode::automatic;
@@ -376,10 +390,11 @@ struct operator_params {
   /// executor thread, with no bound on how many sorts run at once.
   uint64_t sort_coalesce_concurrent_runs = config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS;
 
-  /// Whether a coalescing local sort of ORDER BY is scheduled ahead of the tasks that produce
-  /// its input, and that producer is held back while twice sort_coalesce_memory_fraction of
-  /// every GPU is waiting unsorted (SET sort_input_backpressure). Off: plan order, and the
-  /// producer is never held back.
+  /// Whether a coalescing local sort and the range partitioning of ORDER BY are scheduled ahead
+  /// of the tasks that produce their input, and that producer is held back while twice
+  /// sort_coalesce_memory_fraction of every GPU is waiting, unsorted for the local sort or sorted
+  /// for the range partitioning (SET sort_input_backpressure). Off: plan order, and no producer
+  /// is held back.
   bool sort_input_backpressure = true;
 
   /// Whether runs are also coalesced when a sort key is a string. It applies only while

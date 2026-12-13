@@ -228,6 +228,7 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.scan_task_batch_size, false);
   check(op.max_sort_partition_bytes, true);
   check(op.max_sort_partition_memory_fraction, true);
+  check(op.sort_partition_auto_sizing, true);
   check(op.sort_merge_mode, true);
   check(op.sort_merge_window_rows, true);
   check(op.sort_merge_output_bytes, true);

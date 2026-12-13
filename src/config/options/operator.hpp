@@ -157,6 +157,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().max_sort_partition_memory_fraction)
       .describe("share of GPU memory per sort partition when auto-sized")
       .build();
+  config_option<bool> sort_partition_auto_sizing =
+    option<bool>("sort_partition_auto_sizing")
+      .fallback(defaults().sort_partition_auto_sizing)
+      .describe("size ORDER BY ranges from the GPU memory limit and the merge route")
+      .build();
   /// auto, windowed or one_shot.
   config_option<sirius::sort_merge_mode> sort_merge_mode =
     option<sirius::sort_merge_mode>("sort_merge_mode")
@@ -222,7 +227,7 @@ struct operator_options : block_base<operator_options> {
   config_option<bool> sort_input_backpressure =
     option<bool>("sort_input_backpressure")
       .fallback(defaults().sort_input_backpressure)
-      .describe("hold the producer of a coalescing sort back while unsorted input waits")
+      .describe("hold the producer of an ORDER BY's sort stages back while input waits")
       .build();
   config_option<bool> sort_coalesce_string_keys =
     option<bool>("sort_coalesce_string_keys")
@@ -470,6 +475,7 @@ struct operator_options : block_base<operator_options> {
       scan_task_batch_size,
       max_sort_partition_bytes,
       max_sort_partition_memory_fraction,
+      sort_partition_auto_sizing,
       sort_merge_mode,
       sort_merge_window_rows,
       sort_merge_output_bytes,
