@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -378,6 +379,7 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   /// statistics line when no work is left. Reschedules when a partition is armable and either
   /// @p always_reschedule or some partition was deferred. Needs _drain_mutex.
   [[nodiscard]] commit_followup finish_commit(::cucascade::shared_data_repository& repo,
+                                              std::size_t partition,
                                               bool always_reschedule);
 
   /// Logs the statistics line and schedules the operator, as @p followup says. Call without
@@ -412,9 +414,11 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   /// The input columns a final-pass task emits, in output order.
   [[nodiscard]] std::vector<std::size_t> output_columns(std::size_t num_input_columns) const;
 
-  /// Partitions of @p repo that hold batches or have been armed: the most windowed partitions
-  /// that can be open. Needs _drain_mutex.
-  [[nodiscard]] std::size_t count_partitions(::cucascade::shared_data_repository& repo) const;
+  /// Snapshots the nonempty partitions after the FULL input barrier, once. Needs _drain_mutex.
+  void initialize_partitions(::cucascade::shared_data_repository& repo);
+
+  /// Makes every partition deferred by a locked run armable again. Needs _drain_mutex.
+  void clear_deferred_partitions();
 
   /// Bytes and rows of the runs of every partition of the sort: as recorded at arming for an
   /// armed partition, from the batches in @p repo for the others. A batch that was never sized
@@ -431,6 +435,13 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   //! merge runs or while waiting for a batch lock.
   mutable std::mutex _drain_mutex;
   std::map<std::size_t, partition_merge_state> _partitions;
+  /// Unfinished partitions, including tasks in flight, in task-creation order. Completed states
+  /// remain in _partitions for sort-wide sizing but are not scanned for subsequent tasks.
+  std::set<std::size_t> _unfinished_partitions;
+  /// Unarmed partitions that met a locked run, cleared when a task commits.
+  std::set<std::size_t> _deferred_partitions;
+  std::size_t _num_input_partitions{0};
+  bool _partitions_initialized{false};
   merge_sort_counters _counters;
   //! The statistics line was logged, or is about to be by the thread that set this. Guarded by
   //! _drain_mutex, so the last commit and on_finalize_operator() log it once between them.
