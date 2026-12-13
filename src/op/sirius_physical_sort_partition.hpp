@@ -21,6 +21,9 @@
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_range_layout.hpp"
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -46,8 +49,23 @@ class sort_partition_output : public pipelineable_operator_data {
   std::vector<std::size_t> partitions;
 };
 
+/**
+ * @brief Cuts the sorted batches of a task on the range boundaries of its sort_range_layout.
+ *
+ * A task with one input batch leaves one slice of it per range. A task with several (behind a
+ * range exchange whose source hands out groups, see
+ * sirius_physical_exchange_source::group_batches()) leaves, per range, the rows of all its
+ * batches sorted as one run: a range then reaches MERGE_SORT as one run per group, not one per
+ * batch, and the runs are large enough to be compressed when they are spilled. A run is at most
+ * kMaxRunBytes, so a range that takes most of a group leaves several.
+ */
 class sirius_physical_sort_partition : public sirius_physical_operator {
  public:
+  /// Most decoded bytes, as estimated from the average row of each input batch, of one run built
+  /// from several batches. A quarter of what a cuDF string column with 32-bit offsets holds, so a
+  /// range whose strings are several times longer than its batch's average still fits one.
+  static constexpr std::size_t kMaxRunBytes = std::size_t{512} << 20;
+
   struct range_size {
     std::size_t rows   = 0;
     std::size_t bytes  = 0;
@@ -111,6 +129,11 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
   std::once_flag _initialize_partitions;
   mutable std::mutex _range_sizes_mutex;
   std::vector<range_size> _range_sizes;
+  /// Tasks that cut their input, and the batches they cut and the runs they left; logged when
+  /// the operator ends.
+  std::atomic<std::uint64_t> _tasks{0};
+  std::atomic<std::uint64_t> _cut_batches{0};
+  std::atomic<std::uint64_t> _runs{0};
 };
 
 }  // namespace op
