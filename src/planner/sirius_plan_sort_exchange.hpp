@@ -70,10 +70,17 @@ struct sort_exchange_options {
   /// Whether runs are also coalesced when a sort key is a string. Large runs of string keys pay
   /// only with the encoded key sort: cuDF's comparison sort gets slower per row as a run grows.
   bool coalesce_string_keys = false;
+  /// Whether SORT_SAMPLE derives the target range size from the GPU's memory limit and from the
+  /// route `merge` gives the ranges (`op::choose_sort_ranges`). false: `max_partition_bytes`, or
+  /// `max_partition_memory_fraction` of the GPU memory free when the boundaries are chosen.
+  bool auto_range_sizing = false;
+  /// Bytes of sorted runs waiting in SORT_SAMPLE's port at which the pipeline that sorts them is
+  /// given no further task. 0 never holds it back.
+  std::size_t input_backlog_bytes = 0;
 
   /// The sizing, the sort_merge_* settings and `coalesce_string_keys` as configured in
-  /// @p params, with every sort key used for boundaries. `run_limits` stays empty: a run is
-  /// sized from the engine's GPUs, which the caller knows.
+  /// @p params, with every sort key used for boundaries. `run_limits`, `auto_range_sizing` and
+  /// `input_backlog_bytes` keep their defaults: the caller that wants them sets them.
   static sort_exchange_options from(operator_params const& params, op::split_equal_keys split);
 };
 

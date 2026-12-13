@@ -95,6 +95,29 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_sort_exchange(
                                                        options.max_partition_bytes,
                                                        options.max_partition_memory_fraction);
   if (options.boundary_key_count) { sample->set_boundary_key_count(*options.boundary_key_count); }
+  {
+    // What the range count is derived from besides the data size: which merge every range
+    // takes (a one-shot merge must hold a whole range on one GPU), how many GPUs there are and
+    // how many merge tasks each runs at once.
+    op::sort_range_policy policy;
+    policy.auto_sizing   = options.auto_range_sizing;
+    policy.one_shot_only = options.merge.mode == sort_merge_mode::one_shot;
+    policy.windowed_only = options.merge.mode == sort_merge_mode::windowed;
+    if (options.device_budget) {
+      auto const budget        = options.device_budget(nullptr);
+      policy.merge_concurrency = budget.concurrent_tasks;
+      policy.num_gpus          = budget.num_devices;
+      if (!policy.one_shot_only && !policy.windowed_only) {
+        // 'auto': MERGE_SORT takes the one-shot merge when a range and its output fit this
+        // share of the GPU (merge::choose_route); the output is as large as the range.
+        auto const merge_config = op::merge::derive_merge_config(options.merge, budget, 1, 1);
+        policy.auto_one_shot_range_bytes = static_cast<std::size_t>(
+          merge_config.one_shot_fraction * static_cast<double>(budget.gpu_total_bytes) / 2.0);
+      }
+    }
+    sample->set_range_policy(policy);
+  }
+  sample->set_input_backlog_bytes(options.input_backlog_bytes);
   auto* sample_ptr = sample.get();
   auto key_sample =
     duckdb::make_uniq<op::sirius_physical_sort_key_sample>(order_ptr, sample_ptr->key_sample());

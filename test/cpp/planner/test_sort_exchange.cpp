@@ -535,3 +535,117 @@ TEST_CASE("sort_exchange_options::from takes the string-key choice and no run li
     }
   }
 }
+
+TEST_CASE("build_sort_exchange hands SORT_SAMPLE its range policy and backlog bound",
+          "[planner][sort_exchange]")
+{
+  auto options = sort_exchange_options{split_equal_keys::yes};
+  auto const sample_of =
+    [](sirius::op::sirius_physical_operator& root) -> sirius::op::sirius_physical_sort_sample& {
+    return root.children[0]->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
+  };
+
+  SECTION("default options: a share of the free memory, and no bound")
+  {
+    auto root = sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}), options);
+    auto const& sample = sample_of(*root);
+    auto const& policy = sample.range_policy();
+    CHECK_FALSE(policy.auto_sizing);
+    // The merge mode of default options.
+    CHECK(policy.one_shot_only);
+    CHECK_FALSE(policy.windowed_only);
+    CHECK(policy.merge_concurrency == 0);
+    CHECK(policy.num_gpus == 1);
+    CHECK(policy.auto_one_shot_range_bytes == 0);
+    CHECK(sample.input_backlog_bytes() == 0);
+    CHECK_FALSE(sample.runs_ahead_of_producer());
+  }
+
+  SECTION("auto sizing, the merge mode and the bound reach the operator")
+  {
+    options.auto_range_sizing   = true;
+    options.merge.mode          = sirius::sort_merge_mode::windowed;
+    options.input_backlog_bytes = std::size_t{1} << 20;
+    auto root = sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}), options);
+    auto const& sample = sample_of(*root);
+    CHECK(sample.range_policy().auto_sizing);
+    CHECK(sample.range_policy().windowed_only);
+    CHECK_FALSE(sample.range_policy().one_shot_only);
+    CHECK(sample.input_backlog_bytes() == std::size_t{1} << 20);
+    CHECK(sample.runs_ahead_of_producer());
+  }
+
+  SECTION("the device budget gives the GPUs, the merge threads and the one-shot threshold of auto")
+  {
+    sirius::op::merge::device_budget budget;
+    budget.gpu_available_bytes = std::size_t{60} << 30;
+    budget.gpu_total_bytes     = std::size_t{80} << 30;
+    budget.concurrent_tasks    = 4;
+    budget.num_devices         = 2;
+    options.auto_range_sizing  = true;
+    options.device_budget = [budget](const cucascade::memory::memory_space*) { return budget; };
+
+    options.merge.mode = sirius::sort_merge_mode::automatic;
+    auto root   = sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}), options);
+    auto policy = sample_of(*root).range_policy();
+    CHECK(policy.merge_concurrency == 4);
+    CHECK(policy.num_gpus == 2);
+    CHECK_FALSE(policy.one_shot_only);
+    CHECK_FALSE(policy.windowed_only);
+    // 'auto' merges a range whole while the range and its output fit this share of the GPU.
+    auto const config = sirius::op::merge::derive_merge_config(options.merge, budget, 1, 1);
+    CHECK(policy.auto_one_shot_range_bytes ==
+          static_cast<std::size_t>(config.one_shot_fraction *
+                                   static_cast<double>(budget.gpu_total_bytes) / 2.0));
+    CHECK(policy.auto_one_shot_range_bytes > 0);
+
+    // A fixed route needs no threshold.
+    options.merge.mode = sirius::sort_merge_mode::windowed;
+    root   = sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}), options);
+    policy = sample_of(*root).range_policy();
+    CHECK(policy.merge_concurrency == 4);
+    CHECK(policy.num_gpus == 2);
+    CHECK(policy.auto_one_shot_range_bytes == 0);
+  }
+}
+
+TEST_CASE(
+  "sort_exchange_options::from leaves range auto sizing and the backlog bound to its caller",
+  "[planner][sort_exchange]")
+{
+  sirius::operator_params params;
+  REQUIRE(params.sort_partition_auto_sizing);
+  REQUIRE(params.sort_input_backpressure);
+  auto const options = sort_exchange_options::from(params, split_equal_keys::yes);
+  CHECK_FALSE(options.auto_range_sizing);
+  CHECK(options.input_backlog_bytes == 0);
+}
+
+TEST_CASE("the sort under a framed window keeps the free-memory range sizing and no backlog bound",
+          "[planner][sort_exchange][window_framed]")
+{
+  auto types = sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{
+    duckdb::LogicalType::INTEGER, duckdb::LogicalType::BIGINT, duckdb::LogicalType::DOUBLE});
+  sirius::op::window_order order;
+  order.columns    = {1};
+  order.directions = {cudf::order::ASCENDING};
+  order.nulls      = {cudf::null_order::BEFORE};
+
+  // Also when the caller asks for the sizing and the bound of a query ORDER BY.
+  auto options = sort_exchange_options::from(sirius::operator_params{}, split_equal_keys::no);
+  options.auto_range_sizing   = GENERATE(false, true);
+  options.input_backlog_bytes = options.auto_range_sizing ? std::size_t{1} << 20 : 0;
+  auto root                   = sirius::planner::build_window_sort_exchange(
+    duckdb::make_uniq<sirius::op::test_physical_operator>(
+      SiriusPhysicalOperatorType::PROJECTION, types, 100),
+    {duckdb::idx_t{0}},
+    order,
+    100,
+    options);
+  REQUIRE(root->type == SiriusPhysicalOperatorType::MERGE_SORT);
+  auto& sample = root->children[0]->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
+  CHECK_FALSE(sample.range_policy().auto_sizing);
+  CHECK(sample.range_policy().one_shot_only);
+  CHECK(sample.input_backlog_bytes() == 0);
+  CHECK_FALSE(sample.runs_ahead_of_producer());
+}

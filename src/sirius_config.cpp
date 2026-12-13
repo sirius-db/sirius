@@ -689,6 +689,7 @@ try {
   ops.fused_scan.max_membership_sources        = op.fused_scan_max_membership_sources.get();
   ops.max_sort_partition_bytes                 = op.max_sort_partition_bytes.get().count();
   ops.max_sort_partition_memory_fraction       = op.max_sort_partition_memory_fraction.get();
+  ops.sort_partition_auto_sizing               = op.sort_partition_auto_sizing.get();
   ops.sort_merge_mode_setting                  = op.sort_merge_mode.get();
   ops.sort_merge_window_rows                   = op.sort_merge_window_rows.get();
   ops.sort_merge_output_bytes                  = op.sort_merge_output_bytes.get().count();
