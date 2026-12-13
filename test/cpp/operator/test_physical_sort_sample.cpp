@@ -2203,3 +2203,124 @@ TEST_CASE("sirius_physical_sort_partition cuts on a boundary key held once as on
   // the rows above the key.
   CHECK(rows_of_range == std::map<std::size_t, std::size_t>{{0, 35}, {1, 25}, {2, 25}, {3, 35}});
 }
+
+// Behind a range exchange a task takes a group of pieces. Each range then leaves one sorted run,
+// not one slice per piece.
+TEST_CASE("sirius_physical_sort_partition sorts the slices of several batches into one run a range",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  constexpr int32_t sample_rows = 24'000;
+  constexpr int32_t batch_rows  = 10'000;
+  constexpr int32_t num_batches = 5;
+  auto const wanted_ranges      = GENERATE(std::size_t{2}, std::size_t{8});
+  CAPTURE(wanted_ranges);
+
+  duckdb::vector<duckdb::BoundOrderByNode> orders;
+  orders.push_back(make_order(0, duckdb::LogicalType::INTEGER));
+  auto types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+
+  // The boundaries come from one batch holding every key once.
+  std::vector<int32_t> sample_keys(sample_rows);
+  std::iota(sample_keys.begin(), sample_keys.end(), 0);
+  auto const sample_batch = make_numeric_batch<int32_t>(*space, sample_keys, cudf::type_id::INT32);
+  auto const sample_bytes = sample_batch->to_read_only().get_data()->get_size_in_bytes();
+  sirius_physical_sort_sample sample_op(types,
+                                        copy_orders(orders),
+                                        sample_rows,
+                                        sirius::op::split_equal_keys::no,
+                                        sample_bytes,
+                                        (sample_bytes + wanted_ranges - 1) / wanted_ranges);
+  compute_boundaries(sample_op, {sample_batch});
+  auto const ranges = sample_op.get_num_partitions();
+  REQUIRE(ranges > 1);
+
+  // Sorted batches that interleave: batch b holds the keys congruent to b.
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  std::vector<int32_t> all_keys;
+  for (int32_t b = 0; b < num_batches; ++b) {
+    std::vector<int32_t> keys(batch_rows);
+    for (int32_t i = 0; i < batch_rows; ++i) {
+      keys[i] = (i * (sample_rows / 1000) / (batch_rows / 1000)) / num_batches * num_batches + b;
+    }
+    all_keys.insert(all_keys.end(), keys.begin(), keys.end());
+    batches.push_back(make_numeric_batch<int32_t>(*space, keys, cudf::type_id::INT32));
+  }
+  std::sort(all_keys.begin(), all_keys.end());
+
+  sirius_physical_sort_partition partition_op(types, copy_orders(orders), {0}, sample_rows);
+  partition_op.set_range_layout(sample_op.range_layout());
+  auto output =
+    partition_op.execute(pipelineable_operator_data(batches), cudf::get_default_stream());
+  auto const& runs = dynamic_cast<const sort_partition_output&>(*output);
+  REQUIRE(runs.get_data_batches().size() == runs.partitions.size());
+  // One run per range, in range order: their concatenation is every input row, sorted.
+  REQUIRE(runs.partitions.size() == ranges);
+  std::vector<int32_t> seen;
+  for (std::size_t i = 0; i < runs.partitions.size(); ++i) {
+    REQUIRE(runs.partitions[i] == i);
+    auto const table = sirius::get_cudf_table_view(*runs.get_data_batches()[i]);
+    auto const keys  = copy_column_to_host<int32_t>(table.column(0));
+    seen.insert(seen.end(), keys.begin(), keys.end());
+  }
+  REQUIRE(seen == all_keys);
+
+  // A task with one batch still leaves one slice of it per range.
+  auto single =
+    partition_op.execute(pipelineable_operator_data({batches[0]}), cudf::get_default_stream());
+  CHECK(dynamic_cast<const sort_partition_output&>(*single).partitions.size() == ranges);
+
+  partition_op.on_finalize_operator();
+}
+
+TEST_CASE("sirius_physical_sort_partition sorts a run of several batches on every sort key",
+          "[physical_sort_sample][physical_sort_partition]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  // Two batches sorted on (key, value) whose values interleave: the first holds the even values
+  // of every key and the second the odd ones. The boundaries are on the key alone.
+  constexpr int rows = 100;
+  auto orders = two_key_orders(duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST);
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  for (int b = 0; b < 2; ++b) {
+    std::vector<int32_t> key(rows), value(rows);
+    for (int i = 0; i < rows; ++i) {
+      key[i]   = i / 10;
+      value[i] = 2 * (i % 10) + b;
+    }
+    batches.push_back(make_prefix_batch(*space, key, std::vector<bool>(rows, true), value));
+  }
+
+  auto sample_op = make_fine_two_key_sample(copy_orders(orders), 2 * rows);
+  sample_op.set_boundary_key_count(1);
+  compute_boundaries(sample_op, batches);
+  REQUIRE(sample_op.get_num_partitions() > 1);
+
+  sirius_physical_sort_partition partition_op(two_int_types(), copy_orders(orders), {0, 1}, 0);
+  partition_op.set_range_layout(sample_op.range_layout());
+  auto output =
+    partition_op.execute(pipelineable_operator_data(batches), cudf::get_default_stream());
+  auto const& runs = dynamic_cast<const sort_partition_output&>(*output);
+  REQUIRE(runs.get_data_batches().size() == runs.partitions.size());
+
+  std::size_t total_rows = 0;
+  std::set<std::size_t> ranges_seen;
+  for (std::size_t i = 0; i < runs.partitions.size(); ++i) {
+    // One run per range.
+    CHECK(ranges_seen.insert(runs.partitions[i]).second);
+    auto const table  = sirius::get_cudf_table_view(*runs.get_data_batches()[i]);
+    auto const keys   = copy_column_to_host<int32_t>(table.column(0));
+    auto const values = copy_column_to_host<int32_t>(table.column(1));
+    total_rows += keys.size();
+    for (std::size_t r = 1; r < keys.size(); ++r) {
+      INFO("range " << runs.partitions[i] << " row " << r);
+      CHECK(std::pair{keys[r - 1], values[r - 1]} <= std::pair{keys[r], values[r]});
+    }
+  }
+  CHECK(total_rows == 2 * rows);
+}
