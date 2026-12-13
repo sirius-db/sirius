@@ -25,6 +25,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "planner/query.hpp"
+#include "telemetry-bridge/gen/quent.hpp"
 #include "utils/telemetry_utils.hpp"
 
 #include <cudf/utilities/default_stream.hpp>
@@ -34,10 +35,13 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -749,4 +753,164 @@ TEST_CASE("compute_pipeline_priorities ranks source-first and downstream-first",
   // Downstream-first: merge ranks ahead of both branches that feed it, and the probe-side scan
   // ranks ahead of the build-side scan.
   CHECK(ranks(true) == std::vector<queue_priority>{5, 4, 3, 2, 1, 0});
+}
+
+//===----------------------------------------------------------------------===//
+// Consumers that run ahead of their producer and hold it back
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// An operator that says whether its pipeline is scheduled ahead of the one producing its input.
+class chained_operator final : public mock_sirius_physical_operator {
+ public:
+  [[nodiscard]] bool runs_ahead_of_producer() const noexcept override { return ahead; }
+  bool ahead = false;
+};
+
+/// A source that owes a number of tasks, each on an input that holds no batch.
+class owing_source final : public mock_sirius_physical_operator {
+ public:
+  [[nodiscard]] bool all_ports_empty() override { return owed.load() == 0; }
+  std::unique_ptr<sirius::op::operator_data> get_next_task_input_data() override
+  {
+    if (owed.load() == 0) { return nullptr; }
+    owed.fetch_sub(1);
+    return std::make_unique<sirius::op::operator_data>();
+  }
+  std::atomic<int> owed{0};
+};
+
+/// A consumer that says whether its input is backlogged, and counts how often it is asked.
+class backlogged_consumer final : public mock_sirius_physical_operator {
+ public:
+  [[nodiscard]] bool input_backlogged(std::string_view port_id) override
+  {
+    if (port_id == "default") { asked.fetch_add(1); }
+    return backlogged.load();
+  }
+  std::atomic<bool> backlogged{true};
+  std::atomic<int> asked{0};
+};
+
+}  // namespace
+
+TEST_CASE("task_creator serves a pipeline that runs ahead of its producer before that producer",
+          "[task_creator]")
+{
+  test_fixture fixture;
+  testable_task_creator creator(
+    fixture.lifecycle, 1, fixture.pipeline_exec, *fixture.memory_manager);
+
+  // Three pipelines of one operator each, every one feeding the next: a scan, a sort, a merge.
+  std::array<chained_operator, 3> nodes;
+  std::array<cucascade::shared_data_repository, 2> repos;
+  std::vector<std::shared_ptr<sirius_pipeline>> pipelines;
+  sirius_pipeline_build_state build_state;
+  for (auto& node : nodes) {
+    auto pipeline = std::make_shared<sirius_pipeline>(fixture.build_ctx);
+    build_state.set_pipeline_source(*pipeline, node);
+    build_state.set_pipeline_sink(*pipeline, &node, 0);
+    node.set_pipeline(pipeline);
+    pipelines.push_back(std::move(pipeline));
+  }
+  for (std::size_t producer = 0; producer + 1 < nodes.size(); ++producer) {
+    auto port           = std::make_unique<sirius_physical_operator::port>();
+    port->type          = MemoryBarrierType::PARTIAL;
+    port->repo          = &repos[producer];
+    port->src_pipeline  = pipelines[producer];
+    port->dest_pipeline = pipelines[producer + 1];
+    nodes[producer + 1].add_port("default", std::move(port));
+    nodes[producer].add_next_port_after_sink({&nodes[producer + 1], "default"});
+  }
+  sirius::pipeline::assign_operator_ids(pipelines);
+  auto tctx = sirius::test::make_test_telemetry_context();
+  sirius::telemetry::query_telemetry_info tinfo{
+    quent::now_v7(), tctx->worker_id().raw(), creator.query_id()};
+  sirius::planner::query planned(pipelines, tctx->context(), creator.query_id(), tinfo);
+
+  // The pipelines in the order their priorities serve them: lowest value first.
+  auto const served = [&] {
+    auto const priorities = creator.compute_pipeline_priorities(planned);
+    REQUIRE(priorities.size() == pipelines.size());
+    std::vector<std::size_t> order{0, 1, 2};
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return priorities.at(pipelines[a].get()) < priorities.at(pipelines[b].get());
+    });
+    return order;
+  };
+
+  // Plan order.
+  CHECK(served() == std::vector<std::size_t>{0, 1, 2});
+  // The sort trades places with the scan that feeds it; the merge keeps its place.
+  nodes[1].ahead = true;
+  CHECK(served() == std::vector<std::size_t>{1, 0, 2});
+  // A chain of such pipelines is reversed as a whole.
+  nodes[2].ahead = true;
+  CHECK(served() == std::vector<std::size_t>{2, 1, 0});
+  // A pipeline trades places with its own producer only.
+  nodes[1].ahead = false;
+  CHECK(served() == std::vector<std::size_t>{0, 2, 1});
+}
+
+TEST_CASE("task_creator creates no task for a producer while its consumer reports a backlog",
+          "[task_creator]")
+{
+  test_fixture fixture;
+
+  owing_source producer;
+  backlogged_consumer consumer;
+  producer.operator_id = 0;
+  consumer.operator_id = 1;
+  producer.owed        = 2;
+  producer.set_custom_hint(
+    task_creation_hint{.hint = TaskCreationHint::READY, .producer = &producer});
+
+  // The producer ends its pipeline and feeds the consumer's input port.
+  cucascade::shared_data_repository repo;
+  auto pipeline = fixture.create_mock_pipeline();
+  sirius_pipeline_build_state build_state;
+  build_state.add_pipeline_operator(*pipeline, producer);
+  build_state.set_pipeline_source(*pipeline, producer);
+  build_state.set_pipeline_sink(*pipeline, &producer, 0);
+  producer.set_pipeline(pipeline);
+  auto port          = std::make_unique<sirius_physical_operator::port>();
+  port->type         = MemoryBarrierType::PARTIAL;
+  port->repo         = &repo;
+  port->src_pipeline = pipeline;
+  consumer.add_port("default", std::move(port));
+  producer.add_next_port_after_sink({&consumer, "default"});
+
+  testable_task_creator creator(
+    fixture.lifecycle, 1, fixture.pipeline_exec, *fixture.memory_manager);
+  pipeline->set_query_id(creator.query_id());
+  creator.register_global_state(producer.operator_id,
+                                std::make_shared<gpu_pipeline_task_global_state>(
+                                  pipeline, sirius::test::make_test_telemetry_context()));
+  creator.start_thread_pool();
+
+  auto* queue           = fixture.pipeline_exec.get_pipeline_task_queue();
+  auto const wait_until = [](auto const& done) {
+    auto const deadline = std::chrono::steady_clock::now() + 10s;
+    while (!done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+  };
+
+  // The request reaches the producer and its consumer is asked: no task is made, and the
+  // producer keeps the tasks it owes.
+  creator.task_creator::schedule(&producer);
+  wait_until([&] { return consumer.asked.load() > 0; });
+  REQUIRE(consumer.asked.load() > 0);
+  CHECK(queue->empty());
+  CHECK(producer.owed.load() == 2);
+
+  // The backlog is gone: the next request makes every task the producer owes.
+  consumer.backlogged = false;
+  creator.task_creator::schedule(&producer);
+  wait_until([&] { return queue->size() == 2; });
+  creator.stop_thread_pool();
+  REQUIRE(queue->size() == 2);
+  CHECK(producer.owed.load() == 0);
+  while (queue->try_pop().has_value()) {}
 }
