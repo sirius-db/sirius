@@ -211,7 +211,7 @@ For a dynamic-filter-producing `BUILD_PROBE` join, the build CONCAT switches to 
 
 ### ORDER_BY → 3-Phase Sort
 
-`wrap_order_by` replaces `ORDER_BY` with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` (`build_sort_exchange`):
+`wrap_order_by` replaces `ORDER_BY` with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` (`build_sort_exchange`). An `ORDER_BY` that sorts each batch on its own runs inside its producer's pipeline:
 
 ```mermaid
 graph LR
@@ -224,7 +224,19 @@ graph LR
 2. `SORT_SAMPLE` and `SORT_PARTITION` run back-to-back in one task. Sorted batches arrive through `PIPELINE` as they are produced. `SORT_SAMPLE`'s task hint waits for the whole input (or `sort_sample_bytes` of it) before computing range boundaries from the kept key rows. The planner gives both operators the same `sort_range_layout`, which `SORT_SAMPLE` writes and `SORT_PARTITION` reads.
 3. `MERGE_SORT` waits for every range through `FULL`.
 
-For a full-key framed `WINDOW`, `MERGE_SORT` fuses into `WINDOW_INDEX` and feeds `WINDOW_GHOST_SLICE → WINDOW` across `FULL` barriers; when opted into partition-key cuts, `WINDOW` reads `MERGE_SORT` directly through `PIPELINE`, since each merged range holds complete window partitions.
+An `ORDER_BY` that coalesces sorts groups of input batches as one run each. A query `ORDER BY` coalesces by default (`sort_coalesce_runs`); [ORDER_BY](operators.md#sirius_physical_order--order_by) lists the cases that stay per batch. `build_sort_exchange` then ends the input of `ORDER_BY` with a `PASSTHROUGH_SINK`, which makes `ORDER_BY` the source of the pipeline it shares with `SORT_KEY_SAMPLE`:
+
+```mermaid
+graph LR
+    P0["[scan, ..., PASSTHROUGH_SINK]"] -->|"PARTIAL"| P1["[ORDER_BY, SORT_KEY_SAMPLE]"]
+    P1 -->|"PIPELINE"| P2["[SORT_SAMPLE, SORT_PARTITION]"]
+    P2 -->|"FULL"| P3["[MERGE_SORT]"]
+    P3 --> DS["downstream"]
+```
+
+`ORDER_BY` reads its producer's batches from a port, which is what lets one task claim several of them. It picks `PARTIAL` for that port, and its task hint releases a group as soon as one is complete, so groups are sorted while the producer is still running. The other two edges are as above.
+
+For a full-key framed `WINDOW`, `MERGE_SORT` fuses into `WINDOW_INDEX` and feeds `WINDOW_GHOST_SLICE → WINDOW` across `FULL` barriers; when opted into partition-key cuts, `WINDOW` reads `MERGE_SORT` directly through `PIPELINE`, since each merged range holds complete window partitions. The sort under a framed window always has the first shape.
 
 ### HASH_GROUP_BY
 
@@ -307,7 +319,7 @@ The consumer, not the producer, decides each edge's semantics through two hooks 
 | Barrier | Meaning | Chosen for |
 |---------|---------|------------|
 | `FULL` | The consumer creates no task until the producer pipeline has finished. | The default: merges, the sizing side of a partition exchange, `DENSE_COUNT_JOIN` and `BUILD_FILTER` inputs, `MERGE_SORT` |
-| `PARTIAL` | The consumer may start before the producer finishes; its own task hint decides when the data it has is usable. | `PARTITION → CONCAT`, `CONCAT → join`, the streamed side of a join's partition exchange, `UNION` arms |
+| `PARTIAL` | The consumer may start before the producer finishes; its own task hint decides when the data it has is usable. | `PARTITION → CONCAT`, `CONCAT → join`, the streamed side of a join's partition exchange, `UNION` arms, the input of a coalescing `ORDER_BY` |
 | `PIPELINE` | Batches are consumed as they arrive. | `ORDER_BY` / `SORT_KEY_SAMPLE` producers, `MERGE_SORT → partition-cut framed WINDOW`, the Parquet `COPY_TO_FILE` sink, distributed exchange sources |
 
-The base `get_next_task_hint()` gates only on `FULL` and treats `PARTIAL` and `PIPELINE` alike; operators that override the hint read the barrier themselves. The spill order (`make_spill_order`) also reads it: a consumer behind a `FULL` or `PARTIAL` port waits on its producer, so its inputs spill before those of a consumer about to run, while `PIPELINE` ports and `UNION` arms do not wait.
+The base `get_next_task_hint()` gates only on `FULL` and treats `PARTIAL` and `PIPELINE` alike; operators that override the hint read the barrier themselves. The spill order (`make_spill_order`) also reads it: a consumer behind a `FULL` or `PARTIAL` port waits on its producer, so its inputs spill before those of a consumer about to run, while `PIPELINE` ports and `UNION` arms do not wait. A port's downgrade priority comes before that order (see [Input Residency and Downgrade Priority](memory-management.md#input-residency-and-downgrade-priority)): a coalescing `ORDER_BY` that holds its producer back sets one, so the unsorted input behind its `PARTIAL` port is spilled after the inputs at the default priority.
