@@ -537,6 +537,9 @@ std::unique_ptr<operator_data> sirius_physical_operator::get_next_task_input_dat
     }
   }
   if (input_batch.empty()) { return nullptr; }
+  // Deferred columns are restored from GPU tables, so an operator that restores them takes its
+  // input on the GPU whatever its ports ask for.
+  if (!_port_directive.empty()) { materialize_on_gpu = true; }
   auto input = std::make_unique<pipelineable_operator_data>(input_batch, position);
   input->set_materialize_on_gpu(materialize_on_gpu);
   return input;

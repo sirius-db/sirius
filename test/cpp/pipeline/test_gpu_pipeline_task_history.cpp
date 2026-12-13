@@ -2512,3 +2512,48 @@ TEST_CASE("bytes_to_materialize_input skips inputs that do not materialize on GP
           materialized.reservation_size - materialized.bytes_to_materialize_input);
   }
 }
+
+TEST_CASE("an operator that restores deferred columns takes its input on the GPU",
+          "[gpu_pipeline_task][history][residency_policy][late_mat]")
+{
+  constexpr std::size_t kPinRows   = 1024;
+  constexpr std::size_t kBatchRows = 256;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  rmm::cuda_stream stream;
+  deferral_test_pin pin(kPinRows, stream);
+
+  // A port that leaves its input in place; with a deferral the operator restores columns from
+  // that input, which reads it as a GPU table.
+  const bool restores = GENERATE(false, true);
+  CAPTURE(restores);
+  auto ctx = create_pipeline_context();
+  cucascade::shared_data_repository repo;
+  auto port  = std::make_unique<sirius::op::sirius_physical_operator::port>();
+  port->type = sirius::op::MemoryBarrierType::PIPELINE;
+  port->repo = &repo;
+  port->residency.materialize_inputs_on_gpu = false;
+  ctx.stub_op->add_port("default", std::move(port));
+  if (restores) {
+    auto pair = sirius::late_mat::make_defer_pair(deferred_schema(),
+                                                  /*scan_positions=*/{0, 1},
+                                                  deferred_schema(),
+                                                  /*port_positions=*/{0, 1},
+                                                  {pin.origin(0), pin.origin(1)},
+                                                  cudf::type_id::UINT64);
+    REQUIRE(pair.valid());
+    REQUIRE(sirius::planner::install_deferral(*ctx.stub_source, *ctx.stub_op, std::move(pair)));
+  }
+  repo.add_data_batch(make_riding_batch(kBatchRows, kPinRows, f.gpu_space, stream));
+
+  auto input = ctx.stub_op->get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  auto const* pipelineable =
+    dynamic_cast<const sirius::op::pipelineable_operator_data*>(input.get());
+  REQUIRE(pipelineable != nullptr);
+  CHECK(pipelineable->materializes_on_gpu() == restores);
+}
