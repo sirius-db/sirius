@@ -235,6 +235,11 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.sort_merge_max_fan_in, true);
   check(op.sort_merge_disabled_rules, true);
   check(op.sort_key_encoding, true);
+  check(op.sort_coalesce_runs, true);
+  check(op.sort_coalesce_memory_fraction, true);
+  check(op.sort_coalesce_concurrent_runs, true);
+  check(op.sort_input_backpressure, true);
+  check(op.sort_coalesce_string_keys, true);
   check(op.hash_partition_bytes, false);
   check(op.concat_batch_bytes, false);
   check(op.cross_join_task_bytes, false);

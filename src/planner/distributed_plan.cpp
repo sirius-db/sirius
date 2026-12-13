@@ -542,8 +542,9 @@ struct rewriter {
       }
 
       case T::MERGE_SORT: {
-        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY → input: rows
-        // range-exchanged after the sample, on boundaries every worker's sample agrees on.
+        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY
+        // [→ PASSTHROUGH_SINK] → input: rows range-exchanged after the sample, on boundaries
+        // every worker's sample agrees on.
         auto& partition = expect(*node.children[0], T::SORT_PARTITION);
         auto& sample =
           expect(*partition.children[0], T::SORT_SAMPLE).Cast<op::sirius_physical_sort_sample>();
@@ -555,7 +556,11 @@ struct rewriter {
           throw sirius::not_implemented_exception(
             "distributed execution: sort ranges cut on a key prefix");
         }
-        if (visit(order.children[0]) == placement::worker0) { return placement::worker0; }
+        // An ORDER_BY that sorts several input batches as one run reads them from a
+        // PASSTHROUGH_SINK, which only ends its input's pipeline: the rows stay where they are.
+        auto* input = &order.children[0];
+        if ((*input)->type == T::PASSTHROUGH_SINK) { input = &(*input)->children[0]; }
+        if (visit(*input) == placement::worker0) { return placement::worker0; }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
         for (auto const& o : sample.orders) {

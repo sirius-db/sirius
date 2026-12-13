@@ -1886,9 +1886,40 @@ sirius::op::sirius_physical_merge_sort::device_budget_provider merge_device_budg
       std::max(1, state->get_config().get_gpu_pipeline_executor_config().num_threads)));
 }
 
+//! The limits of one sorted run of a coalescing ORDER_BY for the running engine and these
+//! settings (`sirius::op::make_sort_run_limits`), sized for the smallest GPU since a sort task
+//! may land on any of them. Empty without an initialized engine to size a run from, or when a
+//! run would be empty.
+std::optional<sirius::op::sort_run_limits> engine_sort_run_limits(
+  const sirius::operator_params& op_params, duckdb::ClientContext& context)
+{
+  auto state = context.registered_state
+                 ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                 : nullptr;
+  if (!state || !state->is_initialized()) { return std::nullopt; }
+  std::size_t gpu_bytes = 0;
+  auto const gpu_spaces =
+    state->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  for (auto const* space : gpu_spaces) {
+    if (gpu_bytes == 0 || space->get_max_memory() < gpu_bytes) {
+      gpu_bytes = space->get_max_memory();
+    }
+  }
+  auto const threads = static_cast<std::size_t>(
+    std::max(1, state->get_config().get_gpu_pipeline_executor_config().num_threads));
+  return sirius::op::make_sort_run_limits(gpu_bytes,
+                                          gpu_spaces.size(),
+                                          threads,
+                                          op_params.sort_coalesce_memory_fraction,
+                                          op_params.sort_coalesce_concurrent_runs,
+                                          op_params.sort_input_backpressure);
+}
+
 //! Replace an ORDER_BY slot with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE →
 //! ORDER_BY → original_input`, built by `build_sort_exchange` with every sort key used for the
-//! range boundaries. MERGE_SORT merges by the route the sort_merge_* settings allow.
+//! range boundaries. MERGE_SORT merges by the route the sort_merge_* settings allow. With
+//! `sort_coalesce_runs` ORDER_BY sorts groups of input batches as one run each, where the schema
+//! and the sort keys allow it.
 void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
                    const sirius::operator_params& op_params,
                    duckdb::ClientContext& context)
@@ -1902,6 +1933,9 @@ void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slo
     auto options =
       sirius::planner::sort_exchange_options::from(op_params, sirius::op::split_equal_keys::yes);
     options.device_budget = merge_device_budget(context);
+    if (op_params.sort_coalesce_runs) {
+      options.run_limits = engine_sort_run_limits(op_params, context);
+    }
     return sirius::planner::build_sort_exchange(
       duckdb::unique_ptr_cast<sirius::op::sirius_physical_operator,
                               sirius::op::sirius_physical_order>(std::move(order_op)),

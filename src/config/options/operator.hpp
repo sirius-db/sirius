@@ -202,6 +202,33 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().sort_key_encoding)
       .describe("radix-sort string and multi-column sort keys through an encoding")
       .build();
+  config_option<bool> sort_coalesce_runs =
+    option<bool>("sort_coalesce_runs")
+      .fallback(defaults().sort_coalesce_runs)
+      .describe("sort groups of input batches as one run each in ORDER BY")
+      .build();
+  config_option<double> sort_coalesce_memory_fraction =
+    option<double>("sort_coalesce_memory_fraction")
+      .validate(positive_fraction{})
+      .fallback(defaults().sort_coalesce_memory_fraction)
+      .describe("share of GPU memory for the inputs of the local sorts running at once")
+      .build();
+  /// 0 = one run per GPU executor thread.
+  config_option<std::uint64_t> sort_coalesce_concurrent_runs =
+    option<std::uint64_t>("sort_coalesce_concurrent_runs")
+      .fallback(defaults().sort_coalesce_concurrent_runs)
+      .describe("full ORDER BY runs one GPU sorts at the same time")
+      .build();
+  config_option<bool> sort_input_backpressure =
+    option<bool>("sort_input_backpressure")
+      .fallback(defaults().sort_input_backpressure)
+      .describe("hold the producer of a coalescing sort back while unsorted input waits")
+      .build();
+  config_option<bool> sort_coalesce_string_keys =
+    option<bool>("sort_coalesce_string_keys")
+      .fallback(defaults().sort_coalesce_string_keys)
+      .describe("coalesce ORDER BY runs also when a sort key is a string")
+      .build();
   config_option<ubytes> hash_partition_bytes =
     option<ubytes>("hash_partition_bytes")
       .validate(positive<ubytes>{})
@@ -450,6 +477,11 @@ struct operator_options : block_base<operator_options> {
       sort_merge_max_fan_in,
       sort_merge_disabled_rules,
       sort_key_encoding,
+      sort_coalesce_runs,
+      sort_coalesce_memory_fraction,
+      sort_coalesce_concurrent_runs,
+      sort_input_backpressure,
+      sort_coalesce_string_keys,
       hash_partition_bytes,
       concat_batch_bytes,
       cross_join_task_bytes,

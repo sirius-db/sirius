@@ -945,7 +945,9 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   // so each range must leave the merge whole, as one batch. The windowed merge publishes a
   // range in chunks: this sort merges one-shot whatever sort_merge_mode says.
   options.merge.mode = sort_merge_mode::one_shot;
-  auto merge         = build_sort_exchange(std::move(local_sort), options);
+  // Its local sort keeps one run per input batch.
+  options.run_limits.reset();
+  auto merge = build_sort_exchange(std::move(local_sort), options);
   if (!range_index) { return merge; }
   auto index_op = duckdb::make_uniq<op::sirius_physical_window_index>(
     types,
