@@ -101,6 +101,18 @@ struct task_creation_hint {
   sirius_physical_operator* producer{nullptr};
 };
 
+/// How the task machinery treats batches arriving on one input port of an operator.
+/// The default keeps a port's batches materialized on the GPU.
+struct port_residency_policy {
+  /// false: task inputs built from this port are NOT converted to the GPU by
+  /// pipelineable_operator_data::prepare_for_processing (each batch is read-locked in its current
+  /// tier and memory space) and are NOT counted by
+  /// gpu_pipeline_task::get_estimated_bytes_to_materialize_input. The operator reads them itself.
+  bool materialize_inputs_on_gpu{true};
+
+  friend bool operator==(const port_residency_policy&, const port_residency_policy&) = default;
+};
+
 /**
  * @brief Tag identifying the concrete operator_data subclass.
  *
@@ -421,6 +433,12 @@ class pipelineable_operator_data : public operator_data {
     return result.empty() ? "UNKNOWN" : result;
   }
 
+  /// Default true. When false, prepare_for_processing locks each batch in its current tier
+  /// (no conversion, no cross-GPU clone) and the task's
+  /// get_estimated_bytes_to_materialize_input skips it.
+  void set_materialize_on_gpu(bool v) noexcept { _materialize_on_gpu = v; }
+  [[nodiscard]] bool materializes_on_gpu() const noexcept { return _materialize_on_gpu; }
+
  protected:
   /**
    * @brief Takes the row identity of @p source, whose batches this payload's batches replace
@@ -445,6 +463,8 @@ class pipelineable_operator_data : public operator_data {
   /// with another ID; usually empty.
   std::vector<std::pair<std::size_t, std::uint64_t>> _replaced_batch_ids;
   std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
+  /// See set_materialize_on_gpu().
+  bool _materialize_on_gpu{true};
 };
 
 /// Output of a row router. Each batch has its own destination; omitted empty slices retain IDs.
@@ -752,6 +772,13 @@ class sirius_physical_operator {
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
+  /// Override to have an input port's batches left where they lie. Read once per port, at
+  /// materialize_repository_wiring. Default: {} (materialize on the GPU).
+  [[nodiscard]] virtual port_residency_policy input_residency_policy(std::string_view port_id) const
+  {
+    return {};
+  }
+
  public:
   // Operator interface
 
@@ -905,6 +932,8 @@ class sirius_physical_operator {
     // pipeline. This port receives data from a prior pipeline,
     // forming an incoming edge from that pipeline.
     quent::Uuid source_port_uuid{quent::now_v7()};
+    /// Copied from input_residency_policy(port_id) at wiring time. Default {}.
+    port_residency_policy residency{};
   };
 
   /// Describes a downstream operator's port to which data is pushed

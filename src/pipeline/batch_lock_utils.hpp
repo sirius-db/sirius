@@ -256,5 +256,33 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
   }
 }
 
+/**
+ * @brief Read-lock a batch where it is, in whatever tier and memory space it currently has.
+ *
+ * For inputs the consumer reads itself (pipelineable_operator_data::materializes_on_gpu() ==
+ * false): no conversion and no cross-GPU clone. This is lock_and_prepare_batch's "already in the
+ * requested space" path applied to any batch, so the batch-state handling is the same. The
+ * deallocation stream is rebound only when the batch already sits in @p stream_memory_space; a
+ * batch on another GPU must not be bound to a stream of this one.
+ *
+ * @param batch                The batch to lock.
+ * @param stream_memory_space  Memory space @p stream belongs to; may be nullptr (no rebind).
+ * @param stream               The task's CUDA stream.
+ * @return The shared lock on @p batch, or std::nullopt on failure.
+ */
+inline std::optional<lock_and_prepare_batch_result> lock_batch_in_place(
+  const std::shared_ptr<cucascade::data_batch>& batch,
+  const cucascade::memory::memory_space* stream_memory_space,
+  ::cuda::stream_ref stream)
+{
+  if (!batch) { return std::nullopt; }
+  if (stream_memory_space != nullptr) {
+    detail::try_rebind_stream(batch, stream_memory_space, stream);
+  }
+  cucascade::read_only_data_batch read_accessor = batch->to_read_only();
+  if (read_accessor.get_memory_space() == nullptr) { return std::nullopt; }
+  return lock_to_existing_batch{.ro_lock = std::move(read_accessor)};
+}
+
 }  // namespace pipeline
 }  // namespace sirius
