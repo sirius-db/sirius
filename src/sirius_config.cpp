@@ -695,6 +695,7 @@ try {
   ops.sort_merge_one_shot_max_fraction         = op.sort_merge_one_shot_max_fraction.get();
   ops.sort_merge_max_fan_in                    = op.sort_merge_max_fan_in.get();
   ops.sort_merge_disabled_rules                = op.sort_merge_disabled_rules.get();
+  ops.sort_key_encoding                        = op.sort_key_encoding.get();
   ops.sort_sample_bytes                        = op.sort_sample_bytes.get().count();
   ops.max_broadcast_join_size                  = op.max_broadcast_join_size.get().count();
   ops.mark_join_build_switch_ratio             = op.mark_join_build_switch_ratio.get();

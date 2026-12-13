@@ -2896,6 +2896,13 @@ static void SetSortMergeDisabledRules(ClientContext& context, SetScope scope, Va
                    params->sort_merge_disabled_rules);
 }
 
+static void SetSortKeyEncoding(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params              = get_operator_params(context, scope);
+  params->sort_key_encoding = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config sort_key_encoding to {}", params->sort_key_encoding);
+}
+
 static void SetExchangePeers(ClientContext& context, SetScope scope, Value& parameter)
 {
   std::vector<std::string> peers;
@@ -4217,6 +4224,15 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.sort_merge_disabled_rules),
     SetSortMergeDisabledRules);
+
+  // Add in config options for the local sort of ORDER BY
+  config.AddExtensionOption(
+    "sort_key_encoding",
+    "Whether the local sort of ORDER BY orders string keys and multi-column keys by radix sorts "
+    "over an encoding of the keys instead of cuDF's comparison sort (false: for A/B comparison)",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.sort_key_encoding),
+    SetSortKeyEncoding);
 
   // Logging configuration
   config.AddExtensionOption("sirius_log_backend",

@@ -197,6 +197,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().sort_merge_disabled_rules)
       .describe("merge sizing and planning rules to switch off")
       .build();
+  config_option<bool> sort_key_encoding =
+    option<bool>("sort_key_encoding")
+      .fallback(defaults().sort_key_encoding)
+      .describe("radix-sort string and multi-column sort keys through an encoding")
+      .build();
   config_option<ubytes> hash_partition_bytes =
     option<ubytes>("hash_partition_bytes")
       .validate(positive<ubytes>{})
@@ -444,6 +449,7 @@ struct operator_options : block_base<operator_options> {
       sort_merge_one_shot_max_fraction,
       sort_merge_max_fan_in,
       sort_merge_disabled_rules,
+      sort_key_encoding,
       hash_partition_bytes,
       concat_batch_bytes,
       cross_join_task_bytes,

@@ -341,6 +341,10 @@ struct operator_params {
   /// in force; the default switches off the one-shot cold-start estimate only).
   uint64_t sort_merge_disabled_rules = config::DEFAULT_SORT_MERGE_DISABLED_RULES;
 
+  /// Whether the local sort of ORDER BY orders string keys and multi-column keys by radix sorts
+  /// over an encoding of the keys (SET sort_key_encoding) instead of cuDF's comparison sort.
+  bool sort_key_encoding = true;
+
   /// Target size (bytes) per hash partition for joins and group-bys.
   uint64_t hash_partition_bytes = config::DEFAULT_HASH_PARTITION_BYTES;
 

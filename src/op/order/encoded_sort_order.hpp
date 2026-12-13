@@ -20,9 +20,11 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream>
+
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -96,7 +98,7 @@ std::unique_ptr<cudf::column> encoded_sorted_order(
   cudf::table_view const& keys,
   std::vector<cudf::order> const& column_order,
   std::vector<cudf::null_order> const& null_precedence,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   encoded_sort_options const& options = {},
   encoded_sort_stats* stats           = nullptr);
