@@ -26,6 +26,7 @@
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_hash_join.hpp"
+#include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
@@ -596,9 +597,22 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
           "[exchange][planner]")
 {
   fixture f;
+  // The local sort either sorts groups of batches as one run each, which it reads through a
+  // PASSTHROUGH_SINK, or every batch on its own inside its input's pipeline.
+  auto const coalesce = GENERATE(true, false);
+  CAPTURE(coalesce);
+  REQUIRE_FALSE(
+    f.con->Query(coalesce ? "SET sort_coalesce_runs = true" : "SET sort_coalesce_runs = false")
+      ->HasError());
   workers c(2, f.gpu());
   auto const sql = std::string{"SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k"};
   auto plans     = plan_on_every_worker(f, sql, 2);
+  for (auto const& plan : plans) {
+    auto* order = find(*plan, T::ORDER_BY);
+    REQUIRE(order);
+    CHECK(order->Cast<sirius::op::sirius_physical_order>().run_coalescing_enabled() == coalesce);
+    CHECK((order->children.at(0)->type == T::PASSTHROUGH_SINK) == coalesce);
+  }
   REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
   // The result is gathered to worker 0 in worker order.
   REQUIRE(plans[0]->type == T::EXCHANGE_SOURCE);
@@ -645,6 +659,14 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   REQUIRE(distributed->children.size() == 1);
   // The key rows are still taken where the worker sorts, before the exchange.
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
+  // The rows are sorted where they are: the local sort keeps its input, and nothing below it is
+  // exchanged.
+  for (auto const& plan : plans) {
+    auto* order = find(*plan, T::ORDER_BY);
+    REQUIRE(order);
+    CHECK((order->children.at(0)->type == T::PASSTHROUGH_SINK) == coalesce);
+    CHECK(find_all(*order, T::EXCHANGE_SINK).empty());
+  }
 }
 
 TEST_CASE("distribute_plan leaves a discard sink on every worker and gathers its counts",
