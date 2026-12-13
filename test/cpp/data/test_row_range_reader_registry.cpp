@@ -250,8 +250,11 @@ TEST_CASE("row_range_reader_registry reads rows of a GPU batch",
   rmm::cuda_stream read_stream;
   {
     auto ro           = batch->to_read_only();
-    auto const result = cucascade::read_rows_into(
-      sirius::row_range_reader_registry::get(), ro, request, dst, read_stream);
+    auto const result = cucascade::read_rows_into(sirius::row_range_reader_registry::get(),
+                                                  ro,
+                                                  request,
+                                                  dst,
+                                                  ::cuda::stream_ref{read_stream.value()});
     read_stream.synchronize();
 
     auto const end_row = row_begin + static_cast<cudf::size_type>(max_rows);

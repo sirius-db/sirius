@@ -29,7 +29,6 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/device_buffer.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -134,12 +133,9 @@ void set_validity(cudf::column& col, const std::vector<Optional>& values)
       ++nulls;
     }
   }
-  rmm::device_buffer mask(words.size() * sizeof(cudf::bitmask_type), cudf::get_default_stream());
-  if (!words.empty()) {
-    REQUIRE(cudaMemcpy(mask.data(), words.data(), mask.size(), cudaMemcpyHostToDevice) ==
-            cudaSuccess);
-  }
-  col.set_null_mask(std::move(mask), nulls);
+  col.set_null_mask(
+    sirius::test::merge_utils::make_null_mask(words, static_cast<cudf::size_type>(values.size())),
+    nulls);
 }
 
 /// A GPU-tier batch in @p gpu_space holding @p rows.
@@ -297,9 +293,9 @@ struct window_buffer_fixture {
     }
   }
 
-  [[nodiscard]] rmm::cuda_stream_view stream_view() const
+  [[nodiscard]] ::cuda::stream_ref stream_view() const
   {
-    return rmm::cuda_stream_view{stream.value()};
+    return ::cuda::stream_ref{stream.value()};
   }
 
   [[nodiscard]] window_buffer make_window(std::size_t window_rows, std::size_t est_string_bytes)
@@ -395,7 +391,7 @@ TEST_CASE("window_buffer refills append rows of host batches", "[window_buffer]"
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   for (std::size_t b = 0; b < 3; ++b) {
     batches.push_back(make_host_batch(
-      fixture.memory, rows.slice(b * batch_rows, (b + 1) * batch_rows), fixture.stream));
+      fixture.memory, rows.slice(b * batch_rows, (b + 1) * batch_rows), fixture.stream_view()));
   }
 
   auto window = fixture.make_window(256, 12);
@@ -442,7 +438,7 @@ TEST_CASE("window_buffer consume carries the tail and refill appends after it", 
   std::mt19937 rng(11);
   constexpr std::size_t window_rows = 200;
   auto const rows                   = make_rows(1000, 12, rng);
-  auto const batch                  = make_host_batch(fixture.memory, rows, fixture.stream);
+  auto const batch                  = make_host_batch(fixture.memory, rows, fixture.stream_view());
 
   for (std::size_t consumed : {std::size_t{0},
                                std::size_t{1},
@@ -486,7 +482,7 @@ TEST_CASE("window_buffer grows the chars slots for a row that does not fit", "[w
   rows.strings[2]  = std::string(4, 'c');
   rows.strings[3]  = std::string(100, 'x');
   rows.strings[5]  = std::string(1000, 'y');
-  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream);
+  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream_view());
 
   // 8 rows of an estimated 4 bytes need 40 chars bytes; the slot is raised to the 64-byte minimum.
   auto window             = fixture.make_window(8, 4);
@@ -544,7 +540,7 @@ TEST_CASE("window_buffer matches a host model over 1000 consume/refill cycles", 
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   for (std::size_t b = 0; b < num_batches; ++b) {
     batches.push_back(make_host_batch(
-      fixture.memory, rows.slice(b * batch_rows, (b + 1) * batch_rows), fixture.stream));
+      fixture.memory, rows.slice(b * batch_rows, (b + 1) * batch_rows), fixture.stream_view()));
   }
 
   // An estimate below the 10-byte average, so the chars slot (not the row count) often ends a
@@ -585,7 +581,7 @@ TEST_CASE("window_buffer reads a GPU-tier batch the same way", "[window_buffer]"
   window_buffer_fixture fixture;
   std::mt19937 rng(19);
   auto const rows  = make_rows(150, 10, rng);
-  auto const batch = make_gpu_batch(*fixture.memory.gpu0, rows, fixture.stream);
+  auto const batch = make_gpu_batch(*fixture.memory.gpu0, rows, fixture.stream_view());
 
   auto window = fixture.make_window(64, 10);
   REQUIRE(fixture.refill(window, batch, 0).rows_written == 64);
@@ -601,11 +597,11 @@ TEST_CASE("window_buffer reads a DISK-tier batch the same way", "[window_buffer]
   auto const sv = fx.stream_view();
   std::mt19937 rng(23);
   auto const rows  = make_rows(500, 16, rng);
-  auto const batch = make_gpu_batch(*fx.gpu, rows, fx.stream);
+  auto const batch = make_gpu_batch(*fx.gpu, rows, sv);
   {
     auto mut = batch->to_mutable();
     mut.convert_to<cucascade::disk_data_representation>(
-      sirius::converter_registry::get(), fx.disk, fx.stream);
+      sirius::converter_registry::get(), fx.disk, sv);
   }
   fx.stream.synchronize();
   REQUIRE(batch->to_read_only().get_memory_space()->get_tier() == cucascade::memory::Tier::DISK);
@@ -645,7 +641,7 @@ TEST_CASE("window_buffer propagates row_range_unsupported_error from the registr
   window_buffer_fixture fixture;
   std::mt19937 rng(29);
   auto const rows  = make_rows(40, 8, rng);
-  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream);
+  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream_view());
   auto window      = fixture.make_window(32, 8);
 
   // A registry with no readers cannot serve a HOST batch.
@@ -668,7 +664,7 @@ TEST_CASE("window_buffer refill rejects a fetch_cols size that does not match th
 {
   window_buffer_fixture fixture;
   std::mt19937 rng(31);
-  auto const batch = make_host_batch(fixture.memory, make_rows(10, 4, rng), fixture.stream);
+  auto const batch = make_host_batch(fixture.memory, make_rows(10, 4, rng), fixture.stream_view());
   auto window      = fixture.make_window(16, 4);
   std::array<std::size_t, 2> const two_cols{0, 1};
   auto ro = batch->to_read_only();
@@ -688,7 +684,7 @@ TEST_CASE("window_buffer fetches a reordered subset of the source columns", "[wi
   window_buffer_fixture fixture;
   std::mt19937 rng(37);
   auto const rows  = make_rows(120, 9, rng);
-  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream);
+  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream_view());
 
   window_buffer window(
     {cudf::data_type{cudf::type_id::STRING}, cudf::data_type{cudf::type_id::INT64}},
@@ -738,7 +734,7 @@ TEST_CASE("window_buffer without STRING columns carries unaligned null masks", "
   window_buffer_fixture fixture;
   std::mt19937 rng(41);
   auto const rows  = make_rows(1000, 1, rng);
-  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream);
+  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream_view());
 
   constexpr std::size_t window_rows = 97;
   window_buffer window(
@@ -781,10 +777,10 @@ TEST_CASE("window_buffer orders work across a change of stream", "[window_buffer
 {
   window_buffer_fixture fixture;
   rmm::cuda_stream other;
-  rmm::cuda_stream_view const other_view{other.value()};
+  ::cuda::stream_ref const other_view{other.value()};
   std::mt19937 rng(43);
   auto const rows  = make_rows(2000, 24, rng);
-  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream);
+  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream_view());
   auto window      = fixture.make_window(500, 24);
 
   std::size_t window_begin = 0;
@@ -824,23 +820,23 @@ TEST_CASE("window_buffer sizes each STRING column from its own estimate", "[wind
   auto const mr = get_resource_ref(*fixture.memory.gpu0);
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(cudf::make_numeric_column(
-    types[0], source_rows, cudf::mask_state::UNALLOCATED, fixture.stream, mr));
+    types[0], source_rows, cudf::mask_state::UNALLOCATED, fixture.stream_view(), mr));
   for (std::size_t width : {100, 4, 4, 4}) {
     std::vector<std::string> values(source_rows);
     for (std::size_t i = 0; i < source_rows; ++i) {
       values[i] = std::string(width, static_cast<char>('a' + (i + width) % 26));
     }
-    cols.push_back(make_string_column(values, fixture.stream, mr));
+    cols.push_back(make_string_column(values, fixture.stream_view(), mr));
   }
   fixture.stream.synchronize();
   auto batch = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
                                        *fixture.memory.gpu0,
-                                       fixture.stream,
+                                       fixture.stream_view(),
                                        sirius::telemetry::batch_telemetry_info{});
   {
     auto mut = batch->to_mutable();
     mut.convert_to<cucascade::host_data_representation>(
-      sirius::converter_registry::get(), fixture.memory.host0, fixture.stream);
+      sirius::converter_registry::get(), fixture.memory.host0, fixture.stream_view());
   }
   fixture.stream.synchronize();
   std::array<std::size_t, 5> const cols_all{0, 1, 2, 3, 4};
@@ -902,7 +898,7 @@ TEST_CASE("window_buffer view reports null counts as an upper bound", "[window_b
   window_buffer_fixture fixture;
   std::mt19937 rng(47);
   auto const rows  = make_rows(400, 10, rng);
-  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream);
+  auto const batch = make_host_batch(fixture.memory, rows, fixture.stream_view());
   auto window      = fixture.make_window(128, 10);
 
   // By default every column may hold NULLs: it carries the slot's mask and counts every row.

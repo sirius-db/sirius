@@ -126,7 +126,7 @@ struct buffered_run {
   }
 
   /// Forgets the buffered rows and the reader state; keeps the allocation.
-  void clear_rows(rmm::cuda_stream_view stream)
+  void clear_rows(::cuda::stream_ref stream)
   {
     if (buffer && buffer->size() > 0) { buffer->consume(buffer->size(), stream); }
     start          = 0;
@@ -158,10 +158,9 @@ struct run_window {
 /// an exception.
 struct round_windows {
   std::vector<run_window> runs;
-  rmm::cuda_stream_view stream;
+  ::cuda::stream_ref stream;
 
-  round_windows(std::size_t num_runs, rmm::cuda_stream_view stream_)
-    : runs(num_runs), stream(stream_)
+  round_windows(std::size_t num_runs, ::cuda::stream_ref stream_) : runs(num_runs), stream(stream_)
   {
   }
   round_windows(const round_windows&)            = delete;
@@ -289,13 +288,19 @@ struct windowed_merger::impl {
            dynamic_cast<const cucascade::gpu_table_representation*>(lock.get_data()) != nullptr;
   }
 
-  /// Keeps @p lock for the rest of run() and windows the batch through a zero-copy slice.
-  void use_gpu_batch(run_window& run, std::size_t run_idx, cucascade::read_only_data_batch&& lock)
+  /// Keeps @p lock for the rest of run() and windows the batch through a zero-copy slice. The
+  /// batch was written by another task (a range partitioning, an earlier merge pass or a
+  /// conversion), on that task's stream: the reads this run() enqueues on @p stream are ordered
+  /// after it.
+  void use_gpu_batch(run_window& run,
+                     std::size_t run_idx,
+                     cucascade::read_only_data_batch&& lock,
+                     ::cuda::stream_ref stream)
   {
     const auto batch_rows = run.cursor.run.batch_rows[run.cursor.batch];
-    auto view =
-      lock.get_data()->cast<cucascade::gpu_table_representation>().get_table_view().select(
-        select_cols);
+    const auto& table     = lock.get_data()->cast<cucascade::gpu_table_representation>();
+    table.wait_for_writer(stream);
+    auto view = table.get_table_view().select(select_cols);
     if (static_cast<std::size_t>(view.num_rows()) != batch_rows) {
       throw sirius::internal_exception(
         "windowed merge: batch {} of run {} has {} rows, its cursor expects {}",
@@ -329,7 +334,7 @@ struct windowed_merger::impl {
   }
 
   /// Compact: carries the unread tail (less than half of the rows held) to the front, once.
-  static void compact(buffered_run& held, rmm::cuda_stream_view stream, merge_round_stats& stats)
+  static void compact(buffered_run& held, ::cuda::stream_ref stream, merge_round_stats& stats)
   {
     if (held.start == 0) { return; }
     held.view = cudf::table_view{};
@@ -342,7 +347,7 @@ struct windowed_merger::impl {
   /// effective_round_rows() of a batch sliced in place, at most window_rows of a buffered one.
   void fill_window(run_window& run,
                    std::size_t run_idx,
-                   rmm::cuda_stream_view stream,
+                   ::cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr,
                    cucascade::memory::reservation* scratch,
                    merge_round_stats& stats)
@@ -372,7 +377,7 @@ struct windowed_merger::impl {
           // The slice restarts at the cursor, so rows buffered while the batch was on another tier
           // are dropped, and the buffer with them: the run reads slices from here on.
           held.release();
-          use_gpu_batch(run, run_idx, std::move(lock));
+          use_gpu_batch(run, run_idx, std::move(lock), stream);
           slice_gpu_window(run);
           return;
         }
@@ -500,7 +505,7 @@ struct windowed_merger::impl {
                std::size_t run_idx,
                round_windows& windows,
                std::size_t consumed,
-               rmm::cuda_stream_view stream)
+               ::cuda::stream_ref stream)
   {
     if (consumed == 0) { return; }
     const auto batch_before = run.cursor.batch;
@@ -529,7 +534,7 @@ struct windowed_merger::impl {
     return std::make_unique<cudf::table>(std::move(columns));
   }
 
-  std::unique_ptr<cudf::table> run(rmm::cuda_stream_view stream,
+  std::unique_ptr<cudf::table> run(::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    merge_round_stats* stats)
   {
@@ -779,7 +784,7 @@ windowed_merger::windowed_merger(windowed_merger&&) noexcept            = defaul
 windowed_merger& windowed_merger::operator=(windowed_merger&&) noexcept = default;
 windowed_merger::~windowed_merger()                                     = default;
 
-std::unique_ptr<cudf::table> windowed_merger::run(rmm::cuda_stream_view stream,
+std::unique_ptr<cudf::table> windowed_merger::run(::cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr,
                                                   merge_round_stats* stats)
 {

@@ -472,7 +472,7 @@ TEST_CASE("the STRING slot estimate covers what a window buffer allocates",
   tiered_memory_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream;
-  const rmm::cuda_stream_view stream_view{stream.value()};
+  const ::cuda::stream_ref stream_view{stream.value()};
   const auto mr = sirius::test::operator_utils::get_resource_ref(*f.gpu0);
   const cudf::data_type int64{cudf::type_id::INT64};
   const cudf::data_type int32{cudf::type_id::INT32};
@@ -587,18 +587,19 @@ TEST_CASE("windowed_merge_input captures the GPU space it is prepared in", "[win
   tiered_memory_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream;
+  const ::cuda::stream_ref stream_view{stream.value()};
 
   auto input = make_input({.window_rows = 4096, .output_target_bytes = 32 * kMiB});
   REQUIRE_THROWS_AS(input.gpu_memory_space(), std::runtime_error);
 
   const auto gpu_available_before = f.gpu0->get_available_memory();
-  input.prepare_for_processing(f.gpu0, stream);
+  input.prepare_for_processing(f.gpu0, stream_view);
   REQUIRE(&input.gpu_memory_space() == f.gpu0);
   REQUIRE(f.gpu0->get_available_memory() == gpu_available_before);
 
-  input.prepare_for_processing(f.host0, stream);
+  input.prepare_for_processing(f.host0, stream_view);
   REQUIRE_THROWS_AS(input.gpu_memory_space(), std::runtime_error);
 
-  input.prepare_for_processing(nullptr, stream);
+  input.prepare_for_processing(nullptr, stream_view);
   REQUIRE_THROWS_AS(input.gpu_memory_space(), std::runtime_error);
 }

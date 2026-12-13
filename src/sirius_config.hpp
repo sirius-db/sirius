@@ -95,6 +95,46 @@ constexpr uint64_t PARTITION_SMALL_TABLE_BYTES_PER_GPU = 16ULL * 1024 * 1024;  /
 /// Fraction of available GPU memory used per sort partition when max_sort_partition_bytes is 0.
 constexpr double DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION = 0.33;
 
+/// Default for sort_merge_max_fan_in: the most runs one MERGE_SORT task reads. A partition with
+/// more runs is merged in passes.
+///
+/// Why 8: the k-way tile merge's cost per row grows about linearly with the fan-in, while a
+/// higher fan-in only saves a logarithmic number of passes, and a task's window budget is shared
+/// by the runs it reads, so a higher fan-in also means smaller merge rounds. Measured, the extra
+/// passes of a low fan-in (which rewrite a partition's rows and may spill them again) cost less
+/// than merging many runs at once. It is only an upper bound: op::merge::derive_merge_config
+/// lowers the fan-in further when the task budget cannot hold that many windows at the
+/// window-row floor, and clamps it to the kernel's limit (op::merge::kMaxKwayMergeInputs).
+inline constexpr uint64_t DEFAULT_SORT_MERGE_MAX_FAN_IN = 8;
+
+/// Bits of sort_merge_disabled_rules: the sizing and planning rules of the MERGE_SORT merge that
+/// can be switched off one by one (op::merge::merge_rule documents each). A set bit restores the
+/// behaviour from before the rule; the setting exists to measure each rule's effect.
+namespace sort_merge_rule {
+inline constexpr uint64_t HUFFMAN_PLAN           = uint64_t{1} << 0;
+inline constexpr uint64_t BUDGET_FLOOR           = uint64_t{1} << 1;
+inline constexpr uint64_t PARTITION_BUDGET       = uint64_t{1} << 2;
+inline constexpr uint64_t IN_PLACE_RESERVATION   = uint64_t{1} << 3;
+inline constexpr uint64_t ROUND_ROWS             = uint64_t{1} << 4;
+inline constexpr uint64_t ROW_COUNT_GUARD        = uint64_t{1} << 5;
+inline constexpr uint64_t ONE_SHOT_ESTIMATE      = uint64_t{1} << 6;
+inline constexpr uint64_t SINGLE_RUN_PASSTHROUGH = uint64_t{1} << 7;
+inline constexpr uint64_t STRING_SLOT_ESTIMATE   = uint64_t{1} << 8;
+inline constexpr uint64_t ONE_SHOT_FIT           = uint64_t{1} << 9;
+/// Every rule bit.
+inline constexpr uint64_t ALL = (uint64_t{1} << 10) - 1;
+}  // namespace sort_merge_rule
+
+/// Default for sort_merge_disabled_rules: every rule is in force but the one-shot cold-start
+/// estimate, which measured slower (see op::merge::merge_rule::one_shot_estimate).
+inline constexpr uint64_t DEFAULT_SORT_MERGE_DISABLED_RULES = sort_merge_rule::ONE_SHOT_ESTIMATE;
+
+/// Smallest sort_merge_window_rows a user may set; 0 derives the window per device.
+inline constexpr uint64_t MIN_SORT_MERGE_WINDOW_ROWS = 1024;
+
+/// Smallest sort_merge_output_bytes a user may set; 0 derives the output chunk per device.
+inline constexpr uint64_t MIN_SORT_MERGE_OUTPUT_BYTES = uint64_t{1} << 20;
+
 /// Row-count ratio gate for switching STANDARD-mode MARK joins to cudf::mark_join (build on the
 /// left/output side) instead of cudf::filtered_join (build on the right side). mark_join only
 /// wins when the left side is much smaller than the right (probe) side.
@@ -185,6 +225,59 @@ constexpr double PIN_TABLE_UNIQUE_EXACT_MEMORY_FRACTION = 0.10;
 
 }  // namespace config
 
+/// Merge path for MERGE_SORT: the windowed k-way merge, or one_shot's concat-then-merge.
+enum class sort_merge_mode : uint8_t {
+  automatic,  ///< "auto": windowed under memory pressure or when any input is not on the GPU
+  windowed,   ///< "windowed": always the windowed k-way merge
+  one_shot,   ///< "one_shot": always concat-then-merge
+};
+
+/// Parse a sort_merge_mode setting value: "auto", "windowed" or "one_shot", case-insensitive.
+/// Returns std::nullopt for anything else.
+[[nodiscard]] inline std::optional<sort_merge_mode> parse_sort_merge_mode(
+  std::string_view value) noexcept
+{
+  auto equals_ignore_case = [](std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) { return false; }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+      const char c     = lhs[i];
+      const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+      if (lower != rhs[i]) { return false; }
+    }
+    return true;
+  };
+  if (equals_ignore_case(value, "auto")) { return sort_merge_mode::automatic; }
+  if (equals_ignore_case(value, "windowed")) { return sort_merge_mode::windowed; }
+  if (equals_ignore_case(value, "one_shot")) { return sort_merge_mode::one_shot; }
+  return std::nullopt;
+}
+
+/// The setting spelling of a sort_merge_mode: "auto", "windowed" or "one_shot".
+[[nodiscard]] inline std::string_view to_string(sort_merge_mode mode) noexcept
+{
+  switch (mode) {
+    case sort_merge_mode::automatic: return "auto";
+    case sort_merge_mode::windowed: return "windowed";
+    case sort_merge_mode::one_shot: return "one_shot";
+  }
+  return "auto";
+}
+
+/// Spelling converters of sort_merge_mode for the configuration file (config::string_enum).
+inline bool string_to_enum(std::string_view text, sort_merge_mode& out)
+{
+  auto const parsed = parse_sort_merge_mode(text);
+  if (!parsed) { return false; }
+  out = *parsed;
+  return true;
+}
+
+inline bool enum_to_string(sort_merge_mode mode, std::string& out)
+{
+  out = std::string(to_string(mode));
+  return true;
+}
+
 /// Parameters controlling operator-level resource sizing.
 /// Fields are YAML-configurable unless documented as engine-owned; runtime test hooks require
 /// `SIRIUS_ENABLE_TEST_OPTIONS=1`.
@@ -227,6 +320,26 @@ struct operator_params {
 
   /// Fraction of available GPU memory per sort partition when max_sort_partition_bytes is 0.
   double max_sort_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION;
+
+  /// Merge path for MERGE_SORT (SET sort_merge_mode): auto, windowed or one_shot.
+  sort_merge_mode sort_merge_mode_setting = sort_merge_mode::automatic;
+
+  /// Maximum rows per input window (n) of the windowed merge (0 = derive per device).
+  uint64_t sort_merge_window_rows = 0;
+
+  /// Output chunk target (bytes) per windowed merge task (0 = derive per device).
+  uint64_t sort_merge_output_bytes = 0;
+
+  /// In auto mode, the windowed path is taken when partition + output exceed this fraction of
+  /// the GPU (0 = derive from the device's GPU memory size).
+  double sort_merge_one_shot_max_fraction = 0;
+
+  /// Most runs one merge task reads; a partition with more runs is merged in passes.
+  uint64_t sort_merge_max_fan_in = config::DEFAULT_SORT_MERGE_MAX_FAN_IN;
+
+  /// Bit set of config::sort_merge_rule values: the merge rules that are switched off (0 = all
+  /// in force; the default switches off the one-shot cold-start estimate only).
+  uint64_t sort_merge_disabled_rules = config::DEFAULT_SORT_MERGE_DISABLED_RULES;
 
   /// Target size (bytes) per hash partition for joins and group-bys.
   uint64_t hash_partition_bytes = config::DEFAULT_HASH_PARTITION_BYTES;
@@ -562,6 +675,17 @@ struct compression_config {
   /// its GPU memory space (the encoder's headroom); otherwise it spills uncompressed.
   /// In [0, 1]; 0 skips the check.
   double spill_encode_reserve_fraction{0.5};
+
+  /// A row-range reader (the windowed merge) copies the compressed payload of a spilled host
+  /// or disk batch to the device once, whole, when it is at most this many bytes, and decodes
+  /// every row range from that copy. A larger payload is read range by range. 0 disables the
+  /// copy.
+  std::size_t spill_read_cache_max_bytes{64ULL * 1024 * 1024};  // 64 MiB
+
+  /// The windowed merge decodes a spilled compressed batch whole, instead of window by window,
+  /// when it has at most two merge windows of rows and decodes to at most this many bytes. The
+  /// run is then windowed by slices of the decoded batch. 0 always reads by row range.
+  std::size_t spill_whole_decode_max_bytes{256ULL * 1024 * 1024};  // 256 MiB
 };
 
 class configuration_input_error : public std::runtime_error {

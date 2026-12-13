@@ -2816,6 +2816,86 @@ static void SetMaxSortPartitionMemoryFraction(ClientContext& context,
                    params->max_sort_partition_memory_fraction);
 }
 
+static void SetSortMergeMode(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const value  = StringValue::Get(parameter);
+  auto const parsed = sirius::parse_sort_merge_mode(value);
+  if (!parsed) {
+    throw InvalidInputException(
+      "Invalid sort_merge_mode '%s'. Valid values: auto, windowed, one_shot", value);
+  }
+  auto* params                    = get_operator_params(context, scope);
+  params->sort_merge_mode_setting = *parsed;
+  SIRIUS_LOG_DEBUG("Updated config sort_merge_mode to {}", sirius::to_string(*parsed));
+}
+
+static void SetSortMergeWindowRows(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const rows = UBigIntValue::Get(parameter);
+  if (rows != 0 && rows < sirius::config::MIN_SORT_MERGE_WINDOW_ROWS) {
+    throw InvalidInputException("sort_merge_window_rows must be 0 (derive) or at least %s, got %s",
+                                std::to_string(sirius::config::MIN_SORT_MERGE_WINDOW_ROWS),
+                                std::to_string(rows));
+  }
+  auto* params                   = get_operator_params(context, scope);
+  params->sort_merge_window_rows = rows;
+  SIRIUS_LOG_DEBUG("Updated config sort_merge_window_rows to {}", params->sort_merge_window_rows);
+}
+
+static void SetSortMergeOutputBytes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const bytes = UBigIntValue::Get(parameter);
+  if (bytes != 0 && bytes < sirius::config::MIN_SORT_MERGE_OUTPUT_BYTES) {
+    throw InvalidInputException(
+      "sort_merge_output_bytes must be 0 (derive) or at least 1 MiB (1048576), got %s",
+      std::to_string(bytes));
+  }
+  auto* params                    = get_operator_params(context, scope);
+  params->sort_merge_output_bytes = bytes;
+  SIRIUS_LOG_DEBUG("Updated config sort_merge_output_bytes to {}", params->sort_merge_output_bytes);
+}
+
+static void SetSortMergeOneShotMaxFraction(ClientContext& context, SetScope scope, Value& parameter)
+{
+  const double fraction = parameter.GetValue<double>();
+  // Written so that NaN is rejected too.
+  if (!(fraction >= 0.0 && fraction <= 1.0)) {
+    throw InvalidInputException(
+      "sort_merge_one_shot_max_fraction must be 0 (derive) or in (0, 1], got %f", fraction);
+  }
+  auto* params                             = get_operator_params(context, scope);
+  params->sort_merge_one_shot_max_fraction = fraction;
+  SIRIUS_LOG_DEBUG("Updated config sort_merge_one_shot_max_fraction to {}",
+                   params->sort_merge_one_shot_max_fraction);
+}
+
+static void SetSortMergeMaxFanIn(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const fan_in = UBigIntValue::Get(parameter);
+  if (fan_in < 2) {
+    throw InvalidInputException("sort_merge_max_fan_in must be at least 2, got %s",
+                                std::to_string(fan_in));
+  }
+  auto* params                  = get_operator_params(context, scope);
+  params->sort_merge_max_fan_in = fan_in;
+  SIRIUS_LOG_DEBUG("Updated config sort_merge_max_fan_in to {}", params->sort_merge_max_fan_in);
+}
+
+static void SetSortMergeDisabledRules(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const rules = UBigIntValue::Get(parameter);
+  if ((rules & ~sirius::config::sort_merge_rule::ALL) != 0) {
+    throw InvalidInputException(
+      "sort_merge_disabled_rules has an unknown rule bit: got %s, the valid bits are %s",
+      std::to_string(rules),
+      std::to_string(sirius::config::sort_merge_rule::ALL));
+  }
+  auto* params                      = get_operator_params(context, scope);
+  params->sort_merge_disabled_rules = rules;
+  SIRIUS_LOG_DEBUG("Updated config sort_merge_disabled_rules to {}",
+                   params->sort_merge_disabled_rules);
+}
+
 static void SetExchangePeers(ClientContext& context, SetScope scope, Value& parameter)
 {
   std::vector<std::string> peers;
@@ -4090,6 +4170,53 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::DOUBLE,
     Value::DOUBLE(operator_defaults.max_sort_partition_memory_fraction),
     SetMaxSortPartitionMemoryFraction);
+
+  // Add in config options for the MERGE_SORT merge path
+  config.AddExtensionOption(
+    "sort_merge_mode",
+    "Merge path for sorted runs: 'auto' (windowed under memory pressure or when any input is not "
+    "on the GPU), 'windowed' (always the windowed k-way merge), or 'one_shot' (the "
+    "concat-then-merge path)",
+    LogicalType::VARCHAR,
+    Value(std::string(sirius::to_string(operator_defaults.sort_merge_mode_setting))),
+    SetSortMergeMode);
+  config.AddExtensionOption(
+    "sort_merge_window_rows",
+    "Maximum rows per input window of the windowed merge (0 = derive from available GPU memory; "
+    "otherwise at least 1024)",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.sort_merge_window_rows),
+    SetSortMergeWindowRows);
+  config.AddExtensionOption(
+    "sort_merge_output_bytes",
+    "Output chunk target in bytes per merge task (0 = derive from available GPU memory; "
+    "otherwise at least 1 MiB)",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.sort_merge_output_bytes),
+    SetSortMergeOutputBytes);
+  config.AddExtensionOption(
+    "sort_merge_one_shot_max_fraction",
+    "Fraction of GPU memory above which sort_merge_mode = 'auto' takes the windowed path (0 = "
+    "derive from the device's GPU memory size; otherwise in (0, 1])",
+    LogicalType::DOUBLE,
+    Value::DOUBLE(operator_defaults.sort_merge_one_shot_max_fraction),
+    SetSortMergeOneShotMaxFraction);
+  config.AddExtensionOption(
+    "sort_merge_max_fan_in",
+    "Most sorted runs one merge task reads; a partition with more runs is merged in passes (at "
+    "least 2)",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.sort_merge_max_fan_in),
+    SetSortMergeMaxFanIn);
+  config.AddExtensionOption(
+    "sort_merge_disabled_rules",
+    "Bit set of merge sizing and planning rules to switch off, for measuring each one (0 = all in "
+    "force; default 64): 1 Huffman pass plan, 2 budget floor, 4 budget per open partition, 8 "
+    "in-place reservation, 16 output-sized rounds, 32 row-count guard, 64 one-shot cold-start "
+    "estimate, 128 single-run passthrough, 256 STRING slot estimate, 512 one-shot fit",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.sort_merge_disabled_rules),
+    SetSortMergeDisabledRules);
 
   // Logging configuration
   config.AddExtensionOption("sirius_log_backend",

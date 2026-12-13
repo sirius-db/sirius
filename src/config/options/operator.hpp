@@ -22,6 +22,42 @@ inline const operator_params& operator_defaults()
   return value;
 }
 
+/// Accepts 0 (derive) or at least MIN_SORT_MERGE_WINDOW_ROWS.
+struct derived_or_min_window_rows {
+  [[nodiscard]] bool operator()(std::uint64_t value) const noexcept
+  {
+    return value == 0 || value >= MIN_SORT_MERGE_WINDOW_ROWS;
+  }
+  [[nodiscard]] static std::string description()
+  {
+    return "must be 0 (derive) or at least " + std::to_string(MIN_SORT_MERGE_WINDOW_ROWS);
+  }
+};
+
+/// Accepts 0 (derive) or at least MIN_SORT_MERGE_OUTPUT_BYTES.
+struct derived_or_min_output_bytes {
+  [[nodiscard]] bool operator()(const ubytes& value) const noexcept
+  {
+    return value.count() == 0 || value.count() >= MIN_SORT_MERGE_OUTPUT_BYTES;
+  }
+  [[nodiscard]] static constexpr const char* description() noexcept
+  {
+    return "must be 0 (derive) or at least 1 MiB";
+  }
+};
+
+/// Accepts a bit set of sort_merge_rule values.
+struct known_sort_merge_rules {
+  [[nodiscard]] bool operator()(std::uint64_t value) const noexcept
+  {
+    return (value & ~sort_merge_rule::ALL) == 0;
+  }
+  [[nodiscard]] static std::string description()
+  {
+    return "unknown rule bit (the valid bits are " + std::to_string(sort_merge_rule::ALL) + ")";
+  }
+};
+
 }  // namespace detail
 
 /// `sirius.operator_params`: operator sizing and planning policy. Every batch size resolution
@@ -120,6 +156,46 @@ struct operator_options : block_base<operator_options> {
       .validate(fraction{})
       .fallback(defaults().max_sort_partition_memory_fraction)
       .describe("share of GPU memory per sort partition when auto-sized")
+      .build();
+  /// auto, windowed or one_shot.
+  config_option<sirius::sort_merge_mode> sort_merge_mode =
+    option<sirius::sort_merge_mode>("sort_merge_mode")
+      .fallback(defaults().sort_merge_mode_setting)
+      .describe("merge path for the sorted runs of a range")
+      .build();
+  /// 0 = derive from the GPU memory.
+  config_option<std::uint64_t> sort_merge_window_rows =
+    option<std::uint64_t>("sort_merge_window_rows")
+      .validate(detail::derived_or_min_window_rows{})
+      .fallback(defaults().sort_merge_window_rows)
+      .describe("most rows per input window of the windowed merge")
+      .build();
+  /// 0 = derive from the GPU memory.
+  config_option<ubytes> sort_merge_output_bytes =
+    option<ubytes>("sort_merge_output_bytes")
+      .validate(detail::derived_or_min_output_bytes{})
+      .fallback(ubytes(defaults().sort_merge_output_bytes))
+      .describe("output chunk target of one windowed merge task")
+      .build();
+  /// 0 = derive from the GPU memory size.
+  config_option<double> sort_merge_one_shot_max_fraction =
+    option<double>("sort_merge_one_shot_max_fraction")
+      .validate(fraction{})
+      .fallback(defaults().sort_merge_one_shot_max_fraction)
+      .describe("share of GPU memory above which an auto merge is windowed")
+      .build();
+  config_option<std::uint64_t> sort_merge_max_fan_in =
+    option<std::uint64_t>("sort_merge_max_fan_in")
+      .validate(at_least<std::uint64_t>{2})
+      .fallback(defaults().sort_merge_max_fan_in)
+      .describe("most sorted runs one merge task reads")
+      .build();
+  /// Bit set of config::sort_merge_rule values; for measuring each rule.
+  config_option<std::uint64_t> sort_merge_disabled_rules =
+    option<std::uint64_t>("sort_merge_disabled_rules")
+      .validate(detail::known_sort_merge_rules{})
+      .fallback(defaults().sort_merge_disabled_rules)
+      .describe("merge sizing and planning rules to switch off")
       .build();
   config_option<ubytes> hash_partition_bytes =
     option<ubytes>("hash_partition_bytes")
@@ -362,6 +438,12 @@ struct operator_options : block_base<operator_options> {
       scan_task_batch_size,
       max_sort_partition_bytes,
       max_sort_partition_memory_fraction,
+      sort_merge_mode,
+      sort_merge_window_rows,
+      sort_merge_output_bytes,
+      sort_merge_one_shot_max_fraction,
+      sort_merge_max_fan_in,
+      sort_merge_disabled_rules,
       hash_partition_bytes,
       concat_batch_bytes,
       cross_join_task_bytes,

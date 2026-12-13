@@ -81,6 +81,18 @@ struct compression_options : block_base<compression_options> {
       .fallback(defaults().spill_encode_reserve_fraction)
       .describe("GPU headroom, as a share of the batch, needed to encode a spill")
       .build();
+  /// 0 disables the copy: every row range is read from the host blocks or the file.
+  config_option<ubytes> spill_read_cache_max_bytes =
+    option<ubytes>("spill_read_cache_max_bytes")
+      .fallback(ubytes(defaults().spill_read_cache_max_bytes))
+      .describe("largest compressed spill payload a row-range reader copies whole to the GPU")
+      .build();
+  /// 0 always reads a compressed run by row range.
+  config_option<ubytes> spill_whole_decode_max_bytes =
+    option<ubytes>("spill_whole_decode_max_bytes")
+      .fallback(ubytes(defaults().spill_whole_decode_max_bytes))
+      .describe("largest decoded size of a short compressed run the windowed merge decodes whole")
+      .build();
 
   auto fields()
   {
@@ -92,7 +104,9 @@ struct compression_options : block_base<compression_options> {
                       enable_spill_compression,
                       spill_min_batch_bytes,
                       spill_max_compressed_fraction,
-                      spill_encode_reserve_fraction);
+                      spill_encode_reserve_fraction,
+                      spill_read_cache_max_bytes,
+                      spill_whole_decode_max_bytes);
   }
 };
 

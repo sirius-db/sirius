@@ -82,6 +82,8 @@ void apply_spill_compression_config(compression_config const& config)
     .min_batch_bytes         = config.spill_min_batch_bytes,
     .max_compressed_fraction = config.spill_max_compressed_fraction,
     .encode_reserve_fraction = config.spill_encode_reserve_fraction,
+    .read_cache_max_bytes    = config.spill_read_cache_max_bytes,
+    .whole_decode_max_bytes  = config.spill_whole_decode_max_bytes,
   });
 }
 

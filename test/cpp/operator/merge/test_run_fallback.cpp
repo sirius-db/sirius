@@ -23,8 +23,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/table/table.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <catch.hpp>
@@ -56,7 +55,7 @@ using sirius::test::merge_utils::scoped_spill_compression;
 
 constexpr std::size_t num_rows = 200'000;
 
-rmm::cuda_stream_view stream_view() { return rmm::cuda_stream_view{utils::default_stream().get()}; }
+::cuda::stream_ref stream_view() { return ::cuda::stream_ref{utils::default_stream().get()}; }
 
 /// The host copy of a run batch's two columns.
 struct run_values {

@@ -689,6 +689,12 @@ try {
   ops.fused_scan.max_membership_sources        = op.fused_scan_max_membership_sources.get();
   ops.max_sort_partition_bytes                 = op.max_sort_partition_bytes.get().count();
   ops.max_sort_partition_memory_fraction       = op.max_sort_partition_memory_fraction.get();
+  ops.sort_merge_mode_setting                  = op.sort_merge_mode.get();
+  ops.sort_merge_window_rows                   = op.sort_merge_window_rows.get();
+  ops.sort_merge_output_bytes                  = op.sort_merge_output_bytes.get().count();
+  ops.sort_merge_one_shot_max_fraction         = op.sort_merge_one_shot_max_fraction.get();
+  ops.sort_merge_max_fan_in                    = op.sort_merge_max_fan_in.get();
+  ops.sort_merge_disabled_rules                = op.sort_merge_disabled_rules.get();
   ops.sort_sample_bytes                        = op.sort_sample_bytes.get().count();
   ops.max_broadcast_join_size                  = op.max_broadcast_join_size.get().count();
   ops.mark_join_build_switch_ratio             = op.mark_join_build_switch_ratio.get();
@@ -753,6 +759,8 @@ try {
   compression.spill_min_batch_bytes         = c.spill_min_batch_bytes.get().count();
   compression.spill_max_compressed_fraction = c.spill_max_compressed_fraction.get();
   compression.spill_encode_reserve_fraction = c.spill_encode_reserve_fraction.get();
+  compression.spill_read_cache_max_bytes    = c.spill_read_cache_max_bytes.get().count();
+  compression.spill_whole_decode_max_bytes  = c.spill_whole_decode_max_bytes.get().count();
 
   settings._parquet_output_compression = user.output.parquet.compression.get();
 
