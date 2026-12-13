@@ -34,6 +34,7 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
+#include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
@@ -589,9 +590,15 @@ struct rewriter {
         // A worker that has its boundaries sends at once, to workers that may not have theirs yet:
         // SORT_PARTITION gets those rows only once this worker's layout is ready, the flag it
         // checks a batch against.
-        expect(*partition.children[0], T::EXCHANGE_SOURCE)
-          .Cast<op::sirius_physical_exchange_source>()
-          .hold_until([layout = sample.range_layout()] { return layout->ready(); });
+        auto& source = expect(*partition.children[0], T::EXCHANGE_SOURCE)
+                         .Cast<op::sirius_physical_exchange_source>();
+        source.hold_until([layout = sample.range_layout()] { return layout->ready(); });
+        // The exchange cut every run of every worker into one piece per worker. SORT_PARTITION
+        // takes the pieces a local run's worth at a time, and leaves each range one run of them.
+        if (auto const& local = order.Cast<op::sirius_physical_order>();
+            local.run_coalescing_enabled()) {
+          source.group_batches(local.run_limits().max_run_bytes);
+        }
         return placement::ranged;
       }
 
