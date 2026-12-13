@@ -152,8 +152,12 @@ void log_operator_data(const op::sirius_physical_operator& op,
       if (!data) { continue; }
       if (auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(data)) {
         batch_rows += std::to_string(table->get_table_view().num_rows()) + "  ";
-      } else {
+      } else if (is_simpatico_compressed_representation(data)) {
         batch_rows += "compressed  ";
+      } else {
+        // A host or disk batch, which a port that leaves its input in place hands its operator.
+        auto const rows = representation_num_rows(data);
+        batch_rows += (rows ? std::to_string(*rows) : std::string("?")) + "  ";
       }
       total_bytes = memory::saturating_add(total_bytes, data->get_size_in_bytes());
     }
