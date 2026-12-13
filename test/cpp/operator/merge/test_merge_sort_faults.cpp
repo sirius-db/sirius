@@ -42,6 +42,8 @@
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/query_retirement_test_utils.hpp"
+#include "pipeline/repository_wiring.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/sirius_pipeline_task_states.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "utils/telemetry_utils.hpp"
@@ -53,8 +55,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
@@ -83,6 +85,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -654,7 +657,7 @@ TEST_CASE("windowed merge reads a HOST run from DISK after it is spilled between
                                                const merge::merge_key_spec& keys,
                                                std::span<const std::uint8_t> truncated,
                                                cudf::size_type max_rows,
-                                               rmm::cuda_stream_view stream,
+                                               ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr) {
     auto result = merge::bounded_kway_merge(windows, keys, truncated, max_rows, stream, mr);
     ++round;
@@ -683,7 +686,7 @@ TEST_CASE("windowed merge reads a HOST run from DISK after it is spilled between
                                 *fx.gpu,
                                 spilling_merge);
   merge::merge_round_stats stats;
-  auto const merged = merger.run(fx.stream_view(), fx.mr(), &stats);
+  auto const merged = merger.run(fx.stream_ref(), fx.mr(), &stats);
 
   REQUIRE(all_exhausted(cursors));
   REQUIRE(round > spill_round);
@@ -731,7 +734,7 @@ TEST_CASE("windowed merge follows a run across GPU, HOST and DISK between tasks"
   std::size_t tier_changes = 0;
   while (!all_exhausted(cursors)) {
     REQUIRE(chunks.size() < 1000);
-    chunks.push_back(merger.run(fx.stream_view(), fx.mr(), &stats));
+    chunks.push_back(merger.run(fx.stream_ref(), fx.mr(), &stats));
     views.push_back(chunks.back()->view());
     // Between two tasks no batch is locked, so each of these conversions goes through.
     switch (chunks.size()) {
@@ -782,14 +785,22 @@ struct race_settings {
   std::size_t workers = 2;
 };
 
+/// The pipeline that produced the merge's runs: finished, as it is when a MERGE_SORT starts.
+class finished_producer final : public sirius::pipeline::sirius_pipeline {
+ public:
+  finished_producer() : sirius_pipeline{sirius::pipeline::pipeline_build_context{nullptr}} {}
+  [[nodiscard]] bool is_pipeline_finished() const override { return true; }
+};
+
 /**
  * @brief The windowed MERGE_SORT of @p Repository's runs on worker threads while the downgrade
  * executor of the GPU space spills from another thread.
  *
- * The constructor builds the runs (and a bystander repository of another operator, registered
- * first), wires the residency policy the way repository wiring does, and checks that a sweep
- * before the merge takes the merge's runs, not the bystander's. run() races the merge with the
- * spills and records what happened; a worker that throws records the error and stops the others.
+ * The constructor builds the runs (and a bystander repository of another operator, after the
+ * merge's in the manager's order), wires the residency policy the way repository wiring does,
+ * registers the query's spill order, and checks that a sweep before the merge takes the merge's
+ * runs, not the bystander's. run() races the merge with the spills and records what happened; a
+ * worker that throws records the error and stops the others.
  */
 template <typename Repository>
 struct downgrade_race {
@@ -801,6 +812,10 @@ struct downgrade_race {
   std::vector<test_run> bystanders;
   std::vector<std::vector<test_run>> runs;
   std::unique_ptr<sirius_physical_merge_sort> op;
+  /// The pipelines of the merge's input wiring, which the query's spill order is built from.
+  std::shared_ptr<sirius::pipeline::sirius_pipeline> producer_pipeline =
+    std::make_shared<finished_producer>();
+  std::shared_ptr<sirius::pipeline::sirius_pipeline> merge_pipeline;
   merge_output output;
   std::size_t run_bytes = 0;
 
@@ -819,8 +834,8 @@ struct downgrade_race {
     lifecycle.open_query(query);
     auto& repo_mgr = *repo_registry.create_for_query(query);
 
-    // A repository of some other operator, registered first: with equal priorities the sweep
-    // would spill it before the merge's input.
+    // A repository of some other operator, after the merge's input in the manager's order: with
+    // equal priorities the sweep would spill it before the merge's input.
     auto bystander_owner = std::make_unique<cucascade::shared_data_repository>();
     for (std::size_t i = 0; i < 4; ++i) {
       bystanders.push_back(add_sorted_run(
@@ -849,13 +864,32 @@ struct downgrade_race {
     }
 
     op = make_merge(*repo, _settings.merge);
-    // What repository wiring copies onto the input repository of a windowed sort.
+    // What repository wiring copies onto the input port of a windowed sort.
     auto const policy = op->input_residency_policy("default");
     REQUIRE(policy.downgrade_priority == 100);
     REQUIRE_FALSE(policy.materialize_inputs_on_gpu);
-    repo->set_downgrade_priority(policy.downgrade_priority);
-    repo_mgr.add_new_repository(1, "out", std::move(bystander_owner));
-    repo_mgr.add_new_repository(2, "default", std::move(merge_owner));
+    op->get_port("default")->residency = policy;
+    op->operator_id                    = 1;
+    repo_mgr.add_new_repository(1, "default", std::move(merge_owner));
+    repo_mgr.add_new_repository(2, "out", std::move(bystander_owner));
+
+    // The query's spill order, registered as sirius_engine does it. The merge's input is the only
+    // wired repository and its producer has finished, so it ties with the bystander on rank: the
+    // priority of its port alone puts it first.
+    merge_pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
+      sirius::pipeline::pipeline_build_context{nullptr});
+    sirius::pipeline::sirius_pipeline_build_state build_state;
+    build_state.add_pipeline_operator(*merge_pipeline, *op);
+    std::vector<sirius::pipeline::repository_wiring> wirings;
+    wirings.push_back({std::string_view{"default"},
+                       MemoryBarrierType::FULL,
+                       nullptr,
+                       producer_pipeline,
+                       merge_pipeline});
+    repo_registry.set_spill_order(
+      query,
+      std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
+        sirius::pipeline::make_spill_order(wirings, repo_mgr)));
   }
 
   /// Runs every merge task while the downgrade executor spills; returns once the merge is done or
