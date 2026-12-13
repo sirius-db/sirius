@@ -1329,7 +1329,8 @@ TEST_CASE("compressed readers follow the caller from one stream to another",
         utils::default_stream().sync();  // the destinations were filled on the default stream
         // Two reads per stream, then the other one.
         auto& stream = streams[(read / 2) % 2];
-        auto result  = read_rows_on(t, columns, row_begin, 1700, dsts, stream, &state);
+        auto result  = read_rows_on(
+          t, columns, row_begin, 1700, dsts, ::cuda::stream_ref{stream.value()}, &state);
         stream.synchronize();
         check_read(main.data, columns, dsts, row_begin, 1700, result);
         row_begin += result.rows_written;
@@ -1349,8 +1350,13 @@ TEST_CASE("compressed readers follow the caller from one stream to another",
         cucascade::row_range_result result;
         {
           reader_state state;
-          result =
-            read_rows_on(t, fixed, 1234, 9000, dsts, streams[0], keep_state ? &state : nullptr);
+          result = read_rows_on(t,
+                                fixed,
+                                1234,
+                                9000,
+                                dsts,
+                                ::cuda::stream_ref{streams[0].value()},
+                                keep_state ? &state : nullptr);
         }
         streams[0].synchronize();
         check_read(main.data, fixed, dsts, 1234, 9000, result);

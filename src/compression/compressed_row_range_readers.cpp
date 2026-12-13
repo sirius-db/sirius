@@ -20,16 +20,16 @@
 #include "compression/compressed_payload_sources.hpp"
 #include "compression/compressed_representation.hpp"
 #include "compression/spill_compression.hpp"
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
 
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <cucascade/error.hpp>
@@ -102,7 +102,7 @@ class tagged_payload_source final : public simpatico::payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     current().read_to_device(offset, size, dst, stream);
   }
@@ -384,7 +384,7 @@ cucascade::row_range_result read_rows_compressed(
   // Where this read's device memory comes from: the caller's scratch resource (for the windowed
   // merge, the allocator of the task's GPU memory space, which charges the task's stream), as
   // cucascade::detail::allocate_scratch does for the built-in readers.
-  rmm::cuda_stream_view const stream_view{stream.get()};
+  ::cuda::stream_ref const stream_view{stream.get()};
   auto const mr = scratch != nullptr ? scratch->get_memory_resource()
                                      : rmm::mr::get_current_device_resource_ref();
 

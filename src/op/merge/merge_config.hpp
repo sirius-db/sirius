@@ -115,9 +115,10 @@ struct derived_merge_config {
   double one_shot_fraction;         ///< auto threshold as a fraction of total GPU memory
 };
 
-inline constexpr std::size_t kWindowRowsFloor       = 65536;  // derived n floor (yields to memory)
-inline constexpr std::size_t kMinExplicitWindowRows = 1024;   // smallest SET value accepted
-inline constexpr std::size_t kShrinkWindowRowsFloor = 1024;   // shrink_for_retry floor
+inline constexpr std::size_t kWindowRowsFloor = 65536;  // derived n floor (yields to memory)
+/// Smallest SET value accepted.
+inline constexpr std::size_t kMinExplicitWindowRows = config::MIN_SORT_MERGE_WINDOW_ROWS;
+inline constexpr std::size_t kShrinkWindowRowsFloor = 1024;  // shrink_for_retry floor
 
 /// Share of the device's GPU memory the budget is derived from at least (the budget_floor rule).
 /// The runs of the merge are spilled first (input_residency_policy), so the memory they hold

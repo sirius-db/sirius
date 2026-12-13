@@ -353,7 +353,7 @@ struct window_buffer::impl {
 window_buffer::window_buffer(std::vector<cudf::data_type> fetch_types,
                              std::size_t window_rows,
                              std::vector<std::size_t> est_chars_bytes_per_row,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   if (est_chars_bytes_per_row.size() != fetch_types.size()) {
@@ -369,8 +369,8 @@ window_buffer::window_buffer(std::vector<cudf::data_type> fetch_types,
     }
   }
 
-  auto const sref = ::cuda::stream_ref{stream.value()};
-  auto state      = std::make_unique<impl>(window_rows, mr, stream.value());
+  auto const sref = ::cuda::stream_ref{stream.get()};
+  auto state      = std::make_unique<impl>(window_rows, mr, stream.get());
   state->columns.reserve(fetch_types.size());
   state->null_free.assign(fetch_types.size(), false);
   auto const mask_bytes =
@@ -451,10 +451,7 @@ void window_buffer::set_null_free(std::vector<bool> null_free)
   state.null_free = std::move(null_free);
 }
 
-void window_buffer::use_stream(rmm::cuda_stream_view stream)
-{
-  _impl->order_after_last(stream.value());
-}
+void window_buffer::use_stream(::cuda::stream_ref stream) { _impl->order_after_last(stream.get()); }
 
 std::size_t window_buffer::size() const noexcept { return _impl->size; }
 
@@ -473,7 +470,7 @@ std::size_t window_buffer::device_bytes() const noexcept
 
 std::size_t window_buffer::chars_growths() const noexcept { return _impl->growths; }
 
-void window_buffer::consume(std::size_t consumed, rmm::cuda_stream_view stream)
+void window_buffer::consume(std::size_t consumed, ::cuda::stream_ref stream)
 {
   auto& state = *_impl;
   if (consumed > state.size) {
@@ -489,8 +486,8 @@ void window_buffer::consume(std::size_t consumed, rmm::cuda_stream_view stream)
     return;
   }
 
-  auto const sref = ::cuda::stream_ref{stream.value()};
-  state.order_after_last(stream.value());
+  auto const sref = ::cuda::stream_ref{stream.get()};
+  state.order_after_last(stream.get());
   auto const tail = state.size - consumed;
   auto const src_words =
     static_cast<std::size_t>(cudf::num_bitmask_words(static_cast<cudf::size_type>(state.size)));
@@ -519,7 +516,7 @@ void window_buffer::consume(std::size_t consumed, rmm::cuda_stream_view stream)
                         static_cast<const std::uint8_t*>(src.data.data()) + consumed * col.width,
                         tail * col.width,
                         cudaMemcpyDeviceToDevice,
-                        stream.value()));
+                        stream.get()));
       continue;
     }
     // The chars of this slot were freed if refill() grew the other one since the last carry.
@@ -537,11 +534,11 @@ void window_buffer::consume(std::size_t consumed, rmm::cuda_stream_view stream)
       i,
       static_cast<const std::uint8_t*>(dst.offsets.data()) + tail * col.offset_width,
       col.offset_width,
-      stream.value()));
+      stream.get()));
     carried_chars = true;
   }
   if (carried_chars) {
-    CUCASCADE_CUDA_TRY(state.read_back->mark(stream.value()));
+    CUCASCADE_CUDA_TRY(state.read_back->mark(stream.get()));
     for (auto& col : state.columns) {
       if (col.is_string()) { col.chars_end_exact = false; }
     }
@@ -557,14 +554,14 @@ cucascade::row_range_result window_buffer::refill(
   std::size_t row_begin,
   std::unique_ptr<cucascade::row_range_reader_state>* reader_state,
   cucascade::memory::reservation* scratch,
-  rmm::cuda_stream_view stream)
+  ::cuda::stream_ref stream)
 {
   auto& state = *_impl;
   if (fetch_cols.size() != state.columns.size()) {
     throw std::invalid_argument("window_buffer::refill: fetch_cols does not match the columns");
   }
-  auto const sref = ::cuda::stream_ref{stream.value()};
-  state.order_after_last(stream.value());
+  auto const sref = ::cuda::stream_ref{stream.get()};
+  state.order_after_last(stream.get());
   state.resolve_chars_ends();
 
   cucascade::row_range_request request;

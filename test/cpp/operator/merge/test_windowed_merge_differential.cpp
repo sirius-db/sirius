@@ -18,6 +18,7 @@
 // over runs in the GPU, HOST and DISK tiers, against a full sort of the same rows.
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/windowed_merge.hpp"
 #include "operator/merge/merge_test_utils.hpp"
 #include "operator/operator_test_utils.hpp"
@@ -93,9 +94,9 @@ Tier tier_of(const cucascade::data_batch& batch)
 // ---------------------------------------------------------------------------
 
 /// The null mask of @p valid (true == valid) and its null count; no mask when @p valid is empty.
-std::pair<rmm::device_buffer, cudf::size_type> make_mask(const std::vector<bool>& valid)
+std::pair<sirius::bitmask_buffer, cudf::size_type> make_mask(const std::vector<bool>& valid)
 {
-  if (valid.empty()) { return {rmm::device_buffer{}, 0}; }
+  if (valid.empty()) { return {no_null_mask(), 0}; }
   std::vector<cudf::bitmask_type> words(
     cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(valid.size())) /
       sizeof(cudf::bitmask_type),
@@ -108,11 +109,7 @@ std::pair<rmm::device_buffer, cudf::size_type> make_mask(const std::vector<bool>
       ++nulls;
     }
   }
-  return {rmm::device_buffer(words.data(),
-                             words.size() * sizeof(cudf::bitmask_type),
-                             cudf::get_default_stream(),
-                             cudf::get_current_device_resource_ref()),
-          nulls};
+  return {make_null_mask(words, static_cast<cudf::size_type>(valid.size())), nulls};
 }
 
 /// A fixed-width column of @p type; a non-empty @p valid makes it nullable.
@@ -476,12 +473,12 @@ struct merge_case {
         auto mut = run.batches[b]->to_mutable();
         if (batch_tiers[b] == Tier::HOST || disk_via_host) {
           mut.convert_to<cucascade::host_data_representation>(
-            sirius::converter_registry::get(), fx.host, fx.stream);
+            sirius::converter_registry::get(), fx.host, fx.stream_ref());
           fx.stream.synchronize();
         }
         if (batch_tiers[b] == Tier::DISK) {
           mut.convert_to<cucascade::disk_data_representation>(
-            sirius::converter_registry::get(), fx.disk, fx.stream);
+            sirius::converter_registry::get(), fx.disk, fx.stream_ref());
           fx.stream.synchronize();
         }
       }

@@ -36,7 +36,7 @@ void register_compressed_row_range_readers(cucascade::row_range_reader_registry&
  * @brief Centralized accessor for the row-range reader registry.
  *
  * Process-wide like converter_registry, because downgrade and worker threads have no client
- * context. The registry is initialized once when the extension is loaded. initialize(),
+ * context. The registry is initialized once, when the engine starts. initialize(),
  * shutdown(), get() and is_initialized() may be called from any thread. The reference get()
  * returns stays valid until shutdown(), so shutdown() must not run while a read is in flight.
  */

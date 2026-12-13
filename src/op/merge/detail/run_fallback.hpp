@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -41,6 +41,6 @@ namespace sirius::op::merge::detail {
  */
 bool convert_run_batch_to_gpu(cucascade::data_batch& batch,
                               cucascade::memory::memory_space& gpu_space,
-                              rmm::cuda_stream_view stream);
+                              ::cuda::stream_ref stream);
 
 }  // namespace sirius::op::merge::detail

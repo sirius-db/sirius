@@ -62,7 +62,7 @@ struct merge_fixture {
   cucascade::row_range_reader_registry readers;  // empty: GPU-tier inputs need no reader
   std::vector<test_run> runs;
   std::vector<merge_input_cursor> cursors;
-  rmm::cuda_stream_view stream{cudf::get_default_stream()};
+  ::cuda::stream_ref stream{cudf::get_default_stream()};
 
   rmm::device_async_resource_ref mr() { return get_resource_ref(space); }
 
@@ -96,7 +96,7 @@ struct merge_fixture {
   {
     // try_to_mutable also fails while a reader event is outstanding: let the stream drain, so
     // only a read lock that is still held makes this false.
-    stream.synchronize();
+    stream.sync();
     for (const auto& run : runs) {
       for (const auto& batch : run.batches) {
         if (!batch->try_to_mutable().has_value()) { return false; }
@@ -162,7 +162,7 @@ TEST_CASE("windowed_merger windows never span the batches of a run", "[windowed_
                              const merge_key_spec& key_spec,
                              std::span<const std::uint8_t> truncated,
                              cudf::size_type max_rows,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr) {
     auto& rows = window_rows.emplace_back();
     for (const auto& window : windows) {
@@ -213,7 +213,7 @@ TEST_CASE("windowed_merger leaves cursors and locks untouched when the merge thr
                            const merge_key_spec& key_spec,
                            std::span<const std::uint8_t> truncated,
                            cudf::size_type max_rows,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr) {
     if (++calls == 2) { throw std::runtime_error("injected merge failure"); }
     return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
@@ -345,7 +345,7 @@ TEST_CASE("windowed_merger rejects inconsistent inputs", "[windowed_merger]")
                           const merge_key_spec&,
                           std::span<const std::uint8_t>,
                           cudf::size_type,
-                          rmm::cuda_stream_view,
+                          ::cuda::stream_ref,
                           rmm::device_async_resource_ref) {
       bounded_merge_result result;
       result.output = cudf::empty_like(windows.front());
@@ -395,7 +395,7 @@ TEST_CASE("windowed_merger starts from cursors left by an earlier task", "[windo
                             const merge_key_spec& key_spec,
                             std::span<const std::uint8_t> truncated,
                             cudf::size_type max_rows,
-                            rmm::cuda_stream_view stream,
+                            ::cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr) {
     // The exhausted run never contributes a window, and no window is empty.
     CHECK(windows.size() <= 3);
@@ -429,7 +429,7 @@ TEST_CASE("windowed_merger holds the read locks of GPU batches during a round", 
                                 const merge_key_spec& key_spec,
                                 std::span<const std::uint8_t> truncated,
                                 cudf::size_type max_rows,
-                                rmm::cuda_stream_view stream,
+                                ::cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr) {
     if (rounds++ == 0) {
       // The first batch of each run is windowed, so it is read-locked; run 0's second batch is
@@ -489,7 +489,7 @@ TEST_CASE("windowed_merger rejects a bounded merge that breaks its contract", "[
                                         const merge_key_spec& key_spec,
                                         std::span<const std::uint8_t> truncated,
                                         cudf::size_type max_rows,
-                                        rmm::cuda_stream_view stream,
+                                        ::cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr) {
       auto result = reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
       tamper(result);
@@ -569,7 +569,7 @@ struct host_merge_fixture {
   std::vector<test_run> runs;
   std::vector<merge_input_cursor> cursors;
   rmm::cuda_stream owned_stream;  // the converters need a real stream, not the default one
-  rmm::cuda_stream_view stream{owned_stream.value()};
+  ::cuda::stream_ref stream{owned_stream.value()};
 
   host_merge_fixture()
   {
@@ -592,7 +592,7 @@ struct host_merge_fixture {
       auto mut = batch->to_mutable();
       mut.convert_to<cucascade::host_data_representation>(
         sirius::converter_registry::get(), memory.host0, stream);
-      stream.synchronize();
+      stream.sync();
       REQUIRE(mut.get_current_tier() == cucascade::memory::Tier::HOST);
     }
   }
@@ -634,7 +634,7 @@ TEST_CASE("windowed_merger reads every HOST row once across run() calls", "[wind
                             const merge_key_spec& key_spec,
                             std::span<const std::uint8_t> truncated,
                             cudf::size_type max_rows,
-                            rmm::cuda_stream_view stream,
+                            ::cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr) {
     ++rounds;
     for (std::size_t w = 0; w < windows.size(); ++w) {
@@ -676,7 +676,7 @@ TEST_CASE("windowed_merger drops its HOST windows when a run() fails or the curs
                            const merge_key_spec& key_spec,
                            std::span<const std::uint8_t> truncated,
                            cudf::size_type max_rows,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr) {
     if (++calls == fail_at) { throw std::runtime_error("injected merge failure"); }
     return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
@@ -769,7 +769,7 @@ namespace {
 std::unique_ptr<cudf::table> merge_with_rebase(windowed_merger& merger,
                                                const std::vector<test_run>& runs,
                                                std::vector<merge_input_cursor>& cursors,
-                                               const std::vector<rmm::cuda_stream_view>& streams,
+                                               const std::vector<::cuda::stream_ref>& streams,
                                                rmm::device_async_resource_ref mr,
                                                merge_round_stats& stats)
 {
@@ -790,7 +790,7 @@ std::unique_ptr<cudf::table> merge_with_rebase(windowed_merger& merger,
     chunks.push_back(merger.run(stream, mr, &stats));
     REQUIRE(chunks.back()->num_rows() > 0);
     views.push_back(chunks.back()->view());
-    stream.synchronize();
+    stream.sync();
 
     const auto before = cursors;
     merger.rebase_consumed();
@@ -842,8 +842,8 @@ TEST_CASE("windowed_merger rebase_consumed releases the HOST batches read to the
   // task has its own stream.
   rmm::cuda_stream second;
   rmm::cuda_stream third;
-  const std::vector<rmm::cuda_stream_view> streams{
-    f.stream, rmm::cuda_stream_view{second.value()}, rmm::cuda_stream_view{third.value()}};
+  const std::vector<::cuda::stream_ref> streams{
+    f.stream, ::cuda::stream_ref{second.value()}, ::cuda::stream_ref{third.value()}};
   auto merger = f.make_merger(keys, {.window_rows = 256, .output_target_bytes = 1});
   merge_round_stats stats;
   auto out = merge_with_rebase(merger, f.runs, f.cursors, streams, f.mr(), stats);
@@ -894,7 +894,7 @@ TEST_CASE("windowed_merger rebase_consumed after a failed run() replays exactly"
                            const merge_key_spec& key_spec,
                            std::span<const std::uint8_t> truncated,
                            cudf::size_type max_rows,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr) {
     if (++calls == 4) { throw std::runtime_error("injected merge failure"); }
     return reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
@@ -1075,7 +1075,7 @@ TEST_CASE("windowed_merger keeps its windows across run() calls on different str
   for (std::size_t call = 0; !all_exhausted(f.cursors); ++call) {
     REQUIRE(call < 100000);
     // No host synchronization between the calls: the merger orders the streams itself.
-    const rmm::cuda_stream_view stream{owned[call % owned.size()].value()};
+    const ::cuda::stream_ref stream{owned[call % owned.size()].value()};
     chunks.push_back(merger.run(stream, f.mr(), &stats));
     views.push_back(chunks.back()->view());
   }
@@ -1155,7 +1155,7 @@ TEST_CASE("windowed_merger stops with the round whose output bytes reach the tar
                              const merge_key_spec& key_spec,
                              std::span<const std::uint8_t> truncated,
                              cudf::size_type max_rows,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr) {
     auto result = reference_bounded_merge(windows, key_spec, truncated, max_rows, stream, mr);
     round_bytes.push_back(result.output->alloc_size());
@@ -1207,7 +1207,7 @@ TEST_CASE("windowed_merger converts a compressed device batch instead of slicing
                                                 "input -> identity\n---\ninput -> identity\n",
                                                 sirius::test::operator_utils::default_stream(),
                                                 f.mr());
-    f.stream.synchronize();
+    f.stream.sync();
     auto rep = std::make_unique<sirius::compressed_device_representation>(
       f.space,
       std::move(blob),
@@ -1263,7 +1263,7 @@ TEST_CASE("windowed_merger follows a batch that changes tier while its rows are 
     cudf::get_default_stream().sync();
     auto mut = runs.back().batches[0]->to_mutable();
     mut.convert_to<cucascade::host_data_representation>(
-      sirius::converter_registry::get(), fx.host, fx.stream);
+      sirius::converter_registry::get(), fx.host, fx.stream_ref());
     fx.stream.synchronize();
   }
   auto expected = expected_full_sort(runs, keys);
@@ -1290,18 +1290,18 @@ TEST_CASE("windowed_merger follows a batch that changes tier while its rows are 
 
   // What a downgrade (run 0: HOST -> DISK) and another task's upgrade (run 1: HOST -> GPU) do
   // between two tasks of the merge. Run 2 stays on the HOST tier.
-  stream.synchronize();
+  stream.sync();
   {
     auto mut = runs[0].batches[0]->to_mutable();
     mut.convert_to<cucascade::disk_data_representation>(
-      sirius::converter_registry::get(), fx.disk, fx.stream);
+      sirius::converter_registry::get(), fx.disk, fx.stream_ref());
     fx.stream.synchronize();
     REQUIRE(mut.get_current_tier() == cucascade::memory::Tier::DISK);
   }
   {
     auto mut = runs[1].batches[0]->to_mutable();
     mut.convert_to<cucascade::gpu_table_representation>(
-      sirius::converter_registry::get(), fx.gpu, fx.stream);
+      sirius::converter_registry::get(), fx.gpu, fx.stream_ref());
     fx.stream.synchronize();
     REQUIRE(mut.get_current_tier() == cucascade::memory::Tier::GPU);
   }
@@ -1313,7 +1313,7 @@ TEST_CASE("windowed_merger follows a batch that changes tier while its rows are 
     views.push_back(chunks.back()->view());
   }
   auto merged = cudf::concatenate(views, stream, fx.mr());
-  stream.synchronize();
+  stream.sync();
   CHECK(tables_equal(merged->view(), expected->view()));
   CHECK(stats.rows_out == 2000 + 1800 + 1600);
   // Run 0 keeps the rows it had buffered and reads the rest from DISK: every row once. Run 1
@@ -1342,7 +1342,7 @@ TEST_CASE("windowed_merger converts a batch again when it left the GPU before it
   int calls            = 0;
   auto losing_the_race = [&](cucascade::data_batch& batch,
                              cucascade::memory::memory_space& gpu_space,
-                             rmm::cuda_stream_view stream) {
+                             ::cuda::stream_ref stream) {
     ++calls;
     const auto converted =
       sirius::op::merge::detail::convert_run_batch_to_gpu(batch, gpu_space, stream);
@@ -1350,7 +1350,7 @@ TEST_CASE("windowed_merger converts a batch again when it left the GPU before it
       auto mut = batch.to_mutable();
       mut.convert_to<cucascade::host_data_representation>(
         sirius::converter_registry::get(), f.memory.host0, stream);
-      stream.synchronize();
+      stream.sync();
     }
     return converted;
   };
@@ -1366,7 +1366,7 @@ TEST_CASE("windowed_merger converts a batch again when it left the GPU before it
                          losing_the_race);
   merge_round_stats stats;
   auto merged = merger.run(f.stream, f.mr(), &stats);
-  f.stream.synchronize();
+  f.stream.sync();
   CHECK(tables_equal(merged->view(), expected->view()));
   CHECK(all_exhausted(f.cursors));
   CHECK(calls == 4);
@@ -1389,7 +1389,7 @@ TEST_CASE("windowed_merger gives up on a batch that never stays on the GPU", "[w
   bool convert        = false;
   auto never_resident = [&](cucascade::data_batch& batch,
                             cucascade::memory::memory_space& gpu_space,
-                            rmm::cuda_stream_view stream) {
+                            ::cuda::stream_ref stream) {
     ++calls;
     return convert && sirius::op::merge::detail::convert_run_batch_to_gpu(batch, gpu_space, stream);
   };
@@ -1419,7 +1419,7 @@ TEST_CASE("windowed_merger gives up on a batch that never stays on the GPU", "[w
   // The same merger replays from the unchanged cursors once the conversion works.
   convert     = true;
   auto merged = merger.run(f.stream, f.mr(), &stats);
-  f.stream.synchronize();
+  f.stream.sync();
   CHECK(tables_equal(merged->view(), expected->view()));
   CHECK(stats.fallback_conversions == 2);
 }
