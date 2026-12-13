@@ -15,6 +15,7 @@ target_sources(
           window/whole_partition.cpp
           merge/gpu_merge_impl.cpp
           merge/merge_config.cpp
+          merge/merge_sort_stats_log.cpp
           merge/windowed_merge_input.cpp
           merge/detail/run_fallback.cpp
           merge/bounded_kway_merge.cu
