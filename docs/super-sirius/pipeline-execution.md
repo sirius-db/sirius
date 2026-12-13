@@ -452,6 +452,8 @@ The GPU executor catches the **base** `task_reschedule_exception` and:
 
 The cap and backoff live in `gpu_pipeline_executor::process_task`.
 
+After step 3, on an OOM only, the executor calls `operator_data::shrink_for_retry()` on the input. An input that makes its next attempt smaller is retried with the reservation floor it had before that OOM. See [Shrink Before Retry](memory-management.md#shrink-before-retry).
+
 ## Error Handling and Draining
 
 **File:** `src/sirius_context.cpp` — `retire_query_work(query_id, mode)`

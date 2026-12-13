@@ -183,6 +183,27 @@ With the non-default `per_stream_reservation: true` the hash join does not use t
 
 Conversions that land data on the HOST tier draw down a caller-owned reservation instead of double-committing host capacity: the caller obtains a reservation with `make_reservation_or_null(size)` and passes it to the reservation-taking `convert_to`/`clone_to` overloads, so the converter's allocation is charged against capacity the caller already holds. If the reservation cannot be made, the call falls back — with a warning — to the `memory_space*` overload (no reservation; the converter may OOM). Call sites: `lock_or_prepare_batch` in `src/pipeline/batch_lock_utils.hpp` and the materialized result collector (`src/op/sirius_physical_result_collector.cpp`). The `memory_space*` overloads remain the path for GPU/DISK targets and viability probes.
 
+### Shrink Before Retry
+
+**Files:** `src/op/sirius_physical_operator.hpp`, `src/pipeline/gpu_pipeline_executor.cpp`, `src/pipeline/gpu_pipeline_task.hpp`
+
+A task that runs out of GPU memory is rescheduled with the same input object and a raised
+**retry reservation floor**: the larger of twice the reservation it had and its live allocations
+plus the failed request. The next attempt reserves at least the floor.
+
+`operator_data::shrink_for_retry()` lets a task input reduce its own working set instead. The GPU
+pipeline executor's reschedule path calls it, on OOM only, on the input that will be retried:
+
+- A pipelineable input's read-only locks are released before the call, so an override may lock,
+  spill or drop its batches.
+- When it returns `true`, the rescheduled task inherits the floor as it was before this OOM
+  (`inherit_retry_reservation_floor_before_last_oom()`), so the retry asks for the smaller
+  estimate the input now reports.
+- When it returns `false`, the raised floor is inherited as usual.
+- The retry count increments either way, so the retry limit bounds a run of shrinks.
+
+The default returns `false`, and no task input in the tree overrides it.
+
 ## Downgrade Executor
 
 **File:** `src/downgrade/downgrade_executor.hpp`, `src/downgrade/downgrade_executor.cpp`
@@ -313,10 +334,49 @@ What the fields of the line mean:
 
 Candidates are fetched lazily via `convertible_data_provider` implementations:
 
-1. **Data repositories** are iterated newest query first and, within a query, latest-needed first. When a query starts executing (after `task_creator::prepare_for_query` assigns the scheduler priorities, before the scheduler starts), `sirius_engine` installs a spill order (`pipeline::make_spill_order`, stored next to the query's manager in the `data_repository_manager_registry`). It ranks each repository by when its consumer pipeline runs. Once a consumer has created a task (queued or running), its inputs rank -1 (in use). A consumer without a task ranks at the latest scheduler priority among its unfinished producers behind FULL or PARTIAL barriers, or -1 if there are none: the planner feeds a join through PARTIAL CONCAT ports, so counting only FULL ports would rank most joins as in use. PIPELINE inputs, which are consumed as they arrive, and a UNION's PARTIAL arms, which it drains in turn, do not gate their consumer. A join whose inputs have not been produced yet therefore spills before the input of a pipeline whose only producer is about to finish, and a join with a task keeps its inputs. Consumers that wait on a partition exchange's other inputs (a probe partition sized by the build side, or a dense-count join) are not gated on those producers. The rank follows the dispatch order rather than task durations, so it only approximates when a consumer runs. Each sweep computes a consumer's rank once for all of its repositories. Ties go in descending `(operator_id, port_id)`; a query without a spill order keeps the repository manager's ascending order. Within each repository, `convertible_data_batch_provider` iterates partitions back-to-front, then batches back-to-front, filtering for idle batches in the source memory space.
+1. **Data repositories** are iterated newest query first and, within a query, latest-needed first. When a query starts executing (after `task_creator::prepare_for_query` assigns the scheduler priorities, before the scheduler starts), `sirius_engine` installs a spill order (`pipeline::make_spill_order`, stored next to the query's manager in the `data_repository_manager_registry`). It ranks each repository by when its consumer pipeline runs. Once a consumer has created a task (queued or running), its inputs rank -1 (in use). A consumer without a task ranks at the latest scheduler priority among its unfinished producers behind FULL or PARTIAL barriers, or -1 if there are none: the planner feeds a join through PARTIAL CONCAT ports, so counting only FULL ports would rank most joins as in use. PIPELINE inputs, which are consumed as they arrive, and a UNION's PARTIAL arms, which it drains in turn, do not gate their consumer. A join whose inputs have not been produced yet therefore spills before the input of a pipeline whose only producer is about to finish, and a join with a task keeps its inputs. Consumers that wait on a partition exchange's other inputs (a probe partition sized by the build side, or a dense-count join) are not gated on those producers. The rank follows the dispatch order rather than task durations, so it only approximates when a consumer runs. Each sweep computes a consumer's rank once for all of its repositories. Ties go in descending `(operator_id, port_id)`; a query without a spill order keeps the repository manager's ascending order. A port's downgrade priority, 0 unless its operator sets one, comes before the rank (see [Input Residency and Downgrade Priority](#input-residency-and-downgrade-priority)). Within each repository, `convertible_data_batch_provider` iterates partitions back-to-front, then batches back-to-front, filtering for idle batches in the source memory space.
 2. **Pipeline task queue** is inspected via `convertible_gpu_pipeline_task_provider`, which uses `mutable_pop_if` to temporarily extract tasks with matching data batches. A queued task can hold inputs in several spaces (inputs that were only partly spilled, a build batch shared from another GPU); only the batches still in the source space are converted, and the request is credited with the bytes that actually moved. Tasks are returned to the queue via RAII on all code paths. GPU executors inspect the queue only for demand requests; monitor requests stop after the repositories.
 
 Candidates are converted individually via `convertible_data::convert()`, which handles state locking, memory reservation, tier conversion, and failure rollback atomically per batch. A task is not a unit of rollback: its batches convert one at a time, and if a later batch throws, the ones already moved stay at the target but the request is credited nothing for the task, since the exception discards the running totals. Credited bytes are the batches' sizes in the source space, not what they occupy at the target (a batch spilled compressed is credited at its uncompressed GPU size).
+
+## Input Residency and Downgrade Priority
+
+**Files:** `src/op/sirius_physical_operator.hpp`, `src/pipeline/repository_wiring_materializer.cpp`, `src/pipeline/batch_lock_utils.hpp`
+
+An operator declares how the task machinery treats the batches waiting on one of its input ports
+by overriding `input_residency_policy(port_id)`, which returns a `port_residency_policy`:
+
+| Field | Default | Effect |
+|-------|---------|--------|
+| `materialize_inputs_on_gpu` | `true` | `false`: a task input built from this port is not converted to the GPU in `prepare_for_processing()`. Each batch is read-locked in its current tier and memory space (`lock_batch_in_place`), and the input adds nothing to `bytes_to_materialize_input`. The operator reads the batches itself. |
+| `downgrade_priority` | 0 | Place of the port's repository in the downgrade sweep within one query: a higher value is spilled earlier. |
+
+The policy is read once per port, when `materialize_repository_wiring()` creates the port's
+repository, and stored in `port::residency`. No code in the task, the task creator or the
+downgrade executor names an operator type.
+
+- **Default task input.** The base `get_next_task_input_data()` sets
+  `set_materialize_on_gpu()` from the ports that contributed a batch. The input skips GPU
+  materialization only when every contributing port opted out, and never when the operator
+  restores deferred columns (a late-materialization port directive), since the restore reads GPU
+  tables. An operator that builds its own input sets the flag itself. A row-preserving
+  replacement (`with_batches_preserving_rows`) keeps it.
+- **Batches left in place.** The operator receives batches in any tier and on any GPU. A batch
+  that lies in the task's own GPU space is treated as a materialized input is: the task's stream
+  is ordered after the batch's writer, and the batch's deallocation is rebound to that stream. A
+  batch anywhere else is only locked, and whatever reads it orders itself after the writer.
+- **Downgrade sweep.** `pipeline::make_spill_order` reads the priority from the port and puts it
+  before the rank described under [Candidate Selection Strategy](#candidate-selection-strategy).
+  Within one query, a repository with a higher priority is visited before every repository with a
+  lower one; the rank, then descending `(operator_id, port_id)`, orders repositories of equal
+  priority. A query whose ports are all at 0 is swept exactly as it is without the field. The
+  sweep still goes newest query first, so a priority never reorders repositories across queries,
+  and the downgrade executor only applies the order it is given.
+
+DISCARD_SINK is the one operator that sets a policy. It returns
+`{.materialize_inputs_on_gpu = false, .downgrade_priority = -100}` (the order check turns
+materialization back on): it only counts its input, so a spilled batch is not read back, and
+batches about to be dropped are the last ones worth spilling.
 
 ## Memory Consumption History
 
