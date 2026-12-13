@@ -40,7 +40,8 @@ class MergeSortStatsTest(unittest.TestCase):
 
     def test_one_entry_per_operator_and_malformed_lines_ignored(self):
         # The fixture also holds a non-integer value, a line without op, a token without '=',
-        # a bare tag and a "[merge_sort]" line without "[stats]".
+        # a bare tag, the ORDER_BY operator's "[order_by][stats]" line and a merge_sort line
+        # without the tag.
         self.assertEqual([entry.op for entry in self.stats], [7, 9, 11])
 
     def test_values_exclude_op(self):
@@ -102,8 +103,9 @@ class MergeSortStatsTest(unittest.TestCase):
 
 class DowngradeTotalsTest(unittest.TestCase):
     def test_sums_monitor_request_done_lines(self):
-        # The fixture also holds the DEBUG "[downgrade] ... request done" line (no monitor tag),
-        # a monitor line that is not "request done" and one with a non-integer batch count.
+        # The fixture also holds the DEBUG "[downgrade] ..." lines of a monitor request and of a
+        # task's request (no monitor tag), that task's "[downgrade][reserve]" line, a monitor
+        # line that is not "request done" and one with a non-integer batch count.
         totals = bench_metrics.parse_downgrade_totals(read_fixture("downgrade.log"))
         self.assertEqual(
             totals,
@@ -127,7 +129,7 @@ class DowngradeTotalsTest(unittest.TestCase):
 
 class OomRetriesTest(unittest.TestCase):
     def test_counts_only_oom_reschedules(self):
-        # Three OOM reschedules; the kernel-launch reschedule, the "shrank for retry" line, the
+        # Three OOM reschedules; the launch-error reschedule, the "shrank for retry" line, the
         # ERROR line mentioning OOM and the garbled line do not count.
         self.assertEqual(
             bench_metrics.count_oom_retries(read_fixture("oom_retries.log")), 3

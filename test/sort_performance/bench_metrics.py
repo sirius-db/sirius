@@ -15,7 +15,8 @@
 """Metrics for the sort-merge benchmark: Sirius log parsers and a GPU memory sampler.
 
 Standard library only. Every parser takes the log text and finds its lines by tag, so the spdlog
-prefix (timestamp, level, thread) does not matter. Lines that do not parse are ignored.
+prefix (timestamp, level, source file and line) does not matter. Lines that do not parse are
+ignored.
 """
 
 from __future__ import annotations
@@ -32,9 +33,11 @@ DISCARD_SINK_TAG = "[discard_sink]"
 
 _KEY_VALUE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(-?\d+)$")
 
-# src/downgrade/downgrade_executor.cpp:
+# src/downgrade/downgrade_executor.cpp logs, at INFO and for a monitor request only:
 #   "[downgrade][monitor] [{}] request done: {} batches, {} bytes in {:.2f} ms ({:.1f} MB/s), "
 #   "satisfied={} | to_host: {}/{} batches/bytes, to_disk: {}/{} batches/bytes"
+# The first field is the source space ("GPU:0", "HOST:0"). The request a task makes when it
+# cannot reserve memory is logged with these totals at DEBUG only, under "[downgrade]".
 _DOWNGRADE_RE = re.compile(
     r"request done: (\d+) batches, (\d+) bytes in .*?"
     r"\| to_host: (\d+)/(\d+) batches/bytes, to_disk: (\d+)/(\d+) batches/bytes"
@@ -43,8 +46,10 @@ _DOWNGRADE_RE = re.compile(
 # src/pipeline/gpu_pipeline_executor.cpp:
 #   "GPU Pipeline Executor: reschedule (retry {}/{}) for task {} (original task {}), "
 #   "resuming from operator index {}: {}"
-# The reason is the exception message; every oom_reschedule_exception thrown in
-# src/pipeline/gpu_pipeline_task.cpp starts its message with "OOM".
+# The reason is the message of the exception thrown in src/pipeline/gpu_pipeline_task.cpp. A task
+# that ran out of GPU memory says "OOM at operator ...", "OOM while preparing batches for
+# processing: ..." or "OOM restoring a deferral at the sink"; a launch failure that is retried
+# says "CUDA launch error [...] ...".
 _OOM_RETRY_RE = re.compile(
     re.escape(OOM_RETRY_TAG) + r" \d+/\d+\) for task .*?operator index \d+: (.*)$"
 )
@@ -52,14 +57,15 @@ _OOM_REASON_RE = re.compile(
     r"\bOOM\b|out of memory|out_of_memory|bad_alloc", re.IGNORECASE
 )
 
-# src/op/sirius_physical_discard_sink.cpp logs "[discard_sink] rows={} bytes={} order_violations={}"
-# followed by further key=value tokens. A line needs these three; the others are read when present.
+# src/op/sirius_physical_discard_sink.cpp logs
+#   "[discard_sink] rows={} bytes={} order_violations={} order_checked={} ranges_checked={}"
+# A line needs the first three keys; the others are read when present.
 _DISCARD_SINK_REQUIRED_KEYS = ("rows", "bytes", "order_violations")
 # 1 when the sink compared its output's order. Over several sinks it is 1 only if all of them did.
 _DISCARD_SINK_ORDER_CHECKED_KEY = "order_checked"
 
-# spdlog line: "[<timestamp>] [<level>] [<thread or file:line>] <message>". The levels kept by
-# first_problem_lines; spdlog's other names are trace, debug and info.
+# Log line (src/log/spdlog_owning_sink.cpp): "[<timestamp>] [<level>] [<file>:<line>] <message>".
+# The levels kept by first_problem_lines; spdlog's other names are trace, debug and info.
 _PROBLEM_LEVEL_RE = re.compile(r"^\[[^\]]*\] \[(?:warning|error|critical)\] ")
 _DIGITS_RE = re.compile(r"\d+")
 
@@ -130,7 +136,7 @@ class DowngradeTotals:
 
 
 def parse_downgrade_totals(log_text: str) -> DowngradeTotals:
-    """Sums the '[downgrade][monitor] ... request done: ...' INFO lines."""
+    """Sums the '[downgrade][monitor] ... request done: ...' INFO lines (monitor requests)."""
     totals = DowngradeTotals(0, 0, 0, 0, 0, 0, 0)
     for remainder in _tagged_remainders(log_text, DOWNGRADE_MONITOR_TAG):
         match = _DOWNGRADE_RE.search(remainder)
