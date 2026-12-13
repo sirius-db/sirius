@@ -19,8 +19,9 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/row_range_read.hpp>
@@ -73,7 +74,7 @@ class window_buffer {
   window_buffer(std::vector<cudf::data_type> fetch_types,
                 std::size_t window_rows,
                 std::vector<std::size_t> est_chars_bytes_per_row,
-                rmm::cuda_stream_view stream,
+                ::cuda::stream_ref stream,
                 rmm::device_async_resource_ref mr);
 
   window_buffer(window_buffer&&) noexcept;
@@ -102,7 +103,7 @@ class window_buffer {
 
   /// Makes @p stream the stream of the window: its work is ordered after the work enqueued by
   /// earlier calls, so a reader of view() on @p stream sees the rows. Does not block the host.
-  void use_stream(rmm::cuda_stream_view stream);
+  void use_stream(::cuda::stream_ref stream);
 
   /// Rows currently held in the active slot.
   [[nodiscard]] std::size_t size() const noexcept;
@@ -127,7 +128,7 @@ class window_buffer {
    *
    * @throws std::out_of_range if @p consumed exceeds size().
    */
-  void consume(std::size_t consumed, rmm::cuda_stream_view stream);
+  void consume(std::size_t consumed, ::cuda::stream_ref stream);
 
   /**
    * @brief Appends rows read from @p batch starting at source row @p row_begin.
@@ -158,7 +159,7 @@ class window_buffer {
     std::size_t row_begin,
     std::unique_ptr<cucascade::row_range_reader_state>* reader_state,
     cucascade::memory::reservation* scratch,
-    rmm::cuda_stream_view stream);
+    ::cuda::stream_ref stream);
 
   /// Slot storage; defined by the window buffer's CUDA source.
   struct impl;

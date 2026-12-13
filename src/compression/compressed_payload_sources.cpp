@@ -126,14 +126,14 @@ class device_payload_source final : public simpatico::payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     if (size == 0) { return; }
     CUCASCADE_CUDA_TRY(cudaMemcpyAsync(dst,
                                        reinterpret_cast<const void*>(_base + offset),
                                        static_cast<std::size_t>(size),
                                        cudaMemcpyDeviceToDevice,
-                                       stream.value()));
+                                       stream.get()));
   }
 
   [[nodiscard]] const std::byte* device_base() const noexcept override
@@ -192,7 +192,7 @@ class host_payload_source final : public simpatico::payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     copy_pinned_blocks_to_device(_owner->cast<compressed_host_representation>().payload(),
                                  offset,
@@ -218,11 +218,11 @@ void CUDART_CB free_host_bytes(void* bytes) { delete static_cast<std::vector<std
 /// bytes instead, so that a read of many buffers does not wait once per buffer.
 void copy_host_bytes_to_device(std::unique_ptr<std::vector<std::byte>> bytes,
                                void* dst,
-                               rmm::cuda_stream_view stream)
+                               ::cuda::stream_ref stream)
 {
   CUCASCADE_CUDA_TRY(
-    cudaMemcpyAsync(dst, bytes->data(), bytes->size(), cudaMemcpyHostToDevice, stream.value()));
-  auto const status = cudaLaunchHostFunc(stream.value(), free_host_bytes, bytes.get());
+    cudaMemcpyAsync(dst, bytes->data(), bytes->size(), cudaMemcpyHostToDevice, stream.get()));
+  auto const status = cudaLaunchHostFunc(stream.get(), free_host_bytes, bytes.get());
   if (status == cudaSuccess) {
     static_cast<void>(bytes.release());
     return;
@@ -234,7 +234,7 @@ void copy_host_bytes_to_device(std::unique_ptr<std::vector<std::byte>> bytes,
     "[compressed_payload_sources] cudaLaunchHostFunc failed ({}); waiting for the "
     "copy instead",
     cudaGetErrorString(status));
-  CUCASCADE_CUDA_TRY(cudaStreamSynchronize(stream.value()));
+  CUCASCADE_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 }
 
 class disk_payload_source final : public simpatico::payload_source {
@@ -255,7 +255,7 @@ class disk_payload_source final : public simpatico::payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     if (size == 0) { return; }
     auto const& file  = _owner->cast<compressed_disk_representation>();
@@ -321,14 +321,14 @@ class resident_payload_source final : public simpatico::payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     if (size == 0) { return; }
     CUCASCADE_CUDA_TRY(cudaMemcpyAsync(dst,
                                        device_base() + offset,
                                        static_cast<std::size_t>(size),
                                        cudaMemcpyDeviceToDevice,
-                                       stream.value()));
+                                       stream.get()));
   }
 
   [[nodiscard]] const std::byte* device_base() const noexcept override

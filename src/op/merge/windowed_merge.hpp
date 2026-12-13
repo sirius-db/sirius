@@ -22,8 +22,9 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/row_range_read.hpp>
@@ -184,12 +185,12 @@ using bounded_merge_fn = std::function<bounded_merge_result(std::span<const cudf
                                                             const merge_key_spec&,
                                                             std::span<const std::uint8_t>,
                                                             cudf::size_type,
-                                                            rmm::cuda_stream_view,
+                                                            ::cuda::stream_ref,
                                                             rmm::device_async_resource_ref)>;
 
 /// Signature of detail::convert_run_batch_to_gpu; lets tests substitute the whole-batch fallback.
-using run_fallback_fn = std::function<bool(
-  cucascade::data_batch&, cucascade::memory::memory_space&, rmm::cuda_stream_view)>;
+using run_fallback_fn =
+  std::function<bool(cucascade::data_batch&, cucascade::memory::memory_space&, ::cuda::stream_ref)>;
 
 /**
  * @brief Runs rounds of a bounded k-way merge over the runs of one partition, one task per run().
@@ -274,7 +275,7 @@ class windowed_merger {
    * @param stats Optional counters, added to (not reset); may be nullptr.
    * @return ONE table with the fetched columns in fetch_cols order.
    */
-  std::unique_ptr<cudf::table> run(rmm::cuda_stream_view stream,
+  std::unique_ptr<cudf::table> run(::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    merge_round_stats* stats = nullptr);
 

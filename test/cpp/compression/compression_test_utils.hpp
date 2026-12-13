@@ -101,7 +101,8 @@ inline void move_to(tiered_env& env,
                     cucascade::memory::memory_space* space)
 {
   sirius::convertible_data_batch convertible(batch);
-  REQUIRE(convertible.convert({space}, env.stream, *env.mgr, true).has_value());
+  REQUIRE(convertible.convert({space}, ::cuda::stream_ref{env.stream.value()}, *env.mgr, true)
+            .has_value());
 }
 
 /// The device tier of a compressed host batch: its table rebuilt in @p space from the pinned

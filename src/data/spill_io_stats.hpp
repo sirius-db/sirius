@@ -95,6 +95,11 @@ struct io_totals {
   std::uint64_t from_disk_compressed_batches{0};
   std::uint64_t from_disk_compressed_stored_bytes{0};
   std::uint64_t from_disk_compressed_micros{0};
+  // Compressed payloads a row-range reader copied whole to the device.
+  std::uint64_t payload_host_loads{0};
+  std::uint64_t payload_host_bytes{0};
+  std::uint64_t payload_disk_loads{0};
+  std::uint64_t payload_disk_bytes{0};
 };
 
 /**
@@ -115,10 +120,12 @@ struct io_totals {
  *
  * Counted are the conversions of convertible_data_batch::convert, which the downgrade
  * executor runs, the conversion to the GPU in lock_and_prepare_batch, the batches the exchange
- * lands in host memory, and the copies to the GPU an all-gather makes of the tables it holds
- * off the GPU. Not counted are the conversions to the GPU that a scan makes of its own input
- * and that the memory prefetcher makes ahead of a scan: a batch they bring back is missing on
- * the read side.
+ * lands in host memory, the copies to the GPU an all-gather makes of the tables it holds off
+ * the GPU, and the compressed payloads a row-range reader copies whole to the device. Not
+ * counted are the conversions to the GPU that a scan makes of its own input and that the memory
+ * prefetcher makes ahead of a scan: a batch they bring back is missing on the read side. Row
+ * ranges the windowed merge reads in place are not counted here either: the merge reports them
+ * in its own statistics (refill_bytes_*).
  *
  * The read side is not limited to what the write side stored. from_host_* holds the batches
  * of to_host_* and exchange_to_host_* that were read back, and also host batches that nothing
@@ -172,6 +179,9 @@ class io_stats {
                      std::uint64_t micros = 0,
                      bool compressed      = false) noexcept;
 
+  /// A row-range reader copied a compressed payload of @p bytes from @p source to the device.
+  void record_payload_load(cucascade::memory::Tier source, std::size_t bytes) noexcept;
+
   [[nodiscard]] io_totals snapshot() const noexcept;
 
   /// The counters as they were, set back to zero.
@@ -220,6 +230,10 @@ class io_stats {
     std::atomic<std::uint64_t> from_disk_compressed_batches{0};
     std::atomic<std::uint64_t> from_disk_compressed_stored_bytes{0};
     std::atomic<std::uint64_t> from_disk_compressed_micros{0};
+    std::atomic<std::uint64_t> payload_host_loads{0};
+    std::atomic<std::uint64_t> payload_host_bytes{0};
+    std::atomic<std::uint64_t> payload_disk_loads{0};
+    std::atomic<std::uint64_t> payload_disk_bytes{0};
   };
 
   template <bool Reset>

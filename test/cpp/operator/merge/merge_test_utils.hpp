@@ -16,7 +16,14 @@
 
 #pragma once
 
+#include "catch.hpp"
+#include "data/convertible_data_batch.hpp"
+#include "data/data_batch_utils.hpp"
+#include "data/sirius_converter_registry.hpp"
+#include "data/sirius_row_range_reader_registry.hpp"
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/merge/bounded_kway_merge.hpp"
+#include "op/merge/windowed_merge.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "utils/test_validation_utility.hpp"
 
@@ -41,10 +48,24 @@
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
+#include <api/compressed_table_io.hpp>
+#include <compression/compressed_disk_representation.hpp>
+#include <compression/compressed_payload_sources.hpp>
+#include <compression/compressed_representation.hpp>
+#include <compression/device_compressed_blob.hpp>
+#include <compression/spill_compression.hpp>
+#include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/data_batch.hpp>
+#include <cucascade/data/data_repository.hpp>
+#include <cucascade/data/disk_data_representation.hpp>
+#include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_manager_configurator.hpp>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -52,6 +73,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -276,11 +298,388 @@ inline std::unique_ptr<cudf::table> make_table(Columns&&... columns)
   return std::make_unique<cudf::table>(std::move(cols));
 }
 
+/// @p table stably sorted by @p keys.
+inline std::unique_ptr<cudf::table> stable_sort(const cudf::table_view& table,
+                                                const op::merge::merge_key_spec& keys)
+{
+  return cudf::stable_sort_by_key(
+    table, table.select(keys.key_cols), keys.column_order, keys.null_precedence);
+}
+
+/// The oracle of a whole merge: the runs concatenated in run order, then stably sorted, which is
+/// the order a k-way merge with ties broken by run index produces.
+inline std::unique_ptr<cudf::table> expected_full_sort(std::span<const cudf::table_view> runs,
+                                                       const op::merge::merge_key_spec& keys)
+{
+  std::vector<cudf::table_view> views(runs.begin(), runs.end());
+  auto all = cudf::concatenate(views);
+  return stable_sort(all->view(), keys);
+}
+
 /// True when both tables have the same types, row count, row validity and values. Valid values
 /// are compared by their bits (NaN equals NaN, -0 differs from +0); NULL equals NULL.
 inline bool tables_equal(const cudf::table_view& lhs, const cudf::table_view& rhs)
 {
   return ::sirius::test::expect_tables_equivalent_impl(lhs, rhs);
+}
+
+/// An ascending, nulls-last key on column @p col.
+inline op::merge::merge_key_spec ascending_key(cudf::size_type col = 0)
+{
+  return {.key_cols        = {col},
+          .column_order    = {cudf::order::ASCENDING},
+          .null_precedence = {cudf::null_order::AFTER}};
+}
+
+/// An unsorted (key INT64 in [0, key_range), id INT64) table; ids are unique from @p first_id on.
+inline std::unique_ptr<cudf::table> random_rows(std::size_t rows,
+                                                std::int64_t key_range,
+                                                std::int64_t first_id,
+                                                std::uint32_t seed)
+{
+  std::mt19937 gen(seed);
+  std::uniform_int_distribution<std::int64_t> dist(0, key_range - 1);
+  std::vector<std::int64_t> keys(rows);
+  std::vector<std::int64_t> ids(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    keys[i] = dist(gen);
+    ids[i]  = first_id + static_cast<std::int64_t>(i);
+  }
+  return make_table(make_column(keys, cudf::type_id::INT64),
+                    make_column(ids, cudf::type_id::INT64));
+}
+
+/// The fetch columns and types of the (key, id) rows of random_rows.
+inline const std::vector<std::size_t> kTwoCols{0, 1};
+inline const std::vector<cudf::data_type> kTwoInt64{cudf::data_type{cudf::type_id::INT64},
+                                                    cudf::data_type{cudf::type_id::INT64}};
+
+// ---------------------------------------------------------------------------
+// Runs as repository batches
+// ---------------------------------------------------------------------------
+
+/// One sorted run: its batches (which stay in the repository) and its merge_run description.
+struct test_run {
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  op::merge::merge_run run;
+  std::unique_ptr<cudf::table> rows;  ///< all rows of the run, in run order (for the oracle)
+};
+
+/**
+ * @brief Split an already sorted table into GPU batches of @p batch_rows rows and add them to
+ * @p repository.
+ *
+ * @param batch_rows Rows of each batch, in run order; must sum to sorted.num_rows(). A zero entry
+ *        makes an empty batch.
+ */
+inline test_run make_gpu_run(cucascade::shared_data_repository& repository,
+                             cucascade::memory::memory_space& space,
+                             const cudf::table_view& sorted,
+                             const std::vector<std::size_t>& batch_rows)
+{
+  auto stream = operator_utils::default_stream();
+  auto mr     = operator_utils::get_resource_ref(space);
+  test_run out;
+  out.rows          = std::make_unique<cudf::table>(sorted);
+  std::size_t begin = 0;
+  for (const auto rows : batch_rows) {
+    const auto piece =
+      cudf::slice(sorted,
+                  {static_cast<cudf::size_type>(begin), static_cast<cudf::size_type>(begin + rows)})
+        .front();
+    auto batch = ::sirius::make_data_batch(std::make_unique<cudf::table>(piece, stream, mr),
+                                           space,
+                                           stream,
+                                           ::sirius::telemetry::batch_telemetry_info{});
+    repository.add_data_batch(batch);
+    out.run.batch_ids.push_back(batch->get_batch_id());
+    out.run.batch_rows.push_back(rows);
+    out.batches.push_back(std::move(batch));
+    begin += rows;
+  }
+  if (begin != static_cast<std::size_t>(sorted.num_rows())) {
+    throw std::invalid_argument("make_gpu_run: batch_rows must sum to the run's rows");
+  }
+  return out;
+}
+
+/// Sort @p unsorted by @p keys and make it a GPU run of @p num_batches near-equal batches.
+inline test_run make_sorted_gpu_run(cucascade::shared_data_repository& repository,
+                                    cucascade::memory::memory_space& space,
+                                    const cudf::table_view& unsorted,
+                                    const op::merge::merge_key_spec& keys,
+                                    std::size_t num_batches = 1)
+{
+  auto sorted      = stable_sort(unsorted, keys);
+  const auto total = static_cast<std::size_t>(sorted->num_rows());
+  std::vector<std::size_t> batch_rows(num_batches, total / num_batches);
+  batch_rows.back() += total % num_batches;
+  return make_gpu_run(repository, space, sorted->view(), batch_rows);
+}
+
+/// One cursor per run, at the start of the run.
+inline std::vector<op::merge::merge_input_cursor> make_cursors(const std::vector<test_run>& runs)
+{
+  std::vector<op::merge::merge_input_cursor> cursors;
+  cursors.reserve(runs.size());
+  for (const auto& run : runs) {
+    cursors.push_back(op::merge::merge_input_cursor{.run = run.run});
+  }
+  return cursors;
+}
+
+/// The resolved batches of each run, as windowed_merger takes them.
+inline std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> run_batches(
+  const std::vector<test_run>& runs)
+{
+  std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> batches;
+  batches.reserve(runs.size());
+  for (const auto& run : runs) {
+    batches.push_back(run.batches);
+  }
+  return batches;
+}
+
+/// The oracle for @p runs: expected_full_sort of their rows.
+inline std::unique_ptr<cudf::table> expected_full_sort(const std::vector<test_run>& runs,
+                                                       const op::merge::merge_key_spec& keys)
+{
+  std::vector<cudf::table_view> views;
+  views.reserve(runs.size());
+  for (const auto& run : runs) {
+    views.push_back(run.rows->view());
+  }
+  return expected_full_sort(std::span<const cudf::table_view>(views), keys);
+}
+
+inline bool all_exhausted(std::span<const op::merge::merge_input_cursor> cursors)
+{
+  return std::all_of(
+    cursors.begin(), cursors.end(), [](const auto& cursor) { return cursor.exhausted(); });
+}
+
+/// What collect_full_sort gathered: the table of every run() call and their concatenation.
+struct collected_sort {
+  std::vector<std::unique_ptr<cudf::table>> chunks;
+  std::unique_ptr<cudf::table> table;
+};
+
+/**
+ * @brief Call merger.run() until every cursor is exhausted and concatenate the outputs.
+ *
+ * @param cursors The cursors the merger was built over.
+ * @param max_calls Fails (std::runtime_error) if the merge is not finished after this many calls.
+ */
+inline collected_sort collect_full_sort(op::merge::windowed_merger& merger,
+                                        std::span<const op::merge::merge_input_cursor> cursors,
+                                        ::cuda::stream_ref stream,
+                                        rmm::device_async_resource_ref mr,
+                                        op::merge::merge_round_stats* stats = nullptr,
+                                        std::size_t max_calls               = 100000)
+{
+  collected_sort out;
+  std::vector<cudf::table_view> views;
+  do {
+    if (out.chunks.size() == max_calls) {
+      throw std::runtime_error("collect_full_sort: the merge did not finish");
+    }
+    out.chunks.push_back(merger.run(stream, mr, stats));
+    views.push_back(out.chunks.back()->view());
+  } while (!all_exhausted(cursors));
+  out.table = cudf::concatenate(views, stream, mr);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Memory: a GPU space, a host space and a disk space; spill compression
+// ---------------------------------------------------------------------------
+
+/// Declare it before anything that holds batches of its spaces: the destructor shuts the manager
+/// and the converter registry down.
+struct tiers_fixture {
+  std::filesystem::path tmp_dir;
+  std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> manager;
+  cucascade::memory::memory_space* gpu  = nullptr;
+  cucascade::memory::memory_space* host = nullptr;
+  cucascade::memory::memory_space* disk = nullptr;
+  /// The spill converters reject the default stream, so conversions and merges run on this one.
+  rmm::cuda_stream stream;
+
+  /// @param gpu_bytes Usage limit of the GPU space.
+  explicit tiers_fixture(std::size_t gpu_bytes = 512 * (std::size_t{1} << 20))
+  {
+    sirius::converter_registry::reset_for_testing();
+    std::string tmp_template =
+      (std::filesystem::temp_directory_path() / "sirius_merge_tiers_XXXXXX").string();
+    REQUIRE(mkdtemp(tmp_template.data()) != nullptr);
+    tmp_dir = tmp_template;
+
+    cucascade::memory::reservation_manager_configurator builder;
+    builder.set_number_of_gpus(1)
+      .set_gpu_usage_limit(gpu_bytes)
+      .set_reservation_fraction_per_gpu(0.75)
+      .set_per_numa_region_capacity(std::size_t{1} << 30)
+      .use_gpu_id_as_host_id()
+      .set_reservation_fraction_per_numa_region(0.75)
+      .track_reservation_per_stream(false)
+      .set_disk_mounting_point(0, std::size_t{1} << 30, tmp_dir.string());
+    manager = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(builder.build());
+    sirius::converter_registry::initialize();
+    if (!sirius::row_range_reader_registry::is_initialized()) {
+      sirius::row_range_reader_registry::initialize();
+    }
+    gpu  = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+    host = manager->get_memory_space(cucascade::memory::Tier::HOST, 0);
+    disk = manager->get_memory_space(cucascade::memory::Tier::DISK, 0);
+    REQUIRE(gpu != nullptr);
+    REQUIRE(host != nullptr);
+    REQUIRE(disk != nullptr);
+  }
+
+  ~tiers_fixture()
+  {
+    manager->shutdown();
+    sirius::converter_registry::shutdown();
+    std::error_code ignored;
+    std::filesystem::remove_all(tmp_dir, ignored);
+  }
+
+  tiers_fixture(const tiers_fixture&)            = delete;
+  tiers_fixture& operator=(const tiers_fixture&) = delete;
+
+  [[nodiscard]] ::cuda::stream_ref stream_ref() const { return ::cuda::stream_ref{stream.value()}; }
+  [[nodiscard]] ::cuda::stream_ref stream_view() const
+  {
+    return ::cuda::stream_ref{stream.value()};
+  }
+  [[nodiscard]] rmm::device_async_resource_ref mr() const
+  {
+    return operator_utils::get_resource_ref(*gpu);
+  }
+};
+
+/// Switches spill compression on for one test and off afterwards. Every batch is a candidate
+/// (`spill_min_batch_bytes` lowered to 0).
+struct scoped_spill_compression {
+  /// @param max_compressed_fraction Largest compressed size, as a fraction of the batch, that
+  ///        is kept; the default keeps every encode, also of columns that do not compress.
+  /// @param whole_decode_max_bytes Largest decoded size of a batch the windowed merge decodes
+  ///        whole when its rows fit one window; the default always reads through the row-range
+  ///        readers, which is what most tests are about.
+  explicit scoped_spill_compression(double max_compressed_fraction     = 2.0,
+                                    std::size_t whole_decode_max_bytes = 0)
+  {
+    sirius::compression::spill_compression_settings settings;
+    settings.enabled                 = true;
+    settings.min_batch_bytes         = 0;
+    settings.max_compressed_fraction = max_compressed_fraction;
+    settings.whole_decode_max_bytes  = whole_decode_max_bytes;
+    sirius::compression::set_spill_compression_settings(settings);
+  }
+  ~scoped_spill_compression() { sirius::compression::set_spill_compression_settings({}); }
+};
+
+// ---------------------------------------------------------------------------
+// Batches in other tiers and representations
+// ---------------------------------------------------------------------------
+
+/// True when a CUDA device is visible.
+inline bool has_gpu()
+{
+  int count = 0;
+  return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
+/// True when @p batch holds a @p Representation right now.
+template <typename Representation>
+inline bool holds(cucascade::data_batch& batch)
+{
+  auto ro = batch.to_read_only();
+  return dynamic_cast<Representation const*>(ro.get_data()) != nullptr;
+}
+
+/// What a batch built on the GPU is turned into: left as is, moved uncompressed, or spilled
+/// compressed (and, for compressed_device, rebuilt on the device).
+enum class placement { gpu, host, disk, compressed_device, compressed_host, compressed_disk };
+
+inline bool is_compressed(placement where)
+{
+  return where == placement::compressed_device || where == placement::compressed_host ||
+         where == placement::compressed_disk;
+}
+
+/**
+ * @brief Spills the GPU batch @p batch compressed, as a downgrade does, and leaves it in the
+ * compressed placement @p where.
+ *
+ * Spill compression must be on (scoped_spill_compression), or the spill is not compressed and the
+ * test fails.
+ */
+inline void compress_batch(tiers_fixture& fx,
+                           const std::shared_ptr<cucascade::data_batch>& batch,
+                           placement where)
+{
+  REQUIRE(is_compressed(where));
+  // The batch may have been built on the default stream; the converters run on the fixture's.
+  cudf::get_default_stream().sync();
+  sirius::convertible_data_batch convertible(batch);
+  REQUIRE(convertible.convert({fx.host}, fx.stream_ref(), *fx.manager, true).has_value());
+  fx.stream.synchronize();
+  REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+  if (where == placement::compressed_host) { return; }
+
+  if (where == placement::compressed_disk) {
+    REQUIRE(convertible.convert({fx.disk}, fx.stream_ref(), *fx.manager, true).has_value());
+    fx.stream.synchronize();
+    REQUIRE(holds<sirius::compressed_disk_representation>(*batch));
+    return;
+  }
+
+  // The device tier: the compressed table rebuilt on the device from the pinned payload.
+  auto mut           = batch->to_mutable();
+  auto const& host   = mut.get_data()->cast<sirius::compressed_host_representation>();
+  auto const& blocks = host.payload();
+  auto blob          = std::make_shared<sirius::compressed_device_blob>();
+  std::string error;
+  simpatico::payload_fetch_fn fetch =
+    [&blocks](std::uint64_t offset, std::size_t size, void* dst, ::cuda::stream_ref stream) {
+      sirius::copy_pinned_blocks_to_device(blocks, offset, dst, size, stream);
+    };
+  blob->table = simpatico::read_compressed_table_from_memory(
+    host.header(), fetch, fx.stream_ref(), fx.mr(), &error);
+  REQUIRE(error.empty());
+  fx.stream.synchronize();
+  auto device = std::make_unique<sirius::compressed_device_representation>(
+    *fx.gpu,
+    std::move(blob),
+    host.column_names(),
+    host.get_size_in_bytes(),
+    host.get_uncompressed_data_size_in_bytes(),
+    host.num_rows());
+  mut.set_data(std::move(device));
+}
+
+/// Turns the GPU batch @p batch into @p where. A compressed placement needs spill compression on,
+/// as compress_batch does.
+inline void place_batch(tiers_fixture& fx,
+                        const std::shared_ptr<cucascade::data_batch>& batch,
+                        placement where)
+{
+  if (where == placement::gpu) { return; }
+  if (is_compressed(where)) {
+    compress_batch(fx, batch, where);
+    return;
+  }
+  cudf::get_default_stream().sync();
+  auto mut = batch->to_mutable();
+  mut.convert_to<cucascade::host_data_representation>(
+    sirius::converter_registry::get(), fx.host, fx.stream_ref());
+  fx.stream.synchronize();
+  if (where == placement::disk) {
+    mut.convert_to<cucascade::disk_data_representation>(
+      sirius::converter_registry::get(), fx.disk, fx.stream_ref());
+    fx.stream.synchronize();
+  }
 }
 
 }  // namespace sirius::test::merge_utils

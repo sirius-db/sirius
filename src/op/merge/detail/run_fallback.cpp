@@ -18,7 +18,7 @@
 
 #include "compression/simpatico_compressed_representation.hpp"
 #include "data/sirius_converter_registry.hpp"
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 
 #include <rmm/cuda_device.hpp>
 
@@ -35,7 +35,7 @@ namespace sirius::op::merge::detail {
 
 bool convert_run_batch_to_gpu(cucascade::data_batch& batch,
                               cucascade::memory::memory_space& gpu_space,
-                              rmm::cuda_stream_view stream)
+                              ::cuda::stream_ref stream)
 {
   if (gpu_space.get_tier() != cucascade::memory::Tier::GPU) {
     throw std::invalid_argument("convert_run_batch_to_gpu: the target space is not a GPU space");
@@ -56,7 +56,7 @@ bool convert_run_batch_to_gpu(cucascade::data_batch& batch,
     return false;
   }
 
-  ::cuda::stream_ref const stream_ref{stream.value()};
+  ::cuda::stream_ref const stream_ref{stream};
   rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{gpu_space.get_device_id()}};
 
   // A device-resident source (compressed, or a table on another GPU) may still be being written.
