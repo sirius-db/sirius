@@ -262,6 +262,114 @@ class CheckResultTest(unittest.TestCase):
         self.assertNotIn("order_unchecked", smb.ONE_SHOT_EXPECTED)
 
 
+class RunConfigTest(Scratch):
+    def test_derive_run_config(self):
+        base = {
+            "sirius": {
+                "memory": {
+                    "gpu": {
+                        "usage_limit_fraction": 0.5,
+                        "downgrade_trigger_fraction": 0.9,
+                    },
+                    "host": {"capacity_bytes": "64Gi"},
+                }
+            }
+        }
+        doc = smb.derive_run_config(base, 4 * GIB, "/spill/run", True, 1 << 20)
+        memory = doc["sirius"]["memory"]
+        # The byte limit replaces the fraction: Sirius rejects a config with both.
+        self.assertEqual(
+            memory["gpu"],
+            {"downgrade_trigger_fraction": 0.9, "usage_limit_bytes": 4 * GIB},
+        )
+        self.assertEqual(memory["host"], {"capacity_bytes": "64Gi"})
+        self.assertEqual(memory["disk"], {"downgrade_root_dirs": "/spill/run"})
+        self.assertEqual(
+            doc["sirius"]["compression"], {"spill_min_batch_bytes": 1 << 20}
+        )
+        # The uncompressed arm keeps Sirius's threshold, and the base is left as it was.
+        plain = smb.derive_run_config(base, 4 * GIB, "/spill/run", False, 1 << 20)
+        self.assertNotIn("compression", plain["sirius"])
+        self.assertEqual(base["sirius"]["memory"]["gpu"]["usage_limit_fraction"], 0.5)
+        self.assertNotIn("disk", base["sirius"]["memory"])
+
+    def test_base_config_with_space_lists_is_refused(self):
+        path = self.tmp / "base.yml"
+        path.write_text("sirius:\n  space:\n    gpu:\n      - {device_id: 0}\n")
+        with self.assertRaises(SystemExit) as raised:
+            smb.load_base_config(str(path))
+        self.assertIn("sirius.space", str(raised.exception))
+        path.write_text("sirius:\n  memory:\n    host: {capacity_bytes: 4Gi}\n")
+        self.assertEqual(
+            smb.load_base_config(str(path)),
+            {"sirius": {"memory": {"host": {"capacity_bytes": "4Gi"}}}},
+        )
+        self.assertEqual(smb.load_base_config(""), {})
+
+
+class HostTierTest(Scratch):
+    def test_sirius_defaults(self):
+        # capacity_fraction 0.9 of the GPU's NUMA node, downgrade_stop_fraction 0.8.
+        ram = 100 * GIB
+        self.assertEqual(smb.host_tier_bytes({}, ram), int(int(ram * 0.9) * 0.8))
+
+    def test_configured_host_tier(self):
+        def tier(**host):
+            return smb.host_tier_bytes(
+                {"sirius": {"memory": {"host": host}}}, 100 * GIB
+            )
+
+        self.assertEqual(
+            tier(capacity_bytes="64Gi", downgrade_stop_fraction=0.5), 32 * GIB
+        )
+        self.assertEqual(tier(capacity_bytes=10 * GIB), int(10 * GIB * 0.8))
+        self.assertEqual(tier(capacity_fraction=0.5), int(50 * GIB * 0.8))
+        # A capacity above the node's RAM counts as that RAM.
+        self.assertEqual(
+            tier(capacity_bytes="1Ti", downgrade_stop_fraction=0.5), 50 * GIB
+        )
+
+    def test_disk_bytes_needed(self):
+        config = {
+            "sirius": {
+                "memory": {
+                    "host": {
+                        "capacity_bytes": 10 * GIB,
+                        "downgrade_stop_fraction": 0.5,
+                    }
+                }
+            }
+        }
+        self.assertEqual(
+            smb.disk_bytes_needed(25 * GIB, config, 100 * GIB),
+            int(20 * GIB * smb.DISK_ESTIMATE_FACTOR),
+        )
+        # Data the host tier holds needs no disk.
+        self.assertEqual(smb.disk_bytes_needed(4 * GIB, config, 100 * GIB), 0)
+
+    def test_numa_node_ram_bytes(self):
+        sysfs = self.tmp / "sys"
+        device = sysfs / "bus/pci/devices/0000:3b:00.0"
+        device.mkdir(parents=True)
+        (device / "numa_node").write_text("1\n")
+        node = sysfs / "devices/system/node/node1"
+        node.mkdir(parents=True)
+        (node / "meminfo").write_text(
+            "Node 1 MemTotal:       263950224 kB\n"
+            "Node 1 MemFree:        120000000 kB\n"
+        )
+        # nvidia-smi's spelling of the id: 8-digit domain, upper-case hex.
+        self.assertEqual(
+            smb.numa_node_ram_bytes("00000000:3B:00.0\n", str(sysfs)),
+            263950224 * 1024,
+        )
+        # A device sysfs does not know, an id that is not one, a device on no node.
+        self.assertIsNone(smb.numa_node_ram_bytes("00000000:5E:00.0", str(sysfs)))
+        self.assertIsNone(smb.numa_node_ram_bytes("garbage", str(sysfs)))
+        (device / "numa_node").write_text("-1\n")
+        self.assertIsNone(smb.numa_node_ram_bytes("00000000:3B:00.0", str(sysfs)))
+
+
 class ScanRunLogTest(Scratch):
     def test_fixture_log(self):
         out, tail, error = smb.scan_run_log(

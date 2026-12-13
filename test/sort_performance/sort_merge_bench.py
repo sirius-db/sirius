@@ -39,10 +39,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 
 DEFAULT_OUTPUT_ROOT = os.path.join(SCRIPT_DIR, "output")
 DEFAULT_SPILL_DIR = "/mnt/disk_2/sirius_spill"
-DEFAULT_EXTENSION = "build/release/extension/sirius/sirius.duckdb_extension"
-# Where `make` puts the extension when it is built through the sirius-duckdb
-# wrapper; tried when --extension is left at its default and that is missing.
-WRAPPER_EXTENSION = (
+# Where `pixi run make` puts the extension.
+DEFAULT_EXTENSION = (
     "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
 )
 
@@ -69,9 +67,8 @@ OOM_TAIL_LINES = 50
 # Disk the pre-check asks for, as a multiple of the spilled inputs (the data
 # the host tier does not hold). Intermediate merge passes spill their output
 # while the inputs they have not consumed yet are still on disk, so the inputs
-# alone are not enough: whole-GPU runs at 5x the limit were expected to take
-# 600-650 GiB against about 420 GiB of spilled inputs. Each run's measured
-# peak is its `peak_spill_disk_bytes`; revise this factor from those.
+# alone are not enough. Each run's measured peak is its
+# `peak_spill_disk_bytes`; revise this factor from those.
 DISK_ESTIMATE_FACTOR = 1.5
 SPILL_SAMPLE_INTERVAL_S = 1.0
 # Once the child has written its result it gets this long to tear down and
@@ -227,7 +224,7 @@ _BYTE_UNITS = {
 
 
 # `log`, `_dig` and `_plant` below are copies of the functions of the same names
-# in test/tpch_performance/performance_test.py; `_load_yaml`, `_dump_yaml` and
+# in test/performance/performance_test.py; `_load_yaml`, `_dump_yaml` and
 # `_sql_literal` are adapted from them (`_dump_yaml` can also return text).
 
 
@@ -422,25 +419,81 @@ def derive_run_config(base, gpu_limit_bytes, spill_dir, compression, spill_min_b
     return doc
 
 
-def host_tier_bytes(config):
+def gpu_pci_bus_id(device):
+    """PCI bus id of GPU `device` (an nvidia-smi index) as nvidia-smi prints it,
+    e.g. '00000000:3B:00.0'; None when nvidia-smi cannot be asked."""
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=pci.bus_id",
+                "--format=csv,noheader",
+                "-i",
+                str(device),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.strip() or None
+
+
+def numa_node_ram_bytes(pci_bus_id, sysfs="/sys"):
+    """RAM of the NUMA node a PCI device is attached to; None when sysfs does
+    not name the node or its size."""
+    domain, sep, rest = pci_bus_id.strip().lower().partition(":")
+    if not sep:
+        return None
+    # nvidia-smi prints the PCI domain with 8 hex digits, sysfs with 4.
+    device_dir = os.path.join(sysfs, "bus/pci/devices", f"{domain[-4:]}:{rest}")
+    try:
+        with open(os.path.join(device_dir, "numa_node")) as f:
+            node = int(f.read().strip())
+        if node < 0:
+            return None
+        node_dir = os.path.join(sysfs, "devices/system/node", f"node{node}")
+        with open(os.path.join(node_dir, "meminfo")) as f:
+            for line in f:
+                m = re.match(r"Node\s+\d+\s+MemTotal:\s+(\d+)\s+kB", line)
+                if m:
+                    return int(m.group(1)) * 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def host_ram_bytes(device):
+    """RAM the host tier of a run on GPU `device` is sized from: the NUMA node
+    behind that GPU. The machine's whole RAM when the node cannot be found."""
+    bus_id = gpu_pci_bus_id(device)
+    node_ram = numa_node_ram_bytes(bus_id) if bus_id else None
+    return node_ram or os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+
+
+def host_tier_bytes(config, host_ram):
     """Bytes the host tier keeps before it evicts to disk, per the run's config.
 
-    Unset fields fall back to Sirius's defaults (capacity_fraction 0.9,
-    downgrade_stop_fraction 0.8; docs/super-sirius/configuration.md)."""
+    A run uses one GPU, so Sirius creates one host space, on the NUMA node
+    behind that GPU; `host_ram` is that node's RAM (host_ram_bytes). Unset
+    fields fall back to Sirius's defaults: capacity_fraction 0.9 of the node,
+    downgrade_stop_fraction 0.8 (src/config/options/memory.hpp)."""
     host = _dig(config, ["sirius", "memory", "host"]) or {}
-    total_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     capacity = _parse_bytes(host.get("capacity_bytes"))
     if capacity is None:
         fraction = host.get("capacity_fraction")
-        capacity = int(total_ram * (fraction if fraction is not None else 0.9))
-    capacity = min(capacity, total_ram)
+        capacity = int(host_ram * (fraction if fraction is not None else 0.9))
+    capacity = min(capacity, host_ram)
     stop = host.get("downgrade_stop_fraction")
     return int(capacity * (stop if stop is not None else 0.8))
 
 
-def disk_bytes_needed(data_bytes, config):
+def disk_bytes_needed(data_bytes, config, host_ram):
     """Disk a run may take: DISK_ESTIMATE_FACTOR x what the host tier does not hold."""
-    return int(max(0, data_bytes - host_tier_bytes(config)) * DISK_ESTIMATE_FACTOR)
+    spilled = max(0, data_bytes - host_tier_bytes(config, host_ram))
+    return int(spilled * DISK_ESTIMATE_FACTOR)
 
 
 def _existing_ancestor(path):
@@ -1051,8 +1104,7 @@ def parse_args(argv=None):
     p.add_argument(
         "--extension",
         default=DEFAULT_EXTENSION,
-        help=f"Path to sirius.duckdb_extension (default: {DEFAULT_EXTENSION}, "
-        f"else {WRAPPER_EXTENSION})",
+        help=f"Path to sirius.duckdb_extension (default: {DEFAULT_EXTENSION})",
     )
     p.add_argument(
         "--base-config",
@@ -1106,15 +1158,10 @@ def parse_args(argv=None):
 
 
 def resolve_extension(args):
-    """Absolute path of the extension; falls back to the wrapper build's when the
-    default is absent."""
+    """Absolute path of the extension; a relative one is under the repository root."""
     path = args.extension
     if not os.path.isabs(path):
         path = os.path.join(REPO_ROOT, path)
-    if not os.path.isfile(path) and args.extension == DEFAULT_EXTENSION:
-        wrapper = os.path.join(REPO_ROOT, WRAPPER_EXTENSION)
-        if os.path.isfile(wrapper):
-            path = wrapper
     return path
 
 
@@ -1195,9 +1242,9 @@ def print_matrix(args, runs, sizings):
         )
 
 
-def print_dry_run(runs):
+def print_dry_run(runs, host_ram):
     for i, run in enumerate(runs, 1):
-        needed = disk_bytes_needed(run["row"]["bytes"], run["config"])
+        needed = disk_bytes_needed(run["row"]["bytes"], run["config"], host_ram)
         print(f"\n===== [{i}/{len(runs)}] {run['name']} =====")
         print(f"-- disk needed under the spill dir: about {_gib(needed)} GiB")
         print("-- config (SIRIUS_CONFIG_FILE):")
@@ -1229,8 +1276,9 @@ def main():
     runs, sizings = build_matrix(args, base_config, out_dir, spill_root)
 
     print_matrix(args, runs, sizings)
+    host_ram = host_ram_bytes(args.device)
     if args.dry_run:
-        print_dry_run(runs)
+        print_dry_run(runs, host_ram)
         log("Dry run: nothing was executed")
         return 0
 
@@ -1271,7 +1319,7 @@ def main():
     try:
         for i, run in enumerate(runs, 1):
             log(f"--- [{i}/{len(runs)}] {run['name']} ---")
-            needed = disk_bytes_needed(run["row"]["bytes"], run["config"])
+            needed = disk_bytes_needed(run["row"]["bytes"], run["config"], host_ram)
             free = shutil.disk_usage(_existing_ancestor(run["spill_dir"])).free
             if needed > free and not args.skip_disk_check:
                 row = dict(run["row"])
