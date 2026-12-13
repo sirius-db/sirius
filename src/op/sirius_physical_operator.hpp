@@ -102,13 +102,18 @@ struct task_creation_hint {
 };
 
 /// How the task machinery treats batches arriving on one input port of an operator.
-/// The default keeps a port's batches materialized on the GPU.
+/// The default keeps a port's batches materialized on the GPU and its repository at its usual
+/// place in the downgrade sweep.
 struct port_residency_policy {
   /// false: task inputs built from this port are NOT converted to the GPU by
   /// pipelineable_operator_data::prepare_for_processing (each batch is read-locked in its current
   /// tier and memory space) and are NOT counted by
   /// gpu_pipeline_task::get_estimated_bytes_to_materialize_input. The operator reads them itself.
   bool materialize_inputs_on_gpu{true};
+  /// Place of the port's repository in the downgrade sweep of its query: a repository with a
+  /// higher value is spilled before every repository with a lower one. 0 = no preference. Read
+  /// by pipeline::make_spill_order, which says how it combines with the sweep's own order.
+  int32_t downgrade_priority{0};
 
   friend bool operator==(const port_residency_policy&, const port_residency_policy&) = default;
 };
@@ -772,8 +777,9 @@ class sirius_physical_operator {
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
-  /// Override to have an input port's batches left where they lie. Read once per port, at
-  /// materialize_repository_wiring. Default: {} (materialize on the GPU).
+  /// Override to have an input port's batches left where they lie, or its repository spilled
+  /// earlier or later than the others. Read once per port, at materialize_repository_wiring.
+  /// Default: {} (materialize on the GPU, priority 0).
   [[nodiscard]] virtual port_residency_policy input_residency_policy(std::string_view port_id) const
   {
     return {};
