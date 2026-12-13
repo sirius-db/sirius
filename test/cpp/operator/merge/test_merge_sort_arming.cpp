@@ -46,6 +46,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1301,6 +1302,41 @@ TEST_CASE("merge sort in automatic mode forwards a partition whose only run is o
   // A threshold no partition fits under: the automatic mode would window every partition.
   const merge::merge_settings always_windowed{.mode = sirius::sort_merge_mode::automatic,
                                               .one_shot_max_fraction = 1e-12};
+
+  SECTION("single nonempty GPU batches need no device budget, including across sparse partitions")
+  {
+    data_repository repo;
+    repo.set_num_partitions(64);
+    auto run = make_sorted_batch(*fx.gpu, 4);
+    for (std::size_t p = 1; p < 64; p += 2) {
+      repo.add_data_batch(run, p);
+    }
+    auto merge = make_windowed_merge(repo, always_windowed);
+    merge->set_device_budget_provider([](const memory_space*) -> merge::device_budget {
+      throw std::runtime_error("forwarding a GPU batch needs no window budget");
+    });
+    std::vector<std::unique_ptr<operator_data>> inputs;
+    for (std::size_t p = 1; p < 64; p += 2) {
+      auto input = merge->get_next_task_input_data();
+      require_one_shot_input(input, {run}, merge::make_merge_chunk_position(p, 0));
+      inputs.push_back(std::move(input));
+    }
+    REQUIRE_FALSE(merge->get_next_task_input_data());
+    // Completion order is independent of partition order and does not re-arm a drained range.
+    for (auto it = inputs.rbegin(); it != inputs.rend(); ++it) {
+      (*it)->prepare_for_processing(fx.gpu, fx.stream_ref());
+      auto output = merge->execute(**it, fx.stream_ref());
+      REQUIRE(output);
+      auto const& data = dynamic_cast<const pipelineable_operator_data&>(*output);
+      REQUIRE(data.get_data_batches() == std::vector<std::shared_ptr<data_batch>>{run});
+      REQUIRE(data.get_position() ==
+              dynamic_cast<const pipelineable_operator_data&>(**it).get_position());
+    }
+    REQUIRE(repo.total_size() == 0);
+    REQUIRE_FALSE(merge->get_next_task_input_data());
+    REQUIRE(merge->counters().one_shot_partitions == 32);
+    REQUIRE(merge->counters().windowed_partitions == 0);
+  }
 
   SECTION("one GPU run: the one-shot route gets the batch alone, the empty ones are dropped")
   {

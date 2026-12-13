@@ -104,23 +104,6 @@ void count(merge_sort_counters& operator_counters, Update update)
   update(process.counters);
 }
 
-/// Whether the operator has nothing left to merge: no task in flight, no run of an armed
-/// partition unread, and no batch waiting in a partition that is not armed yet. With the input
-/// complete before the first task, this holds at the commit of the operator's last task only.
-template <typename Partitions>
-bool no_work_left(const Partitions& partitions, ::cucascade::shared_data_repository& repo)
-{
-  for (auto const& [partition, state] : partitions) {
-    if (state.in_flight || !state.runs.empty()) { return false; }
-  }
-  auto const num_partitions = repo.num_partitions();
-  for (std::size_t p = 0; p < num_partitions; ++p) {
-    auto const it = partitions.find(p);
-    if ((it == partitions.end() || !it->second.armed) && repo.size(p) > 0) { return false; }
-  }
-  return true;
-}
-
 /// The operator's one statistics line; @p counters are its final ones.
 void log_stats(std::size_t operator_id, const merge_sort_counters& counters)
 {
@@ -481,16 +464,26 @@ std::size_t sirius_physical_merge_sort::no_history_peak_memory_estimate(
   return sirius_physical_operator::no_history_peak_memory_estimate(stats);
 }
 
-std::size_t sirius_physical_merge_sort::count_partitions(
-  ::cucascade::shared_data_repository& repo) const
+void sirius_physical_merge_sort::initialize_partitions(::cucascade::shared_data_repository& repo)
 {
-  std::size_t count         = 0;
+  if (_partitions_initialized) { return; }
+  // MERGE_SORT has a FULL input barrier: no new partitions arrive after tasks start.
+  std::set<std::size_t> unfinished;
   auto const num_partitions = repo.num_partitions();
   for (std::size_t p = 0; p < num_partitions; ++p) {
-    auto const it = _partitions.find(p);
-    if (repo.size(p) > 0 || (it != _partitions.end() && it->second.armed)) { ++count; }
+    if (repo.size(p) > 0) { unfinished.insert(p); }
   }
-  return count;
+  _num_input_partitions   = unfinished.size();
+  _unfinished_partitions  = std::move(unfinished);
+  _partitions_initialized = true;
+}
+
+void sirius_physical_merge_sort::clear_deferred_partitions()
+{
+  for (auto p : _deferred_partitions) {
+    _partitions.at(p).arm_deferred = false;
+  }
+  _deferred_partitions.clear();
 }
 
 std::vector<merge::run_summary> sirius_physical_merge_sort::sort_partition_sizes(
@@ -563,7 +556,10 @@ bool sirius_physical_merge_sort::at_open_partition_cap(const partition_merge_sta
 {
   std::unordered_map<const cucascade::memory::memory_space*, std::size_t> on_device;
   std::size_t undecided = 0;
-  for (auto const& [partition, state] : _partitions) {
+  for (auto partition : _unfinished_partitions) {
+    auto const it = _partitions.find(partition);
+    if (it == _partitions.end()) { continue; }
+    auto const& state = it->second;
     if (state.route != merge::merge_route::windowed || !(state.in_flight || state.merger)) {
       continue;
     }
@@ -583,8 +579,8 @@ bool sirius_physical_merge_sort::at_open_partition_cap(const partition_merge_sta
 
 bool sirius_physical_merge_sort::has_armable_partition(::cucascade::shared_data_repository& repo)
 {
-  auto const num_partitions = repo.num_partitions();
-  for (std::size_t p = 0; p < num_partitions; ++p) {
+  initialize_partitions(repo);
+  for (auto p : _unfinished_partitions) {
     auto const it = _partitions.find(p);
     if (it == _partitions.end() || !it->second.armed) {
       if (it != _partitions.end() &&
@@ -627,9 +623,9 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::get_next_task_input_d
     std::optional<windowed_task_plan> task;
     {
       std::lock_guard<std::mutex> lg(_drain_mutex);
-      bool task_in_flight       = false;
-      auto const num_partitions = repo->num_partitions();
-      for (std::size_t p = 0; p < num_partitions; ++p) {
+      bool task_in_flight = false;
+      initialize_partitions(*repo);
+      for (auto p : _unfinished_partitions) {
         auto it = _partitions.find(p);
         if (it == _partitions.end()) {
           if (repo->size(p) == 0) { continue; }
@@ -651,6 +647,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::get_next_task_input_d
             break;
           }
           if (locked) {
+            _deferred_partitions.insert(p);
             state.arm_deferred = true;
             if (!busy) { busy = std::move(locked); }
             continue;
@@ -667,9 +664,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::get_next_task_input_d
       if (!task.has_value() && !header_source.has_value()) {
         // A task in flight arms the deferred partitions again when it commits.
         if (!busy || task_in_flight) { return nullptr; }
-        for (auto& [p, state] : _partitions) {
-          state.arm_deferred = false;
-        }
+        clear_deferred_partitions();
       }
     }
     // Sizing the task reads its batches: without the mutex.
@@ -831,6 +826,16 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::arm_partition(
     std::max_element(gpu_bytes.begin(), gpu_bytes.end(), [](auto const& a, auto const& b) {
       return a.second < b.second;
     });
+  // A single nonempty GPU batch is forwarded regardless of the window budget. Decide before
+  // sizing the other partitions: sorts with many small partitions would otherwise scan the
+  // whole sort once for every batch they forward.
+  if (_merge_settings.mode == sort_merge_mode::automatic && peeked.size() == 1 &&
+      peeked.front().rows > 0 && !any_non_gpu &&
+      _merge_settings.enabled(merge::merge_rule::single_run_passthrough)) {
+    // Later partitions may have only off-device runs and no provider to name their GPU.
+    if (most != gpu_bytes.end()) { _gpu_space_hint = most->first; }
+    return one_shot();
+  }
   merge::device_budget budget;
   if (_device_budget_provider) {
     budget = _device_budget_provider(most != gpu_bytes.end() ? most->first : nullptr);
@@ -860,7 +865,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::arm_partition(
     // holds the open ones to the same number. Partitions armed earlier count, so every
     // partition of the operator is sized with the same divisor.
     budget.concurrent_tasks = std::clamp<std::size_t>(
-      count_partitions(repo), 1, std::max<std::size_t>(budget.concurrent_tasks, 1));
+      _num_input_partitions, 1, std::max<std::size_t>(budget.concurrent_tasks, 1));
   }
 
   // The windowed route needs the schema, every batch's row count and plain column keys; a
@@ -1254,17 +1259,16 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::make_windowed_input(
 }
 
 sirius_physical_merge_sort::commit_followup sirius_physical_merge_sort::finish_commit(
-  ::cucascade::shared_data_repository& repo, bool always_reschedule)
+  ::cucascade::shared_data_repository& repo, std::size_t partition, bool always_reschedule)
 {
+  auto const& state = _partitions.at(partition);
+  if (!state.in_flight && state.runs.empty()) { _unfinished_partitions.erase(partition); }
   // A partition whose arming met a locked run gets another attempt.
-  bool deferred = false;
-  for (auto& [partition, state] : _partitions) {
-    deferred           = deferred || state.arm_deferred;
-    state.arm_deferred = false;
-  }
+  auto const deferred = !_deferred_partitions.empty();
+  clear_deferred_partitions();
   commit_followup followup;
   followup.reschedule = (always_reschedule || deferred) && has_armable_partition(repo);
-  if (no_work_left(_partitions, repo)) { followup.final_counters = claim_stats_line(); }
+  if (_unfinished_partitions.empty()) { followup.final_counters = claim_stats_line(); }
   return followup;
 }
 
@@ -1306,7 +1310,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute(const operato
       // partitions when it made this task: only a partition whose arming was deferred until a
       // commit needs the operator scheduled again. That also keeps the one_shot mode's
       // scheduling as it is without the windowed route.
-      followup = finish_commit(*repo, false);
+      followup = finish_commit(*repo, partition, false);
     }
   }
   after_commit(followup);
@@ -1585,7 +1589,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute_windowed(
     state.task_space = nullptr;
     state.in_flight  = false;
     // The partition's next task, if it has one, is made only when the operator is scheduled.
-    followup = finish_commit(*repo, true);
+    followup = finish_commit(*repo, partition, true);
   }
   // Outside the mutex: frees the windows of a merger the partition no longer needs.
   kept.reset();
