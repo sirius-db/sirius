@@ -100,7 +100,7 @@ impl<'a> PlanContext<'a> {
     }
 
     fn expr_context<'b>(&'b mut self, layout: &'b RowLayout) -> ExprContext<'b> {
-        ExprContext::new(self.registry, layout)
+        ExprContext::new(self.registry, layout, self.desc)
     }
 }
 

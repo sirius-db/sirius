@@ -319,9 +319,23 @@ impl CnReason {
     pub const INVALID_STORE: CnReason = CnReason("cn_lake_invalid_store");
     /// The instance is dispatched again while its dispatch is being worked on.
     pub const DUPLICATE_INSTANCE: CnReason = CnReason("cn_lake_duplicate_instance");
+    /// A later scanning member of an attempt supplies a set of stores that is not the bound one.
+    pub const STORE_SET_MISMATCH: CnReason = CnReason("lake_store_set_mismatch");
+    /// An instance arrives for an attempt that closed with success.
+    pub const GROUP_CLOSED: CnReason = CnReason("group_closed");
+    /// An expected sender of an attempt did not arrive in time.
+    pub const MISSING_SENDER: CnReason = CnReason("missing_sender");
+    /// The root of an attempt did not arrive in time.
+    pub const MISSING_ROOT: CnReason = CnReason("missing_root");
+    /// The deadline of the query passed.
+    pub const DEADLINE: CnReason = CnReason("deadline");
+    /// A member of the attempt failed without a cause of its own.
+    pub const PEER_FAILURE: CnReason = CnReason("peer_failure");
+    /// The frontend cancelled the attempt.
+    pub const CANCELLED: CnReason = CnReason("cancelled");
 
     /// The reasons this crate defines.
-    const LISTED: [CnReason; 10] = [
+    const LISTED: [CnReason; 17] = [
         Self::RESULT_ENCODING,
         Self::RESULT_DELIVERY,
         Self::PROCESS_LIMIT,
@@ -332,6 +346,13 @@ impl CnReason {
         Self::UNSUPPORTED_TOPOLOGY,
         Self::INVALID_STORE,
         Self::DUPLICATE_INSTANCE,
+        Self::STORE_SET_MISMATCH,
+        Self::GROUP_CLOSED,
+        Self::MISSING_SENDER,
+        Self::MISSING_ROOT,
+        Self::DEADLINE,
+        Self::PEER_FAILURE,
+        Self::CANCELLED,
     ];
 
     /// What a message for the frontend may say of the reason: its name when it is one of the

@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use sha2::{Digest, Sha256};
 use starrocks_plan_translator::{
     CnReason, LakeClassKind, LakeColumnDecl, LakeDeleteDecl, LakeFileDecl, LakeOutcome, LakeRanges,
     LakeScanDecl, ReasonCode, RedactedStore, StoreProperties, TranslatedPlan,
@@ -60,6 +61,9 @@ pub struct StoreSetHandle {
     stores: Vec<RedactedStore>,
     /// What the set keeps of the settings it was made of, in bytes.
     retained_bytes: usize,
+    /// A digest of the settings of its stores, in the order of their prefixes: what tells two
+    /// sets apart that were made independently. It is never shown.
+    fingerprint: [u8; 32],
     #[cfg(feature = "sirius-engine")]
     checked: sirius_ffi::ObjectStoreSet,
 }
@@ -241,9 +245,28 @@ impl StoreSetHandle {
                 }
             })?
         };
+        let mut ordered = kept.clone();
+        ordered.sort_by_key(|store| store.factory_settings().uri_prefix);
+        let mut digest = Sha256::new();
+        for store in ordered {
+            let settings = store.factory_settings();
+            for field in [
+                settings.endpoint,
+                settings.region,
+                settings.access_key,
+                settings.secret_key,
+                settings.session_token,
+                settings.uri_prefix,
+            ] {
+                // Each field with its length, so that no two lists of fields read alike.
+                digest.update((field.len() as u64).to_le_bytes());
+                digest.update(field.as_bytes());
+            }
+        }
         Ok(Arc::new(Self {
             stores: kept.iter().map(|store| store.redacted()).collect(),
             retained_bytes,
+            fingerprint: digest.finalize().into(),
             #[cfg(feature = "sirius-engine")]
             checked,
         }))
@@ -257,6 +280,16 @@ impl StoreSetHandle {
     /// The stores of the set, as they may be shown.
     pub fn stores(&self) -> &[RedactedStore] {
         &self.stores
+    }
+
+    /// Whether `other` is a set of the same stores with the same settings, however and
+    /// whenever it was made.
+    pub fn same_stores(&self, other: &Self) -> bool {
+        #[cfg(feature = "sirius-engine")]
+        if !self.checked.same_stores(&other.checked) {
+            return false;
+        }
+        self.fingerprint == other.fingerprint
     }
 
     /// The engine's checked set.
@@ -793,6 +826,7 @@ mod tests {
                 }],
                 store_properties: Vec::new(),
                 raw_ranges: Vec::new(),
+                output_stream: None,
             }),
             stores: None,
         };

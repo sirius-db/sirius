@@ -1,12 +1,14 @@
 use starrocks_thrift::exprs::{TExpr, TExprNode, TExprNodeType};
 use starrocks_thrift::opcodes::TExprOpcode;
-use starrocks_thrift::types::TPrimitiveType;
+use starrocks_thrift::types::{
+    TFunction, TFunctionBinaryType, TPrimitiveType, TTypeDesc, TTypeNodeType,
+};
 use substrait::proto::expression::field_reference;
 use substrait::proto::expression::reference_segment;
 use substrait::proto::expression::{self, FieldReference, ReferenceSegment};
 use substrait::proto::{Expression, FunctionArgument, Type, function_argument};
 
-use crate::descriptor_table::SlotKey;
+use crate::descriptor_table::{DescriptorTable, SlotKey};
 use crate::error::{Result, TranslateError};
 use crate::row_layout::RowLayout;
 use crate::type_mapper;
@@ -19,11 +21,20 @@ pub(crate) struct ExprContext<'a> {
     /// Substrait extension registry shared with the enclosing plan translation.
     registry: &'a mut ExtensionRegistry,
     layout: &'a RowLayout,
+    desc: &'a DescriptorTable,
 }
 
 impl<'a> ExprContext<'a> {
-    pub(crate) fn new(registry: &'a mut ExtensionRegistry, layout: &'a RowLayout) -> Self {
-        Self { registry, layout }
+    pub(crate) fn new(
+        registry: &'a mut ExtensionRegistry,
+        layout: &'a RowLayout,
+        desc: &'a DescriptorTable,
+    ) -> Self {
+        Self {
+            registry,
+            layout,
+            desc,
+        }
     }
 }
 
@@ -75,6 +86,12 @@ impl<'a> ExprNodeCursor<'a> {
             )));
         }
 
+        if node.node_type == TExprNodeType::FUNCTION_CALL
+            && let Some(function) = &node.fn_
+            && function.name.function_name == "ifnull"
+        {
+            return translate_ifnull(node, function, self, ctx);
+        }
         let children = (0..node.num_children)
             .map(|_| self.translate_next(ctx))
             .collect::<Result<Vec<_>>>()?;
@@ -378,7 +395,7 @@ fn translate_arithmetic(
 }
 
 /// Returns whether a StarRocks type descriptor is any decimal flavour.
-fn is_decimal(type_desc: &starrocks_thrift::types::TTypeDesc) -> Result<bool> {
+fn is_decimal(type_desc: &TTypeDesc) -> Result<bool> {
     Ok(matches!(
         type_mapper::scalar_primitive(type_desc)?,
         TPrimitiveType::DECIMAL
@@ -490,6 +507,112 @@ fn translate_clone(node: &TExprNode, children: Vec<Expression>) -> Result<Expres
     Ok(children.into_iter().next().unwrap())
 }
 
+fn is_bigint(ty: &TTypeDesc) -> bool {
+    let Some([node]) = ty.types.as_deref() else {
+        return false;
+    };
+    node.type_ == TTypeNodeType::SCALAR
+        && node.struct_fields.is_none()
+        && node.is_named != Some(true)
+        && node.scalar_type.as_ref().is_some_and(|scalar| {
+            scalar.type_ == TPrimitiveType::BIGINT
+                && scalar.len.is_none()
+                && scalar.precision.is_none()
+                && scalar.scale.is_none()
+        })
+}
+
+fn bigint_value(node: &TExprNode) -> bool {
+    is_bigint(&node.type_)
+        && node
+            .output_type
+            .as_ref()
+            .is_none_or(|ty| ty.type_ == TPrimitiveType::BIGINT)
+}
+
+fn bigint_argument(child: &TExprNode, desc: &DescriptorTable) -> bool {
+    if !bigint_value(child) {
+        return false;
+    }
+    match child.node_type {
+        TExprNodeType::SLOT_REF => child.slot_ref.as_ref().is_some_and(|key| {
+            matches!(
+                desc.slot(key.tuple_id, key.slot_id)
+                    .ok()
+                    .and_then(|slot| slot.substrait_type.as_ref())
+                    .and_then(|ty| ty.kind.as_ref()),
+                Some(substrait::proto::r#type::Kind::I64(_))
+            )
+        }),
+        TExprNodeType::FUNCTION_CALL => child.fn_.as_ref().is_some_and(|f| is_bigint(&f.ret_type)),
+        TExprNodeType::INT_LITERAL
+        | TExprNodeType::NULL_LITERAL
+        | TExprNodeType::CAST_EXPR
+        | TExprNodeType::CLONE_EXPR
+        | TExprNodeType::CASE_EXPR
+        | TExprNodeType::ARITHMETIC_EXPR => true,
+        // Predicates and non-integer literals have their own intrinsic type.
+        _ => false,
+    }
+}
+
+fn translate_ifnull(
+    node: &TExprNode,
+    function: &TFunction,
+    cursor: &mut ExprNodeCursor<'_>,
+    ctx: &mut ExprContext<'_>,
+) -> Result<Expression> {
+    let unsupported = || TranslateError::UnsupportedExpression {
+        node_type: node.node_type,
+        reason: "ifnull requires the fixed two-BIGINT builtin returning BIGINT",
+    };
+    if function.binary_type != TFunctionBinaryType::BUILTIN
+        || function.name.db_name.is_some()
+        || function.fid != Some(70204)
+        || function.scalar_fn.is_none()
+        || function.aggregate_fn.is_some()
+        || function.agg_state_desc.is_some()
+        || function.table_fn.is_some()
+        || function.ignore_nulls == Some(true)
+        || node.agg_expr.is_some()
+        || node.fn_call_expr.is_some()
+        || function.has_var_args
+        || node.vararg_start_idx.is_some()
+        || node.num_children != 2
+        || function.arg_types.len() != 2
+        || !function.arg_types.iter().all(is_bigint)
+        || !is_bigint(&function.ret_type)
+        || !bigint_value(node)
+        || node
+            .child_type
+            .is_some_and(|ty| ty != TPrimitiveType::BIGINT)
+        || node
+            .child_type_desc
+            .as_ref()
+            .is_some_and(|ty| !is_bigint(ty))
+    {
+        return Err(unsupported());
+    }
+    // Read each type at its subtree root. A field reference has no type in Substrait,
+    // and the first argument can span several nodes in the StarRocks preorder.
+    let mut children = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let child = cursor.nodes.get(cursor.idx).ok_or_else(unsupported)?;
+        if !bigint_argument(child, ctx.desc) {
+            return Err(unsupported());
+        }
+        children.push(cursor.translate_next(ctx)?);
+    }
+    let anchor = ctx.registry.register_function(URN_COMPARISON, "coalesce");
+    let ty = type_mapper::i64_type(node.is_nullable.unwrap_or(true));
+    // DuckDB binds SUM(BIGINT) and hence its COALESCE as HUGEINT regardless of
+    // the output annotation. Restore the slot width and fail on overflow.
+    Ok(checked_cast(
+        scalar_function(anchor, children, ty.clone()),
+        ty,
+    ))
+}
+
 /// Converts a StarRocks `FUNCTION_CALL` into a Substrait expression.
 ///
 /// Functions are allowlisted so an unknown StarRocks builtin fails loudly instead of silently
@@ -585,13 +708,10 @@ fn translate_function_call(
     let anchor = ctx.registry.register_function(urn, mapped);
     if widens_to_bigint {
         let produced = type_mapper::i64_type(node.is_nullable.unwrap_or(true));
-        return Ok(Expression {
-            rex_type: Some(expression::RexType::Cast(Box::new(expression::Cast {
-                r#type: Some(output_type),
-                input: Some(Box::new(scalar_function(anchor, children, produced))),
-                failure_behavior: expression::cast::FailureBehavior::ThrowException as i32,
-            }))),
-        });
+        return Ok(checked_cast(
+            scalar_function(anchor, children, produced),
+            output_type,
+        ));
     }
     Ok(scalar_function(anchor, children, output_type))
 }
@@ -789,13 +909,20 @@ fn translate_cast(node: &TExprNode, children: Vec<Expression>) -> Result<Express
     // Honor StarRocks' declared nullability for the cast target, matching the
     // slot path; default to nullable when the analyzer left it unset.
     let nullable = node.is_nullable.unwrap_or(true);
-    Ok(Expression {
+    Ok(checked_cast(
+        children.into_iter().next().unwrap(),
+        type_mapper::map_type_desc(&node.type_, nullable)?,
+    ))
+}
+
+fn checked_cast(input: Expression, target: Type) -> Expression {
+    Expression {
         rex_type: Some(expression::RexType::Cast(Box::new(expression::Cast {
-            r#type: Some(type_mapper::map_type_desc(&node.type_, nullable)?),
-            input: Some(Box::new(children.into_iter().next().unwrap())),
+            r#type: Some(target),
+            input: Some(Box::new(input)),
             failure_behavior: expression::cast::FailureBehavior::ThrowException as i32,
         }))),
-    })
+    }
 }
 
 /// Converts StarRocks null checks into Substrait `is_null` or `is_not_null`.

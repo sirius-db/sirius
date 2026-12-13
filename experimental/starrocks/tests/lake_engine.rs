@@ -109,6 +109,7 @@ fn translation(path: &str, lake: bool) -> TranslatedPlan {
         lake_scans: vec![],
         store_properties: vec![],
         raw_ranges: vec![],
+        output_stream: None,
     };
     if lake {
         t.lake_scans.push(LakeScanDecl {
@@ -1237,5 +1238,888 @@ mod held {
         ));
         assert_eq!(w.stage(), None);
         zero(&e);
+    }
+
+    fn load_p7_count_pair() -> (
+        TExecPlanFragmentParams,
+        TExecPlanFragmentParams,
+        AssignmentReceipt,
+    ) {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/starrocks-plan-translator/tests/fixtures/lake");
+        let decode = |file: &str| {
+            let bytes = fs::read(base.join(file)).unwrap();
+            TExecPlanFragmentParams::read_from_in_protocol(&mut TBinaryInputProtocol::new(
+                bytes.as_slice(),
+                true,
+            ))
+            .unwrap()
+        };
+        let root = decode("P7-count-pilot-default-0.bin");
+        let sender = decode("P7-count-pilot-default-1.bin");
+        let receipt = AssignmentReceipt::from_manifest(
+            &fs::read_to_string(base.join("receipts/P7-count-pilot-default.json")).unwrap(),
+        )
+        .unwrap();
+        (root, sender, receipt)
+    }
+
+    #[test]
+    fn c6_raw_root_linked_preflight() {
+        use sirius_starrocks_cn::{EngineSteps, StepExecutor};
+
+        let _lock = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), limits());
+        let steps = EngineSteps::new(e.clone());
+        let (root, _sender, receipt) = load_p7_count_pair();
+
+        let project_expr = &root
+            .fragment
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.node_id == 4)
+            .unwrap()
+            .project_node
+            .as_ref()
+            .unwrap()
+            .slot_map
+            .as_ref()
+            .unwrap()[&4]
+            .nodes[0];
+        let fn_call = project_expr.fn_.as_ref().unwrap();
+        let arg_prims: Vec<_> = fn_call
+            .arg_types
+            .iter()
+            .map(|t| {
+                t.types.as_ref().unwrap()[0]
+                    .scalar_type
+                    .as_ref()
+                    .unwrap()
+                    .type_
+            })
+            .collect();
+        let ret_prim = fn_call.ret_type.types.as_ref().unwrap()[0]
+            .scalar_type
+            .as_ref()
+            .unwrap()
+            .type_;
+        let expr_prim = project_expr.type_.types.as_ref().unwrap()[0]
+            .scalar_type
+            .as_ref()
+            .unwrap()
+            .type_;
+        println!(
+            "C6_RAW_ROOT_OPERATOR name={} fid={:?} arity={} arg_types={arg_prims:?} ret_type={ret_prim:?} expr_type={expr_prim:?}",
+            fn_call.name.function_name, fn_call.fid, project_expr.num_children
+        );
+
+        let inputs = [ExchangeInput {
+            node_id: 2,
+            stream_view: "sirius_stream_2".to_string(),
+            names: vec!["c0".to_string()],
+        }];
+        let host = HostConfig {
+            authorized_prefixes: vec!["s3://fixture-bucket-1/".to_string()],
+        };
+        let build_entered = std::sync::atomic::AtomicBool::new(false);
+        let plan = match PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+            &root,
+            &inputs,
+            &host,
+            &receipt.attempt,
+            Some(&receipt),
+        ) {
+            Ok(plan) => plan,
+            Err(err) => {
+                let entered = build_entered.load(std::sync::atomic::Ordering::SeqCst);
+                println!(
+                    "C6_RAW_ROOT_PREFLIGHT stage=translate build_entered={entered} error={err}"
+                );
+                println!("C6_RAW_ROOT_PREFLIGHT_DEBUG error_debug={err:?}");
+                zero(&e);
+                panic!(
+                    "raw P7-count root failed before build (stage=translate, build_entered={entered}): {err}"
+                );
+            }
+        };
+
+        build_entered.store(true, std::sync::atomic::Ordering::SeqCst);
+        let entered = build_entered.load(std::sync::atomic::Ordering::SeqCst);
+        let exec = root.params.as_ref().unwrap();
+        let built = match steps.build(Submission {
+            attempt: AttemptId {
+                query_hi: receipt.attempt.query_hi,
+                query_lo: receipt.attempt.query_lo,
+                epoch: receipt.attempt.epoch,
+            },
+            instance: InstanceId {
+                hi: exec.fragment_instance_id.hi,
+                lo: exec.fragment_instance_id.lo,
+            },
+            plan: Arc::new(plan),
+            stores: None,
+        }) {
+            Ok(built) => built,
+            Err(outcome) => {
+                println!(
+                    "C6_RAW_ROOT_PREFLIGHT stage=build build_entered={entered} outcome={outcome:?}"
+                );
+                zero(&e);
+                panic!("raw P7-count root failed at EngineSteps::build: {outcome:?}");
+            }
+        };
+        println!("C6_RAW_ROOT_PREFLIGHT stage=build_ok build_entered={entered}");
+        assert_eq!(e.usage().built_unrun, 1);
+        steps.release(built);
+        zero(&e);
+    }
+
+    struct LoopbackStore {
+        endpoint: String,
+        runtime: Option<tokio::runtime::Runtime>,
+    }
+
+    impl LoopbackStore {
+        fn start(objects: std::collections::HashMap<String, Vec<u8>>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpSocket;
+
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let objects = Arc::new(objects);
+            let port = runtime.block_on(async {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.set_reuseaddr(true).unwrap();
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let listener = socket.listen(4096).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let objects = objects.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let objects = objects.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut tmp = [0_u8; 1024];
+                            loop {
+                                let header_end = loop {
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break Some(pos);
+                                    }
+                                    match stream.read(&mut tmp).await {
+                                        Ok(0) | Err(_) => break None,
+                                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                    }
+                                };
+                                let Some(pos) = header_end else {
+                                    break;
+                                };
+                                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                                buf.drain(..pos + 4);
+                                let mut lines = head.split("\r\n");
+                                let Some(req_line) = lines.next() else {
+                                    break;
+                                };
+                                let mut parts = req_line.split_whitespace();
+                                let method = parts.next().unwrap_or("");
+                                let target = parts.next().unwrap_or("");
+                                let mut range_hdr: Option<String> = None;
+                                for line in lines {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("range")
+                                    {
+                                        range_hdr = Some(v.trim().to_string());
+                                    }
+                                }
+                                if target.contains("list-type=2") {
+                                    let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult></ListBucketResult>";
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                        xml.len()
+                                    );
+                                    if stream.write_all(resp.as_bytes()).await.is_err()
+                                        || stream.write_all(xml).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let path = target.split('?').next().unwrap_or("");
+                                let Some(data) = objects.get(path) else {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                                        )
+                                        .await;
+                                    continue;
+                                };
+                                let mut lo = 0_usize;
+                                let mut hi = data.len() - 1;
+                                let mut partial = false;
+                                if let Some(rng) = range_hdr.as_deref()
+                                    && let Some(bounds) = rng.strip_prefix("bytes=")
+                                    && let Some((a, b)) = bounds.split_once('-')
+                                {
+                                    partial = true;
+                                    if a.is_empty() {
+                                        let suffix: usize = b.parse().unwrap_or(0);
+                                        lo = data.len().saturating_sub(suffix);
+                                    } else {
+                                        lo = a.parse().unwrap_or(0);
+                                        if !b.is_empty() {
+                                            hi = b.parse::<usize>().unwrap_or(hi).min(hi);
+                                        }
+                                    }
+                                }
+                                if lo > hi || hi >= data.len() {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                let len = hi - lo + 1;
+                                let status = if partial {
+                                    "206 Partial Content"
+                                } else {
+                                    "200 OK"
+                                };
+                                let range_line = if partial {
+                                    format!("Content-Range: bytes {lo}-{hi}/{}\r\n", data.len())
+                                } else {
+                                    String::new()
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nETag: \"c6-etag\"\r\n{range_line}Content-Length: {len}\r\nConnection: keep-alive\r\n\r\n"
+                                );
+                                if stream.write_all(resp.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                if method != "HEAD"
+                                    && stream.write_all(&data[lo..=hi]).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                port
+            });
+            Self {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                runtime: Some(runtime),
+            }
+        }
+    }
+
+    impl Drop for LoopbackStore {
+        fn drop(&mut self) {
+            if let Some(rt) = self.runtime.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ObservedBatch {
+        cols: usize,
+        dt: DataType,
+        values: Vec<Option<i64>>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct ObservedTrace {
+        builds_root: Vec<Result<(), LakeOutcome>>,
+        builds_sender: Vec<Result<(), LakeOutcome>>,
+        runs_sender: Vec<Result<(), LakeOutcome>>,
+        runs_root: Vec<Result<(), LakeOutcome>>,
+        relays: Vec<Result<usize, LakeOutcome>>,
+        takes: Vec<Result<usize, LakeOutcome>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ObservedSteps {
+        inner: Arc<sirius_starrocks_cn::EngineSteps>,
+        trace: Arc<Mutex<ObservedTrace>>,
+        observed_arrow: Arc<Mutex<Vec<ObservedBatch>>>,
+    }
+
+    struct ObservedBuilt {
+        inner: sirius_starrocks_cn::EngineBuilt,
+        producer: bool,
+    }
+
+    impl ObservedSteps {
+        fn new(e: Arc<SiriusEngine>) -> Self {
+            Self {
+                inner: Arc::new(sirius_starrocks_cn::EngineSteps::new(e)),
+                trace: Arc::default(),
+                observed_arrow: Arc::default(),
+            }
+        }
+    }
+
+    impl sirius_starrocks_cn::StepExecutor for ObservedSteps {
+        type Built = ObservedBuilt;
+
+        fn build(&self, s: Submission) -> Result<ObservedBuilt, LakeOutcome> {
+            let producer = !s.plan.lake_scans.is_empty();
+            let res = self.inner.build(s);
+            let outcome = res.as_ref().map(|_| ()).map_err(|&err| err);
+            {
+                let mut trace = self.trace.lock().unwrap();
+                if producer {
+                    trace.builds_sender.push(outcome);
+                } else {
+                    trace.builds_root.push(outcome);
+                }
+            }
+            res.map(|inner| ObservedBuilt { inner, producer })
+        }
+
+        fn prepare(&self, b: &ObservedBuilt) -> Result<(), LakeOutcome> {
+            self.inner.prepare(&b.inner)
+        }
+
+        fn run(&self, b: &ObservedBuilt) -> Result<(), LakeOutcome> {
+            let res = self.inner.run(&b.inner);
+            {
+                let mut trace = self.trace.lock().unwrap();
+                if b.producer {
+                    trace.runs_sender.push(res);
+                } else {
+                    trace.runs_root.push(res);
+                }
+            }
+            res
+        }
+
+        fn relay(
+            &self,
+            from: &ObservedBuilt,
+            source_stream_id: u64,
+            to: &ObservedBuilt,
+            input_stream_id: u64,
+            sender_id: u32,
+        ) -> Result<usize, LakeOutcome> {
+            let res = self.inner.relay(
+                &from.inner,
+                source_stream_id,
+                &to.inner,
+                input_stream_id,
+                sender_id,
+            );
+            self.trace.lock().unwrap().relays.push(res);
+            res
+        }
+
+        fn take_result(&self, b: &ObservedBuilt) -> Result<FragmentResult, LakeOutcome> {
+            use arrow_array::Array;
+            let res = self.inner.take_result(&b.inner);
+            self.trace
+                .lock()
+                .unwrap()
+                .takes
+                .push(res.as_ref().map(|r| r.batches().len()).map_err(|&err| err));
+            let result = res?;
+            for batch in result.batches() {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let ncols = batch.num_columns();
+                let dt = batch.schema().field(0).data_type().clone();
+                let vals = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .map(|arr| {
+                        (0..arr.len())
+                            .map(|i| (!arr.is_null(i)).then(|| arr.value(i)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.observed_arrow.lock().unwrap().push(ObservedBatch {
+                    cols: ncols,
+                    dt,
+                    values: vals,
+                });
+            }
+            Ok(result)
+        }
+
+        fn release(&self, b: ObservedBuilt) {
+            self.inner.release(b.inner);
+        }
+    }
+
+    #[test]
+    fn c6_linked_value_controls() {
+        use sirius_starrocks_cn::{
+            ControllerLimits, FetchReply, LakeHost, QueryController, ReceiptSource, SystemClock,
+        };
+
+        struct SingleReceipt(Arc<AssignmentReceipt>);
+        impl ReceiptSource for SingleReceipt {
+            fn receipt_for(
+                &self,
+                a: &AttemptId,
+                _: &TExecPlanFragmentParams,
+            ) -> Option<Arc<AssignmentReceipt>> {
+                (a.epoch == self.0.attempt.epoch).then(|| self.0.clone())
+            }
+        }
+
+        let _lock = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), limits());
+
+        let write_nullable_i64 = |name: &str, rows: Vec<Option<i64>>| -> Vec<u8> {
+            let file = dir.path().join(format!("{name}.parquet"));
+            let values: ArrayRef = Arc::new(Int64Array::from(rows));
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
+            let mut writer =
+                ArrowWriter::try_new(fs::File::create(&file).unwrap(), schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            fs::read(&file).unwrap()
+        };
+
+        let mut objects = std::collections::HashMap::new();
+        objects.insert(
+            "/fixture-bucket-1/plain/two_four.parquet".to_string(),
+            write_nullable_i64("two_four", vec![Some(2), Some(4)]),
+        );
+        objects.insert(
+            "/fixture-bucket-1/plain/all_null.parquet".to_string(),
+            write_nullable_i64("all_null", vec![None, None]),
+        );
+        objects.insert(
+            "/fixture-bucket-1/plain/max_zero.parquet".to_string(),
+            write_nullable_i64("max_zero", vec![Some(i64::MAX), Some(0)]),
+        );
+        objects.insert(
+            "/fixture-bucket-1/plain/overflow.parquet".to_string(),
+            write_nullable_i64("overflow", vec![Some(i64::MAX), Some(1)]),
+        );
+        let store = LoopbackStore::start(objects.clone());
+
+        let (raw_root, raw_sender, raw_receipt) = load_p7_count_pair();
+        let root_exec = raw_root.params.as_ref().unwrap();
+        let root_id = InstanceId {
+            hi: root_exec.fragment_instance_id.hi,
+            lo: root_exec.fragment_instance_id.lo,
+        };
+
+        let cells: serde_json::Value = serde_json::from_str(include_str!(
+            "../crates/starrocks-plan-translator/tests/fixtures/lake/assignments.json"
+        ))
+        .unwrap();
+        let hex = cells["P1-default"]["wire"][1].as_str().unwrap();
+        let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+        assert!(tail.is_empty());
+        let sender_bytes: Vec<u8> = pairs
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let sender_template = TExecPlanFragmentParams::read_from_in_protocol(
+            &mut TBinaryInputProtocol::new(sender_bytes.as_slice(), true),
+        )
+        .unwrap();
+
+        let make_bigint_sender =
+            |key: Option<&str>| -> (TExecPlanFragmentParams, AssignmentReceipt) {
+                let mut sender = sender_template.clone();
+                let slots = sender
+                    .desc_tbl
+                    .as_mut()
+                    .unwrap()
+                    .slot_descriptors
+                    .as_mut()
+                    .unwrap();
+                slots.retain(|s| s.col_name.as_deref() == Some("id"));
+                assert_eq!(slots.len(), 1);
+                let tuple_id = slots[0].parent.unwrap();
+                let slot_id = slots[0].id.unwrap();
+                let slot_ty = slots[0].slot_type.clone().unwrap();
+
+                let mut proj_expr = raw_root
+                    .fragment
+                    .as_ref()
+                    .unwrap()
+                    .output_exprs
+                    .as_ref()
+                    .unwrap()[0]
+                    .clone();
+                proj_expr.nodes[0].type_ = slot_ty;
+                let sr = proj_expr.nodes[0].slot_ref.as_mut().unwrap();
+                sr.tuple_id = tuple_id;
+                sr.slot_id = slot_id;
+                let frag = sender.fragment.as_mut().unwrap();
+                frag.output_exprs = Some(vec![proj_expr]);
+                frag.output_sink
+                    .as_mut()
+                    .unwrap()
+                    .stream_sink
+                    .as_mut()
+                    .unwrap()
+                    .dest_node_id = 2;
+
+                for node in &mut frag.plan.as_mut().unwrap().nodes {
+                    if let Some(hdfs) = node.hdfs_scan_node.as_mut() {
+                        let props = hdfs
+                            .cloud_configuration
+                            .as_mut()
+                            .unwrap()
+                            .cloud_properties
+                            .as_mut()
+                            .unwrap();
+                        props.insert("aws.s3.endpoint".to_string(), store.endpoint.clone());
+                        props.insert("aws.s3.enable_ssl".to_string(), "false".to_string());
+                    }
+                }
+
+                let root_member = raw_receipt
+                    .members
+                    .iter()
+                    .find(|m| m.role == MemberRole::Root)
+                    .unwrap();
+                let sender_member = raw_receipt
+                    .members
+                    .iter()
+                    .find(|m| m.role == MemberRole::Sender)
+                    .unwrap();
+                let ex = sender.params.as_mut().unwrap();
+                ex.query_id =
+                    TUniqueId::new(raw_receipt.attempt.query_hi, raw_receipt.attempt.query_lo);
+                ex.fragment_instance_id =
+                    TUniqueId::new(sender_member.instance.0, sender_member.instance.1);
+                ex.destinations.as_mut().unwrap()[0].fragment_instance_id =
+                    TUniqueId::new(root_member.instance.0, root_member.instance.1);
+                ex.node_to_per_driver_seq_scan_ranges = None;
+
+                let mut receipt = raw_receipt.clone();
+                match key {
+                    Some(k) => {
+                        let size = objects[k].len() as u64;
+                        let uri =
+                            format!("s3://fixture-bucket-1{}", &k["/fixture-bucket-1".len()..]);
+                        let range = ex
+                            .per_node_scan_ranges
+                            .get_mut(&0)
+                            .unwrap()
+                            .first_mut()
+                            .unwrap()
+                            .scan_range
+                            .hdfs_scan_range
+                            .as_mut()
+                            .unwrap();
+                        range.full_path = Some(uri.clone());
+                        range.offset = Some(0);
+                        range.length = Some(size as i64);
+                        range.file_length = Some(size as i64);
+                        receipt.scans[0].ranges = vec![RangeEvidence {
+                            location: uri.clone(),
+                            offset: 0,
+                            length: size as i64,
+                        }];
+                        receipt.scans[0].source = ScanSource::PlainFiles {
+                            immutable: true,
+                            inventory: vec![FileEvidence {
+                                location: uri,
+                                size,
+                                strong_etag: None,
+                            }],
+                            exact_names: vec!["id".to_string()],
+                        };
+                    }
+                    None => {
+                        ex.per_node_scan_ranges.clear();
+                        receipt.scans[0].ranges = vec![];
+                        receipt.scans[0].source = ScanSource::PlainFiles {
+                            immutable: true,
+                            inventory: vec![],
+                            exact_names: vec!["id".to_string()],
+                        };
+                    }
+                }
+                (sender, receipt)
+            };
+
+        let make_group = |receipt: AssignmentReceipt| {
+            let steps = ObservedSteps::new(e.clone());
+            let here = receipt.members[0].address;
+            let epoch = receipt.attempt.epoch;
+            let source: Arc<dyn ReceiptSource> = Arc::new(SingleReceipt(Arc::new(receipt)));
+            let host_cfg = HostConfig {
+                authorized_prefixes: vec!["s3://fixture-bucket-1/".to_string()],
+            };
+            let host = LakeHost {
+                config: host_cfg.clone(),
+                epoch,
+                receipts: Some(source.clone()),
+            };
+            let controller = QueryController::new(
+                steps.clone(),
+                SystemClock,
+                source,
+                ControllerLimits::default(),
+                here,
+            )
+            .with_host(host_cfg, epoch);
+            let svc =
+                ServiceAdapter::with_controller(e.clone(), e.clone(), host, controller.clone());
+            (svc, controller, steps)
+        };
+
+        // Value & Arrow-type + MySQL-wire controls: [2,4] -> 6, [NULL,NULL] -> 0, [] -> 0, [i64::MAX,0] -> i64::MAX.
+        for (key, expected_val, expected_text, require_nonempty_relay) in [
+            (
+                Some("/fixture-bucket-1/plain/two_four.parquet"),
+                6_i64,
+                "6",
+                true,
+            ),
+            (
+                Some("/fixture-bucket-1/plain/all_null.parquet"),
+                0_i64,
+                "0",
+                true,
+            ),
+            (None, 0_i64, "0", false),
+            (
+                Some("/fixture-bucket-1/plain/max_zero.parquet"),
+                i64::MAX,
+                "9223372036854775807",
+                true,
+            ),
+        ] {
+            let (sender, receipt) = make_bigint_sender(key);
+            let (svc, controller, steps) = make_group(receipt);
+            let r_status = svc.exec(&raw_root);
+            assert_eq!(r_status.status_code, 0, "{:?}", r_status.error_msgs);
+            let s_status = svc.exec(&sender);
+            assert_eq!(s_status.status_code, 0, "{:?}", s_status.error_msgs);
+
+            let trace = steps.trace.lock().unwrap().clone();
+            assert_eq!(trace.builds_root, vec![Ok(())]);
+            assert_eq!(trace.builds_sender, vec![Ok(())]);
+            assert_eq!(trace.runs_sender, vec![Ok(())]);
+            assert_eq!(trace.runs_root, vec![Ok(())]);
+            let [Ok(moved)] = trace.relays.as_slice() else {
+                panic!(
+                    "expected one successful relay for {key:?}, got {:?}",
+                    trace.relays
+                );
+            };
+            if require_nonempty_relay {
+                assert!(
+                    *moved > 0,
+                    "expected nonempty relay for {key:?}, got {moved}"
+                );
+            }
+            assert_eq!(trace.takes.len(), 1);
+            assert!(trace.takes[0].is_ok());
+            if key == Some("/fixture-bucket-1/plain/max_zero.parquet") {
+                println!(
+                    "C6OV_BOUNDARY_OK case=max_zero moved_batches={moved} trace={trace:?} expected={expected_text}"
+                );
+            }
+
+            assert_eq!(
+                *steps.observed_arrow.lock().unwrap(),
+                vec![ObservedBatch {
+                    cols: 1,
+                    dt: DataType::Int64,
+                    values: vec![Some(expected_val)],
+                }],
+                "Arrow FragmentResult must be 1 Int64 column with exact value for {key:?}"
+            );
+
+            let (wire, attachment) = svc.fetch(&root_id);
+            assert_eq!(wire.status.status_code, 0, "{:?}", wire.status.error_msgs);
+            let batch = TResultBatch::read_from_in_protocol(&mut TBinaryInputProtocol::new(
+                attachment.as_slice(),
+                true,
+            ))
+            .unwrap();
+            assert_eq!(batch.rows.len(), 1);
+            let row = &batch.rows[0];
+            assert_ne!(row[0], 0xFB, "expected non-NULL MySQL cell");
+            assert_eq!(row[0] as usize, row.len() - 1);
+            assert_eq!(std::str::from_utf8(&row[1..]).unwrap(), expected_text);
+
+            let (end, rest) = svc.fetch(&root_id);
+            assert_eq!(end.status.status_code, 0);
+            assert_eq!(end.eos, Some(true));
+            assert!(rest.is_empty());
+            assert_eq!(controller.usage().parked_owners, 0);
+            drop((svc, controller, steps));
+            zero(&e);
+        }
+
+        // Overflow control: [i64::MAX, 1] must succeed through sender build/run and nonempty relay,
+        // then fail in the real root EngineSteps::run with no take_result or rows.
+        {
+            let (sender, receipt) =
+                make_bigint_sender(Some("/fixture-bucket-1/plain/overflow.parquet"));
+            let (svc, controller, steps) = make_group(receipt);
+            let r_status = svc.exec(&raw_root);
+            assert_eq!(r_status.status_code, 0, "{:?}", r_status.error_msgs);
+            assert_eq!(steps.trace.lock().unwrap().builds_root, vec![Ok(())]);
+            let s_status = svc.exec(&sender);
+            assert_ne!(
+                s_status.status_code, 0,
+                "HUGEINT->BIGINT overflow must fail rather than wrap or return NULL"
+            );
+
+            let trace = steps.trace.lock().unwrap().clone();
+            assert_eq!(trace.builds_root, vec![Ok(())]);
+            assert_eq!(trace.builds_sender, vec![Ok(())]);
+            assert_eq!(trace.runs_sender, vec![Ok(())]);
+            let [Ok(moved)] = trace.relays.as_slice() else {
+                panic!(
+                    "expected one successful relay before overflow, got {:?}",
+                    trace.relays
+                );
+            };
+            assert!(
+                *moved > 0,
+                "expected nonempty relay before overflow, got {moved}"
+            );
+            let [Err(root_err)] = trace.runs_root.as_slice() else {
+                panic!(
+                    "expected real root EngineSteps::run to return Err on overflow, got {:?}",
+                    trace.runs_root
+                );
+            };
+            assert!(
+                matches!(root_err.class, LakeClassKind::Failed),
+                "unexpected overflow class: {root_err:?}"
+            );
+            assert!(
+                matches!(root_err.reason, ReasonCode::Engine(_)),
+                "unexpected overflow reason domain: {root_err:?}"
+            );
+            assert_eq!(root_err.phase, 4);
+            assert!(
+                trace.takes.is_empty(),
+                "take_result must not be called after failed root run: {:?}",
+                trace.takes
+            );
+
+            let (wire, attachment) = svc.fetch(&root_id);
+            assert_ne!(wire.status.status_code, 0);
+            assert!(attachment.is_empty(), "overflow leaked result rows");
+            let Some(Completion::AcceptedFailure(disp)) = svc.disposition(&root_id) else {
+                panic!(
+                    "expected AcceptedFailure on overflow, got {:?}",
+                    svc.disposition(&root_id)
+                );
+            };
+            assert_eq!(
+                disp, *root_err,
+                "service AcceptedFailure must match real root run error"
+            );
+            println!(
+                "C6OV_BOUNDARY_OVERFLOW case=max_one moved_batches={moved} root_err={root_err:?} sender_status={} sender_msgs={:?} fetch_status={} fetch_msgs={:?}",
+                s_status.status_code,
+                s_status.error_msgs,
+                wire.status.status_code,
+                wire.status.error_msgs
+            );
+            assert!(steps.observed_arrow.lock().unwrap().is_empty());
+            assert_eq!(controller.usage().parked_owners, 0);
+            drop((svc, controller, steps));
+            zero(&e);
+        }
+
+        // Genuine unmodified P7-count pair in both arrival orders: always cn_lake_unsupported_scan, no root run/relay/rows.
+        {
+            let (svc, controller, steps) = make_group(raw_receipt.clone());
+            let r_status = svc.exec(&raw_root);
+            assert_eq!(r_status.status_code, 0, "{:?}", r_status.error_msgs);
+            assert_eq!(steps.trace.lock().unwrap().builds_root, vec![Ok(())]);
+            let s_status = svc.exec(&raw_sender);
+            assert_ne!(s_status.status_code, 0);
+            assert!(
+                s_status
+                    .error_msgs
+                    .join(" ")
+                    .contains("cn_lake_unsupported_scan"),
+                "{:?}",
+                s_status.error_msgs
+            );
+            let (wire, attachment) = svc.fetch(&root_id);
+            assert_ne!(wire.status.status_code, 0);
+            assert!(attachment.is_empty());
+            assert!(
+                wire.status.error_msgs.join(" ").contains(
+                    "declared scan failed: unsupported, cn_lake_unsupported_scan, phase 2"
+                ),
+                "{:?}",
+                wire.status.error_msgs
+            );
+            let trace = steps.trace.lock().unwrap().clone();
+            assert!(trace.builds_sender.is_empty());
+            assert!(trace.runs_root.is_empty());
+            assert!(trace.relays.is_empty());
+            assert!(trace.takes.is_empty());
+            assert_eq!(controller.usage().parked_owners, 0);
+            drop((svc, controller, steps));
+            zero(&e);
+        }
+        {
+            let (svc, controller, steps) = make_group(raw_receipt.clone());
+            let s_status = svc.exec(&raw_sender);
+            assert_ne!(s_status.status_code, 0);
+            assert!(
+                s_status
+                    .error_msgs
+                    .join(" ")
+                    .contains("cn_lake_unsupported_scan"),
+                "{:?}",
+                s_status.error_msgs
+            );
+            assert!(steps.trace.lock().unwrap().builds_root.is_empty());
+            let attempt = AttemptId {
+                query_hi: raw_receipt.attempt.query_hi,
+                query_lo: raw_receipt.attempt.query_lo,
+                epoch: raw_receipt.attempt.epoch,
+            };
+            assert!(matches!(
+                controller.fetch(attempt, root_id),
+                FetchReply::Failed(o)
+                    if o.reason == ReasonCode::Cn(CnReason::UNSUPPORTED_SCAN) && o.phase == 2
+            ));
+            let r_status = svc.exec(&raw_root);
+            assert_ne!(r_status.status_code, 0);
+            assert!(
+                r_status.error_msgs.join(" ").contains(
+                    "declared scan refused: unsupported, cn_lake_unsupported_scan, phase 2"
+                ),
+                "{:?}",
+                r_status.error_msgs
+            );
+            let trace = steps.trace.lock().unwrap().clone();
+            assert!(trace.builds_root.is_empty());
+            assert!(trace.builds_sender.is_empty());
+            assert!(trace.runs_root.is_empty());
+            assert!(trace.relays.is_empty());
+            assert!(trace.takes.is_empty());
+            drop((svc, controller, steps));
+            zero(&e);
+        }
     }
 }

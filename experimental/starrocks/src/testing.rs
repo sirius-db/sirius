@@ -11,14 +11,25 @@ use starrocks_thrift::internal_service::{TExecBatchPlanFragmentsParams, TExecPla
 use crate::compute_node_service::SiriusComputeNodeService;
 use crate::fragment_executor::FragmentExecutor;
 use crate::lake_host::LakeHost;
-use crate::lake_submit::{Completion, EngineCapability, InstanceId};
+use crate::lake_submit::{AttemptId, Completion, EngineCapability, InstanceId, Submission};
 pub use crate::proto::starrocks::{PFetchDataResult, StatusPb};
+use crate::query_controller::{Clock, DispatchReply, QueryController, StepExecutor};
 use crate::result_store::FragmentInstanceId;
 
 #[cfg(feature = "sirius-engine")]
 pub use worker::{Witness, witness};
 #[cfg(feature = "sirius-engine")]
 pub(crate) use worker::{WitnessState, Witnesses};
+
+/// Drives the admission of a first scanning member of an attempt with `submission` alone: its
+/// set of stores is selected, its fragment is built and its acceptance is committed, as for a
+/// member that arrives, without a second scanning member in the graph.
+pub fn admit_scanning_candidate<E: StepExecutor + 'static, C: Clock + 'static>(
+    controller: &QueryController<E, C>,
+    submission: Submission,
+) -> DispatchReply {
+    controller.admit_candidate(submission)
+}
 
 /// A translation that stands in for the translator's.
 pub type Translate =
@@ -35,6 +46,13 @@ pub struct AdapterCounters {
     pub submits: usize,
     /// Calls of the executor's `execute`.
     pub executes: usize,
+}
+
+/// Scheduling points around registration of a group root for later completion. Neither
+/// callback holds a service or controller lock; both are inside the root's pending dispatch.
+pub trait GroupRootHandoff: std::fmt::Debug + Send + Sync {
+    fn before_register(&self, attempt: AttemptId, instance: InstanceId);
+    fn after_register(&self, attempt: AttemptId, instance: InstanceId);
 }
 
 /// The real service with an injected translation: single dispatch, batch dispatch and fetch.
@@ -67,6 +85,26 @@ impl ServiceAdapter {
         Self {
             service: SiriusComputeNodeService::with_engine(executor, capability, false, lake_host),
         }
+    }
+
+    /// As [`ServiceAdapter::with_lake_host`] with the switch for declared scans on, and with
+    /// `controller` underneath for the attempts that have two instances on this node: the
+    /// service a compute node runs for them, with its encoder and its store of results.
+    pub fn with_controller<E: StepExecutor + 'static, C: Clock + 'static>(
+        executor: Arc<dyn FragmentExecutor>,
+        capability: Arc<dyn EngineCapability>,
+        lake_host: LakeHost,
+        controller: QueryController<E, C>,
+    ) -> Self {
+        Self {
+            service: SiriusComputeNodeService::with_engine(executor, capability, true, lake_host)
+                .with_group(Arc::new(controller)),
+        }
+    }
+
+    /// Observes the handoff without supplying a dispatch reply or fetch result.
+    pub fn observe_group_root(&mut self, observer: Arc<dyn GroupRootHandoff>) {
+        self.service.observe_group_root(observer);
     }
 
     /// A single dispatch, and the status its reply carries.

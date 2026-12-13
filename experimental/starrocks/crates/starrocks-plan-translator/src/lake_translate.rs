@@ -17,6 +17,7 @@ use starrocks_thrift::descriptors::{TDescriptorTable, THdfsFileFormat, TTableDes
 use starrocks_thrift::internal_service::{
     TExecPlanFragmentParams, TPlanFragmentExecParams, TScanRangeParams,
 };
+use starrocks_thrift::partitions::TPartitionType;
 use starrocks_thrift::plan_nodes::{
     THdfsScanNode, THdfsScanRange, TIcebergDeleteFile, TPlan, TPlanNode, TPlanNodeType,
 };
@@ -32,8 +33,8 @@ use crate::lake::{
 };
 use crate::lake_evidence::{
     AssignmentReceipt, AttemptKey, CatalogKind, DeleteKindEvidence, EdgeEvidence, FieldEvidence,
-    FieldSource, FileEvidence, HostConfig, MemberRole, QUALIFIED_FE_BUILD, ScanEvidence,
-    ScanSource,
+    FieldSource, FileEvidence, HostConfig, MemberEvidence, MemberRole, QUALIFIED_FE_BUILD,
+    ScanEvidence, ScanSource,
 };
 use crate::{RangeMap, RawRange};
 
@@ -43,6 +44,8 @@ pub(crate) struct LakeInputs<'a> {
     /// The ticket of the attempt, selected independently of the receipt.
     pub(crate) attempt: &'a AttemptKey,
     pub(crate) receipt: Option<&'a AssignmentReceipt>,
+    /// The exchanges of the fragment that the caller bound to an input stream.
+    pub(crate) bound_exchanges: Vec<i32>,
 }
 
 /// The declared scans of a fragment.
@@ -164,6 +167,81 @@ fn reconcile_assignments(exec: &TPlanFragmentExecParams, plan: &TPlan) -> Result
     Ok(())
 }
 
+/// Checks assignment and membership evidence before any descriptor is used. `None` is an
+/// ordinary fragment, not evidence that the fragment is the receiver of a gather.
+fn qualify_fragment<'p, 'r>(
+    params: &'p TExecPlanFragmentParams,
+    plan: &TPlan,
+    nodes: &[&TPlanNode],
+    inputs: &LakeInputs<'r>,
+) -> Result<Option<(&'p TPlanFragmentExecParams, &'r AssignmentReceipt)>> {
+    // The id of a scan of a lake table is the id of no other node of the plan: a range that is
+    // assigned to it has one owner.
+    for node in nodes {
+        let owners = plan
+            .nodes
+            .iter()
+            .filter(|other| other.node_id == node.node_id);
+        if owners.count() != 1 {
+            return Err(invalid(node.node_id, "node_id"));
+        }
+    }
+    if let Some(exec) = params.params.as_ref() {
+        reconcile_assignments(exec, plan)?;
+    }
+    let Some(receipt) = inputs.receipt else {
+        return match nodes.first() {
+            None => Ok(None),
+            Some(node) => Err(missing(Some(node.node_id), "receipt")),
+        };
+    };
+    if nodes.is_empty() && receipt.scans.is_empty() {
+        // A receipt that declares no scan is no evidence of a producer. The one standalone
+        // instance keeps the ordinary path; a member of an attempt of several is refused
+        // here, before anything of its fragment is admitted without the checks below.
+        if receipt.members.len() > 1 {
+            return Err(missing(None, "receipt.scans"));
+        }
+        return Ok(None);
+    }
+    let exec = params.params.as_ref().ok_or(TranslateError::MissingField {
+        context: "TExecPlanFragmentParams",
+        field: "params",
+    })?;
+    let instance = (exec.fragment_instance_id.hi, exec.fragment_instance_id.lo);
+    qualify_attempt(params, plan, inputs, receipt, instance)?;
+    // The scans the receipt gives this instance are scans of this fragment. In a gather the
+    // receipt also holds the scans of the other instance.
+    for evidence in receipt
+        .scans
+        .iter()
+        .filter(|scan| scan.instance == instance)
+    {
+        if !nodes.iter().any(|node| node.node_id == evidence.node_id) {
+            return Err(invalid(evidence.node_id, "receipt.scans.node_id"));
+        }
+    }
+    Ok(Some((exec, receipt)))
+}
+
+/// The caller found no lake scan nodes. Reuse the checks that can refuse even a scanless
+/// fragment, including stray assignments when no receipt was supplied.
+pub(super) fn qualifies_scanless_receiver(
+    params: &TExecPlanFragmentParams,
+    plan: &TPlan,
+    inputs: &LakeInputs<'_>,
+) -> Result<bool> {
+    let Some((_, receipt)) = qualify_fragment(params, plan, &[], inputs)? else {
+        return Ok(false);
+    };
+    let [first, second] = receipt.members.as_slice() else {
+        return Ok(false);
+    };
+    Ok(has_result_sink(params)
+        && inputs.bound_exchanges.len() == 1
+        && first.address == second.address)
+}
+
 /// Declares the scans of the fragment's `HDFS_SCAN_NODE`s, or refuses the fragment. A fragment
 /// that has no such node and belongs to no attempt with declared scans is left as it is.
 pub(crate) fn bind(
@@ -178,41 +256,10 @@ pub(crate) fn bind(
         .iter()
         .filter(|node| node.node_type == TPlanNodeType::HDFS_SCAN_NODE)
         .collect();
-    // The id of a scan of a lake table is the id of no other node of the plan: a range that is
-    // assigned to it has one owner.
-    for node in &nodes {
-        let owners = plan
-            .nodes
-            .iter()
-            .filter(|other| other.node_id == node.node_id);
-        if owners.count() != 1 {
-            return Err(invalid(node.node_id, "node_id"));
-        }
-    }
-    if let Some(exec) = params.params.as_ref() {
-        reconcile_assignments(exec, plan)?;
-    }
-    let Some(receipt) = inputs.receipt else {
-        return match nodes.first() {
-            None => Ok(LakeBinding::default()),
-            Some(node) => Err(missing(Some(node.node_id), "receipt")),
-        };
-    };
-    if nodes.is_empty() && receipt.scans.is_empty() {
+    let Some((exec, receipt)) = qualify_fragment(params, plan, &nodes, inputs)? else {
         return Ok(LakeBinding::default());
-    }
-    let exec = params.params.as_ref().ok_or(TranslateError::MissingField {
-        context: "TExecPlanFragmentParams",
-        field: "params",
-    })?;
+    };
     let instance = (exec.fragment_instance_id.hi, exec.fragment_instance_id.lo);
-    qualify_attempt(params, plan, inputs, receipt, instance)?;
-    for evidence in &receipt.scans {
-        if !nodes.iter().any(|node| node.node_id == evidence.node_id) {
-            return Err(invalid(evidence.node_id, "receipt.scans.node_id"));
-        }
-    }
-
     let mut binding = LakeBinding::default();
     let mut settings: Option<StoreSettings> = None;
     for node in nodes {
@@ -277,8 +324,9 @@ pub(crate) fn bind(
 }
 
 /// What holds for the attempt as a whole: the receipt is of this ticket, the frontend is the
-/// qualified one, the host designated where scans may read, and the fragment is the one
-/// complete, standalone instance of the attempt.
+/// qualified one, the host designated where scans may read, and the fragment is a member of
+/// one of the two graphs that are served: the one, standalone instance of an attempt, or one
+/// of the two instances of a gather.
 fn qualify_attempt(
     params: &TExecPlanFragmentParams,
     plan: &TPlan,
@@ -312,33 +360,61 @@ fn qualify_attempt(
     if inputs.host.authorized_prefixes.is_empty() {
         return Err(missing(None, "host.authorized_prefixes"));
     }
-    let [member] = receipt.members.as_slice() else {
-        return Err(topology("receipt.members"));
-    };
+    match receipt.members.as_slice() {
+        [member] => qualify_standalone(params, plan, receipt, member, instance),
+        [first, second] => {
+            let members = (first, second);
+            qualify_gather(params, plan, inputs, receipt, members, instance)
+        }
+        _ => Err(topology("receipt.members")),
+    }
+}
+
+/// Whether the compute node serves everything an instance needs of it.
+fn served(member: &MemberEvidence) -> bool {
+    member
+        .required_services
+        .iter()
+        .all(|service| service == "brpc")
+}
+
+/// Whether the fragment's sink is the result sink of a query.
+fn has_result_sink(params: &TExecPlanFragmentParams) -> bool {
+    params
+        .fragment
+        .as_ref()
+        .and_then(|fragment| fragment.output_sink.as_ref())
+        .is_some_and(|sink| sink.type_ == TDataSinkType::RESULT_SINK)
+}
+
+/// The exchanges a fragment receives from.
+fn exchanges(plan: &TPlan) -> Vec<&TPlanNode> {
+    plan.nodes
+        .iter()
+        .filter(|node| node.node_type == TPlanNodeType::EXCHANGE_NODE)
+        .collect()
+}
+
+/// The one, complete, standalone instance of an attempt: a root with a result sink that
+/// receives from no one and sends to no one.
+fn qualify_standalone(
+    params: &TExecPlanFragmentParams,
+    plan: &TPlan,
+    receipt: &AssignmentReceipt,
+    member: &MemberEvidence,
+    instance: (i64, i64),
+) -> Result<()> {
     if member.role != MemberRole::Root || member.sends_to.is_some() || member.exchange_id.is_some()
     {
         return Err(topology("receipt.members.role"));
     }
-    if member
-        .required_services
-        .iter()
-        .any(|service| service != "brpc")
-    {
+    if !served(member) {
         return Err(topology("receipt.members.required_services"));
     }
-    if plan
-        .nodes
-        .iter()
-        .any(|node| node.node_type == TPlanNodeType::EXCHANGE_NODE)
-    {
+    if !exchanges(plan).is_empty() {
         return Err(topology("EXCHANGE_NODE"));
     }
-    let result_sink = params
-        .fragment
-        .as_ref()
-        .and_then(|fragment| fragment.output_sink.as_ref())
-        .is_some_and(|sink| sink.type_ == TDataSinkType::RESULT_SINK);
-    if !result_sink {
+    if !has_result_sink(params) {
         return Err(topology("output_sink"));
     }
     // What the request says of the attempt does not contradict its one member: it is the
@@ -348,12 +424,7 @@ fn qualify_attempt(
         if exec.instances_number.is_some_and(|count| count != 1) {
             return Err(contradicts("instances_number"));
         }
-        if exec.num_senders.is_some_and(|count| count != 1) {
-            return Err(contradicts("num_senders"));
-        }
-        if exec.sender_id.is_some_and(|id| id != 0) {
-            return Err(contradicts("sender_id"));
-        }
+        only_sender(exec)?;
         if exec
             .destinations
             .as_ref()
@@ -374,8 +445,155 @@ fn qualify_attempt(
     Ok(())
 }
 
+/// An instance is the only sender of its fragment, the first, where the request says so.
+fn only_sender(exec: &TPlanFragmentExecParams) -> Result<()> {
+    if exec.num_senders.is_some_and(|count| count != 1) {
+        return Err(contradicts("num_senders"));
+    }
+    if exec.sender_id.is_some_and(|id| id != 0) {
+        return Err(contradicts("sender_id"));
+    }
+    Ok(())
+}
+
+/// One of the two instances of a gather: a root with a result sink and no scan, and the one
+/// sender that scans and sends everything it produces to the root's one exchange, unpartitioned
+/// and unmerged. The receipt says who is who; a fragment that is not what the receipt calls
+/// its instance contradicts it, and a graph the receipt describes otherwise is not served.
+fn qualify_gather(
+    params: &TExecPlanFragmentParams,
+    plan: &TPlan,
+    inputs: &LakeInputs<'_>,
+    receipt: &AssignmentReceipt,
+    (first, second): (&MemberEvidence, &MemberEvidence),
+    instance: (i64, i64),
+) -> Result<()> {
+    // The fragment is what the receipt calls its instance: the root has the result sink.
+    let me = [first, second]
+        .into_iter()
+        .find(|member| member.instance == instance)
+        .ok_or_else(|| contradicts("receipt.members.instance"))?;
+    if (me.role == MemberRole::Root) != has_result_sink(params) {
+        return Err(contradicts("receipt.members.role"));
+    }
+    let (root, sender) = match (first.role, second.role) {
+        (MemberRole::Root, MemberRole::Sender) => (first, second),
+        (MemberRole::Sender, MemberRole::Root) => (second, first),
+        _ => return Err(topology("receipt.members.role")),
+    };
+    let Some(exchange) = sender.exchange_id else {
+        return Err(topology("receipt.members.exchange_id"));
+    };
+    if root.sends_to.is_some()
+        || root.exchange_id.is_some()
+        || root.instance == sender.instance
+        || sender.sends_to != Some(root.instance)
+    {
+        return Err(topology("receipt.members.sends_to"));
+    }
+    if !served(root) || !served(sender) {
+        return Err(topology("receipt.members.required_services"));
+    }
+    // The root has no scan: every scan of the attempt is the sender's.
+    for scan in &receipt.scans {
+        if scan.instance == root.instance {
+            return Err(topology("receipt.scans.instance"));
+        }
+        if scan.instance != sender.instance {
+            return Err(missing(None, "receipt.scans.instance"));
+        }
+    }
+    let exec = params.params.as_ref();
+    // Both instances are on this node; what the request does not say contradicts nothing.
+    if exec.is_some_and(|exec| exec.instances_number.is_some_and(|count| count != 2)) {
+        return Err(contradicts("instances_number"));
+    }
+    if let Some(exec) = exec {
+        only_sender(exec)?;
+    }
+    let received = exchanges(plan);
+    if instance == root.instance {
+        let [node] = received.as_slice() else {
+            return Err(topology("EXCHANGE_NODE"));
+        };
+        if node.node_id != exchange {
+            return Err(contradicts("EXCHANGE_NODE"));
+        }
+        // The root reads what its sender produced as a stream: a caller that binds none does
+        // not run the two instances together, and the root alone is not served.
+        if !inputs.bound_exchanges.contains(&exchange) {
+            return Err(topology("exchange_inputs"));
+        }
+        // A gather: the exchange neither merges sorted senders nor is it partitioned.
+        let merges = node.exchange_node.as_ref().is_some_and(|node| {
+            node.sort_info.is_some()
+                || node
+                    .partition_type
+                    .is_some_and(|partition| partition != TPartitionType::UNPARTITIONED)
+        });
+        if merges {
+            return Err(topology("exchange_node"));
+        }
+        if let Some(exec) = exec {
+            let senders = &exec.per_exch_num_senders;
+            if !senders.is_empty() && (senders.len() != 1 || senders.get(&exchange) != Some(&1)) {
+                return Err(contradicts("per_exch_num_senders"));
+            }
+            if exec
+                .destinations
+                .as_ref()
+                .is_some_and(|list| !list.is_empty())
+            {
+                return Err(contradicts("destinations"));
+            }
+        }
+        Ok(())
+    } else {
+        let stream = params
+            .fragment
+            .as_ref()
+            .and_then(|fragment| fragment.output_sink.as_ref())
+            .filter(|sink| sink.type_ == TDataSinkType::DATA_STREAM_SINK)
+            .and_then(|sink| sink.stream_sink.as_ref())
+            .ok_or_else(|| contradicts("output_sink"))?;
+        if stream.dest_node_id != exchange {
+            return Err(contradicts("stream_sink.dest_node_id"));
+        }
+        if stream.output_partition.type_ != TPartitionType::UNPARTITIONED {
+            return Err(topology("stream_sink.output_partition"));
+        }
+        if stream.is_merge == Some(true) {
+            return Err(topology("stream_sink.is_merge"));
+        }
+        if !received.is_empty() {
+            return Err(topology("EXCHANGE_NODE"));
+        }
+        if let Some(exec) = exec {
+            // It sends to the root, where the receipt says the root is, and to no one else.
+            let [destination] = exec.destinations.as_deref().unwrap_or_default() else {
+                return Err(contradicts("destinations"));
+            };
+            let to = &destination.fragment_instance_id;
+            if (to.hi, to.lo) != root.instance {
+                return Err(contradicts("destinations"));
+            }
+            let at_root = destination.brpc_server.as_ref().is_some_and(|server| {
+                server.hostname.parse() == Ok(root.address.ip())
+                    && u16::try_from(server.port) == Ok(root.address.port())
+            });
+            if !at_root {
+                return Err(contradicts("destinations.brpc_server"));
+            }
+            if !exec.per_exch_num_senders.is_empty() {
+                return Err(contradicts("per_exch_num_senders"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether a list that may be absent holds anything.
-fn holds<T>(list: &Option<Vec<T>>) -> bool {
+pub(super) fn holds<T>(list: &Option<Vec<T>>) -> bool {
     list.as_ref().is_some_and(|list| !list.is_empty())
 }
 

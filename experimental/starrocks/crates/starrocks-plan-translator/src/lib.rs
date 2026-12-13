@@ -56,6 +56,11 @@
 //! | `CASE_EXPR`       | if-then chain (no leading case operand) |
 //! | `FUNCTION_CALL`   | allowlisted scalar functions (`like`, `if`, `substring`, `year`, ...) |
 //!
+//! `ifnull` accepts only builtin `70204` with signature `(BIGINT, BIGINT) -> BIGINT`.
+//! Both arguments and the result must match that signature. The translator emits
+//! `CAST(coalesce(a, b) AS BIGINT)` with a throwing cast: DuckDB can widen `sum(BIGINT)`
+//! to `HUGEINT`, but the result of this call must fit the declared slot.
+//!
 //! Aggregate functions (`sum`, `count`, `min`, `max`, `avg`, and the
 //! `multi_distinct_*` distinct forms) are decomposed by `expr_translator::aggregate_call` for
 //! `AggregateRel` measures. Two-phase plans accept **SUM only** (partial and merge both stay
@@ -66,6 +71,10 @@
 //! decimal precision &gt; 38 (both exceed the i128 decimal encoding), and
 //! non-scalar type nodes. `JSON`/`VARIANT` are surfaced as strings until richer
 //! support lands.
+//!
+//! A scanless gather root with a matching two-member receipt and a bound exchange can
+//! leave a scalar `NULL_TYPE` unmapped only in a tuple it provably never reads. Every
+//! materialized slot of a used tuple is checked. The sender sees the full descriptor table.
 //!
 //! Decimal arithmetic is **not exact**. `ARITHMETIC_EXPR` over decimal operands, and decimal
 //! `sum`/`avg`, are evaluated in FP64 because the GPU expression and aggregate paths cannot
@@ -90,6 +99,7 @@ use starrocks_thrift::exprs::{TExpr, TExprNodeType};
 use starrocks_thrift::internal_service::TExecPlanFragmentParams;
 use starrocks_thrift::partitions::TPartitionType;
 use starrocks_thrift::plan_nodes::TPlanNodeType;
+use starrocks_thrift::types::{TPrimitiveType, TTypeNodeType};
 use substrait::proto::extensions::simple_extension_declaration;
 use substrait::proto::extensions::{SimpleExtensionDeclaration, SimpleExtensionUrn};
 use substrait::proto::{Plan, PlanRel, RelRoot, plan_rel};
@@ -106,6 +116,7 @@ mod lake;
 mod lake_evidence;
 mod lake_translate;
 mod node_translator;
+mod receiver_scope;
 mod row_layout;
 mod scan_paths;
 pub(crate) mod type_mapper;
@@ -161,6 +172,10 @@ pub struct TranslatedPlan {
     /// Every `hdfs_scan_range` of the declared scans as the frontend sent it, in the order of
     /// its own list. No order is claimed between two lists.
     pub raw_ranges: Vec<RawRange>,
+    /// The stream a fragment that is not a root sends its rows to: the exchange its data
+    /// stream sink names. It is the id of the stream on both sides of the edge. `None` for a
+    /// fragment with another sink.
+    pub output_stream: Option<i32>,
 }
 
 /// The assignment map a scan range was sent in.
@@ -238,6 +253,7 @@ impl fmt::Debug for TranslatedPlan {
             .field("lake_scans", &ShownScans(&self.lake_scans))
             .field("store_properties", &self.store_properties)
             .field("raw_ranges", &self.raw_ranges.len())
+            .field("output_stream", &self.output_stream)
             .field("plan", &self.plan)
             .finish()
     }
@@ -313,6 +329,7 @@ impl PlanTranslator {
             host: &host,
             attempt: &attempt,
             receipt: None,
+            bound_exchanges: Vec::new(),
         };
         self.translate_core(params, exchange_inputs, &lake)
     }
@@ -355,6 +372,7 @@ impl PlanTranslator {
             host,
             attempt,
             receipt,
+            bound_exchanges: exchange_inputs.iter().map(|input| input.node_id).collect(),
         };
         self.translate_core(params, exchange_inputs, &lake)
     }
@@ -415,10 +433,34 @@ impl PlanTranslator {
                 "slot_descriptors.parent",
             ),
             err => err,
-        })?;
+        });
         // The scans of lake tables are declared, or the fragment is refused, before anything
         // else looks at their ranges.
-        let lake = lake_translate::bind(params, plan, desc_tbl, &desc, lake)?;
+        let (desc, lake) = match desc {
+            Ok(desc) => {
+                let binding = lake_translate::bind(params, plan, desc_tbl, &desc, lake)?;
+                (desc, binding)
+            }
+            Err(
+                strict @ TranslateError::UnsupportedType {
+                    primitive: Some(TPrimitiveType::NULL_TYPE),
+                    node_type: Some(TTypeNodeType::SCALAR),
+                    ..
+                },
+            ) if !scans_lake => {
+                match lake_translate::qualifies_scanless_receiver(params, plan, lake) {
+                    Ok(true) => {}
+                    Err(refusal @ TranslateError::Lake { .. }) => return Err(refusal),
+                    _ => return Err(strict),
+                }
+                let desc = receiver_scope::used_tuples(params)
+                    .and_then(|used| DescriptorTable::for_receiver(desc_tbl, &used))
+                    .ok_or(strict)?;
+                // The qualified receiver declares no scans or stores of its own.
+                (desc, lake_translate::LakeBinding::default())
+            }
+            Err(err) => return Err(err),
+        };
         let scan_paths = ScanFilePaths::from_fragment(params, &desc, &lake.node_ids())?;
         let exchange_inputs =
             exchange_inputs
@@ -540,6 +582,11 @@ impl PlanTranslator {
         };
 
         let (lake_scans, raw_ranges, store_properties) = lake.into_parts();
+        let output_stream = fragment
+            .output_sink
+            .as_ref()
+            .and_then(|sink| sink.stream_sink.as_ref())
+            .map(|stream_sink| stream_sink.dest_node_id);
         Ok(TranslatedPlan {
             plan: substrait_plan,
             output_names,
@@ -548,6 +595,7 @@ impl PlanTranslator {
             lake_scans,
             store_properties,
             raw_ranges,
+            output_stream,
         })
     }
 }

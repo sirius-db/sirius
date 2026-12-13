@@ -1016,7 +1016,11 @@ fn t10_whole_x1_is_refused_even_for_a_locally_ordinary_leaf() {
         let r = receipt(key);
         for i in 0..cell(key)["wire"].as_array().unwrap().len() {
             let res = translate(key, &params(key, i), Some(&r));
-            if key == "P1-default" {
+            if key == "P1-default" && i == 1 {
+                let sender = res.unwrap();
+                assert_eq!(sender.lake_scans.len(), 1);
+                assert_eq!(sender.output_stream, Some(1));
+            } else if key == "P1-default" {
                 refused(res, CnReason::UNSUPPORTED_TOPOLOGY, false);
             } else {
                 assert!(matches!(res, Err(TranslateError::Lake { .. })));
@@ -1254,6 +1258,41 @@ fn t15_ordinary_exchange_inputs_keep_base_bytes() {
         let reference = fs::read(root.join(format!("lake/reference/{name}.substrait")))
             .expect("record independent lower-base bytes before stage G");
         assert_eq!(got.to_substrait_bytes(), reference);
+        if name != "merge" {
+            let mut evidence = receipt("P1-default");
+            let exec = p.params.as_ref().unwrap();
+            evidence.attempt.query_hi = exec.query_id.hi;
+            evidence.attempt.query_lo = exec.query_id.lo;
+            let role = if name == "gather" {
+                MemberRole::Root
+            } else {
+                MemberRole::Sender
+            };
+            let member = evidence
+                .members
+                .iter_mut()
+                .find(|m| m.role == role)
+                .unwrap();
+            member.instance = (exec.fragment_instance_id.hi, exec.fragment_instance_id.lo);
+            evidence.scans.clear();
+            let bind = |r: &AssignmentReceipt| {
+                PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+                    &p,
+                    &inputs,
+                    &host(),
+                    &r.attempt,
+                    Some(r),
+                )
+            };
+            assert_eq!(evidence.members.len(), 2);
+            refused_at(bind(&evidence), CnReason::MISSING_EVIDENCE, "receipt.scans");
+            if name == "gather" {
+                evidence.members.retain(|m| m.role == MemberRole::Root);
+                let standalone = bind(&evidence).unwrap();
+                assert!(standalone.lake_scans.is_empty());
+                assert_eq!(standalone.to_substrait_bytes(), reference);
+            }
+        }
     }
 }
 
@@ -1313,4 +1352,979 @@ fn t16_merge_disjoint_maps_but_not_duplicate_and_never_lower_unknown_table_to_na
         translate(P1, &p, Some(&receipt(P1))),
         Err(TranslateError::Lake { .. })
     ));
+}
+
+#[test]
+fn c6_p7_count_root_admits_checked_bigint_ifnull_and_refuses_other_signatures() {
+    use starrocks_thrift::exprs::TExprNodeType;
+    use starrocks_thrift::types::{
+        TPrimitiveType, TScalarType, TTypeDesc, TTypeNode, TTypeNodeType,
+    };
+    use substrait::proto::extensions::simple_extension_declaration::MappingType;
+    use substrait::proto::r#type;
+
+    let name = "P7-count-pilot-default";
+    let bytes = fs::read(fixture::directory().join(format!("{name}-0.bin"))).unwrap();
+    let base = TExecPlanFragmentParams::read_from_in_protocol(&mut TBinaryInputProtocol::new(
+        bytes.as_slice(),
+        true,
+    ))
+    .unwrap();
+    let r = receipt(name);
+    let inputs = [ExchangeInput {
+        node_id: 2,
+        stream_view: "sirius_stream_2".to_string(),
+        names: vec!["c0".to_string()],
+    }];
+    let run = |p: &TExecPlanFragmentParams| {
+        PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+            p,
+            &inputs,
+            &host(),
+            &r.attempt,
+            Some(&r),
+        )
+    };
+    let scalar_ty = |prim: TPrimitiveType, prec: Option<i32>, scale: Option<i32>| {
+        TTypeDesc::new(Some(vec![TTypeNode::new(
+            TTypeNodeType::SCALAR,
+            Some(TScalarType::new(prim, None, prec, scale)),
+            None,
+            None,
+        )]))
+    };
+    let int32_ty = scalar_ty(TPrimitiveType::INT, None, None);
+    let dec_ty = scalar_ty(TPrimitiveType::DECIMAL128, Some(18), Some(2));
+    fn ifnull_expr(p: &mut TExecPlanFragmentParams) -> &mut starrocks_thrift::exprs::TExpr {
+        p.fragment
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .nodes
+            .iter_mut()
+            .find(|n| n.node_id == 4)
+            .unwrap()
+            .project_node
+            .as_mut()
+            .unwrap()
+            .slot_map
+            .as_mut()
+            .unwrap()
+            .get_mut(&4)
+            .unwrap()
+    }
+
+    // Arity 1 refusal.
+    let refused_ifnull = |result: Result<TranslatedPlan, TranslateError>, label: &str| match result
+    {
+        Err(TranslateError::UnsupportedExpression {
+            node_type: TExprNodeType::FUNCTION_CALL,
+            ..
+        }) => {}
+        Err(TranslateError::MalformedPlan(msg))
+            if msg.contains("ifnull") || msg.contains("FUNCTION_CALL") => {}
+        Err(TranslateError::MissingField {
+            context: "FUNCTION_CALL" | "TFunction",
+            ..
+        }) => {}
+        other => {
+            panic!("expected FUNCTION_CALL/ifnull expression rejection for {label}, got {other:?}")
+        }
+    };
+    {
+        let mut bad = base.clone();
+        let expr = ifnull_expr(&mut bad);
+        expr.nodes[0].num_children = 1;
+        expr.nodes[0].fn_.as_mut().unwrap().arg_types.truncate(1);
+        expr.nodes.truncate(2);
+        refused_ifnull(run(&bad), "1-arg ifnull");
+    }
+    // Arity 3 refusal.
+    {
+        let mut bad = base.clone();
+        let expr = ifnull_expr(&mut bad);
+        expr.nodes[0].num_children = 3;
+        let extra_arg = expr.nodes[0].fn_.as_ref().unwrap().arg_types[1].clone();
+        expr.nodes[0]
+            .fn_
+            .as_mut()
+            .unwrap()
+            .arg_types
+            .push(extra_arg);
+        let extra_child = expr.nodes[2].clone();
+        expr.nodes.push(extra_child);
+        refused_ifnull(run(&bad), "3-arg ifnull");
+    }
+    // DECIMAL signature refusal (all surrounding slots/agg consistent so ifnull itself decides).
+    {
+        let mut bad = base.clone();
+        for slot in bad
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()
+        {
+            if matches!(slot.parent, Some(2..=4)) {
+                slot.slot_type = Some(dec_ty.clone());
+            }
+        }
+        bad.fragment
+            .as_mut()
+            .unwrap()
+            .output_exprs
+            .as_mut()
+            .unwrap()[0]
+            .nodes[0]
+            .type_ = dec_ty.clone();
+        let agg = bad
+            .fragment
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .nodes
+            .iter_mut()
+            .find(|n| n.node_id == 3)
+            .unwrap()
+            .agg_node
+            .as_mut()
+            .unwrap();
+        agg.aggregate_functions[0].nodes[0].type_ = dec_ty.clone();
+        agg.aggregate_functions[0].nodes[1].type_ = dec_ty.clone();
+        let agg_fn = agg.aggregate_functions[0].nodes[0].fn_.as_mut().unwrap();
+        agg_fn.arg_types = vec![dec_ty.clone()];
+        agg_fn.ret_type = dec_ty.clone();
+        let expr = ifnull_expr(&mut bad);
+        expr.nodes[0].type_ = dec_ty.clone();
+        expr.nodes[1].type_ = dec_ty.clone();
+        expr.nodes[2].node_type = TExprNodeType::NULL_LITERAL;
+        expr.nodes[2].int_literal = None;
+        expr.nodes[2].type_ = dec_ty.clone();
+        let f = expr.nodes[0].fn_.as_mut().unwrap();
+        f.arg_types = vec![dec_ty.clone(), dec_ty.clone()];
+        f.ret_type = dec_ty;
+        refused_ifnull(run(&bad), "DECIMAL ifnull");
+    }
+    // Inconsistent metadata / fid / varargs / child-vs-declared-signature refusals.
+    for kind in 0..7 {
+        let mut bad = base.clone();
+        if kind == 6 {
+            for slot in bad
+                .desc_tbl
+                .as_mut()
+                .unwrap()
+                .slot_descriptors
+                .as_mut()
+                .unwrap()
+            {
+                if slot.parent == Some(4) {
+                    slot.slot_type = Some(int32_ty.clone());
+                }
+            }
+            bad.fragment
+                .as_mut()
+                .unwrap()
+                .output_exprs
+                .as_mut()
+                .unwrap()[0]
+                .nodes[0]
+                .type_ = int32_ty.clone();
+        }
+        let expr = ifnull_expr(&mut bad);
+        match kind {
+            0 => expr.nodes[0].fn_.as_mut().unwrap().fid = None,
+            1 => expr.nodes[0].fn_.as_mut().unwrap().fid = Some(70205),
+            2 => expr.nodes[0].fn_.as_mut().unwrap().has_var_args = true,
+            3 => expr.nodes[0].fn_.as_mut().unwrap().arg_types[0] = int32_ty.clone(),
+            4 => expr.nodes[2].type_ = int32_ty.clone(),
+            5 => expr.nodes[0].fn_.as_mut().unwrap().ret_type = int32_ty.clone(),
+            _ => expr.nodes[0].type_ = int32_ty.clone(),
+        }
+        refused_ifnull(run(&bad), &format!("metadata variant {kind}"));
+    }
+
+    // Admitted representation: Cast(coalesce($0, 0_i64), i64, ThrowException) under URN_COMPARISON,
+    // with one copy of each child and no IfThen rewrite.
+    let got = run(&base).expect("qualified P7-count root must translate");
+    let Some(plan_rel::RelType::Root(plan_root)) = &got.plan.relations[0].rel_type else {
+        panic!("missing plan root");
+    };
+    let mut cur = plan_root.input.as_ref().unwrap();
+    let project_expr = loop {
+        match cur.rel_type.as_ref().unwrap() {
+            rel::RelType::Project(p) => {
+                let next = p.input.as_deref().unwrap();
+                if matches!(next.rel_type.as_ref().unwrap(), rel::RelType::Aggregate(_)) {
+                    assert_eq!(p.expressions.len(), 1);
+                    break &p.expressions[0];
+                }
+                cur = next;
+            }
+            other => panic!("unexpected relation above merge aggregate: {other:?}"),
+        }
+    };
+
+    fn count_nodes(e: &Expression) -> (usize, usize, usize) {
+        match e.rex_type.as_ref().unwrap() {
+            expression::RexType::Selection(_) => (1, 0, 0),
+            expression::RexType::Literal(_) => (0, 1, 0),
+            expression::RexType::IfThen(it) => {
+                let mut total = (0, 0, 1);
+                for clause in &it.ifs {
+                    for sub in [clause.r#if.as_ref(), clause.then.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let c = count_nodes(sub);
+                        total = (total.0 + c.0, total.1 + c.1, total.2 + c.2);
+                    }
+                }
+                if let Some(el) = it.r#else.as_deref() {
+                    let c = count_nodes(el);
+                    total = (total.0 + c.0, total.1 + c.1, total.2 + c.2);
+                }
+                total
+            }
+            expression::RexType::Cast(c) => count_nodes(c.input.as_deref().unwrap()),
+            expression::RexType::ScalarFunction(f) => {
+                let mut total = (0, 0, 0);
+                for arg in &f.arguments {
+                    if let Some(function_argument::ArgType::Value(v)) = &arg.arg_type {
+                        let c = count_nodes(v);
+                        total = (total.0 + c.0, total.1 + c.1, total.2 + c.2);
+                    }
+                }
+                total
+            }
+            other => panic!("unexpected expression node in lowered ifnull: {other:?}"),
+        }
+    }
+    assert_eq!(
+        count_nodes(project_expr),
+        (1, 1, 0),
+        "lowered ifnull must contain each child once and no IfThen"
+    );
+
+    let Some(expression::RexType::Cast(cast)) = project_expr.rex_type.as_ref() else {
+        panic!("expected outer checked i64 Cast, got {project_expr:?}");
+    };
+    assert_eq!(
+        cast.failure_behavior,
+        expression::cast::FailureBehavior::ThrowException as i32
+    );
+    assert!(matches!(
+        cast.r#type.as_ref().and_then(|t| t.kind.as_ref()),
+        Some(r#type::Kind::I64(_))
+    ));
+    let Some(expression::RexType::ScalarFunction(coalesce)) =
+        cast.input.as_deref().and_then(|e| e.rex_type.as_ref())
+    else {
+        panic!(
+            "expected inner ScalarFunction coalesce, got {:?}",
+            cast.input
+        );
+    };
+    let ext = got
+        .plan
+        .extensions
+        .iter()
+        .find_map(|d| match d.mapping_type.as_ref()? {
+            MappingType::ExtensionFunction(f)
+                if f.function_anchor == coalesce.function_reference =>
+            {
+                Some(f)
+            }
+            _ => None,
+        })
+        .expect("missing extension function declaration for coalesce");
+    let urn = got
+        .plan
+        .extension_urns
+        .iter()
+        .find(|u| u.extension_urn_anchor == ext.extension_urn_reference)
+        .expect("missing extension URN for coalesce");
+    assert_eq!(urn.urn, URN_COMPARISON);
+    assert_eq!(ext.name.split(':').next(), Some("coalesce"));
+    assert_eq!(coalesce.arguments.len(), 2);
+    assert_eq!(
+        predicate(&got.plan, cast.input.as_deref().unwrap()),
+        "coalesce($0,0)"
+    );
+}
+
+fn d2_exchange_inputs(p: &TExecPlanFragmentParams) -> Vec<ExchangeInput> {
+    let slots = p
+        .desc_tbl
+        .as_ref()
+        .and_then(|d| d.slot_descriptors.as_deref())
+        .unwrap_or_default();
+    p.fragment
+        .as_ref()
+        .unwrap()
+        .plan
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|n| n.node_type == TPlanNodeType::EXCHANGE_NODE)
+        .map(|n| {
+            let tuples = &n.exchange_node.as_ref().unwrap().input_row_tuples;
+            let width = slots
+                .iter()
+                .filter(|s| {
+                    s.is_materialized != Some(false)
+                        && s.parent.is_some_and(|parent| tuples.contains(&parent))
+                })
+                .count();
+            ExchangeInput {
+                node_id: n.node_id,
+                stream_view: format!("sirius_stream_{}", n.node_id),
+                names: (0..width).map(|i| format!("c{i}")).collect(),
+            }
+        })
+        .collect()
+}
+
+fn d2_scalar_type(
+    prim: starrocks_thrift::types::TPrimitiveType,
+) -> starrocks_thrift::types::TTypeDesc {
+    use starrocks_thrift::types::{TScalarType, TTypeDesc, TTypeNode, TTypeNodeType};
+    TTypeDesc::new(Some(vec![TTypeNode::new(
+        TTypeNodeType::SCALAR,
+        Some(TScalarType::new(prim, None, None, None)),
+        None,
+        None,
+    )]))
+}
+
+fn d2_add_disjoint_slot(
+    p: &mut TExecPlanFragmentParams,
+    ty: starrocks_thrift::types::TTypeDesc,
+) -> (i32, i32) {
+    use starrocks_thrift::descriptors::{TSlotDescriptor, TTupleDescriptor};
+    let desc = p.desc_tbl.as_mut().unwrap();
+    let foreign_tuple = desc
+        .tuple_descriptors
+        .iter()
+        .filter_map(|t| t.id)
+        .max()
+        .unwrap()
+        + 1;
+    let table_id = desc.tuple_descriptors[0].table_id;
+    desc.tuple_descriptors.push(TTupleDescriptor::new(
+        Some(foreign_tuple),
+        Some(-1),
+        Some(-1),
+        table_id,
+        Some(-1),
+    ));
+    let reused_slot = desc.slot_descriptors.as_ref().unwrap()[0].id.unwrap();
+    let slot = TSlotDescriptor::new(
+        Some(reused_slot),
+        Some(foreign_tuple),
+        Some(ty),
+        Some(-1),
+        Some(-1),
+        Some(-1),
+        Some(-1),
+        Some("___count___".to_string()),
+        None,
+        Some(true),
+        Some(false),
+        Some(true),
+        Some(-1),
+        None,
+    );
+    desc.slot_descriptors.as_mut().unwrap().insert(0, slot);
+    (foreign_tuple, reused_slot)
+}
+
+#[test]
+fn d2_scope_equivalence() {
+    use starrocks_thrift::types::{TPrimitiveType, TTypeNodeType};
+    use std::collections::BTreeSet;
+
+    let pair = "P1-default";
+    let clean_req = params(pair, 0);
+    let r = receipt(pair);
+    let inputs = d2_exchange_inputs(&clean_req);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!((inputs[0].node_id, inputs[0].names.len()), (1, 3));
+
+    let clean = PlanTranslator::new()
+        .translate_fragment_with_exchange_inputs_and_receipt(
+            &clean_req,
+            &inputs,
+            &host(),
+            &r.attempt,
+            Some(&r),
+        )
+        .expect("clean P1-default receiver control must translate");
+
+    let mut clone_req = clean_req.clone();
+    let (foreign_tuple, reused_slot) =
+        d2_add_disjoint_slot(&mut clone_req, d2_scalar_type(TPrimitiveType::NULL_TYPE));
+    assert_ne!(foreign_tuple, 0);
+    assert_eq!(reused_slot, 1);
+
+    // Exercise Some(empty) on inert optional collections.
+    {
+        let frag = clone_req.fragment.as_mut().unwrap();
+        frag.partition.partition_exprs = Some(vec![]);
+        frag.partition.partition_infos = Some(vec![]);
+        frag.query_global_dicts = Some(vec![]);
+        frag.load_global_dicts = Some(vec![]);
+        frag.query_global_dict_exprs = Some(BTreeMap::new());
+        let node = &mut frag.plan.as_mut().unwrap().nodes[0];
+        node.conjuncts = Some(vec![]);
+        node.probe_runtime_filters = Some(vec![]);
+        node.filter_null_value_columns = Some(vec![]);
+        node.local_rf_waiting_set = Some(BTreeSet::new());
+        clone_req
+            .params
+            .as_mut()
+            .unwrap()
+            .node_to_per_driver_seq_scan_ranges = Some(BTreeMap::new());
+    }
+
+    assert!(matches!(
+        PlanTranslator::new().translate_fragment_with_exchange_inputs(&clone_req, &inputs),
+        Err(TranslateError::UnsupportedType {
+            primitive: Some(TPrimitiveType::NULL_TYPE),
+            node_type: Some(TTypeNodeType::SCALAR),
+            ..
+        })
+    ));
+
+    let scoped = PlanTranslator::new()
+        .translate_fragment_with_exchange_inputs_and_receipt(
+            &clone_req,
+            &inputs,
+            &host(),
+            &r.attempt,
+            Some(&r),
+        )
+        .expect("qualified scanless receiver with disjoint unused NULL_TYPE tuple must translate");
+
+    assert_eq!(scoped.to_substrait_bytes(), clean.to_substrait_bytes());
+    assert_eq!(scoped.output_names, clean.output_names);
+    assert_eq!(scoped.stream_inputs, clean.stream_inputs);
+    assert!(scoped.lake_scans.is_empty());
+}
+
+#[test]
+fn d2_scope_refusals() {
+    use starrocks_thrift::descriptors::{TSlotDescriptor, TTupleDescriptor};
+    use starrocks_thrift::plan_nodes::TPlanNodeCommon;
+    use starrocks_thrift::types::{
+        TPrimitiveType, TScalarType, TTypeDesc, TTypeNode, TTypeNodeType,
+    };
+
+    let pair = "P1-default";
+    let clean_req = params(pair, 0);
+    let r = receipt(pair);
+    let mut base_disjoint = clean_req.clone();
+    let (foreign_tuple, reused_slot) = d2_add_disjoint_slot(
+        &mut base_disjoint,
+        d2_scalar_type(TPrimitiveType::NULL_TYPE),
+    );
+
+    let check_matches_strict = |bad: &TExecPlanFragmentParams, label: &str| {
+        let inputs = d2_exchange_inputs(bad);
+        let Err(strict_err) =
+            PlanTranslator::new().translate_fragment_with_exchange_inputs(bad, &inputs)
+        else {
+            panic!("strict twin unexpectedly succeeded for {label}");
+        };
+        assert!(
+            matches!(
+                strict_err,
+                TranslateError::UnsupportedType { .. }
+                    | TranslateError::MissingField { .. }
+                    | TranslateError::Descriptor(_)
+                    | TranslateError::MalformedPlan(_)
+            ),
+            "unexpected strict error variant for {label}: {strict_err:?}"
+        );
+        let Err(got_err) = PlanTranslator::new()
+            .translate_fragment_with_exchange_inputs_and_receipt(
+                bad,
+                &inputs,
+                &host(),
+                &r.attempt,
+                Some(&r),
+            )
+        else {
+            panic!("scoped call unexpectedly admitted {label}");
+        };
+        assert_eq!(got_err, strict_err, "mismatch with strict twin for {label}");
+    };
+
+    // 1. Null's tuple used via row_tuples / exchange input_row_tuples.
+    {
+        let mut bad = base_disjoint.clone();
+        let node = &mut bad.fragment.as_mut().unwrap().plan.as_mut().unwrap().nodes[0];
+        node.row_tuples.push(foreign_tuple);
+        node.nullable_tuples.push(false);
+        node.exchange_node
+            .as_mut()
+            .unwrap()
+            .input_row_tuples
+            .push(foreign_tuple);
+        check_matches_strict(&bad, "foreign null tuple in row/input tuples");
+    }
+
+    // 2. Null's tuple used ONLY via an expression TSlotRef (row/input tuples remain [0]).
+    {
+        let mut bad = base_disjoint.clone();
+        let sr = bad
+            .fragment
+            .as_mut()
+            .unwrap()
+            .output_exprs
+            .as_mut()
+            .unwrap()[0]
+            .nodes[0]
+            .slot_ref
+            .as_mut()
+            .unwrap();
+        sr.tuple_id = foreign_tuple;
+        sr.slot_id = reused_slot;
+        check_matches_strict(&bad, "foreign null tuple referenced only by TSlotRef");
+    }
+
+    // 3. Unprojected materialized NULL_TYPE slot inside a used tuple (tuple 0).
+    {
+        let mut bad = clean_req.clone();
+        let pruned = TSlotDescriptor::new(
+            Some(99),
+            Some(0),
+            Some(d2_scalar_type(TPrimitiveType::NULL_TYPE)),
+            Some(-1),
+            Some(-1),
+            Some(-1),
+            Some(-1),
+            Some("pruned_null".to_string()),
+            None,
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(-1),
+            None,
+        );
+        bad.desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()
+            .insert(0, pruned);
+        check_matches_strict(&bad, "unprojected materialized null slot in used tuple");
+    }
+
+    // 4. Missing type / ID / parent / missing parent tuple on a later foreign entry (triggering null kept first),
+    // and as the first foreign entry without a preceding null.
+    let make_extra_slot = |id: Option<i32>, parent: Option<i32>, ty: Option<TTypeDesc>| {
+        TSlotDescriptor::new(
+            id,
+            parent,
+            ty,
+            Some(-1),
+            Some(-1),
+            Some(-1),
+            Some(-1),
+            Some("extra".to_string()),
+            None,
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(-1),
+            None,
+        )
+    };
+    let bigint = d2_scalar_type(TPrimitiveType::BIGINT);
+    for (label, id, parent, ty) in [
+        ("missing slotType", Some(50), Some(foreign_tuple), None),
+        (
+            "missing slot id",
+            None,
+            Some(foreign_tuple),
+            Some(bigint.clone()),
+        ),
+        ("missing slot parent", Some(50), None, Some(bigint.clone())),
+        (
+            "missing parent tuple",
+            Some(50),
+            Some(9999),
+            Some(bigint.clone()),
+        ),
+    ] {
+        let mut after_null = base_disjoint.clone();
+        after_null
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()
+            .push(make_extra_slot(id, parent, ty.clone()));
+        check_matches_strict(&after_null, &format!("{label} after triggering null"));
+
+        let mut direct = clean_req.clone();
+        d2_add_disjoint_slot(&mut direct, bigint.clone());
+        direct
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()[0] = make_extra_slot(id, parent, ty);
+        check_matches_strict(&direct, &format!("{label} direct"));
+    }
+
+    // 5. Unsupported non-NULL types (LARGEINT, HLL, DECIMAL256) both direct and after triggering null.
+    for prim in [
+        TPrimitiveType::LARGEINT,
+        TPrimitiveType::HLL,
+        TPrimitiveType::DECIMAL256,
+    ] {
+        let mut direct = clean_req.clone();
+        d2_add_disjoint_slot(&mut direct, d2_scalar_type(prim));
+        check_matches_strict(&direct, &format!("direct non-null {prim:?}"));
+
+        let mut after_null = base_disjoint.clone();
+        after_null
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()
+            .push(make_extra_slot(
+                Some(51),
+                Some(foreign_tuple),
+                Some(d2_scalar_type(prim)),
+            ));
+        check_matches_strict(&after_null, &format!("later non-null {prim:?} after null"));
+    }
+
+    // 6. Duplicate tuple ID and duplicate (parent, slot) key (with triggering null kept first).
+    {
+        let mut dup_tuple = base_disjoint.clone();
+        dup_tuple
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .tuple_descriptors
+            .push(TTupleDescriptor::new(
+                Some(foreign_tuple),
+                Some(-1),
+                Some(-1),
+                None,
+                Some(-1),
+            ));
+        check_matches_strict(&dup_tuple, "duplicate foreign tuple ID");
+
+        let mut dup_foreign_slot = base_disjoint.clone();
+        dup_foreign_slot
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()
+            .push(make_extra_slot(
+                Some(reused_slot),
+                Some(foreign_tuple),
+                Some(bigint.clone()),
+            ));
+        check_matches_strict(&dup_foreign_slot, "duplicate foreign (parent, slot)");
+
+        let mut dup_used_slot = base_disjoint.clone();
+        dup_used_slot
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()
+            .push(make_extra_slot(Some(1), Some(0), Some(bigint)));
+        check_matches_strict(&dup_used_slot, "duplicate used (parent, slot)");
+    }
+
+    // 7. Malformed multi-node or struct_fields NULL_TYPE descriptors (direct and after valid triggering null).
+    let two_node_null = TTypeDesc::new(Some(vec![
+        TTypeNode::new(
+            TTypeNodeType::SCALAR,
+            Some(TScalarType::new(
+                TPrimitiveType::NULL_TYPE,
+                None,
+                None,
+                None,
+            )),
+            None,
+            None,
+        ),
+        TTypeNode::new(
+            TTypeNodeType::SCALAR,
+            Some(TScalarType::new(TPrimitiveType::BIGINT, None, None, None)),
+            None,
+            None,
+        ),
+    ]));
+    let struct_fields_null = TTypeDesc::new(Some(vec![TTypeNode::new(
+        TTypeNodeType::SCALAR,
+        Some(TScalarType::new(
+            TPrimitiveType::NULL_TYPE,
+            None,
+            None,
+            None,
+        )),
+        Some(vec![]),
+        None,
+    )]));
+    for (label, bad_ty) in [
+        ("two-node NULL_TYPE", two_node_null),
+        ("struct_fields NULL_TYPE", struct_fields_null),
+    ] {
+        let mut direct = clean_req.clone();
+        d2_add_disjoint_slot(&mut direct, bad_ty.clone());
+        check_matches_strict(&direct, &format!("{label} direct"));
+
+        let mut after_null = base_disjoint.clone();
+        after_null
+            .desc_tbl
+            .as_mut()
+            .unwrap()
+            .slot_descriptors
+            .as_mut()
+            .unwrap()
+            .push(make_extra_slot(Some(52), Some(foreign_tuple), Some(bad_ty)));
+        check_matches_strict(&after_null, &format!("{label} after triggering null"));
+    }
+
+    // 8. Nonempty unaccounted-for optional payloads on node / fragment.
+    {
+        let mut bad_filter_cols = base_disjoint.clone();
+        bad_filter_cols
+            .fragment
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .nodes[0]
+            .filter_null_value_columns = Some(vec![1]);
+        check_matches_strict(&bad_filter_cols, "nonempty filter_null_value_columns");
+
+        let sample_expr = base_disjoint
+            .fragment
+            .as_ref()
+            .unwrap()
+            .output_exprs
+            .as_ref()
+            .unwrap()[0]
+            .clone();
+        let mut bad_heavy = base_disjoint.clone();
+        bad_heavy
+            .fragment
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .nodes[0]
+            .common = Some(TPlanNodeCommon::new(Some(BTreeMap::from([(
+            1,
+            sample_expr.clone(),
+        )]))));
+        check_matches_strict(&bad_heavy, "nonempty node.common.heavy_exprs");
+
+        let mut bad_dict = base_disjoint;
+        bad_dict.fragment.as_mut().unwrap().query_global_dict_exprs =
+            Some(BTreeMap::from([(1, sample_expr)]));
+        check_matches_strict(&bad_dict, "nonempty query_global_dict_exprs");
+    }
+}
+
+#[test]
+fn d2_qualification_precedence() {
+    use starrocks_thrift::plan_nodes::TSortInfo;
+    use starrocks_thrift::types::{TPrimitiveType, TTypeNodeType};
+
+    let pair = "P1-default";
+    let mut disjoint_root = params(pair, 0);
+    d2_add_disjoint_slot(
+        &mut disjoint_root,
+        d2_scalar_type(TPrimitiveType::NULL_TYPE),
+    );
+    let r = receipt(pair);
+    let inputs = d2_exchange_inputs(&disjoint_root);
+
+    // 1. No receipt and no lake range -> strict UnsupportedType.
+    assert!(matches!(
+        PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+            &disjoint_root,
+            &inputs,
+            &host(),
+            &r.attempt,
+            None,
+        ),
+        Err(TranslateError::UnsupportedType {
+            primitive: Some(TPrimitiveType::NULL_TYPE),
+            node_type: Some(TTypeNodeType::SCALAR),
+            ..
+        })
+    ));
+
+    // 2. Single-member empty-scans ordinary pass-through -> strict UnsupportedType.
+    {
+        let mut single = r.clone();
+        single.members.retain(|m| m.role == MemberRole::Root);
+        single.scans.clear();
+        assert_eq!(single.members.len(), 1);
+        assert!(matches!(
+            PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+                &disjoint_root,
+                &inputs,
+                &host(),
+                &single.attempt,
+                Some(&single),
+            ),
+            Err(TranslateError::UnsupportedType {
+                primitive: Some(TPrimitiveType::NULL_TYPE),
+                node_type: Some(TTypeNodeType::SCALAR),
+                ..
+            })
+        ));
+    }
+
+    // 3. Receipt present + unbound exchange -> Lake / UNSUPPORTED_TOPOLOGY / 2.
+    refused(
+        PlanTranslator::new().translate_fragment_with_receipt(
+            &disjoint_root,
+            &host(),
+            &r.attempt,
+            Some(&r),
+        ),
+        CnReason::UNSUPPORTED_TOPOLOGY,
+        false,
+    );
+
+    // 4. Receipt present + merging exchange -> Lake / UNSUPPORTED_TOPOLOGY / 2.
+    {
+        let mut merging = disjoint_root.clone();
+        merging
+            .fragment
+            .as_mut()
+            .unwrap()
+            .plan
+            .as_mut()
+            .unwrap()
+            .nodes[0]
+            .exchange_node
+            .as_mut()
+            .unwrap()
+            .sort_info = Some(TSortInfo::new(vec![], vec![], vec![], None));
+        refused(
+            PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+                &merging,
+                &inputs,
+                &host(),
+                &r.attempt,
+                Some(&r),
+            ),
+            CnReason::UNSUPPORTED_TOPOLOGY,
+            false,
+        );
+    }
+
+    // 5a. Contradictory assignment with receipt -> Lake / INVALID_ASSIGNMENT / 1.
+    {
+        let mut contradictory = disjoint_root.clone();
+        contradictory
+            .params
+            .as_mut()
+            .unwrap()
+            .per_exch_num_senders
+            .insert(1, 2);
+        refused(
+            PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+                &contradictory,
+                &inputs,
+                &host(),
+                &r.attempt,
+                Some(&r),
+            ),
+            CnReason::INVALID_ASSIGNMENT,
+            true,
+        );
+    }
+
+    // 5b. Unexpected HDFS range WITHOUT a receipt -> Lake / INVALID_ASSIGNMENT / 1.
+    {
+        let mut unexpected_range = disjoint_root.clone();
+        let sender_ranges = params(pair, 1)
+            .params
+            .unwrap()
+            .per_node_scan_ranges
+            .remove(&0)
+            .unwrap();
+        unexpected_range
+            .params
+            .as_mut()
+            .unwrap()
+            .per_node_scan_ranges
+            .insert(1, sender_ranges);
+        refused(
+            PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+                &unexpected_range,
+                &inputs,
+                &host(),
+                &r.attempt,
+                None,
+            ),
+            CnReason::INVALID_ASSIGNMENT,
+            true,
+        );
+    }
+
+    // 6. Empty scan evidence for two members -> Lake / MISSING_EVIDENCE / 2.
+    {
+        let mut empty_scans = r.clone();
+        empty_scans.scans.clear();
+        assert_eq!(empty_scans.members.len(), 2);
+        refused(
+            PlanTranslator::new().translate_fragment_with_exchange_inputs_and_receipt(
+                &disjoint_root,
+                &inputs,
+                &host(),
+                &empty_scans.attempt,
+                Some(&empty_scans),
+            ),
+            CnReason::MISSING_EVIDENCE,
+            false,
+        );
+    }
+
+    // 7. Inline scanning sender with the null descriptor -> Lake / UNSUPPORTED_SCAN / 2.
+    {
+        let mut sender = params(pair, 1);
+        d2_add_disjoint_slot(&mut sender, d2_scalar_type(TPrimitiveType::NULL_TYPE));
+        refused(
+            PlanTranslator::new().translate_fragment_with_receipt(
+                &sender,
+                &host(),
+                &r.attempt,
+                Some(&r),
+            ),
+            CnReason::UNSUPPORTED_SCAN,
+            false,
+        );
+    }
 }

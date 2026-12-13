@@ -212,6 +212,24 @@ pub(crate) enum Kept {
     OverBound(LakeOutcome),
 }
 
+/// The right to finish one declared generation. A late stop cannot publish a
+/// failure under a newer dispatch of the same instance id.
+pub(crate) struct GroupRoot {
+    store: Arc<ResultStore>,
+    pub(crate) id: FragmentInstanceId,
+    pub(crate) generation: u64,
+}
+
+impl GroupRoot {
+    pub(crate) fn accept(&self) {
+        self.store.accept(self.id, self.generation);
+    }
+
+    pub(crate) fn end(self, ended: Ended) -> Kept {
+        self.store.end(self.id, self.generation, ended)
+    }
+}
+
 /// What a fetch finds.
 pub(crate) enum Fetched {
     /// Nothing is buffered for the instance.
@@ -275,6 +293,18 @@ impl ResultStore {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn declare_root(
+        self: &Arc<Self>,
+        id: FragmentInstanceId,
+        generation: u64,
+    ) -> Option<GroupRoot> {
+        self.declare(id, generation).then(|| GroupRoot {
+            store: Arc::clone(self),
+            id,
+            generation,
+        })
     }
 
     /// The dispatch `generation` of `id` was accepted.

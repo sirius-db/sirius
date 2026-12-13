@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use starrocks_thrift::descriptors::TDescriptorTable;
+use starrocks_thrift::descriptors::{TDescriptorTable, TSlotDescriptor, TTupleDescriptor};
+use starrocks_thrift::types::{TPrimitiveType, TTypeNodeType};
 use substrait::proto::r#type;
 use substrait::proto::{NamedStruct, Type};
 
@@ -88,6 +89,81 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
 
     /// Builds descriptor lookups from the StarRocks Thrift descriptor table.
     fn try_from(desc_tbl: &TDescriptorTable) -> Result<Self> {
+        Self::index(
+            desc_tbl,
+            desc_tbl.tuple_descriptors.iter(),
+            desc_tbl
+                .slot_descriptors
+                .as_deref()
+                .unwrap_or_default()
+                .iter(),
+        )
+    }
+}
+
+impl DescriptorTable {
+    /// Builds a private receiver view. Check ownership and types before excluding whole
+    /// tuples: a valid foreign null must not hide a second, invalid descriptor.
+    pub(super) fn for_receiver(desc_tbl: &TDescriptorTable, used: &HashSet<i32>) -> Option<Self> {
+        let tuples = &desc_tbl.tuple_descriptors;
+        let slots = desc_tbl.slot_descriptors.as_deref().unwrap_or_default();
+        let mut owners = HashSet::with_capacity(tuples.len());
+        for tuple in tuples {
+            if !owners.insert(tuple.id?) {
+                return None;
+            }
+        }
+        if !used.is_subset(&owners) {
+            return None;
+        }
+        let mut keys = HashSet::with_capacity(slots.len());
+        for slot in slots {
+            let parent = slot.parent?;
+            if !owners.contains(&parent) || !keys.insert(SlotKey::new(parent, slot.id?)) {
+                return None;
+            }
+            if slot.is_materialized == Some(false) {
+                continue;
+            }
+            let ty = slot.slot_type.as_ref()?;
+            let [node] = ty.types.as_deref()? else {
+                return None;
+            };
+            if node.type_ != TTypeNodeType::SCALAR || node.struct_fields.is_some() {
+                return None;
+            }
+            if !used.contains(&parent) {
+                let scalar = node.scalar_type.as_ref()?;
+                if scalar.type_ == TPrimitiveType::NULL_TYPE {
+                    if scalar.len.is_some()
+                        || scalar.precision.is_some()
+                        || scalar.scale.is_some()
+                        || node.is_named == Some(true)
+                    {
+                        return None;
+                    }
+                } else {
+                    type_mapper::map_type_desc(ty, slot.is_nullable.unwrap_or(true)).ok()?;
+                }
+            }
+        }
+        Self::index(
+            desc_tbl,
+            tuples
+                .iter()
+                .filter(|t| t.id.is_some_and(|id| used.contains(&id))),
+            slots
+                .iter()
+                .filter(|s| s.parent.is_some_and(|id| used.contains(&id))),
+        )
+        .ok()
+    }
+
+    fn index<'a>(
+        desc_tbl: &TDescriptorTable,
+        tuple_descriptors: impl Iterator<Item = &'a TTupleDescriptor>,
+        slot_descriptors: impl Iterator<Item = &'a TSlotDescriptor>,
+    ) -> Result<Self> {
         let tables = desc_tbl
             .table_descriptors
             .as_deref()
@@ -104,9 +180,7 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
             })
             .collect();
 
-        let mut tuples = desc_tbl
-            .tuple_descriptors
-            .iter()
+        let mut tuples = tuple_descriptors
             .map(|tuple| {
                 let tuple_id = tuple.id.ok_or(TranslateError::MissingField {
                     context: "TTupleDescriptor",
@@ -122,8 +196,7 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
             })
             .collect::<Result<HashMap<_, _>>>()?;
 
-        let slot_descriptors = desc_tbl.slot_descriptors.as_deref().unwrap_or_default();
-        let mut slots = HashMap::with_capacity(slot_descriptors.len());
+        let mut slots = HashMap::with_capacity(slot_descriptors.size_hint().0);
 
         for slot in slot_descriptors {
             let slot_id = slot.id.ok_or(TranslateError::MissingField {
@@ -186,9 +259,7 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
             tables,
         })
     }
-}
 
-impl DescriptorTable {
     /// Looks up a StarRocks slot by its owning tuple and slot id; ids are unique only per tuple.
     pub fn slot(&self, tuple_id: i32, slot_id: i32) -> Result<&SlotInfo> {
         self.slots

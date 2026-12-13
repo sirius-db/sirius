@@ -122,6 +122,9 @@ impl Watch {
 enum Request {
     Execute(ExecuteRequest),
     Submit(SubmitRequest),
+    /// An empty fragment of the engine's context. The context stays on the engine thread; a
+    /// fragment keeps the engine alive and may be used from another thread.
+    Fragment(Sender<Result<sirius_ffi::Fragment, String>>),
 }
 
 /// GPU-backed [`FragmentExecutor`] running plans on an embedded Sirius engine.
@@ -219,6 +222,10 @@ fn engine_thread(
                     .map_err(|err| err.to_string());
                 // Ignore a send error: the waiting fragment may have been dropped/cancelled.
                 let _ = request.respond.send(result);
+            }
+            Request::Fragment(respond) => {
+                // A caller that is gone drops the fragment it is sent.
+                let _ = respond.send(context.fragment().map_err(|err| err.to_string()));
             }
             Request::Submit(request) => {
                 #[cfg(feature = "testing")]
@@ -586,6 +593,152 @@ impl FragmentExecutor for SiriusEngine {
     }
 }
 
+/// The steps of a fragment on the engine, as the controller of an attempt drives them. A
+/// fragment that is built stays with the controller between the steps; the engine runs one
+/// call at a time, whichever thread makes it.
+#[derive(Debug)]
+pub struct EngineSteps {
+    engine: Arc<SiriusEngine>,
+}
+
+/// A fragment that is built on the engine.
+pub struct EngineBuilt {
+    fragment: Mutex<sirius_ffi::Fragment>,
+    /// Its share of the fragments that are built and have not run.
+    unrun: Mutex<Option<Reservation>>,
+}
+
+impl EngineSteps {
+    pub fn new(engine: Arc<SiriusEngine>) -> Self {
+        Self { engine }
+    }
+
+    fn fragment(built: &EngineBuilt) -> std::sync::MutexGuard<'_, sirius_ffi::Fragment> {
+        built
+            .fragment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl crate::query_controller::StepExecutor for EngineSteps {
+    type Built = EngineBuilt;
+
+    /// Declares the scans, the set of stores it is given and the streams of the plan on a
+    /// fragment, and builds it. Nothing is checked again here: the set is the one the
+    /// controller selected.
+    fn build(&self, submission: Submission) -> Result<EngineBuilt, LakeOutcome> {
+        use LakeOutcome as Phase;
+        let plan = &submission.plan;
+        let construction = Phase::PHASE_CONSTRUCTION;
+        if !plan.lake_scans.is_empty() && !self.engine.lake_enabled {
+            return Err(lake_submit::lake_disabled());
+        }
+        let (respond, made) = channel();
+        let unclassified = |_| lake_submit::unclassified(construction);
+        self.engine
+            .send(Request::Fragment(respond))
+            .map_err(unclassified)?;
+        let mut fragment = made
+            .recv()
+            .map_err(|_| lake_submit::unclassified(construction))?
+            .map_err(unclassified)?;
+        for scan in &plan.lake_scans {
+            fragment
+                .declare_scan(scan.scan_id, &engine_scan(scan))
+                .map_err(|err| outcome_of(&err, construction))?;
+        }
+        if let Some(stores) = &submission.stores {
+            fragment
+                .bind_object_stores(stores.engine_set())
+                .map_err(|err| outcome_of(&err, construction))?;
+        }
+        // A root reads what its sender produced as a stream: the stream has no file to take a
+        // schema from, so its columns are declared. One sender, the first, closes it.
+        for input in &plan.stream_inputs {
+            let stream = u64::try_from(input.node_id)
+                .map_err(|_| lake_submit::unclassified(construction))?;
+            for column in &input.columns {
+                fragment
+                    .declare_input_column(stream, &column.name, &column.ty)
+                    .map_err(|_| lake_submit::unclassified(construction))?;
+            }
+        }
+        if let Some(stream) = plan.output_stream {
+            let stream =
+                u64::try_from(stream).map_err(|_| lake_submit::unclassified(construction))?;
+            fragment
+                .declare_output(stream)
+                .map_err(|_| lake_submit::unclassified(construction))?;
+        }
+        // A fragment that is built and has not run has its share before it is built.
+        let Some(unrun) = self.engine.ledger.reserve_built() else {
+            return Err(lake_submit::process_limit(Phase::PHASE_VALIDATION));
+        };
+        fragment
+            .build_typed(&plan.to_substrait_bytes())
+            .map_err(|err| outcome_of(&err, Phase::PHASE_VALIDATION))?;
+        Ok(EngineBuilt {
+            fragment: Mutex::new(fragment),
+            unrun: Mutex::new(Some(unrun)),
+        })
+    }
+
+    fn prepare(&self, built: &EngineBuilt) -> Result<(), LakeOutcome> {
+        Self::fragment(built)
+            .prepare()
+            .map_err(|err| outcome_of(&err, LakeOutcome::PHASE_PREPARATION))
+    }
+
+    fn run(&self, built: &EngineBuilt) -> Result<(), LakeOutcome> {
+        let ran = Self::fragment(built).run_typed();
+        // It ran, or it is finished: either way it is no longer built and unrun.
+        built
+            .unrun
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        ran.map_err(|err| outcome_of(&err, LakeOutcome::PHASE_EXECUTION))
+    }
+
+    fn relay(
+        &self,
+        from: &EngineBuilt,
+        source_stream_id: u64,
+        to: &EngineBuilt,
+        input_stream_id: u64,
+        sender_id: u32,
+    ) -> Result<usize, LakeOutcome> {
+        let mut source = Self::fragment(from);
+        Self::fragment(to)
+            .relay_from_typed(&mut source, source_stream_id, input_stream_id, sender_id)
+            .map_err(|err| outcome_of(&err, LakeOutcome::PHASE_EXECUTION))
+    }
+
+    fn take_result(&self, built: &EngineBuilt) -> Result<FragmentResult, LakeOutcome> {
+        let execution = LakeOutcome::PHASE_EXECUTION;
+        let result = Self::fragment(built)
+            .result_to_arrow_typed()
+            .map_err(|err| outcome_of(&err, execution))?;
+        // The result waits to be delivered: it has its share until it is dropped.
+        let bytes = result
+            .batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        let Some(parked) = self.engine.ledger.reserve_parked(bytes) else {
+            return Err(lake_submit::process_limit(execution));
+        };
+        let mut done = FragmentResult::new(result.batches);
+        done.parked = Some(Arc::new(parked));
+        Ok(done)
+    }
+
+    fn release(&self, built: EngineBuilt) {
+        drop(built);
+    }
+}
+
 impl Drop for SiriusEngine {
     fn drop(&mut self) {
         // Close the request channel so the engine thread's `recv()` returns and it drops the
@@ -656,6 +809,7 @@ mod tests {
             lake_scans: Vec::new(),
             store_properties: Vec::new(),
             raw_ranges: Vec::new(),
+            output_stream: None,
         }
     }
 
@@ -729,6 +883,7 @@ mod tests {
             lake_scans: Vec::new(),
             store_properties: Vec::new(),
             raw_ranges: Vec::new(),
+            output_stream: None,
         }
     }
 

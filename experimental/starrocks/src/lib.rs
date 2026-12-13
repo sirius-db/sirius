@@ -54,6 +54,7 @@ mod lake_host;
 mod lake_submit;
 mod proto;
 mod prpc;
+mod query_controller;
 mod redact;
 mod result_encoder;
 mod result_store;
@@ -62,12 +63,16 @@ pub mod testing;
 
 pub use brpc::BrpcServer;
 #[cfg(feature = "sirius-engine")]
-pub use engine::SiriusEngine;
+pub use engine::{EngineBuilt, EngineSteps, SiriusEngine};
 pub use fragment_executor::{FragmentExecutor, FragmentResult, StubExecutor};
-pub use lake_host::{LakeHost, ReceiptDirectory, ReceiptSource};
+pub use lake_host::{LakeHost, NoReceipts, ReceiptDirectory, ReceiptSource};
 pub use lake_submit::{
     AttemptId, Completion, ENGINE_LAKE_DISABLED, EngineCapability, InstanceId, QueueLimits,
     QueueUsage, Stage, StoreSetHandle, Submission, SubmissionObserver,
+};
+pub use query_controller::{
+    Clock, ControllerLimits, ControllerUsage, DispatchReply, FetchReply, LakeGroup, ParkedLease,
+    QueryController, StepExecutor, SystemClock,
 };
 
 const COMPUTE_NODE_PROC_PATH: &str = "/compute_nodes";

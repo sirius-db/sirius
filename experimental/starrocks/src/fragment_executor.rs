@@ -131,6 +131,7 @@ mod tests {
             lake_scans: Vec::new(),
             store_properties: Vec::new(),
             raw_ranges: Vec::new(),
+            output_stream: None,
         }
     }
 

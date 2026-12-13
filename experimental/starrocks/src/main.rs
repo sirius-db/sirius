@@ -3,14 +3,17 @@ use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use backon::{ExponentialBuilder, Retryable};
 use clap::Parser;
-#[cfg(feature = "sirius-engine")]
-use sirius_starrocks_cn::SiriusEngine;
+use sirius_starrocks_cn::LakeGroup;
 #[cfg(not(feature = "sirius-engine"))]
 use sirius_starrocks_cn::StubExecutor;
 use sirius_starrocks_cn::{
     BackendServer, BrpcServer, ComputeNodeConfig, EngineCapability, FeConfig, FragmentExecutor,
     HeartbeatServer, LakeHost, ReceiptDirectory, ReceiptSource, SharedHeartbeatState,
     register_node, report_to_frontend_once, start_backend_server, start_heartbeat_server,
+};
+#[cfg(feature = "sirius-engine")]
+use sirius_starrocks_cn::{
+    ControllerLimits, EngineSteps, NoReceipts, QueryController, SiriusEngine, SystemClock,
 };
 use starrocks_plan_translator::HostConfig;
 use tokio::task::{JoinError, JoinSet};
@@ -76,6 +79,12 @@ struct EngineConfig {
     /// lake table is refused.
     #[arg(long, value_name = "DIRECTORY")]
     lake_receipt_dir: Option<PathBuf>,
+    /// The address the receipts name this compute node by: its brpc address as the frontend
+    /// knows it. With it, and with declared lake scans on, an attempt whose receipt has two
+    /// fragment instances on this compute node is run; without it only an attempt with one
+    /// instance is.
+    #[arg(long, value_name = "IP:PORT")]
+    lake_self_address: Option<std::net::SocketAddr>,
 }
 
 impl EngineConfig {
@@ -102,21 +111,43 @@ impl Args {
         // before FE can route work here); otherwise it is a stub. The handle is held for the
         // process lifetime and torn down after the servers stop, below.
         #[cfg(feature = "sirius-engine")]
-        let (executor, capability) = {
+        let (executor, capability, group) = {
             let engine = Arc::new(
                 SiriusEngine::start(self.engine.sirius_config.clone())
                     .map_err(|err| anyhow!(err))?,
             );
+            // The controller of the attempts with two instances here drives the engine's
+            // fragments step by step.
+            let group = match (self.engine.lake_scan, self.engine.lake_self_address) {
+                (true, Some(address)) => {
+                    let host = self.engine.lake_host();
+                    let receipts = host
+                        .receipts
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(NoReceipts) as Arc<dyn ReceiptSource>);
+                    Some(LakeGroup::new(
+                        QueryController::new(
+                            EngineSteps::new(engine.clone()),
+                            SystemClock,
+                            receipts,
+                            ControllerLimits::default(),
+                            address,
+                        )
+                        .with_host(host.config, host.epoch),
+                    ))
+                }
+                _ => None,
+            };
             let executor: Arc<dyn FragmentExecutor> = engine.clone();
             let capability: Option<Arc<dyn EngineCapability>> = Some(engine);
-            (executor, capability)
+            (executor, capability, group)
         };
         #[cfg(not(feature = "sirius-engine"))]
-        let (executor, capability) = {
+        let (executor, capability, group) = {
             warn_engine_disabled(&self.engine);
             let executor: Arc<dyn FragmentExecutor> = Arc::new(StubExecutor);
             let capability: Option<Arc<dyn EngineCapability>> = None;
-            (executor, capability)
+            (executor, capability, None::<LakeGroup>)
         };
 
         let state = SharedHeartbeatState::new();
@@ -137,6 +168,7 @@ impl Args {
             capability,
             self.engine.lake_scan,
             self.engine.lake_host(),
+            group,
         )?;
         self.registration
             .register_node_with_retries(&self.fe, &self.compute_node)
@@ -316,20 +348,38 @@ impl BrpcRuntime {
         capability: Option<Arc<dyn EngineCapability>>,
         lake_scan: bool,
         lake_host: LakeHost,
+        group: Option<LakeGroup>,
     ) -> Result<Self> {
         let listener = BrpcServer::bind(compute_node.bind_host.as_str(), compute_node.brpc_port)?;
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
+        // The waits and the retention of the controller are looked at once a second, until
+        // the server is told to stop.
+        if let Some(group) = group.clone() {
+            let stop = shutdown.clone();
+            std::thread::Builder::new()
+                .name("lake-controller-tick".to_string())
+                .spawn(move || {
+                    while !stop.is_cancelled() {
+                        std::thread::sleep(Duration::from_secs(1));
+                        group.tick();
+                    }
+                })
+                .map_err(|err| anyhow!("failed to start the controller's timer: {err}"))?;
+        }
         let join = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .build()
                 .map_err(|err| anyhow!("failed to create BRPC service runtime: {err}"))?;
-            let server = match capability {
-                Some(capability) => {
+            let server = match (capability, group) {
+                (Some(capability), Some(group)) => {
+                    BrpcServer::with_group(executor, capability, lake_scan, lake_host, group)
+                }
+                (Some(capability), None) => {
                     BrpcServer::with_engine(executor, capability, lake_scan, lake_host)
                 }
-                None => BrpcServer::with_executor(executor),
+                (None, _) => BrpcServer::with_executor(executor),
             };
             runtime.block_on(
                 server.serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),

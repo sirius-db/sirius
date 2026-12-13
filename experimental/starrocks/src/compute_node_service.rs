@@ -16,9 +16,12 @@ use crate::proto::starrocks::{
     PExecPlanFragmentResult, PFetchDataRequest, PFetchDataResult, PGetFileSchemaRequest,
     PGetFileSchemaResult, PSlotDescriptor, StatusPb, p_internal_service_brpc::PInternalService,
 };
+use crate::query_controller::{DispatchReply, GroupRoute};
 use crate::redact::redact_debug;
 use crate::result_encoder::{self, ThriftBinary};
 use crate::result_store::{Ended, Fetched, FragmentInstanceId, Kept, RESULT_OVERHEAD, ResultStore};
+#[cfg(feature = "testing")]
+use crate::testing::GroupRootHandoff;
 use starrocks_plan_translator::{
     AttemptKey, LakeClassKind, LakeOutcome, PlanTranslator, ReasonCode, TranslateError,
     TranslatedPlan,
@@ -70,6 +73,11 @@ pub(crate) struct SiriusComputeNodeService {
     /// Instances whose next result fails in the encoder.
     #[cfg(feature = "testing")]
     encoder_faults: Arc<Mutex<std::collections::HashSet<FragmentInstanceId>>>,
+    #[cfg(feature = "testing")]
+    group_root_handoff: Option<Arc<dyn GroupRootHandoff>>,
+    /// The controller of the attempts that have two instances on this node, when this node
+    /// serves them.
+    group: Option<Arc<dyn GroupRoute>>,
 }
 
 /// The library's capability, as the service keeps it.
@@ -131,6 +139,12 @@ impl<'a> Dispatch<'a> {
             generation: results.begin(id).ok(),
             ended: false,
         }
+    }
+
+    /// Leaves the record to whoever ends the attempt the dispatch belongs to: it stays in
+    /// flight, and a fetch waits for it.
+    fn hand_over(&mut self) {
+        self.ended = true;
     }
 
     fn end(&mut self, ended: Ended) -> Kept {
@@ -278,14 +292,22 @@ impl SiriusComputeNodeService {
             translate_with: None,
             #[cfg(feature = "testing")]
             encoder_faults: Arc::default(),
+            #[cfg(feature = "testing")]
+            group_root_handoff: None,
+            group: None,
         }
+    }
+
+    /// Serves the attempts that have two instances on this node through `group`.
+    pub(crate) fn with_group(mut self, group: Arc<dyn GroupRoute>) -> Self {
+        self.group = Some(group);
+        self
     }
 }
 
 impl PInternalService for SiriusComputeNodeService {
-    /// Handles a single FE-dispatched plan fragment thrift attachment: translate it, and for a
-    /// root RESULT_SINK fragment execute it and buffer the rows for `fetch_data`. An OK status
-    /// means the fragment was accepted (and, for a result fragment, executed and buffered).
+    /// A group root can return OK once its build is committed and it is parked for its
+    /// sender. Its rows or a later failure go to `fetch_data`.
     #[instrument(skip_all)]
     async fn exec_plan_fragment(
         &self,
@@ -303,15 +325,13 @@ impl PInternalService for SiriusComputeNodeService {
         .await;
         let status = match outcome {
             Ok(result) => Self::dispatch_status(result),
-            Err(join_err) => {
-                Self::internal_error(format!("fragment execution task panicked: {join_err}"))
-            }
+            Err(_) => Self::internal_error("fragment execution task failed"),
         };
         Ok(Self::exec_plan_result(status).into())
     }
 
-    /// Handles FE batch fragment dispatch: translate every per-instance fragment and execute the
-    /// RESULT_SINK roots among them.
+    /// Dispatches a batch in order, stopping at the first error. A parked root does not
+    /// prevent a later instance in the batch from running.
     #[instrument(skip_all)]
     async fn exec_batch_plan_fragments(
         &self,
@@ -328,9 +348,7 @@ impl PInternalService for SiriusComputeNodeService {
         .await;
         let status = match outcome {
             Ok(result) => Self::dispatch_status(result),
-            Err(join_err) => Self::internal_error(format!(
-                "batch fragment execution task panicked: {join_err}"
-            )),
+            Err(_) => Self::internal_error("batch fragment execution task failed"),
         };
         Ok(PExecBatchPlanFragmentsResult {
             status: Some(status),
@@ -359,12 +377,8 @@ impl PInternalService for SiriusComputeNodeService {
                 });
                 match waited.await {
                     Ok(reply) => reply,
-                    Err(join_err) => (
-                        Self::fetch_data_result(
-                            Self::internal_error(format!("fetch task panicked: {join_err}")),
-                            0,
-                            true,
-                        ),
+                    Err(_) => (
+                        Self::fetch_data_result(Self::internal_error("fetch task failed"), 0, true),
                         Vec::new(),
                         None,
                     ),
@@ -409,9 +423,7 @@ impl SiriusComputeNodeService {
         self.process_fragment(&params)
     }
 
-    /// Translates one fragment and, when it is a supported RESULT_SINK root, executes it and
-    /// buffers the rows for later `fetch_data`. Shared by single and batch dispatch so both paths
-    /// produce fetchable results for a RESULT_SINK instance.
+    /// Dispatches a single fragment with the same result handling as a batch member.
     pub(crate) fn process_fragment(
         &self,
         params: &TExecPlanFragmentParams,
@@ -444,6 +456,17 @@ impl SiriusComputeNodeService {
             }
             return Ok(());
         }
+        // An instance of an attempt with two instances on this node goes to the controller.
+        match catch_unwind(AssertUnwindSafe(|| self.group_ticket(&params))) {
+            Ok(Some((group, attempt))) => {
+                return self.dispatch_group(group.as_ref(), attempt, &params, dispatch);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let cause = lake_submit::unclassified(LakeOutcome::PHASE_CONSTRUCTION);
+                return Err(self.refuse_group(&params, dispatch, cause));
+            }
+        }
         let translated = match self.translate_fragment_logged(&params, dump_seq) {
             Ok(translated) => translated,
             Err(TranslateError::Lake { outcome, .. }) => {
@@ -452,6 +475,140 @@ impl SiriusComputeNodeService {
             Err(err) => return Err(err.to_string().into()),
         };
         self.execute_and_buffer(&params, translated, dispatch)
+    }
+
+    /// The controller and the ticket of a dispatch that belongs to an attempt with two
+    /// instances on this node. An exhausted group query stays on this route for refusal.
+    fn group_ticket(
+        &self,
+        params: &TExecPlanFragmentParams,
+    ) -> Option<(Arc<dyn GroupRoute>, AttemptId)> {
+        let group = self.group.as_ref()?;
+        let exec = params.params.as_ref()?;
+        let query = (exec.query_id.hi, exec.query_id.lo);
+        if !group.routes_query(query) {
+            let first = self.ticket(params)?;
+            let receipts = self.lake_host.receipts.as_ref()?;
+            if receipts.receipt_for(&first, params)?.members.len() != 2 {
+                return None;
+            }
+        }
+        Some((Arc::clone(group), group.ticket(query)))
+    }
+
+    fn refuse_group(
+        &self,
+        params: &TExecPlanFragmentParams,
+        dispatch: Option<Dispatch<'_>>,
+        cause: LakeOutcome,
+    ) -> DispatchError {
+        if matches!(Self::is_mysql_result_sink(params), Ok(false)) {
+            DispatchError::lake("refused", &cause)
+        } else {
+            self.refuse_translation(dispatch, cause)
+        }
+    }
+
+    /// Dispatches one instance of an attempt with two instances to the controller. The gate
+    /// is checked before anything is declared. The record of the root stays in flight until
+    /// the attempt has a result or a cause, so a fetch waits for it; a sender has no rows of
+    /// its own and gives its id up.
+    fn dispatch_group(
+        &self,
+        group: &dyn GroupRoute,
+        attempt: AttemptId,
+        params: &TExecPlanFragmentParams,
+        dispatch: Option<Dispatch<'_>>,
+    ) -> std::result::Result<(), DispatchError> {
+        let enabled = self.lake_enabled.load(Ordering::Relaxed);
+        let gate = catch_unwind(AssertUnwindSafe(|| {
+            lake_submit::gate(self.capability.0.as_ref(), enabled)
+        }))
+        .unwrap_or_else(|_| Err(lake_submit::unclassified(LakeOutcome::PHASE_CONSTRUCTION)));
+        if let Err(outcome) = gate {
+            return Err(self.refuse_group(params, dispatch, outcome));
+        }
+        let is_root = Self::is_mysql_result_sink(params)?;
+        let mut dispatch =
+            dispatch.ok_or_else(|| "fragment is missing a fragment_instance_id".to_string())?;
+        #[cfg(feature = "testing")]
+        let instance = {
+            let exec = params
+                .params
+                .as_ref()
+                .ok_or_else(|| "fragment is missing its exec params".to_string())?;
+            InstanceId {
+                hi: exec.fragment_instance_id.hi,
+                lo: exec.fragment_instance_id.lo,
+            }
+        };
+        let root = if is_root {
+            let duplicate = || DispatchError::lake("refused", &lake_submit::duplicate_instance());
+            let generation = dispatch.generation.ok_or_else(duplicate)?;
+            Some(
+                self.results
+                    .declare_root(dispatch.id, generation)
+                    .ok_or_else(duplicate)?,
+            )
+        } else {
+            None
+        };
+        let pending = root.as_ref().map(|root| root.generation);
+        let reply = group.dispatch(attempt, params, root.as_ref());
+        info!(
+            epoch = attempt.epoch,
+            root = is_root,
+            controller_reply = ?reply,
+            "dispatched a fragment instance of an attempt with two instances"
+        );
+        let mut failure = match reply {
+            DispatchReply::Refused(outcome) => {
+                if is_root {
+                    dispatch.end(Ended::Refused(outcome));
+                }
+                return Err(DispatchError::lake("refused", &outcome));
+            }
+            DispatchReply::AcceptedFailure(outcome) => Some(outcome),
+            DispatchReply::Accepted => None,
+        };
+        if failure.is_none()
+            && let Some(root) = root
+        {
+            let handoff = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(feature = "testing")]
+                if let Some(hook) = &self.group_root_handoff {
+                    hook.before_register(attempt, instance);
+                }
+                if !group.register_root(attempt, root) {
+                    return false;
+                }
+                dispatch.hand_over();
+                #[cfg(feature = "testing")]
+                if let Some(hook) = &self.group_root_handoff {
+                    hook.after_register(attempt, instance);
+                }
+                true
+            }));
+            if !matches!(handoff, Ok(true)) {
+                failure = Some(lake_submit::unclassified(LakeOutcome::PHASE_EXECUTION));
+            }
+        }
+        match group.finish_dispatch(attempt, pending, failure) {
+            Err(outcome) => {
+                if is_root && !dispatch.ended {
+                    dispatch.end(Ended::Failed(outcome));
+                }
+                Err(DispatchError::lake("failed", &outcome))
+            }
+            Ok(None) => Ok(()),
+            Ok(Some((root, rows))) => {
+                let ended = catch_unwind(AssertUnwindSafe(|| self.encode_declared(root.id, &rows)))
+                    .unwrap_or_else(|_| {
+                        Ended::Failed(lake_submit::unclassified(LakeOutcome::PHASE_EXECUTION))
+                    });
+                Self::publish(ended, |ended| root.end(ended))
+            }
+        }
     }
 
     /// The translation refused the fragment's scans of lake tables. Nothing is submitted. The
@@ -601,12 +758,19 @@ impl SiriusComputeNodeService {
             let what = if accepted { "failed" } else { "refused" };
             return Err(DispatchError::lake(what, &outcome));
         };
+        Self::publish(ended, |ended| dispatch.end(ended))
+    }
+
+    fn publish(
+        ended: Ended,
+        keep: impl FnOnce(Ended) -> Kept,
+    ) -> std::result::Result<(), DispatchError> {
         let reply = match &ended {
             Ended::Buffered(_) | Ended::Rows { .. } => Ok(()),
             Ended::Refused(outcome) => Err(DispatchError::lake("refused", outcome)),
             Ended::Failed(outcome) => Err(DispatchError::lake("failed", outcome)),
         };
-        match dispatch.end(ended) {
+        match keep(ended) {
             Kept::Yes => reply,
             Kept::OverBound(outcome) => Err(DispatchError::lake("failed", &outcome)),
             // The record is of another dispatch by now: nothing of this one can be fetched.
@@ -687,21 +851,20 @@ impl SiriusComputeNodeService {
         #[cfg(feature = "testing")]
         self.counters.submits.fetch_add(1, Ordering::Relaxed);
         match completion {
-            Completion::Done(result) => {
-                let Ok(bytes) = self.encode(id, &result) else {
-                    return Ended::Failed(lake_submit::result_encoding());
-                };
-                // The rows that are kept take their share before the result they were encoded
-                // from gives its own back.
-                match result.retain(RESULT_OVERHEAD.saturating_add(bytes.len())) {
-                    Ok(share) => Ended::Rows { bytes, share },
-                    Err(()) => {
-                        Ended::Failed(lake_submit::process_limit(LakeOutcome::PHASE_EXECUTION))
-                    }
-                }
-            }
+            Completion::Done(result) => self.encode_declared(id, &result),
             Completion::Refused(outcome) => Ended::Refused(outcome),
             Completion::AcceptedFailure(outcome) => Ended::Failed(outcome),
+        }
+    }
+
+    fn encode_declared(&self, id: FragmentInstanceId, result: &FragmentResult) -> Ended {
+        let Ok(bytes) = self.encode(id, result) else {
+            return Ended::Failed(lake_submit::result_encoding());
+        };
+        // The encoded rows take their share before the Arrow result gives its own back.
+        match result.retain(RESULT_OVERHEAD.saturating_add(bytes.len())) {
+            Ok(share) => Ended::Rows { bytes, share },
+            Err(()) => Ended::Failed(lake_submit::process_limit(LakeOutcome::PHASE_EXECUTION)),
         }
     }
 
@@ -1029,8 +1192,6 @@ impl SiriusComputeNodeService {
         }
     }
 
-    /// StarRocks OK status. For these RPCs OK means "fragment accepted and translated", not
-    /// "fragment executed" — execution and result delivery are not implemented yet.
     fn ok_status() -> StatusPb {
         StatusPb {
             status_code: TStatusCode::OK.0,
@@ -1076,6 +1237,10 @@ impl SiriusComputeNodeService {
 
     pub(crate) fn set_lake_enabled(&self, enabled: bool) {
         self.lake_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn observe_group_root(&mut self, observer: Arc<dyn GroupRootHandoff>) {
+        self.group_root_handoff = Some(observer);
     }
 
     pub(crate) fn fail_next_encoding(&self, id: FragmentInstanceId) {

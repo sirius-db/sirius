@@ -492,7 +492,7 @@ refused, from a fixed list; it never holds a location, a key or a value.
 | `cn_lake_invalid_assignment` | invalid | construction | The fragment contradicts the receipt or itself: a range, a size, a table, a delete list or an edge; two nodes with different store settings |
 | `cn_lake_unsupported_scan` | unsupported | validation | A table, a format, a field of the scan node or of a range, a delete kind or a column type that a declared scan does not serve |
 | `cn_lake_unsupported_store` | unsupported | validation | A store that is not S3 with static credentials and path-style addressing |
-| `cn_lake_unsupported_topology` | unsupported | validation | The attempt is not one standalone instance with a result sink |
+| `cn_lake_unsupported_topology` | unsupported | validation | The attempt is neither a standalone instance with a result sink nor a supported gather |
 
 **On the compute node.** `--lake-authorized-prefix` (repeatable) designates the prefixes,
 `--lake-epoch` the epoch of this node's tickets (1 unless given), and `--lake-receipt-dir` a
@@ -514,8 +514,130 @@ or of a dictionary, the key of a map that is not keyed by node, slot or driver i
 the rule does not recognize, with all that is below it. The log line of a translated plan holds
 the plan, which reads a declared scan by its reserved name.
 
-**Not served yet.** A fragment is admitted only as the one, complete instance of its attempt; a
-plan of several fragments is refused as a whole. Only Parquet is read. The engine reads the
-profile `parquet_files` only: a declared scan with the profile `iceberg` is translated, and the
-engine refuses it until that profile and position deletes have their readers. Equality deletes,
+**Not served yet.** A fragment is admitted as the one, complete instance of its attempt, or as
+one of the two instances of a gather, which the next section describes; any other plan of
+several fragments is refused as a whole. Only Parquet is read. The engine reads the profile
+`parquet_files` only: a declared scan with the profile `iceberg` is translated, and the engine
+refuses it until that profile and position deletes have their readers. Equality deletes,
 deletion vectors, partition values and row lineage are refused here.
+
+## Running two fragments of a query on the StarRocks compute node
+
+The frontend plans most scans as two fragments: one scans and sends its rows through a data
+stream, the other receives them through an exchange and holds the result sink. The compute node
+runs such a pair when both instances are assigned to it. `QueryController`
+(`experimental/starrocks/src/query_controller.rs`) is the controller of these attempts; the
+service of the compute node hands it every dispatch that belongs to one.
+
+**What is admitted.** A gather: a root with the MySQL result sink and no scan, and one sender
+that scans and sends everything it produces to the root's one exchange, unpartitioned and
+unmerged; one instance per fragment, both on this compute node, and no service of the node
+beside its RPC. The members, their roles, their address and the exchange come from the receipt
+of the attempt, and each arrival is checked against it: a sink whose destination is not the root
+the receipt names, an instance that arrives twice, a second instance for the sender's place, a
+count of senders that is not one and a fragment that is not what the receipt calls its instance
+are `cn_lake_invalid_assignment`; a member on another node, a hash or a merging edge and a
+further required service are `cn_lake_unsupported_topology`; an attempt without a receipt is
+`cn_lake_missing_evidence`, and so is a member whose receipt has two members and declares no
+scan: without a declared producer nothing of a pair is admitted. A refusal that shows the
+attempt cannot be served ends it immediately, including a failure to translate either member.
+A request that is not a member's first arrival is refused and changes nothing.
+
+**Exchange input.** The root is translated with its exchange bound to an input stream
+(`translate_fragment_with_exchange_inputs_and_receipt`). Without that binding it is
+`cn_lake_unsupported_topology`. The descriptor table can describe both fragments. For a
+qualified receiver consisting of the exchange, an optional merge aggregate and an optional
+projection, the translator can leave a scalar `NULL_TYPE` unmapped only on a tuple it proves
+the receiver never uses. It checks every materialized slot of each tuple the receiver uses.
+The cached table stays complete, including for a sender that supplies only a cache reference.
+
+**BIGINT results.** On a `BIGINT` input stream the root can compute `ifnull(sum(c0), 0)`
+with the two-`BIGINT` builtin. The result is zero for an empty stream or one containing only
+nulls. If the sum is outside the signed 64-bit range, the root fails without returning rows.
+The checked cast applies to the result of `ifnull`, not to the stream: it cannot turn a
+sender's `HUGEINT` partial sum into a `BIGINT` input. A scan with `can_use_count_opt` set
+to true is unsupported (`cn_lake_unsupported_scan` at validation), even if the root has
+already been built.
+
+**Tickets.** Everything is addressed by the ticket of the attempt — the query and an epoch — and
+the instance. Each successful open gets an epoch higher than every epoch previously issued to
+that query. If no new epoch is available, an explicit open returns a refusal-only ID: a dispatch
+or fetch with it gets `lake_process_limit` in construction and a cancel with it has no effect.
+No live or retained record is replaced. This ID is the value just before the configured first
+epoch (the maximum unsigned value if the first is zero); it is never a live epoch for that query.
+A dispatch from the frontend carries no epoch: the service gives it the ticket of
+the newest attempt of its query whose record is kept, ended or not, and opens an attempt only
+for a query of which no record is kept; the first epoch of a query is `--lake-epoch`. So a
+member that arrives late is told what became of its attempt, and no new attempt takes the ids of
+one that a request under way could still address. The record of an attempt is kept while a
+fragment of it is held or is being built, or a dispatch still needs its outcome. A completion,
+fetch or cancellation with an older ticket has no effect on a newer attempt, however long ago
+the older record was dropped. A
+dispatch of a query whose records were all dropped needs evidence for the new ticket, or is
+refused without opening a new attempt if its epochs are exhausted. A fetch from the wire
+carries the instance alone and is answered only
+when exactly one attempt holds that instance.
+
+**Progress.** A dispatch never waits for another instance. A root that arrives first is built
+and kept; a sender that arrives first is built and run and its output is kept. The arrival that
+completes the pair moves the sender's output into the root once — also when it is empty; the
+move closes the sender — runs the root and keeps its rows for the fetch, on its own thread,
+before its dispatch returns.
+
+**Acceptance and replies.** A member is accepted only when its build commits while the
+attempt is still live. A root whose build never commits gets `declared scan refused` on
+dispatch and fetch, even if the sender has not arrived. A committed root can get OK while
+parked: the frontend can then send the next fragment. A stop that wins before the reply
+decision gives that dispatch and the root's fetch the same `declared scan failed` outcome.
+After OK, a later failure goes to the root's fetch without changing the earlier reply.
+Neither kind of failure delivers rows. An encoding or result-capacity failure is reported by
+the dispatch keeping the rows and by the root's fetch. The sender has no result of its own.
+
+**Stores.** The set of stores of the first scanning member is selected when the member is
+admitted, given to its build, and bound to the attempt when the member is accepted. A later
+scanning member with an equal set is built with the set that was bound; an unequal set is
+`lake_store_set_mismatch`. A build that fails binds nothing. Two sets are equal when their
+stores have the same settings, however they were made.
+
+**Failure and stop.** The first cause is latched before any stop is told, and a later cause — a
+cancellation included — does not replace it. Nothing that depends on a member starts after the
+latch, the run of a sender whose preparation was under way included; a built fragment is given
+back once, after its last use. A member that arrives after a failure gets the latched cause;
+after a success it gets `group_closed`, for as long as the record of the attempt is kept. A
+cancellation is `cancelled` with the phase in which it is observed: the validation while a
+member is being built, the execution once one is accepted. The engine is not told to stop: a
+step that is under way ends by itself, and its result is dropped.
+
+| Reason | Class | Phase | When |
+|---|---|---|---|
+| `lake_store_set_mismatch` | invalid | validation | A later scanning member supplies a set of stores that is not equal to the bound one |
+| `group_closed` | failed | validation | An instance arrives for an attempt that ended with success, while its record is kept |
+| `missing_sender` | failed | where observed | The sender did not arrive within the bound |
+| `missing_root` | failed | where observed | The root did not arrive within the bound |
+| `deadline` | failed | where observed | The deadline of the query passed |
+| `peer_failure` | failed | where observed | A step of a member ended without a cause of its own: it unwound. With a cause, that cause is reported as it is |
+| `cancelled` | cancelled | where observed | The attempt was cancelled |
+
+**Bounds.** `ControllerLimits` bounds the attempts that have not ended, what the built fragments
+the controller keeps weigh, how long a missing member is waited for and how long the record of
+an attempt that ended is kept. The room of a fragment is reserved when it is admitted, before it
+is built, so the fragments that are kept and those that are being built stay within the bound
+together. `ControllerUsage` shows what is held: the fragments kept and their uses that have not
+ended are zero after an attempt is drained, and the records of ended attempts are zero after
+their retention. An attempt that is opened beyond the bound on attempts is opened as one that
+ended with `lake_process_limit`; the attempts opened before it are not touched. The engine's own
+bounds on built fragments and waiting results apply to the fragments of a pair as to a single
+submission.
+
+**On the compute node.** `--lake-self-address` is the address the receipts name this compute
+node by, its RPC address as the frontend knows it. With it and with `--lake-scan`, an attempt
+whose receipt has two members is run; without it only an attempt with one instance is. The
+root's rows go through the encoder of every result and wait for the fetch as the rows of a
+single submission do; a fetch of the root waits while the attempt is under way.
+`TranslatedPlan::output_stream` is the stream a sender sends to — the exchange its sink names —
+and the id of the stream on both sides of the edge.
+
+**Not served yet.** More than two fragments, more than one instance of a fragment, a member on
+another compute node, a hash or a merging edge. A fragment that is running is not interrupted.
+The frontend's cancellation RPC is not wired to the controller and no final report of a member
+is sent to the frontend.

@@ -69,6 +69,23 @@ impl BrpcServer {
         }
     }
 
+    /// As [`BrpcServer::with_engine`], and serves the attempts that have two fragment instances
+    /// on this compute node through `group`.
+    pub fn with_group(
+        executor: Arc<dyn FragmentExecutor>,
+        capability: Arc<dyn EngineCapability>,
+        lake_enabled: bool,
+        lake_host: LakeHost,
+        group: crate::query_controller::LakeGroup,
+    ) -> Self {
+        let service =
+            SiriusComputeNodeService::with_engine(executor, capability, lake_enabled, lake_host)
+                .with_group(group.0);
+        Self {
+            inner: BrpcServiceServer::with_service(PInternalServiceRouter::new(service)),
+        }
+    }
+
     /// Binds a std listener that can be moved into the runtime that serves it.
     pub fn bind(bind_host: &str, brpc_port: u16) -> Result<StdTcpListener> {
         let listen_addr = format!("{bind_host}:{brpc_port}");

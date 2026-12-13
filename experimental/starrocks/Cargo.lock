@@ -1891,6 +1891,7 @@ dependencies = [
  "protox 0.10.0",
  "quote",
  "serde_json",
+ "sha2",
  "sirius-ffi",
  "starrocks-plan-translator",
  "starrocks-thrift",

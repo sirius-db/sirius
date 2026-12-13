@@ -81,6 +81,7 @@ fn translated(lake: bool) -> TranslatedPlan {
         lake_scans: scans,
         store_properties: vec![],
         raw_ranges: vec![],
+        output_stream: None,
     }
 }
 fn params() -> TExecPlanFragmentParams {

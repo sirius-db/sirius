@@ -28,6 +28,20 @@ pub trait ReceiptSource: Send + Sync {
     ) -> Option<Arc<AssignmentReceipt>>;
 }
 
+/// A host that has no receipt for any attempt.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoReceipts;
+
+impl ReceiptSource for NoReceipts {
+    fn receipt_for(
+        &self,
+        _: &AttemptId,
+        _: &TExecPlanFragmentParams,
+    ) -> Option<Arc<AssignmentReceipt>> {
+        None
+    }
+}
+
 /// A directory that holds one manifest per attempt, as
 /// [`AssignmentReceipt::from_manifest`] reads it. The file of an attempt is named by
 /// [`ReceiptDirectory::manifest_name`]. A manifest is read when its attempt is dispatched, so
