@@ -1068,7 +1068,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `scan_task_batch_size` | Shared physical/effective GPU batch default described above | Target batch size for DuckDB scan tasks; must be greater than zero |
 | `enable_compressed_materialization` | true | Store eligible integer and fixed-point DECIMAL values in value-preserving narrower carriers when exact pin-time bounds permit it; restore native carriers at type-sensitive boundaries. |
 | `enable_dictionary_carrier` | false | Keep VARCHAR columns the source stores as a dictionary (a Simpatico pin, a low-cardinality DuckDB table column) as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
-| `max_sort_partition_bytes` | 0 (auto) | Max bytes per sort partition. Auto = 33% of GPU memory. |
+| `max_sort_partition_bytes` | 0 (auto) | Max bytes per sort partition; when set, it alone decides the number of sort partitions. Auto: see `max_sort_partition_memory_fraction` and `sort_partition_auto_sizing`. |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys, and the largest output batch a hash join gathers. An INNER or LEFT hash join task produces at most the larger of this and 256 MiB of output, and leaves the rest of its probe batch to further tasks. Must be greater than zero |
 | `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition |
 | `cross_join_task_bytes` | Shared physical/effective GPU batch default described above | Target output size of each cross product task; a larger pair of input batches is split into tasks over row ranges of the left batch |
@@ -1076,7 +1076,14 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows x 16 B; unavailable row counts decline admission). 0 disables BUILD_PROBE. |
 | `max_build_probe_resident_bytes` | 8× batch default | Max per-GPU decoded folded build-side payload a BUILD_PROBE join may keep GPU-resident (un-spillable) for the whole probe stream. 0 disables BUILD_PROBE. |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join. A build below this size is replicated to every GPU (instead of hash-partitioned) when it is tiny, or when the DuckDB-estimated probe-to-build row ratio is at least `num_gpus * 1.25`. |
-| `max_sort_partition_memory_fraction` | 0.33 | Fraction of GPU memory per sort partition when `max_sort_partition_bytes` is 0 |
+| `max_sort_partition_memory_fraction` | 0.33 | Fraction of GPU memory per sort partition when `max_sort_partition_bytes` is 0. With `sort_partition_auto_sizing` it is a fraction of the GPU's memory limit. Without it, and for the sort under a framed `WINDOW`, it is a fraction of the GPU memory free when the partition boundaries are chosen. |
+| `sort_partition_auto_sizing` | true | For a query `ORDER BY`, derive the number of sort partitions from the GPU's memory limit, the merge route (`sort_merge_mode`) and the number of GPUs, so that it does not move with the memory in use. A sort whose data and sorted copy do not fit the GPUs gets partitions of a tenth of the limit. `false`: the data size over `max_sort_partition_memory_fraction` of the GPU memory free at that moment. See [SORT_SAMPLE](operators.md#sirius_physical_sort_sample--sort_sample). |
+| `sort_key_encoding` | true | Order string sort keys and sort keys of several columns in the local sort of `ORDER BY` by radix sorts over a fixed-width encoding of the keys instead of cuDF's comparison sort. Both give a valid order; the encoded one is stable. `false` is for A/B comparison. [ORDER_BY](operators.md#sirius_physical_order--order_by) lists the key shapes left to cuDF. |
+| `sort_coalesce_runs` | true | Sort groups of input batches as one run each in a query `ORDER BY`, so each sort partition receives few large sorted runs instead of one per input batch. |
+| `sort_coalesce_memory_fraction` | 0.25 | Share of the smallest GPU's memory limit that the inputs of the local sorts running at once on one GPU may add up to; greater than 0 and at most 1. One coalesced run is at most this share divided by `sort_coalesce_concurrent_runs`. |
+| `sort_coalesce_concurrent_runs` | 2 | Full runs one GPU sorts at the same time; a GPU starts another sort only within `sort_coalesce_memory_fraction`. `0`: a run is that share divided by `executor.pipeline.num_threads`, with no bound on the sorts running at once. |
+| `sort_input_backpressure` | true | Schedule a coalescing local sort and the range partitioning of a query `ORDER BY` ahead of the pipeline producing their input, and give that pipeline no further task while input of twice `sort_coalesce_memory_fraction` of every GPU waits: unsorted for the local sort, sorted for the range partitioning. `false`: plan order, and no producer is held back. See [Input backlog](task-creator.md#input-backlog). |
+| `sort_coalesce_string_keys` | true | Coalesce runs also when a sort key is a string. Applies only while `sort_key_encoding` is on: cuDF's comparison sort of string keys gets slower per row as a run grows. |
 | `sort_merge_mode` | `auto` | Merge path of MERGE_SORT: `auto`, `windowed` or `one_shot`. See [Sort Merge](#sort-merge). |
 | `sort_merge_window_rows` | 0 (derive) | Maximum rows per input window of the windowed merge; 0 or at least 1024 |
 | `sort_merge_output_bytes` | 0 (derive) | Output chunk target per windowed merge task; 0 or at least 1 MiB; accepts byte suffixes |
@@ -1523,7 +1530,7 @@ also accept connection-level `SET` overrides using the same names.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `max_sort_partition_bytes` | 0 (auto) | Max sort partition bytes |
-| `max_sort_partition_memory_fraction` | 0.33 | Auto sort-partition fraction when `max_sort_partition_bytes` is 0 |
+| `max_sort_partition_memory_fraction` | 0.33 | Auto sort-partition fraction when `max_sort_partition_bytes` is 0: of the GPU's memory limit with `sort_partition_auto_sizing`, of the free GPU memory without it |
 | `sort_merge_mode` | `auto` | MERGE_SORT merge path: `auto`, `windowed` or `one_shot`; see [Sort Merge](#sort-merge) |
 | `sort_merge_window_rows` | 0 (derive) | Maximum rows per input window of the windowed merge; 0 or at least 1024 |
 | `sort_merge_output_bytes` | 0 (derive) | Output chunk target per merge task, in bytes; 0 or at least 1 MiB |
@@ -1532,6 +1539,13 @@ also accept connection-level `SET` overrides using the same names.
 | `sort_merge_disabled_rules` | 64 | Bit set of merge sizing and planning rules to switch off; see [Sort Merge](#sort-merge) |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default | Hash partition target size; must be greater than zero |
 | `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort boundaries. In a distributed plan, 0 means one `scan_task_batch_size` for a sort whose rows are exchanged between workers |
+| `sort_partition_auto_sizing` | true | Derive the number of sort partitions of a query `ORDER BY` from the GPU's memory limit and the merge route; `false`: from the GPU memory free when the boundaries are chosen |
+| `sort_key_encoding` | true | Radix-sort string and multi-column sort keys through a fixed-width encoding in the local sort of `ORDER BY`; `false` uses cuDF's comparison sort |
+| `sort_coalesce_runs` | true | Sort groups of input batches as one run each in a query `ORDER BY` |
+| `sort_coalesce_memory_fraction` | 0.25 | Share of a GPU's memory limit for the inputs of the local sorts running at once; in (0, 1] |
+| `sort_coalesce_concurrent_runs` | 2 | Full runs one GPU sorts at the same time; 0 means one per GPU executor thread, with no bound on the sorts running at once |
+| `sort_input_backpressure` | true | Run a coalescing local sort and the range partitioning ahead of the pipeline producing their input, and hold that pipeline back while input waits |
+| `sort_coalesce_string_keys` | true | Coalesce runs also when a sort key is a string; applies only while `sort_key_encoding` is on |
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows × 16 B) |
 | `max_build_probe_resident_bytes` | 8× batch default | Max per-GPU decoded folded build payload kept GPU-resident by a BUILD_PROBE join |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join |

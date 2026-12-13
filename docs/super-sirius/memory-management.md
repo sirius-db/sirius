@@ -598,6 +598,15 @@ writer. A batch windowed in place stays read-locked until the task has finished 
 and releasing the lock records a reader event on the task's stream, so the batch becomes spillable
 again at the task boundary at the latest.
 
+A coalescing ORDER_BY that holds its producer back sets downgrade priority -50 on its input port
+and leaves materialization on: a sort task reads its whole group back, so unsorted input is
+spilled after every input at the default priority. The hold-back bounds that input before it has
+to be spilled: the producer gets no further task once the unsorted input waiting reaches
+`sort_run_limits::max_backlog_bytes`, twice what the sorts running at once on every GPU may hold
+as input (see [Input backlog](task-creator.md#input-backlog) and
+[ORDER_BY](operators.md#sirius_physical_order--order_by)). SORT_SAMPLE bounds the sorted runs
+waiting to be partitioned the same way and sets no priority.
+
 ## Memory Consumption History
 
 **File:** `src/pipeline/pipeline_memory_history.hpp`
