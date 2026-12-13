@@ -366,8 +366,13 @@ set(TEST_SOURCES
     test/cpp/operator/merge/test_window_buffer.cpp
     test/cpp/operator/merge/test_windowed_merger.cpp
     test/cpp/operator/merge/test_run_fallback.cpp
+    test/cpp/operator/merge/test_merge_sort_arming.cpp
     test/cpp/operator/merge/test_windowed_merge_differential.cpp
+    test/cpp/operator/merge/test_merge_sort_continuation.cpp
+    test/cpp/operator/merge/test_merge_sort_faults.cpp
+    test/cpp/operator/merge/test_windowed_merge_compressed.cpp
     test/cpp/operator/merge/test_merger_stats.cpp
+    test/cpp/operator/merge/test_merge_sort_stats_log.cpp
     test/cpp/operator/test_physical_order.cpp
     test/cpp/operator/test_physical_partition.cpp
     test/cpp/operator/test_physical_projection.cpp
