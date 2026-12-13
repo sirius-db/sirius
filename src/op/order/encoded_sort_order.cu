@@ -17,6 +17,7 @@
 #include "op/order/encoded_sort_order.hpp"
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -26,6 +27,8 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cub/device/device_radix_sort.cuh>
+#include <cuda/functional>
+#include <cuda/std/functional>
 #include <cuda_runtime_api.h>
 #include <thrust/copy.h>
 #include <thrust/count.h>
@@ -304,7 +307,7 @@ template <typename K>
 void radix_sort_pairs(rmm::device_uvector<K>& keys,
                       rmm::device_uvector<cudf::size_type>& values,
                       int end_bit,
-                      rmm::cuda_stream_view stream,
+                      ::cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr)
 {
   const auto count = static_cast<std::int64_t>(keys.size());
@@ -314,12 +317,12 @@ void radix_sort_pairs(rmm::device_uvector<K>& keys,
   cub::DoubleBuffer<cudf::size_type> value_buffers(values.data(), values_alt.data());
   std::size_t temp_bytes = 0;
   check_cuda(cub::DeviceRadixSort::SortPairs(
-               nullptr, temp_bytes, key_buffers, value_buffers, count, 0, end_bit, stream.value()),
+               nullptr, temp_bytes, key_buffers, value_buffers, count, 0, end_bit, stream.get()),
              "radix sort sizing");
   rmm::device_buffer temp(temp_bytes, stream, mr);
   check_cuda(
     cub::DeviceRadixSort::SortPairs(
-      temp.data(), temp_bytes, key_buffers, value_buffers, count, 0, end_bit, stream.value()),
+      temp.data(), temp_bytes, key_buffers, value_buffers, count, 0, end_bit, stream.get()),
     "radix sort");
   if (key_buffers.selector != 0) { std::swap(keys, keys_alt); }
   if (value_buffers.selector != 0) { std::swap(values, values_alt); }
@@ -367,7 +370,7 @@ std::optional<std::vector<field>> build_fields(cudf::table_view const& keys,
                                                std::vector<cudf::order> const& column_order,
                                                std::vector<cudf::null_order> const& null_precedence,
                                                encoded_sort_options const& options,
-                                               rmm::cuda_stream_view stream)
+                                               ::cuda::stream_ref stream)
 {
   const auto rows     = keys.num_rows();
   const auto policy   = rmm::exec_policy_nosync(stream);
@@ -499,7 +502,7 @@ struct tied_rows {
   rmm::device_uvector<cudf::size_type> head;      ///< index (here) of the first row of its group
   rmm::device_uvector<std::uint32_t> group;       ///< 1-based group number, ascending
 
-  tied_rows(cudf::size_type rows, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+  tied_rows(cudf::size_type rows, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
     : count(rows),
       position(0, stream, mr),
       row(0, stream, mr),
@@ -515,7 +518,7 @@ void regroup(tied_rows& tied,
              rmm::device_uvector<cudf::size_type>&& sorted_rows,
              rmm::device_uvector<std::uint8_t> const& head,
              cudf::size_type* out,
-             rmm::cuda_stream_view stream,
+             ::cuda::stream_ref stream,
              rmm::device_async_resource_ref mr)
 {
   const auto policy = rmm::exec_policy_nosync(stream, mr);
@@ -569,7 +572,7 @@ void regroup(tied_rows& tied,
                          thrust::make_transform_iterator(first, head_index_fn{new_head.data()}),
                          thrust::make_transform_iterator(kept_last, head_index_fn{new_head.data()}),
                          tied.head.begin(),
-                         thrust::maximum<cudf::size_type>{});
+                         ::cuda::maximum<cudf::size_type>{});
   tied.groups = tied.group.back_element(stream);
 }
 
@@ -578,7 +581,7 @@ void regroup(tied_rows& tied,
 template <typename K>
 rmm::device_uvector<K> make_keys(rmm::device_uvector<std::uint64_t>&& words,
                                  group_word_key_fn<K> const& key_of,
-                                 rmm::cuda_stream_view stream,
+                                 ::cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr)
 {
   const auto policy = rmm::exec_policy_nosync(stream, mr);
@@ -606,7 +609,7 @@ void sort_packed(tied_rows& tied,
                  int wbits,
                  int gbits,
                  cudf::size_type* out,
-                 rmm::cuda_stream_view stream,
+                 ::cuda::stream_ref stream,
                  rmm::device_async_resource_ref mr)
 {
   const auto policy = rmm::exec_policy_nosync(stream, mr);
@@ -638,7 +641,7 @@ std::unique_ptr<cudf::column> encoded_sorted_order(
   cudf::table_view const& keys,
   std::vector<cudf::order> const& column_order,
   std::vector<cudf::null_order> const& null_precedence,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   encoded_sort_options const& options,
   encoded_sort_stats* stats)
@@ -689,7 +692,7 @@ std::unique_ptr<cudf::column> encoded_sorted_order(
         first + tied.count,
         group_diff_fn{values.data(), tied.initial ? nullptr : tied.head.data()},
         std::uint64_t{0},
-        thrust::bit_or<std::uint64_t>{});
+        ::cuda::std::bit_or<std::uint64_t>{});
       if (diff == 0) {
         if (first_round) { ++local.words_skipped; }
         break;
@@ -722,7 +725,8 @@ std::unique_ptr<cudf::column> encoded_sorted_order(
       policy, tied.row.begin(), tied.row.end(), tied.position.begin(), result.begin());
   }
   if (stats != nullptr) { *stats = local; }
-  return std::make_unique<cudf::column>(std::move(result), rmm::device_buffer{}, 0);
+  return std::make_unique<cudf::column>(
+    std::move(result), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr), 0);
 }
 
 }  // namespace sirius::op::order

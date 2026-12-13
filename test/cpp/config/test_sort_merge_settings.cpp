@@ -462,3 +462,29 @@ TEST_CASE("sort_merge_disabled_rules is a config-file key", "[sort_merge_setting
                       Catch::Matchers::ContainsSubstring("sort_merge_disabled_rules"));
   }
 }
+
+TEST_CASE("sort_key_encoding defaults to on and is a session setting and a config-file key",
+          "[sort_merge_settings][isolated_context]")
+{
+  sirius::util::env_guard const disable_sirius{"SIRIUS_DISABLE", "1"};
+
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto const& params = duckdb::session_operator_params(*con.context);
+
+  CHECK(sirius::operator_params{}.sort_key_encoding);
+  CHECK(current_setting(con, "sort_key_encoding").GetValue<bool>());
+  CHECK(params.sort_key_encoding);
+
+  require_ok(con, "SET sort_key_encoding = false");
+  CHECK_FALSE(params.sort_key_encoding);
+  CHECK_FALSE(current_setting(con, "sort_key_encoding").GetValue<bool>());
+
+  require_ok(con, "RESET sort_key_encoding");
+  CHECK(params.sort_key_encoding);
+
+  temp_config_file const file(operator_params_yaml("    sort_key_encoding: false\n"));
+  sirius_config cfg;
+  cfg.load_from_file(file.path());
+  CHECK_FALSE(cfg.get_operator_params().sort_key_encoding);
+}

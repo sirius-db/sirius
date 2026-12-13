@@ -178,6 +178,7 @@ sirius:
     sort_merge_one_shot_max_fraction: 0.4
     sort_merge_max_fan_in: 16
     sort_merge_disabled_rules: 12
+    sort_key_encoding: false
     hash_partition_bytes: 96MiB
     concat_batch_bytes: 48MiB
     cross_join_task_bytes: 40MiB

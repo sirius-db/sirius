@@ -20,6 +20,7 @@
 // under cudf::is_sorted for the same (column_order, null_precedence).
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/order/encoded_sort_order.hpp"
 
 #include <cudf/column/column.hpp>
@@ -38,6 +39,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -128,9 +131,33 @@ rmm::device_buffer to_device_buffer(const std::vector<T>& host)
                             cudf::get_current_device_resource_ref());
 }
 
+/// The null mask of a column without one.
+sirius::bitmask_buffer no_null_mask()
+{
+  return cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
+}
+
+/// A null mask for @p rows rows holding @p words (bit i set: row i is valid).
+sirius::bitmask_buffer make_null_mask(const std::vector<cudf::bitmask_type>& words,
+                                      cudf::size_type rows)
+{
+  const auto stream = cudf::get_default_stream();
+  auto mask         = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, stream);
+  const auto count  = std::min(words.size(), static_cast<std::size_t>(mask.size()));
+  if (count > 0) {
+    REQUIRE(cudaMemcpyAsync(mask.data(),
+                            words.data(),
+                            count * sizeof(cudf::bitmask_type),
+                            cudaMemcpyHostToDevice,
+                            stream.get()) == cudaSuccess);
+    stream.sync();
+  }
+  return mask;
+}
+
 template <typename T>
 std::unique_ptr<cudf::column> fixed_column(const host_column& col,
-                                           rmm::device_buffer mask,
+                                           sirius::bitmask_buffer mask,
                                            cudf::size_type null_count)
 {
   std::vector<T> values;
@@ -166,7 +193,7 @@ std::unique_ptr<cudf::column> make_column(const host_column& col)
       ++null_count;
     }
   }
-  rmm::device_buffer mask = null_count > 0 ? to_device_buffer(mask_words) : rmm::device_buffer{};
+  auto mask = null_count > 0 ? make_null_mask(mask_words, size) : no_null_mask();
 
   switch (col.type) {
     case kind::int8: return fixed_column<std::int8_t>(col, std::move(mask), null_count);
@@ -198,7 +225,7 @@ std::unique_ptr<cudf::column> make_column(const host_column& col)
       auto offsets_col = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                                         size + 1,
                                                         to_device_buffer(offsets),
-                                                        rmm::device_buffer{},
+                                                        no_null_mask(),
                                                         0);
       return cudf::make_strings_column(
         size, std::move(offsets_col), to_device_buffer(chars), null_count, std::move(mask));
@@ -709,7 +736,8 @@ TEST_CASE("encoded sort order: working memory is bounded and freed", "[encoded_s
   const auto stream = cudf::get_default_stream();
   // Counts every allocation the sort makes: it must take all its memory from the resource it is
   // given.
-  rmm::mr::statistics_resource_adaptor counted{cudf::get_current_device_resource_ref()};
+  rmm::mr::statistics_resource_adaptor counted{
+    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
   const rmm::device_async_resource_ref mr{counted};
   std::mt19937 rng(31);
   const cudf::size_type rows = 300000;
