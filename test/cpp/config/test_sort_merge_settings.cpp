@@ -488,3 +488,249 @@ TEST_CASE("sort_key_encoding defaults to on and is a session setting and a confi
   cfg.load_from_file(file.path());
   CHECK_FALSE(cfg.get_operator_params().sort_key_encoding);
 }
+
+TEST_CASE("sort coalescing settings default, SET and RESET",
+          "[sort_merge_settings][sort_coalesce_settings][isolated_context]")
+{
+  sirius::util::env_guard const disable_sirius{"SIRIUS_DISABLE", "1"};
+
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto const& params = duckdb::session_operator_params(*con.context);
+
+  SECTION("defaults")
+  {
+    CHECK(config::DEFAULT_SORT_COALESCE_MEMORY_FRACTION == 0.25);
+    CHECK(config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS == 2);
+    sirius::operator_params const defaults;
+    CHECK(defaults.sort_coalesce_runs);
+    CHECK(defaults.sort_coalesce_memory_fraction == config::DEFAULT_SORT_COALESCE_MEMORY_FRACTION);
+    CHECK(defaults.sort_coalesce_concurrent_runs == config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS);
+    CHECK(defaults.sort_input_backpressure);
+    CHECK(defaults.sort_coalesce_string_keys);
+
+    CHECK(current_setting(con, "sort_coalesce_runs").GetValue<bool>());
+    CHECK(current_setting(con, "sort_coalesce_memory_fraction").GetValue<double>() ==
+          Approx(config::DEFAULT_SORT_COALESCE_MEMORY_FRACTION));
+    CHECK(current_setting(con, "sort_coalesce_concurrent_runs").GetValue<uint64_t>() ==
+          config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS);
+    CHECK(current_setting(con, "sort_input_backpressure").GetValue<bool>());
+    CHECK(current_setting(con, "sort_coalesce_string_keys").GetValue<bool>());
+
+    CHECK(params.sort_coalesce_runs);
+    CHECK(params.sort_coalesce_memory_fraction == config::DEFAULT_SORT_COALESCE_MEMORY_FRACTION);
+    CHECK(params.sort_coalesce_concurrent_runs == config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS);
+    CHECK(params.sort_input_backpressure);
+    CHECK(params.sort_coalesce_string_keys);
+  }
+
+  SECTION("SET reaches current_setting and the session operator_params")
+  {
+    require_ok(con, "SET sort_coalesce_runs = false");
+    require_ok(con, "SET sort_coalesce_memory_fraction = 0.5");
+    require_ok(con, "SET sort_coalesce_concurrent_runs = 4");
+    require_ok(con, "SET sort_input_backpressure = false");
+    require_ok(con, "SET sort_coalesce_string_keys = false");
+
+    CHECK_FALSE(current_setting(con, "sort_coalesce_runs").GetValue<bool>());
+    CHECK(current_setting(con, "sort_coalesce_memory_fraction").GetValue<double>() == Approx(0.5));
+    CHECK(current_setting(con, "sort_coalesce_concurrent_runs").GetValue<uint64_t>() == 4);
+    CHECK_FALSE(current_setting(con, "sort_input_backpressure").GetValue<bool>());
+    CHECK_FALSE(current_setting(con, "sort_coalesce_string_keys").GetValue<bool>());
+
+    CHECK_FALSE(params.sort_coalesce_runs);
+    CHECK(params.sort_coalesce_memory_fraction == Approx(0.5));
+    CHECK(params.sort_coalesce_concurrent_runs == 4);
+    CHECK_FALSE(params.sort_input_backpressure);
+    CHECK_FALSE(params.sort_coalesce_string_keys);
+
+    require_ok(con, "RESET sort_coalesce_runs");
+    require_ok(con, "RESET sort_coalesce_memory_fraction");
+    require_ok(con, "RESET sort_coalesce_concurrent_runs");
+    require_ok(con, "RESET sort_input_backpressure");
+    require_ok(con, "RESET sort_coalesce_string_keys");
+
+    CHECK(current_setting(con, "sort_coalesce_runs").GetValue<bool>());
+    CHECK(params.sort_coalesce_runs);
+    CHECK(params.sort_coalesce_memory_fraction == config::DEFAULT_SORT_COALESCE_MEMORY_FRACTION);
+    CHECK(params.sort_coalesce_concurrent_runs == config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS);
+    CHECK(params.sort_input_backpressure);
+    CHECK(params.sort_coalesce_string_keys);
+  }
+
+  SECTION("boundary values are accepted")
+  {
+    require_ok(con, "SET sort_coalesce_memory_fraction = 1.0");
+    CHECK(params.sort_coalesce_memory_fraction == 1.0);
+    require_ok(con, "SET sort_coalesce_memory_fraction = 0.000001");
+    CHECK(params.sort_coalesce_memory_fraction == Approx(0.000001));
+    // 0 concurrent runs: one run per GPU executor thread.
+    require_ok(con, "SET sort_coalesce_concurrent_runs = 0");
+    CHECK(params.sort_coalesce_concurrent_runs == 0);
+    require_ok(con, "SET sort_coalesce_concurrent_runs = 1");
+    CHECK(params.sort_coalesce_concurrent_runs == 1);
+  }
+}
+
+TEST_CASE("sort coalescing settings reject invalid SET values and keep the previous value",
+          "[sort_merge_settings][sort_coalesce_settings][isolated_context]")
+{
+  sirius::util::env_guard const disable_sirius{"SIRIUS_DISABLE", "1"};
+
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto const& params = duckdb::session_operator_params(*con.context);
+
+  require_ok(con, "SET sort_coalesce_memory_fraction = 0.5");
+  require_ok(con, "SET sort_coalesce_concurrent_runs = 4");
+
+  for (auto const* value : {"0", "1.5", "-0.25", "'NaN'", "'Infinity'"}) {
+    require_rejected(con,
+                     "SET sort_coalesce_memory_fraction = " + std::string(value),
+                     "sort_coalesce_memory_fraction must be in (0, 1]");
+  }
+  {
+    // A negative count has no value of the setting's unsigned type.
+    auto negative = con.Query("SET sort_coalesce_concurrent_runs = -1");
+    REQUIRE(negative != nullptr);
+    CHECK(negative->HasError());
+  }
+  for (auto const* name : {"sort_coalesce_runs",
+                           "sort_coalesce_memory_fraction",
+                           "sort_coalesce_concurrent_runs",
+                           "sort_input_backpressure",
+                           "sort_coalesce_string_keys"}) {
+    require_rejected(con, "SET GLOBAL " + std::string(name) + " = 1", "session settings");
+  }
+
+  CHECK(params.sort_coalesce_runs);
+  CHECK(params.sort_coalesce_memory_fraction == Approx(0.5));
+  CHECK(params.sort_coalesce_concurrent_runs == 4);
+  CHECK(params.sort_input_backpressure);
+  CHECK(params.sort_coalesce_string_keys);
+  CHECK(current_setting(con, "sort_coalesce_memory_fraction").GetValue<double>() == Approx(0.5));
+  CHECK(current_setting(con, "sort_coalesce_concurrent_runs").GetValue<uint64_t>() == 4);
+}
+
+TEST_CASE("sort coalescing config-file keys parse",
+          "[sort_merge_settings][sort_coalesce_settings][config_opt]")
+{
+  SECTION("omitted keys keep the defaults")
+  {
+    temp_config_file const file(operator_params_yaml("    max_sort_partition_bytes: 0\n"));
+    sirius_config cfg;
+    cfg.load_from_file(file.path());
+    auto const& params = cfg.get_operator_params();
+    CHECK(params.sort_coalesce_runs);
+    CHECK(params.sort_coalesce_memory_fraction == config::DEFAULT_SORT_COALESCE_MEMORY_FRACTION);
+    CHECK(params.sort_coalesce_concurrent_runs == config::DEFAULT_SORT_COALESCE_CONCURRENT_RUNS);
+    CHECK(params.sort_input_backpressure);
+    CHECK(params.sort_coalesce_string_keys);
+  }
+
+  SECTION("every key is read")
+  {
+    temp_config_file const file(
+      operator_params_yaml("    sort_coalesce_runs: false\n"
+                           "    sort_coalesce_memory_fraction: 0.5\n"
+                           "    sort_coalesce_concurrent_runs: 3\n"
+                           "    sort_input_backpressure: false\n"
+                           "    sort_coalesce_string_keys: false\n"));
+    sirius_config cfg;
+    cfg.load_from_file(file.path());
+    auto const& params = cfg.get_operator_params();
+    CHECK_FALSE(params.sort_coalesce_runs);
+    CHECK(params.sort_coalesce_memory_fraction == Approx(0.5));
+    CHECK(params.sort_coalesce_concurrent_runs == 3);
+    CHECK_FALSE(params.sort_input_backpressure);
+    CHECK_FALSE(params.sort_coalesce_string_keys);
+  }
+
+  SECTION("boundary values are accepted")
+  {
+    temp_config_file const file(
+      operator_params_yaml("    sort_coalesce_memory_fraction: 1.0\n"
+                           "    sort_coalesce_concurrent_runs: 0\n"));
+    sirius_config cfg;
+    cfg.load_from_file(file.path());
+    auto const& params = cfg.get_operator_params();
+    CHECK(params.sort_coalesce_memory_fraction == 1.0);
+    CHECK(params.sort_coalesce_concurrent_runs == 0);
+  }
+}
+
+TEST_CASE("sort coalescing config-file keys reject invalid values",
+          "[sort_merge_settings][sort_coalesce_settings][config_opt]")
+{
+  auto const [line, message] = GENERATE(
+    std::pair{"sort_coalesce_memory_fraction: 0.0", "must be greater than 0.0 and at most 1.0"},
+    std::pair{"sort_coalesce_memory_fraction: 1.5", "must be greater than 0.0 and at most 1.0"},
+    std::pair{"sort_coalesce_memory_fraction: -0.25", "must be greater than 0.0 and at most 1.0"},
+    std::pair{"sort_coalesce_memory_fraction: .nan", "must be greater than 0.0 and at most 1.0"},
+    std::pair{"sort_coalesce_concurrent_runs: -1", "must be a nonnegative integer"});
+  CAPTURE(line);
+
+  temp_config_file const file(operator_params_yaml("    " + std::string(line) + "\n"));
+  sirius_config cfg;
+  CHECK_THROWS_WITH(cfg.load_from_file(file.path()), Catch::Matchers::ContainsSubstring(message));
+  // The message names the key.
+  auto const key = std::string(line).substr(0, std::string(line).find(':'));
+  CHECK_THROWS_WITH(cfg.load_from_file(file.path()), Catch::Matchers::ContainsSubstring(key));
+}
+
+TEST_CASE("sort coalescing config-file values are the DuckDB setting defaults",
+          "[sort_merge_settings][sort_coalesce_settings][isolated_context]")
+{
+  temp_config_file const file(
+    "sirius:\n"
+    "  topology:\n"
+    "    num_gpus: 1\n"
+    "  memory:\n"
+    "    gpu:\n"
+    "      usage_limit_fraction: 0.05\n"
+    "      reservation_limit_fraction: 0.04\n"
+    "      downgrade_trigger_fraction: 0.04\n"
+    "      downgrade_stop_fraction: 0.02\n"
+    "    host:\n"
+    "      capacity_bytes: 160000000\n"
+    "  executor:\n"
+    "    downgrade:\n"
+    "      num_threads: 1\n"
+    "    scan_manager:\n"
+    "      uring_n_reactors: 1\n"
+    "  operator_params:\n"
+    "    sort_coalesce_runs: false\n"
+    "    sort_coalesce_memory_fraction: 0.125\n"
+    "    sort_coalesce_concurrent_runs: 3\n"
+    "    sort_input_backpressure: false\n"
+    "    sort_coalesce_string_keys: false\n");
+
+  auto db = sirius::test::open_sirius_db(nullptr, file.path());
+  duckdb::Connection con(*db);
+  auto const& params = duckdb::session_operator_params(*con.context);
+
+  CHECK_FALSE(current_setting(con, "sort_coalesce_runs").GetValue<bool>());
+  CHECK(current_setting(con, "sort_coalesce_memory_fraction").GetValue<double>() == Approx(0.125));
+  CHECK(current_setting(con, "sort_coalesce_concurrent_runs").GetValue<uint64_t>() == 3);
+  CHECK_FALSE(current_setting(con, "sort_input_backpressure").GetValue<bool>());
+  CHECK_FALSE(current_setting(con, "sort_coalesce_string_keys").GetValue<bool>());
+  CHECK_FALSE(params.sort_coalesce_runs);
+  CHECK(params.sort_coalesce_memory_fraction == Approx(0.125));
+  CHECK(params.sort_coalesce_concurrent_runs == 3);
+  CHECK_FALSE(params.sort_input_backpressure);
+  CHECK_FALSE(params.sort_coalesce_string_keys);
+
+  // A session override is undone by RESET, which restores the config-file value.
+  require_ok(con, "SET sort_coalesce_runs = true");
+  require_ok(con, "SET sort_coalesce_memory_fraction = 0.75");
+  require_ok(con, "SET sort_coalesce_concurrent_runs = 1");
+  CHECK(params.sort_coalesce_runs);
+  CHECK(params.sort_coalesce_memory_fraction == Approx(0.75));
+  CHECK(params.sort_coalesce_concurrent_runs == 1);
+  require_ok(con, "RESET sort_coalesce_runs");
+  require_ok(con, "RESET sort_coalesce_memory_fraction");
+  require_ok(con, "RESET sort_coalesce_concurrent_runs");
+  CHECK_FALSE(params.sort_coalesce_runs);
+  CHECK(params.sort_coalesce_memory_fraction == Approx(0.125));
+  CHECK(params.sort_coalesce_concurrent_runs == 3);
+}

@@ -159,8 +159,10 @@ class CopyDiscardFixture : public sirius::test::GpuExecutionFixture {
     // rounds and tasks, so the sink receives many chunks.
     set("sort_merge_window_rows", "1024");
     set("sort_merge_output_bytes", "1048576");
-    // Small scan batches: a table scan gives the sort many runs.
+    // Small scan batches: a table scan gives the sort many runs. Run coalescing would sort them as
+    // one run, and the sink would get its chunks from a merge that reads a single run.
     set("scan_task_batch_size", "2097152");
+    set("sort_coalesce_runs", "false");
 
     static std::atomic<unsigned> counter{0};
     target = (std::filesystem::temp_directory_path() /

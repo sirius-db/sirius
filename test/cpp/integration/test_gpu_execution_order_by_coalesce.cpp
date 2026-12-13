@@ -87,8 +87,8 @@ class OrderByCoalesceFixture : public sirius::test::GpuExecutionFixture {
    * @brief Requires the GPU results of @p query, with and without coalescing, to equal DuckDB's
    * row for row. The query's order must be total.
    *
-   * @param expect_coalesced Whether the coalesced run must have sorted several batches as one
-   *        run (false for queries whose sort key keeps the local sort per batch).
+   * @param expect_coalesced Whether the run with coalescing on must have sorted several batches
+   *        as one run (false for queries whose sort key keeps the local sort per batch).
    */
   void check_order(const std::string& query, bool expect_coalesced = true)
   {
@@ -122,7 +122,8 @@ class OrderByCoalesceFixture : public sirius::test::GpuExecutionFixture {
       CHECK(coalesced.sorts.runs <= coalesced.sorts.input_batches);
       if (expect_coalesced && std::string(fraction) == "1.0" && coalesced.sorts.input_batches > 1) {
         CHECK(coalesced.sorts.runs < coalesced.sorts.input_batches);
-        CHECK(coalesced.sorts.concatenated_bytes > 0);
+        // Batches without rows concatenate to a table without bytes.
+        if (!cpu.empty()) { CHECK(coalesced.sorts.concatenated_bytes > 0); }
       }
       if (!expect_coalesced) { CHECK(coalesced.sorts.concatenated_bytes == 0); }
     }
@@ -250,7 +251,7 @@ TEST_CASE_METHOD(OrderByCoalesceFixture,
       set("sort_input_backpressure", backpressure);
       check_order("SELECT k, s, id FROM oc_bp ORDER BY k, id");
       check_order("SELECT s, k, id FROM oc_bp ORDER BY s, k DESC, id");
-      // The partitioning runs ahead of the sort also when the sort stays per batch.
+      // The sort's producer is a filtered scan: its batches are a seventh of a scan batch.
       check_order("SELECT k, id FROM oc_bp WHERE k % 7 = 3 ORDER BY k DESC, id");
     }
   }
@@ -272,11 +273,11 @@ TEST_CASE_METHOD(OrderByCoalesceFixture,
   CHECK(current("sort_coalesce_concurrent_runs").GetValue<uint64_t>() == 2);
   CHECK(current("sort_input_backpressure").GetValue<bool>());
 
-  for (const char* bad : {"0", "-0.5", "1.5", "'nan'::DOUBLE"}) {
-    auto result = con->Query(std::string("SET sort_coalesce_memory_fraction = ") + bad);
-    REQUIRE(result);
+  for (const char* bad : {"0", "-0.5", "1.5", "'NaN'"}) {
     INFO(bad);
-    CHECK(result->HasError());
+    CHECK_THAT(
+      query_error(std::string("SET sort_coalesce_memory_fraction = ") + bad),
+      Catch::Matchers::ContainsSubstring("sort_coalesce_memory_fraction must be in (0, 1]"));
   }
   CHECK(current("sort_coalesce_memory_fraction").GetValue<double>() == Approx(0.25));
 
