@@ -79,7 +79,8 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
                                                        proj_idx,
                                                        stream,
                                                        *space,
-                                                       batch_telemetry());
+                                                       batch_telemetry(),
+                                                       operator_options().sort_key_encoding);
     if (sorted_batch) { output_batches.push_back(std::move(sorted_batch)); }
   }
 

@@ -245,9 +245,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.merge_window", o.sort_merge_window_rows)("op.merge_output", o.sort_merge_output_bytes)(
     "op.merge_fraction", o.sort_merge_one_shot_max_fraction)(
     "op.merge_fan_in", o.sort_merge_max_fan_in)("op.merge_rules", o.sort_merge_disabled_rules)(
-    "op.hash", o.hash_partition_bytes)("op.concat", o.concat_batch_bytes)(
-    "op.cross", o.cross_join_task_bytes)("op.sample", o.sort_sample_bytes)(
-    "op.build_table", o.max_build_hash_table_bytes)(
+    "op.key_encoding", o.sort_key_encoding)("op.hash", o.hash_partition_bytes)(
+    "op.concat", o.concat_batch_bytes)("op.cross", o.cross_join_task_bytes)(
+    "op.sample", o.sort_sample_bytes)("op.build_table", o.max_build_hash_table_bytes)(
     "op.resident", o.max_build_probe_resident_bytes)("op.broadcast", o.max_broadcast_join_size)(
     "op.mark", o.mark_join_build_switch_ratio)(
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(
@@ -626,6 +626,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.sort_merge_one_shot_max_fraction == 0.4);
   CHECK(o.sort_merge_max_fan_in == 16);
   CHECK(o.sort_merge_disabled_rules == 12);
+  CHECK_FALSE(o.sort_key_encoding);
   CHECK(o.hash_partition_bytes == 96 * MiB);
   CHECK(o.concat_batch_bytes == 48 * MiB);
   CHECK(o.cross_join_task_bytes == 40 * MiB);
