@@ -26,6 +26,7 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <api/simpatico_codegen.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
@@ -35,14 +36,19 @@
 #include <data/sirius_row_range_reader_registry.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1440,4 +1446,120 @@ TEST_CASE("windowed_merger rejects a HOST batch whose rows differ from its run",
   CHECK_THROWS_AS(merger.run(f.stream, f.mr()), sirius::internal_exception);
   CHECK(f.cursors[0].batch == 0);
   CHECK(f.cursors[0].row == 0);
+}
+
+TEST_CASE("windowed_merger waits for another stream before slicing a GPU run",
+          "[windowed_merger][windowed_merge_writer_ordering]")
+{
+  constexpr std::size_t rows = 4096;
+  const std::vector<std::int64_t> final_keys(rows, 42);
+  auto final_values = make_column(final_keys, cudf::type_id::INT64);
+  auto stale        = make_column(std::vector<std::int64_t>(rows, -1), cudf::type_id::INT64);
+  auto* target      = stale->mutable_view().data<std::int64_t>();
+  auto table        = make_table(std::move(stale),
+                          make_column(std::vector<std::int64_t>(rows, 7), cudf::type_id::INT64));
+  // Allocate the output before parking the writer: allocator dependencies must not order the read.
+  auto prepared = make_table(make_column(std::vector<std::int64_t>(rows, 0), cudf::type_id::INT64),
+                             make_column(std::vector<std::int64_t>(rows, 0), cudf::type_id::INT64));
+  REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+  merge_fixture f;
+  rmm::cuda_stream producer{rmm::cuda_stream::flags::non_blocking};
+  rmm::cuda_stream consumer{rmm::cuda_stream::flags::non_blocking};
+  struct gate_state {
+    std::atomic<bool> release{false};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> timed_out{false};
+  } gate;
+  std::atomic<bool> merging{false};
+  std::future<std::unique_ptr<cudf::table>> pending;
+  absl::Cleanup release_streams = [&] {
+    gate.release.store(true, std::memory_order_release);
+    producer.synchronize_no_throw();
+    if (pending.valid() &&
+        pending.wait_for(std::chrono::seconds{15}) != std::future_status::ready) {
+      std::terminate();
+    }
+    consumer.synchronize_no_throw();
+  };
+  REQUIRE(cudaLaunchHostFunc(
+            producer.value(),
+            [](void* data) {
+              auto& state = *static_cast<gate_state*>(data);
+              state.entered.store(true, std::memory_order_release);
+              const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+              while (!state.release.load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                  state.timed_out.store(true, std::memory_order_release);
+                  break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+              }
+            },
+            &gate) == cudaSuccess);
+  REQUIRE(cudaMemcpyAsync(target,
+                          final_values->view().data<std::int64_t>(),
+                          rows * sizeof(std::int64_t),
+                          cudaMemcpyDeviceToDevice,
+                          producer.value()) == cudaSuccess);
+  auto batch = sirius::make_data_batch(std::move(table),
+                                       f.space,
+                                       ::cuda::stream_ref{producer.value()},
+                                       sirius::telemetry::batch_telemetry_info{});
+  test_run run;
+  run.batches.push_back(batch);
+  run.run.batch_ids.push_back(batch->get_batch_id());
+  run.run.batch_rows.push_back(rows);
+  f.runs.push_back(std::move(run));
+  auto observing_merge = [&](std::span<const cudf::table_view> windows,
+                             const merge_key_spec&,
+                             std::span<const std::uint8_t>,
+                             cudf::size_type,
+                             ::cuda::stream_ref stream,
+                             rmm::device_async_resource_ref) {
+    merging.store(true, std::memory_order_release);
+    if (windows.size() != 1 || windows.front().num_rows() != static_cast<cudf::size_type>(rows)) {
+      throw std::runtime_error("expected one complete GPU window");
+    }
+    // A one-run merge is a copy. Keep this read free of allocations, so only the writer event
+    // can order it after the producer's queued write.
+    for (cudf::size_type col = 0; col < 2; ++col) {
+      if (cudaMemcpyAsync(prepared->mutable_view().column(col).data<std::int64_t>(),
+                          windows.front().column(col).data<std::int64_t>(),
+                          rows * sizeof(std::int64_t),
+                          cudaMemcpyDeviceToDevice,
+                          stream.get()) != cudaSuccess) {
+        throw std::runtime_error("copying the GPU window failed");
+      }
+    }
+    stream.sync();
+    return bounded_merge_result{std::move(prepared), {static_cast<cudf::size_type>(rows)}};
+  };
+  auto merger = f.make_merger(ascending_key(),
+                              {.window_rows = rows, .output_target_bytes = kUnlimitedOutput},
+                              observing_merge);
+  int device  = 0;
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  auto mr = f.mr();
+  pending = std::async(std::launch::async, [&, merger = std::move(merger), mr, device]() mutable {
+    if (cudaSetDevice(device) != cudaSuccess) { throw std::runtime_error("cudaSetDevice failed"); }
+    return merger.run(::cuda::stream_ref{consumer.value()}, mr);
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (
+    (!merging.load(std::memory_order_acquire) || !gate.entered.load(std::memory_order_acquire)) &&
+    std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  CHECK(merging.load(std::memory_order_acquire));
+  CHECK(gate.entered.load(std::memory_order_acquire));
+  CHECK(pending.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
+  gate.release.store(true, std::memory_order_release);
+  REQUIRE(pending.wait_for(std::chrono::seconds{10}) == std::future_status::ready);
+  auto output = pending.get();
+  consumer.synchronize();
+  CHECK_FALSE(gate.timed_out.load(std::memory_order_acquire));
+  REQUIRE(output->num_rows() == static_cast<cudf::size_type>(rows));
+  CHECK(sirius::test::operator_utils::copy_column_to_host<std::int64_t>(output->view().column(0)) ==
+        final_keys);
 }
