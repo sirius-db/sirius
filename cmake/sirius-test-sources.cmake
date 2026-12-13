@@ -38,6 +38,8 @@ set(TEST_SOURCES
     test/cpp/compression/test_compression.cpp
     test/cpp/compression/test_decode_reservation.cpp
     test/cpp/compression/test_spill_compression.cpp
+    test/cpp/compression/test_compressed_payload_sources.cpp
+    test/cpp/compression/test_compressed_row_range_readers.cpp
     test/cpp/config/test_c_api_config.cpp
     test/cpp/plan/test_c_api_plan.cpp
     test/cpp/config/test_config.cpp
@@ -69,6 +71,7 @@ set(TEST_SOURCES
     test/cpp/data/test_spill_io_stats.cpp
     test/cpp/data/test_data_repository_manager_registry.cpp
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
+    test/cpp/data/test_row_range_reader_registry.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
     test/cpp/creator/test_task_creator.cpp
     test/cpp/creator/test_admission_clamp.cpp
