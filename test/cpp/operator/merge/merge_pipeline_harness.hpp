@@ -162,7 +162,7 @@ struct merge_pipeline_options {
  *
  * Tasks are real gpu_pipeline_tasks: reserved, prepared, executed and published by the executor.
  * The MERGE_SORT reads @p input through a FULL port fed by a finished pipeline, with the residency
- * policy (and the downgrade priority) repository wiring gives it.
+ * policy repository wiring gives it.
  *
  * @p merge, @p input and @p manager must outlive this object; the destructor pops what is left in
  * every partition of @p input.
@@ -195,7 +195,6 @@ class merge_pipeline {
     upstream->src_pipeline = producer;
     upstream->residency    = policy;
     _merge.add_port("default", std::move(upstream));
-    _input.set_downgrade_priority(policy.downgrade_priority);
 
     global = std::make_shared<::sirius::pipeline::sirius_pipeline_task_global_state>(
       pipeline, sirius::test::make_test_telemetry_context());

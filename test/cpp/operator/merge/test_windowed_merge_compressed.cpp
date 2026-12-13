@@ -51,10 +51,10 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime.h>
 
 #include <api/chunk_decode.hpp>
@@ -859,7 +859,7 @@ TEST_CASE("windowed_merger reads compressed runs through 1024-row windows",
                                    const merge::merge_key_spec& key_spec,
                                    std::span<const std::uint8_t> truncated,
                                    cudf::size_type max_rows,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr) {
     ++rounds;
     for (auto const& window : windows) {

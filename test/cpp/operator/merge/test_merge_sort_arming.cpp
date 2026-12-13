@@ -141,8 +141,8 @@ std::shared_ptr<data_batch> make_key_and_list_batch(memory_space& space, std::si
 
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(make_int64());
-  cols.push_back(
-    cudf::make_lists_column(size, std::move(offsets_col), make_int64(), 0, rmm::device_buffer{}));
+  cols.push_back(cudf::make_lists_column(
+    size, std::move(offsets_col), make_int64(), 0, merge_utils::no_null_mask()));
   return ::sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
                                    space,
                                    stream,
@@ -1231,7 +1231,7 @@ TEST_CASE("merge sort shares the window budget among the partitions it has", "[m
   // Two partitions under eight threads are sized for two open partitions, not for eight.
   REQUIRE(window_with(2, 0) == derived(2));
   REQUIRE(window_with(4, 0) == derived(4));
-  // More partitions than threads: the executor width, as before.
+  // More partitions than threads: the executor width.
   REQUIRE(window_with(12, 0) == derived(8));
   // Without the rule the width is the divisor whatever the partition count.
   REQUIRE(window_with(2, without(merge::merge_rule::partition_budget)) == derived(8));

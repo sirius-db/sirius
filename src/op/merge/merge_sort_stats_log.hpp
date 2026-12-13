@@ -32,8 +32,7 @@ inline constexpr std::string_view kMergeSortStatsTag = "[merge_sort][stats]";
 ///  intermediate_tasks=… mergers_built=… rounds=… rows_out=… round_rows_min=… round_rows_max=…
 ///  refill_rows=… refill_bytes=… refill_bytes_host=… refill_bytes_disk=… refill_bytes_compressed=…
 ///  runs_read_compressed=… window_growths=… compacted_rows=… fallback_conversions=… shrinks=…"
-/// This format is the contract with test/sort_performance/bench_metrics.py: append new keys at
-/// the end only.
+/// Tools read the line by key: append new keys at the end only.
 ///
 /// runs_read_compressed counts (run, windowed task) pairs, an upper bound on the distinct
 /// compressed runs (see merge_round_stats).
