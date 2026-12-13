@@ -51,6 +51,7 @@ set(TEST_SOURCES
     test/cpp/config/test_config_option.cpp
     test/cpp/config/test_config_scan_manager_options.cpp
     test/cpp/config/test_config_user_config.cpp
+    test/cpp/config/test_sort_merge_settings.cpp
     test/cpp/config/test_config_values.cpp
     test/cpp/config/test_config_yaml.cpp
     test/cpp/config/test_context.cpp
@@ -362,6 +363,13 @@ set(TEST_SOURCES
     test/cpp/operator/merge/test_kway_tile_merge.cpp
     test/cpp/operator/merge/test_kway_gather.cpp
     test/cpp/operator/merge/test_bounded_kway_merge.cpp
+    test/cpp/operator/merge/test_merge_config.cpp
+    test/cpp/operator/merge/test_windowed_merge_input.cpp
+    test/cpp/operator/merge/test_window_buffer.cpp
+    test/cpp/operator/merge/test_windowed_merger.cpp
+    test/cpp/operator/merge/test_run_fallback.cpp
+    test/cpp/operator/merge/test_windowed_merge_differential.cpp
+    test/cpp/operator/merge/test_merger_stats.cpp
     test/cpp/operator/test_physical_order.cpp
     test/cpp/operator/test_physical_partition.cpp
     test/cpp/operator/test_physical_projection.cpp
