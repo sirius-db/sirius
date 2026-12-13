@@ -66,6 +66,9 @@ tools/log_analyzer/metrics/__pycache__/
 test/performance/__pycache__/
 test/performance/output/
 test/performance/log/
+test/sort_performance/__pycache__/
+test/sort_performance/output/
+test/sort_performance/results/
 
 PR_digests/
 plans/
