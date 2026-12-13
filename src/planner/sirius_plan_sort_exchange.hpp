@@ -62,11 +62,31 @@ struct sort_exchange_options {
   /// The GPU memory and task concurrency the windows of a windowed merge are sized from. Empty
   /// lets MERGE_SORT take them from the GPU memory space that holds most of a range.
   op::sirius_physical_merge_sort::device_budget_provider device_budget;
+  /// The limits of one sorted run when ORDER_BY sorts several input batches together
+  /// (`op::make_sort_run_limits`). Empty keeps the local sort per batch, one run per input
+  /// batch. With limits the local sort still stays per batch when `sort_runs_coalescible` says
+  /// the schema or the sort keys do not allow it.
+  std::optional<op::sort_run_limits> run_limits;
+  /// Whether runs are also coalesced when a sort key is a string. Large runs of string keys pay
+  /// only with the encoded key sort: cuDF's comparison sort gets slower per row as a run grows.
+  bool coalesce_string_keys = false;
 
-  /// The sizing and the sort_merge_* settings configured in @p params, with every sort key used
-  /// for boundaries.
+  /// The sizing, the sort_merge_* settings and `coalesce_string_keys` as configured in
+  /// @p params, with every sort key used for boundaries. `run_limits` stays empty: a run is
+  /// sized from the engine's GPUs, which the caller knows.
   static sort_exchange_options from(operator_params const& params, op::split_equal_keys split);
 };
+
+/**
+ * @brief Whether an ORDER_BY over @p input_types may sort several input batches as one run.
+ *
+ * Only fixed-width and string columns are concatenated, so a nested column keeps the sort per
+ * batch. So does a sort key that is not a plain column, and a string sort key unless
+ * @p coalesce_string_keys is set.
+ */
+[[nodiscard]] bool sort_runs_coalescible(op::sirius_physical_order const& order,
+                                         duckdb::vector<logical_type> const& input_types,
+                                         bool coalesce_string_keys);
 
 /**
  * @brief Build the distributed sort
@@ -78,6 +98,12 @@ struct sort_exchange_options {
  * `options.merge` allows. SORT_KEY_SAMPLE is a
  * sink, so ORDER_BY and SORT_KEY_SAMPLE run in one pipeline; SORT_SAMPLE is not a sink, so it runs
  * inside the SORT_PARTITION pipeline.
+ *
+ * With `options.run_limits`, and a schema and keys that allow it, ORDER_BY sorts groups of input
+ * batches as one run each. Its input is then ended by a PASSTHROUGH_SINK,
+ * `… → ORDER_BY → PASSTHROUGH_SINK → input`, so ORDER_BY starts the pipeline it shares with
+ * SORT_KEY_SAMPLE and reads its producer's batches from a port, which is what lets one sort task
+ * claim several of them.
  *
  * @p order is modified: its projections and types become the identity over its input so every
  * column reaches SORT_SAMPLE and SORT_PARTITION. A non-identity projection it held is applied by
