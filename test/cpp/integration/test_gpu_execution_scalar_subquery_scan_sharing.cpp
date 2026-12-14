@@ -326,3 +326,25 @@ TEST_CASE_METHOD(ScanSharingFixture,
     *con, "sirius_test_inject_scalar_subquery_scan_sharing_failure", true};
   compare_shared_and_not(q22_shape("cust", "ord"), false);
 }
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing preserves errors in a paired OR condition",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  run_ok("CREATE TABLE p (k INTEGER, keep INTEGER, d DECIMAL(9, 2))");
+  run_ok("INSERT INTO p VALUES (1, 1, 200)");
+  run_ok("CHECKPOINT");
+  sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", false};
+  auto const before = shares();
+  for (bool const enabled : {false, true}) {
+    CAPTURE(enabled);
+    sirius::test::scoped_sirius_setting sharing{
+      *con, "enable_scalar_subquery_scan_sharing", enabled};
+    auto result = con->Query(
+      "SELECT k, (SELECT sum(k) FROM p WHERE CAST(d AS TINYINT) > k OR keep = 1) "
+      "FROM p WHERE keep = 1 OR CAST(d AS TINYINT) > k");
+    REQUIRE(result->HasError());
+    CHECK(result->GetError().find("out of range for TINYINT") != std::string::npos);
+    CHECK(shares() == before);
+  }
+}

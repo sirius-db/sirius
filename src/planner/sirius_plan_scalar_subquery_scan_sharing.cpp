@@ -246,6 +246,12 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
     // The shared rows ignore `LogicalGet::dynamic_filters` from DuckDB's join filter pushdown: safe
     // while Sirius never reads them and its runtime filters enter only `__duckdb_delim_N` CTEs.
     if (!optional_filters_covered(*outer, 0, *sub, 0)) { continue; }
+    // DuckDB pairs reordered AND/OR operands even when their short-circuit order determines
+    // whether a cast throws. An added condition can also lose its guard in an aggregate FILTER.
+    if (std::ranges::any_of(sub->predicates,
+                            [](auto const& predicate) { return predicate->CanThrow(); })) {
+      continue;
+    }
     auto const paired = match_predicates(outer->predicates, sub->predicates);
     if (!paired) { continue; }
 
@@ -253,10 +259,8 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
     for (std::size_t i = 0; i < sub->predicates.size(); ++i) {
       if (!(*paired)[i]) { result.added_conditions.push_back(std::move(sub->predicates[i])); }
     }
-    // The aggregate FILTER can evaluate operands that the original WHERE short-circuited,
-    // even when there is only one added condition.
     if (std::ranges::any_of(result.added_conditions, [](auto const& added_condition) {
-          return reads_runtime_filter(*added_condition) || added_condition->CanThrow();
+          return reads_runtime_filter(*added_condition);
         })) {
       continue;
     }

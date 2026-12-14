@@ -527,11 +527,11 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                  "scan sharing pairs conditions on the same unambiguous constant",
                  "[scan_sharing][plan]")
 {
-  // A top-level interval compares exactly, so it is not ambiguous.
-  auto const condition =
-    GENERATE(as<std::string>{},
-             "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
-             "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'");
+  // A top-level interval compares exactly. Use CASE because make_date can throw.
+  auto const condition = GENERATE(
+    as<std::string>{},
+    "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
+    "CASE WHEN c_nationkey = 1 THEN INTERVAL 1 MONTH ELSE INTERVAL 2 MONTH END > INTERVAL 30 DAY");
   auto const query = shared(condition, "avg(c_acctbal)", condition + " AND c_nationkey = 3");
   CAPTURE(query);
   CHECK(rewrites(query) == 1);
@@ -610,4 +610,32 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     CHECK(copy->ToString() == original->ToString());
     CHECK(shares() == before + 1);
   }
+}
+
+TEST_CASE_METHOD(
+  scan_sharing_fixture,
+  "scan sharing declines paired conditions that can throw regardless of operand order",
+  "[scan_sharing][plan]")
+{
+  std::string const guard = "c_nationkey = 1";
+  std::string const cast  = "CAST(c_acctbal AS TINYINT) > c_custkey";
+
+  for (std::string const op : {" OR ", " AND "}) {
+    CAPTURE(op);
+    std::string const safe = op == " OR " ? "c_nationkey = 3" : "c_custkey > 100";
+    auto const condition   = "(" + guard + op + cast + ")";
+    CHECK(rewrites(shared(condition, "sum(c_custkey)", condition)) == 0);
+    CHECK(rewrites(shared(condition, "sum(c_custkey)", "(" + cast + op + guard + ")")) == 0);
+    CHECK(rewrites(shared(
+            "(" + guard + op + safe + ")", "sum(c_custkey)", "(" + safe + op + guard + ")")) == 1);
+  }
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing declines a paired date expression that can throw",
+                 "[scan_sharing][plan]")
+{
+  std::string const condition =
+    "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'";
+  CHECK(rewrites(shared(condition, "avg(c_acctbal)", condition + " AND c_nationkey = 3")) == 0);
 }
