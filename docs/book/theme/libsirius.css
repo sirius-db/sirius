@@ -47,7 +47,17 @@ code.language-text {
   white-space: pre;
 }
 
-/* Sirius icon and wordmark, drawn as masks so they take each theme's text colour. */
+/* Select the artwork; masks preserve its details in the theme's text colour. */
+:root {
+  --sirius-icon: url("../images/sirius-icon.svg");
+  --sirius-wordmark: url("../images/sirius-wordmark.svg");
+}
+
+:root:is(.light, .rust) {
+  --sirius-icon: url("../images/sirius-icon-light.svg");
+  --sirius-wordmark: url("../images/sirius-wordmark-light.svg");
+}
+
 .menu-title::before {
   content: "";
   display: inline-block;
@@ -56,16 +66,16 @@ code.language-text {
   margin-right: 0.4em;
   vertical-align: -0.15em;
   background-color: currentColor;
-  -webkit-mask: url("../images/sirius-icon.svg") center / contain no-repeat;
-  mask: url("../images/sirius-icon.svg") center / contain no-repeat;
+  -webkit-mask: var(--sirius-icon) center / contain no-repeat;
+  mask: var(--sirius-icon) center / contain no-repeat;
 }
 
-.sirius-wordmark {
+.sirius-logo {
   width: 240px;
   max-width: 100%;
   aspect-ratio: 615 / 206;
   margin: 0 0 1.5em;
-  background-color: var(--fg);
-  -webkit-mask: url("../images/sirius-wordmark.svg") left center / contain no-repeat;
-  mask: url("../images/sirius-wordmark.svg") left center / contain no-repeat;
+  background-color: currentColor;
+  -webkit-mask: var(--sirius-wordmark) left center / contain no-repeat;
+  mask: var(--sirius-wordmark) left center / contain no-repeat;
 }

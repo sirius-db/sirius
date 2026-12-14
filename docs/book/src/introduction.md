@@ -1,4 +1,4 @@
-<div class="sirius-wordmark" role="img" aria-label="Sirius"></div>
+<div class="sirius-logo" role="img" aria-label="Sirius"></div>
 
 # Introduction
 
