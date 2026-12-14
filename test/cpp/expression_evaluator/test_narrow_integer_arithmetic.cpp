@@ -36,7 +36,8 @@
 using namespace sirius::expr_test;
 
 // cuDF AST arithmetic returns INT32 for 8- and 16-bit operands. These expressions must keep
-// their declared type under every cuDF strategy.
+// their declared type under every cuDF strategy, and neither they nor a cast into one of these
+// types may wrap.
 
 namespace {
 
@@ -170,6 +171,17 @@ std::string overflow_message(function_id function)
                          : std::is_same_v<T, uint8_t> ? "UINT8"
                                                       : "UINT16";
   return std::string("Overflow in ") + operation + " of " + type;
+}
+
+/// Which rows of TRY_CAST(#0 AS <To>) over @p values are not NULL.
+template <typename To, typename From>
+std::vector<bool> try_cast_fits(std::vector<From> const& values,
+                                expression_evaluator_strategy strategy)
+{
+  auto const result = evaluate(
+    *make_cast(reference<From>(), sql_type<To>(), true), table_of(values)->view(), strategy);
+  REQUIRE(result->get_column(0).type().id() == cudf::type_to_id<To>());
+  return copy_valids_to_host(result->view().column(0));
 }
 
 }  // namespace
@@ -375,6 +387,140 @@ TEMPLATE_TEST_CASE("narrow integer arithmetic - a NULL row does not overflow",
   auto const column = result->view().column(0);
   CHECK(copy_valids_to_host(column) == std::vector<bool>{false, true});
   CHECK(copy_column_to_host<TestType>(column)[1] == TestType{2});
+}
+
+TEMPLATE_TEST_CASE("narrow integer arithmetic - a cast from INTEGER checks its range",
+                   "[expression_evaluator][narrow_integer_arithmetic]",
+                   int8_t,
+                   int16_t,
+                   uint8_t,
+                   uint16_t)
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  CAPTURE(strategy);
+  using limits = std::numeric_limits<TestType>;
+
+  // The last two rows lie one below and one above the type, where cudf::cast would wrap.
+  std::vector<int32_t> const in_range{limits::min(), limits::max(), 8};
+  auto values = in_range;
+  values.push_back(limits::min() - 1);
+  values.push_back(limits::max() + 1);
+  auto const input = table_of(values);
+  auto const cast  = [](bool try_cast) {
+    return make_cast(
+      make_ref_typed(0, logical_type::make(type_id::INTEGER)), sql_type<TestType>(), try_cast);
+  };
+  std::vector<TestType> const narrowed{limits::min(), limits::max(), TestType{8}};
+
+  // TRY_CAST(#0 AS <type>)
+  auto const tried  = evaluate(*cast(true), input->view(), strategy);
+  auto const column = tried->view().column(0);
+  REQUIRE(column.type().id() == cudf::type_to_id<TestType>());
+  CHECK(copy_valids_to_host(column) == std::vector<bool>{true, true, true, false, false});
+  auto tried_values = copy_column_to_host<TestType>(column);
+  tried_values.resize(narrowed.size());
+  CHECK(tried_values == narrowed);
+
+  // TRY_CAST(#0 AS <type>) % 8 = 0, which the wrapped rows would pass or fail by their wrapped
+  // value.
+  auto const remainder =
+    evaluate(*make_cmp(comparison_type::equal,
+                       arithmetic<TestType>(function_id::mod, cast(true), literal(TestType{8})),
+                       literal(TestType{0})),
+             input->view(),
+             strategy);
+  CHECK(copy_valids_to_host(remainder->view().column(0)) ==
+        std::vector<bool>{true, true, true, false, false});
+  auto remainder_values = copy_bool_column_to_host(remainder->view().column(0));
+  remainder_values.resize(narrowed.size());
+  std::vector<uint8_t> expected_remainders;
+  for (auto value : narrowed) {
+    expected_remainders.push_back(value % 8 == 0 ? 1 : 0);
+  }
+  CHECK(remainder_values == expected_remainders);
+
+  // CAST(#0 AS <type>)
+  CHECK_THROWS_AS(evaluate(*cast(false), input->view(), strategy), sirius::invalid_input_exception);
+  auto const fitting = evaluate(*cast(false), table_of(in_range)->view(), strategy);
+  CHECK(copy_column_to_host<TestType>(fitting->view().column(0)) == narrowed);
+
+  // A NULL row over a value outside the type does not raise.
+  auto const with_null =
+    evaluate(*cast(false),
+             table_with_null_row(std::vector<int32_t>{limits::max() + 1, 8}, 0)->view(),
+             strategy);
+  CHECK(copy_valids_to_host(with_null->view().column(0)) == std::vector<bool>{false, true});
+  CHECK(copy_column_to_host<TestType>(with_null->view().column(0))[1] == TestType{8});
+}
+
+TEMPLATE_TEST_CASE("narrow integer arithmetic - a cast from DOUBLE checks the rounded value",
+                   "[expression_evaluator][narrow_integer_arithmetic]",
+                   int8_t,
+                   int16_t,
+                   uint8_t,
+                   uint16_t)
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  CAPTURE(strategy);
+  using limits        = std::numeric_limits<TestType>;
+  auto const least    = static_cast<double>(limits::min());
+  auto const greatest = static_cast<double>(limits::max());
+
+  // 2.5 rounds to 2, ties to even. The next two rows round to a limit of the type and the two
+  // after them round past it.
+  std::vector<double> const in_range{2.5, greatest + 0.4, least - 0.4};
+  auto values = in_range;
+  values.insert(values.end(),
+                {greatest + 0.6,
+                 least - 0.6,
+                 std::numeric_limits<double>::quiet_NaN(),
+                 std::numeric_limits<double>::infinity()});
+  auto const input = table_of(values);
+  auto const cast  = [](bool try_cast) {
+    return make_cast(
+      make_ref_typed(0, logical_type::make(type_id::DOUBLE)), sql_type<TestType>(), try_cast);
+  };
+  std::vector<TestType> const narrowed{TestType{2}, limits::max(), limits::min()};
+
+  // TRY_CAST(#0 AS <type>)
+  auto const tried  = evaluate(*cast(true), input->view(), strategy);
+  auto const column = tried->view().column(0);
+  REQUIRE(column.type().id() == cudf::type_to_id<TestType>());
+  CHECK(copy_valids_to_host(column) ==
+        std::vector<bool>{true, true, true, false, false, false, false});
+  auto tried_values = copy_column_to_host<TestType>(column);
+  tried_values.resize(narrowed.size());
+  CHECK(tried_values == narrowed);
+
+  // CAST(#0 AS <type>)
+  CHECK_THROWS_AS(evaluate(*cast(false), input->view(), strategy), sirius::invalid_input_exception);
+  auto const fitting = evaluate(*cast(false), table_of(in_range)->view(), strategy);
+  CHECK(copy_column_to_host<TestType>(fitting->view().column(0)) == narrowed);
+}
+
+TEST_CASE("narrow integer arithmetic - a cast between the types checks the sign and the width",
+          "[expression_evaluator][narrow_integer_arithmetic]")
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  CAPTURE(strategy);
+
+  using valids = std::vector<bool>;
+  CHECK(try_cast_fits<uint8_t>(std::vector<int8_t>{-1, 0, 127}, strategy) ==
+        valids{false, true, true});
+  CHECK(try_cast_fits<int8_t>(std::vector<uint8_t>{0, 127, 128, 255}, strategy) ==
+        valids{true, true, false, false});
+  CHECK(try_cast_fits<int8_t>(std::vector<int16_t>{-129, -128, 127, 128}, strategy) ==
+        valids{false, true, true, false});
+  CHECK(try_cast_fits<uint8_t>(std::vector<uint16_t>{255, 256}, strategy) == valids{true, false});
+  // SMALLINT holds every TINYINT and USMALLINT every UTINYINT.
+  CHECK(try_cast_fits<int16_t>(std::vector<int8_t>{-128, 127}, strategy) == valids{true, true});
+  CHECK(try_cast_fits<uint16_t>(std::vector<uint8_t>{0, 255}, strategy) == valids{true, true});
 }
 
 TEMPLATE_TEST_CASE("narrow integer arithmetic - the standalone translator declines it",

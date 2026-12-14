@@ -16,7 +16,8 @@
 
 // Arithmetic on 8- and 16-bit integers under the cuDF strategies. cuDF AST arithmetic returns
 // INT32 for such operands, so comparing its result with a constant of the column's type gave
-// the AST operands of two types (#2974). The materialized + - * must not wrap on overflow.
+// the AST operands of two types (#2974). The materialized + - * must not wrap on overflow, and
+// neither must a cast into one of these types.
 
 #include <catch.hpp>
 #include <utils/gpu_execution_fixture.hpp>
@@ -133,4 +134,29 @@ TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
       }
     }
   }
+}
+
+TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
+                 "narrow integer arithmetic - a cast into the type checks its range",
+                 "[integration][gpu_execution][narrow_integer_arithmetic]")
+{
+  auto const strategy = GENERATE("materialize", "ast_interpret", "ast_jit");
+  CAPTURE(strategy);
+  run_ok("SET expression_evaluator_strategy = '" + std::string(strategy) + "';");
+  run_ok("SET enable_duckdb_fallback = true;");
+  run_ok("CREATE TABLE wide_t(i INTEGER);");
+  run_ok("INSERT INTO wide_t VALUES (0), (7), (128), (256), (NULL);");
+  run_ok("CHECKPOINT;");
+  run_ok("COPY wide_t TO " + dir.file_literal("wide.parquet") + " (FORMAT PARQUET);");
+
+  // 128 and 256 are no TINYINT. Wrapped, they are -128 and 0, which pass `% 8 = 0`.
+  for (auto const& source :
+       {std::string("wide_t"), "read_parquet(" + dir.file_literal("wide.parquet") + ")"}) {
+    expect_result_matches_cpu("SELECT i FROM " + source + " WHERE TRY_CAST(i AS TINYINT) % 8 = 0",
+                              sirius::test::execution_path::gpu);
+  }
+  expect_error_matches_cpu("SELECT i FROM wide_t WHERE CAST(i AS TINYINT) % 8 = 0",
+                           sirius::test::execution_path::cpu_replay);
+  expect_error_matches_cpu("SELECT CAST(i AS TINYINT) FROM wide_t",
+                           sirius::test::execution_path::cpu_replay);
 }

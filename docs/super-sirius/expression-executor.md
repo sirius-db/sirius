@@ -379,7 +379,7 @@ The evaluator raises `sirius::invalid_input_exception` for a SQL error it detect
 
 The evaluator's contract relative to DuckDB, which new operators and tests use as their oracle:
 
-1. **Never raise for rows a Row-exact Guard excludes.** CASE, COALESCE and TRY never raise for a row on an operation in a branch that the row does not select. `NVRTC_JIT` also raises for an AND or OR operand that can raise exactly on the rows where DuckDB evaluates it: in an AND or OR reached from the root of a filter predicate or a CASE WHEN condition only through AND and OR, which DuckDB evaluates with `Select`, a later operand counts only on the rows the earlier ones leave undecided (for AND, only where all of them are TRUE); anywhere else every such operand counts on every row, as does every IN list value that can raise, in any position. Among the filters of a Filter Set, a filter counts only on the rows that no other filter of the set excludes, in whatever order they were written. Under `NVRTC_JIT` all of this holds whether one kernel computes the guard and the guarded operation or not: the Overflow Poison of a Nested Kernel reaches the guard as a Poison Mask (see "Poison Scopes" above). TRY guards only inside a kernel; the materialize path does not evaluate it. A materialize-path operation that checks its whole input itself (`abs` and negation of a signed minimum, division, DATE arithmetic, the checked timestamp and DECIMAL casts, the HUGEINT range checks) throws instead of reporting Overflow Poison, under every strategy; under `NVRTC_JIT` such an operation runs only where no kernel computes it. A CASE, a COALESCE, and the AND or OR of a FILTER operator's predicate on the materialize path then evaluate again row-selectively (see "Conditional evaluation and row-dependent errors" below), so the query still completes on the GPU. Two guards have no such retry: one inside a kernel whose guarded operation is a Materialization Boundary that throws, and a Filter Set. There CPU Replay returns DuckDB's value; where replay is not available (`enable_duckdb_fallback = false`, an Amazon S3 source, a refused replay), the query fails.
+1. **Never raise for rows a Row-exact Guard excludes.** CASE, COALESCE and TRY never raise for a row on an operation in a branch that the row does not select. `NVRTC_JIT` also raises for an AND or OR operand that can raise exactly on the rows where DuckDB evaluates it: in an AND or OR reached from the root of a filter predicate or a CASE WHEN condition only through AND and OR, which DuckDB evaluates with `Select`, a later operand counts only on the rows the earlier ones leave undecided (for AND, only where all of them are TRUE); anywhere else every such operand counts on every row, as does every IN list value that can raise, in any position. Among the filters of a Filter Set, a filter counts only on the rows that no other filter of the set excludes, in whatever order they were written. Under `NVRTC_JIT` all of this holds whether one kernel computes the guard and the guarded operation or not: the Overflow Poison of a Nested Kernel reaches the guard as a Poison Mask (see "Poison Scopes" above). TRY guards only inside a kernel; the materialize path does not evaluate it. A materialize-path operation that checks its whole input itself (`abs` and negation of a signed minimum, division, DATE arithmetic, the checked timestamp and DECIMAL casts, the HUGEINT range checks, `+ - *` on 8- and 16-bit integers and casts into them) throws instead of reporting Overflow Poison, under every strategy; under `NVRTC_JIT` such an operation runs only where no kernel computes it. A CASE, a COALESCE, and the AND or OR of a FILTER operator's predicate on the materialize path then evaluate again row-selectively (see "Conditional evaluation and row-dependent errors" below), so the query still completes on the GPU. Two guards have no such retry: one inside a kernel whose guarded operation is a Materialization Boundary that throws, and a Filter Set. There CPU Replay returns DuckDB's value; where replay is not available (`enable_duckdb_fallback = false`, an Amazon S3 source, a refused replay), the query fails.
 2. **Raise when an Evaluated Operation overflows** and no guard suppresses it, even if the final value is NULL. TRY_CAST turns only its own conversion failure into NULL; an overflow inside its input still raises.
 3. **Errors that depend on DuckDB's run-time choices may return a value.** Such choices include: DuckDB runs the filters it pushed into a scan cheapest first by a static estimate and skips row groups by zone map, and a LIMIT stops reading input early. Where DuckDB raises only because of such a choice, Sirius may return a value. Among the filters of a scan that is every query in which a filter overflows only on rows excluded by a filter that DuckDB's estimate puts after it: DuckDB raises, every time for the same data and plan, and Sirius returns the rows. No GPU error occurs, so no CPU Replay runs and the rows are the result under every setting. The estimate (`ExpressionHeuristics::Cost`) grows with the width of the column and with every operation on it. It puts the comparison of an integer column with a constant before an integer cast or an `abs` compared with a constant, and after such a cast or `abs` the comparison of a DOUBLE or VARCHAR column, a LIKE, two comparisons on one column, an IN or NOT IN, and any other function call. `CAST(p AS INTEGER) = 100 AND s = 'Alpha'` therefore raises in DuckDB in both written orders when the cast overflows on a row that `s = 'Alpha'` excludes, and so does the same cast with `e < 1.0` over a DOUBLE, with `r <> 3 AND r < 5`, or after `upper(s) = 'ALPHA'`. Sirius returns the rows, as DuckDB does once a zone map of the second column skips the row group or the second filter is a cheaper one. `test_gpu_execution_nvrtc_filter_set.cpp` holds these queries, so a change of DuckDB's estimate or of what it pushes into a scan fails a test. DuckDB's `Select` itself never reorders the AND and OR operands of a FILTER operator or CASE WHEN condition when one of them can raise, so there the written order is exact.
 
@@ -601,6 +601,19 @@ destination range. NULLs remain NULL. On overflow, `TRY_CAST` returns NULL and `
 the CPU. A UHUGEINT result above UINT64 also replays on the CPU, including under `TRY_CAST`.
 Tests are tagged `[decimal_integer_cast]`.
 
+### Casts into 8- and 16-bit integers
+
+A cast from an integer or a floating-point type into TINYINT, SMALLINT, UTINYINT or USMALLINT
+checks the destination range on the materialize path (`cast_to_promoted_integer`). FLOAT and
+DOUBLE round to the nearest integer first, with ties to even, and NaN and infinity are out of
+range. NULLs remain NULL. Where a value lies outside the type, `TRY_CAST` returns NULL and `CAST`
+throws `sirius::invalid_input_exception`, so CPU Replay raises DuckDB's conversion error.
+`cudf::cast` alone wraps such a value, and arithmetic on these types runs on the result as it is
+(see [AST-Eligible Operations](#ast-eligible-operations)). These casts never lower to the AST
+(`ast_supports_cast`). A cast from an integer or a floating-point type into INTEGER, BIGINT or
+their unsigned counterparts is not checked on this path. Tests are tagged
+`[narrow_integer_arithmetic]`.
+
 ### Division and modulo
 
 `//` and `%` check valid operand pairs for zero divisors and signed-minimum/-1 pairs before
@@ -686,9 +699,10 @@ Its JIT accepts one, but the rule is the same under every strategy. The material
 returns the declared type. For `+ - *` it computes in INT64 and checks the result's range first
 (`require_in_promoted_integer_range`): where a row overflows, cuDF would wrap, so it raises an
 overflow error as DuckDB does (`invalid_input_exception`). With fallback enabled, runtime CPU
-replay then lets DuckDB raise its own error. The standalone translator declines these
-expressions as well; a scan then applies the predicate after decode. Tests are tagged
-`[narrow_integer_arithmetic]`.
+replay then lets DuckDB raise its own error. A cast into one of these types checks its range for
+the same reason (see "Casts into 8- and 16-bit integers" above). The standalone translator
+declines these expressions as well; a scan then applies the predicate after decode. Tests are
+tagged `[narrow_integer_arithmetic]`.
 
 ## GPU Expression Translator
 
