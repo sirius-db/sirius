@@ -391,12 +391,11 @@ It is used three ways:
   both amounts in partitions at the applicable limit and cuts at equal intervals of that
   accumulated weight. Thus a dense set of keys can receive several cuts even if it occupies
   only a small fraction of the sample. The row and byte constraints can dominate at different
-  keys. The cuts first account for each sender's local rows and bytes. Planner estimates
-  can use the remaining capacity up to the applicable cap.
-  What the workers read, measured or projected from their own runs asks for its partitions
-  in full. What only a planner estimate promises asks for no more than
-  `max_estimated_sort_ranges` partitions, by its rows and by its bytes: such an estimate
-  can be the largest integer there is. Beyond the rows, a worker keeps at most one
+  keys. The cuts first account for each sender's measured or locally projected rows and
+  bytes. The planner can add up to `max_estimated_sort_ranges` partitions for load those
+  cuts do not cover. Estimated rows get that allowance first, even if measured bytes
+  already filled the receiver's sample-based byte cap. Estimated bytes can use the rest
+  up to the byte cap. Beyond the rows, a worker keeps at most one
   partition for each row of its part of the global sample, as a sort without the split
   does, and two when its part is shorter than that
   (`size_own_sort_ranges()`). A sampled key can therefore be the key of several boundaries,

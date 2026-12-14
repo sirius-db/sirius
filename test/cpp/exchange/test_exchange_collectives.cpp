@@ -195,6 +195,24 @@ std::vector<std::int64_t> keys_of(cudf::table const& table)
   return utils::copy_column_to_host<std::int64_t>(table.view().column(0));
 }
 
+/// Largest merge when the receiver's sample keys are [0, past) and size_below gives the
+/// cumulative rows or bytes at a cut's fractional rank.
+std::uint64_t largest_merge_size(sirius::op::sort_boundaries const& cuts, int past, auto size_below)
+{
+  REQUIRE(cuts.table);
+  auto const keys        = keys_of(*cuts.table);
+  std::uint64_t previous = 0, largest = 0;
+  for (std::size_t i = 0; i + 1 < cuts.num_partitions; ++i) {
+    auto const key          = keys[cuts.rows.empty() ? i : cuts.rows[i]];
+    auto const fraction     = cuts.equal_key_fractions.empty() ? 0.0 : cuts.equal_key_fractions[i];
+    std::uint64_t const end = size_below(key + fraction);
+    largest                 = std::max(largest, end - previous);
+    previous                = end;
+  }
+  std::uint64_t const total = size_below(past);
+  return std::max(largest, total - previous);
+}
+
 duckdb::vector<sirius::logical_type> key_types()
 {
   return sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT});
@@ -2610,7 +2628,8 @@ TEST_CASE("receiver merge cuts preserve measured and plan-adjusted sender bytes"
     inputs.assign(world, {{narrow_width * narrow_rows, narrow_rows}, {}});
     inputs[1].local   = {wide_width * wide_rows, wide_rows};
     inputs[2].planner = {narrow_width * plan, plan};
-    expected_parts    = sirius::op::max_estimated_sort_ranges;
+    // Measured input alone needs 16 wide partitions plus the narrow sample.
+    expected_parts = 17 + sirius::op::max_estimated_sort_ranges;
   }
   SECTION("low early scan projections share the plan at each sender's width")
   {
@@ -2652,22 +2671,82 @@ TEST_CASE("receiver merge cuts preserve measured and plan-adjusted sender bytes"
   wait_until([&] { return hooks[0]->ready(); });
   auto const made = hooks[0]->make(utils::default_stream());
   CHECK(made.num_partitions == expected_parts);
-  REQUIRE(made.table);
-  auto const keys        = keys_of(*made.table);
-  std::uint64_t previous = 0;
-  std::uint64_t largest  = 0;
-  for (std::size_t i = 0; i < made.num_partitions; ++i) {
-    double rank = sampled;
-    if (i + 1 < made.num_partitions) {
-      rank = keys[made.rows.empty() ? i : made.rows[i]] + made.equal_key_fractions[i];
-    }
-    auto const wide           = std::clamp(rank - wide_start, 0.0, static_cast<double>(wide_keys));
-    std::uint64_t const bytes = std::llround(wide * wide_rows / sampled) * wide_width +
-                                std::llround((rank - wide) * narrow_rows / sampled) * narrow_width;
-    largest  = std::max(largest, bytes - previous);
-    previous = bytes;
-  }
+  auto const largest = largest_merge_size(made, sampled, [&](double rank) {
+    auto const wide = std::clamp(rank - wide_start, 0.0, static_cast<double>(wide_keys));
+    return std::llround(wide * wide_rows / sampled) * wide_width +
+           std::llround((rank - wide) * narrow_rows / sampled) * narrow_width;
+  });
   CHECK(largest <= target);
+}
+
+TEST_CASE("measured byte cuts leave room for predicted rows in either key range",
+          "[exchange][collectives]")
+{
+  bool const wide_first = GENERATE(true, false);
+  CAPTURE(wide_first);
+  constexpr worker_t world     = 2;
+  constexpr int sampled        = 1025;
+  constexpr int wide_keys      = 512;
+  constexpr auto target        = 8 * MiB;
+  constexpr auto sampled_bytes = sampled * sizeof(std::int64_t);
+  // Each sampled wide key represents 16 MiB. The 512 wide keys routed here consume
+  // 1,024 byte-sized partitions. The other 513 keys represent just over 3 billion rows.
+  constexpr std::uint64_t wide_rows_per_key   = 1024;
+  constexpr std::uint64_t narrow_rows_per_key = 5'887'000;
+  constexpr auto wide_width                   = 16 * KiB;
+  constexpr auto plan                         = sampled * (wide_rows_per_key + narrow_rows_per_key);
+  workers c(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    bool const wide  = r == 1;
+    auto const count = wide ? wide_keys : sampled - wide_keys;
+    auto const first = wide == wide_first ? 0 : sampled - count;
+    std::vector<std::int64_t> keys(sampled);
+    std::iota(keys.begin(), keys.begin() + count, first);
+    std::iota(keys.begin() + count, keys.end(), (1 + r) * sampled);
+    auto batch = batch_of(keys);
+    auto view  = batch->to_read_only();
+
+    // The wide sender has finished. The narrow sender has read its sample, and its
+    // cluster plan accurately predicts the rows still to come.
+    auto const wide_rows = sampled * wide_rows_per_key;
+    sirius::exchange::input_estimate input{{wide_rows * wide_width, wide_rows}};
+    if (!wide) { input = {{sampled_bytes, sampled}, {sizeof(std::int64_t) * plan, plan}}; }
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      64,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](auto, auto) {}));
+    hooks[r]->share({sirius::get_cudf_table_view(view),
+                     sampled_bytes,
+                     sampled_bytes,
+                     sampled,
+                     {},
+                     true,
+                     input,
+                     target,
+                     plan},
+                    utils::default_stream());
+  }
+  wait_until([&] { return hooks[0]->ready(); });
+  auto const made            = hooks[0]->make(utils::default_stream());
+  auto const wide_from       = wide_first ? 0 : sampled - wide_keys;
+  auto const wide_keys_below = [&](double rank) {
+    return std::clamp(rank - wide_from, 0.0, static_cast<double>(wide_keys));
+  };
+  auto const largest_rows       = largest_merge_size(made, sampled, [&](double rank) {
+    auto const wide = wide_keys_below(rank);
+    return std::llround(wide * wide_rows_per_key) +
+           std::llround((rank - wide) * narrow_rows_per_key);
+  });
+  auto const largest_wide_bytes = largest_merge_size(made, sampled, [&](double rank) {
+    return std::llround(wide_keys_below(rank) * wide_rows_per_key) * wide_width;
+  });
+  CAPTURE(made.num_partitions);
+  CHECK(largest_rows <= std::numeric_limits<cudf::size_type>::max());
+  CHECK(largest_wide_bytes <= target);
 }
 
 TEST_CASE("a planner estimate far above the input does not multiply a worker's boundaries",
@@ -2851,9 +2930,10 @@ TEST_CASE("a plan estimate of the largest uint64_t asks for a bounded number of 
     // more than the sample a few times over.
     CHECK(hooks[r]->make_peak_bytes() < 8 * 2 * 1024 * sizeof(std::int64_t));
     auto const made = hooks[r]->make(utils::default_stream());
-    REQUIRE(made.num_partitions == sirius::op::max_estimated_sort_ranges);
+    // The measured sample fits one partition. Even UINT64_MAX adds at most 1,024 more.
+    REQUIRE(made.num_partitions == 1 + sirius::op::max_estimated_sort_ranges);
     REQUIRE(made.table != nullptr);
-    // A range for each row of its part of the sample: every boundary is another row.
+    // Every boundary is a different row of the sample.
     CHECK(static_cast<std::size_t>(made.table->num_rows()) == made.num_partitions - 1);
     CHECK(made.rows.empty());
   }
@@ -2914,16 +2994,15 @@ TEST_CASE("workers whose estimates differ keep the row limit under both key layo
   }
 }
 
-TEST_CASE("a sample with more rows than the cap lifts it for measured rows only",
+TEST_CASE("a larger sample keeps the cap on partitions added by the planner",
           "[exchange][collectives]")
 {
   // Two workers share 4,128 sampled keys each, so a worker's part of the global sample is 4,128
   // rows, and there is no byte target.
   //
-  // Still reading under a plan of 2^43 rows, an equal share of them needs 4,097 ranges for
-  // cuDF's row limit. Only the estimate promises those rows, so each worker keeps
-  // max_estimated_sort_ranges. Two workers that measured 2^41 rows each keep the 2,049 ranges
-  // those need.
+  // Still reading under a plan of 2^43 rows, an equal share needs 4,097 ranges for the row
+  // budget. The plan can add 1,024 ranges to the single range for the observed rows.
+  // Workers that measured 2^41 rows each keep the 2,049 ranges those rows need.
   bool const measured = GENERATE(false, true);
   CAPTURE(measured);
   worker_t const world = 2;
@@ -2932,7 +3011,7 @@ TEST_CASE("a sample with more rows than the cap lifts it for measured rows only"
   constexpr std::size_t sampled_bytes = sampled * sizeof(std::int64_t);
   constexpr std::uint64_t plan        = std::uint64_t{1} << 43;
   constexpr std::uint64_t counted     = std::uint64_t{1} << 41;
-  std::size_t const parts             = measured ? 2'049 : sirius::op::max_estimated_sort_ranges;
+  std::size_t const parts = measured ? 2'049 : 1 + sirius::op::max_estimated_sort_ranges;
   std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
   for (worker_t r = 0; r < world; ++r) {
     hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(

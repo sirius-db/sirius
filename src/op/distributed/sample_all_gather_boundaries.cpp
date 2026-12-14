@@ -141,9 +141,9 @@ std::size_t range_count(long double load)
 
 // How much more work to assign to the cuts, subject to the planner or sample cap.
 // The load that already determined the cuts retains its full weight when a cap binds.
-long double additional_load(long double used, long double extra, std::size_t cap)
+long double additional_load(long double used, long double extra, long double cap)
 {
-  return std::min(extra, std::max<long double>(0, static_cast<long double>(cap) - used));
+  return std::min(extra, std::max(0.L, cap - used));
 }
 
 struct weighted_interval {
@@ -165,7 +165,7 @@ std::vector<double> partition_ranks(std::vector<weighted_interval>& intervals,
   }
   // A range must fit both resources, even when wide keys and numerous rows occupy different
   // parts of the interval. Only add the pressure that the preceding constraints did not cover.
-  auto include = [&](auto pressure, std::size_t cap) {
+  auto include = [&](auto pressure, long double cap) {
     long double extra = 0;
     for (auto const& bin : intervals) {
       extra += std::max(0.L, pressure(bin.load) - bin.weight);
@@ -177,12 +177,13 @@ std::vector<double> partition_ranks(std::vector<weighted_interval>& intervals,
     }
     total += add;
   };
-  // Reserve weight for both local measurements before the planner consumes its cap.
   include([](auto const& load) { return load.local_bytes; }, byte_cap);
-  include([](auto const& load) { return load.observed_rows + load.unread_rows; },
-          max_estimated_sort_ranges);
+  // Only the extra weight needed at an under-covered key spends the planner allowance.
+  // Row cuts can exceed the sample's byte cap, including when measured bytes filled it.
+  auto const planner_limit = total + max_estimated_sort_ranges;
+  include([](auto const& load) { return load.observed_rows + load.unread_rows; }, planner_limit);
   include([](auto const& load) { return load.expected_bytes; },
-          std::min(byte_cap, max_estimated_sort_ranges));
+          std::min<long double>(byte_cap, planner_limit));
   parts = std::max(parts, range_count(total));
   std::vector<double> ranks(parts - 1);
   auto const first   = intervals.front().first;
@@ -324,9 +325,10 @@ sample_all_gather_boundaries::range_counts sample_all_gather_boundaries::count_r
   auto const byte_cap = std::max<std::size_t>(2, sample_rows / _service->world_size());
   auto upper          = all.local_rows;
   upper += additional_load(upper, all.local_bytes, byte_cap);
-  upper += additional_load(upper, possible_unread, max_estimated_sort_ranges);
+  auto const planner_limit = upper + max_estimated_sort_ranges;
+  upper += additional_load(upper, possible_unread, planner_limit);
   upper += additional_load(
-    upper, all.expected_bytes - all.local_bytes, std::min(byte_cap, max_estimated_sort_ranges));
+    upper, all.expected_bytes - all.local_bytes, std::min<long double>(byte_cap, planner_limit));
   return {own, range_count(upper), std::move(shares)};
 }
 
