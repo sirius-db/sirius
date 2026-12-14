@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "c_api/context_internal.hpp"
+#include "c_api/engine_type.hpp"
 #include "c_api/error_internal.hpp"
 #include "c_api/plan_internal.hpp"
 #include "c_api/prepare_internal.hpp"
@@ -68,9 +69,8 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
     description.columns.reserve(node.schema->fields.size());
     description.output.reserve(node.schema->fields.size());
     for (const auto& field : node.schema->fields) {
-      const auto type = field.type == SIRIUS_TYPE_INT64 ? type_id::BIGINT : type_id::BOOLEAN;
       description.output.push_back(description.columns.size());
-      description.columns.push_back({field.name, logical_type::make(type), field.nullable});
+      description.columns.push_back({field.name, engine_type(field.type), field.nullable});
     }
     planner::validate_bound_parquet_scan(description);
     return std::make_unique<prepared_node>(prepared_node{node, std::move(description)});
