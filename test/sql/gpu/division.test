@@ -167,7 +167,7 @@ SET gpu_execution = false;
 statement error
 SELECT a::{type}{op}b::{type} FROM div_zero
 ----
-Division by zero
+<REGEX>:Invalid Input Error: Division by zero in expression \((?:a // b|CAST\(a AS HUGEINT\) // CAST\(b AS HUGEINT\)|CAST\(a AS UBIGINT\) // CAST\(b AS UBIGINT\)|CAST\(a AS DOUBLE\) // CAST\(b AS DOUBLE\)|a % b|CAST\(a AS HUGEINT\) % CAST\(b AS HUGEINT\)|CAST\(a AS UBIGINT\) % CAST\(b AS UBIGINT\)|CAST\(a AS DOUBLE\) % CAST\(b AS DOUBLE\))\)\. Use TRY\(\.\.\.\) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero\.\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -182,7 +182,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT a::{type}{op}b::{type} FROM div_zero
 ----
-Division by zero
+<REGEX>:Invalid Input Error: Division by zero in expression \((?:a // b|CAST\(a AS HUGEINT\) // CAST\(b AS HUGEINT\)|CAST\(a AS UBIGINT\) // CAST\(b AS UBIGINT\)|CAST\(a AS DOUBLE\) // CAST\(b AS DOUBLE\)|a % b|CAST\(a AS HUGEINT\) % CAST\(b AS HUGEINT\)|CAST\(a AS UBIGINT\) % CAST\(b AS UBIGINT\)|CAST\(a AS DOUBLE\) % CAST\(b AS DOUBLE\))\)\. Use TRY\(\.\.\.\) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -204,7 +204,7 @@ SET gpu_execution = false;
 statement error
 SELECT a {op} 0 FROM div_zero
 ----
-Division by zero
+<REGEX>:Invalid Input Error: Division by zero in expression \(a (?://|%) 0\)\. Use TRY\(\.\.\.\) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero\.\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -219,7 +219,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT a {op} 0 FROM div_zero
 ----
-Division by zero
+<REGEX>:Invalid Input Error: Division by zero in expression \(a (?://|%) 0\)\. Use TRY\(\.\.\.\) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -241,7 +241,7 @@ SET enable_duckdb_fallback = false;
 statement error
 SELECT a {op} b FROM div_zero
 ----
-Division by zero
+<REGEX>:Invalid Error: Sirius GPU execution failed: \[expression_evaluator:function\] Division by zero or signed division overflow; falling back to DuckDB\s*
 
 statement ok
 SET enable_duckdb_fallback = true;
@@ -254,7 +254,7 @@ SET gpu_execution = false;
 statement error
 SELECT a::DECIMAL(18,2) % b::DECIMAL(18,2) FROM div_zero
 ----
-Division by zero
+<REGEX>:Invalid Input Error: Division by zero in expression \(CAST\(a AS DECIMAL\(18,2\)\) % CAST\(b AS DECIMAL\(18,2\)\)\)\. Use TRY\(\.\.\.\) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero\.\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -269,7 +269,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT a::DECIMAL(18,2) % b::DECIMAL(18,2) FROM div_zero
 ----
-Division by zero
+<REGEX>:Invalid Input Error: Division by zero in expression \(CAST\(a AS DECIMAL\(18,2\)\) % CAST\(b AS DECIMAL\(18,2\)\)\)\. Use TRY\(\.\.\.\) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -439,7 +439,7 @@ SET gpu_execution = false;
 statement error
 SELECT a::{type} // b::{type} FROM div_min WHERE id = {id}
 ----
-Overflow in division
+<REGEX>:Out of Range Error: Overflow in division of -(?:128|32768|2147483648|9223372036854775808) / -1\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -454,7 +454,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT a::{type} // b::{type} FROM div_min WHERE id = {id}
 ----
-Overflow in division
+<REGEX>:Out of Range Error: Overflow in division of -(?:128|32768|2147483648|9223372036854775808) / -1\s*
 
 statement ok
 SET gpu_execution = false;
@@ -500,7 +500,7 @@ SET gpu_execution = false;
 statement error
 SELECT (-170141183460469231731687303715884105728)::HUGEINT // b::HUGEINT FROM div_min WHERE id = 0
 ----
-Overflow in division
+<REGEX>:Out of Range Error: Overflow in division of -170141183460469231731687303715884105728 / -1\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -515,7 +515,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT (-170141183460469231731687303715884105728)::HUGEINT // b::HUGEINT FROM div_min WHERE id = 0
 ----
-Overflow in division
+<REGEX>:Out of Range Error: Overflow in division of -170141183460469231731687303715884105728 / -1\s*
 
 statement ok
 SET gpu_execution = false;

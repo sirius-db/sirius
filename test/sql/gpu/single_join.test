@@ -149,7 +149,7 @@ SET gpu_execution = {gpu};
 statement error
 SELECT a.id, (SELECT b.v FROM sj_dup b WHERE b.k = a.k) v FROM sj_a a;
 ----
-More than one row returned by a subquery
+<REGEX>:Invalid Input Error: (?:Sirius GPU execution failed: )?More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row\.\s+Use "SET scalar_subquery_error_on_multiple_rows=false" to revert to previous behavior of returning a random row\.\s*
 
 endloop
 
@@ -168,7 +168,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT a.id, (SELECT b.v FROM sj_dup b WHERE b.k = a.k) v FROM sj_a a;
 ----
-More than one row returned by a subquery
+<REGEX>:Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row\.\s+Use "SET scalar_subquery_error_on_multiple_rows=false" to revert to previous behavior of returning a random row\.\s*
 
 statement ok
 SET gpu_execution = false;

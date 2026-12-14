@@ -153,7 +153,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT s::BIGINT FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
-out of range
+<REGEX>:Conversion Error: Type INT128 with value 40000000000000000000 can't be cast because the value is out of range for the destination type INT64 when casting from source column s\s+LINE \d+: [^\n]*\s+\^+\s*
 
 statement ok
 SET gpu_execution = false;
@@ -273,7 +273,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT k, s * s p FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
-Overflow
+<REGEX>:Out of Range Error: Overflow in multiplication of INT128 \(40000000000000000000 \* 40000000000000000000\)!\s*
 
 statement ok
 SET gpu_execution = false;
@@ -294,7 +294,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT k, s * 5000000000000000000 p FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
-Overflow
+<REGEX>:Out of Range Error: Overflow in multiplication of INT128 \(40000000000000000000 \* 5000000000000000000\)!\s*
 
 statement ok
 SET gpu_execution = false;
@@ -315,7 +315,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT SUM(s * 4000000000000000000) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
-Overflow
+<REGEX>:Out of Range Error: Overflow in HUGEINT addition: 160000000000000000000000000000000000000 \+ 160000000000000000000000000000000000000\s*
 
 statement ok
 SET gpu_execution = false;
@@ -336,7 +336,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT AVG(s * 4000000000000000000) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
-Overflow
+<REGEX>:Out of Range Error: Overflow in HUGEINT addition: 160000000000000000000000000000000000000 \+ 160000000000000000000000000000000000000\s*
 
 statement ok
 SET gpu_execution = false;

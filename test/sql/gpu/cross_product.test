@@ -324,7 +324,7 @@ SET gpu_execution = true;
 statement error
 SELECT max(a1 + a2 + a3 + a4 + b1 + b2 + b3 + b4) FROM cp_wide_l, cp_wide_r;
 ----
-Cross join of 20000 x 100000 rows needs
+<REGEX>:Invalid Error: Sirius GPU execution failed: Cross join of 20000 x 100000 rows needs 128000000000 bytes, more than the \d+ bytes of GPU memory\s*
 
 statement ok
 RESET cross_join_task_bytes;

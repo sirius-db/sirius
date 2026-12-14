@@ -483,7 +483,7 @@ SET gpu_execution = false;
 statement error
 SELECT sum(v) OVER () FROM overflow_p
 ----
-DECIMAL(38)
+<REGEX>:Out of Range Error: Overflow in SUM of DECIMAL: the result does not fit in DECIMAL\(38\)\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -500,7 +500,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT sum(v) OVER () FROM overflow_p
 ----
-DECIMAL(38)
+<REGEX>:Out of Range Error: Overflow in SUM of DECIMAL: the result does not fit in DECIMAL\(38\)\s*
 
 statement ok
 SET gpu_execution = false;

@@ -164,7 +164,7 @@ SET gpu_execution = {gpu};
 statement error
 SELECT id, -{col} FROM neg_min
 ----
-Overflow in negation
+<REGEX>:(?:Out of Range Error|Invalid Error: Sirius GPU execution failed): Overflow in negation of numeric value!\s*
 
 endloop
 

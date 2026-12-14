@@ -229,7 +229,7 @@ SET enable_duckdb_fallback = false;
 statement error
 SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
 ----
-delim_join_as_cte = true
+<REGEX>:Not implemented Error: GPU plan generation failed: the plan has a delim join, which Sirius does not run\. It comes from a correlated subquery planned with delim_join_as_cte = false; SET delim_join_as_cte = true \(DuckDB's default\) to run the query on the GPU\s*
 
 foreach gpu false true
 

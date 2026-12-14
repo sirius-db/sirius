@@ -142,6 +142,10 @@ Every file follows one pattern (`test/sql/gpu/cte.test` is a short example):
   `Sirius GPU execution failed` (run time), followed by the same query with fallback on. A snapshot
   of the counters around that query checks its path: one fallback and no execution at plan time,
   one execution and one replay at run time.
+- The expected text of an error on a `gpu_error`, `plan_time_fallback` or `cpu_replay` path, and
+  of the same statement on the CPU, is a `<REGEX>:` line. It has to match the whole text, so it
+  fails when Sirius adds words around DuckDB's error. A plain expected line matches a part of the
+  text. Write the lines of a multi-line error with `\s+` between them.
 - The footer of each file states what the whole file does to the counters: the number of GPU
   executions and rebinds, of plan-time fallbacks and of replays, and zero for the skip and mismatch
   counters. A new GPU query adds one execution and one rebind; the failing footer prints the
@@ -157,7 +161,9 @@ Every file follows one pattern (`test/sql/gpu/cte.test` is a short example):
   `division.test` and `timestamp_extraction.test` keep the list that their C++ cases name; do
   not add a strategy there.
 - `sirius_execution_stats()` returns the execution counters (rebinds, executions, fallbacks,
-  mismatches) as one row. It exists only with `SIRIUS_ENABLE_TEST_OPTIONS=1`, which the runner
+  mismatches) as one row, and `failed_compiles`, the number of kernels that NVRTC rejected in the
+  process. The footer requires that it did not move: a rejected kernel makes Sirius replay the
+  statement on the CPU, with the counters of a statement that fails for its data. It exists only with `SIRIUS_ENABLE_TEST_OPTIONS=1`, which the runner
   script sets. Read it into a table (`CREATE TEMP TABLE s AS SELECT * FROM sirius_execution_stats()`)
   or with `gpu_execution = false`: a plain `SELECT` from it is itself a GPU candidate.
 

@@ -869,7 +869,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, '(a)', '\9') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 9 matches, but the regexp only has 1 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 9 matches, but the regexp only has 1 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -883,7 +883,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, '(a)', '\9') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 9 matches, but the regexp only has 1 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 9 matches, but the regexp only has 1 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -906,7 +906,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, '(a)', '\2') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -920,7 +920,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, '(a)', '\2') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -943,7 +943,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, 'a', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -957,7 +957,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, 'a', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -980,7 +980,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, '(?:a)', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -994,7 +994,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, '(?:a)', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -1017,7 +1017,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, '\(a\)', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -1031,7 +1031,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, '\(a\)', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -1054,7 +1054,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, '[(]a[)]', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -1068,7 +1068,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, '[(]a[)]', '\1') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -1091,7 +1091,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, '(a)', '\0\1\2') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -1105,7 +1105,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, '(a)', '\0\1\2') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -1128,7 +1128,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, 'a', '\12') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -1142,7 +1142,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, 'a', '\12') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -1362,7 +1362,7 @@ CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution
 statement error
 SELECT id, regexp_replace(s, '(a)', '<\1>', 'l') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET gpu_execution = false;
@@ -1376,7 +1376,7 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 statement error
 SELECT id, regexp_replace(s, '(a)', '<\1>', 'l') FROM regex_t
 ----
-Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+<REGEX>:Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions\.\s*
 
 statement ok
 SET enable_duckdb_fallback = false;

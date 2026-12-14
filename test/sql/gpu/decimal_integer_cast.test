@@ -152,7 +152,7 @@ SET gpu_execution = false;
 statement error
 SELECT CAST(v AS TINYINT) FROM dec_bounds;
 ----
-Conversion Error: Failed to cast decimal value 128 to type INT8 when casting from source column v
+<REGEX>:Conversion Error: Failed to cast decimal value 128 to type INT8 when casting from source column v\s+LINE \d+: [^\n]*\s+\^+\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -164,7 +164,7 @@ SET gpu_execution = true;
 statement error
 SELECT CAST(v AS TINYINT) FROM dec_bounds;
 ----
-Conversion Error: Failed to cast decimal value 128 to type INT8 when casting from source column v
+<REGEX>:Conversion Error: Failed to cast decimal value 128 to type INT8 when casting from source column v\s+LINE \d+: [^\n]*\s+\^+\s*
 
 statement ok
 SET gpu_execution = false;

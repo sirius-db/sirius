@@ -335,7 +335,7 @@ SET gpu_execution = true;
 statement error
 SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
 ----
-Could not convert Timestamp(S) to Timestamp(NS)
+<REGEX>:Invalid Error: Sirius GPU execution failed: Could not convert Timestamp\(S\) to Timestamp\(NS\)\s*
 
 # TRY_CAST returns NULL for those rows: the GPU raises and DuckDB answers.
 statement error
@@ -474,7 +474,7 @@ SET gpu_execution = true;
 statement error
 SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
 ----
-Could not convert Timestamp(MS) to Timestamp(NS)
+<REGEX>:Invalid Error: Sirius GPU execution failed: Could not convert Timestamp\(MS\) to Timestamp\(NS\)\s*
 
 # TRY_CAST returns NULL for those rows: the GPU raises and DuckDB answers.
 statement error
@@ -605,7 +605,7 @@ SET gpu_execution = true;
 statement error
 SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
 ----
-Could not convert Timestamp(US) to Timestamp(NS)
+<REGEX>:Invalid Error: Sirius GPU execution failed: Could not convert Timestamp\(US\) to Timestamp\(NS\)\s*
 
 # TRY_CAST returns NULL for those rows: the GPU raises and DuckDB answers.
 statement error
