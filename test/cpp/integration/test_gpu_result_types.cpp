@@ -461,3 +461,28 @@ TEST_CASE_METHOD(ResultTypesFixture,
     *this, "SELECT id, sum(v) OVER (), avg(d) OVER () FROM w WHERE id < 0;");
   REQUIRE(types == std::vector<std::string>{"INTEGER", "HUGEINT", "DOUBLE"});
 }
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - a result without rows has the column types of the CPU result",
+                 "[integration][gpu_execution][result_types]")
+{
+  // The shapes in which the SQL files return no rows: an aggregate, a join, a cross product, a
+  // sort and a DISTINCT over an empty table or a filter that keeps nothing.
+  run_ok("CREATE TABLE some_t (g INTEGER, v BIGINT, s VARCHAR, d DECIMAL(18,2));");
+  run_ok("INSERT INTO some_t SELECT i % 7, i, 'k' || (i % 5), i * 0.25 FROM range(3000) r(i);");
+  run_ok("CREATE TABLE empty_t (g INTEGER, v BIGINT, s VARCHAR, d DECIMAL(18,2));");
+  run_ok("CHECKPOINT;");
+  // A filter that keeps nothing must reach the scan: DuckDB folds it into an empty result.
+  sirius::test::disabled_optimizers_guard guard(*con, "statistics_propagation");
+  for (auto const* query : {
+         "SELECT g, sum(v), avg(v), min(s), sum(d), count(*) FROM empty_t GROUP BY g;",
+         "SELECT g, sum(v), avg(d), max(s) FROM some_t WHERE v < 0 GROUP BY g;",
+         "SELECT a.g, a.s, b.v, b.d FROM some_t a JOIN empty_t b ON a.g = b.g;",
+         "SELECT a.g, a.d FROM some_t a WHERE a.g IN (SELECT g FROM empty_t);",
+         "SELECT a.v, b.s FROM some_t a, empty_t b;",
+         "SELECT g, v, s, d FROM some_t WHERE v < 0 ORDER BY g, v;",
+         "SELECT DISTINCT g, s FROM some_t WHERE v < 0;",
+       }) {
+    require_cpu_result_types(*this, query);
+  }
+}
