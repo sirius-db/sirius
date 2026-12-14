@@ -704,9 +704,11 @@ physical_profile_result check_declared_parquet_schema(
     if (!stores_declared_type(metadata.schema[found->second.front()], declared_types[d]))
       return refuse("Parquet column '" + declared_names[d] +
                     "' is not stored as the Parquet format stores " + declared_types[d].ToString());
+    // cuDF appends nodes after the on-disk ones (a list rewrite of a repeated group), so the
+    // raw bits cover a prefix of the schema that holds every field read from the file.
+    auto const index = found->second.front();
     if (!declared_nullable.empty() && !declared_nullable[d] &&
-        (original_required_fields.size() != metadata.schema.size() ||
-         !original_required_fields[found->second.front()])) {
+        (index >= original_required_fields.size() || !original_required_fields[index])) {
       return refuse("Parquet column '" + declared_names[d] +
                     "' is declared required by the plan but the footer does not mark it REQUIRED");
     }

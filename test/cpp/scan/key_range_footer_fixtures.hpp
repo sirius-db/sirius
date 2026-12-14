@@ -16,7 +16,7 @@
 
 #pragma once
 
-// Two small Parquet files no ordinary writer produces, as base64. Each was written with PyArrow
+// Small Parquet files no ordinary writer produces, as base64. Each was written with PyArrow
 // and then had its footer edited by hand, so a test can show the scan a footer it must not trust
 // (or must still understand). Decode with `duckdb::Blob::FromBase64`.
 
@@ -49,5 +49,20 @@ inline constexpr std::string_view repeated_group_before_key =
   "ABwVAhk1AAYQGRgBaxUCFgYWmgEWogEmoAMm6AIcGAQeAAAAGAQKAAAAFgAoBB4AAAAYBAoAAAAREQAZLBUE"
   "FQAVAgAVABUQFQIAAAAW6gMWBiYIFoIEACggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyNS4wLjAZPBwA"
   "ABwAABwAAAB5AQAAUEFSMQ==";
+
+/// repeated_group_before_key with `k` marked OPTIONAL in the footer, the one byte that differs.
+/// Its pages still hold no definition levels, so only a check of the footer may open it.
+inline constexpr std::string_view repeated_group_before_optional_key =
+  "UEFSMRUEFRAVFEwVBBUAEgAACBwBAAAAAwAAABUAFR4VIiwVBhUQFQYVBhwYBAMAAAAYBAEAAAAWAigEAwAAAB"
+  "gEAQAAABERAAAADzgCAAAABgACAAAAAwUBAwIVBBUQFRRMFQQVABIAAAgcAgAAAAQAAAAVABUeFSIsFQYVEBUG"
+  "FQYcGAQEAAAAGAQCAAAAFgIoBAQAAAAYBAIAAAAREQAAAA84AgAAAAYAAgAAAAMFAQMCFQQVGBUcTBUGFQASAA"
+  "AMLAoAAAAUAAAAHgAAABUAFQgVDCwVBhUQFQYVBhwYBB4AAAAYBAoAAAAWACgEHgAAABgECgAAABERAAAABAwC"
+  "AyQAFQQZXDUAGAZzY2hlbWEVBAA1BBgEdGFncxUEABUCJQAYAWEAFQIlABgBYgAVAiUCGAFrABYGGRwZPCYAHB"
+  "UCGTUABhAZKAR0YWdzAWEVAhYGFqgBFrABJjgmCBwYBAMAAAAYBAEAAAAWAigEAwAAABgEAQAAABERABksFQQV"
+  "ABUCABUAFRAVAgA8KSYGABkmAgQAAAAmABwVAhk1AAYQGSgEdGFncwFiFQIWBhaoARawASboASa4ARwYBAQAAA"
+  "AYBAIAAAAWAigEBAAAABgEAgAAABERABksFQQVABUCABUAFRAVAgA8KSYGABkmAgQAAAAmABwVAhk1AAYQGRgB"
+  "axUCFgYWmgEWogEmoAMm6AIcGAQeAAAAGAQKAAAAFgAoBB4AAAAYBAoAAAAREQAZLBUEFQAVAgAVABUQFQIAAA"
+  "AW6gMWBiYIFoIEACggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyNS4wLjAZPBwAABwAABwAAAB5AQAAUEFS"
+  "MQ==";
 
 }  // namespace sirius::test::key_range_fixtures
