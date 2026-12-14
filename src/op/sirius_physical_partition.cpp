@@ -575,8 +575,9 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
       if (group_space == nullptr) { break; }
       // A task holds its inputs, a reordered copy of each and its outputs at once, about three
       // times its group, and a retry after an out-of-memory holds the same group again. A group
-      // on a GPU therefore stays under an eighth of what that GPU may use: batches that fit one
-      // at a time never fail for being taken together.
+      // on a GPU therefore stays under an eighth of what that GPU may use, by the sizes its
+      // batches report. A group of batches on the host tier is not capped: where its task will
+      // run is not known here.
       if (group.size() == 1 && group_space->get_tier() == cucascade::memory::Tier::GPU &&
           group_space->get_max_memory() > 0) {
         group_bytes = std::min<uint64_t>(group_bytes, group_space->get_max_memory() / 8);
