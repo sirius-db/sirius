@@ -1,6 +1,7 @@
 # Vendored test databases
 
-Pre-generated DuckDB files that the C++ integration tests attach **read-only**, so
+Pre-generated DuckDB files that the C++ integration tests and the GPU SQL tests
+(`test/sql/gpu`) attach **read-only**, so
 the tests need no network access or DuckDB extensions at runtime and run in CI.
 
 These files are intentionally large and are therefore exempt from `.gitignore`'s

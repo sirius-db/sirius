@@ -19,11 +19,13 @@ pixi run make test UNITTEST_ARGS="-- --abort"                            # optio
 Dynamic scan checks launch `sirius_extension_host`, built alongside `sirius_unittest`.
 This DuckDB-only process loads the wrapper without an embedded Sirius copy.
 
-The script runs three steps:
+The script runs five steps:
 
 | Step | What runs |
 |---|---|
 | `shards` | Six Catch2 shards per visible GPU, two at a time on each GPU; a free slot takes the next shard. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
+| `context` | The `[public_context]` and `[whole_gpu]` tests, alone: their contexts take or measure most of each GPU's memory. |
+| `cuda_fault` | The CUDA status-injection tests of `sirius_cuda_fault_test` on one GPU; the `[multi_gpu]` ones in a second process with all GPUs visible. |
 | `multi_gpu` | The `[multi_gpu]` tests with all GPUs visible. Skipped with fewer than two GPUs. |
 | `late_mat` | The `[late_mat]`, `[deferred_query]` and `[native_filter]` tests; late materialization is enabled by default. |
 

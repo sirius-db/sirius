@@ -119,7 +119,8 @@ pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, do
 A test that only sends SQL and compares the GPU with DuckDB on the CPU is a
 [sqllogictest](https://duckdb.org/docs/stable/dev/sqllogictest/overview) file in `test/sql/gpu`, not
 a C++ file. DuckDB's test runner, which the `sirius-duckdb` build produces, runs these files, so a
-changed or new file needs no compile:
+changed or new file needs no compile. Only the release build produces that runner, so
+`make test_debug` and `make test_relwithdebinfo` run the C++ steps and not these files:
 
 ```bash
 pixi run test-sql                                # every file, two runner processes on each GPU
