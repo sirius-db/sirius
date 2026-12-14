@@ -103,6 +103,15 @@ class parquet_scan {
   explicit parquet_scan(source_type source) : source_(std::move(source)) {}
   source_type source_;
 };
+struct split {
+  std::string path;
+  uint64_t offset;
+  uint64_t length;
+};
+struct parquet_split_scan {
+  std::string table;
+  std::vector<split> splits;
+};
 struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
@@ -146,6 +155,27 @@ struct aggregate {
   owner<sirius_plan_node> input;
   std::vector<size_t> keys;
   std::vector<measure> measures;
+};
+/// The contract of one end of an edge, as a checked sirius_port states it.
+struct port {
+  uint32_t edge_id;
+  sirius_partition_scheme scheme;
+  sirius_hash_function hash;
+  std::vector<size_t> keys;
+  uint32_t partition_count;
+  uint32_t sender_count;
+};
+struct exchange_sink {
+  owner<sirius_plan_node> input;
+  plan::port port;
+};
+struct exchange_source {
+  plan::port port;
+  uint32_t partition;
+};
+struct output {
+  owner<sirius_plan_node> input;
+  std::string name;
 };
 inline constexpr size_t max_depth = 256;
 }  // namespace sirius::c_api::plan
@@ -195,7 +225,11 @@ struct sirius_expression {
 struct sirius_plan_node {
   using value_type = std::variant<sirius::c_api::plan::parquet_scan,
                                   sirius::c_api::plan::filter,
+                                  sirius::c_api::plan::parquet_split_scan,
                                   sirius::c_api::plan::aggregate,
+                                  sirius::c_api::plan::exchange_sink,
+                                  sirius::c_api::plan::exchange_source,
+                                  sirius::c_api::plan::output,
                                   sirius::c_api::plan::project,
                                   sirius::c_api::plan::sort,
                                   sirius::c_api::plan::hash_join,

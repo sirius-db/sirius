@@ -32,14 +32,18 @@ enum class Comparison : sirius_comparison {
 /// bool is_scan = scan->kind() == sirius::PlanNodeKind::parquet_scan;
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
-  parquet_scan     = SIRIUS_NODE_PARQUET_SCAN,
-  filter           = SIRIUS_NODE_FILTER,
-  aggregate        = SIRIUS_NODE_AGGREGATE,
-  project          = SIRIUS_NODE_PROJECT,
-  sort             = SIRIUS_NODE_SORT,
-  top_n            = SIRIUS_NODE_TOP_N,
-  hash_join        = SIRIUS_NODE_HASH_JOIN,
-  nested_loop_join = SIRIUS_NODE_NESTED_LOOP_JOIN
+  parquet_scan       = SIRIUS_NODE_PARQUET_SCAN,
+  filter             = SIRIUS_NODE_FILTER,
+  aggregate          = SIRIUS_NODE_AGGREGATE,
+  project            = SIRIUS_NODE_PROJECT,
+  sort               = SIRIUS_NODE_SORT,
+  top_n              = SIRIUS_NODE_TOP_N,
+  hash_join          = SIRIUS_NODE_HASH_JOIN,
+  nested_loop_join   = SIRIUS_NODE_NESTED_LOOP_JOIN,
+  parquet_split_scan = SIRIUS_NODE_PARQUET_SPLIT_SCAN,
+  exchange_sink      = SIRIUS_NODE_EXCHANGE_SINK,
+  exchange_source    = SIRIUS_NODE_EXCHANGE_SOURCE,
+  output             = SIRIUS_NODE_OUTPUT
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -109,6 +113,48 @@ struct Measure {
   AggregateFunction function{AggregateFunction::count_star};  ///< What to compute.
   std::size_t column{};                                       ///< Zero-based input column.
   std::string name;                                           ///< Output column name.
+};
+/// One split of a scan: the byte range [offset, offset + length) of a local Parquet file.
+/// A split owns the row groups that start inside its range.
+/// @code{.cpp}
+/// sirius::ScanSplit split{"data.parquet", 0, 4096};
+/// @endcode
+struct ScanSplit {
+  std::string path;        ///< Native path bytes, as for PlanNode::scan_parquet().
+  std::uint64_t offset{};  ///< First byte of the range.
+  std::uint64_t length{};  ///< Nonzero number of bytes.
+};
+/// How the rows of an edge are spread over its partitions: hash sends a row to the partition
+/// chosen by the hash of its key columns, so rows with equal keys reach one partition, single
+/// is one partition that gets every row, and broadcast gives every row to every partition.
+/// @code{.cpp}
+/// auto scheme = sirius::PartitionScheme::hash;
+/// @endcode
+enum class PartitionScheme : sirius_partition_scheme {
+  hash      = SIRIUS_PARTITION_HASH,
+  single    = SIRIUS_PARTITION_SINGLE,
+  broadcast = SIRIUS_PARTITION_BROADCAST
+};
+/// The hash function of PartitionScheme::hash: murmur3 is the 32-bit MurmurHash3 of the key
+/// columns, modulo the partition count.
+/// @code{.cpp}
+/// auto function = sirius::HashFunction::murmur3;
+/// @endcode
+enum class HashFunction : sirius_hash_function { murmur3 = SIRIUS_HASH_MURMUR3 };
+/// The contract of one end of an edge, which PlanNode::exchange_sink() and every
+/// PlanNode::exchange_source() of the edge state alike. The defaults are a single partition
+/// with one sender.
+/// @code{.cpp}
+/// sirius::Port by_key{2, sirius::PartitionScheme::hash, sirius::HashFunction::murmur3, {0}, 4, 2};
+/// sirius::Port merged{3, sirius::PartitionScheme::single};
+/// @endcode
+struct Port {
+  std::uint32_t edge_id{};                          ///< The number the ends of the edge share.
+  PartitionScheme scheme{PartitionScheme::single};  ///< How rows reach the partitions.
+  std::optional<HashFunction> hash;                 ///< Stated by a hash scheme only.
+  std::vector<std::size_t> keys;     ///< Zero-based key columns, of a hash scheme only.
+  std::uint32_t partition_count{1};  ///< At least 1, and 1 for a single scheme.
+  std::uint32_t sender_count{1};     ///< The sinks that send on the edge, at least 1.
 };
 /// Direction of a SortKey. Values may be copied between threads.
 /// @code{.cpp}
@@ -637,6 +683,42 @@ class PlanNode {
     return PlanNode(result);
   }
 
+  /// Describe a scan of local Parquet files by an explicit list of splits. The table name
+  /// is a display name. The schema names the columns the scan reads, matched to file columns
+  /// by name. Construction copies the name and the splits and retains the schema. An empty
+  /// list, a zero-length or overflowing range, two overlapping splits of one path, or a path
+  /// that scan_parquet() rejects returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::ScanSplit splits[] = {{"data.parquet", 0, 4096}};
+  /// auto scan = sirius::PlanNode::scan_parquet_splits("weather", splits, *schema);
+  /// if (!scan) return std::unexpected(scan.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<PlanNode, Error> scan_parquet_splits(
+    std::string_view table, std::span<const ScanSplit> splits, const Schema& schema) noexcept
+  {
+    try {
+      std::vector<sirius_scan_split> descriptors;
+      descriptors.reserve(splits.size());
+      for (const auto& split : splits)
+        descriptors.push_back({split.path.data(), split.path.size(), split.offset, split.length});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status        = sirius_plan_scan_parquet_splits(table.data(),
+                                                          table.size(),
+                                                          descriptors.data(),
+                                                          descriptors.size(),
+                                                          schema.handle_,
+                                                          &result,
+                                                          &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
+  }
+
   /// Reference the column at a zero-based position in this node's output. The
   /// expression retains this node and inherits the field's type and nullability.
   /// An index at or beyond schema().size() returns ErrorCode::invalid_argument.
@@ -906,6 +988,63 @@ class PlanNode {
     }
   }
 
+  /// Send this node's rows on the edge of @p port. The result is a terminal: it keeps this
+  /// node's schema, which is what crosses the edge, and cannot be the input of another node.
+  /// The key columns of a hash scheme are columns of this node. An unknown scheme, a hash
+  /// scheme without a hash function or a key, a key out of range or repeated, a key or a hash
+  /// function of another scheme, no partition, more than one partition of a single scheme, no
+  /// sender, or a terminal input returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::Port port{2, sirius::PartitionScheme::hash, sirius::HashFunction::murmur3, {0}, 4, 2};
+  /// auto sink = counted->exchange_sink(port);
+  /// if (!sink) return std::unexpected(sink.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> exchange_sink(const Port& port) const noexcept
+  {
+    const auto contract      = c_port(port);
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_exchange_sink(handle_, &contract, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// The rows of partition @p partition of the edge of @p port. The schema declares the
+  /// columns that arrive, by position; the key columns of a hash scheme are columns of it. The
+  /// source ends once the senders the port counts have ended the edge. A port that
+  /// exchange_sink() refuses, or a partition at or beyond its partition count, returns
+  /// ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto source = sirius::PlanNode::exchange_source(counted->schema(), port, 3);
+  /// if (!source) return std::unexpected(source.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<PlanNode, Error> exchange_source(
+    const Schema& schema, const Port& port, std::uint32_t partition) noexcept
+  {
+    const auto contract      = c_port(port);
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_exchange_source(schema.handle_, &contract, partition, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Give this node's rows as a result of the plan, under a name. The result is a terminal: it
+  /// keeps this node's schema and cannot be the input of another node.
+  /// @code{.cpp}
+  /// auto result = source->output("result");
+  /// if (!result) return std::unexpected(result.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> output(std::string_view name) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status = sirius_plan_output(handle_, name.data(), name.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Return the operator kind.
   /// @code{.cpp}
   /// auto kind = scan->kind();
@@ -924,9 +1063,9 @@ class PlanNode {
     sirius_schema_retain(borrowed);
     return Schema(borrowed);
   }
-  /// Share ownership of the input node, or return an empty optional for a scan. A filter, a
-  /// project node, an aggregate, a sort and a top-N have one, and a hash join and a nested-loop
-  /// join give their left input.
+  /// Share ownership of the input node, or return an empty optional for a scan or an
+  /// exchange source. A filter, a project node, an aggregate, a sort, a top-N, an exchange sink
+  /// and an output have one, and a hash join and a nested-loop join give their left input.
   /// @code{.cpp}
   /// auto input = filtered->input();
   /// @endcode
@@ -940,6 +1079,16 @@ class PlanNode {
 
  private:
   explicit PlanNode(sirius_plan_node* owned) noexcept : handle_(owned) {}
+  static sirius_port c_port(const Port& port) noexcept
+  {
+    return {port.edge_id,
+            static_cast<sirius_partition_scheme>(port.scheme),
+            port.hash ? static_cast<sirius_hash_function>(*port.hash) : 0,
+            port.keys.data(),
+            port.keys.size(),
+            port.partition_count,
+            port.sender_count};
+  }
   sirius_plan_node* handle_;
   friend class Plan;
 };

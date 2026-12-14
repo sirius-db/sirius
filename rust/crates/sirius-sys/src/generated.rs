@@ -77,6 +77,10 @@ pub const SIRIUS_NODE_SORT: _bindgen_ty_3 = 5;
 pub const SIRIUS_NODE_TOP_N: _bindgen_ty_3 = 6;
 pub const SIRIUS_NODE_HASH_JOIN: _bindgen_ty_3 = 7;
 pub const SIRIUS_NODE_NESTED_LOOP_JOIN: _bindgen_ty_3 = 8;
+pub const SIRIUS_NODE_PARQUET_SPLIT_SCAN: _bindgen_ty_3 = 9;
+pub const SIRIUS_NODE_EXCHANGE_SINK: _bindgen_ty_3 = 10;
+pub const SIRIUS_NODE_EXCHANGE_SOURCE: _bindgen_ty_3 = 11;
+pub const SIRIUS_NODE_OUTPUT: _bindgen_ty_3 = 12;
 pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;
@@ -87,6 +91,36 @@ pub const SIRIUS_COMPARISON_LESS_EQUAL: _bindgen_ty_4 = 3;
 pub const SIRIUS_COMPARISON_GREATER: _bindgen_ty_4 = 4;
 pub const SIRIUS_COMPARISON_GREATER_EQUAL: _bindgen_ty_4 = 5;
 pub type _bindgen_ty_4 = ::core::ffi::c_uint;
+/** Borrowed description of one split: the byte range [offset, offset + length) of one local
+ Parquet file. path follows the rules of sirius_plan_scan_parquet. length is nonzero and
+ offset + length does not overflow. A split owns the row groups that start inside its range,
+ so splits that cover a file without overlap read each of its rows once. Factories copy paths.*/
+#[repr(C)]
+pub struct sirius_scan_split {
+    pub path: *const ::core::ffi::c_char,
+    pub path_size: usize,
+    pub offset: u64,
+    pub length: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of sirius_scan_split"][::core::mem::size_of::<sirius_scan_split>() - 32usize];
+    [
+        "Alignment of sirius_scan_split",
+    ][::core::mem::align_of::<sirius_scan_split>() - 8usize];
+    [
+        "Offset of field: sirius_scan_split::path",
+    ][::core::mem::offset_of!(sirius_scan_split, path) - 0usize];
+    [
+        "Offset of field: sirius_scan_split::path_size",
+    ][::core::mem::offset_of!(sirius_scan_split, path_size) - 8usize];
+    [
+        "Offset of field: sirius_scan_split::offset",
+    ][::core::mem::offset_of!(sirius_scan_split, offset) - 16usize];
+    [
+        "Offset of field: sirius_scan_split::length",
+    ][::core::mem::offset_of!(sirius_scan_split, length) - 24usize];
+};
 /// Fixed-width selector of a logical connective.
 pub type sirius_logical = u32;
 pub const SIRIUS_LOGICAL_AND: _bindgen_ty_5 = 0;
@@ -256,6 +290,61 @@ const _: () = {
         "Offset of field: sirius_sort_key::nulls",
     ][::core::mem::offset_of!(sirius_sort_key, nulls) - 12usize];
 };
+/** How the rows of an edge are spread over its partitions. HASH: a row goes to the partition
+ chosen by the hash of its key columns, so rows with equal keys reach one partition. SINGLE: the
+ edge has one partition, which gets every row. BROADCAST: every partition gets every row.*/
+pub type sirius_partition_scheme = u32;
+pub const SIRIUS_PARTITION_HASH: _bindgen_ty_13 = 1;
+pub const SIRIUS_PARTITION_SINGLE: _bindgen_ty_13 = 2;
+pub const SIRIUS_PARTITION_BROADCAST: _bindgen_ty_13 = 3;
+pub type _bindgen_ty_13 = ::core::ffi::c_uint;
+/** The hash function of a HASH scheme. SIRIUS_HASH_MURMUR3: the 32-bit MurmurHash3 of the key
+ columns, modulo the partition count.*/
+pub type sirius_hash_function = u32;
+pub const SIRIUS_HASH_MURMUR3: _bindgen_ty_14 = 1;
+pub type _bindgen_ty_14 = ::core::ffi::c_uint;
+/** Borrowed contract of one end of an edge. The sink and every source of an edge state the same
+ contract. edge_id is the number the ends of the edge share. keys are the key columns of a HASH
+ scheme: one or more distinct zero-based positions in the columns that cross the edge; hash is
+ its hash function. SINGLE and BROADCAST take no keys and hash 0. partition_count is the number
+ of partitions, at least 1, and 1 for SINGLE. sender_count is the number of sinks that send on
+ the edge, at least 1. Factories copy the keys.*/
+#[repr(C)]
+pub struct sirius_port {
+    pub edge_id: u32,
+    pub scheme: sirius_partition_scheme,
+    pub hash: sirius_hash_function,
+    pub keys: *const usize,
+    pub key_count: usize,
+    pub partition_count: u32,
+    pub sender_count: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of sirius_port"][::core::mem::size_of::<sirius_port>() - 40usize];
+    ["Alignment of sirius_port"][::core::mem::align_of::<sirius_port>() - 8usize];
+    [
+        "Offset of field: sirius_port::edge_id",
+    ][::core::mem::offset_of!(sirius_port, edge_id) - 0usize];
+    [
+        "Offset of field: sirius_port::scheme",
+    ][::core::mem::offset_of!(sirius_port, scheme) - 4usize];
+    [
+        "Offset of field: sirius_port::hash",
+    ][::core::mem::offset_of!(sirius_port, hash) - 8usize];
+    [
+        "Offset of field: sirius_port::keys",
+    ][::core::mem::offset_of!(sirius_port, keys) - 16usize];
+    [
+        "Offset of field: sirius_port::key_count",
+    ][::core::mem::offset_of!(sirius_port, key_count) - 24usize];
+    [
+        "Offset of field: sirius_port::partition_count",
+    ][::core::mem::offset_of!(sirius_port, partition_count) - 32usize];
+    [
+        "Offset of field: sirius_port::sender_count",
+    ][::core::mem::offset_of!(sirius_port, sender_count) - 36usize];
+};
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
     /** Acquire another owning reference without allocating. A null handle is allowed.
@@ -423,6 +512,26 @@ unsafe extern "C" {
     pub fn sirius_plan_scan_parquet(
         location: *const ::core::ffi::c_char,
         location_size: usize,
+        schema: *const sirius_schema,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Describe a scan of local Parquet files by an explicit, nonempty list of splits. table is a
+ nonempty UTF-8 display name for the source. schema names the columns the scan reads, in output
+ order; they are matched to file columns by name, and other file columns are not read. Two
+ splits of one path must not overlap. No file is opened; preparation must bind the files and
+ check their schemas. splits, schema, and out_node must not be NULL.
+ ```c
+ sirius_scan_split split = {"data.parquet", 12, 0, 4096};
+ sirius_plan_node *scan = NULL;
+ sirius_status status =
+   sirius_plan_scan_parquet_splits("weather", 7, &split, 1, schema, &scan, NULL);
+ ```*/
+    pub fn sirius_plan_scan_parquet_splits(
+        table: *const ::core::ffi::c_char,
+        table_size: usize,
+        splits: *const sirius_scan_split,
+        split_count: usize,
         schema: *const sirius_schema,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
@@ -846,6 +955,54 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Send the rows of input on an edge. The node is a terminal: it keeps its input's schema, which
+ is what crosses the edge, and cannot be the input of another node. The key positions of a HASH
+ scheme are columns of input. A port that breaks a rule of sirius_port is refused. input, port
+ and out_node must not be NULL.
+ ```c
+ size_t key = 0;
+ sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2};
+ sirius_plan_node *sink = NULL;
+ sirius_status status = sirius_plan_exchange_sink(counted, &port, &sink, NULL);
+ ```*/
+    pub fn sirius_plan_exchange_sink(
+        input: *const sirius_plan_node,
+        port: *const sirius_port,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** The rows of one partition of an edge. schema declares the columns that arrive, by position;
+ the key positions of a HASH scheme are columns of schema. partition is the partition this
+ source receives, less than port->partition_count. The source ends once port->sender_count
+ senders have ended the edge. A port that breaks a rule of sirius_port is refused. schema, port
+ and out_node must not be NULL.
+ ```c
+ size_t key = 0;
+ sirius_port port = {2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 2};
+ sirius_plan_node *source = NULL;
+ sirius_status status = sirius_plan_exchange_source(schema, &port, 3, &source, NULL);
+ ```*/
+    pub fn sirius_plan_exchange_source(
+        schema: *const sirius_schema,
+        port: *const sirius_port,
+        partition: u32,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Give the rows of input as a result of the plan, under a nonempty UTF-8 name. The node is a
+ terminal: it keeps its input's schema and cannot be the input of another node. input and
+ out_node must not be NULL.
+ ```c
+ sirius_plan_node *result = NULL;
+ sirius_status status = sirius_plan_output(source, "result", 6, &result, NULL);
+ ```*/
+    pub fn sirius_plan_output(
+        input: *const sirius_plan_node,
+        name: *const ::core::ffi::c_char,
+        name_size: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Return the expression result type; zero for NULL.
  ```c
  sirius_data_type type = sirius_expression_type(predicate);
@@ -866,7 +1023,7 @@ unsafe extern "C" {
         node: *const sirius_plan_node,
     ) -> sirius_plan_node_kind;
     /** Borrow the input of a node that has one, or the left input of a hash join or a nested-loop
- join; NULL for a scan or a NULL node. The returned node is
+ join; NULL for a scan, an exchange source or a NULL node. The returned node is
  owned by node. Retain it before releasing node if it is needed independently.
  ```c
  sirius_plan_node *input = sirius_plan_node_input(filtered);
