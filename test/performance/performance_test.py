@@ -398,7 +398,7 @@ def _sql_literal(value):
     return "'" + value.replace("'", "''") + "'"
 
 
-def query_telemetry_label(qnum, iteration, benchmark="tpch"):
+def query_telemetry_label(qnum: int, iteration: int, benchmark: str = "tpch") -> str:
     """Quent label for one harness run: `<benchmark>_q<num>_iter<n>`.
 
     `iteration` is 0-based in this runner; the label is 1-based to match
@@ -407,7 +407,7 @@ def query_telemetry_label(qnum, iteration, benchmark="tpch"):
     return f"{benchmark}_{query_name(qnum)}_iter{iteration + 1}"
 
 
-def set_query_label(con, label):
+def set_query_label(con: duckdb.DuckDBPyConnection, label: str) -> None:
     """Set the pending Quent label for the next Sirius-intercepted query."""
     con.execute(f"CALL sirius_set_query_label({_sql_literal(label)})").fetchall()
 
