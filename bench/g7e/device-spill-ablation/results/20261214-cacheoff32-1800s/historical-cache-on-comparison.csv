@@ -1,0 +1,45 @@
+condition,query,cache_on_runtime_s,cache_on_query_limit_s,cache_off_runtime_s,cache_off_query_limit_s
+No proactive / no compression,1,54.357237,600,53.639248,1800
+Proactive / no compression,1,53.269518,600,52.929854,1800
+No proactive / no compression,2,9.118669,600,9.057369,1800
+Proactive / no compression,2,8.967339,600,9.087501,1800
+No proactive / no compression,3,56.938685,600,58.218725,1800
+Proactive / no compression,3,56.617219,600,57.644378,1800
+No proactive / no compression,4,30.916981,600,30.719494,1800
+Proactive / no compression,4,31.627750,600,31.744808,1800
+No proactive / no compression,5,65.620545,600,66.862064,1800
+Proactive / no compression,5,68.619071,600,70.268010,1800
+No proactive / no compression,6,41.541562,600,41.735437,1800
+Proactive / no compression,6,41.932958,600,41.844313,1800
+No proactive / no compression,7,79.010527,600,78.487995,1800
+Proactive / no compression,7,80.710037,600,80.135957,1800
+No proactive / no compression,8,86.543123,600,85.341453,1800
+Proactive / no compression,8,89.142264,600,90.162066,1800
+No proactive / no compression,9,>600,600,>1800,1800
+Proactive / no compression,9,414.494254,600,310.913372,1800
+No proactive / no compression,10,61.830464,600,62.723384,1800
+Proactive / no compression,10,64.055240,600,64.810721,1800
+No proactive / no compression,11,13.329274,600,13.681243,1800
+Proactive / no compression,11,13.423739,600,13.856133,1800
+No proactive / no compression,12,45.132374,600,44.590039,1800
+Proactive / no compression,12,44.906590,600,45.732430,1800
+No proactive / no compression,13,84.901344,600,85.433497,1800
+Proactive / no compression,13,169.991546,600,180.600387,1800
+No proactive / no compression,14,63.978734,600,62.243978,1800
+Proactive / no compression,14,71.540934,600,71.121797,1800
+No proactive / no compression,15,59.103417,600,57.594959,1800
+Proactive / no compression,15,58.178839,600,59.453329,1800
+No proactive / no compression,16,10.115066,600,9.679130,1800
+Proactive / no compression,16,10.316529,600,10.681371,1800
+No proactive / no compression,17,49.347545,600,49.396963,1800
+Proactive / no compression,17,49.564766,600,49.265055,1800
+No proactive / no compression,18,>600,600,950.572994,1800
+Proactive / no compression,18,>600,600,977.013523,1800
+No proactive / no compression,19,70.271757,600,70.928510,1800
+Proactive / no compression,19,69.828134,600,70.785019,1800
+No proactive / no compression,20,66.211659,600,65.635491,1800
+Proactive / no compression,20,65.379793,600,66.618196,1800
+No proactive / no compression,21,105.129058,600,106.596396,1800
+Proactive / no compression,21,185.128168,600,150.260876,1800
+No proactive / no compression,22,16.519329,600,17.638187,1800
+Proactive / no compression,22,15.985072,600,18.600500,1800

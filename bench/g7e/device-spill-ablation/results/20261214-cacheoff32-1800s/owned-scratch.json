@@ -1,0 +1,6 @@
+{
+  "cleanup": "new batch files only, after each exited query worker",
+  "inode": 200338908,
+  "owner": "/home/ec2-user/g7e8-sf10k-spill-ablation-cacheoff-32gib-1800s-20261214/output",
+  "path": "/mnt/datasets/spill"
+}

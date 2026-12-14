@@ -1,0 +1,49 @@
+{
+  "binary_and_harness_sha256": {
+    "balanced-cold.yaml": "b33dc1f656ee5efd0c546fab6e3464cc6bb78c6b87884e95ea91811b75a6a776",
+    "libsirius.so.0.0.0": "bc4ba136c281e18e844f293c23d2de889412b5591d7fa595c4f92d251344cae0",
+    "performance_test.py": "ad4af1a647e08a063959f63acaee2d42024e7d348c7603b6c4ffbc1ee52be44e",
+    "queries.py": "c9ae5a51870ced2e1f7aec82eb58517536fa66615c94ba1d3e3953d6b41d0e8b",
+    "sirius.duckdb_extension": "3848b786c3f3e7d4276c7cb9fafaefd153894891a44b02aa42fd9d263ba7db60"
+  },
+  "config_sha256": {
+    "gpu32GiB-no-proactive-no-compression.yaml": "aa915ac81589ec5960143426552f43a550ff0e25d9e319fef2344ae755bbaa09",
+    "gpu32GiB-proactive-compression.yaml": "d59b809e3d747ff1c145fdbb13c5322fde7c9aab8afd172186a2fdfc5655a2de",
+    "gpu32GiB-proactive-no-compression.yaml": "ffee2c0032f7c60da701ff83be2e386b7f022d62f590208cd61f1e3fefff424b"
+  },
+  "dataset": {
+    "bucket": "sae-dataproc-aws-dev-sirius-scratch-eu-west-2",
+    "region": "eu-west-2",
+    "tables_present": [
+      "region",
+      "nation",
+      "supplier",
+      "customer",
+      "part",
+      "partsupp",
+      "orders",
+      "lineitem"
+    ]
+  },
+  "date_timezone": "America/Chicago",
+  "ec2": {
+    "architecture": "x86_64",
+    "availabilityZone": "eu-west-2c",
+    "instanceType": "g7e.8xlarge",
+    "region": "eu-west-2"
+  },
+  "engine_commit": "26b5caba3e2c96290fdc63d4cf40ac42572eaab8",
+  "experiment_started_date": "2026-12-14",
+  "external_file_cache": false,
+  "generation_manifest_sha256": "18eeeaf6bf3611bb89087c70aeaf3157a94b85cced29a328de7b75685bae9412",
+  "previous_provenance_sha256": "9b09f5a9e67cf428fb033ffd6a9a463a54ce90fa9038489cf6d401a9bf228849",
+  "query_timeout_s": 1800,
+  "raw_archive": {
+    "basename": "g7e8-sf10k-spill-ablation-cacheoff-32gib-1800s-20261214-results.tar.gz",
+    "bytes": 411829718,
+    "payloads": 2431,
+    "sha256": "7dbaaafd86570ff75102a1be9ca1733acd7920cb677592a38477f042afb6a871"
+  },
+  "runner_commit": "c08ba71344584d2de05e9b444349874beb72c820",
+  "runner_source_archive_sha256": "de7cea976e9d57733f47625fa1b5eb6676854049aef818e8d697144740c799ba"
+}

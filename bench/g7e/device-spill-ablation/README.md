@@ -158,3 +158,12 @@ the new directory with an owner marker, then removes only newly created
 directory inode/owner marker and rejects unexpected entries. Earlier spill
 files, datasets, results, logs and profiles are preserved. Cleanup is outside
 query timing and prevents a timeout from consuming the next query's disk budget.
+
+The [December 14 cache-OFF / 1,800-second results](results/20261214-cacheoff32-1800s/RESULTS.md)
+preserve all 66 attempts, configs, SQL settings, runtime cache proofs and Quent
+archives. At 32 GiB, reported suite totals are **>3,820.776556 s** without
+proactive spilling/compression, **2,523.529596 s** with proactive spilling and
+no compression, and **2,306.827818 s** with both enabled. Q9 timed out only in
+the first condition; all 22 queries validated in the other two. Compression
+reduced the complete-suite total by **8.59%** relative to proactive spilling
+alone. Earlier cache-ON / 600-second results remain separate.

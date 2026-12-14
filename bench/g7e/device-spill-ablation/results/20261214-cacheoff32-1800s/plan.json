@@ -1,0 +1,66 @@
+{
+  "cases": [
+    {
+      "budget_gib": 32,
+      "monitor_period": "0ms",
+      "name": "gpu32GiB/no-proactive-no-compression",
+      "proactive": false,
+      "spill_compression": false,
+      "usage_limit_bytes": 34359738368
+    },
+    {
+      "budget_gib": 32,
+      "monitor_period": "10ms",
+      "name": "gpu32GiB/proactive-no-compression",
+      "proactive": true,
+      "spill_compression": false,
+      "usage_limit_bytes": 34359738368
+    },
+    {
+      "budget_gib": 32,
+      "monitor_period": "10ms",
+      "name": "gpu32GiB/proactive-compression",
+      "proactive": true,
+      "spill_compression": true,
+      "usage_limit_bytes": 34359738368
+    }
+  ],
+  "continue_after_query_failure": false,
+  "continue_after_query_timeout": true,
+  "enable_external_file_cache": false,
+  "engine_commit": "26b5caba3e2c96290fdc63d4cf40ac42572eaab8",
+  "execution_mode": "32gib_cache_off_trio",
+  "gate": "gpu32GiB/no-proactive-no-compression",
+  "iterations": 1,
+  "previous": {
+    "output": "/home/ec2-user/g7e8-sf10k-spill-ablation-20261213/output",
+    "provenance_sha256": "9b09f5a9e67cf428fb033ffd6a9a463a54ce90fa9038489cf6d401a9bf228849"
+  },
+  "queries": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22
+  ],
+  "query_timeout_s": 1800,
+  "scale_factor": 10000,
+  "setup_timeout_s": 1800
+}

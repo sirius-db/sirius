@@ -1,0 +1,4 @@
+name,budget_gib,proactive,spill_compression,status,successful_queries,requested_queries,sum_s,requested_sum_s,available_sum_s,requested_lower_bound_s,reported_sum_s
+gpu32GiB/no-proactive-no-compression,32,False,False,failed,21,22,,,2020.776556,3820.776556,>3820.776556
+gpu32GiB/proactive-no-compression,32,True,False,complete,22,22,2523.529596,2523.529596,2523.529596,,2523.529596
+gpu32GiB/proactive-compression,32,True,True,complete,22,22,2306.8278179999998,2306.8278179999998,2306.8278179999998,,2306.827818
