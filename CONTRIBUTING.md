@@ -160,12 +160,12 @@ implemented and deployed, authors and reviewers are responsible for checking thi
 ### Staleness
 
 Sirius uses a stale [workflow](.github/workflows/stale.yml) to mark and close stale issues and PRs.
-This check labels stale issues after 90 days and stale PRs after 45 days. Draft PRs are not checked
-for staleness. Once an issue or PR is labeled `stale`, a comment is added with next steps. Any
-activity on the issue or PR resets the staleness clock; however, if there is no activity
-for 30 days after being marked stale the issue or PR is closed. For issues and PRs that need more
-time, use the `stale ignore` label to exempt the item from the stale check. This is a new process
-so we are asking for feedback on it in our announcements discussion section.
+This check labels stale issues after 90 days and stale PRs after 45 days. Once an issue or PR is
+labeled `stale`, a comment is added with next steps. Any activity on the issue or PR resets the
+staleness clock; however, if there is no activity for 30 days after being marked stale the issue or
+PR is closed. For issues and PRs that need more time, use the `stale ignore` label to exempt the
+item from the stale check. This is a new process so we are asking for feedback on it in our
+announcements discussion section.
 
 ### Skipping CI
 
