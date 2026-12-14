@@ -24,16 +24,19 @@ from run import (
 
 
 BASE_CONFIG = ROOT / "bench/gb300/configs/cold.yaml"
-BENCHMARK = ROOT / "test/tpch_performance/performance_test.py"
 MOVE_FIELDS = ("gpu_to_host_bytes", "host_to_disk_bytes", "gpu_to_disk_bytes")
 FIELDS = (
     "scale_factor",
     "gpu_cap_gb",
     "host_cap_gib",
+    "monitor_period",
+    "spill_compression",
     "query",
     "status",
     "runtime_s",
     *MOVE_FIELDS,
+    "gpu_monitor_requests",
+    "host_monitor_requests",
     "error",
 )
 
@@ -48,7 +51,8 @@ def prefer_query_for_oom_kill():
         os.close(fd)
 
 
-def make_config(cap_gb, host_cap_gib, trace_dir):
+def make_config(cap_gb, host_cap_gib, trace_dir, monitor_period=None,
+                spill_compression=True):
     source = BASE_CONFIG.read_text()
     source, count = re.subn(
         r"(?m)^(\s*)usage_limit_fraction: 0\.95$",
@@ -69,6 +73,23 @@ def make_config(cap_gb, host_cap_gib, trace_dir):
     )
     if (host_count, pools_count) != (1, 1):
         raise RuntimeError("GB300 cold host config changed; review the substitutions")
+    source, compression_count = re.subn(
+        r"(?m)^(\s*enable_spill_compression:) true$",
+        rf"\g<1> {str(spill_compression).lower()}",
+        source,
+    )
+    if compression_count != 1:
+        raise RuntimeError("GB300 cold spill-compression config changed")
+    if monitor_period is not None:
+        if not re.fullmatch(r"\d+ms", monitor_period):
+            raise ValueError("monitor period must be an integer number of ms")
+        source, monitor_count = re.subn(
+            r"(?m)^(\s*downgrade:\n\s*num_threads: 8)$",
+            rf"\g<1>\n      monitor_period: {monitor_period}",
+            source,
+        )
+        if monitor_count != 1:
+            raise RuntimeError("GB300 cold downgrade config changed")
     return source.rstrip() + (
         "\n  telemetry:\n"
         "    enable_quent: true\n"
@@ -104,10 +125,17 @@ def write_reports(output, sf, caps, host_cap_gib, queries):
                 "completed_queries": len(cap_rows),
                 "successful_queries": len(successful),
                 "requested_queries": len(queries),
+                "runtime_sum_s": sum(row["runtime_s"] for row in successful),
                 **{
                     field: sum(row[field] for row in successful)
                     for field in MOVE_FIELDS
                 },
+                "gpu_monitor_requests": sum(
+                    row.get("gpu_monitor_requests") or 0 for row in successful
+                ),
+                "host_monitor_requests": sum(
+                    row.get("host_monitor_requests") or 0 for row in successful
+                ),
             }
         )
     path = report_dir / "totals.csv"
@@ -119,7 +147,8 @@ def write_reports(output, sf, caps, host_cap_gib, queries):
     temporary.replace(path)
 
 
-def run_query(sf, cap, host_cap_gib, query, output, timeout):
+def run_query(sf, cap, host_cap_gib, query, output, timeout, runtime_root,
+              monitor_period, spill_compression):
     query_dir = (
         output / f"host{host_cap_gib}Gi" / f"sf{sf}" / f"gpu{cap}GB" / f"q{query:02}"
     )
@@ -131,13 +160,14 @@ def run_query(sf, cap, host_cap_gib, query, output, timeout):
     trace_dir = query_dir / "quent"
     trace_dir.mkdir()
     config = query_dir / "config.yaml"
-    config.write_text(make_config(cap, host_cap_gib, trace_dir))
+    config.write_text(make_config(cap, host_cap_gib, trace_dir, monitor_period,
+                                  spill_compression))
     benchmark_root = query_dir / "benchmark"
     command = [
         sys.executable,
-        str(BENCHMARK),
+        str(runtime_root / "test/tpch_performance/performance_test.py"),
         "--input",
-        str(ROOT / f"test_datasets/tpch_parquet_sf{sf}"),
+        str(runtime_root / f"test_datasets/tpch_parquet_sf{sf}"),
         "--scale-factor",
         str(sf),
         "--engine",
@@ -160,17 +190,21 @@ def run_query(sf, cap, host_cap_gib, query, output, timeout):
         "scale_factor": sf,
         "gpu_cap_gb": cap,
         "host_cap_gib": host_cap_gib,
+        "monitor_period": monitor_period or "default",
+        "spill_compression": spill_compression,
         "query": f"q{query}",
         "status": "benchmark_failed",
         "runtime_s": None,
         **{field: None for field in MOVE_FIELDS},
+        "gpu_monitor_requests": None,
+        "host_monitor_requests": None,
         "error": "",
     }
     with (query_dir / "runner.log").open("w") as log:
         try:
             completed = subprocess.run(
                 command,
-                cwd=ROOT,
+                cwd=runtime_root,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
@@ -182,6 +216,19 @@ def run_query(sf, cap, host_cap_gib, query, output, timeout):
             else:
                 try:
                     confirm_gpu_plan(benchmark_root, query)
+                    logs = list(benchmark_root.glob(f"*/sirius/q{query}/sirius.log"))
+                    if len(logs) != 1:
+                        raise ValueError("expected one Sirius query log")
+                    log_text = logs[0].read_text(errors="replace")
+                    for tier in ("gpu", "host"):
+                        result[f"{tier}_monitor_requests"] = log_text.count(
+                            f"[downgrade][monitor] [{tier.upper()}:0] memory pressure:"
+                        )
+                    if monitor_period == "0ms" and (
+                        result["gpu_monitor_requests"]
+                        or result["host_monitor_requests"]
+                    ):
+                        raise ValueError("monitor requests appeared with monitor_period=0ms")
                     runtime, gpu_host, host_disk, gpu_disk = measure_moves(
                         trace_dir, find_runtime_csv(benchmark_root), query
                     )
@@ -205,6 +252,9 @@ def main():
     parser.add_argument("--sf", type=int, default=10000)
     parser.add_argument("--caps", default="32,64,128,256")
     parser.add_argument("--host-cap-gib", type=int, default=384)
+    parser.add_argument("--monitor-period", default=None)
+    parser.add_argument("--spill-compression", choices=("true", "false"), default="true")
+    parser.add_argument("--runtime-root", type=Path, default=ROOT)
     parser.add_argument("--queries", default=",".join(map(str, range(1, 23))))
     parser.add_argument(
         "--output", type=Path, default=ROOT / "test_datasets/gb300-device-spill-sweep"
@@ -218,23 +268,28 @@ def main():
         parser.error("--host-cap-gib must be positive")
     queries = parse_numbers(args.queries, maximum=22)
     output = args.output.resolve()
-    dataset = ROOT / f"test_datasets/tpch_parquet_sf{args.sf}"
+    runtime_root = args.runtime_root.resolve()
+    dataset = runtime_root / f"test_datasets/tpch_parquet_sf{args.sf}"
     if not dataset.is_dir():
         parser.error(f"dataset missing: {dataset}")
     if not (
-        ROOT / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
+        runtime_root / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
     ).is_file():
         parser.error("built Sirius extension is missing")
     print(
         f"{datetime.now(timezone.utc).isoformat()} SF{args.sf}: GPU caps={caps} decimal GB, "
-        f"host cap={args.host_cap_gib} GiB, queries={queries}, output={output}",
+        f"host cap={args.host_cap_gib} GiB, queries={queries}, "
+        f"monitor={args.monitor_period or 'default'}, "
+        f"spill_compression={args.spill_compression}, output={output}",
         flush=True,
     )
     if args.dry_run:
         for cap in caps:
             print(
                 f"GPU usage_limit_bytes={cap * 1_000_000_000} ({cap} GB); "
-                f"reservation=0.9, downgrade=0.8/0.6, host={args.host_cap_gib} GiB",
+                f"reservation=0.9, downgrade=0.8/0.6, host={args.host_cap_gib} GiB, "
+                f"monitor={args.monitor_period or 'default'}, "
+                f"spill_compression={args.spill_compression}",
                 flush=True,
             )
         return
@@ -259,7 +314,8 @@ def main():
                 flush=True,
             )
             result = run_query(
-                args.sf, cap, args.host_cap_gib, query, output, args.timeout
+                args.sf, cap, args.host_cap_gib, query, output, args.timeout,
+                runtime_root, args.monitor_period, args.spill_compression == "true"
             )
             write_reports(output, args.sf, caps, args.host_cap_gib, queries)
             print(
