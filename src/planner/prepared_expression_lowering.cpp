@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "planner/prepared_expression_lowering.hpp"
 
+#include "c_api/engine_type.hpp"
 #include "c_api/plan_internal.hpp"
 #include "expression/ast/node.hpp"
 #include "sirius/exception.hpp"
@@ -28,8 +29,7 @@ comparison_type lower_comparison(sirius_comparison operation)
 
 std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& expression)
 {
-  const auto type =
-    logical_type::make(expression.type == SIRIUS_TYPE_INT64 ? type_id::BIGINT : type_id::BOOLEAN);
+  const auto type = c_api::engine_type(expression.type);
   return std::visit(
     [&]<typename T>(const T& value) -> std::unique_ptr<ast::node> {
       if constexpr (std::is_same_v<T, c_api::plan::column>) {
