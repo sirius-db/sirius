@@ -6,23 +6,25 @@ must ensure their lifetimes do not overlap. An unrecoverable rollback or teardow
 terminate the process, and some process settings survive teardown.
 [Public C++ context contract](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/include/sirius/context/context.hpp)
 
+The prepare API adds `PreparedPlan`, which retains the engine: the engine counts as active, for
+the one-engine-per-process rule, until the last prepared plan is gone.
+[Prepare API](https://github.com/sirius-db/sirius/pull/3010)
+
 The rest of this chapter describes the proposed execution API. It would enforce the lifetime
-limit, let engine-backed objects retain the runtime, and report permanent GPU failures to the
+limit, let every engine-backed object retain the runtime, and report permanent GPU failures to the
 host. [Runtime lifecycle design](https://github.com/sirius-db/sirius/issues/2448) ·
 [Context contract proposal](https://github.com/sirius-db/sirius/issues/2460)
 
 ```mermaid
 flowchart TB
   config["ContextConfig"] -->|"Context::create"| context["Context"]
-  context -->|"device_endpoints()"| eps["Endpoint per admitted GPU"]
-  plan["Plan (built without an engine)"] -->|"check / prepare"| context
-  eps -->|"Bindings::local()"| bindings["Bindings"]
-  bindings -->|"prepare"| context
+  plan["Plan (built without an engine)"] -->|"prepare"| context
+  bindings["Bindings::local()"] -->|"prepare"| context
   context -->|"prepare"| prepared["PreparedPlan"]
 ```
 
 You build a plan without a context, as in [Your first plan](01-hello-plan.md), and bring it to
-the context to check or prepare it.
+the context to prepare it.
 
 ## The context: your handle to the engine
 
@@ -80,8 +82,8 @@ This is the first call in a Sirius program that touches hardware. It does four t
 - **It starts the engine's services.** It initializes CUDA and telemetry, sets up the memory
   tiers (GPU, pinned host and disk) and starts the thread pools for scans, pipelines and
   spilling.
-- **It sets up the transport.** The configuration names it; it carries data between this process
-  and others.
+- **It sets up the transport.** The configuration names it; it carries rows between the ports of
+  this process's plans and the plans of other processes.
 - **It admits GPUs.** An *admitted* GPU is one the configuration selected and the context
   brought up. `devices()` lists them.
 
@@ -91,51 +93,25 @@ have, `Context::create` returns `context_initialization` and nothing is left run
 A `Context` is **move-only**: you can move it or return it, as `start_engine` does, but not copy
 it.
 
-## Endpoints: where workers can run
+## Workers and GPUs
 
-Every admitted GPU gets one **endpoint**, an opaque value that names "this GPU in this process".
-`device_endpoints()` returns them in the same order as `devices()`:
+A plan has *logical* workers, such as `local#0` or `set1#2`. The admitted GPUs are *physical*.
+At prepare, `Bindings::local()` places the plan's workers on this context's GPUs, round-robin over
+`devices()` in order. With four GPUs and a four-worker set, each worker gets its own GPU.
 
-```cpp
-for (const Endpoint& endpoint : context.device_endpoints()) {
-  std::vector<std::byte> bytes = endpoint.to_bytes();   // what you would send to a launcher
-  SIRIUS_TRY(copy, Endpoint::from_bytes(bytes));
-  std::cout << "endpoint of " << bytes.size() << " bytes, round trip "
-            << (copy == endpoint ? "ok" : "broken") << '\n';
-}
-```
-
-```rust
-for endpoint in context.device_endpoints() {
-    let bytes = endpoint.to_bytes(); // what you would send to a launcher
-    let copy = Endpoint::from_bytes(&bytes)?;
-    println!("endpoint of {} bytes, round trip {}", bytes.len(),
-             if copy == *endpoint { "ok" } else { "broken" });
-}
-```
-
-You can compare endpoints and convert them to and from bytes. You cannot look inside one.
-
-A plan names *logical* workers, such as `local#0` or `compute#2`. An endpoint is a *physical*
-place. At prepare, the bindings map each logical worker to an endpoint:
-
-- In a single process, `Bindings::local()` assigns the workers of every set round-robin over this
-  context's `device_endpoints()`. With four GPUs and a set `compute[4]`, each worker gets its own
-  GPU.
-- Across processes, each process sends its endpoints, as bytes, to whatever launches the job.
-  Every process then builds the same bindings from the same list; see
-  [Stages and bindings](../part-2/04-ports-and-bindings.md).
-
-A worker is bound to one endpoint, so it runs on exactly one GPU
+A worker runs on exactly one GPU
 ([Workers and worker sets](../part-2/02-workers-and-scans.md#workers-and-worker-sets)).
-Moving rows between two GPUs, even in the same process, is therefore always written in the plan.
+Moving rows between two workers is therefore always written in the plan, as an exchange. All of a
+plan's workers are in this process. Across processes, each process prepares its own plan with
+`Bindings::local()`, the plans meet at their ports, and the host connects them; see
+[Ports and bindings](../part-2/04-ports-and-bindings.md).
 
 ## How long a context lives
 
 Three rules govern the engine's lifetime.
 
 **One engine per process.** Create one context early, keep it for the life of the program, and
-check and prepare every plan with it. While an engine is alive, a second `Context::create` fails
+prepare every plan with it. While an engine is alive, a second `Context::create` fails
 with `context_initialization` and touches no GPU and no process hook. An engine is alive as long
 as any handle holds it: a prepared plan, an execution or a batch is enough. An engine that is
 still shutting down also counts.
@@ -164,8 +140,8 @@ create a new engine.
 **A failed engine stays failed.** Two things make the engine unavailable for the whole process: a
 fatal device error, such as a sticky CUDA error, and GPU work whose completion the engine cannot
 confirm. Nothing recovers the device in place. The execution that hit the fault fails with
-`runtime_unavailable`, and subsequent operations that need a working engine return the same code. Building plans needs no
-context, so it keeps working.
+`runtime_unavailable`, and subsequent operations that need a working engine return the same
+code. Building plans needs no context, so it keeps working.
 
 Drops stay valid. If a drop cannot confirm that the GPU is done with some memory, it still
 returns; the engine keeps that memory and becomes unavailable.
@@ -185,14 +161,14 @@ from its own plan, and treats `runtime_unavailable` like `unsupported` for every
 
 ## Checking a plan
 
-`context.check()` asks whether this engine build supports every node, type, function and kind
-of runtime value in the plan, including every type that crosses between workers. It needs no
-bindings, inputs or endpoints:
+`prepare` asks whether this engine build and these GPUs support every node, type, function and
+kind of runtime value in the plan, including every type that crosses between workers. It accepts
+any valid plan and reports what it cannot run as `unsupported`:
 
 ```cpp
-auto support = context.check(plan);
-if (!support) {
-  const Error& error = support.error();
+auto prepared = context.prepare(plan, Bindings::local());
+if (!prepared) {
+  const Error& error = prepared.error();
   if (error.code != ErrorCode::unsupported) return std::unexpected(error);
   std::cerr << "this engine cannot run the plan: " << error.message << '\n';
   return {};
@@ -201,8 +177,8 @@ std::cout << "supported\n";
 ```
 
 ```rust
-match context.check(&plan) {
-    Ok(_support) => println!("supported"),
+match context.prepare(&plan, Bindings::local()) {
+    Ok(_prepared) => println!("supported"),
     Err(PrepareError::Unsupported { message, .. }) => {
         eprintln!("this engine cannot run the plan: {message}");
     }
@@ -210,26 +186,24 @@ match context.check(&plan) {
 }
 ```
 
-On success you get a `SupportReport`. For a missing feature the error is `unsupported`, with the
-node location when available. An `unsupported` plan is still valid; this
-engine build cannot execute it, for example because it calls a function the engine does not
-implement.
+For a missing feature the error is `unsupported`, with the node location when available. An
+`unsupported` plan is still valid; this engine build cannot execute it, for example because it
+calls a function the engine does not implement, or the context has no GPU. Sirius never replans it
+and never falls back. A host with an engine of its own, such as DuckDB, runs the query there
+instead ([Part IV](../part-4/04-one-ir-three-integrations.md)).
 
-`check()` is one of three places where Sirius checks a plan:
+With the default source check, preparing opens no file and starts nothing, so it is a cheap way
+to ask. A prepared plan you do not start releases what it bound when you drop it.
+
+`prepare` is one of three places where Sirius checks a plan:
 
 | Where | Question | Typical error |
 |---|---|---|
-| `Plan::create` / `Plan::from_root` | Is this a well-formed plan? Do scopes, types and distributions line up? | `invalid_plan` |
-| `Context::check` | Can this engine build run it? | `unsupported` |
-| `Context::prepare` and `start` | Can the bound devices run it? Do the bindings fit the plan? At `start`: do all peers agree? | `unsupported`, `binding_mismatch` |
+| `Plan::create` / `Plan::from_root` | Is this a well-formed plan? Do scopes, types and distributions line up? Do its port contracts fit the nodes around them? | `invalid_plan` |
+| `Context::prepare` / `prepare_with` | Can this engine build and the bound GPUs run it? Do the bindings fit the plan? With `SourceCheck::at_prepare`: do the bound files match the schema? | `unsupported`, `binding_mismatch`, `source_mismatch` |
+| First contact on a port, after `start` | Do both ends of the edge agree on the port contract: schema, partitioning, senders and state types? | `binding_mismatch`, before any row crosses |
 
-`prepare()` runs the same support check, so `check()` is optional. `prepare()` also checks the
-devices the bindings name, which `check()` cannot see. Either way, a plan the engine cannot run
-fails with `unsupported`; Sirius never replans it and never falls back.
-
-Call `check()` when you want the answer before you have bindings, for example in a host that
-translates its own plans into the Sirius Plan IR
-([Part IV](../part-4/04-one-ir-three-integrations.md)).
+A plan without ports never reaches the third check.
 [Validation](../part-2/07-validation.md#three-gates) lists every check in all three places.
 
 ## Why one object?
@@ -239,7 +213,8 @@ plans. The engine's internal sessions are not part of the API and appear only in
 session would have nothing to hold:
 
 - **Preparation does no planning.** `prepare` checks support, resolves the few properties you
-  left as `auto`, and binds. It never rewrites your plan; see
+  left as `auto`, and binds. It never changes what your plan computes. It lowers the plan to engine
+  pipelines internally, and those are not part of the API; see
   [Preparing a plan](06-prepare-and-execute.md#preparing-a-plan).
 - **Rewrites are calls you make.** A rewrite such as `push_filters_into_scans` is a function from
   one plan to another. You apply it before you prepare, and you can print the result; see
@@ -264,13 +239,15 @@ println!("{}", prepared.plan().explain(&ExplainOptions::default()));
 ```
 
 The `Filter` line is unchanged and the `Scan` gains a pruning hint;
-[Scan, filter and project](../part-3/01-scan-filter-project.md) shows both trees side by side. In
-a distributed plan, every process must apply the same rewrites, because the fingerprint covers
-the plan you prepare.
+[Scan, filter and project](../part-3/01-scan-filter-project.md) shows both trees side by side.
+Across processes, each process may rewrite its own plan. Only the port contracts of connected
+edges must still match.
 
-Prepared plans do not all run at once: the engine queues work beyond its admission limit, which
-defaults to one execution at a time; see
-[Admission across processes](../part-5/08-running-at-scale.md#admission-across-processes).
+The engine runs the tasks of many prepared plans at once, like an async runtime, with no limit on
+the number of concurrent queries. A task waiting on input yields and holds nothing, so a plan
+waiting on an empty source never keeps its producer from running, and a host may start the
+consumer first; see
+[Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission).
 
 A `Session` may arrive later as a *planning environment*, with a catalog and settings, for
 preparing plans that name catalog tables or start from SQL.

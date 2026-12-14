@@ -32,9 +32,15 @@ name. Times of day, timestamps with a time zone, intervals and binary strings ha
 Two factories build nested types: `DataType::list(element)` and `DataType::struct_of(fields)`.
 `struct_of` can fail for the same reasons a schema can (next section).
 
-A `DataType` can also carry a **state type**, read with `state()`. Partial and combine aggregates produce these columns. For example, a `sum_state<decimal(38,2)>` column holds a running sum that another worker
-can finish. See [Exchanges](../part-2/03-exchanges.md) and
-[Aggregation](../part-3/02-aggregation.md). The single-phase aggregates in this tutorial return ordinary scalar types.
+A `DataType` can also carry a **state type**, read with `state()`. Partial and combine aggregates
+produce these columns. For example, a `sum_state<decimal(38,2)>` column holds a running sum that a
+final aggregate can finish, on another worker of the plan or in a plan in another process. Across
+processes the state types are part of the port contract, so both ends agree on them
+([Port contracts](../part-2/04-ports-and-bindings.md#port-contracts)); how a state type is defined
+and spelled for hosts outside Sirius is
+[open](../reference/open-questions.md#39-state-types-in-port-contracts). See
+[Exchanges](../part-2/03-exchanges.md) and [Aggregation](../part-3/02-aggregation.md). The
+single-phase aggregates in this tutorial return ordinary scalar types.
 
 ## Fields and schemas
 
@@ -99,7 +105,7 @@ fn lineitem_schema() -> Result<Schema, PlanError> {
 Expressions start from a relation. The simplest one is an **input**, a named stream of batches
 that your program supplies when it runs the plan
 ([Prepare and execute](06-prepare-and-execute.md)). This one has the `lineitem` schema and runs
-on the default worker set `local[1]`:
+on one worker, in the default set `WorkerSet::local()`, printed `local[1]`:
 
 ```cpp
 SIRIUS_TRY(schema, lineitem_schema());
@@ -339,9 +345,8 @@ the built-in registry with `Registry::builder()` and passes the result to
 `Expression::call_in(registry, function, args)`.
 
 The registry only says what a name means. Whether this engine build implements the function is
-answered later, by [`context.check`](03-context-and-session.md#checking-a-plan) and preparation,
-with `unsupported`. The built-in function catalog is
-[open question 16](../reference/open-questions.md#16-expression-semantics).
+answered later, by [preparation](03-context-and-session.md#checking-a-plan), with `unsupported`.
+The built-in function catalog is [open question 16](../reference/open-questions.md#16-expression-semantics).
 
 ## No implicit conversion
 
@@ -359,8 +364,8 @@ Sirius never converts a value to another type on its own. If two types differ, y
   and `call_in` convert nothing to fit. The same holds for the argument of a measure.
 
 A front-end whose language promotes types, as SQL does, writes those promotions as casts when it
-builds the plan. No type is left for an engine to choose, so every process that builds the query
-gets the same types.
+builds the plan. No type is left for an engine to choose. Where two plans meet at a port, each
+port declares its schema, and Sirius checks that both ends agree.
 
 Result types need few rules. A comparison returns a boolean. `add`, `sub` and `mul` return the
 type of their operands, except `mul` on decimals: the product of two `decimal(p,s)` values has
@@ -377,9 +382,12 @@ conversion as a column of its own. With more workers, cast before the rows are s
 that key: the cast column is a new column, and rows hashed on the old one are not hashed on it.
 
 Identical key types also let workers agree: every worker must hash equal keys to the same bits,
-or equal keys land on different workers. Using the same key types and hash scheme on both sides gives equal keys the same hash.
+or equal keys land on different workers. Using the same key types and hash scheme on both sides
+gives equal keys the same hash.
 [Hash canonicalization in v1](../reference/extension-points.md#hash-canonicalization-in-v1) says
-how each type hashes.
+how each type hashes. Across plans, a port's contract carries its key types, hash scheme and
+partition count, and Sirius checks both ends of the edge and fails with `binding_mismatch` on any
+difference ([Port contracts](../part-2/04-ports-and-bindings.md#port-contracts)).
 
 ## Nulls and NaN
 
@@ -415,7 +423,7 @@ How `and`, `or`, arithmetic and function calls treat nulls is part of
 
 ## Keys are names, values are expressions
 
-A computed value is an expression. Columns give it a scope, while a literal can be used in any scope. *Keys* are different: group
-keys, window keys, join keys, hash keys, runtime-filter keys and sort keys are plain column
-**names** of the input. To group or join on something computed, project it first and use its
-name. [Conventions](../conventions.md#keys-are-names-values-are-expressions) explains why.
+A computed value is an expression. Columns give it a scope, and a literal can be used in any
+scope. *Keys* are different: group keys, window keys, join keys, hash keys, runtime-filter keys
+and sort keys are plain column **names** of the input. To group or join on something computed,
+project it first and use its name. [Conventions](../conventions.md#keys-are-names-values-are-expressions) explains why.

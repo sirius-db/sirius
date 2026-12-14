@@ -17,16 +17,19 @@ under one top-level `sirius` key:
 | `operator_params` | Engine tuning, such as batch sizes and size limits for hash tables. |
 | `telemetry` | Whether and where the engine records execution telemetry. |
 
-A few settings sit outside these groups, such as compression and the limit on concurrent
-executions. See the [engine configuration reference](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/configuration.md) for defaults, units and constraints.
+A few settings sit outside these groups, such as compression. See the [engine configuration reference](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/configuration.md) for defaults, units and constraints.
 
 Every setting in a `ContextConfig` applies to the whole engine, and there is one engine per
 process. Which settings become per-query options, such as the `PrepareOptions` you pass to
 `prepare_with`, is part of
-[open question 15](../reference/open-questions.md#15-one-context-per-process). Admission and the
-limit on concurrent executions stay engine-level, because
-[admission across processes](../part-5/08-running-at-scale.md#admission-across-processes) needs
-them.
+[open question 15](../reference/open-questions.md#15-one-context-per-process).
+
+No setting limits the number of concurrent queries. The engine schedules the tasks of many plans
+like an async runtime: a task waiting on input yields and holds no GPU or memory reservation, so a
+plan waiting on an empty source never keeps its producer from running
+([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). The
+thread pools and memory limits bound how much runs at once. Today's engine admits a fixed number
+of queries at once, set by `max_concurrent_queries`; the proposed scheduler has no such setting.
 
 ## Start from defaults
 
@@ -50,7 +53,7 @@ fn default_config() -> Result<ContextConfig, ConfigError> {
 ```
 
 By default the engine selects every visible GPU, honoring `CUDA_VISIBLE_DEVICES`. The default
-capacity budgets are 95% of each device’s memory and 90% of each backing NUMA node’s RAM for
+capacity budgets are 95% of each device's memory and 90% of each backing NUMA node's RAM for
 pinned host memory. Spilling to disk stays off
 until you name a directory for it.
 
@@ -163,7 +166,8 @@ The proposal adds three setters for values supplied by a launcher or application
   `MemoryLimits` is still open; it will mirror the `memory` section of the YAML schema.
 - `with_transport(TransportConfig)` chooses how this process reaches other processes:
   `TransportConfig::in_process()` for a single process, or `TransportConfig::network(...)` with
-  network options such as the address to listen on.
+  network options such as the address to listen on. The transport carries rows between the ports
+  of plans in different processes. Exchanges inside a plan never use it.
 
 The layers apply in a fixed order: **built-in defaults, then YAML, then setters**. A later layer
 replaces what an earlier layer said about the same thing. If the file selects one GPU and the
@@ -203,22 +207,29 @@ that has only two GPUs, in which case context creation fails.
 
 ## Process settings and plan topology
 
-The YAML `topology` section selects the GPUs available to this process. A distributed plan uses two more pieces of information.
+The YAML `topology` section selects the GPUs available to this process. A plan runs on those GPUs
+only. Three facts connect the configuration to the plans it runs:
 
-- **Worker sets live in the plan.** A plan says that it runs on `compute[4]`, a set of four
-  logical workers; see
+- **Workers live in the plan.** A plan can spread work over this process's GPUs, for example a
+  four-worker set made with `WorkerSet::create(4)`; see
   [Workers and worker sets](../part-2/02-workers-and-scans.md#workers-and-worker-sets).
-- **Endpoints live in the bindings.** Your program or launcher binds each logical worker to an
-  endpoint, a specific GPU in a specific process, at prepare time; see
+  `Bindings::local()` places those workers on the admitted GPUs at prepare; see
   [Bindings](../part-2/04-ports-and-bindings.md#bindings-where-never-what).
+- **Ports connect processes.** Work across processes uses one plan per process. An exchange sink
+  or source that leaves the process is a port, and the host connects the ports of plans in
+  different processes; see [Ports](../part-2/04-ports-and-bindings.md#ports).
+- **The host connects the edges.** Each port carries an edge id the host chose. Before `start`, the
+  host gives each plan the query's execution id and the other ends of its edges. The
+  configuration and the bindings name no other process; see
+  [Edge identity](../part-2/04-ports-and-bindings.md#edge-identity).
 
 Memory limits, thread counts and batch sizes tune how the engine executes a plan. Processes with
-different memory budgets can participate in the same exchange because the plan supplies the
-partitioning and schema.
+different memory budgets can exchange rows, because each port states its schema and partitioning
+in its contract, and Sirius checks that both ends match.
 
 Today a few operator parameters still steer choices that the plan will own, such as the build
 size below which a join broadcasts its build side instead of hash-partitioning it, or whether the
 engine creates runtime filters on join edges.
 
-The proposed `with_transport` configures the local transport, including its listening address.
-The peer for each exchange comes from the plan and its bindings.
+The proposed `with_transport` configures the local end of the transport, including its listening
+address.

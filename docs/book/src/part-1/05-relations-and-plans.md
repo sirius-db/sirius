@@ -1,7 +1,9 @@
 # Relations and plans
 
-A `Relation` is one node of a query with the schema it produces. A `Plan` is a set of relations
-that ends in one or more `Output` nodes, checked as a whole and ready to prepare on a context.
+A `Relation` is one node of a query with the schema it produces. A `Plan` is what one execution
+runs, all of it, in one process. It is a set of relations that ends in one or more `Output` nodes,
+or in sink ports that send rows to another execution. It is checked as a whole and ready to
+prepare on a context.
 
 This chapter builds a small plan over the `orders` table, on one worker.
 
@@ -89,8 +91,8 @@ Two rules govern URIs:
 - **A relative path is resolved at prepare**, against the working directory of the preparing
   process. The plan and its fingerprint hold the path as written.
 
-Use absolute URIs when a plan spans processes. With a relative path, processes started in
-different directories compute the same fingerprint but open different files.
+Prefer absolute URIs. With a relative path, the same plan prepared in two working directories
+has the same fingerprint but reads different files.
 
 Where the endpoint, region and credentials of a remote location live is
 [open question 37](../reference/open-questions.md#37-remote-source-settings-and-credentials).
@@ -102,10 +104,13 @@ Before it reads a row, the engine checks that:
 
 - every column the scan reads is in the file under its declared name and type, with no type
   conversion;
+- every column the scan reads that the schema declares `required` is REQUIRED in the file's
+  Parquet footer;
 - a file with a declared size has that size.
 
 The file may hold more columns than the schema lists, and columns the scan does not read are not
-checked. A null in a `required` column is detected when the column is read.
+checked. A file that marks a `required` column optional fails the check, even if it holds no
+nulls.
 
 A failed check fails the execution with `source_mismatch`. The error names the file, the scan and
 the worker that opened it. The check always runs, because a file can change between prepare and
@@ -115,14 +120,14 @@ read. To also run it at `prepare`, before anything starts, see
 ## The four leaves
 
 A leaf is a node with no relational input. Part I uses three; `exchange_source` belongs to
-[Part II](../part-2/04-ports-and-bindings.md).
+[Part II](../part-2/04-ports-and-bindings.md#ports).
 
 | Leaf | Factory | Where the rows come from |
 |---|---|---|
 | `Scan` | `Relation::scan(source, options)` | Files of a `TableSource`. |
 | `Input` | `Relation::input(name, schema, on)` | A named stream your application feeds at run time. |
 | `Values` | `Relation::values(schema, batches, on)` | Constant rows embedded in the plan. |
-| `ExchangeSource` | `Relation::exchange_source(...)` | Another stage of the same plan (Part II). |
+| `ExchangeSource` | `Relation::exchange_source(...)` | Another execution, through a source port the host connects (Part II). |
 
 ### Scan
 
@@ -249,7 +254,7 @@ println!("{}", plan.explain(&ExplainOptions::default().with_title("march_orders"
 `explain()` prints the plan as a text tree:
 
 ```text
-Plan "march_orders" (joined)
+Plan "march_orders"
 worker sets: local[1]
 Output "result" on local[1]
 └─ Project [o_orderkey, o_orderdate, is_urgent = o_orderpriority == "1-URGENT"]
@@ -258,10 +263,9 @@ Output "result" on local[1]
 ```
 
 - The quoted name is the title from `with_title`, a label only. Without one the header reads
-  `Plan (joined)`.
-- `joined` is the plan's *form*. The examples here use joined form. Part II also builds stages and individual worker instances.
-- The second line lists the plan's worker sets. The full format is in
-  [Plan notation](../reference/plan-notation.md#header).
+  `Plan`.
+- The second line lists the plan's worker sets. A plan with ports adds a `ports:` line. The full
+  format is in [Plan notation](../reference/plan-notation.md#header).
 
 The text is for people and its format may change between releases, so do not parse it. A program
 reads a plan through its accessors, such as `fingerprint()` and the
@@ -333,14 +337,16 @@ let again = Plan::from_root(&projected, "result")?;
 let same = plan.fingerprint() == again.fingerprint();   // true: same graph, same ids
 ```
 
-Processes running a closed plan compare fingerprints as part of the agreement check. The
-fingerprint covers plan content, including literals and shard descriptors. It identifies a plan,
-but a result cache also needs input versions. Replacing a file at the same URI can change the
-result without changing the plan.
+The fingerprint identifies a plan, for logs or as part of a cache key. It covers plan content,
+including literals and shard descriptors. A result cache also needs input versions: replacing a
+file at the same URI can change the result without changing the plan.
 
 The fingerprint covers the plan as you built it. A property that preparation resolves, such as a
 join's `auto` build side ([The build side](07-aggregates-joins-and-ordering.md#the-build-side)),
 counts as `auto`, whatever preparation picks.
+
+Plans that meet at ports need not share a fingerprint. Each is checked on its own, and Sirius
+compares the contracts of their ports when they connect.
 
 ## Several outputs and shared nodes
 
@@ -358,15 +364,15 @@ let urgent_out = urgent_rows.output("urgent")?;
 let views = Plan::try_new(vec![all_out, urgent_out], vec![])?;
 ```
 
-The empty second argument in Rust is the list of value sinks
-([Values across stage boundaries](../part-2/05-runtime-filters.md#values-across-stage-boundaries)),
-which C++ defaults.
+The empty second argument in Rust is the list of value sinks, the ports that send a runtime filter
+to another execution ([Value ports](../part-2/04-ports-and-bindings.md#value-ports)). C++ defaults
+it.
 
 `projected` is one node with two parents. `explain()`, here with the title `march_views`, prints
 it once, marks it `#A` and refers back to it:
 
 ```text
-Plan "march_views" (joined)
+Plan "march_views"
 worker sets: local[1]
 Output "march" on local[1]
 └─ Project [o_orderkey, o_orderdate, is_urgent = o_orderpriority == "1-URGENT"]  #A
@@ -382,30 +388,31 @@ ran once. The engine may run the shared part once and feed both branches, or rec
 for this subtree both give the same rows.
 
 Recomputing does not give the same rows for every subtree. `Plan::create` rejects a shared node
-whose subtree has concurrent consumers and contains an `Input` (a channel is read once), a `volatile` node such as one that
-calls `random()`, or an `effectful` node. Consumers in mutually exclusive arms of one `Choose` are the exception. Supporting
-simultaneous readers would require explicit fan-out, discussed in
-[open question 10](../reference/open-questions.md#10-shared-subplans-and-multicast). The rule is in
+whose subtree has concurrent consumers and contains an `Input` (a channel is read once), a
+`volatile` node such as one that calls `random()`, or an `effectful` node. Consumers in mutually
+exclusive arms of one `Choose` are the exception. Supporting simultaneous readers would require
+explicit fan-out, discussed in [open question 10](../reference/open-questions.md#10-shared-subplans-and-multicast). The rule is in
 [Shared subplans](../reference/extension-points.md#shared-subplans).
 
 ## One worker: `local[1]`
 
 Every leaf and every `Output` in this chapter printed `on local[1]`. That is the *implicit worker
-set*: a set named `local` with one worker, `local#0`. `ScanOptions::defaults()` and
-`WorkerSet::local()` put their leaves there. In C++ the worker set of `Relation::input` defaults to
-`WorkerSet::local()`; Rust spells it out. Every node above a leaf runs on its input's set.
+set*, `WorkerSet::local()`: one worker, printed `local#0`. `ScanOptions::defaults()` puts its scan
+there. In C++ the worker set of `Relation::input` defaults to `WorkerSet::local()`; Rust spells it
+out. Every node above a leaf runs on its input's set.
 
-A worker is a logical slot, bound to exactly one GPU when you prepare the plan. With one worker,
-every row is on that worker, so every relation has the distribution `single(local[1])`:
+A worker is a logical slot. `Bindings::local()` places it on one of this context's GPUs when you
+prepare the plan. With one worker, every row is on that worker, so every relation has the
+distribution `single(local[1])`:
 
 ```cpp
-const WorkerSet& on = projected.workers();   // on.name() == "local", on.size() == 1
+const WorkerSet& on = projected.workers();   // on == WorkerSet::local(), on.size() == 1
 const Distribution& spread = projected.distribution();   // single(local[1])
 ```
 ```rust
-let on = projected.workers();   // on.name() == "local", on.size() == Some(1)
+let on = projected.workers();   // on == WorkerSet::local(), on.size() == 1
 let spread = projected.distribution();   // single(local[1])
 ```
 
 Larger worker sets and their distributions are in
-[Workers and distribution](../part-2/02-workers-and-scans.md).
+[Workers and scans](../part-2/02-workers-and-scans.md).

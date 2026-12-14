@@ -88,6 +88,11 @@ aggregation](../part-2/03-exchanges.md#two-phase-aggregation-end-to-end) and
 [Aggregation](../part-3/02-aggregation.md), which also covers counting distinct values across
 workers.
 
+The two phases can also sit in different plans, in different processes. The partial side sends its
+states through a sink port, and the port contract carries their state types, so the final side
+can check and finish them; see
+[Q2 across two processes](../part-2/04-ports-and-bindings.md#worked-example-q2-across-two-processes).
+
 ### Grouping sets
 
 *Grouping sets* add subtotals: here the pricing summary per return flag and line status, per
@@ -128,7 +133,7 @@ Aggregate keys=[l_returnflag, l_linestatus]
   clashes with one of yours.
 - **Helpers.** `GroupingSets::rollup(keys)` builds the list of prefixes, longest first, and
   `GroupingSets::cube(keys)` every subset. `rollup({"l_returnflag", "l_linestatus"})` is the list
-  above. The plan stores and prints the resulting sets, not the helper call.
+  above. The plan stores and prints the resulting sets.
 - **The empty set.** `()` groups all rows together. Like an ungrouped aggregate, it produces
   exactly one row, even over an empty input, and its sum is then null.
 - **`GROUPING(...)`.** The value of SQL's `GROUPING` function depends only on the row's set, so
@@ -136,7 +141,10 @@ Aggregate keys=[l_returnflag, l_linestatus]
 
 Across workers the grouping id travels as one more key between `aggregate_partial_sets` and
 `aggregate_final`; see
-[Q2r](../part-3/02-aggregation.md#q2r-subtotals-with-grouping-sets).
+[Q2r](../part-3/02-aggregation.md#q2r-subtotals-with-grouping-sets). When the two phases sit in
+different plans, both plans must use the same list of sets. How a port contract states the list
+along with the state types is
+[open](../reference/open-questions.md#39-state-types-in-port-contracts).
 
 ## Join
 
@@ -626,7 +634,7 @@ let plan = Plan::from_root(&top, "result")?;
 `plan.explain()`, with the title `q7_shipping_priority`, prints the whole plan:
 
 ```text
-Plan "q7_shipping_priority" (joined)
+Plan "q7_shipping_priority"
 worker sets: local[1]
 Output "result" on local[1]
 └─ TopN 10 [revenue desc, o_orderdate asc]
@@ -658,10 +666,12 @@ are spread or moved. With more workers, it leaves these questions open:
 - how a line item on one worker meets its order on another;
 - whether the BUILDING customers are copied to every worker or split among them;
 - whether the orders join tells the `lineitem` scan which order keys can never match;
-- where the per-worker top 10 lists become one.
+- where the per-worker top 10 lists become one;
+- which process runs which part, when the query spans processes.
 
-In Sirius, every such choice is a node or an edge in the plan. Part II starts there, with [The
-questions a single-worker plan leaves
-open](../part-2/01-everything-in-the-plan.md#the-questions-a-single-worker-plan-leaves-open). [A
-multi-stage query](../part-3/07-a-three-table-query.md) returns to this query and shows its
-distributed plan.
+Between the GPUs of one process, every such choice is a node or an edge in the plan. Across
+processes, each process runs its own plan, and the host decides which process runs which part and
+connects the plans' ports. Part II starts there, with [The questions a single-worker plan leaves
+open](../part-2/01-everything-in-the-plan.md#the-questions-a-single-worker-plan-leaves-open).
+[A three-table query](../part-3/07-a-three-table-query.md) returns to this query and shows its
+plan in one process with four GPUs, then the two plans that run it across two processes.

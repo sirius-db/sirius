@@ -1,7 +1,7 @@
 # Prepare and execute
 
-The proposed API separates a reusable plan from one attempt to run it. `prepare` checks support
-and binds resources. `start` gives the host an execution handle and output readers. `wait`
+The proposed API separates a reusable plan from one run of it. `prepare` checks support and binds
+resources. `start` gives the host an execution handle and output readers. `wait`
 returns the outcome.
 
 The first proposed delivery accepts completed inputs and provides blocking reads. Live writers,
@@ -18,7 +18,7 @@ flowchart TB
   W["InputWriter (later)"] -.->|"write, finish"| CH["InputChannel (later)"]
   CH -.-> SRC
   SRC -->|"bound by Bindings, consumed by prepare"| PP["PreparedPlan"]
-  PL["Plan"] -->|"context.prepare"| PP
+  PL["Plan"] -->|"context.prepare or plan.prepare"| PP
   PP -->|"consumed by start"| EX["Execution"]
   EX -->|"one per Output worker"| RD["BatchReader"]
   EX -->|"consumed by wait"| RP["ExecutionReport"]
@@ -31,43 +31,51 @@ Starting consumes the prepared plan. Waiting consumes the execution handle.
 ## Preparing a plan
 
 `context.prepare(plan, bindings)` takes the plan by reference and the bindings by value, and
-returns a `PreparedPlan` or an error. If it fails, everything it acquired is released.
+returns a `PreparedPlan` or an error. `plan.prepare(context, bindings)` is the same call, starting
+from the plan. If preparation fails, everything it acquired is released. A prepared plan retains
+the plan and the engine, so it stays valid after your `Plan` and `Context` handles are gone.
 
-For a plan that runs on `local[1]` and reads only files, `Bindings::local()` is enough. It binds
-every worker set round-robin over this context's device endpoints, so `local#0` runs on your first
-GPU.
+For a plan that reads only files, `Bindings::local()` is enough. It places the plan's workers on
+this context's GPUs, round-robin, so the one worker of `local[1]` runs on your first GPU.
 
 Preparation does four things, in order:
 
-1. **Checks support.** It runs the checks of
-   [`context.check(plan)`](03-context-and-session.md#checking-a-plan), then checks the GPUs that
-   the bindings name, which `check` cannot see. A valid plan that this build or these devices
-   cannot run fails with `unsupported`.
+1. **Checks support.** It checks that this engine build supports every node, type, function and
+   kind of runtime value in the plan, and that the GPUs the plan is placed on can run it. It
+   accepts any valid plan; what this build or these GPUs cannot run fails with `unsupported`
+   ([Checking a plan](03-context-and-session.md#checking-a-plan)).
 2. **Resolves `auto` properties.** A few worker-local properties may be left `auto` in the plan,
    such as the [build side](07-aggregates-joins-and-ordering.md#the-build-side) of a join.
    Preparation picks each value deterministically from the plan, the engine build and the bound
-   devices, without a cost search, and the report records it. An explicit value that the engine
+   GPUs, without a cost search, and the report records it. An explicit value that the engine
    cannot honor fails with `unsupported`.
-3. **Binds.** Workers are mapped to endpoints, named inputs to their sources, and the workers of
-   each `Output` to readers. A relative scan path is resolved against the working directory.
-   Missing or inconsistent bindings fail with `binding_mismatch`.
-4. **Snapshots resources.** The prepared plan holds what it needs to start. Admission and the
-   handshake with peers happen at `start`.
+3. **Binds.** Workers are placed on this context's GPUs, named inputs bound to their sources, and
+   the workers of each `Output` to readers. A relative scan path is resolved against the working
+   directory. Missing or inconsistent bindings fail with `binding_mismatch`.
+4. **Snapshots resources.** The prepared plan holds what it needs to start. Nothing runs yet. At
+   `start` the scheduler admits the plan's tasks, and each port the host connected makes first
+   contact with the other end of its edge.
 
-Preparation changes no node, routing or partitioning: it never replans, falls back or rewrites.
+Preparation changes no node, routing or partitioning: it never replans, falls back or rewrites. It
+lowers the plan to the engine's pipelines internally, and that form is not part of the API.
 Bindings say *where*, never *what*
 ([Bindings: where, never what](../part-2/04-ports-and-bindings.md#bindings-where-never-what)). To
 apply a rewrite such as `rewrite::push_filters_into_scans`, call it on the plan before you prepare
 it; see [Plan-to-plan rewrites](../part-5/05-plan-to-plan-rewrites.md).
 
-`prepared.plan()` is the plan you built with every `auto` resolved: its `explain()` prints
-`build=auto->right` where you left the build side open. `prepared.local_workers()` lists the
-workers this process hosts.
+`prepared.plan()` returns the plan as prepared, with every `auto` resolved: its `explain()` prints
+`build=auto->right` where you left the build side open.
 
-`context.prepare_with(plan, bindings, options)` also takes `PrepareOptions`. They tune this one
-execution, never what it computes, so they are not part of the plan or its fingerprint. One of
-them, `with_first_contact_deadline`, bounds how long each peer of an exchange may take to answer
-after `start`; it matters only when a plan spans processes.
+`context.prepare_with(plan, bindings, options)`, or `plan.prepare_with(context, bindings,
+options)`, also takes `PrepareOptions`. `prepare` is `prepare_with` with
+`PrepareOptions::defaults()`. Options change how one preparation checks the plan. A plan computes
+the same rows under any options, so options are not part of the plan or its fingerprint. The one
+option is the source check, below.
+
+A plan with ports needs more from its host: the query's execution id, and the other ends of each
+port's edge. The API for that is open. A proposed option, `with_first_contact_deadline`, bounds how
+long a port waits after `start` for the other end; see
+[Connecting plans](../part-2/04-ports-and-bindings.md#connecting-plans).
 
 ### Checking sources early
 
@@ -84,19 +92,18 @@ let options = PrepareOptions::default().with_source_check(SourceCheck::AtPrepare
 let prepared = context.prepare_with(&plan, Bindings::local(), options)?;
 ```
 
-With `SourceCheck::at_prepare`, preparation reads the metadata of every Parquet file in the splits
-of the workers this process hosts. It compares the names and types of the scanned columns, and each
-declared size, with the plan. A file that does not match, or cannot be read, fails preparation with
-`source_mismatch`, located at the scan.
+With `SourceCheck::at_prepare`, preparation reads the footer of every Parquet file the plan scans.
+It compares the names and types of the scanned columns, and each declared size, with the plan, and
+checks that every field the plan declares required is REQUIRED in the footer. A file that does not
+match, or cannot be read, fails preparation with `source_mismatch`, located at the scan.
 
 The early check covers the following cases.
 
-- **It covers this process's workers only.** In a plan that spans processes, each process opts in
-  for itself, and peers may differ.
 - **It skips what it cannot know.** A scan whose splits are claimed at run time
   ([`Shards::dynamic()`](../part-2/02-workers-and-scans.md#shard-kinds)) has none to read
   yet, and the source of a scan kind registered by the host belongs to the host.
-- **It cannot see data.** A null in a `required` column is found only when the column is read.
+- **It reads metadata only.** A required field is checked by its REQUIRED mark in the footer, and
+  no values are read.
 - **It does not replace the check at open.** A file can change after prepare.
 
 It costs one metadata read per file, so it is off by default (`SourceCheck::at_open`).
@@ -115,7 +122,7 @@ Result<void> run_collected(const Context& context, const Plan& plan) {
   std::cout << prepared.plan().explain();          // as built, auto resolved
   SIRIUS_TRY(collected, std::move(prepared).collect());
   for (const RecordBatch& batch : collected.batches) consume(batch);
-  std::cout << collected.report.stages().size() << " stage instances\n";
+  std::cout << collected.report.workers().size() << " workers\n";
   return {};
 }
 ```
@@ -127,7 +134,7 @@ fn run_collected(context: &Context, plan: &Plan) -> sirius::Result<()> {
     println!("{}", prepared.plan().explain(&ExplainOptions::default()));    // auto resolved
     let collected = prepared.collect()?;
     for batch in &collected.batches { consume(batch); }
-    println!("{} stage instances", collected.report.stages().len());
+    println!("{} workers", collected.report.workers().len());
     Ok(())
 }
 ```
@@ -161,8 +168,9 @@ the plan again, prepare it again with fresh bindings; a plan can be prepared any
 `start()` returns a `StartedExecution` with two fields:
 
 - `execution`: the `Execution`, your handle for progress, cancellation and the final outcome;
-- `outputs`: one `OutputReader` per worker of every `Output` node that this process hosts.
-  Each has the output's name, the worker it reads from, and a `BatchReader`.
+- `outputs`: one `OutputReader` per worker of every `Output` node in the plan, all in this
+  process. Each has the output's name, the worker it reads from, and a `BatchReader`. A plan whose
+  only terminals are sink ports has no readers.
 
 A plan on `local[1]` with one `Output "result"` gives one reader, for `local#0`.
 
@@ -240,14 +248,14 @@ an `ExecutionReport` or the execution's error. The report is an immutable record
 
 | Accessor | Contents |
 |---|---|
-| `stages()` | Per stage instance: rows, bytes and time. |
-| `exchanges()` | Per sender and receiver of every exchange. |
+| `workers()` | Per worker: rows, bytes, time and outcome. |
+| `exchanges()` | Per sender and receiver of every exchange and every port. |
 | `values()` | For every runtime value: its outcome, the kind used, bytes and rows pruned. |
 | `decisions()` | Every runtime decision: its label and inputs. |
 | `spills()` | What was spilled and where. |
 | `resolved_plan()` | The plan with every runtime decision substituted. |
 
-On `local[1]` most of these are short: one stage instance, no exchanges, no decisions. Part II
+On `local[1]` most of these are short: one worker, no exchanges, no decisions. Part II
 uses `decisions()` and `resolved_plan()` to show which alternative an adaptive plan took.
 
 ## Feeding completed inputs
@@ -264,16 +272,15 @@ Output "result" on local[1]
 A *completed* input supplies every batch before the execution starts; nothing can be added later.
 `InputSource::completed(schema, batches)` builds one. It needs no context.
 
-To bind the source, use `Bindings::builder()` instead of `Bindings::local()`. `all_workers_local()`
-binds the worker sets as before; `input(name, worker, source)` attaches the source to the `Input`
-node's instance on that worker and consumes it.
+To bind the source, use `Bindings::builder()` instead of `Bindings::local()`. The builder starts
+from the same local placement. `input(name, source)` attaches the source to the `Input` with that
+name and consumes it.
 
 ```cpp
 // batches: the std::vector<RecordBatch> to send, each with the orders schema
 SIRIUS_TRY(source, InputSource::completed(schema, std::move(batches)));
 SIRIUS_TRY(bindings, Bindings::builder()
-                         .all_workers_local()
-                         .input("recent_orders", WorkerSet::local().at(0), std::move(source))
+                         .input("recent_orders", std::move(source))
                          .build());
 SIRIUS_TRY(prepared, context.prepare(plan, std::move(bindings)));
 SIRIUS_TRY(collected, std::move(prepared).collect());
@@ -282,15 +289,17 @@ SIRIUS_TRY(collected, std::move(prepared).collect());
 // batches: the Vec<RecordBatch> to send, each with the orders schema
 let source = InputSource::completed(&schema, batches)?;
 let bindings = Bindings::builder()
-    .all_workers_local()
-    .input("recent_orders", WorkerSet::local().at(0), source)
+    .input("recent_orders", source)
     .build()?;
 let prepared = context.prepare(&plan, bindings)?;
 let collected = prepared.collect()?;
 ```
 
-Preparation fails with `binding_mismatch` if the plan has an `Input` that you did not bind, if you
-bind a name the plan does not have, or if a source's schema differs from the `Input`'s.
+An `Input` on a set of several workers takes one source per worker, in worker index order:
+`inputs(name, sources)`, where `sources[i]` feeds worker `i`. Preparation fails with
+`binding_mismatch` if the plan has an `Input` that you did not bind, if you bind a name the plan
+does not have, if the number of sources differs from the set size, or if a source's schema differs
+from the `Input`'s.
 
 Rows already in Arrow form come in through `RecordBatch::from_arrow(schema, array)`, which adopts
 them through the Arrow C Data Interface without a context and without a copy into the engine's
@@ -299,10 +308,17 @@ a copy shares the same columns, so one set of batches can feed several inputs. T
 the rules for release callbacks, synchronization and lifetimes are in the
 [API at a glance](../reference/api-at-a-glance.md#record-batches-and-arrow).
 
-To chain two executions in one process, run the first to completion, then bind its batches as a
-completed input of the second. Never feed an input from another live Sirius execution in the same
-process: a consumer waiting for admission can leave its producer holding the last slot while it waits for
-buffer space. A higher concurrency limit can still fill up.
+To chain two executions, run the first to completion, then bind its batches as a completed input
+of the second. This is a [host-carried edge](../part-2/04-ports-and-bindings.md#host-carried-edges):
+the host holds the rows between the two plans and can rerun the second alone.
+
+To connect two live executions, give the first a sink port and the second a source port, and let
+the host connect them ([Connecting plans](../part-2/04-ports-and-bindings.md#connecting-plans)).
+Sirius checks both ends against the port contract, a failed sender fails its receivers, and the
+scheduler never lets a waiting consumer keep its producer from running. Do not bridge two live
+executions by hand, from the readers of one to an `InputChannel` of the other. Sirius then sees two
+unrelated executions: it checks no contract, and a failure of the producer reaches the consumer
+only through your code.
 
 ## Feeding live inputs
 
@@ -322,15 +338,14 @@ the channel queues. How you construct one is
 [open question 21](../reference/open-questions.md#21-input-buffer-limits), so the snippet takes
 `limits` as given.
 
-You bind the channel's source like a completed one, with `input(name, worker, source)`.
+You bind the channel's source like a completed one, with `input(name, source)`.
 
 ```cpp
 // limits: a BufferLimits (construction is an open question, see Open questions)
 SIRIUS_TRY(producers, ProducerCount::from_size(1));
 SIRIUS_TRY(channel, InputChannel::create(schema, producers, limits));
 SIRIUS_TRY(bindings, Bindings::builder()
-                         .all_workers_local()
-                         .input("recent_orders", WorkerSet::local().at(0), std::move(channel.source))
+                         .input("recent_orders", std::move(channel.source))
                          .build());
 SIRIUS_TRY(prepared, context.prepare(plan, std::move(bindings)));
 SIRIUS_TRY(started, std::move(prepared).start());   // start before any blocking write
@@ -341,8 +356,7 @@ InputWriter writer = std::move(channel.writers.front());
 let producers = ProducerCount::from_size(1)?;
 let InputChannel { source, mut writers } = InputChannel::try_new(&schema, producers, limits)?;
 let bindings = Bindings::builder()
-    .all_workers_local()
-    .input("recent_orders", WorkerSet::local().at(0), source)
+    .input("recent_orders", source)
     .build()?;
 let prepared = context.prepare(&plan, bindings)?;
 let StartedExecution { execution, mut outputs } = prepared.start()?;   // start before any blocking write
@@ -357,8 +371,8 @@ drains the output while the producer runs. Once both have finished, `wait()` rep
 outcome. If either task fails, cancel the execution before joining any task blocked on the channel.
 
 - **A write accepts the whole batch or returns it.** `write()` blocks until the channel accepts the
-  batch. A failure hands the batch back. Acceptance means the channel owns the batch, not that it
-  has been processed.
+  batch. A failure hands the batch back. Acceptance means the channel owns the batch; the plan may
+  not have processed it yet.
 - **`try_write()` never blocks.** It returns `Accepted`, `WouldBlock` (with your batch) or a
   `WriteFailure` (with the error and your batch). Use it from event loops. The Rust spellings are
   in the [API at a glance](../reference/api-at-a-glance.md#live-inputs).
@@ -409,28 +423,30 @@ first. If the engine cannot confirm that the GPU work finished, the drop still r
 engine keeps that memory and becomes unavailable; see
 [How long a context lives](03-context-and-session.md#how-long-a-context-lives).
 
-Stopping early is not cancelling. Dropping a `BatchReader` before its end closes that output. An
-execution whose outputs were all closed ends `closed`, not `cancelled`, and `wait()` still returns
-the report. How an execution ends, and how a cancellation reaches workers on other machines, is in
+Stopping early is a separate outcome. Dropping a `BatchReader` before its end closes that output.
+An execution whose outputs were all closed ends `closed`, and `wait()` still returns the report.
+How an execution ends, and how a failure or cancellation reaches the executions connected to it
+through ports, is in
 [Failure, cancellation and recovery](../part-5/07-failure-cancellation-and-recovery.md#how-an-execution-ends).
 
 ## Who owns what
 
-The consumer
-end of an input moves `InputSource -> PreparedPlan -> Execution`. The writers of a live input stay
-with your producer tasks.
+The consumer end of an input moves `InputSource -> PreparedPlan -> Execution`. The writers of a
+live input stay with your producer tasks.
 
 | Event | What happens |
 |---|---|
 | An unbound `InputSource` is dropped | A completed source releases its batches. A live channel closes; writers see the receiver closed. |
 | Preparation fails after taking a source | The source is released and blocked writers wake. |
-| A `PreparedPlan` is dropped without starting | Its bound inputs close. |
+| A `PreparedPlan` is dropped without starting | Its bound inputs close, and it releases its hold on the engine. |
 | Starting fails | Acquired resources are released and affected channels close. |
 | The execution finishes early (for a limit) | Unused inputs close; writers see the closure. |
 | The `Execution` is cancelled or dropped | Blocked readers and writers wake and workers stop safely. |
 
-Engine-backed handles and result batches keep the engine alive, and handles never
-borrow from each other. You can drop them in any order, and a drop never throws; see
+Engine-backed handles and result batches keep the engine alive, and handles never borrow from
+each other. A `PreparedPlan` counts as a user of the engine: for the one-engine-per-process rule,
+the engine stays active until the last prepared plan is gone. You can drop handles in any order,
+and a drop never throws; see
 [How long a context lives](03-context-and-session.md#how-long-a-context-lives).
 
 The thread-safety contracts below are targets, pending an audit:
@@ -438,7 +454,7 @@ The thread-safety contracts below are targets, pending an audit:
 | Types | Contract |
 |---|---|
 | `Plan`, `Schema`, `ExecutionReport` | Immutable and shareable (`Send + Sync`) |
-| `Context` | Shared between threads; executions may still run one at a time |
+| `Context` | Shared between threads |
 | `PreparedPlan`, `Execution` | Movable to another thread (`Send`), one caller at a time |
 | Each `InputWriter` or `BatchReader` | One caller per reader or writer; different ones run concurrently |
 | `CancellationHandle` | Concurrent requests |
@@ -461,14 +477,16 @@ The phase tells you how far you got, and in Rust it also decides the error enum
 | Phase | Typical codes | Rust enum | What it means |
 |---|---|---|---|
 | Building relations and plans | `invalid_plan` | `PlanError` | Structure, scope, type or distribution is wrong, or the registry does not know a function. Fix the builder code. |
-| `context.check`, `prepare` | `unsupported` | `PrepareError` | The plan is valid, but this engine build (or, at `prepare`, the bound devices) cannot run it or cannot honor an explicit property. |
-| `prepare`, `start` | `binding_mismatch` | `PrepareError` from `prepare`, `ExecutionError` from `start` | Bindings are incomplete or inconsistent, or the `ExecutionId` ([Stages and bindings](../part-2/04-ports-and-bindings.md)) was already used by a worker this process hosts. |
-| `start` | `transport` | `ExecutionError` | A peer did not answer before the first-contact deadline (`PrepareOptions::with_first_contact_deadline`). |
-| `prepare` with `SourceCheck::at_prepare`, readers, `wait()` | `source_mismatch` | `PrepareError` from `prepare`, `ExecutionError` from readers and `wait()` | A scanned file does not match what the plan declares for it. Rebuild the plan from the current files, or fix the files. |
-| Readers, `wait()` | `execution`, `transport`, `cancelled` | `ExecutionError` | Something failed or was cancelled while running. |
+| `prepare`, `prepare_with` | `unsupported` | `PrepareError` | The plan is valid, but this engine build or the bound GPUs cannot run it or cannot honor an explicit property. |
+| `prepare`, `prepare_with` | `binding_mismatch` | `PrepareError` | Bindings are incomplete or inconsistent: an unbound or unknown `Input`, a wrong number of sources, or a source with the wrong schema. |
+| First contact on a port | `binding_mismatch` | `ExecutionError` from readers and `wait()` | The two ends of a port edge differ in their contract, such as the schema or the partition count ([First contact](../part-2/04-ports-and-bindings.md#first-contact)). No row has crossed the edge. |
+| First contact on a port | `transport` | `ExecutionError` from readers and `wait()` | The other end of a port made no contact before the first-contact deadline (the proposed `with_first_contact_deadline`). |
+| `prepare_with` with `SourceCheck::at_prepare`, readers, `wait()` | `source_mismatch` | `PrepareError` from `prepare_with`, `ExecutionError` from readers and `wait()` | A scanned file does not match what the plan declares for it. Rebuild the plan from the current files, or fix the files. |
+| Readers, `wait()` | `execution`, `transport`, `cancelled` | `ExecutionError` | Something failed or was cancelled while running, in this plan or in a plan that sends to one of its source ports. |
 | Operation requiring a healthy engine | `runtime_unavailable` | `ContextError`, `PrepareError` or `ExecutionError`, by the call | The engine is down for this process. Restart the process to use the GPU again. |
 
-When one worker fails, its diagnostic includes its origin and plan location where available; see
+When one worker fails, its diagnostic names the worker by set and index, as `set1#2`, and the plan
+location where available. A failure at a port names the port. See
 [How an execution ends](../part-5/07-failure-cancellation-and-recovery.md#how-an-execution-ends).
 
 `execution` fails this query only; `runtime_unavailable` means the engine is down for the process.
