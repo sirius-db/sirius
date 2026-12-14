@@ -1242,6 +1242,49 @@ TEST_CASE("spill compression: a released batch needs headroom for its largest co
   CHECK(digest(restored->cast<cucascade::gpu_table_representation>().get_table_view()) == expected);
 }
 
+TEST_CASE("spill compression: concurrent released spills wait for each other's headroom",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  constexpr std::size_t nbatches = 8, threads = 8;
+  std::vector<rmm::cuda_stream> streams(threads);
+  std::atomic<int> failed{0}, uncompressed{0};
+  // Once kernels are compiled and plans cached, the spills overlap the most.
+  for (int round = 0; round < 3; ++round) {
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+    for (std::size_t b = 0; b < nbatches; ++b) {
+      batches.push_back(gpu_batch(compressible_table()));
+    }
+    auto const expected = digest(*batches.front());
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    // Together their encodes would hold more headroom than the pool has left.
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> workers;
+    for (std::size_t t = 0; t < threads; ++t) {
+      workers.emplace_back([&, t] {
+        for (std::size_t i; (i = next.fetch_add(1)) < nbatches;) {
+          sirius::convertible_data_batch convertible(batches[i]);
+          if (!convertible.convert({env().host}, streams[t], *env().mgr, true).has_value()) {
+            failed.fetch_add(1);
+          } else if (!holds<sirius::compressed_host_representation>(*batches[i])) {
+            uncompressed.fetch_add(1);
+          }
+        }
+        streams[t].synchronize();
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+    REQUIRE(failed.load() == 0);
+    move_to(batches.front(), env().gpu);
+    CHECK(digest(*batches.front()) == expected);
+  }
+  CHECK(uncompressed.load() == 0);
+}
+
 TEST_CASE("spill compression: a released batch follows the fraction settings",
           "[compression][spill]")
 {

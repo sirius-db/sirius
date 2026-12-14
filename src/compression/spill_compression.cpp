@@ -54,6 +54,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -659,6 +660,64 @@ struct column_encodes {
   std::exception_ptr error;
 };
 
+/// The columns of released batches encoding under a reservation, across every spill, per device.
+/// Their reservations return to the pool within milliseconds, so a spill short of headroom for
+/// its largest column waits for one of them rather than spilling uncompressed.
+class encoding_columns {
+ public:
+  static encoding_columns& get()
+  {
+    static encoding_columns columns;
+    return columns;
+  }
+
+  void started(int device)
+  {
+    std::lock_guard lock(mutex_);
+    ++encoding_[device];
+  }
+
+  void finished(int device)
+  {
+    {
+      std::lock_guard lock(mutex_);
+      --encoding_[device];
+      ++finished_;
+    }
+    changed_.notify_all();
+  }
+
+  /// Calls @p try_reserve until it returns a reservation, waiting between attempts for a column
+  /// on @p device to finish, while one is encoding and until @p timeout has passed.
+  template <typename Fn>
+  std::unique_ptr<cucascade::memory::reservation> reserve(int device,
+                                                          std::chrono::milliseconds timeout,
+                                                          Fn&& try_reserve)
+  {
+    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    auto reservation    = try_reserve();
+    std::unique_lock lock(mutex_);
+    while (reservation == nullptr && encoding_[device] > 0) {
+      auto const seen = finished_;
+      if (!changed_.wait_until(lock, deadline, [&] { return finished_ != seen; })) { break; }
+      lock.unlock();
+      reservation = try_reserve();
+      lock.lock();
+    }
+    return reservation;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::map<int, std::size_t> encoding_;
+  std::uint64_t finished_ = 0;
+};
+
+/// How long a released batch waits for other spills' columns to return the headroom its largest
+/// column needs, before it spills uncompressed.
+constexpr std::chrono::milliseconds kHeadroomWait{20};
+
 /// The reservation a released batch's column @p i starts under, or null when none can be made.
 using column_reserve_fn =
   std::function<std::unique_ptr<cucascade::memory::reservation>(std::size_t column)>;
@@ -709,6 +768,7 @@ column_encodes encode_columns_on_workers(
       }
       column_finished.notify_one();
     }
+    if (reserve) { encoding_columns::get().finished(device); }
     done.count_down();
   };
   auto const store = [&](std::size_t i, ::cuda::stream_ref stream) {
@@ -826,6 +886,7 @@ column_encodes encode_columns_on_workers(
           column_finished.wait(lock);
         }
         ++encoding;
+        encoding_columns::get().started(device);
       }
     }
     try {
@@ -1047,7 +1108,9 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
     if (settings.encode_reserve_fraction > 0.0) {
       auto const largest =
         scaled_bytes(settings.encode_reserve_fraction, largest_column_bytes(column_bytes));
-      if (!largest || space.make_reservation_or_null(*largest) == nullptr) {
+      if (!largest || encoding_columns::get().reserve(device, kHeadroomWait, [&] {
+            return space.make_reservation_or_null(*largest);
+          }) == nullptr) {
         throw spill_compression_declined("no GPU headroom for the encode of a " +
                                          std::to_string(largest_column_bytes(column_bytes)) +
                                          " byte column");
