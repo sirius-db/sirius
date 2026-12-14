@@ -765,13 +765,28 @@ TEST_CASE("a filter's AND and OR evaluate each operand only on the rows still un
       filter_rows(*both(n_is(comparison_type::gt, 0), d_plus_n_after_d()), input, strategy),
       date_out_of_range);
   }
-  SECTION("a scan evaluates every filter of its Filter Set on every row")
+  SECTION("a scan's filter skips the rows its other filters exclude, in either written order")
   {
-    REQUIRE_THROWS_WITH(filter_rows(*both(n_is(comparison_type::lt, 100), d_plus_n_after_d()),
-                                    input,
-                                    strategy,
-                                    /*filter_set=*/true),
-                        date_out_of_range);
+    for (bool const overflowing_first : {false, true}) {
+      CAPTURE(overflowing_first);
+      auto const predicate = overflowing_first
+                               ? both(d_plus_n_after_d(), n_is(comparison_type::lt, 100))
+                               : both(n_is(comparison_type::lt, 100), d_plus_n_after_d());
+      auto const result    = filter_rows(*predicate, input, strategy, /*filter_set=*/true);
+      CHECK(result.n == rows<int32_t>{1});
+      CHECK(result.selective_evaluations == 1);
+    }
+  }
+  SECTION("a scan's filter still raises for a row its other filters keep")
+  {
+    for (bool const overflowing_first : {false, true}) {
+      CAPTURE(overflowing_first);
+      auto const predicate = overflowing_first
+                               ? both(d_plus_n_after_d(), n_is(comparison_type::gt, 0))
+                               : both(n_is(comparison_type::gt, 0), d_plus_n_after_d());
+      REQUIRE_THROWS_WITH(filter_rows(*predicate, input, strategy, /*filter_set=*/true),
+                          date_out_of_range);
+    }
   }
   SECTION("a scan's OR is one filter, which keeps the written order")
   {

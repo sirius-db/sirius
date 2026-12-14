@@ -519,7 +519,7 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
   }
 
   // With short-circuiting on, a condition whose eager evaluation raises is retried row-selectively.
-  // A Filter Set retries within each of its filters.
+  // So is a Filter Set.
   bool const retry_selectively = _short_circuit && position == nvrtc::operand_position::condition;
   auto const evaluate_root     = [&](sirius::ast::node const& expr) {
     if (position == nvrtc::operand_position::filter_set) {

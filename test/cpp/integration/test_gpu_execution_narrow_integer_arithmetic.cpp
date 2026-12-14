@@ -163,43 +163,57 @@ TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
 }
 
 TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
-                 "narrow integer arithmetic - an OR does not square a row it already passed",
+                 "narrow integer arithmetic - a scan filter does not square a row DuckDB skips",
                  "[integration][gpu_execution][narrow_integer_arithmetic]")
 {
   auto const strategy = GENERATE("materialize", "ast_interpret", "ast_jit");
   use_strategy(strategy);
   CAPTURE(strategy);
-  run_ok("CREATE TABLE square_t(i TINYINT);");
-  run_ok("INSERT INTO square_t VALUES (127), (2);");
+  // 127 * 127 overflows TINYINT.
+  run_ok("CREATE TABLE square_t(i TINYINT, keep TINYINT);");
+  run_ok("INSERT INTO square_t VALUES (127, 0), (2, 1);");
   run_ok("CHECKPOINT;");
 
-  // 127 * 127 overflows TINYINT. DuckDB pushes the OR into the scan as one filter, which squares
-  // only the rows that `i = 127` does not pass.
-  auto const query = std::string("SELECT i FROM square_t WHERE i = 127 OR abs(i * i) = 4");
-  expect_result_matches_cpu(query, sirius::test::execution_path::gpu);
-
-  // COPY cannot be replayed on the CPU, so an overflow error on the GPU would fail it.
-  auto const copy_to = [&](std::string const& name) {
-    run_ok("COPY (" + query + ") TO " + dir.file_literal(name) +
-           " (FORMAT PARQUET, PER_THREAD_OUTPUT true);");
-    return "SELECT i FROM read_parquet(" + dir.file_literal(name + "/*.parquet") + ")";
+  struct skipped {
+    std::string name;
+    std::string filters;
+    std::vector<std::vector<std::string>> rows;
   };
-  run_ok("SET gpu_execution = false;");
-  auto const cpu_rows = copy_to("cpu");
-  run_ok("SET gpu_execution = true;");
-  auto const before   = sirius::test::get_transparent_execution_stats(*con);
-  auto const gpu_rows = copy_to("gpu");
-  auto const after    = sirius::test::get_transparent_execution_stats(*con);
-  REQUIRE(after.executions == before.executions + 1);
-  REQUIRE(after.fallbacks == before.fallbacks);
-  REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks);
+  std::vector<skipped> const cases{
+    // DuckDB pushes the OR into the scan as one filter, which squares only the rows that
+    // `i = 127` does not pass.
+    {"or", "i = 127 OR abs(i * i) = 4", {{"127"}, {"2"}}},
+    // DuckDB pushes both filters into the scan and runs `keep = 1` first.
+    {"and", "keep = 1 AND (i = 2 OR abs(i * i) = 4)", {{"2"}}}};
+  for (auto const& skipped_case : cases) {
+    CAPTURE(skipped_case.filters);
+    auto const query = "SELECT i FROM square_t WHERE " + skipped_case.filters;
+    expect_result_matches_cpu(query, sirius::test::execution_path::gpu);
 
-  run_ok("SET gpu_execution = false;");
-  auto cpu_result = con->Query(cpu_rows);
-  auto gpu_result = con->Query(gpu_rows);
-  run_ok("SET gpu_execution = true;");
-  REQUIRE_FALSE(cpu_result->HasError());
-  REQUIRE_FALSE(gpu_result->HasError());
-  CHECK(collect_rows(*cpu_result) == std::vector<std::vector<std::string>>{{"127"}, {"2"}});
-  CHECK(collect_rows(*gpu_result) == collect_rows(*cpu_result));
+    // COPY cannot be replayed on the CPU, so an overflow error on the GPU would fail it.
+    auto const copy_to = [&](std::string const& engine) {
+      auto const out = engine + "_" + skipped_case.name;
+      run_ok("COPY (" + query + ") TO " + dir.file_literal(out) +
+             " (FORMAT PARQUET, PER_THREAD_OUTPUT true);");
+      return "SELECT i FROM read_parquet(" + dir.file_literal(out + "/*.parquet") + ")";
+    };
+    run_ok("SET gpu_execution = false;");
+    auto const cpu_rows = copy_to("cpu");
+    run_ok("SET gpu_execution = true;");
+    auto const before   = sirius::test::get_transparent_execution_stats(*con);
+    auto const gpu_rows = copy_to("gpu");
+    auto const after    = sirius::test::get_transparent_execution_stats(*con);
+    REQUIRE(after.executions == before.executions + 1);
+    REQUIRE(after.fallbacks == before.fallbacks);
+    REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks);
+
+    run_ok("SET gpu_execution = false;");
+    auto cpu_result = con->Query(cpu_rows);
+    auto gpu_result = con->Query(gpu_rows);
+    run_ok("SET gpu_execution = true;");
+    REQUIRE_FALSE(cpu_result->HasError());
+    REQUIRE_FALSE(gpu_result->HasError());
+    CHECK(collect_rows(*cpu_result) == skipped_case.rows);
+    CHECK(collect_rows(*gpu_result) == skipped_case.rows);
+  }
 }

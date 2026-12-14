@@ -24,6 +24,10 @@
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 
+// standard library
+#include <exception>
+#include <vector>
+
 namespace sirius {
 using evaluate_result = expression_evaluator::evaluate_result;
 
@@ -201,24 +205,42 @@ evaluate_result expression_evaluator::evaluate_filter_set_predicate(sirius::ast:
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_filter_set_selectively(
   sirius::ast::conjunction const& alt)
 {
-  // DuckDB runs the filters in an order of its own, so none of them is the earlier one: each
-  // evaluates every row, as a predicate. The mask of each is a null-free BOOL8 column.
-  std::unique_ptr<cudf::column> passed;
+  // DuckDB runs the filters one after another, each as a predicate on the rows the earlier ones
+  // kept, in an order the plan does not show. This looks for an order in which no filter raises:
+  // a filter that raises on the rows kept so far waits until the others have narrowed them. When
+  // every filter still waiting raises, DuckDB raises in every order too.
+  std::vector<sirius::ast::node const*> waiting;
+  waiting.reserve(alt.children.size());
   for (auto const& filter : alt.children) {
-    auto mask = evaluate_mask_on_selected_rows(*filter, nullptr);
-    passed    = passed ? cudf::binary_operation(passed->view(),
-                                             mask->view(),
-                                             cudf::binary_operator::LOGICAL_AND,
-                                             cudf::data_type{cudf::type_id::BOOL8},
-                                             _stream,
-                                             _mr)
-                       : std::move(mask);
+    waiting.push_back(filter.get());
   }
-  if (!passed) {
+  // The rows every filter that ran kept, a null-free BOOL8 column over all input rows; empty
+  // while that is every row.
+  std::unique_ptr<cudf::column> kept;
+  while (!waiting.empty()) {
+    std::vector<sirius::ast::node const*> raised;
+    std::exception_ptr first_error;
+    for (auto const* filter : waiting) {
+      std::unique_ptr<cudf::column> passed;
+      auto const error =
+        row_dependent_error([&] { passed = evaluate_mask_on_selected_rows(*filter, kept.get()); });
+      if (error) {
+        if (!first_error) { first_error = error; }
+        raised.push_back(filter);
+        continue;
+      }
+      // No row is left, so DuckDB runs no further filter.
+      if (!passed) { return kept; }
+      kept = std::move(passed);
+    }
+    if (raised.size() == waiting.size()) { std::rethrow_exception(first_error); }
+    waiting = std::move(raised);
+  }
+  if (!kept) {
     throw invalid_input_exception(
       "[expression_evaluator:conjunction] conjunction has no children — malformed AST.");
   }
-  return passed;
+  return kept;
 }
 
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_conjunction_selectively(

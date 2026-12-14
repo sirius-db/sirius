@@ -524,7 +524,7 @@ TEST_CASE("narrow integer arithmetic - a cast between the types checks the sign 
 }
 
 TEMPLATE_TEST_CASE(
-  "narrow integer arithmetic - a scan's OR filter overflows only on the rows it squares",
+  "narrow integer arithmetic - a scan's filters overflow only on the rows DuckDB squares",
   "[expression_evaluator][narrow_integer_arithmetic]",
   int8_t,
   int16_t,
@@ -536,11 +536,15 @@ TEMPLATE_TEST_CASE(
                                  expression_evaluator_strategy::AST_JIT);
   CAPTURE(strategy);
 
-  // DuckDB pushes `#0 = <value> OR #0 * #0 = 4` into the scan as one filter and squares only the
-  // rows that the first operand does not pass. The square of the first row overflows.
+  // The rows (#0, #1) are (<maximum>, 0) and (2, 1). The square of the first #0 overflows.
   std::vector<TestType> const values{std::numeric_limits<TestType>::max(), TestType{2}};
-  auto const input  = table_of(values);
-  auto const filter = [](TestType value) {
+  auto const squared = table_of(values);
+  auto const kept    = table_of(std::vector<TestType>{0, 1});
+  cudf::table_view const input(
+    std::vector<cudf::column_view>{squared->view().column(0), kept->view().column(0)});
+
+  // #0 = <value> OR #0 * #0 = 4
+  auto const value_or_square = [](TestType value) {
     std::vector<std::unique_ptr<ast_node>> operands;
     operands.push_back(make_cmp(comparison_type::equal, reference<TestType>(), literal(value)));
     operands.push_back(
@@ -549,18 +553,42 @@ TEMPLATE_TEST_CASE(
                literal(TestType{4})));
     return make_conj(sirius::ast::conjunction::kind::op_or, std::move(operands));
   };
+  // #1 = <value>
+  auto const kept_is = [](TestType value) {
+    return make_cmp(
+      comparison_type::equal, make_ref_typed(1, sql_type<TestType>()), literal(value));
+  };
+  auto const both = [](std::unique_ptr<ast_node> first, std::unique_ptr<ast_node> second) {
+    std::vector<std::unique_ptr<ast_node>> filters;
+    filters.push_back(std::move(first));
+    filters.push_back(std::move(second));
+    return make_conj(sirius::ast::conjunction::kind::op_and, std::move(filters));
+  };
+  // The #0 of the rows a scan with the Filter Set @p predicate returns.
   auto const select = [&](ast_node const& predicate) {
     sirius::expression_evaluator evaluator(sirius::filter_set_predicate{&predicate},
                                            cudf::get_current_device_resource_ref(),
                                            cudf::get_default_stream(),
                                            sirius::expression_query_policy{strategy});
-    return copy_column_to_host<TestType>(evaluator.select(input->view())->view().column(0));
+    return copy_column_to_host<TestType>(evaluator.select(input)->view().column(0));
   };
+  auto const overflow = overflow_message<TestType>(function_id::mul);
 
-  // The first operand passes the first row.
-  CHECK(select(*filter(values.front())) == values);
-  // The first operand passes only the second row.
-  CHECK_THROWS_WITH(select(*filter(values.back())), overflow_message<TestType>(function_id::mul));
+  SECTION("one OR filter squares the rows its first operand does not pass")
+  {
+    CHECK(select(*value_or_square(values.front())) == values);
+    CHECK_THROWS_WITH(select(*value_or_square(values.back())), overflow);
+  }
+  SECTION("a filter squares the rows the scan's other filter keeps, in either written order")
+  {
+    // DuckDB runs `#1 = 1` first, which excludes the first row.
+    std::vector<TestType> const second_row{values.back()};
+    CHECK(select(*both(kept_is(1), value_or_square(values.back()))) == second_row);
+    CHECK(select(*both(value_or_square(values.back()), kept_is(1))) == second_row);
+    // `#1 = 0` keeps the first row.
+    CHECK_THROWS_WITH(select(*both(kept_is(0), value_or_square(values.back()))), overflow);
+    CHECK_THROWS_WITH(select(*both(value_or_square(values.back()), kept_is(0))), overflow);
+  }
 }
 
 TEMPLATE_TEST_CASE("narrow integer arithmetic - the standalone translator declines it",
