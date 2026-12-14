@@ -258,7 +258,7 @@ The builtin cucascade fast converter submits an entire batch's GPU→HOST copies
 
 ### Spill Compression
 
-**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`, `src/data/spill_io_stats.hpp`
+**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/compression/compressed_payload_sources.cpp`, `src/compression/compressed_row_range_readers.cpp`, `src/data/convertible_data_batch.hpp`, `src/data/spill_io_stats.hpp`
 
 With `compression.enable_spill_compression` on, `convertible_data_batch::convert` first offers a GPU batch of at least `spill_min_batch_bytes` to the Simpatico converters when it moves to the HOST or DISK tier, and falls back to the uncompressed converters when they decline or fail, so the feature can only change how a batch is stored, never whether it spills:
 
@@ -267,7 +267,7 @@ With `compression.enable_spill_compression` on, `convertible_data_batch::convert
 | `gpu_table_representation` | `compressed_host_representation` | encode on the device, stage the payload in pinned host blocks |
 | `gpu_table_representation` | `compressed_disk_representation` | encode on the device; one `mixed_writev_async` writes the host header and device payloads to `.hpln` through the target DISK space's ioctx |
 | `compressed_host_representation` | `compressed_disk_representation` | one `host_writev_async` writes the header and pinned payload blocks through the same per-space ioctx (no decode or device work) |
-| `compressed_disk_representation` | `gpu_table_representation` | open once through the source DISK space's ioctx; read the header with cache-unaware host I/O, then read each payload into device memory on the destination stream and decode |
+| `compressed_disk_representation` | `gpu_table_representation` | open once through the source DISK space's ioctx; read the header with cache-unaware host I/O, then read the whole payload into one device buffer with a single vectored request, fill the leaf buffers from it device to device, free it and decode |
 
 The `.hpln` header/payload byte layout is unchanged, including unaligned boundaries; no
 padding or relocation is introduced. Writers prepare all slices before submitting, await
@@ -280,6 +280,37 @@ OOM decoding are unchanged.
 
 The compressed host representation decodes with the converter `pin_table` already uses. Each column's plan follows from its type and a prefix sample: fixed-width columns up to 8 GiB are bitpacked (bitpack's encode scratch holds a column at full width as 2^31 32-bit words at most; larger ones are stored as is). Integer-valued columns up to 64 bits (integers, decimals, chrono types) copy a 64K-row prefix to the host and estimate the size of bitpack, delta → bitpack and delta → rle → bitpack from per-1024-value-chunk bit widths; a delta plan is used when it is estimated at least 10% smaller, which is the case for sorted join and group keys, especially those with repeats. The choice is made per batch, not cached: it costs about a millisecond per column. Strings are dictionary-encoded when a sample has few distinct values and otherwise split into ans-coded chars and delta → bitpack offsets, anything else is stored as is. The encode allocates from the GPU pool the batch is being evicted from, so it runs under a reservation of `spill_encode_reserve_fraction` of the batch's size, attached to the allocation tracker for the encode's duration. Under per-thread tracking the reservation covers the column-parallel encode on the stream pool; under per-stream tracking it covers only the downgrade stream, so the encode runs on that stream alone. The batch spills uncompressed when the reservation is not grantable, when every column's plan stores it as is (the encode would only copy the batch), or when the compressed form exceeds `spill_max_compressed_fraction` of the batch. A spilled compressed batch reports its compressed size from `get_size_in_bytes()`, so code that sizes GPU work from waiting batches (the PARTITION operator's partition count, CONCAT's `concat_batch_bytes` grouping) uses `get_uncompressed_data_size_in_bytes()`, the size the task will decode to. Decoding back to the GPU reserves the batch's uncompressed size, and a decode that runs out of device memory or streams throws `rmm::out_of_memory`, which the executor reschedules like any other OOM.
 
+**Reading a compressed batch back.** The disk-to-GPU converter (`decompress_disk_to_gpu`) reads
+the payload as one vectored request cut into 32 MiB slices, which spread over the I/O reactors,
+in place of one request and one wait per leaf buffer, and frees that copy before the decode, so
+the conversion's peak does not change. When the copy cannot be allocated, the buffers are read
+one by one.
+
+The row-range readers (`src/compression/compressed_row_range_readers.cpp`), which the windowed
+merge refills its windows through (see [Row-Range Readers](#row-range-readers)), do the same for
+a small batch: on the first read of a reader state the payload of a host or disk batch of at most
+`spill_read_cache_max_bytes` (64 MiB) is copied to the device once (`load_resident_payload`,
+`src/compression/compressed_payload_sources.cpp`), and every decode cursor then reads it in
+place, as it does for a device-resident batch. Without the copy each refill stages what it needs
+of every column separately: a host-to-device copy per buffer for a host batch, a file read and a
+wait per buffer for a disk batch. The copy is allocated on the read's stream from the read's
+scratch resource (for the merge, the allocator of the task's GPU space, which charges the task)
+and is dropped with the decode cursors: when the batch is read to the end, when a read on another
+stream rebuilds them (the next merge task), or with the reader state. It is not part of
+`estimate_reader_state_bytes`. A larger payload is read range by range, since a task that
+consumes a fraction of a large run would otherwise copy all of it once per task; so is a payload
+whose copy cannot be allocated.
+
+A compressed host or disk batch of at most two merge windows of rows, which decodes to at most
+`spill_whole_decode_max_bytes` (256 MiB), is not read through the readers at all:
+`windowed_merger` converts it to the GPU tier with the batch decode above and windows it by
+zero-copy slices, as it does for any GPU-resident run. Its first two refills would decode every
+row into the window buffer anyway, the batch decode costs one payload fetch and one pass per
+column where a decode cursor per column waits for the device several times, and the decoded batch
+is no larger than the two slots of the window buffer the task reserved for the run. These
+conversions are counted in `fallback_conversions` of `[merge_sort][stats]` and as reloads in
+`[spill_io]`.
+
 **Counters.** The downgrade executor's request lines count the bytes a downgrade frees in the
 tier it relieves, which for a batch stored compressed is not what reaches the host pool or the
 disk. `sirius::spill::io_stats` (`src/data/spill_io_stats.hpp`) counts both directions in
@@ -288,17 +319,21 @@ counts as its file size, and the time the stores took), GPU batches stored compr
 and output bytes), attempts to fall back to an uncompressed write (no headroom, a busy
 allocation tracker, too small a saving, a failed encode, a failed store of the compressed
 form), what the encodes reserved and their peak demand, batches the exchange received
-into host memory, and whole batches converted back to the GPU from host and from disk (stored
-and decoded bytes). `SiriusContext` resets the counters at the end of each execution window
+into host memory, whole batches converted back to the GPU from host and from disk (stored
+and decoded bytes), and the compressed payloads a row-range reader copied whole to the device.
+`SiriusContext` resets the counters at the end of each execution window
 (a query, a `pin_table`, a streaming fragment), even when cleanup fails. It formats and logs
 one `[spill_io]` line only when INFO is enabled and at least one counter is nonzero. The
 counters are process-wide. When queries overlap or database instances share a process, each
 line includes traffic from all of them since the previous window ended. The counters cover
 the conversions of `convertible_data_batch::convert`, the conversion to the GPU in
-`lock_and_prepare_batch`, the exchange's landings in host memory (`incoming_batch::seal`) and
-the copies to the GPU an all-gather makes of the tables it holds off the GPU
-(`pending_all_gather::tables`). A scan's decode of pinned data, the memory prefetcher and the
-conversion to a HOST space in `lock_and_prepare_batch` are not counted.
+`lock_and_prepare_batch`, the exchange's landings in host memory (`incoming_batch::seal`), the
+copies to the GPU an all-gather makes of the tables it holds off the GPU
+(`pending_all_gather::tables`) and the windowed merge's whole-batch conversions
+(`convert_run_batch_to_gpu`). A scan's decode of pinned data, the memory prefetcher and the
+conversion to a HOST space in `lock_and_prepare_batch` are not counted, and neither are the row
+ranges the windowed merge reads where a run lies, which are in its own statistics
+(`refill_bytes_*` of `[merge_sort][stats]`).
 
 What the fields of the line mean:
 
@@ -312,8 +347,8 @@ What the fields of the line mean:
   here.
 - `exchange_to_host_*` are the batches a distributed worker received into host memory because
   no GPU reservation was free. No downgrade stored them.
-- `from_host_*` counts every host batch that `lock_and_prepare_batch` or an all-gather brings
-  to the GPU. That is the read-back of `to_host_*` and `exchange_to_host_*`, and also host
+- `from_host_*` counts every host batch that `lock_and_prepare_batch`, an all-gather or the
+  windowed merge's whole-batch conversion brings to the GPU. That is the read-back of `to_host_*` and `exchange_to_host_*`, and also host
   batches that nothing counted when they were made (a vector search result, a scan's batch
   held in host memory, the conversion to a HOST space in `lock_and_prepare_batch`).
   `from_host_batches` can therefore exceed `to_host_batches` plus `exchange_to_host_batches`.
@@ -337,6 +372,9 @@ What the fields of the line mean:
   the peak and count the attempt in `encodes_over_reservation` even if actual GPU usage
   stayed within the reservation. Setting `compression.spill_encode_reserve_fraction` to
   zero disables reservations and leaves these four counters at zero.
+- `payload_host_*` and `payload_disk_*` count the compressed payloads a row-range reader copied
+  whole to the device, and their bytes. The rows read from such a copy are not in `from_host_*`
+  or `from_disk_*`.
 
 ### Candidate Selection Strategy
 
@@ -383,10 +421,162 @@ downgrade executor names an operator type.
   sweep still goes newest query first, so a priority never reorders repositories across queries,
   and the downgrade executor only applies the order it is given.
 
-DISCARD_SINK is the one operator that sets a policy. It returns
-`{.materialize_inputs_on_gpu = false}` (the order check turns materialization back on): it only
-counts its input, so a spilled batch is not read back. It leaves the downgrade priority at 0; no
-operator in the tree sets one.
+DISCARD_SINK returns `{.materialize_inputs_on_gpu = false}` (the order check turns
+materialization back on): it only counts its input, so a spilled batch is not read back. It
+leaves the downgrade priority at 0. MERGE_SORT also reads its input where it lies and sets
+downgrade priority 100, so its waiting runs spill before ordinary inputs.
+
+## Windowed Merge Memory
+
+**Files:** `src/op/merge/merge_config.cpp`, `src/op/merge/windowed_merge_input.cpp`, `src/op/merge/windowed_merge.cu`, `src/data/sirius_row_range_reader_registry.hpp`
+
+The windowed route of MERGE_SORT (see
+[Operators](operators.md#sirius_physical_merge_sort--merge_sort)) bounds a merge task's GPU
+memory by its windows, not by the partition.
+
+### Window reservations
+
+`windowed_merge_input` is not a `pipelineable_operator_data`: nothing is uploaded for it and its
+`bytes_to_materialize_input` is 0. Its `get_estimated_size_in_bytes()` is
+`merge::estimate_task_bytes()` plus `merge::estimate_reader_state_bytes()`, and
+`sirius_physical_merge_sort::no_history_peak_memory_estimate()` returns that same value for a
+`WINDOWED_MERGE` input, so the reservation and the memory-history basis are the task's window
+working set:
+
+```
+slot = n × (w − ws) + cols × (n / 8 + 64)     // fixed-width rows of one window + a validity mask per column
+     + 1.25 × n × (ws + str_cols)             // STRING chars: each column's width + 1, plus 25% slack
+     + str_cols × (4 × (n + 1) + 64)          // per STRING column: int32 offsets and the chars minimum
+
+estimate_task_bytes = 2 × (k − g) × slot                // two slots per run read through a window buffer
+                    + 2 × (output_target_bytes + r × w) // accumulated rounds + the concatenated chunk
+                    + 8 × r + (r / 2048 + 2) × (4 + 12 × k)  // gather map and tile co-ranks of one merge
+                    + fallback bytes                    // batches that may be converted whole
+
+estimate_reader_state_bytes = c × (cols × 16 × (n + 2048)  // decode scratch per fetched column
+                                   + str_cols × 2 MiB)     // offsets scratch per STRING column
+```
+
+`k` is the number of runs the task reads and `g` how many of them need no new window buffer: runs
+whose remaining batches are all uncompressed GPU tables on the task's device (they are windowed in
+place; a compressed batch on the GPU is read into a window buffer like a host or disk batch), less
+one, and runs whose buffers the partition's kept merger already holds. `n` is `window_rows`, `r`
+the rows of one round (`round_rows`), `w` the estimated row width of the fetched columns, `ws` the
+part of it that belongs to STRING columns (offsets go to 8 bytes when the chars could pass 2 GiB),
+`cols` the number of fetched columns and `str_cols` how many of them are STRING.
+
+Once the pipeline has history, the reservation still stays at or above this working set
+(`gpu_pipeline_task::get_estimated_reservation_size_info()`): the history of a merge pipeline
+mixes tasks that reuse the windows of a kept merger with tasks that allocate them and with
+one-shot partitions, so its estimate can fall below what a task's input knows it allocates.
+
+**Runs sliced in place.** A run on the GPU when its task is planned stays in the repository, which
+is spilled first, so it can be on another tier by the time the task locks it. The estimate
+therefore keeps the window buffers of one such run as a spare. If more of them moved, the task
+allocates their buffers beyond its reservation, which succeeds while the device has room. If it
+runs out of memory instead, its first retry keeps its sizes and reserves for every run
+(`windowed_merge_input::shrink_for_retry()` resets the in-place count; counted as a *recharge*,
+not a shrink); only a further OOM halves the sizes. A batch is read-locked for as long as a task
+reads it, so it cannot move during a round.
+
+**Rounds and output.** A round emits at most `r = max(n, output_target_bytes / w)` rows, so one
+round can fill the task's chunk; a round that a batch boundary of a run cuts short is followed by
+another, so a task's output stays below `output_target_bytes + r × w`, and concatenating the
+rounds doubles that for a moment. With rounds sized from the output, `r × w` is about the output
+target, so this term reaches four times the target.
+
+**Reader state and fallback.** `c` is the number of runs that hold a Simpatico-compressed batch:
+a compressed run is read through one decode cursor per fetched column, which keeps its scratch
+between refills. The dictionary keys a cursor also keeps depend on the data and are not
+estimated. The fallback term adds, per run, its largest batch that may be converted whole: one
+whose representation has no registered reader, whose compressed header says a fetched column
+cannot be decoded by chunk, or that a tier move holds locked when the task is planned. A batch
+that its reader refuses only at read time (see [Row-Range Readers](#row-range-readers)) is
+converted too, but is not in the estimate.
+
+The arithmetic saturates. `n` and `output_target_bytes` are the task's current values, so the
+estimate drops after a shrink (below). See [Sort Merge](configuration.md#sort-merge) for how `n`,
+the round rows and the output target are derived.
+
+**Shrink for retry.** `windowed_merge_input` overrides `operator_data::shrink_for_retry()` (see
+[Shrink Before Retry](#shrink-before-retry)). A task that left window buffers out of its estimate
+for runs sliced in place answers its first OOM with the recharge above and returns `true`.
+Otherwise each call halves `window_rows` down to 1024 rows and `output_target_bytes` down to
+16 MiB, sizes the round again, and returns `false` once both are at their floors. From then on a
+further OOM raises the retry reservation floor like any other task's. The shrunk sizes hold for
+the later tasks of the same pass of the partition, which continue the task's merger; the next pass
+starts from the derived sizes again.
+
+**Window buffers outlive a task.** The partition keeps its merger between tasks, so the window
+buffers of its non-GPU runs (two slots per such run) stay allocated on the GPU while no task of
+the partition is in flight, outside any task reservation. So does the decode state the reader of
+a compressed run keeps, until the batch is finished or the next task's first read of it on another
+stream drops it. The next task's estimate does not count the buffers the kept merger already
+holds. They are freed when the partition finishes, when a task fails (an OOM retry starts from
+empty windows), when the merger is rebuilt, and when the operator is finalized.
+
+### Runs stay spillable
+
+MERGE_SORT's input port asks for its runs to be left where they lie and spilled first:
+`input_residency_policy()` returns
+`{.materialize_inputs_on_gpu = false, .downgrade_priority = 100}` unless `sort_merge_mode` is
+`one_shot` (see
+[Input Residency and Downgrade Priority](#input-residency-and-downgrade-priority)).
+`pipeline::make_spill_order` orders the downgrade sweep by that priority, so the port's
+repository comes before the query's repositories of lower priority: sorted runs wait for a whole
+merge and are read back by row range, so they are the cheapest batches of the query to spill. A
+partition that takes the one-shot route in `auto` or `windowed` mode sets
+`set_materialize_on_gpu(true)` on its own input.
+
+The runs of a windowed partition stay in the operator's input repository for the whole merge:
+
+- The task input carries batch ids and cursors. A `gpu_pipeline_task` subscribes the batches of
+  a pipelineable input, and the repository sweep skips subscribed batches; a windowed task
+  subscribes none, so its runs remain tier-1 downgrade candidates while tasks are queued and
+  running.
+- A batch is popped, and so freed, only when a task that read it to the end commits. The kept
+  merger drops its reference to such a batch first (`rebase_consumed()`); it holds references to
+  the unread batches between tasks, which does not stop them from being spilled.
+- Intermediate runs written by a fan-in pass are added to the same repository and spill like the
+  original runs.
+- Final-pass output chunks go to the downstream repository, where they can be spilled while they
+  wait for their consumer.
+
+### Row-Range Readers
+
+`sirius::row_range_reader_registry` is the process-wide accessor of cuCascade's
+`row_range_reader_registry`, initialized with cuCascade's builtin readers and the Simpatico
+compressed readers when the Sirius context is initialized. A reader appends rows
+`[row_begin, row_begin + k)` of the requested columns of a batch to caller-owned device buffers,
+without materializing the batch on the GPU. The reader contract is in
+`cucascade/include/cucascade/data/row_range_read.hpp`.
+
+| Representation | Reader |
+|----------------|--------|
+| `gpu_table_representation` | yes (the source must be on the device of the stream) |
+| `host_data_representation` | yes |
+| `disk_data_representation` | yes, through the source memory space's I/O backend |
+| `host_data_packed_representation` | no |
+| `compressed_device_representation`, `compressed_host_representation`, `compressed_disk_representation` (Simpatico) | yes, by decoding the 1024-row chunks that cover the rows (`src/compression/compressed_row_range_readers.hpp`); a projection or filtered view, a device batch without a table or on another GPU than the stream, or a column plan that is not chunk-decodable throws `row_range_unsupported_error` |
+
+Readers serve fixed-width and STRING columns. EMPTY, LIST, STRUCT and DICTIONARY32 columns throw
+`row_range_unsupported_error`. A batch with no reader, or whose reader throws that error, is
+converted once to the GPU by the merge (the convert-once fallback).
+
+**Per-refill locking and stream order.** The merger takes a read lock on a batch it reads through
+a reader only for the duration of one refill (`cucascade::read_rows_into`). The registry orders
+the task's stream after the batch's writer before the reader runs: it waits on the
+representation's writer event, and synchronizes the source's device for a GPU-tier source that
+has none. `read_rows_into` then records a reader event for a GPU or a HOST batch: a HOST read
+leaves copies out of the batch's pinned blocks on the task's stream, and until they have run
+`try_to_mutable()` refuses and `to_mutable()` waits, as for a GPU batch. Between refills the batch
+is not locked and can be downgraded. Whatever tier the next refill's lock observes is the tier it reads: a different
+representation resets the reader state, and a batch that has arrived as an uncompressed table in
+the task's GPU memory space is windowed in place from then on, after
+`gpu_table_representation::wait_for_writer(stream)` has ordered the task's stream after its
+writer. A batch windowed in place stays read-locked until the task has finished it or returns,
+and releasing the lock records a reader event on the task's stream, so the batch becomes spillable
+again at the task boundary at the latest.
 
 ## Memory Consumption History
 
@@ -486,3 +676,5 @@ SF1-sized pressure config.
 | `src/memory/defragmenter_oom_policy.cpp` | Fragmentation detection and trimming |
 | `src/memory/held_gpu_memory.hpp` | Scopes for GPU memory an operator holds across tasks |
 | `src/pipeline/pipeline_memory_history.hpp` | Per-pipeline memory consumption history |
+| `src/op/merge/merge_config.cpp` | Windowed merge sizing, `estimate_task_bytes()` |
+| `src/data/sirius_row_range_reader_registry.hpp` | Row-range reader registry accessor |
