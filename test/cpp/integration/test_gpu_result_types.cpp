@@ -26,6 +26,7 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
@@ -423,4 +424,40 @@ TEST_CASE_METHOD(ResultTypesFixture,
     *this,
     "SELECT k, CASE WHEN ts IS NULL THEN date_trunc('day', d) WHEN k = 1 THEN ts_ms"
     " ELSE CAST(TIMESTAMP '1991-09-07 09:07:46.337000' AS TIMESTAMP_MS) END FROM trunc_t;");
+}
+
+TEST_CASE_METHOD(
+  ResultTypesFixture,
+  "result types - an ARRAY column through TOP-N, with rows and with every row pruned",
+  "[integration][gpu_execution][result_types]")
+{
+  // The TOP-N case of test/sql/gpu/array.test. A label there compares a hash of the cells, so a
+  // result without rows checks neither the types nor the number of columns.
+  run_ok("CREATE TABLE arr_prune_topn (id INTEGER, a INTEGER[3]);");
+  run_ok("INSERT INTO arr_prune_topn SELECT i, [i, i + 1, i + 2] FROM range(3000) t(i);");
+  run_ok("CHECKPOINT;");
+  // The false filter must reach the scan: without this, DuckDB folds it into an empty result.
+  sirius::test::disabled_optimizers_guard guard(*con, "statistics_propagation");
+  for (auto const* query :
+       {"SELECT id, a FROM arr_prune_topn ORDER BY id LIMIT 5;",
+        "SELECT id, a FROM arr_prune_topn WHERE id >= 1000000 ORDER BY id LIMIT 5;"}) {
+    auto const types = require_cpu_result_types(*this, query);
+    REQUIRE(types == std::vector<std::string>{"INTEGER", "INTEGER[3]"});
+  }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - a whole-partition window over no rows keeps its columns",
+                 "[integration][gpu_execution][result_types]")
+{
+  // "empty whole-partition SQL windows return zero rows" of test/sql/gpu/window.test, on the
+  // columns of its table w that the query reads.
+  run_ok(
+    "CREATE TABLE w AS SELECT i::INTEGER id, "
+    "CASE WHEN i%5=0 OR i%7=3 THEN NULL ELSE (i%17)::INTEGER END v, "
+    "CASE WHEN i%5=0 THEN NULL ELSE (i%13*0.25)::DECIMAL(18,2) END d FROM range(3000) r(i);");
+  run_ok("CHECKPOINT;");
+  auto const types = require_cpu_result_types(
+    *this, "SELECT id, sum(v) OVER (), avg(d) OVER () FROM w WHERE id < 0;");
+  REQUIRE(types == std::vector<std::string>{"INTEGER", "HUGEINT", "DOUBLE"});
 }
