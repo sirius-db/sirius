@@ -167,3 +167,10 @@ no compression, and **2,306.827818 s** with both enabled. Q9 timed out only in
 the first condition; all 22 queries validated in the other two. Compression
 reduced the complete-suite total by **8.59%** relative to proactive spilling
 alone. Earlier cache-ON / 600-second results remain separate.
+
+To repeat these three conditions at **64 GiB**, use
+`--cache-off-64gib-from /path/to/original-ablation-output` instead, with a new
+output directory and fresh owned NVMe scratch directory. This selects only
+the three 64 GiB cases (68,719,476,736 bytes), Q1–Q22 once per case, with the
+same cache-OFF policy, 1,800-second timeout, validation and timeout continuation.
+The pinned engine, input data and other YAML fields remain identical.

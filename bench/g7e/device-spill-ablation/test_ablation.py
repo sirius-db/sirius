@@ -70,6 +70,35 @@ class AblationTests(unittest.TestCase):
         self.assertEqual(result["reported_sum_s"], ">1821.000000")
         self.assertIsNone(result["sum_s"])
 
+    def test_cache_off_64gib_selects_only_three_requested_cases(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            study.main(
+                [
+                    "--source-dir",
+                    "/none",
+                    "--input",
+                    "s3://unused/prefix",
+                    "--references",
+                    "/none",
+                    "--output",
+                    "/none",
+                    "--cache-off-64gib-from",
+                    "/old",
+                    "--dry-run",
+                ]
+            )
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["cases"], study.cases()[3:6])
+        self.assertEqual(plan["queries"], list(range(1, 23)))
+        self.assertEqual(plan["execution_mode"], "64gib_cache_off_trio")
+        self.assertEqual(plan["query_timeout_s"], 1800)
+        self.assertIs(plan["enable_external_file_cache"], False)
+        for text in plan["configs"].values():
+            gpu = yaml.safe_load(text)["sirius"]["memory"]["gpu"]
+            self.assertEqual(gpu["usage_limit_bytes"], 68719476736)
+            self.assertNotIn("usage_limit_fraction", gpu)
+
     def test_proactive_pair_selects_only_the_two_32gib_cases(self):
         planned, selected = study.scope(False, proactive_pair=True)
         self.assertEqual(planned, study.cases()[1:3])
