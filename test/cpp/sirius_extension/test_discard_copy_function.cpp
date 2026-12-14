@@ -29,6 +29,7 @@
 
 #include <duckdb.hpp>
 #include <duckdb/parser/parsed_data/copy_info.hpp>
+#include <duckdb/planner/operator/logical_copy_to_file.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -203,6 +204,25 @@ TEST_CASE("sirius_discard leaves an existing target alone", "[discard_copy_funct
     CHECK(copied_rows(*result) == 3000);
     CHECK(entry_count(dir) == 0);
   }
+}
+
+// DuckDB's COPY operator removes an output path that did not exist when the query started if the
+// query fails. The format creates nothing, so the operator must not be given the statement's path.
+TEST_CASE("sirius_discard gives DuckDB's COPY operator the null device", "[discard_copy_function]")
+{
+  sirius::test::scratch_dir dir("discard_copy");
+  discard_db db;
+
+  auto const plan = db.con.ExtractPlan("COPY (SELECT range FROM range(10)) TO " +
+                                       dir.file_literal("absent") + " (FORMAT sirius_discard)");
+  REQUIRE(plan != nullptr);
+  duckdb::LogicalOperator const* node = plan.get();
+  while (node->type != duckdb::LogicalOperatorType::LOGICAL_COPY_TO_FILE) {
+    REQUIRE(node->children.size() == 1);
+    node = node->children[0].get();
+  }
+  CHECK(node->Cast<duckdb::LogicalCopyToFile>().file_path == "/dev/null");
+  CHECK(entry_count(dir) == 0);
 }
 
 TEST_CASE("sirius_discard options", "[discard_copy_function]")

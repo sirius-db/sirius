@@ -36,6 +36,8 @@ namespace op {
 namespace {
 
 constexpr const char* kCheckOrderOption = "check_order";
+//! The path DuckDB's COPY operator is given, whatever path the statement names.
+constexpr const char* kNullDevicePath = "/dev/null";
 
 bool parse_boolean_option(const duckdb::Identifier& name,
                           const duckdb::vector<duckdb::Value>& values)
@@ -80,6 +82,9 @@ duckdb::unique_ptr<discard_copy_bind_data> bind_discard_options(
 //! Binds the whole COPY instead of DuckDB's generic COPY TO binder. That binder writes to a
 //! temporary file and renames it when the target already exists as a file, which fails for a
 //! format that writes nothing; here the output settings are fixed so DuckDB touches no path.
+//! DuckDB's COPY operator removes an output path that did not exist when the query started if
+//! the query fails, so it is given the null device, which it keeps, and never the statement's
+//! path.
 duckdb::BoundStatement discard_copy_plan(duckdb::Binder& binder, duckdb::CopyStatement& stmt)
 {
   auto node_copy   = stmt.info->select_statement->Copy();
@@ -88,13 +93,12 @@ duckdb::BoundStatement discard_copy_plan(duckdb::Binder& binder, duckdb::CopySta
 
   auto names = select_node.names;
   duckdb::QueryResult::DeduplicateColumns(names);
-  auto file_path = stmt.info->file_path;
 
   auto copy            = duckdb::make_uniq<duckdb::LogicalCopyToFile>(get_discard_copy_function(),
                                                            std::move(bind_data),
                                                            std::move(stmt.info),
                                                            binder.GenerateTableIndex());
-  copy->file_path      = std::move(file_path);
+  copy->file_path      = kNullDevicePath;
   copy->use_tmp_file   = false;
   copy->overwrite_mode = duckdb::CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;
   copy->per_thread_output       = false;
