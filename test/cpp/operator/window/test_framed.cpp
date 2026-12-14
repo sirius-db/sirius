@@ -825,6 +825,28 @@ TEST_CASE("framed window plan shares work and is decided from types alone", "[wi
           types, {0}, ascending({1}), {{function::sum, 3, offset}})) == columns{3, 1});
   CHECK(sirius::op::logical_type_columns(sirius::op::plan_framed_window(
           types, {0}, ascending({1}), {{function::sum, 3, running}})) == columns{3});
+  // Sparse, reordered, and repeated input column references are compacted in one pass.
+  {
+    std::vector<cudf::data_type> const wide_types{cudf::data_type{type_id::FLOAT64},
+                                                  cudf::data_type{type_id::INT32},
+                                                  cudf::data_type{type_id::INT32},
+                                                  cudf::data_type{type_id::STRING},
+                                                  cudf::data_type{type_id::INT32},
+                                                  cudf::data_type{type_id::DECIMAL128, -2}};
+    auto const sparse =
+      sirius::op::plan_framed_window(wide_types,
+                                     {4, 4},
+                                     ascending({2}),
+                                     {{function::sum, 2, offset}, {function::sum, 5, running}});
+    CHECK(sparse.input_columns == columns{4, 2, 5});
+    CHECK(sparse.group_columns == columns{0, 0});
+    CHECK(sparse.order.columns == columns{1});
+    CHECK(sparse.argument_columns == columns{1, 2});
+    CHECK(sparse.input_group_columns() == columns{4, 4});
+    CHECK(sparse.input_order().columns == columns{2});
+    CHECK(sirius::op::active_logical_type_columns(sparse) == columns{1, 2});
+    CHECK(sirius::op::logical_type_columns(sparse) == columns{2, 5});
+  }
   // Huge ROWS offsets are clamped so that cuDF's bound arithmetic cannot overflow.
   auto const huge = sirius::op::plan_framed_window(
     types,

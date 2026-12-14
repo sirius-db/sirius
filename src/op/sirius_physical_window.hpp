@@ -194,6 +194,7 @@ class sirius_physical_window : public sirius_physical_operator {
   };
 
   struct framed_mode {
+    window_order input_order;
     framed_window_plan plan;
     framed_cut_mode cut_mode;
     std::size_t next_partition = 0;

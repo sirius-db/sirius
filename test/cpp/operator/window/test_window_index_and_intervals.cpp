@@ -601,7 +601,7 @@ TEST_CASE("planned ghost slices preserve exact frame-member row IDs across cut p
         per_primary[b].push_back({b, 0, descs[b].rows});
         for (auto const& target : source_plans[b]) {
           auto const intervals = resolve_batch_slices_on_device(
-            descs[b], target.requests, plan, batch_views[b], stream, mr);
+            descs[b], target.requests, plan, batch_views[b].select(plan.input_columns), stream, mr);
           for (auto const& [lo, hi] : intervals) {
             per_primary[target.target_primary].push_back({b, lo, hi});
           }
@@ -625,8 +625,10 @@ TEST_CASE("planned ghost slices preserve exact frame-member row IDs across cut p
                ++r) {
             concat_rows.push_back(rows[static_cast<std::size_t>(r)]);
           }
-          concat_views.push_back(
-            cudf::slice(batch_views[e.source_batch], {e.begin_row, e.end_row}, stream).front());
+          concat_views.push_back(cudf::slice(batch_views[e.source_batch].select(plan.input_columns),
+                                             {e.begin_row, e.end_row},
+                                             stream)
+                                   .front());
         }
         for (std::size_t i = 1; i < concat_rows.size(); ++i) {
           REQUIRE(concat_rows[i - 1].row_id < concat_rows[i].row_id);
@@ -646,7 +648,7 @@ TEST_CASE("planned ghost slices preserve exact frame-member row IDs across cut p
         }
 
         auto concat_table = cudf::concatenate(concat_views, stream, mr);
-        auto eval         = evaluate_framed_window(
+        auto eval         = evaluate_active_framed_window(
           plan, concat_table->view(), cursor_offset, cursor_rows, stream, mr);
         for (cudf::size_type out_col = 0; out_col < uncut_eval->num_columns(); ++out_col) {
           auto expected_slice =
@@ -780,7 +782,7 @@ TEST_CASE(
       per_primary[b].push_back({b, {0, descs[b].rows}});
       for (auto const& t : source_plans[b]) {
         for (auto const& iv : resolve_batch_slices_on_device(
-               descs[b], t.requests, plan, batch_views[b], stream, mr)) {
+               descs[b], t.requests, plan, batch_views[b].select(plan.input_columns), stream, mr)) {
           per_primary[t.target_primary].push_back({b, iv});
         }
       }
@@ -793,11 +795,13 @@ TEST_CASE(
       cudf::size_type cursor_offset = 0;
       for (auto const& [b, iv] : entries) {
         if (b < p) { cursor_offset += (iv.second - iv.first); }
-        views.push_back(cudf::slice(batch_views[b], {iv.first, iv.second}, stream).front());
+        views.push_back(
+          cudf::slice(batch_views[b].select(plan.input_columns), {iv.first, iv.second}, stream)
+            .front());
       }
       auto concat = cudf::concatenate(views, stream, mr);
-      auto eval =
-        evaluate_framed_window(plan, concat->view(), cursor_offset, descs[p].rows, stream, mr);
+      auto eval   = evaluate_active_framed_window(
+        plan, concat->view(), cursor_offset, descs[p].rows, stream, mr);
       for (cudf::size_type c = 0; c < uncut_eval->num_columns(); ++c) {
         auto exp =
           cudf::slice(uncut_eval->view().column(c), {cuts[p], cuts[p + 1]}, stream).front();

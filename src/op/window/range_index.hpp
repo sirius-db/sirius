@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include "duckdb/common/vector.hpp"
-#include "helper/logical_type.hpp"
 #include "op/window/framed.hpp"
 #include "op/window/key_value.hpp"
 
@@ -38,19 +36,6 @@
 #include <vector>
 
 namespace sirius::op {
-
-/**
- * @brief Active column projection and remapped framed window plan shared by ghost slicing and
- * window evaluation.
- */
-struct active_framed_layout {
-  std::vector<cudf::size_type> active_slots;
-  std::vector<std::optional<cudf::data_type>> restore_active;
-  framed_window_plan active_plan;
-};
-
-[[nodiscard]] active_framed_layout make_active_framed_layout(
-  framed_window_plan const& plan, duckdb::vector<logical_type> const& prepared_types);
 
 /// Construct the order-key bound reached from non-NULL @p order_key by @p endpoint (`is_start`
 /// names which side of the frame @p endpoint came from) under @p direction.
@@ -142,13 +127,14 @@ struct window_target_slice_plan {
 [[nodiscard]] std::vector<std::vector<window_target_slice_plan>> build_source_ghost_plans(
   std::span<window_range_descriptor const> descriptors, framed_window_plan const& plan);
 
-/// Resolve a target's ghost requests against source batch `source_desc`'s device `batch_table`,
-/// returning sorted, non-overlapping, non-empty `[begin_row, end_row)` intervals.
+/// Resolve a target's ghost requests against source batch `source_desc`'s active device projection
+/// `active_batch_table` (`raw_table.select(plan.input_columns)`), returning sorted,
+/// non-overlapping, non-empty `[begin_row, end_row)` intervals.
 [[nodiscard]] std::vector<std::pair<cudf::size_type, cudf::size_type>>
 resolve_batch_slices_on_device(window_range_descriptor const& source_desc,
                                std::span<window_slice_request::kind_t const> requests,
                                framed_window_plan const& plan,
-                               cudf::table_view batch_table,
+                               cudf::table_view active_batch_table,
                                ::cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr);
 

@@ -16,8 +16,6 @@
 
 #include "op/window/range_index.hpp"
 
-#include "cudf/cudf_utils.hpp"
-
 #include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
@@ -103,59 +101,6 @@ cudf::size_type device_bound(cudf::table_view haystack_keys,
 }
 
 }  // namespace
-
-active_framed_layout make_active_framed_layout(framed_window_plan const& plan,
-                                               duckdb::vector<logical_type> const& prepared_types)
-{
-  std::vector<cudf::size_type> slots;
-  auto const add = [&](cudf::size_type slot) {
-    if (std::find(slots.begin(), slots.end(), slot) == slots.end()) { slots.push_back(slot); }
-  };
-  for (auto const s : plan.group_columns) {
-    add(s);
-  }
-  for (auto const s : plan.order.columns) {
-    add(s);
-  }
-  for (auto const s : plan.argument_columns) {
-    add(s);
-  }
-  for (auto const& val : plan.values) {
-    add(val.input_column);
-  }
-  std::sort(slots.begin(), slots.end());
-
-  auto const remap = [&](cudf::size_type slot) {
-    auto const it = std::lower_bound(slots.begin(), slots.end(), slot);
-    return static_cast<cudf::size_type>(it - slots.begin());
-  };
-
-  auto remapped = plan;
-  for (auto& s : remapped.group_columns) {
-    s = remap(s);
-  }
-  for (auto& s : remapped.order.columns) {
-    s = remap(s);
-  }
-  for (auto& s : remapped.argument_columns) {
-    s = remap(s);
-  }
-  for (auto& val : remapped.values) {
-    val.input_column = remap(val.input_column);
-  }
-
-  auto const logical_cols = logical_type_columns(plan);
-  std::vector<std::optional<cudf::data_type>> restore_active;
-  restore_active.reserve(slots.size());
-  for (auto const slot : slots) {
-    if (std::find(logical_cols.begin(), logical_cols.end(), slot) != logical_cols.end()) {
-      restore_active.push_back(require_cudf_type(prepared_types[static_cast<std::size_t>(slot)]));
-    } else {
-      restore_active.push_back(std::nullopt);
-    }
-  }
-  return {std::move(slots), std::move(restore_active), std::move(remapped)};
-}
 
 std::optional<window_key_value> offset_range_endpoint_value(
   window_key_value const& order_key,
@@ -455,11 +400,14 @@ std::vector<std::pair<cudf::size_type, cudf::size_type>> resolve_batch_slices_on
   window_range_descriptor const& source_desc,
   std::span<window_slice_request::kind_t const> requests,
   framed_window_plan const& plan,
-  cudf::table_view batch_table,
+  cudf::table_view active_batch_table,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
-  auto const num_rows = batch_table.num_rows();
+  if (static_cast<std::size_t>(active_batch_table.num_columns()) != plan.input_columns.size()) {
+    throw std::invalid_argument("Window slice resolution table width differs from plan");
+  }
+  auto const num_rows = active_batch_table.num_rows();
   if (requests.empty() || num_rows <= 0) { return {}; }
   for (auto const& kind : requests) {
     if (std::holds_alternative<window_slice_request::whole_batch>(kind)) { return {{0, num_rows}}; }
@@ -485,7 +433,7 @@ std::vector<std::pair<cudf::size_type, cudf::size_type>> resolve_batch_slices_on
     if (auto const* sub = std::get_if<window_slice_request::row_subrange>(&kind)) {
       intervals.emplace_back(sub->begin_row, sub->end_row);
     } else if (auto const* gb = std::get_if<window_slice_request::group_boundary>(&kind)) {
-      auto const group_view = batch_table.select(spec.group_columns);
+      auto const group_view = active_batch_table.select(spec.group_columns);
       if (gb->suffix) {
         auto lb =
           gb->group_key.empty()
@@ -503,14 +451,14 @@ std::vector<std::pair<cudf::size_type, cudf::size_type>> resolve_batch_slices_on
       }
     } else {
       auto const& kr       = std::get<window_slice_request::key_range>(kind);
-      auto const full_view = batch_table.select(full_cols);
+      auto const full_view = active_batch_table.select(full_cols);
       cudf::size_type lo   = 0;
       if (kr.lower) {
         if (compare_window_keys(spec, source_desc.first_key, *kr.lower) < 0) {
           lo = device_bound(full_view, *kr.lower, full_orders, full_nulls, false, stream, mr);
         }
       } else if (!kr.group_key.empty() && !has_group_prefix(source_desc.first_key, kr.group_key)) {
-        lo = device_bound(batch_table.select(spec.group_columns),
+        lo = device_bound(active_batch_table.select(spec.group_columns),
                           kr.group_key,
                           group_orders,
                           group_nulls,
@@ -525,7 +473,7 @@ std::vector<std::pair<cudf::size_type, cudf::size_type>> resolve_batch_slices_on
           hi = device_bound(full_view, *kr.upper, full_orders, full_nulls, true, stream, mr);
         }
       } else if (!kr.group_key.empty() && !has_group_prefix(source_desc.last_key, kr.group_key)) {
-        hi = device_bound(batch_table.select(spec.group_columns),
+        hi = device_bound(active_batch_table.select(spec.group_columns),
                           kr.group_key,
                           group_orders,
                           group_nulls,

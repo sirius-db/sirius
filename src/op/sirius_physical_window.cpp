@@ -19,7 +19,6 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "op/key_preparation.hpp"
-#include "op/window/range_index.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
@@ -139,22 +138,22 @@ sirius_physical_window::sirius_physical_window(duckdb::vector<logical_type> outp
   : sirius_physical_operator(TYPE, std::move(output_types), estimated_cardinality),
     _prepared_types(std::move(prepared_types)),
     _input_width(input_width),
-    _partition_columns(plan.group_columns),
-    _mode(framed_mode{std::move(plan), cut_mode})
+    _partition_columns(plan.input_group_columns()),
+    _mode(framed_mode{plan.input_order(), std::move(plan), cut_mode})
 {
-  auto const& framed    = std::get<framed_mode>(_mode).plan;
+  auto const& mode      = std::get<framed_mode>(_mode);
+  auto const& framed    = mode.plan;
   auto const valid_slot = [&](cudf::size_type slot) {
     return slot >= 0 && static_cast<std::size_t>(slot) < _prepared_types.size();
   };
-  bool const missing_cut_keys = cut_mode == framed_cut_mode::partition_keys
-                                  ? _partition_columns.empty()
-                                  : (_partition_columns.empty() && framed.order.columns.empty());
+  bool const missing_cut_keys =
+    cut_mode == framed_cut_mode::partition_keys
+      ? _partition_columns.empty()
+      : (_partition_columns.empty() && mode.input_order.columns.empty());
   if (framed.outputs.empty() || missing_cut_keys ||
-      framed.order.directions.size() != framed.order.columns.size() ||
-      framed.order.nulls.size() != framed.order.columns.size() ||
-      !std::all_of(_partition_columns.begin(), _partition_columns.end(), valid_slot) ||
-      !std::all_of(framed.order.columns.begin(), framed.order.columns.end(), valid_slot) ||
-      !std::all_of(framed.argument_columns.begin(), framed.argument_columns.end(), valid_slot)) {
+      mode.input_order.directions.size() != mode.input_order.columns.size() ||
+      mode.input_order.nulls.size() != mode.input_order.columns.size() ||
+      !std::all_of(framed.input_columns.begin(), framed.input_columns.end(), valid_slot)) {
     throw std::invalid_argument("Window key, order key or argument is outside its prepared schema");
   }
   if (_input_width > _prepared_types.size() ||
@@ -177,7 +176,7 @@ window_order const& sirius_physical_window::order() const
   static window_order const unordered{};
   if (auto const* ranking = std::get_if<ranking_mode>(&_mode)) { return ranking->order; }
   if (auto const* cumulative = std::get_if<cumulative_mode>(&_mode)) { return cumulative->order; }
-  if (auto const* framed = std::get_if<framed_mode>(&_mode)) { return framed->plan.order; }
+  if (auto const* framed = std::get_if<framed_mode>(&_mode)) { return framed->input_order; }
   return unordered;
 }
 
@@ -199,11 +198,11 @@ std::vector<std::optional<cudf::data_type>> sirius_physical_window::restore_key_
     return require_cudf_type(_prepared_types[static_cast<std::size_t>(slot)]);
   };
   std::vector<std::optional<cudf::data_type>> out;
-  out.reserve(_partition_columns.size() + framed->plan.order.columns.size());
+  out.reserve(_partition_columns.size() + framed->input_order.columns.size());
   for (auto const slot : _partition_columns) {
     out.push_back(needs_logical(slot));
   }
-  for (auto const slot : framed->plan.order.columns) {
+  for (auto const slot : framed->input_order.columns) {
     out.push_back(needs_logical(slot));
   }
   return out;
@@ -355,19 +354,18 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
     throw std::runtime_error("Window input and results exceed GPU memory capacity");
   }
 
-  auto const layout = make_active_framed_layout(framed.plan, _prepared_types);
+  auto const selected = primary_table.select(framed.plan.input_columns);
+  std::vector<cudf::column_view> active_cols(selected.begin(), selected.end());
   std::vector<std::unique_ptr<cudf::column>> restored_owners;
-  std::vector<cudf::column_view> primary_cols(primary_table.begin(), primary_table.end());
-  for (std::size_t i = 0; i < layout.active_slots.size(); ++i) {
-    if (!layout.restore_active[i]) { continue; }
-    auto const slot = layout.active_slots[i];
-    if (auto col =
-          restore_prepared_key(primary_cols[slot], *layout.restore_active[i], stream, mr)) {
-      primary_cols[slot] = col->view();
+  for (auto const d : active_logical_type_columns(framed.plan)) {
+    auto const orig   = framed.plan.input_columns.at(static_cast<std::size_t>(d));
+    auto const target = require_cudf_type(_prepared_types[static_cast<std::size_t>(orig)]);
+    if (auto col = restore_prepared_key(active_cols[d], target, stream, mr)) {
+      active_cols[d] = col->view();
       restored_owners.push_back(std::move(col));
     }
   }
-  auto const primary_active = cudf::table_view(primary_cols).select(layout.active_slots);
+  cudf::table_view const primary_active(active_cols);
 
   constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
   std::vector<cudf::table_view> slice_views;
@@ -392,7 +390,7 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
     eval_view    = concat_table->view();
   }
   std::shared_ptr<cudf::table> results =
-    evaluate_framed_window(layout.active_plan, eval_view, cursor_offset, cursor_rows, stream, mr);
+    evaluate_active_framed_window(framed.plan, eval_view, cursor_offset, cursor_rows, stream, mr);
   concat_table.reset();
 
   for (std::size_t i = 0; i < ro_batches.size(); ++i) {

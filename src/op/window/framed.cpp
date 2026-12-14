@@ -31,6 +31,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace sirius::op {
@@ -177,9 +178,10 @@ plan_type::frame_strategy frame_strategy(window_frame const& frame,
 // Builds a plan, sharing value columns, frames and requests between aggregates.
 class plan_builder {
  public:
-  plan_builder(std::vector<cudf::data_type> const& input_types, window_order const& order)
-    : aggregates(input_types, plan), _input_types(input_types), _order(order)
+  plan_builder(std::vector<cudf::data_type> const& input_types, window_order order)
+    : aggregates(input_types, plan), _input_types(input_types)
   {
+    plan.order = std::move(order);
   }
 
   // The requests of the frame for @p frame.
@@ -188,7 +190,7 @@ class plan_builder {
     auto found = std::find(_frames.begin(), _frames.end(), frame);
     if (found != _frames.end()) { return plan.frames[found - _frames.begin()].requests; }
     _frames.push_back(frame);
-    plan.frames.push_back({frame, frame_strategy(frame, _order, _input_types), {}});
+    plan.frames.push_back({frame, frame_strategy(frame, plan.order, _input_types), {}});
     return plan.frames.back().requests;
   }
 
@@ -197,7 +199,6 @@ class plan_builder {
 
  private:
   std::vector<cudf::data_type> const& _input_types;
-  window_order const& _order;
   std::vector<window_frame> _frames;
 };
 
@@ -409,9 +410,12 @@ class frame_runner {
   std::vector<std::size_t> const* _members = nullptr;
 };
 
-// Throws unless @p input has the columns the plan reads, with the types it was built for.
+// Throws unless @p input matches @p plan's active column schema.
 void check_input(plan_type const& plan, cudf::table_view input)
 {
+  if (static_cast<std::size_t>(input.num_columns()) != plan.input_columns.size()) {
+    throw std::invalid_argument("Window active input width differs from its plan");
+  }
   auto indices = plan.group_columns;
   indices.insert(indices.end(), plan.order.columns.begin(), plan.order.columns.end());
   detail::check_window_input(plan, indices, input);
@@ -425,35 +429,76 @@ void check_input(plan_type const& plan, cudf::table_view input)
 
 }  // namespace
 
+std::vector<cudf::size_type> framed_window_plan::input_group_columns() const
+{
+  std::vector<cudf::size_type> out;
+  out.reserve(group_columns.size());
+  for (auto const d : group_columns) {
+    out.push_back(input_columns.at(static_cast<std::size_t>(d)));
+  }
+  return out;
+}
+
+window_order framed_window_plan::input_order() const
+{
+  window_order out = order;
+  for (auto& d : out.columns) {
+    d = input_columns.at(static_cast<std::size_t>(d));
+  }
+  return out;
+}
+
 framed_window_plan plan_framed_window(std::vector<cudf::data_type> const& input_types,
                                       std::vector<cudf::size_type> const& group_columns,
                                       window_order const& order,
                                       std::vector<framed_aggregate> const& aggregates)
 {
   if (aggregates.empty()) { throw std::invalid_argument("Window requires at least one aggregate"); }
-  auto const check_index = [&](cudf::size_type index) {
-    detail::check_window_column(input_types, index);
-  };
-  for (auto index : group_columns) {
-    check_index(index);
-  }
   if (order.directions.size() != order.columns.size() ||
       order.nulls.size() != order.columns.size()) {
     throw std::invalid_argument("Window order has mismatched lengths");
   }
-  for (auto index : order.columns) {
-    check_index(index);
+
+  std::unordered_map<cudf::size_type, cudf::size_type> column_map;
+  std::vector<cudf::size_type> input_columns;
+  std::vector<cudf::data_type> active_types;
+  auto const remap = [&](cudf::size_type index) {
+    detail::check_window_column(input_types, index);
+    auto const [it, inserted] =
+      column_map.try_emplace(index, static_cast<cudf::size_type>(input_columns.size()));
+    if (inserted) {
+      input_columns.push_back(index);
+      active_types.push_back(input_types[static_cast<std::size_t>(index)]);
+    }
+    return it->second;
+  };
+
+  std::vector<cudf::size_type> dense_groups;
+  dense_groups.reserve(group_columns.size());
+  for (auto const index : group_columns) {
+    dense_groups.push_back(remap(index));
   }
 
-  plan_builder builder(input_types, order);
-  builder.plan.group_columns = group_columns;
-  builder.plan.order         = order;
+  window_order dense_order = order;
+  for (auto& index : dense_order.columns) {
+    index = remap(index);
+  }
+
+  std::vector<cudf::size_type> dense_arguments;
+  dense_arguments.reserve(aggregates.size());
   for (auto const& requested : aggregates) {
-    auto const function = normalize_window_aggregate(requested.function);
-    auto const input    = requested.argument_column;
-    check_index(input);
+    dense_arguments.push_back(remap(requested.argument_column));
+  }
+
+  plan_builder builder(active_types, std::move(dense_order));
+  builder.plan.input_columns = std::move(input_columns);
+  builder.plan.group_columns = std::move(dense_groups);
+  for (std::size_t i = 0; i < aggregates.size(); ++i) {
+    auto const& requested = aggregates[i];
+    auto const function   = normalize_window_aggregate(requested.function);
+    auto const input      = dense_arguments[i];
     validate(requested.frame, order.columns.size());
-    auto const type = input_types[input];
+    auto const type = active_types[static_cast<std::size_t>(input)];
     if ((function == aggregate_id::min || function == aggregate_id::max) &&
         type.id() != cudf::type_id::STRING &&
         !cudf::is_valid_rolling_aggregation(
@@ -478,7 +523,7 @@ framed_window_plan plan_framed_window(std::vector<cudf::data_type> const& input_
   return std::move(builder.plan);
 }
 
-std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan)
+std::vector<cudf::size_type> active_logical_type_columns(framed_window_plan const& plan)
 {
   auto columns          = plan.argument_columns;
   auto const has_offset = std::any_of(plan.frames.begin(), plan.frames.end(), [](auto const& f) {
@@ -491,15 +536,24 @@ std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan
   return columns;
 }
 
-std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
-                                                    cudf::table_view sorted_input,
-                                                    cudf::size_type cursor_offset,
-                                                    cudf::size_type cursor_rows,
-                                                    ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan)
 {
-  check_input(plan, sorted_input);
-  auto const num_rows = sorted_input.num_rows();
+  auto columns = active_logical_type_columns(plan);
+  for (auto& d : columns) {
+    d = plan.input_columns.at(static_cast<std::size_t>(d));
+  }
+  return columns;
+}
+
+std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan const& plan,
+                                                           cudf::table_view active_sorted_input,
+                                                           cudf::size_type cursor_offset,
+                                                           cudf::size_type cursor_rows,
+                                                           ::cuda::stream_ref stream,
+                                                           rmm::device_async_resource_ref mr)
+{
+  check_input(plan, active_sorted_input);
+  auto const num_rows = active_sorted_input.num_rows();
   if (cursor_offset < 0 || cursor_rows < 0 || cursor_offset + cursor_rows > num_rows) {
     throw std::invalid_argument("Window cursor slice is outside sorted_input");
   }
@@ -512,11 +566,11 @@ std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& pl
   }
 
   // 1. Prepare the value columns.
-  auto values = detail::prepare_window_values(plan, sorted_input, stream, mr);
+  auto values = detail::prepare_window_values(plan, active_sorted_input, stream, mr);
 
   // 2. Run the requests, frame by frame.
   std::vector<std::unique_ptr<cudf::column>> results(plan.requests.size());
-  frame_runner runner(plan, sorted_input, values, results, stream, mr);
+  frame_runner runner(plan, active_sorted_input, values, results, stream, mr);
   for (auto const& frame : plan.frames) {
     runner.run(frame);
   }
@@ -542,7 +596,13 @@ std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& pl
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
-  return evaluate_framed_window(plan, sorted_input, 0, sorted_input.num_rows(), stream, mr);
+  for (auto const col : plan.input_columns) {
+    if (col < 0 || col >= sorted_input.num_columns()) {
+      throw std::invalid_argument("Window column is outside the input table");
+    }
+  }
+  return evaluate_active_framed_window(
+    plan, sorted_input.select(plan.input_columns), 0, sorted_input.num_rows(), stream, mr);
 }
 
 std::unique_ptr<cudf::table> evaluate_framed_window(

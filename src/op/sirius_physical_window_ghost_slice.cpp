@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_window_ghost_slice.hpp"
 
+#include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "op/key_preparation.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
@@ -39,7 +40,6 @@ sirius_physical_window_ghost_slice::sirius_physical_window_ghost_slice(
   : sirius_physical_operator(TYPE, prepared_types, estimated_cardinality),
     _prepared_types(std::move(prepared_types)),
     _plan(std::move(plan)),
-    _active_layout(make_active_framed_layout(_plan, _prepared_types)),
     _range_index(std::move(range_index))
 {
   if (!_range_index) {
@@ -112,50 +112,36 @@ std::unique_ptr<operator_data> sirius_physical_window_ghost_slice::execute(
     throw std::invalid_argument("WINDOW_GHOST_SLICE input width does not match prepared schema");
   }
 
-  auto const full_key_cols = window_key_spec{_plan.group_columns, _plan.order}.columns();
-  std::vector<std::unique_ptr<cudf::column>> restored_keys;
-  std::vector<cudf::column_view> search_cols(raw_table.begin(), raw_table.end());
-  for (std::size_t i = 0; i < _active_layout.active_slots.size(); ++i) {
-    if (!_active_layout.restore_active[i]) { continue; }
-    auto const slot = _active_layout.active_slots[i];
-    if (std::find(full_key_cols.begin(), full_key_cols.end(), slot) != full_key_cols.end()) {
-      if (auto col = restore_prepared_key(
-            search_cols[slot], *_active_layout.restore_active[i], stream, mr)) {
-        search_cols[slot] = col->view();
-        restored_keys.push_back(std::move(col));
-      }
+  auto const selected = raw_table.select(_plan.input_columns);
+  std::vector<cudf::column_view> active_cols(selected.begin(), selected.end());
+  std::unique_ptr<cudf::column> restored_order_key;
+  std::optional<cudf::size_type> restored_order_dense;
+  auto const has_offset = std::any_of(_plan.frames.begin(), _plan.frames.end(), [](auto const& f) {
+    return std::holds_alternative<framed_window_plan::offset_range_frame>(f.strategy);
+  });
+  if (has_offset) {
+    auto const d      = _plan.order.columns[0];
+    auto const orig   = _plan.input_columns.at(static_cast<std::size_t>(d));
+    auto const target = require_cudf_type(_prepared_types[static_cast<std::size_t>(orig)]);
+    if (auto col = restore_prepared_key(active_cols[d], target, stream, mr)) {
+      active_cols[d]       = col->view();
+      restored_order_key   = std::move(col);
+      restored_order_dense = d;
     }
   }
-  cudf::table_view const search_table(search_cols);
-  auto const active_source = search_table.select(_active_layout.active_slots);
-
-  auto const materialize_active = [&](cudf::table_view view) {
-    std::vector<std::unique_ptr<cudf::column>> cols;
-    cols.reserve(_active_layout.active_slots.size());
-    for (std::size_t i = 0; i < _active_layout.active_slots.size(); ++i) {
-      auto const col_view = view.column(static_cast<cudf::size_type>(i));
-      if (_active_layout.restore_active[i]) {
-        if (auto widened =
-              restore_prepared_key(col_view, *_active_layout.restore_active[i], stream, mr)) {
-          cols.push_back(std::move(widened));
-          continue;
-        }
-      }
-      cols.push_back(std::make_unique<cudf::column>(col_view, stream, mr));
-    }
-    return std::make_unique<cudf::table>(std::move(cols));
-  };
+  cudf::table_view const active_source(active_cols);
+  auto const logical_active = active_logical_type_columns(_plan);
 
   for (auto const& target : targets) {
     auto const intervals =
-      resolve_batch_slices_on_device(descs[b], target.requests, _plan, search_table, stream, mr);
+      resolve_batch_slices_on_device(descs[b], target.requests, _plan, active_source, stream, mr);
     if (intervals.empty()) { continue; }
 
     std::unique_ptr<cudf::table> ghost_table;
     if (intervals.size() == 1) {
       auto const sub_view =
         cudf::slice(active_source, {intervals[0].first, intervals[0].second}, stream).front();
-      ghost_table = materialize_active(sub_view);
+      ghost_table = std::make_unique<cudf::table>(sub_view, stream, mr);
     } else {
       std::vector<cudf::size_type> flat_bounds;
       flat_bounds.reserve(intervals.size() * 2);
@@ -164,17 +150,18 @@ std::unique_ptr<operator_data> sirius_physical_window_ghost_slice::execute(
         flat_bounds.push_back(hi);
       }
       auto const sub_views = cudf::slice(active_source, flat_bounds, stream);
-      auto concatenated    = cudf::concatenate(sub_views, stream, mr);
-      auto cols            = concatenated->release();
-      for (std::size_t i = 0; i < _active_layout.active_slots.size(); ++i) {
-        if (!_active_layout.restore_active[i]) { continue; }
-        if (auto widened = restore_prepared_key(
-              cols[i]->view(), *_active_layout.restore_active[i], stream, mr)) {
-          cols[i] = std::move(widened);
-        }
-      }
-      ghost_table = std::make_unique<cudf::table>(std::move(cols));
+      ghost_table          = cudf::concatenate(sub_views, stream, mr);
     }
+    auto cols = ghost_table->release();
+    for (auto const d : logical_active) {
+      if (restored_order_dense && d == *restored_order_dense) { continue; }
+      auto const orig   = _plan.input_columns.at(static_cast<std::size_t>(d));
+      auto const target = require_cudf_type(_prepared_types[static_cast<std::size_t>(orig)]);
+      if (auto widened = restore_prepared_key(cols[d]->view(), target, stream, mr)) {
+        cols[d] = std::move(widened);
+      }
+    }
+    ghost_table = std::make_unique<cudf::table>(std::move(cols));
 
     out_batches.push_back(
       make_data_batch(std::move(ghost_table), space, stream, batch_telemetry()));

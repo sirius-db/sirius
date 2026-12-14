@@ -139,7 +139,6 @@ class sirius_physical_window_ghost_slice : public sirius_physical_operator {
  private:
   duckdb::vector<logical_type> _prepared_types;
   framed_window_plan _plan;
-  active_framed_layout _active_layout;
   std::shared_ptr<window_range_index> _range_index;
   std::optional<std::vector<std::vector<window_target_slice_plan>>> _source_plans;
   std::size_t _next_source_index = 0;

@@ -906,7 +906,8 @@ TEST_CASE("framed window planning records the frame of each aggregate", "[planne
   CHECK(plan.order.nulls[0] ==
         to_cudf_null_order(duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_FIRST));
   REQUIRE(plan.framed_plan);
-  CHECK(plan.framed_plan->group_columns ==
+  CHECK(plan.framed_plan->group_columns == std::vector<cudf::size_type>{0});
+  CHECK(plan.framed_plan->input_group_columns() ==
         std::vector<cudf::size_type>{static_cast<cudf::size_type>(plan.partition_slots[0])});
 }
 
