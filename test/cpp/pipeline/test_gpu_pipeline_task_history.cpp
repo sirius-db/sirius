@@ -2539,7 +2539,7 @@ TEST_CASE("scan read retirement records its wait on the prepared error",
   auto const prepared = detail::prepare_unjoined_failure();
   auto state          = std::make_unique<int>(7);
   try {
-    detail::retire_reads(state, stream.view(), prepared, faults, false);
+    detail::retire_reads(state, stream, prepared, faults, false);
     FAIL("expected unconfirmed completion");
   } catch (sirius::unjoined_gpu_work const& error) {
     CHECK(error.point() == sirius::gpu_completion_point::scan_read);

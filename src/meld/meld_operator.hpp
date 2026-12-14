@@ -16,9 +16,21 @@
 
 #pragma once
 
-// TODO: Remove with the cudf port patch and CMake workaround after cudf#24173 ships.
-// cuDF 26.10 needs <variant> before its AST header.
-// clang-format off
-#include <variant>  // IWYU pragma: keep
-#include <cudf/ast/expressions.hpp>  // IWYU pragma: export
-// clang-format on
+namespace sirius::meld {
+
+/**
+ * @brief An operator a Meld unit computes, which the meld_units pass put in place of the Sirius
+ * operator of its kind.
+ *
+ * Each derives from the operator it stands in for as well, so that it is of that kind to the rest
+ * of Sirius.
+ */
+class meld_operator {
+ public:
+  meld_operator()                                = default;
+  meld_operator(meld_operator const&)            = delete;
+  meld_operator& operator=(meld_operator const&) = delete;
+  virtual ~meld_operator()                       = default;
+};
+
+}  // namespace sirius::meld

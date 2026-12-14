@@ -26,6 +26,7 @@ The run stops after a step that fails. Arguments after -- are Catch2 options
 passed to every process. Every process writes its console output (unittest.log)
 and the Sirius logs to its own subdirectory of
 <build-dir>/test/cpp/log.
+With --failure-summary, each process also writes its Catch2 outcomes to unittest.trs.
 """
 
 from __future__ import annotations
@@ -38,8 +39,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from textwrap import indent
 from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +67,8 @@ TIMEOUT_MIN = {
     "late_mat": 20,
 }
 SUMMARY_PREFIXES = ("All tests passed", "test cases:", "No tests ran")
+REPORT_NAME = "unittest.trs"
+FAILED_TEST_PREFIX = ":test-result: FAIL "
 
 _print_lock = threading.Lock()
 
@@ -175,6 +180,41 @@ def run_job(job: Job) -> Result:
     )
 
 
+def failed_test_cases(report: Path) -> list[str]:
+    try:
+        return [
+            line.removeprefix(FAILED_TEST_PREFIX)
+            for line in report.read_text(errors="replace").splitlines()
+            if line.startswith(FAILED_TEST_PREFIX)
+        ]
+    except OSError:
+        return []
+
+
+def write_failure_summary(path: Path, log_root: Path, results: list[Result]) -> None:
+    with path.open("a", encoding="utf-8") as summary:
+        summary.write("## C++ unit test failures\n")
+        for result in results:
+            log_dir = log_root / result.label
+            summary.write(f"\n### {result.label} (exit {result.status})\n\n")
+            summary.write(f"Full console log at `{result.label}/unittest.log`.\n\n")
+            failures = failed_test_cases(log_dir / REPORT_NAME)
+            if failures:
+                detail = "\n".join(failures)
+                summary.write(indent(detail[:8000].rstrip(), "    ") + "\n\n")
+                summary.write("<details><summary>Recent console output</summary>\n\n")
+            else:
+                summary.write("Last lines of console output\n\n")
+            try:
+                with (log_dir / "unittest.log").open(errors="replace") as log:
+                    detail = "".join(deque(log, maxlen=60))
+            except OSError:
+                detail = "No console log was written."
+            summary.write(indent(detail[-8000:].rstrip(), "    ") + "\n")
+            if failures:
+                summary.write("\n</details>\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -200,6 +240,12 @@ def main() -> int:
         metavar="N",
         help="fail when fewer than N GPUs are visible",
     )
+    parser.add_argument(
+        "--failure-summary",
+        type=Path,
+        help="append Markdown diagnostics for failed processes to this file "
+        "(pass --reporter console to retain Catch2 console output)",
+    )
     parser.add_argument("catch2_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -214,7 +260,11 @@ def main() -> int:
     print(f"Visible GPUs: {', '.join(gpus) or 'none'}", flush=True)
     needed = max(args.require_gpus, 1)
     if len(gpus) < needed:
-        print(f"error: needs {needed} GPUs, {len(gpus)} visible", file=sys.stderr)
+        error = f"Needs {needed} GPUs, {len(gpus)} visible."
+        print(error, file=sys.stderr)
+        if args.failure_summary:
+            with args.failure_summary.open("a", encoding="utf-8") as summary:
+                summary.write(f"## C++ unit test setup failed\n\n{error}\n")
         return 1
 
     defaults = [
@@ -294,6 +344,14 @@ def main() -> int:
                         prefix="[late_mat_fused] ",
                     ),
                 ]
+        if args.failure_summary:
+            jobs = [
+                job._replace(
+                    cmd=job.cmd
+                    + ["--reporter", f"automake::out={job.log_dir / REPORT_NAME}"]
+                )
+                for job in jobs
+            ]
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             try:
                 step_results = list(pool.map(run_job, jobs))
@@ -311,7 +369,10 @@ def main() -> int:
     print(f"\nUnit test summary (logs in {log_root}/<process>/):")
     for r in results:
         print(f"{r.label:<14} exit {r.status:<4} {r.seconds:5.0f}s  {r.summary}")
-    return 0 if all(r.status == 0 for r in results) else 1
+    failed = [result for result in results if result.status != 0]
+    if failed and args.failure_summary:
+        write_failure_summary(args.failure_summary, log_root, failed)
+    return int(bool(failed))
 
 
 if __name__ == "__main__":

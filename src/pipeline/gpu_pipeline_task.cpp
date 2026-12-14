@@ -32,9 +32,12 @@
 #include "telemetry/nvtx.hpp"
 #include "telemetry/telemetry_context.hpp"
 
+#include <cudf/utilities/error.hpp>
+
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/error.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -80,7 +83,12 @@ void validate_operator_output_types(const op::operator_data* data,
   for (size_t batch_index = 0; batch_index < batches.size(); batch_index++) {
     const auto& batch = batches[batch_index];
     if (!batch) { continue; }
-    cudf::table_view tbl = get_cudf_table_view(*batch);
+    // A scan feeding a Meld unit hands it batches still compressed, which have no table to check.
+    auto ro = batch->to_read_only();
+    if (dynamic_cast<cucascade::gpu_table_representation const*>(ro.get_data()) == nullptr) {
+      continue;
+    }
+    cudf::table_view tbl = get_cudf_table_view(ro);
     if (static_cast<size_t>(tbl.num_columns()) != expected_types.size()) {
       SIRIUS_LOG_WARN(
         "gpu_pipeline_task: operator '{}' (id={}) output batch {} column count mismatch: got "
@@ -141,11 +149,14 @@ void log_operator_data(const op::sirius_physical_operator& op,
     const auto& batches = p_data->get_read_only_batches();
     num_batches         = batches.size();
     for (auto const& batch : batches) {
-      if (batch.get_data()) {
-        auto view = get_cudf_table_view(batch);
-        batch_rows += std::to_string(view.num_rows()) + "  ";
-        total_bytes = memory::saturating_add(total_bytes, batch.get_data()->get_size_in_bytes());
+      auto const* data = batch.get_data();
+      if (!data) { continue; }
+      if (auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(data)) {
+        batch_rows += std::to_string(table->get_table_view().num_rows()) + "  ";
+      } else {
+        batch_rows += "compressed  ";
       }
+      total_bytes = memory::saturating_add(total_bytes, data->get_size_in_bytes());
     }
   } else {
     SIRIUS_LOG_TRACE(
@@ -324,7 +335,28 @@ std::unique_ptr<op::operator_data> run_one_operator(
     });
     if (failure) throw_unjoined(error, *failure);
     check_cuda_health(sticky);
-    throw;
+    // libcudf 26.12 hands CUB its temporary memory resource through the env API, and CUB's
+    // temporary-storage allocation catches every exception from that resource and returns
+    // cudaErrorMemoryAllocation. cuDF rethrows that as a plain cudf::cuda_error, so an allocation
+    // refused by the task adaptor no longer arrives as rmm::out_of_memory and skips the OOM
+    // reschedule below. Translate it back. The refused size and error kind are lost with the
+    // original exception, so the retry runs without a requested-bytes hint.
+    try {
+      std::rethrow_exception(error);
+    } catch (cudf::cuda_error const& cuda_err) {
+      if (cuda_err.error_code() == cudaErrorMemoryAllocation) {
+        log::log_noexcept([&] {
+          SIRIUS_LOG_WARN(
+            "Pipeline {}: {} (id={}) failed a libcudf temporary allocation as a cuda_error; "
+            "retrying it as an out-of-memory",
+            pipeline->get_pipeline_id(),
+            op.get_name(),
+            op.get_operator_id());
+        });
+        throw rmm::out_of_memory(cuda_err.what());
+      }
+      throw;
+    }
   }
   auto end      = std::chrono::high_resolution_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);

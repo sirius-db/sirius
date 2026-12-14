@@ -8,15 +8,11 @@ This document catalogs Super Sirius performance optimizations by category. Each 
 
 **Motivation:** Fixed partition counts waste resources on small datasets and under-partition large ones.
 
-**Mechanism:** `determine_num_partitions()` computes partition count from actual input data size:
-```
-total_bytes = sum of all batch sizes from input repository
-num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
-```
+**Mechanism:** The partition count is computed from the actual input size, `ceil(total_bytes / hash_partition_bytes)` (at least 1). On multiple GPUs, an input at or above the small-table threshold gets at least one partition per GPU.
 
-**Code path:** `src/op/sirius_physical_partition.cpp` — `determine_num_partitions()`
+**Code path:** `src/op/partition/partition_sizing.hpp` — `natural_num_partitions()`
 
-**Config:** `hash_partition_bytes` (default: 512 MB)
+**Config:** `hash_partition_bytes` (default derived from GPU memory; see [Operator Parameters](configuration.md#operator-parameters))
 
 ### Drain and Restart Task Creator (PR #479)
 
@@ -119,16 +115,6 @@ In BUILD_PROBE mode, each partition's first task builds a `cudf::hash_join` hash
 
 **Code path:**
 - `src/op/aggregate/gpu_aggregate_impl.cpp` — `local_grouped_agg()` COLLECT_SET handling
-
-### Label-Encoded Group Keys for COUNT DISTINCT (PR #1375)
-
-**Motivation:** cuDF's sorted groupby finds group boundaries via `stable_sorted_order(keys)`, which takes the radix fast path only for a single key column. A multi-column group key falls to lexicographic merge sort — on TPC-H q16 at SF1000, 308.7 ms for 118.8M rows, 92% of the aggregate. The pre-existing dictionary-encode path narrows the comparators but leaves multiple key columns, so the single-column gate is never reached.
-
-**Mechanism:** the key table collapses into one dense INT32 label; the groupby sorts on that label, and representative keys are recovered with a gather at group cardinality. Sirius first computes distinct keys with equal nulls and all NaNs equal, then sorts those keys lexicographically with nulls last. The sorted distinct table is the unique build side of a `cudf::distinct_hash_join`; probing the original rows returns one build-row index per input row, which is already the required dense label. Gated on: a COLLECT_SET aggregation, at least 1,048,576 input rows, a non-nested key that is not already a single null-free fixed-width column, and an HLL estimate below 1% of rows. A single nullable or variable-width key can qualify. Non-fatal label construction failures fall back to the original key columns; an active label path bypasses STRING dictionary encoding.
-
-**Code path:** `src/op/aggregate/gpu_aggregate_impl.cpp` -- `gpu_aggregate_impl::local_grouped_aggregate()`, label path (`use_label_keys`)
-
-**Config:** none (thresholds are internal). TPC-H SF1000 GB300 measured workload: q16 0.490 s -> 0.298 s.
 
 ### Fused Dense Count Join (PR #1606)
 
@@ -386,7 +372,7 @@ The aggregate has a group for a key exactly when `S` has a row for it, which is 
 
 **Motivation:** cuDF's hash group-by pays for a hash table and global atomics even when a batch's keys are already in order. TPC-H q18 groups lineitem by `l_orderkey`, which a table pinned in key order delivers sorted; its per-batch partial aggregation was 631 ms of q18's kernel time at SF1000.
 
-**Mechanism:** For a batch with a single fixed-width, null-free, non-dictionary key and no COLLECT_SET aggregate, `grouped_aggregate_table()` verifies with `keys_ascending()` (`src/cuda/sorted_keys.cu`) that the key is ascending and, if so, builds the group-by with `cudf::sorted::YES`, so cuDF reduces runs of equal keys instead of hashing. Unsorted batches keep the hash path, so correctness never depends on the data layout. For integer, boolean, timestamp, duration and fixed-point keys the check is one `thrust::is_sorted` pass that stops at the first descent; `cudf::is_sorted`'s generic row comparator is about 2.4 times slower on a sorted INT64 column (SF1000 q18: 0.620 s with it, 0.597 s with the typed pass). Other keys use `cudf::is_sorted`. Verified-sorted keys also let the stable STDDEV_SAMP path skip its own sort.
+**Mechanism:** For a batch with a single fixed-width, null-free, non-dictionary key and no COLLECT_SET aggregate, `grouped_aggregate_table()` verifies with `keys_ascending()` (`src/cuda/sorted_keys.cu`) that the key is ascending and, if so, builds the group-by with `cudf::sorted::YES`, so cuDF reduces runs of equal keys instead of hashing. Unsorted batches keep the hash path, so correctness never depends on the data layout. For integer, boolean, timestamp, duration and fixed-point keys the check is one `thrust::is_sorted` pass that stops at the first descent; `cudf::is_sorted`'s generic row comparator is about 2.4 times slower on a sorted INT64 column (SF1000 q18: 0.620 s with it, 0.597 s with the typed pass). Other keys use `cudf::is_sorted`.
 
 **Code path:** `src/op/aggregate/gpu_aggregate_impl.cpp` — `grouped_aggregate_table()`
 
@@ -469,13 +455,9 @@ Composite keys are not covered, because the proof is per column.
 
 **Motivation:** Eagerly depleting all scan sources at query startup wastes GPU memory on multi-scan plans (e.g., joins with two scanned tables).
 
-**Mechanism:** Two changes:
-1. At query startup, at most 2 scans are scheduled initially
-2. In `task_creator::manager_loop`, scan exhaustion (continuous creation) only runs when `_num_scans_in_plan == 1`. For 2+ scans, the `get_next_task_hint()` topology-driven mechanism controls task creation instead.
+**Mechanism:** At query startup only the plan's first scan is scheduled. The other scans wait in the task creator's per-query `lookahead_queue` and are activated by the `get_next_task_hint()` hint chain, or by [look-ahead](#task-creator-look-ahead-pr-1174) when that strategy is selected. See [task-creator.md](task-creator.md).
 
-**Code path:** `src/creator/task_creator.cpp` — `manager_loop()`, `src/pipeline/task_scheduler.cpp` — `schedule_next_scan_tasks()`
-
-**Config:** `max_build_hash_table_bytes` (estimated hash-table bytes; default: 8× the startup-resolved `hash_partition_bytes`) — independent from `concat_batch_bytes`, enabling larger build sides in BUILD_PROBE mode without affecting other joins.
+**Code path:** `src/pipeline/task_scheduler.cpp` — `start_query()`; `src/creator/task_creator.cpp` — `prepare_for_query()`
 
 ### Zero-Copy Projection Passthrough (PR #991)
 
@@ -550,14 +532,11 @@ per-batch measurement.
 
 **Motivation:** GPU memory can be exhausted during complex queries with many concurrent pipelines.
 
-**Mechanism:** Downgrade executor monitors GPU memory space every ~10ms. When `downgrade_trigger_fraction` is exceeded, `run_downgrade_pass()` selects candidates:
-1. Partitioned repositories first, sorted by data size descending
-2. Non-active partitions before active ones
-3. Last-to-first partition iteration
+**Mechanism:** The downgrade executor's monitor thread watches the memory space. When `downgrade_trigger_fraction` is exceeded, it requests a downgrade sized to reach `downgrade_stop_fraction`. Repositories are visited in the query's spill order (those whose consumer runs latest first, `pipeline::make_spill_order`), and the last pick of a byte-targeted request is best-fit (`select_next_spill_candidate`). See [Candidate Selection Strategy](memory-management.md#candidate-selection-strategy).
 
 Data is moved from GPU to HOST tier via converter registry.
 
-**Code path:** `src/downgrade/downgrade_executor.cpp` — `monitor_loop()`, `run_downgrade_pass()`
+**Code path:** `src/downgrade/downgrade_executor.cpp` — `monitor_loop()`, `processing_loop()`; `src/downgrade/spill_policy.hpp`
 
 **Config:** `downgrade_trigger_fraction` (default: 0.8 for GPU, 0.9 for host), `downgrade_stop_fraction` (default: 0.6 for GPU, 0.8 for host). Configuration requires `0 < stop < trigger <= 1`.
 
@@ -568,11 +547,11 @@ Data is moved from GPU to HOST tier via converter registry.
 **Mechanism:** Operators throw `oom_reschedule_exception` carrying intermediate results and resume index. The GPU executor catches this and:
 1. Preserves intermediate operator data
 2. Creates a rescheduled task starting from the failure point
-3. Retries up to 10 times with 5ms backoff
+3. Sleeps a fixed backoff before resubmitting; past a retry cap the query fails
 
 **Code path:**
 - `src/pipeline/oom_reschedule_exception.hpp` — exception class
-- `src/pipeline/gpu_pipeline_executor.cpp` — retry logic in `manager_loop()`
+- `src/pipeline/gpu_pipeline_executor.cpp` — retry cap and backoff in `process_task()`
 
 ### Memory Pool Defragmentation (PR #378, #452)
 
@@ -669,7 +648,7 @@ Unpinned DuckDB-native scans carry a column whose storage is a dictionary (`sour
 
 A planned carrier is a hint, not a promise: any batch may carry the column as its STRING values instead, and every consumer planned for the carrier accepts either form (`sirius_physical_operator::is_alternate_physical_type`). The decode returns strings for a chunk stored without a dictionary or whose keys exceed the cap; an empty table of a carrier is an empty STRING column. Where forms could mix, the dictionaries are decoded: concatenation (`concatenate_carriers`, which also decodes a column whose merged keys exceed the cap) and late materialization. Whatever makes a carrier enforces the cap, so no consumer measures keys: an owned column's keys size (`dictionary_keys_bytes`) is known on the host, while measuring a view's would wait on the stream. A hash partition decodes a carrier key, so its rows hash as their strings do, and a carrier whose keys times the partition count exceed an eighth of the batch, since every partition copies the keys whole; it reads the keys size from its partitioned copy. A distributed query plans no carrier: the exchange wire cannot send a dictionary.
 
-The carrier lives from the scan through filters, projections, and hash-join payloads to the grouped aggregate, where it ends. The aggregate groups on the codes and decodes the output codes against the carrier's keys, so only one row per group is gathered and the partial results leave as STRING. COUNT requests over a carrier read its codes, since cuDF's hash group-by rejects dictionary value columns and would send the whole batch down the sort path. The low-cardinality kernel keys on the codes of a dictionary with at most 256 keys. Anything else that reads the column (expressions, join keys, results) restores it to STRING through `cast_through_rep`.
+The carrier lives from the scan through filters, projections, and hash-join payloads to the grouped aggregate, where it ends. The aggregate groups on the codes and decodes the output codes against the carrier's keys, so only one row per group is gathered and the partial results leave as STRING. COUNT requests over a carrier read its codes. The low-cardinality kernel keys on the codes of a dictionary with at most 256 keys. Anything else that reads the column (expressions, join keys, results) restores it to STRING through `cast_through_rep`.
 
 **Code path:**
 - `src/planner/sirius_plan_get.cpp` — `scan_physical_schema()` (pins), `source_dictionary_columns()` / `source_dictionary_schema()` (DuckDB native)
@@ -762,11 +741,11 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 
 **Motivation:** Many small Parquet files each produce a tiny GPU batch, causing high per-task scheduling and kernel launch overhead.
 
-**Mechanism:** `sirius_physical_table_scan::get_next_task_input_data()` accumulates batches until `accumulated_bytes >= scan_task_batch_size` OR `batch_count >= 32`. When multiple batches are present, `execute()` calls `cudf::concatenate()` to produce a single fused table before filtering/projecting.
+**Mechanism:** `sirius_physical_table_scan::get_next_task_input_data()` accumulates batches until `accumulated_bytes >= config::DEFAULT_SCAN_TASK_BATCH_SIZE` (the compile-time fallback, not the configured `scan_task_batch_size`) OR `batch_count >= 32`. When multiple batches are present, `execute()` calls `cudf::concatenate()` to produce a single fused table before filtering/projecting.
 
 **Code path:** `src/op/sirius_physical_table_scan.cpp` — `get_next_task_input_data()`, `execute()`
 
-**Config:** `scan_task_batch_size` (default: 512 MB)
+**Config:** none
 
 ### Asynchronous Parquet Metadata via Scan Manager (PRs #571, #620, #731)
 
@@ -787,7 +766,7 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 
 **Code path:** `src/op/scan/parquet_gpu_ingestible.cpp` — `parquet_batch_coalescer`
 
-**Config:** `scan_task_batch_size` (default: 512 MB) is forwarded as `approximate_batch_size` to the coalescer.
+**Config:** `scan_task_batch_size` (default derived from GPU memory; see [Operator Parameters](configuration.md#operator-parameters)) is forwarded as `approximate_batch_size` to the coalescer.
 
 ### Sirius IO + Prefetching Cache (PR #675)
 
@@ -882,7 +861,7 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 - `src/scan_manager/balancing_strategy.hpp`, `src/scan_manager/round_robin_strategy.cpp` — device-distribution interface and default
 - `src/scan_manager/split_connector.hpp` — blocking queue between the coalescer and the scan operator
 
-**Config:** `scan_task_batch_size` (default: 512 MB) is the requested coalesced batch size; `executor.scan_manager` sets the thread pool and the io reactor counts (`uring_n_reactors` / `rest_n_reactors`)
+**Config:** `scan_task_batch_size` is the requested coalesced batch size; `executor.scan_manager` sets the thread pool and the io reactor counts (`uring_n_reactors` / `rest_n_reactors`)
 
 ### Zone-Map Pruning on Pinned Chunks (PR #1154)
 

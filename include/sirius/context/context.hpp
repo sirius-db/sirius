@@ -12,6 +12,7 @@
 
 #include <expected>
 #include <memory>
+#include <new>
 
 namespace sirius {
 

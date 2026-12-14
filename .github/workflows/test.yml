@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   build:
+    # Skips CI when `[skip ci]` is in the PR title
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]')
     env:
       SCCACHE_GHA_ENABLED: true
       CARGO_INCREMENTAL: "0"
@@ -294,6 +296,7 @@ jobs:
             build/release/simpatico_codegen/test_masked_decode_variants
 
       - name: Run C++ unit tests
+        id: cpp-tests
         env:
           SIRIUS_EXTENSION_PATH: ${{ github.workspace }}/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
           SIRIUS_TEST_GPU: "1"
@@ -302,8 +305,13 @@ jobs:
           # job's shards share it.
           SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
         run: |
-          nvidia-smi
-          python3 scripts/run_unit_tests.py --require-gpus 2 -- --abort
+          nvidia-smi || {
+            status=$?
+            printf '## C++ unit test setup failed\n\n`nvidia-smi` failed. See the job log for details.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          }
+          python3 scripts/run_unit_tests.py --require-gpus 2 \
+            --failure-summary "$GITHUB_STEP_SUMMARY" -- --abort --reporter console
 
       - name: Run Rust bindings tests
         run: |
@@ -334,6 +342,7 @@ jobs:
             ./sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
 
       - name: Iceberg conformance (correctness + connection liveness)
+        id: iceberg-conformance
         timeout-minutes: 20
         # The C++ suite asserts routes and rows, but every case shares one in-process
         # connection, so it cannot observe the failure mode this guards: a RUNTIME GPU fallback
@@ -348,20 +357,16 @@ jobs:
             test/cpp/integration/data/iceberg_conformance \
             --duckdb ./sirius-duckdb/build/release/duckdb 2>&1 | tee /tmp/conformance.log
 
-      - name: Surface test failures
-        if: failure()
+      - name: Surface Iceberg conformance failures
+        if: failure() && steps.iceberg-conformance.outcome == 'failure'
         run: |
           echo '## Iceberg conformance failures' >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           tail -60 /tmp/conformance.log >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo '## Test failures' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -h -B 5 -A 10 'FAILED:' build/release/test/cpp/log/*/unittest.log \
-            | head -80 >> "$GITHUB_STEP_SUMMARY" || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unit test logs
+        id: unit-test-logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -369,6 +374,12 @@ jobs:
           path: build/release/test/cpp/log/
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Link C++ test logs
+        if: failure() && steps.cpp-tests.outcome == 'failure' && steps.unit-test-logs.outputs.artifact-url != ''
+        env:
+          UNIT_TEST_LOGS_URL: ${{ steps.unit-test-logs.outputs.artifact-url }}
+        run: printf '[Full C++ test logs](%s)\n' "$UNIT_TEST_LOGS_URL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: S3 integration tests
         run: make s3-test
@@ -503,8 +514,12 @@ jobs:
     if: always()
     steps:
       - name: Test workflow ok
-        if: ${{ needs['test-run'].result == 'success' && needs['test-benchmarks'].result == 'success' }}
+        if: >-
+          contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) &&
+          contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 0
       - name: Test workflow failed
-        if: ${{ needs['test-run'].result != 'success' || needs['test-benchmarks'].result != 'success' }}
+        if: >-
+          !contains(fromJSON('["success", "skipped"]'), needs['test-run'].result) ||
+          !contains(fromJSON('["success", "skipped"]'), needs['test-benchmarks'].result)
         run: exit 1

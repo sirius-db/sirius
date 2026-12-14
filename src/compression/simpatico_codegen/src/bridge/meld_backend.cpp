@@ -89,7 +89,7 @@ class SchemeWriter {
 
     switch (node.op) {
       case cg::OpKind::Bitpack: {
-        if (!node.is_leaf()) return false;
+        if (!node.is_leaf() || node.bitpack_gcd) return false;
         auto bitpack = codec::BitpackOp::create(builder_, loc_, input, id);
         channels_.append(bitpack->result_begin(), bitpack->result_end());
         return true;
@@ -335,6 +335,23 @@ std::optional<std::string> decode_scheme(jit::FusedTree const& tree, char const*
 #else
   (void)tree;
   (void)cxx_dtype;
+  return std::nullopt;
+#endif
+}
+
+std::optional<std::vector<Parameter>> scheme_channels(std::string const& scheme)
+{
+#ifdef SIMPATICO_WITH_MELD
+  auto const description = ::meld::codec::describeDecoder(scheme, {}, nullptr);
+  if (!description) return std::nullopt;
+  std::vector<Parameter> channels;
+  for (auto const& parameter : description->params) {
+    if (parameter.kind != ::meld::codec::KernelParameter::Kind::Channel) continue;
+    channels.push_back({Parameter::Kind::channel, parameter.node, parameter.field});
+  }
+  return channels;
+#else
+  (void)scheme;
   return std::nullopt;
 #endif
 }

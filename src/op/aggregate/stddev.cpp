@@ -20,6 +20,7 @@
 #include "duckdb/common/exception.hpp"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/ast/expressions.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/groupby.hpp>

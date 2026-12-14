@@ -28,11 +28,11 @@
  *        through 64-bit XXHash_64 fingerprints (pinned against a host reference of the same hash).
  */
 
-#include "cudf/ast_compat.hpp"
 #include "cudf/column_data_buffer.hpp"
 #include "operator/dynamic_filter_accumulation_test_utils.hpp"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/hashing.hpp>
@@ -2078,7 +2078,7 @@ TEST_CASE("string fingerprints: cudf::hashing::xxhash_64 matches the XXH64 refer
           "[dynamic_filter][probe][key_domain][string]")
 {
   // The build side hashes with the column API; the probe side hashes in-kernel with
-  // XXHash_64<string_view>. Both must equal canonical XXH64(seed = cudf::DEFAULT_HASH_SEED) over
+  // string_fingerprint_hasher. Both must equal canonical XXH64(seed = cudf::DEFAULT_HASH_SEED) over
   // the raw UTF-8 bytes, which is the contract the membership tests below rely on.
   ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto const column               = make_strings_from(kStringCorpus, stream);

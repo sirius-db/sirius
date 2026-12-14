@@ -69,7 +69,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/version_config.hpp>
 
 #include <cuda/std/utility>
 
@@ -103,6 +102,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -185,63 +185,6 @@ bool references_virtual_batch_column(duckdb::Expression const& expr, std::size_t
   bool found = false;
   duckdb::ExpressionIterator::EnumerateChildren(expr, [&](duckdb::Expression const& child) {
     if (!found) found = references_virtual_batch_column(child, physical_columns);
-  });
-  return found;
-}
-
-// cuDF before 26.12 hashes bloom-filter literals using the logical cuDF type
-// instead of the Parquet physical type. That can incorrectly discard row
-// groups for narrow integers, decimals and several other logical types.
-constexpr bool cudf_bloom_filter_probe_is_fixed = CUDF_VERSION_MAJOR > 26 ||
-                                                  (CUDF_VERSION_MAJOR == 26 &&
-                                                   CUDF_VERSION_MINOR >= 12);
-
-bool has_unreliable_bloom_filter_probe(duckdb::LogicalType const& type)
-{
-  if constexpr (cudf_bloom_filter_probe_is_fixed) { return false; }
-  switch (type.id()) {
-    case duckdb::LogicalTypeId::BOOLEAN:
-    case duckdb::LogicalTypeId::TINYINT:
-    case duckdb::LogicalTypeId::SMALLINT:
-    case duckdb::LogicalTypeId::UTINYINT:
-    case duckdb::LogicalTypeId::USMALLINT:
-    case duckdb::LogicalTypeId::DECIMAL:
-    case duckdb::LogicalTypeId::FLOAT:
-    case duckdb::LogicalTypeId::DOUBLE:
-    case duckdb::LogicalTypeId::TIME:
-    case duckdb::LogicalTypeId::TIME_NS:
-    case duckdb::LogicalTypeId::TIMESTAMP:
-    case duckdb::LogicalTypeId::TIMESTAMP_SEC:
-    case duckdb::LogicalTypeId::TIMESTAMP_MS:
-    case duckdb::LogicalTypeId::TIMESTAMP_NS:
-    case duckdb::LogicalTypeId::TIMESTAMP_TZ: return true;
-    default: return false;
-  }
-}
-
-bool references_unreliable_bloom_filter_column(duckdb::Expression const& expr)
-{
-  if (expr.GetExpressionType() == duckdb::ExpressionType::BOUND_REF) {
-    return has_unreliable_bloom_filter_probe(expr.GetReturnType());
-  }
-  bool found = false;
-  duckdb::ExpressionIterator::EnumerateChildren(expr, [&](duckdb::Expression const& child) {
-    if (!found) { found = references_unreliable_bloom_filter_column(child); }
-  });
-  return found;
-}
-
-bool has_unreliable_bloom_filter_equality(duckdb::Expression const& expr)
-{
-  auto const kind = expr.GetExpressionType();
-  if ((kind == duckdb::ExpressionType::COMPARE_EQUAL ||
-       kind == duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM) &&
-      references_unreliable_bloom_filter_column(expr)) {
-    return true;
-  }
-  bool found = false;
-  duckdb::ExpressionIterator::EnumerateChildren(expr, [&](duckdb::Expression const& child) {
-    if (!found) { found = has_unreliable_bloom_filter_equality(child); }
   });
   return found;
 }
@@ -1168,28 +1111,11 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
       }
     }
 
-    _reader_pushdown_expression  = _static_pushdown_expression;
-    _reader_pushdown_is_complete = _static_pushdown_is_complete;
-    if (_static_pushdown_expression &&
-        has_unreliable_bloom_filter_equality(*_static_pushdown_expression)) {
-      _reader_pushdown_is_complete = false;
-      _reader_pushdown_expression =
-        conjuncts_without(*_static_pushdown_expression, [](duckdb::Expression const& conjunct) {
-          return has_unreliable_bloom_filter_equality(conjunct);
-        });
-      SIRIUS_LOG_DEBUG(
-        "[parquet_gpu_ingestible] Predicate has an equality on a column with an unreliable "
-        "bloom filter probe. Pushing only the other conjuncts into the reader ({}), full "
-        "predicate applied post-decode: {}",
-        _reader_pushdown_expression ? _reader_pushdown_expression->ToString() : "none",
-        _duckdb_filter_expression->ToString());
-    }
-
     // Match complete catalogue items against the actual reader subset. In
     // particular, a safe child of a discarded compound item was NOT executed.
-    if (_reader_pushdown_expression) {
+    if (_static_pushdown_expression) {
       std::vector<duckdb::Expression const*> reader_conjuncts;
-      top_level_conjuncts(*_reader_pushdown_expression, reader_conjuncts);
+      top_level_conjuncts(*_static_pushdown_expression, reader_conjuncts);
       for (std::size_t id = 0; id < catalogue.size(); ++id)
         if (std::any_of(
               reader_conjuncts.begin(), reader_conjuncts.end(), [&](auto const* expression) {
@@ -1237,8 +1163,10 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
   // Shared reader options — column projection only. set_filter is never applied
   // here: it is a per-split decision (FLBA files disable it) made in
   // materialize_table on a copy of these options.
+  // For a projected read, cuDF with pandas metadata enabled puts the columns that the file's
+  // pandas metadata lists as its index in front of the selected ones.
   _natural_reader_options = std::make_shared<cudf::io::parquet_reader_options>(
-    cudf::io::parquet_reader_options::builder().build());
+    cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build());
   _reader_options = std::make_shared<cudf::io::parquet_reader_options>(*_natural_reader_options);
   // Never hand cuDF an empty column list — a zero-column read over live row groups
   // hangs. is_projected() already excludes it; this pins the invariant here.
@@ -1678,6 +1606,34 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       verdict_reason::parquet_encrypted,
       "Encrypted Parquet column metadata is not GPU-decodable: " + file_path);
   }
+  // A plain Parquet scan without a declaration or a field-ID mapping looks the statistics of
+  // its data columns up by name and, with a reader projection, names them to the reader: the
+  // names DuckDB bound, or the file's own for a pin. Refuse a file in which a name can select
+  // another field. A metadata-only scan makes its rows from the footer's counts: it reads no
+  // column, and the planner's row-count placeholder is not a name it uses.
+  bool const reads_names = !_info->validate_declared_schema && !mapping &&
+                           _source_kind == parquet_source_kind::PLAIN_PARQUET &&
+                           _read_mode != parquet_read_mode::METADATA_ONLY;
+  auto require_read_names = [&](std::span<std::string const> names) {
+    auto const named = check_parquet_read_names(metadata, names);
+    if (named.approved) return;
+    if (_info->profiles->counters) _info->profiles->counters->record(named.reason);
+    throw unsupported_physical_input(
+      _info->contract_id, file_path, named.reason, named.text + ": " + file_path);
+  };
+  if (_info->validate_declared_schema) {
+    auto const declared = check_declared_parquet_schema(
+      metadata, _info->names, _info->bound_types, resolved_metadata->original_logical_annotations);
+    if (!declared.approved) {
+      if (_info->profiles->counters) _info->profiles->counters->record(declared.reason);
+      throw unsupported_physical_input(
+        _info->contract_id, file_path, declared.reason, declared.text + ": " + file_path);
+    }
+    schema_validation |= declared.validation;
+  } else if (reads_names) {
+    auto const names = _plan->data_column_names();
+    require_read_names(names);
+  }
   if (_source_kind == parquet_source_kind::PLAIN_PARQUET && _plan->has_user_virtual_columns()) {
     int64_t rows = 0;
     for (auto const& group : metadata.row_groups) {
@@ -1717,6 +1673,10 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   auto const file_carrier_width  = name_result.file_carrier_width;
   bool const carrier_unavailable = !mapping && name_result.carrier_unavailable;
   auto file_options              = _reader_options;
+  // The carrier is one of the file's own names and is selected by name.
+  if (reads_names && file_carrier) {
+    require_read_names(std::span<std::string const>(&*file_carrier, 1));
+  }
   if (carrier_unavailable || metadata_only) {
     file_options = _natural_reader_options;
   } else if (file_carrier && _reader_options->get_column_names() !=
@@ -1816,7 +1776,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // sets. Preserve unsafe residual errors and a common no-filter batching decision.
   bool const preserve_iceberg_virtual_flow =
     _source_kind == parquet_source_kind::ICEBERG && _plan->has_user_virtual_columns() &&
-    ((!_reader_pushdown_expression && !_sirius_dynamic_filters) ||
+    ((!_static_pushdown_expression && !_sirius_dynamic_filters) ||
      (_duckdb_filter_expression && !safe_before_file_visibility(*_duckdb_filter_expression)));
   bool const disable_filter_pushdown =
     metadata_only || bool(mapping) || stats_filter_unsafe || preserve_iceberg_virtual_flow;
@@ -1869,8 +1829,12 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // (which fall back to the parquet encoded-uncompressed size in rg_contribution).
   std::vector<std::size_t> selected_chunk_decoded_width;
   std::unordered_set<std::size_t> pure_filter_chunk_indices;
+  // A declared schema is already checked against the footer; a file without row groups has no
+  // column chunk to resolve it by.
+  bool const declared_without_groups =
+    _info->validate_declared_schema && metadata.row_groups.empty();
   // Empty evolved files have a footer schema but no column chunks to account.
-  if (file_projected && (!mapping || !metadata.row_groups.empty())) {
+  if (file_projected && !declared_without_groups && (!mapping || !metadata.row_groups.empty())) {
     // Delete keys are read and dropped like pure-filter columns, so they are accounted alike.
     auto filter_only_positions = _plan->filter_only_batch_positions();
     filter_only_positions.merge(_plan->delete_key_batch_positions());
@@ -2257,27 +2221,15 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // scans retain interval deletion before query predicate evaluation.
   out->position_filter_eligible =
     _source_kind == parquet_source_kind::ICEBERG && _plan->has_user_virtual_columns() &&
-    (_reader_pushdown_expression || _sirius_dynamic_filters) && !stats_filter_unsafe && !mapping &&
+    (_static_pushdown_expression || _sirius_dynamic_filters) && !stats_filter_unsafe && !mapping &&
     !metadata_only && !_plan->has_partitions() &&
     // Reader positions need cuDF's general reader: not on a bulk-route context (the same
     // decision prefers_bulk_materialize takes for the split).
     (!out->datasource || !sirius::io::prefers_bulk_read(*out->datasource)) &&
     (!_duckdb_filter_expression || safe_before_file_visibility(*_duckdb_filter_expression));
-  if (out->position_filter_eligible && _reader_pushdown_expression) {
-    // Reuse the statistics translation when it is the same expression. Reader
-    // exclusions can leave a different subset; verify that subset once here.
-    out->static_reader_filter_ready =
-      _reader_pushdown_expression == _static_pushdown_expression && ast_expression.has_value();
-    if (_reader_pushdown_expression != _static_pushdown_expression) {
-      gpu_expression_translator translator(stream, cudf::get_current_device_resource_ref());
-      auto expression = sirius::ast::from_duckdb(*_reader_pushdown_expression);
-      out->static_reader_filter_ready =
-        translator
-          .translate_expression_with_names(
-            *expression,
-            [plan = _plan](duckdb::idx_t index) { return plan->batch_column_name(index); })
-          .has_value();
-    }
+  if (out->position_filter_eligible && _static_pushdown_expression) {
+    // The reader filter is the statistics expression; reuse its translation.
+    out->static_reader_filter_ready = ast_expression.has_value();
   }
   out->row_groups.reserve(row_group_indices.size());
   for (auto const rg_idx : row_group_indices) {
@@ -2766,7 +2718,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   // Both checks consume retained evidence before either decoder is dispatched.
   auto required_checks =
     check_bit(later_check::footer_per_file) | check_bit(later_check::profile_per_file);
-  if (_info->physical_schema || physical.field_mapping)
+  if (_info->physical_schema || physical.field_mapping || _info->validate_declared_schema)
     required_checks |= check_bit(later_check::schema_per_file);
   if (!execution.validation ||
       !execution.validation->consume(info, _info->contract_id, required_checks))
@@ -2982,8 +2934,8 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
   cudf::ast::expression const* reader_filter_root = nullptr;
 
   // Null-free conjuncts only; the dynamic-filter block below is unaffected.
-  if (_reader_pushdown_expression && !disable_reader_filter && !nothing_to_read) {
-    auto sirius_filter_ast = sirius::ast::from_duckdb(*_reader_pushdown_expression);
+  if (_static_pushdown_expression && !disable_reader_filter && !nothing_to_read) {
+    auto sirius_filter_ast = sirius::ast::from_duckdb(*_static_pushdown_expression);
     D_ASSERT(sirius_filter_ast != nullptr);
     auto name_resolver = [plan = split.plan](duckdb::idx_t ref_index) -> std::string {
       return plan->batch_column_name(ref_index);
@@ -3168,7 +3120,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
   // The reader discharged the row filter only if it pushed the WHOLE predicate.
   // After a partial push the dropped conjuncts still have to be applied below.
   bool const reader_applied_full_filter =
-    ast_expression.has_value() && _reader_pushdown_is_complete;
+    ast_expression.has_value() && _static_pushdown_is_complete;
 
   if (_plan->has_partitions()) {
     auto progress = decoded_execution(ast_expression.has_value(), false);
@@ -3304,7 +3256,7 @@ scan_execution_record parquet_scan_core::decoded_execution(bool static_filter_ap
   record.projection_complete     = assembled;
   record.layout                  = execution_layout(assembled);
   record.whole_static_complete   = assembled || _catalogue->residual().empty() ||
-                                 (static_filter_applied && _reader_pushdown_is_complete);
+                                 (static_filter_applied && _static_pushdown_is_complete);
   // Whole completion needs no per-conjunct allocation. Partial coverage retains IDs.
   if (static_filter_applied && !record.whole_static_complete)
     for (auto id : _reader_conjuncts)
