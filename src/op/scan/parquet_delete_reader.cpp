@@ -16,6 +16,7 @@
 
 #include "op/scan/parquet_delete_reader.hpp"
 
+#include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -25,23 +26,61 @@
 #include <parquet_reader.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
 namespace sirius::op::scan {
 namespace {
-// DuckDB's async pool transports ErrorData. Keep the original exception (including
-// S3 version information) until both the decoding and I/O tasks have drained.
+constexpr char const* kReadAheadStopKey = "sirius_parquet_delete_read_stopped";
+
+std::optional<std::string> duckdb_error_extra(
+  std::exception_ptr const& error,
+  char const* key,
+  std::optional<duckdb::ExceptionType> required_type = {}) noexcept
+{
+  try {
+    if (error) std::rethrow_exception(error);
+  } catch (duckdb::Exception const& ex) {
+    try {
+      duckdb::ErrorData data(ex);
+      if (required_type && data.Type() != *required_type) return std::nullopt;
+      for (auto const& [k, v] : data.ExtraInfo()) {
+        if (k == key) return v;
+      }
+    } catch (...) {
+    }
+  } catch (...) {
+  }
+  return std::nullopt;
+}
+
+bool is_cooperative_stop(std::exception_ptr const& error) noexcept
+{
+  return duckdb_error_extra(error, kReadAheadStopKey) == "1";
+}
+
+// Keep original exceptions across ErrorData, ordered: non-retryable > EMFILE/ENFILE > stop.
 struct delete_read_failure {
   std::atomic<bool> failed{false};
-  std::once_flag first;
+  std::mutex mutex;
   std::exception_ptr error;
+  std::exception_ptr descriptor_error;
+  std::exception_ptr stop_error;
 
   void capture()
   {
-    std::call_once(first, [&] { error = std::current_exception(); });
+    auto current = std::current_exception();
+    {
+      std::lock_guard lock(mutex);
+      auto& slot = is_cooperative_stop(current)             ? stop_error
+                   : is_descriptor_exhausted_error(current) ? descriptor_error
+                                                            : error;
+      if (!slot) slot = std::move(current);
+    }
     failed.store(true, std::memory_order_release);
   }
 };
@@ -57,7 +96,7 @@ class delete_prefetch_task : public duckdb::AsyncTask {
   duckdb::idx_t GetIOSize() const override { return task->GetIOSize(); }
   void Execute() override
   {
-    if (failure.failed.load(std::memory_order_relaxed)) return;
+    if (failure.failed.load(std::memory_order_acquire)) return;
     try {
       check_stop();
       task->Execute();
@@ -99,7 +138,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
   auto claim = [&](ParquetReadLocalState& state) {
     check_stop();
     std::lock_guard lock(claim_mutex);
-    return !failure.failed.load(std::memory_order_relaxed) &&
+    return !failure.failed.load(std::memory_order_acquire) &&
            reader.TryInitializeScan(context, global, state);
   };
   auto schedule_io = [&](ParquetReadLocalState& state) {
@@ -135,7 +174,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
     TableFunctionInput input(nullptr, nullptr, &global);
     DataChunk chunk;
     chunk.Initialize(context, types);
-    while (!failure.failed.load(std::memory_order_relaxed)) {
+    while (!failure.failed.load(std::memory_order_acquire)) {
       duckdb::unique_ptr<ScanReadAheadJob> job;
       auto* state = &serial_state;
       if (read_ahead) {
@@ -156,7 +195,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
       // below is from it.
       auto const row_group = state->scan_state.group_index;
       while (true) {
-        if (failure.failed.load(std::memory_order_relaxed)) return;
+        if (failure.failed.load(std::memory_order_acquire)) return;
         verify(*state->scan_state.file_handle);
         chunk.Reset();
         auto scan = reader.Scan(context, global, *state, chunk);
@@ -215,16 +254,32 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
     try {
       read_ahead->ThrowIfError();
     } catch (...) {
-      if (!executor_error) executor_error = std::current_exception();
+      failure.capture();
     }
   }
   if (failure.error) std::rethrow_exception(failure.error);
   if (executor_error) std::rethrow_exception(executor_error);
+  if (failure.descriptor_error) std::rethrow_exception(failure.descriptor_error);
+  if (failure.stop_error) std::rethrow_exception(failure.stop_error);
   verify(reader.GetHandle());
   if (admitted.load(std::memory_order_relaxed) != expected)
     throw IOException("Incomplete Parquet delete footer coverage");
 }
 }  // namespace
+
+parquet_delete_read_stopped::parquet_delete_read_stopped(std::string const& message)
+  : duckdb::Exception({{kReadAheadStopKey, "1"}}, duckdb::ExceptionType::INTERRUPT, message)
+{
+}
+
+bool is_descriptor_exhausted_error(std::exception_ptr const& error) noexcept
+{
+  auto const err = duckdb_error_extra(error, "errno", duckdb::ExceptionType::IO);
+  if (!err) return false;
+  static auto const emfile = std::to_string(EMFILE);
+  static auto const enfile = std::to_string(ENFILE);
+  return *err == emfile || *err == enfile;
+}
 
 void read_parquet_delete_batches(duckdb::ClientContext& context,
                                  duckdb::OpenFileInfo file,

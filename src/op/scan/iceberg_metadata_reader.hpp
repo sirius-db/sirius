@@ -342,36 +342,28 @@ struct equality_build_resources {
   cucascade::memory::memory_space const* space = nullptr;
 };
 
-/// The positions one worker read for one data file out of one row group of a position-delete file.
+/// Positions decoded for one data file from one row group.
 struct position_delete_run {
   uint64_t row_group;
   std::string data_file;
   std::vector<int64_t> positions;
 };
 
-/// The runs one worker reads: one per data file per row group, also when the rows of a row group
-/// are not grouped by data file.
+/// Accumulates one run per (row_group, data_file) on a single worker.
 class position_delete_run_builder {
  public:
-  /// The positions of @p data_file in @p row_group. A worker finishes a row group before it
-  /// starts the next.
   std::vector<int64_t>& positions_of(uint64_t row_group, std::string data_file);
 
   std::vector<position_delete_run> runs;
 
  private:
-  /// The runs of the row group being read, by data file.
   std::unordered_map<std::string, std::size_t> current_;
 };
 
-/// Appends @p runs to @p positions_by_data_file in row-group order, the order the delete file
-/// stores them in. The runs of one row group must already be in the order they were read.
+/// Appends @p runs into @p positions_by_data_file in row-group order.
 void append_position_delete_runs(
   std::vector<position_delete_run> runs,
   std::unordered_map<std::string, std::vector<int64_t>>& positions_by_data_file);
-
-/// Sorts @p positions unless they already ascend. Returns whether it sorted.
-bool sort_delete_positions_if_unordered(std::vector<int64_t>& positions);
 
 /**
  * @brief Load immutable legacy delete payloads from this scan's supplied discovery.

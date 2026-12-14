@@ -273,6 +273,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     PROPERTIES CXX_STANDARD 20
                CXX_STANDARD_REQUIRED ON
                CXX_SCAN_FOR_MODULES OFF)
+  add_dependencies(sirius_unittest sirius_host_allocation_fault)
 endif()
 
 set_target_properties(

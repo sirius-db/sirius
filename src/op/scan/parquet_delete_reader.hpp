@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <duckdb/common/exception.hpp>
 #include <duckdb/common/open_file_info.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/parallel/task_executor.hpp>
 
+#include <exception>
 #include <functional>
 #include <optional>
 #include <string>
@@ -33,6 +35,14 @@ class CachingFileHandle;
 }  // namespace duckdb
 
 namespace sirius::op::scan {
+
+/// Cooperative stop sentinel for @p parquet_delete_read_options::check_stop.
+struct parquet_delete_read_stopped : duckdb::Exception {
+  explicit parquet_delete_read_stopped(std::string const& message);
+};
+
+/// True when @p error is an IOException with errno EMFILE or ENFILE.
+[[nodiscard]] bool is_descriptor_exhausted_error(std::exception_ptr const& error) noexcept;
 
 struct parquet_delete_column {
   std::string name;

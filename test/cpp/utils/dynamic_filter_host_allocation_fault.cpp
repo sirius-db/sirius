@@ -29,6 +29,7 @@ struct fault_state {
   int scope            = 0;
   std::size_t fail_at  = 0;
   std::size_t observed = 0;
+  std::size_t largest  = 0;
   bool inspecting      = false;
   bool fired           = false;
 };
@@ -94,6 +95,8 @@ extern "C" std::size_t sirius_test_host_fault_disarm() noexcept
 
 extern "C" bool sirius_test_host_fault_fired() noexcept { return fault.fired; }
 
+extern "C" std::size_t sirius_test_host_fault_largest() noexcept { return fault.largest; }
+
 void* operator new(std::size_t bytes)
 {
   using allocator            = void* (*)(std::size_t);
@@ -103,10 +106,13 @@ void* operator new(std::size_t bytes)
     fault.inspecting   = true;
     auto const matches = matches_scope();
     fault.inspecting   = false;
-    if (matches && ++fault.observed == fault.fail_at) {
-      fault.scope = 0;
-      fault.fired = true;
-      throw std::bad_alloc{};
+    if (matches) {
+      if (bytes > fault.largest) { fault.largest = bytes; }
+      if (++fault.observed == fault.fail_at) {
+        fault.scope = 0;
+        fault.fired = true;
+        throw std::bad_alloc{};
+      }
     }
   }
   return upstream(bytes);

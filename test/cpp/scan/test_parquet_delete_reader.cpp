@@ -21,6 +21,7 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/client_context_state.hpp>
 #include <duckdb/main/prepared_statement.hpp>
+#include <duckdb/parallel/scan_read_ahead.hpp>
 #include <duckdb/storage/external_file_cache/caching_file_system.hpp>
 #include <op/scan/iceberg_metadata_reader.hpp>
 #include <op/scan/parquet_delete_reader.hpp>
@@ -28,6 +29,29 @@
 #include <parquet_reader.hpp>
 #include <utils/local_ioctx.hpp>
 #include <utils/s3_backend.hpp>
+// Sanitizer runtimes define operator new in the executable, bypassing LD_PRELOAD interception.
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && \
+  !__has_feature(memory_sanitizer) && !__has_feature(hwaddress_sanitizer)
+#define SIRIUS_DELETE_ALLOC_PRELOAD 1
+#endif
+#else
+#define SIRIUS_DELETE_ALLOC_PRELOAD 1
+#endif
+#endif
+#ifndef SIRIUS_DELETE_ALLOC_PRELOAD
+#define SIRIUS_DELETE_ALLOC_PRELOAD 0
+#endif
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <utils/child_process_environment.hpp>
+#include <utils/host_allocation_fault.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -70,14 +94,33 @@ struct delete_fixture {
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);
   }
+  void set(std::initializer_list<char const*> settings)
+  {
+    for (auto const* setting : settings)
+      REQUIRE_FALSE(connection.Query(std::string("SET ") + setting)->HasError());
+  }
+  auto load(iceberg_delete_discovery const& discovery, char const* table = "remote-table")
+  {
+    auto io = sirius::test::make_test_local_ioctx();
+    return load_delete_payload(*connection.context, table, io, discovery);
+  }
+  std::string write_sql(std::string const& file_path,
+                        std::string const& select,
+                        uint64_t row_group_size = 2048)
+  {
+    auto escaped = duckdb::StringUtil::Replace(file_path, "'", "''");
+    auto result =
+      connection.Query("COPY (" + select + ") TO '" + escaped +
+                       "' (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) + ")");
+    REQUIRE_FALSE(result->HasError());
+    return file_path;
+  }
   void write(uint64_t rows)
   {
-    auto escaped = duckdb::StringUtil::Replace(path, "'", "''");
-    auto result  = connection.Query(
-      "COPY (SELECT i::BIGINT AS pos, 'data.parquet' AS file_path, "
-       "(i % 3)::BIGINT AS _ducklake_internal_snapshot_id FROM range(" +
-      std::to_string(rows) + ") t(i)) TO '" + escaped + "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)");
-    REQUIRE_FALSE(result->HasError());
+    write_sql(path,
+              "SELECT i::BIGINT AS pos, 'data.parquet' AS file_path, "
+              "(i % 3)::BIGINT AS _ducklake_internal_snapshot_id FROM range(" +
+                std::to_string(rows) + ") t(i)");
   }
   void read(parquet_delete_read_options const& options,
             parquet_delete_bind const& bind,
@@ -357,21 +400,25 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   std::vector<int64_t> ascending(10000);
   std::iota(ascending.begin(), ascending.end(), 0);
   REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
-  // The row groups came back in the file's order, whichever worker read them: nothing to sort.
   REQUIRE(result->position_sets_sorted == 0);
 
-  // A file that is not sorted by position, which the Iceberg rule forbids, is still applied in
-  // order.
-  auto escaped = duckdb::StringUtil::Replace(f.path, "'", "''");
   std::filesystem::remove(f.path);
-  REQUIRE_FALSE(f.connection
-                  .Query("COPY (SELECT 'data.parquet' AS file_path, (9999 - i)::BIGINT AS pos FROM "
-                         "range(10000) t(i)) TO '" +
-                         escaped + "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)")
-                  ->HasError());
+  f.write_sql(
+    f.path, "SELECT 'data.parquet' AS file_path, (9999 - i)::BIGINT AS pos FROM range(10000) t(i)");
   result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
   REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
   REQUIRE(result->position_sets_sorted == 1);
+
+  std::filesystem::remove(f.path);
+  f.write_sql(f.path,
+              "SELECT 'data.parquet' AS file_path, v::BIGINT AS pos "
+              "FROM (VALUES (5), (-1), (5), (2)) t(v)");
+  result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
+  REQUIRE(result->positional_deletes.at("data.parquet") == std::vector<int64_t>{-1, 2, 5, 5});
+  REQUIRE(result->position_sets_sorted == 1);
+
+  std::filesystem::remove(f.path);
+  f.write(10000);
 
   // With an order, this delete file at sequence 2, stored under partition 1, keeps the positions
   // of a live data file of that partition that is not newer than it.
@@ -394,18 +441,15 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
 
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {
     std::filesystem::remove(f.path);
-    auto written =
-      f.connection.Query("COPY (SELECT 'data.parquet' AS file_path, " + std::string(expression) +
-                         " AS pos) TO '" + escaped + "' (FORMAT PARQUET)");
-    REQUIRE_FALSE(written->HasError());
+    f.write_sql(f.path,
+                "SELECT 'data.parquet' AS file_path, " + std::string(expression) + " AS pos");
     REQUIRE_THROWS(load_delete_payload(*f.connection.context, "test-table", io, discovery));
   }
 }
 
-TEST_CASE("Iceberg position deletes keep the file's order and sort only unordered positions",
+TEST_CASE("Iceberg position-delete runs preserve row-group order and reuse alternating runs",
           "[parquet_delete_reader][iceberg]")
 {
-  // Row groups in the order two workers could hand them over; group 2 spans two data files.
   std::vector<position_delete_run> runs;
   runs.push_back({3, "b.parquet", {40, 41}});
   runs.push_back({0, "a.parquet", {0, 1}});
@@ -416,10 +460,7 @@ TEST_CASE("Iceberg position deletes keep the file's order and sort only unordere
   append_position_delete_runs(std::move(runs), positions);
   REQUIRE(positions.at("a.parquet") == std::vector<int64_t>{-3, 0, 1, 2, 5, 6});
   REQUIRE(positions.at("b.parquet") == std::vector<int64_t>{7, 9, 40, 41});
-  REQUIRE_FALSE(sort_delete_positions_if_unordered(positions.at("a.parquet")));
 
-  // A data file whose rows come back after another's reuses its run of that row group. A run
-  // for every switch would cost a file that alternates between data files one run per row.
   position_delete_run_builder worker;
   worker.positions_of(0, "a.parquet").push_back(1);
   worker.positions_of(0, "b.parquet").push_back(2);
@@ -430,20 +471,8 @@ TEST_CASE("Iceberg position deletes keep the file's order and sort only unordere
   REQUIRE(worker.runs[2].row_group == 1);
   REQUIRE(worker.runs[2].positions == std::vector<int64_t>{4});
 
-  // A single run for an unseen data file moves its buffer into the map without allocating a copy.
-  std::vector<int64_t> single_positions{10, 20, 30, 40};
-  auto const* const single_data = single_positions.data();
-  std::vector<position_delete_run> single_run;
-  single_run.push_back({0, "c.parquet", std::move(single_positions)});
-  REQUIRE(single_run[0].positions.data() == single_data);
-  append_position_delete_runs(std::move(single_run), positions);
-  REQUIRE(positions.at("c.parquet").data() == single_data);
-  REQUIRE(positions.at("c.parquet") == std::vector<int64_t>{10, 20, 30, 40});
-
-  // Repeated and negative legacy positions are kept.
-  std::vector<int64_t> unordered{5, -1, 5, 2};
-  REQUIRE(sort_delete_positions_if_unordered(unordered));
-  REQUIRE(unordered == std::vector<int64_t>{-1, 2, 5, 5});
+  append_position_delete_runs({{0, "empty.parquet", {}}}, positions);
+  REQUIRE_FALSE(positions.contains("empty.parquet"));
 }
 
 // A remote-shaped filesystem with per-open version tags and conditional reads.
@@ -457,16 +486,23 @@ class delete_remote_fs : public duckdb::FileSystem {
     {
       ++owner.live_handles;
     }
-    ~remote_handle() override { --owner.live_handles; }
+    ~remote_handle() override
+    {
+      --owner.live_handles;
+      if (owner.on_close) owner.on_close();
+    }
     void Close() override {}
     delete_remote_fs& owner;
     uint64_t generation;
   };
+  std::function<void(std::string const&)> before_open;
   std::function<void()> before_read;
+  std::function<void(std::string const&, int64_t, duckdb::idx_t)> on_read;
+  std::function<void(std::string const&)> after_read;
+  std::function<void()> on_close;
   std::string bytes;
   duckdb::timestamp_t last_modified{0};
   uint64_t generation = 1;
-  // Files of one scan are opened and closed on several threads.
   std::atomic<int> live_handles{0};
   bool versioned                          = true;
   duckdb::ClientContext* expected_context = nullptr;
@@ -475,6 +511,12 @@ class delete_remote_fs : public duckdb::FileSystem {
     std::ifstream input(path, std::ios::binary);
     bytes.assign(std::istreambuf_iterator<char>(input), {});
   }
+  bool is_data_read(int64_t count, duckdb::idx_t offset) const
+  {
+    auto const footer_size =
+      duckdb::Load<uint32_t>(duckdb::const_data_ptr_cast(bytes.data() + bytes.size() - 8));
+    return offset + static_cast<duckdb::idx_t>(count) < bytes.size() - footer_size - 8;
+  }
   duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
     std::string const& path,
     duckdb::FileOpenFlags flags,
@@ -482,16 +524,19 @@ class delete_remote_fs : public duckdb::FileSystem {
   {
     if (duckdb::FileOpener::TryGetClientContext(opener).get() != expected_context)
       throw duckdb::IOException("Wrong caller context");
+    if (before_open) before_open(path);
     return duckdb::make_uniq<remote_handle>(*this, path, flags);
   }
   void Read(duckdb::FileHandle& h, void* buffer, int64_t count, duckdb::idx_t offset) override
   {
     if (before_read) before_read();
+    if (on_read) on_read(h.path, count, offset);
     auto& handle = static_cast<remote_handle&>(h);
     if (handle.generation != generation) throw duckdb::IOException("Remote precondition failed");
     if (count < 0 || offset > bytes.size() || uint64_t(count) > bytes.size() - offset)
       throw duckdb::IOException("Remote short read");
     std::memcpy(buffer, bytes.data() + offset, count);
+    if (after_read) after_read(h.path);
   }
   int64_t GetFileSize(duckdb::FileHandle&) override { return bytes.size(); }
   duckdb::timestamp_t GetLastModifiedTime(duckdb::FileHandle&) override { return last_modified; }
@@ -731,294 +776,244 @@ TEST_CASE("Remote Parquet deletes preserve caller context and native filesystem 
 }
 
 namespace {
-// Holds the first read of a delete file until a second delete file is being read as well.
-class concurrent_read_probe_fs final : public delete_remote_fs {
- public:
-  using delete_remote_fs::delete_remote_fs;
-  void Read(duckdb::FileHandle& h, void* buffer, int64_t count, duckdb::idx_t offset) override
-  {
+struct scoped_task_hook {
+  struct state_t final : duckdb::ClientContextState {
+    std::function<void()> on_start, on_stop;
+    void OnTaskStart(duckdb::ClientContext&) override
     {
-      std::unique_lock lock(mutex);
-      ++readers[h.path];
-      most = std::max(most, readers.size());
-      cv.notify_all();
-      if (!gave_up && !cv.wait_for(lock, std::chrono::seconds(5), [&] { return most >= 2; }))
-        gave_up = true;
+      if (on_start) on_start();
     }
-    delete_remote_fs::Read(h, buffer, count, offset);
-    std::lock_guard lock(mutex);
-    if (--readers[h.path] == 0) readers.erase(h.path);
+    void OnTaskStop(duckdb::ClientContext&) override
+    {
+      if (on_stop) on_stop();
+    }
+  };
+  duckdb::ClientContext& context;
+  std::string key;
+  scoped_task_hook(duckdb::ClientContext& ctx,
+                   std::string key_p,
+                   std::function<void()> on_start,
+                   std::function<void()> on_stop)
+    : context(ctx), key(std::move(key_p))
+  {
+    auto s      = duckdb::make_shared_ptr<state_t>();
+    s->on_start = std::move(on_start);
+    s->on_stop  = std::move(on_stop);
+    context.registered_state->Insert(key, std::move(s));
   }
+  ~scoped_task_hook() { context.registered_state->Remove(key); }
+};
+
+struct test_gate {
   std::mutex mutex;
   std::condition_variable cv;
-  std::map<std::string, int> readers;
-  std::size_t most = 0;
-  bool gave_up     = false;
+  int remaining;
+  bool timed_out = false;
+  explicit test_gate(int count = 1) : remaining(count) {}
+  void arrive()
+  {
+    std::lock_guard lock(mutex);
+    if (remaining > 0 && --remaining == 0) cv.notify_all();
+  }
+  bool wait(char const* timeout_error = nullptr)
+  {
+    std::unique_lock lock(mutex);
+    if (cv.wait_for(lock, std::chrono::seconds(5), [&] { return remaining == 0; })) return true;
+    timed_out = true;
+    if (timeout_error) throw duckdb::IOException(timeout_error);
+    return false;
+  }
 };
+
+struct task_settle_latch {
+  std::mutex mutex;
+  std::optional<std::thread::id> thread;
+  test_gate gate;
+  bool settled = false;
+  void arm()
+  {
+    std::lock_guard lock(mutex);
+    thread = std::this_thread::get_id();
+  }
+  void on_stop()
+  {
+    bool match = false;
+    {
+      std::lock_guard lock(mutex);
+      match = thread && std::this_thread::get_id() == *thread;
+      if (match) settled = true;
+    }
+    if (match) gate.arrive();
+  }
+  bool wait(char const* timeout_error = nullptr) { return gate.wait(timeout_error); }
+  bool timed_out() const { return gate.timed_out; }
+};
+
+struct remote_fs_scope {
+  delete_remote_fs& fs;
+  ~remote_fs_scope()
+  {
+    fs.before_open = {};
+    fs.before_read = {};
+    fs.on_read     = {};
+    fs.after_read  = {};
+    fs.on_close    = {};
+  }
+  delete_remote_fs* operator->() { return &fs; }
+};
+
+remote_fs_scope attach_remote_fs(delete_fixture& f)
+{
+  auto fs              = duckdb::make_uniq<delete_remote_fs>(f.path);
+  auto& ref            = *fs;
+  ref.expected_context = f.connection.context.get();
+  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
+  return {ref};
+}
+
+[[noreturn]] void throw_errno(int err, std::string const& message)
+{
+  throw duckdb::IOException({{"errno", std::to_string(err)}}, "%s", message);
+}
+
+iceberg_delete_discovery remote_discovery(std::initializer_list<char const*> names)
+{
+  iceberg_delete_discovery discovery;
+  for (auto const* name : names)
+    discovery.positional_delete_files.push_back(std::string("delete-remote://bucket/") + name);
+  return discovery;
+}
+
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+bool run_with_host_allocation_helper(std::string const& test_name,
+                                     std::filesystem::path const& log_dir)
+{
+  if (sirius::test::scoped_host_allocation_fault::available()) return false;
+  REQUIRE(std::getenv("SIRIUS_DELETE_ALLOC_CHILD") == nullptr);
+  auto const exe = std::filesystem::read_symlink("/proc/self/exe");
+  auto const helper =
+    exe.parent_path().parent_path().parent_path() / "libsirius_host_allocation_fault.so";
+  REQUIRE(std::filesystem::is_regular_file(helper));
+  std::string preload = helper.string();
+  if (auto const* prior = std::getenv("LD_PRELOAD"); prior && *prior)
+    preload += std::string(":") + prior;
+  sirius::test::child_process_environment env{{{"LD_PRELOAD", std::move(preload)},
+                                               {"SIRIUS_REGISTRY_PRELOAD_CHILD", "1"},
+                                               {"SIRIUS_DELETE_ALLOC_CHILD", "1"},
+                                               {"SIRIUS_TEST_LOG_DIR", log_dir.string()}}};
+  auto const out_path = log_dir / "child.log";
+  auto const fd       = ::open(out_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  REQUIRE(fd >= 0);
+  std::string exe_s = exe.string(), name = test_name, flag = "--reporter", rep = "compact";
+  char* argv[] = {exe_s.data(), name.data(), flag.data(), rep.data(), nullptr};
+  posix_spawn_file_actions_t actions;
+  REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
+  REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0);
+  REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO) == 0);
+  REQUIRE(::posix_spawn_file_actions_addclose(&actions, fd) == 0);
+  pid_t pid{};
+  auto const rc = ::posix_spawn(&pid, exe_s.c_str(), &actions, nullptr, argv, env.data());
+  ::posix_spawn_file_actions_destroy(&actions);
+  ::close(fd);
+  REQUIRE(rc == 0);
+  int status = 0;
+  pid_t waited{};
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while ((waited = ::waitpid(pid, &status, WNOHANG)) == 0 &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  if (waited == 0) {
+    ::kill(pid, SIGKILL);
+    ::waitpid(pid, &status, 0);
+    FAIL("allocation regression child timed out");
+  }
+  std::ifstream input(out_path);
+  std::string output((std::istreambuf_iterator<char>(input)), {});
+  INFO(output);
+  REQUIRE(waited == pid);
+  REQUIRE(WIFEXITED(status));
+  REQUIRE(WEXITSTATUS(status) == 0);
+  return true;
+}
+#endif
 }  // namespace
 
 TEST_CASE("Iceberg position-delete files of one scan are read at the same time",
           "[parquet_delete_reader][iceberg][remote]")
 {
   delete_fixture f;
-  REQUIRE_FALSE(f.connection.Query("SET threads=4")->HasError());
+  f.set({"threads=4"});
   f.write(1000);
-  auto fs                = duckdb::make_uniq<concurrent_read_probe_fs>(f.path);
-  auto& probe            = *fs;
-  probe.expected_context = f.connection.context.get();
-  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
-  iceberg_delete_discovery discovery;
-  for (auto name : {"a", "b", "c", "d"})
-    discovery.positional_delete_files.push_back("delete-remote://bucket/" + std::string(name) +
-                                                ".parquet");
-  auto io     = sirius::test::make_test_local_ioctx();
-  auto result = load_delete_payload(*f.connection.context, "remote-table", io, discovery);
-  // A one-by-one read never has two files open for reading: it would wait out the probe instead.
-  REQUIRE(probe.most >= 2);
-  REQUIRE(result->positional_deletes.at("data.parquet").size() == 4000);
-  REQUIRE(probe.live_handles == 0);
-}
-
-namespace {
-struct task_hook_state final : duckdb::ClientContextState {
-  std::function<void()> on_start;
-  std::function<void()> on_stop;
-  void OnTaskStart(duckdb::ClientContext&) override
-  {
-    if (on_start) on_start();
-  }
-  void OnTaskStop(duckdb::ClientContext&) override
-  {
-    if (on_stop) on_stop();
-  }
-};
-
-struct scoped_task_hook {
-  duckdb::ClientContext& context;
-  std::string key;
-  duckdb::shared_ptr<task_hook_state> state;
-  scoped_task_hook(duckdb::ClientContext& ctx,
-                   std::string key_p,
-                   std::function<void()> on_start,
-                   std::function<void()> on_stop)
-    : context(ctx), key(std::move(key_p)), state(duckdb::make_shared_ptr<task_hook_state>())
-  {
-    state->on_start = std::move(on_start);
-    state->on_stop  = std::move(on_stop);
-    context.registered_state->Insert(key, state);
-  }
-  ~scoped_task_hook() { context.registered_state->Remove(key); }
-};
-
-// Once armed: waits for a sibling read before failing `first.parquet`, then holds later sibling
-// reads until the failing task has published its error and exited.
-class stop_probe_fs final : public delete_remote_fs {
- public:
-  using delete_remote_fs::delete_remote_fs;
-  duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
-    std::string const& path,
-    duckdb::FileOpenFlags flags,
-    duckdb::optional_ptr<duckdb::FileOpener> opener) override
-  {
-    if (armed && path.ends_with("first.parquet")) {
-      std::unique_lock lock(mutex);
-      if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return reads > 0; })) {
-        rendezvous_timed_out = true;
-        throw duckdb::IOException("sibling file never started reading");
-      }
-      failing_thread = std::this_thread::get_id();
-      throw duckdb::IOException("first file is missing");
-    }
-    return delete_remote_fs::OpenFile(path, flags, opener);
-  }
-  void Read(duckdb::FileHandle& h, void* buffer, int64_t count, duckdb::idx_t offset) override
-  {
-    {
-      std::unique_lock lock(mutex);
-      ++reads;
-      cv.notify_all();
-      if (armed && reads > 1 && !error_published) {
-        if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return error_published; }))
-          publish_timed_out = true;
-      }
-    }
-    delete_remote_fs::Read(h, buffer, count, offset);
-  }
-  void on_task_stop()
-  {
-    std::lock_guard lock(mutex);
-    if (failing_thread && std::this_thread::get_id() == *failing_thread) {
-      error_published = true;
-      cv.notify_all();
-    }
-  }
   std::mutex mutex;
   std::condition_variable cv;
-  std::size_t reads = 0;
-  std::optional<std::thread::id> failing_thread;
-  bool armed                = false;
-  bool error_published      = false;
-  bool rendezvous_timed_out = false;
-  bool publish_timed_out    = false;
-};
-
-// Holds `first-bad.parquet` until `second-bad.parquet` has failed and settled its task.
-class ordered_failure_fs final : public delete_remote_fs {
- public:
-  using delete_remote_fs::delete_remote_fs;
-  duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
-    std::string const& path,
-    duckdb::FileOpenFlags flags,
-    duckdb::optional_ptr<duckdb::FileOpener> opener) override
-  {
-    if (path.ends_with("second-bad.parquet")) {
-      {
-        std::lock_guard lock(mutex);
-        second_failed = true;
-        second_thread = std::this_thread::get_id();
-      }
-      throw duckdb::IOException("second bad file");
-    }
-    if (path.ends_with("first-bad.parquet")) {
-      std::unique_lock lock(mutex);
-      if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return second_settled; })) {
-        timed_out = true;
-        throw duckdb::IOException("higher-index failure never settled");
-      }
-      first_failed = true;
-      throw duckdb::IOException("first bad file");
-    }
-    return delete_remote_fs::OpenFile(path, flags, opener);
-  }
-  void on_task_stop()
-  {
-    std::lock_guard lock(mutex);
-    if (second_thread && std::this_thread::get_id() == *second_thread) {
-      second_settled = true;
-      cv.notify_all();
-    }
-  }
-  std::mutex mutex;
-  std::condition_variable cv;
-  std::optional<std::thread::id> second_thread;
-  bool first_failed   = false;
-  bool second_failed  = false;
-  bool second_settled = false;
-  bool timed_out      = false;
-};
-
-// Enforces a fixed cap on simultaneously open handles, throwing EMFILE when exceeded and ENOENT
-// for a configured missing path suffix.
-class limited_handle_fs final : public delete_remote_fs {
- public:
-  using delete_remote_fs::delete_remote_fs;
-  struct limited_handle final : remote_handle {
-    limited_handle(limited_handle_fs& fs, std::string path, duckdb::FileOpenFlags flags)
-      : remote_handle(fs, std::move(path), flags), limited_owner(fs)
-    {
-    }
-    ~limited_handle() override
-    {
-      std::lock_guard lock(limited_owner.handle_mutex);
-      --limited_owner.active_handles;
-      limited_owner.handle_cv.notify_all();
-    }
-    limited_handle_fs& limited_owner;
+  std::map<std::string, int> readers;
+  std::size_t most = 0;
+  bool gave_up     = false;
+  auto remote      = attach_remote_fs(f);
+  remote->on_read  = [&](std::string const& path, int64_t, duckdb::idx_t) {
+    std::unique_lock lock(mutex);
+    ++readers[path];
+    most = std::max(most, readers.size());
+    cv.notify_all();
+    if (!gave_up && !cv.wait_for(lock, std::chrono::seconds(5), [&] { return most >= 2; }))
+      gave_up = true;
   };
-  duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
-    std::string const& path,
-    duckdb::FileOpenFlags flags,
-    duckdb::optional_ptr<duckdb::FileOpener> opener) override
-  {
-    if (duckdb::FileOpener::TryGetClientContext(opener).get() != expected_context)
-      throw duckdb::IOException("Wrong caller context");
-    if (!missing_suffix.empty() && path.ends_with(missing_suffix)) {
-      ++missing_opens;
-      throw duckdb::IOException(
-        {{"errno", std::to_string(ENOENT)}}, "Cannot open file \"%s\": %s", path, strerror(ENOENT));
-    }
-    std::unique_lock lock(handle_mutex);
-    if (active_handles >= max_handles) {
-      ++descriptor_errors;
-      handle_cv.notify_all();
-      throw duckdb::IOException(
-        {{"errno", std::to_string(EMFILE)}}, "Cannot open file \"%s\": %s", path, strerror(EMFILE));
-    }
-    ++active_handles;
-    peak_handles = std::max(peak_handles, active_handles);
-    handle_cv.notify_all();
-    // Hold the first concurrent footer open until a second file takes the other handle so both
-    // hit EMFILE when opening their scan handles.
-    if (collide_first_opens && descriptor_errors == 0 && active_handles < max_handles) {
-      handle_cv.wait_for(lock, std::chrono::seconds(5), [&] {
-        return active_handles >= max_handles || descriptor_errors > 0;
-      });
-    }
-    lock.unlock();
-    return duckdb::make_uniq<limited_handle>(*this, path, flags);
-  }
-  std::mutex handle_mutex;
-  std::condition_variable handle_cv;
-  int max_handles       = 2;
-  int active_handles    = 0;
-  int peak_handles      = 0;
-  int descriptor_errors = 0;
-  std::atomic<int> missing_opens{0};
-  bool collide_first_opens = false;
-  std::string missing_suffix;
-};
-}  // namespace
+  remote->after_read = [&](std::string const& path) {
+    std::lock_guard lock(mutex);
+    if (--readers[path] == 0) readers.erase(path);
+  };
+  auto result = f.load(remote_discovery({"a.parquet", "b.parquet", "c.parquet", "d.parquet"}));
+  REQUIRE(most >= 2);
+  REQUIRE(result->positional_deletes.at("data.parquet").size() == 4000);
+  REQUIRE(remote->live_handles == 0);
+}
 
 TEST_CASE("A failing Iceberg position-delete file stops the files listed after it",
           "[parquet_delete_reader][iceberg][remote]")
 {
   delete_fixture f;
-  REQUIRE_FALSE(f.connection.Query("SET threads=2")->HasError());
-  // Every row group is read from the file system, so the reads count how far a file got.
-  REQUIRE_FALSE(f.connection.Query("SET enable_external_file_cache=false")->HasError());
+  f.set({"threads=2", "enable_external_file_cache=false"});
   f.write(200000);
-  auto fs                = duckdb::make_uniq<stop_probe_fs>(f.path);
-  auto& probe            = *fs;
-  probe.expected_context = f.connection.context.get();
-  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
-  auto io = sirius::test::make_test_local_ioctx();
-
-  iceberg_delete_discovery whole;
-  whole.positional_delete_files.push_back("delete-remote://bucket/whole.parquet");
-  load_delete_payload(*f.connection.context, "remote-table", io, whole);
-  auto const whole_file_reads = probe.reads;
+  std::atomic<std::size_t> reads{0};
+  std::atomic<bool> armed{false};
+  test_gate sibling_started;
+  task_settle_latch first_latch;
+  auto remote         = attach_remote_fs(f);
+  remote->before_open = [&](std::string const& path) {
+    if (!armed || !path.ends_with("first.parquet")) return;
+    sibling_started.wait("sibling file never started reading");
+    first_latch.arm();
+    throw duckdb::IOException("first file is missing");
+  };
+  remote->on_read = [&](std::string const&, int64_t, duckdb::idx_t) {
+    auto const n = ++reads;
+    if (!armed) return;
+    if (n == 1) sibling_started.arrive();
+    if (n > 1) first_latch.wait();
+  };
+  f.load(remote_discovery({"whole.parquet"}));
+  auto const whole_file_reads = reads.load();
   REQUIRE(whole_file_reads > 20);
 
-  probe.reads = 0;
-  probe.armed = true;
-  scoped_task_hook hook(*f.connection.context, "stop-probe", {}, [&] { probe.on_task_stop(); });
-  iceberg_delete_discovery discovery;
-  discovery.positional_delete_files.push_back("delete-remote://bucket/first.parquet");
-  discovery.positional_delete_files.push_back("delete-remote://bucket/second.parquet");
-  REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "remote-table", io, discovery),
+  reads = 0;
+  armed = true;
+  scoped_task_hook hook(*f.connection.context, "stop-probe", {}, [&] { first_latch.on_stop(); });
+  REQUIRE_THROWS_WITH(f.load(remote_discovery({"first.parquet", "second.parquet"})),
                       Catch::Matchers::ContainsSubstring("first file is missing"));
-  REQUIRE_FALSE(probe.rendezvous_timed_out);
-  REQUIRE_FALSE(probe.publish_timed_out);
-  REQUIRE(probe.reads >= 1);
-  REQUIRE(probe.reads < whole_file_reads / 2);
-  REQUIRE(probe.live_handles == 0);
+  REQUIRE_FALSE(sibling_started.timed_out);
+  REQUIRE_FALSE(first_latch.timed_out());
+  REQUIRE(reads >= 1);
+  REQUIRE(reads < whole_file_reads / 2);
+  REQUIRE(remote->live_handles == 0);
 }
 
 TEST_CASE("Iceberg position-delete files merge and fail as a one-by-one read would",
           "[parquet_delete_reader][iceberg]")
 {
   delete_fixture f;
-  // A window is as wide as the thread count: files are only read at once on several threads.
-  REQUIRE_FALSE(f.connection.Query("SET threads=4")->HasError());
-  auto io    = sirius::test::make_test_local_ioctx();
+  f.set({"threads=4"});
   auto write = [&](std::string const& name, std::string const& select) {
-    auto file    = (f.directory / name).string();
-    auto escaped = duckdb::StringUtil::Replace(file, "'", "''");
-    REQUIRE_FALSE(
-      f.connection
-        .Query("COPY (" + select + ") TO '" + escaped + "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)")
-        ->HasError());
-    return file;
+    return f.write_sql((f.directory / name).string(), select);
   };
   iceberg_delete_discovery discovery;
 
@@ -1037,74 +1032,66 @@ TEST_CASE("Iceberg position-delete files merge and fail as a one-by-one read wou
     }
     for (auto& [data, positions] : expected)
       std::sort(positions.begin(), positions.end());
-    auto result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
-    REQUIRE(result->positional_deletes == expected);
+    REQUIRE(f.load(discovery, "test-table")->positional_deletes == expected);
   }
 
   SECTION("sequence and partition filtering applies per delete file across windows")
   {
-    REQUIRE_FALSE(f.connection.Query("SET threads=2")->HasError());
-    // Six files across three 2-file windows; window 1 flips applicability relative to window 0,
-    // and both data files appear in older/newer and cross-partition delete files.
-    discovery.positional_delete_files = {
-      write("o0.parquet",
-            "SELECT 'data-a.parquet' AS file_path, 100::BIGINT AS pos UNION ALL "
-            "SELECT 'data-b.parquet', 200::BIGINT"),
-      write("o1.parquet",
-            "SELECT 'data-a.parquet' AS file_path, 1::BIGINT AS pos UNION ALL "
-            "SELECT 'data-a.parquet', 2::BIGINT UNION ALL "
-            "SELECT 'data-b.parquet', 201::BIGINT"),
-      write("o2.parquet",
-            "SELECT 'data-a.parquet' AS file_path, 3::BIGINT AS pos UNION ALL "
-            "SELECT 'data-a.parquet', 4::BIGINT"),
-      write("o3.parquet", "SELECT 'data-a.parquet' AS file_path, 101::BIGINT AS pos"),
-      write("o4.parquet",
-            "SELECT 'data-b.parquet' AS file_path, 10::BIGINT AS pos UNION ALL "
-            "SELECT 'data-b.parquet', 11::BIGINT UNION ALL "
-            "SELECT 'data-a.parquet', 102::BIGINT"),
-      write("o5.parquet", "SELECT 'data-b.parquet' AS file_path, 103::BIGINT AS pos"),
+    f.set({"threads=2"});
+    auto rows = [&](std::string const& name, std::string const& values) {
+      return write(name,
+                   "SELECT p AS file_path, v::BIGINT AS pos FROM (VALUES " + values + ") t(p, v)");
     };
-    position_delete_order order;
-    order.delete_files       = {4, 5, 6, 3, 2, 1};
-    order.delete_partitions  = {1, 1, 1, 1, 2, 2};
-    order.data_files         = {{"data-a.parquet", 1}, {"data-b.parquet", 2}};
-    order.newer_data_files   = {{"data-a.parquet", 5}, {"data-b.parquet", 2}};
-    discovery.position_order = std::move(order);
-
-    auto concurrent = load_delete_payload(*f.connection.context, "test-table", io, discovery);
+    discovery.positional_delete_files = {
+      rows("o0.parquet", "('data-a.parquet', 100), ('data-b.parquet', 200)"),
+      rows("o1.parquet", "('data-a.parquet', 1), ('data-a.parquet', 2), ('data-b.parquet', 201)"),
+      rows("o2.parquet", "('data-a.parquet', 3), ('data-a.parquet', 4)"),
+      rows("o3.parquet", "('data-a.parquet', 101)"),
+      rows("o4.parquet", "('data-b.parquet', 10), ('data-b.parquet', 11), ('data-a.parquet', 102)"),
+      rows("o5.parquet", "('data-b.parquet', 103)"),
+    };
+    discovery.position_order = position_delete_order{
+      .delete_files      = {4, 5, 6, 3, 2, 1},
+      .newer_data_files  = {{"data-a.parquet", 5}, {"data-b.parquet", 2}},
+      .delete_partitions = {1, 1, 1, 1, 2, 2},
+      .data_files        = {{"data-a.parquet", 1}, {"data-b.parquet", 2}},
+    };
+    auto concurrent = f.load(discovery, "test-table");
     std::unordered_map<std::string, std::vector<int64_t>> const expected{
       {"data-a.parquet", {1, 2, 3, 4}},
       {"data-b.parquet", {10, 11}},
     };
     REQUIRE(concurrent->positional_deletes == expected);
-
-    REQUIRE_FALSE(f.connection.Query("SET threads=1")->HasError());
-    auto serial = load_delete_payload(*f.connection.context, "test-table", io, discovery);
-    REQUIRE(concurrent->positional_deletes == serial->positional_deletes);
+    f.set({"threads=1"});
+    REQUIRE(concurrent->positional_deletes == f.load(discovery, "test-table")->positional_deletes);
   }
 
   SECTION("the first failing file in list order is the one reported")
   {
     f.write(100);
-    auto fs                = duckdb::make_uniq<ordered_failure_fs>(f.path);
-    auto& probe            = *fs;
-    probe.expected_context = f.connection.context.get();
-    f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
-    scoped_task_hook hook(
-      *f.connection.context, "ordered-failure", {}, [&] { probe.on_task_stop(); });
-    discovery.positional_delete_files = {
-      "delete-remote://bucket/good-0.parquet",
-      "delete-remote://bucket/first-bad.parquet",
-      "delete-remote://bucket/second-bad.parquet",
-      "delete-remote://bucket/good-1.parquet",
+    task_settle_latch second_latch;
+    std::atomic<bool> first_failed{false}, second_failed{false};
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const& path) {
+      if (path.ends_with("second-bad.parquet")) {
+        second_failed = true;
+        second_latch.arm();
+        throw duckdb::IOException("second bad file");
+      }
+      if (path.ends_with("first-bad.parquet")) {
+        second_latch.wait("higher-index failure never settled");
+        first_failed = true;
+        throw duckdb::IOException("first bad file");
+      }
     };
-    REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "remote-table", io, discovery),
-                        Catch::Matchers::ContainsSubstring("first bad file"));
-    REQUIRE_FALSE(probe.timed_out);
-    REQUIRE(probe.second_failed);
-    REQUIRE(probe.second_settled);
-    REQUIRE(probe.first_failed);
-    REQUIRE(probe.live_handles == 0);
+    scoped_task_hook hook(
+      *f.connection.context, "ordered-failure", {}, [&] { second_latch.on_stop(); });
+    discovery = remote_discovery(
+      {"good-0.parquet", "first-bad.parquet", "second-bad.parquet", "good-1.parquet"});
+    REQUIRE_THROWS_WITH(f.load(discovery), Catch::Matchers::ContainsSubstring("first bad file"));
+    REQUIRE_FALSE(second_latch.timed_out());
+    REQUIRE((second_failed && second_latch.settled && first_failed));
+    REQUIRE(remote->live_handles == 0);
   }
 }
 
@@ -1112,168 +1099,532 @@ TEST_CASE("Concurrent Iceberg position-delete load prefers file errors over task
           "[parquet_delete_reader][iceberg][remote]")
 {
   delete_fixture f;
-  REQUIRE_FALSE(f.connection.Query("SET threads=2")->HasError());
+  f.set({"threads=2"});
   f.write(100);
-
-  class failing_open_fs final : public delete_remote_fs {
-   public:
-    using delete_remote_fs::delete_remote_fs;
-    duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
-      std::string const&, duckdb::FileOpenFlags, duckdb::optional_ptr<duckdb::FileOpener>) override
-    {
-      file_failed = true;
-      throw duckdb::IOException("file open failed");
-    }
-    std::atomic<bool> file_failed{false};
-  };
-
-  auto fs                = duckdb::make_uniq<failing_open_fs>(f.path);
-  auto& probe            = *fs;
-  probe.expected_context = f.connection.context.get();
-  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
-  auto io = sirius::test::make_test_local_ioctx();
-  iceberg_delete_discovery discovery;
-  discovery.positional_delete_files = {
-    "delete-remote://bucket/first.parquet",
-    "delete-remote://bucket/second.parquet",
-  };
-
-  // First task enters OpenFile and records a file error; the second task's OnTaskStart throws on
-  // the executor. The recorded file error must win over the executor error.
+  auto discovery = remote_discovery({"first.parquet", "second.parquet"});
   std::atomic<int> starts{0};
   std::atomic<bool> hook_threw{false};
-  {
-    scoped_task_hook hook(*f.connection.context,
-                          "fail-second-start",
-                          [&] {
-                            if (++starts == 2) {
-                              hook_threw = true;
-                              throw std::runtime_error("task start hook failed");
-                            }
-                          },
-                          {});
-    REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "remote-table", io, discovery),
-                        Catch::Matchers::ContainsSubstring("file open failed"));
-  }
-  REQUIRE(probe.file_failed);
-  REQUIRE(hook_threw);
-
-  // When OnTaskStart fails before any file records an error, the executor error still propagates.
-  probe.file_failed = false;
-  {
-    scoped_task_hook hook(*f.connection.context,
-                          "fail-all-starts",
-                          [&] { throw std::runtime_error("task start hook failed"); },
-                          {});
-    REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "remote-table", io, discovery),
-                        Catch::Matchers::ContainsSubstring("task start hook failed"));
-  }
-  REQUIRE_FALSE(probe.file_failed);
-
-  // If a file hits EMFILE while another task's OnTaskStart throws, retrying the files serially
-  // must not swallow the executor error.
-  starts     = 0;
-  hook_threw = false;
-  class one_shot_emfile_fs final : public delete_remote_fs {
-   public:
-    using delete_remote_fs::delete_remote_fs;
-    duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
-      std::string const& path,
-      duckdb::FileOpenFlags flags,
-      duckdb::optional_ptr<duckdb::FileOpener> opener) override
-    {
-      if (!failed.exchange(true))
-        throw duckdb::IOException({{"errno", std::to_string(EMFILE)}},
-                                  "Cannot open file \"%s\": %s",
-                                  path,
-                                  strerror(EMFILE));
-      return delete_remote_fs::OpenFile(path, flags, opener);
-    }
-    std::atomic<bool> failed{false};
+  auto fail_start_at = [&](int target) {
+    return [&, target] {
+      if (++starts >= target) {
+        hook_threw = true;
+        throw std::runtime_error("task start hook failed");
+      }
+    };
   };
-  delete_fixture f2;
-  REQUIRE_FALSE(f2.connection.Query("SET threads=2")->HasError());
-  f2.write(100);
-  auto fs2                      = duckdb::make_uniq<one_shot_emfile_fs>(f2.path);
-  auto& emfile_probe            = *fs2;
-  emfile_probe.expected_context = f2.connection.context.get();
-  f2.db.GetFileSystem().RegisterSubSystem(std::move(fs2));
+
+  SECTION("file error wins over task-start hook error")
   {
-    scoped_task_hook hook(*f2.connection.context,
-                          "emfile-and-start-fail",
-                          [&] {
-                            if (++starts == 2) {
-                              hook_threw = true;
-                              throw std::runtime_error("task start hook failed");
-                            }
-                          },
-                          {});
-    REQUIRE_THROWS_WITH(load_delete_payload(*f2.connection.context, "remote-table", io, discovery),
-                        Catch::Matchers::ContainsSubstring("task start hook failed"));
+    std::atomic<bool> file_failed{false};
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const&) {
+      file_failed = true;
+      throw duckdb::IOException("file open failed");
+    };
+    scoped_task_hook hook(*f.connection.context, "fail-second-start", fail_start_at(2), {});
+    REQUIRE_THROWS_WITH(f.load(discovery), Catch::Matchers::ContainsSubstring("file open failed"));
+    REQUIRE((file_failed && hook_threw));
   }
-  REQUIRE(emfile_probe.failed);
-  REQUIRE(hook_threw);
-  REQUIRE(emfile_probe.live_handles == 0);
+
+  SECTION("task-start hook error propagates when no file fails")
+  {
+    std::atomic<bool> file_failed{false};
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const&) {
+      file_failed = true;
+      throw duckdb::IOException("file open failed");
+    };
+    scoped_task_hook hook(*f.connection.context, "fail-all-starts", fail_start_at(1), {});
+    REQUIRE_THROWS_WITH(f.load(discovery),
+                        Catch::Matchers::ContainsSubstring("task start hook failed"));
+    REQUIRE_FALSE(file_failed);
+  }
+
+  SECTION("EMFILE with task-start hook error retries without opening cancelled slot")
+  {
+    std::mutex mutex;
+    std::string emfile_path;
+    int emfile_opens = 0, other_opens = 0;
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const& path) {
+      std::unique_lock lock(mutex);
+      if (emfile_path.empty()) {
+        emfile_path = path;
+        ++emfile_opens;
+        lock.unlock();
+        throw_errno(EMFILE, "Cannot open file");
+      }
+      if (path == emfile_path) {
+        ++emfile_opens;
+      } else {
+        ++other_opens;
+        throw duckdb::IOException("cancelled file must not be opened");
+      }
+    };
+    scoped_task_hook hook(*f.connection.context, "emfile-and-start-fail", fail_start_at(2), {});
+    REQUIRE_THROWS_WITH(f.load(discovery),
+                        Catch::Matchers::ContainsSubstring("task start hook failed"));
+    REQUIRE((emfile_opens >= 2 && other_opens == 0 && hook_threw && remote->live_handles == 0));
+  }
 }
 
 TEST_CASE("Concurrent Iceberg position-delete load handles descriptor limits and file allowance",
           "[parquet_delete_reader][iceberg][remote]")
 {
-  delete_fixture f;
-  REQUIRE_FALSE(f.connection.Query("SET threads=4")->HasError());
-  f.write(1000);
-  auto fs                = duckdb::make_uniq<limited_handle_fs>(f.path);
-  auto& probe            = *fs;
-  probe.expected_context = f.connection.context.get();
-  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
-  auto io = sirius::test::make_test_local_ioctx();
-
-  iceberg_delete_discovery discovery;
-  for (auto name : {"a", "b", "c", "d"})
-    discovery.positional_delete_files.push_back("delete-remote://bucket/" + std::string(name) +
-                                                ".parquet");
-
-  // Two handles left: two concurrent footer opens exhaust descriptors when opening scan handles.
-  // The load drains and retries serially instead of failing a query the serial reader can run.
-  probe.max_handles         = 2;
-  probe.collide_first_opens = true;
-  auto result = load_delete_payload(*f.connection.context, "remote-table", io, discovery);
-  REQUIRE(probe.descriptor_errors > 0);
-  REQUIRE(probe.peak_handles <= 2);
-  REQUIRE(result->positional_deletes.at("data.parquet").size() == 4000);
-  REQUIRE(probe.live_handles == 0);
-
-  // An ordinary missing-file error (ENOENT) is not descriptor exhaustion and is not retried.
-  probe.descriptor_errors   = 0;
-  probe.missing_opens       = 0;
-  probe.collide_first_opens = false;
-  probe.missing_suffix      = "missing.parquet";
-  iceberg_delete_discovery with_missing;
-  with_missing.positional_delete_files = {
-    "delete-remote://bucket/missing.parquet",
-    "delete-remote://bucket/a.parquet",
-  };
-  REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "remote-table", io, with_missing),
-                      Catch::Matchers::ContainsSubstring("missing.parquet"));
-  REQUIRE(probe.missing_opens == 1);
-  REQUIRE(probe.live_handles == 0);
-
-  // DuckDB's file-descriptor allowance caps concurrency before opening files ahead: a limit of 8
-  // gives a share of 1 file, so 1-row-group files run serially without scheduling executor tasks.
-  probe.missing_suffix.clear();
-  probe.descriptor_errors = 0;
-  probe.peak_handles      = 0;
-  REQUIRE_FALSE(f.connection.Query("SET debug_file_descriptor_limit=8")->HasError());
-  std::atomic<int> task_starts{0};
+  SECTION("descriptor exhaustion retries serially")
   {
-    scoped_task_hook hook(*f.connection.context, "count-starts", [&] { ++task_starts; }, {});
-    result = load_delete_payload(*f.connection.context, "remote-table", io, discovery);
+    delete_fixture f;
+    f.set({"threads=4"});
+    f.write(1000);
+    std::mutex mutex;
+    std::condition_variable cv;
+    int active_handles = 0, peak_handles = 0, descriptor_errors = 0;
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const&) {
+      std::unique_lock lock(mutex);
+      if (active_handles >= 2) {
+        ++descriptor_errors;
+        cv.notify_all();
+        throw_errno(EMFILE, "Cannot open file");
+      }
+      peak_handles = std::max(peak_handles, ++active_handles);
+      cv.notify_all();
+      if (descriptor_errors == 0 && active_handles < 2)
+        cv.wait_for(lock, std::chrono::seconds(5), [&] {
+          return active_handles >= 2 || descriptor_errors > 0;
+        });
+    };
+    remote->on_close = [&] {
+      std::lock_guard lock(mutex);
+      --active_handles;
+      cv.notify_all();
+    };
+    auto result = f.load(remote_discovery({"a.parquet", "b.parquet", "c.parquet", "d.parquet"}));
+    REQUIRE(descriptor_errors > 0);
+    REQUIRE(peak_handles <= 2);
+    REQUIRE(result->positional_deletes.at("data.parquet").size() == 4000);
+    REQUIRE(remote->live_handles == 0);
   }
-  REQUIRE(task_starts == 0);
-  REQUIRE(probe.descriptor_errors == 0);
-  REQUIRE(probe.peak_handles <= 2);
-  REQUIRE(result->positional_deletes.at("data.parquet").size() == 4000);
-  REQUIRE(probe.live_handles == 0);
+
+  SECTION("non-descriptor open error is not retried")
+  {
+    delete_fixture f;
+    f.set({"threads=4"});
+    f.write(1000);
+    std::atomic<int> missing_opens{0};
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const& path) {
+      if (path.ends_with("missing.parquet")) {
+        ++missing_opens;
+        throw_errno(ENOENT, "Cannot open file: " + path);
+      }
+    };
+    REQUIRE_THROWS_WITH(f.load(remote_discovery({"missing.parquet", "a.parquet"})),
+                        Catch::Matchers::ContainsSubstring("missing.parquet"));
+    REQUIRE(missing_opens == 1);
+    REQUIRE(remote->live_handles == 0);
+  }
+
+  SECTION("file-descriptor allowance caps concurrency before scheduling")
+  {
+    delete_fixture f;
+    f.set({"threads=4", "debug_file_descriptor_limit=8"});
+    f.write(1000);
+    std::atomic<int> task_starts{0};
+    int peak_handles    = 0;
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const&) {
+      peak_handles = std::max(peak_handles, remote->live_handles.load() + 1);
+    };
+    scoped_task_hook hook(*f.connection.context, "count-starts", [&] { ++task_starts; }, {});
+    auto result = f.load(remote_discovery({"a.parquet", "b.parquet", "c.parquet", "d.parquet"}));
+    REQUIRE(task_starts == 0);
+    REQUIRE(peak_handles <= 2);
+    REQUIRE(result->positional_deletes.at("data.parquet").size() == 4000);
+    REQUIRE(remote->live_handles == 0);
+  }
+
+  SECTION("higher-index EIO before lower-index EMFILE is not reopened")
+  {
+    delete_fixture f;
+    f.set({"threads=2"});
+    f.write(100);
+    std::atomic<int> first_opens{0}, second_opens{0};
+    task_settle_latch second_latch;
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const& path) {
+      if (path.ends_with("second-eio.parquet") && ++second_opens == 1) {
+        second_latch.arm();
+        throw duckdb::IOException("transient EIO on second file");
+      }
+      if (path.ends_with("first-emfile.parquet") && ++first_opens == 1) {
+        second_latch.wait("higher-index failure never settled");
+        throw_errno(EMFILE, "Cannot open file");
+      }
+    };
+    scoped_task_hook hook(
+      *f.connection.context, "emfile-and-eio", {}, [&] { second_latch.on_stop(); });
+    REQUIRE_THROWS_WITH(f.load(remote_discovery({"first-emfile.parquet", "second-eio.parquet"})),
+                        Catch::Matchers::ContainsSubstring("transient EIO on second file"));
+    REQUIRE_FALSE(second_latch.timed_out());
+    REQUIRE(second_latch.settled);
+    REQUIRE(first_opens >= 2);
+    REQUIRE(second_opens == 1);
+    REQUIRE(remote->live_handles == 0);
+  }
+
+  SECTION("higher-index slot stopped after EMFILE is retried serially")
+  {
+    delete_fixture f;
+    f.set({"threads=2", "enable_external_file_cache=false"});
+    f.write(6000);
+    std::atomic<int> first_opens{0}, second_reads{0};
+    std::atomic<bool> first_retried{false}, second_retried{false};
+    test_gate second_reading;
+    task_settle_latch first_latch;
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const& path) {
+      if (path.ends_with("first-emfile.parquet")) {
+        if (++first_opens == 1) {
+          second_reading.wait("second file never started reading");
+          first_latch.arm();
+          throw_errno(EMFILE, "Cannot open file");
+        }
+        first_retried = true;
+      } else if (path.ends_with("second-stopped.parquet") && first_retried) {
+        second_retried = true;
+      }
+    };
+    remote->on_read = [&](std::string const& path, int64_t, duckdb::idx_t) {
+      if (!path.ends_with("second-stopped.parquet")) return;
+      auto const call = ++second_reads;
+      if (call == 1) second_reading.arrive();
+      if (call == 2) first_latch.wait();
+    };
+    scoped_task_hook hook(
+      *f.connection.context, "emfile-and-stopped", {}, [&] { first_latch.on_stop(); });
+    auto recovered = f.load(remote_discovery({"first-emfile.parquet", "second-stopped.parquet"}));
+    REQUIRE_FALSE((second_reading.timed_out || first_latch.timed_out()));
+    REQUIRE((first_latch.settled && first_retried && second_retried));
+    REQUIRE(recovered->positional_deletes.at("data.parquet").size() == 12000);
+    REQUIRE(remote->live_handles == 0);
+  }
+
+  SECTION("in-flight sibling EIO beats earlier cooperative stop")
+  {
+    delete_fixture f;
+    f.set({"threads=4", "enable_external_file_cache=false", "disable_parquet_prefetching=true"});
+    f.write(4096);
+    std::atomic<int> first_opens{0}, second_opens{0}, parked{0};
+    test_gate two_parked{2};
+    task_settle_latch first_latch, stop_latch;
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const& path) {
+      if (path.ends_with("first-emfile.parquet") && ++first_opens == 1) {
+        two_parked.wait("two sibling row-group reads never parked");
+        first_latch.arm();
+        throw_errno(EMFILE, "Cannot open file");
+      } else if (path.ends_with("second-eio.parquet")) {
+        ++second_opens;
+      }
+    };
+    remote->on_read = [&](std::string const& path, int64_t count, duckdb::idx_t offset) {
+      if (!path.ends_with("second-eio.parquet") || !remote->is_data_read(count, offset)) return;
+      auto const role = ++parked;
+      if (role == 1) stop_latch.arm();
+      if (role <= 2) two_parked.arrive();
+      if (role == 1) {
+        first_latch.wait("first file EMFILE never settled");
+      } else if (role == 2) {
+        stop_latch.wait("stopped sibling worker never settled");
+        throw_errno(EIO, "in-flight EIO on second file");
+      }
+    };
+    scoped_task_hook hook(*f.connection.context, "sibling-stop-and-eio", {}, [&] {
+      first_latch.on_stop();
+      stop_latch.on_stop();
+    });
+    REQUIRE_THROWS_WITH(f.load(remote_discovery({"first-emfile.parquet", "second-eio.parquet"})),
+                        Catch::Matchers::ContainsSubstring("in-flight EIO on second file"));
+    REQUIRE_FALSE((two_parked.timed_out || first_latch.timed_out() || stop_latch.timed_out()));
+    REQUIRE((first_latch.settled && stop_latch.settled));
+    REQUIRE(second_opens == 2);
+    REQUIRE(remote->live_handles == 0);
+  }
+
+  SECTION("in-flight EIO beats earlier same-file EMFILE")
+  {
+    delete_fixture f;
+    f.set({"threads=4", "enable_external_file_cache=false", "disable_parquet_prefetching=true"});
+    f.write(4096);
+    std::atomic<int> mixed_opens{0}, roles{0};
+    std::atomic<bool> eio_thrown{false};
+    task_settle_latch emfile_latch;
+    auto remote         = attach_remote_fs(f);
+    remote->before_open = [&](std::string const& path) {
+      if (path.ends_with("mixed.parquet")) ++mixed_opens;
+    };
+    remote->on_read = [&](std::string const& path, int64_t count, duckdb::idx_t offset) {
+      if (!path.ends_with("mixed.parquet") || !remote->is_data_read(count, offset)) return;
+      auto const role = ++roles;
+      if (role == 1) {
+        emfile_latch.wait("same-file EMFILE worker never settled");
+        eio_thrown = true;
+        throw_errno(EIO, "in-flight mixed EIO");
+      } else if (role == 2) {
+        emfile_latch.arm();
+        throw_errno(EMFILE, "one-shot EMFILE on data read");
+      }
+    };
+    scoped_task_hook hook(
+      *f.connection.context, "same-file-mixed", {}, [&] { emfile_latch.on_stop(); });
+    REQUIRE_THROWS_WITH(f.load(remote_discovery({"mixed.parquet", "good.parquet"})),
+                        Catch::Matchers::ContainsSubstring("in-flight mixed EIO"));
+    REQUIRE_FALSE(emfile_latch.timed_out());
+    REQUIRE((emfile_latch.settled && eio_thrown));
+    REQUIRE(mixed_opens == 2);
+    REQUIRE(remote->live_handles == 0);
+  }
+}
+
+TEST_CASE("Parquet delete prefetch preserves in-flight EIO and cooperative stop type",
+          "[parquet_delete_reader][remote]")
+{
+  delete_fixture f;
+  f.set({"threads=1",
+         "async_threads=2",
+         "enable_external_file_cache=false",
+         "disable_parquet_prefetching=false",
+         "read_ahead_depth=2"});
+  f.write(8192);
+
+  static thread_local int task_depth = 0;
+  auto const caller_thread           = std::this_thread::get_id();
+  std::atomic<bool> inject_eio{true}, first_bg_admitted{false}, async_eio_read{false},
+    stop_armed{false};
+  test_gate eio_parked;
+  task_settle_latch stop_latch;
+
+  auto remote     = attach_remote_fs(f);
+  remote->on_read = [&](std::string const&, int64_t count, duckdb::idx_t offset) {
+    if (!inject_eio || std::this_thread::get_id() == caller_thread ||
+        !remote->is_data_read(count, offset) || async_eio_read.exchange(true))
+      return;
+    eio_parked.arrive();
+    stop_latch.wait("stopped async prefetch task never settled");
+    throw_errno(EIO, "prefetch in-flight EIO");
+  };
+  f.path = "delete-remote://bucket/prefetch.parquet";
+
+  scoped_task_hook hook(
+    *f.connection.context,
+    "prefetch-stop-eio",
+    [] { ++task_depth; },
+    [&] {
+      --task_depth;
+      stop_latch.on_stop();
+    });
+
+  parquet_delete_read_options eio_opts;
+  eio_opts.check_stop = [&] {
+    if (task_depth <= 0 || stop_armed.load()) return;
+    if (std::this_thread::get_id() != caller_thread && !first_bg_admitted.exchange(true)) return;
+    eio_parked.wait("async EIO read never parked");
+    if (stop_armed.exchange(true)) return;
+    stop_latch.arm();
+    throw parquet_delete_read_stopped("stopped during async prefetch");
+  };
+  REQUIRE_THROWS_WITH(f.read(eio_opts, position_projection, [](auto&) {}),
+                      Catch::Matchers::ContainsSubstring("prefetch in-flight EIO"));
+  REQUIRE_FALSE((eio_parked.timed_out || stop_latch.timed_out()));
+  REQUIRE((async_eio_read && stop_latch.settled));
+  REQUIRE(remote->live_handles == 0);
+
+  inject_eio = false;
+  std::atomic<bool> prefetch_stop_thrown{false};
+  parquet_delete_read_options stop_opts;
+  stop_opts.check_stop = [&] {
+    if (task_depth > 0) {
+      prefetch_stop_thrown = true;
+      throw parquet_delete_read_stopped("cooperative stop only");
+    }
+  };
+  REQUIRE_THROWS_AS(f.read(stop_opts, position_projection, [](auto&) {}),
+                    parquet_delete_read_stopped);
+  REQUIRE(prefetch_stop_thrown);
+  REQUIRE(remote->live_handles == 0);
+}
+
+TEST_CASE("Parquet delete allocation and OOM regressions", "[parquet_delete_reader][iceberg]")
+{
+  delete_fixture f;
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+  if (run_with_host_allocation_helper("Parquet delete allocation and OOM regressions", f.directory))
+    return;
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  auto largest_alloc = [](auto&& fn) -> std::size_t {
+    fault obs(fault::every_allocation_scope, 0);
+    fn();
+    (void)obs.stop();
+    return obs.largest();
+  };
+#else
+  auto largest_alloc = [](auto&& fn) -> std::size_t {
+    fn();
+    return 0;
+  };
+#endif
+  f.set({"threads=1"});
+
+  // Non-DuckDB consumer bad_alloc must not allocate in noexcept stop/errno classification.
+  f.write(12);
+  bool caught_oom = false;
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+  std::optional<fault> oom_fault;
+#endif
+  try {
+    f.read({}, position_projection, [&](duckdb::DataChunk&) {
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+      oom_fault.emplace(fault::every_allocation_scope, 1);
+#endif
+      throw std::bad_alloc();
+    });
+  } catch (std::bad_alloc const&) {
+    caught_oom = true;
+  }
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+  REQUIRE((oom_fault.has_value() && oom_fault->stop() == 0 && !oom_fault->fired()));
+  oom_fault.reset();
+#endif
+  REQUIRE(caught_oom);
+
+  // Single-run append moves without allocating a second buffer; two-run append is the control.
+  constexpr std::size_t large_count                  = 262144;
+  [[maybe_unused]] constexpr std::size_t large_bytes = large_count * sizeof(int64_t);
+  std::vector<int64_t> large_positions(large_count);
+  std::iota(large_positions.begin(), large_positions.end(), int64_t{0});
+  auto const* const single_data = large_positions.data();
+  std::vector<position_delete_run> single_run;
+  single_run.push_back({0, "single.parquet", std::move(large_positions)});
+  std::unordered_map<std::string, std::vector<int64_t>> positions;
+  [[maybe_unused]] auto const single_largest =
+    largest_alloc([&] { append_position_delete_runs(std::move(single_run), positions); });
+  REQUIRE(positions.at("single.parquet").data() == single_data);
+  REQUIRE(positions.at("single.parquet").size() == large_count);
+  std::vector<position_delete_run> two_runs;
+  two_runs.push_back({0, "two.parquet", std::vector<int64_t>(large_count / 2, 1)});
+  two_runs.push_back({1, "two.parquet", std::vector<int64_t>(large_count / 2, 2)});
+  [[maybe_unused]] auto const two_run_largest =
+    largest_alloc([&] { append_position_delete_runs(std::move(two_runs), positions); });
+  REQUIRE(positions.at("two.parquet").size() == large_count);
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+  REQUIRE(single_largest < large_bytes);
+  REQUIRE(two_run_largest >= large_bytes);
+#endif
+
+  // Rejected paths are discarded during decode (not buffered) while keeping null checks.
+  std::filesystem::remove(f.path);
+  f.write_sql(f.path,
+              "SELECT 'inactive.parquet' AS file_path, i::BIGINT AS pos FROM range(262144) t(i) "
+              "UNION ALL SELECT 'active.parquet', i::BIGINT FROM range(16) t(i)",
+              large_count + 16);
+  iceberg_delete_discovery filtered;
+  filtered.positional_delete_files = {f.path};
+  filtered.position_order          = position_delete_order{
+             .delete_files      = {1},
+             .delete_partitions = {0},
+             .data_files        = {{"active.parquet", 0}},
+  };
+  std::shared_ptr<IcebergDeleteData const> filtered_result;
+  [[maybe_unused]] auto const filtered_largest =
+    largest_alloc([&] { filtered_result = f.load(filtered, "filtered-table"); });
+  iceberg_delete_discovery unfiltered{.positional_delete_files = {f.path}};
+  std::shared_ptr<IcebergDeleteData const> all;
+  [[maybe_unused]] auto const unfiltered_largest =
+    largest_alloc([&] { all = f.load(unfiltered, "unfiltered-table"); });
+  REQUIRE(all->positional_deletes.at("inactive.parquet").size() == large_count);
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+  REQUIRE(filtered_largest < large_bytes);
+  REQUIRE(unfiltered_largest >= large_bytes);
+#endif
+  REQUIRE(filtered_result->positional_deletes.size() == 1);
+  std::vector<int64_t> expected(16);
+  std::iota(expected.begin(), expected.end(), 0);
+  REQUIRE(filtered_result->positional_deletes.at("active.parquet") == expected);
+
+  std::filesystem::remove(f.path);
+  f.write_sql(f.path,
+              "SELECT 'inactive.parquet' AS file_path, CAST(NULL AS BIGINT) AS pos "
+              "UNION ALL SELECT 'active.parquet', 1::BIGINT");
+  REQUIRE_THROWS_WITH(f.load(filtered, "filtered-null-table"),
+                      Catch::Matchers::ContainsSubstring("Invalid null position delete"));
+}
+
+TEST_CASE("Concurrent Iceberg position-delete scans coordinate shared open-file window claims",
+          "[parquet_delete_reader][remote]")
+{
+  constexpr duckdb::idx_t fd_limit = 32;
+  auto const budget                = duckdb::FileSystem::GetFileDescriptorShare(fd_limit);
+  REQUIRE(budget == 4);
+  REQUIRE(duckdb::ReadAheadOpenFile::Count() == 0);
+
+  delete_fixture fa, fb;
+  for (auto* f : {&fa, &fb}) {
+    f->set({"threads=4", "enable_external_file_cache=false", "debug_file_descriptor_limit=32"});
+    f->write(1000);
+  }
+
+  test_gate a_started, b_opened;
+  std::atomic<duckdb::idx_t> count_at_a{0}, peak{0};
+  std::atomic<int> b_starts{0}, b_starts_at_open{0};
+  std::atomic<bool> b_first{false};
+  auto record_peak = [&] {
+    auto cur = duckdb::ReadAheadOpenFile::Count();
+    auto p   = peak.load();
+    while (cur > p && !peak.compare_exchange_weak(p, cur)) {}
+  };
+
+  auto remote_a         = attach_remote_fs(fa);
+  auto remote_b         = attach_remote_fs(fb);
+  remote_a->before_open = [&](std::string const&) { record_peak(); };
+  remote_b->before_open = [&](std::string const&) {
+    record_peak();
+    if (!b_first.exchange(true)) {
+      b_starts_at_open = b_starts.load();
+      b_opened.arrive();
+    }
+  };
+
+  scoped_task_hook hook_a(
+    *fa.connection.context,
+    "budget-a",
+    [&] {
+      duckdb::idx_t zero = 0;
+      if (count_at_a.compare_exchange_strong(zero, duckdb::ReadAheadOpenFile::Count())) {
+        record_peak();
+        a_started.arrive();
+      }
+      b_opened.wait();
+    },
+    {});
+  scoped_task_hook hook_b(*fb.connection.context, "budget-b", [&] { ++b_starts; }, {});
+
+  auto da    = remote_discovery({"a0.parquet", "a1.parquet", "a2.parquet", "a3.parquet"});
+  auto db    = remote_discovery({"b0.parquet", "b1.parquet", "b2.parquet", "b3.parquet"});
+  auto fut_a = std::async(std::launch::async, [&] { return fa.load(da, "budget-table-a"); });
+  a_started.wait();
+  auto res_b = fb.load(db, "budget-table-b");
+  auto res_a = fut_a.get();
+
+  REQUIRE_FALSE((a_started.timed_out || b_opened.timed_out));
+  REQUIRE(count_at_a == budget);
+  REQUIRE(b_starts_at_open == 0);
+  REQUIRE(peak <= budget + 1);
+  REQUIRE(res_a->positional_deletes.at("data.parquet").size() == 4000);
+  REQUIRE(res_b->positional_deletes.at("data.parquet").size() == 4000);
+  REQUIRE((remote_a->live_handles == 0 && remote_b->live_handles == 0));
+  REQUIRE(duckdb::ReadAheadOpenFile::Count() == 0);
 }
 
 TEST_CASE("Remote Parquet deletes reject replacement and release handles on failure",
