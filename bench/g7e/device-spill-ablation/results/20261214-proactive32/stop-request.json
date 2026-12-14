@@ -1,0 +1,10 @@
+{
+  "controller_pids": [
+    853882
+  ],
+  "reason": "User requested stop; preserve completed proactive/no-compression suite.",
+  "requested_utc": "2026-12-14T06:54:28.599499+00:00",
+  "worker_pids": [
+    1763920
+  ]
+}

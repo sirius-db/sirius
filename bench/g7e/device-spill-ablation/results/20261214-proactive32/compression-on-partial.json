@@ -1,0 +1,19 @@
+{
+  "completed_queries": [
+    {
+      "query": 1,
+      "runtime_s": 52.648524,
+      "status": "success"
+    },
+    {
+      "query": 2,
+      "runtime_s": 9.096123,
+      "status": "success"
+    }
+  ],
+  "full_suite_sum_s": null,
+  "included_in_comparison": false,
+  "interrupted_query": 3,
+  "successful_query_partial_sum_s": 61.744647,
+  "user_stopped": true
+}

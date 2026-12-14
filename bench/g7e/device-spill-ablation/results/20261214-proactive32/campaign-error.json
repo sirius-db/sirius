@@ -1,0 +1,4 @@
+{
+  "error": "Q3 non-timeout failure: Interrupted",
+  "traceback": "Traceback (most recent call last):\n  File \"/home/ec2-user/g7e8-sf10k-spill-ablation-proactive-32gib-20261214/runner/bench/g7e/device-spill-ablation/run.py\", line 579, in main\n    complete = run_matrix(\n        planned, execute, publish, continue_after_failure=proactive_pair\n    )\n  File \"/home/ec2-user/g7e8-sf10k-spill-ablation-proactive-32gib-20261214/runner/bench/g7e/device-spill-ablation/run.py\", line 171, in run_matrix\n    if not execute(case):\n           ~~~~~~~^^^^^^\n  File \"/home/ec2-user/g7e8-sf10k-spill-ablation-proactive-32gib-20261214/runner/bench/g7e/device-spill-ablation/run.py\", line 572, in execute\n    raise ValueError(f\"Q{q} non-timeout failure: {row['error']}\")\nValueError: Q3 non-timeout failure: Interrupted\n"
+}

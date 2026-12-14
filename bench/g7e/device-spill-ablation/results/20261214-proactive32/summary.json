@@ -1,0 +1,74 @@
+{
+  "attempted_all_requested_queries": false,
+  "cases": [
+    {
+      "available_sum_s": 1663.67976,
+      "budget_gib": 32,
+      "cpu_validated": false,
+      "monitor_period": "10ms",
+      "name": "gpu32GiB/proactive-no-compression",
+      "proactive": true,
+      "reported_sum_s": ">2263.679760",
+      "requested_lower_bound_s": 2263.67976,
+      "requested_queries": 22,
+      "requested_sum_s": null,
+      "spill_compression": false,
+      "status": "failed",
+      "successful_queries": 21,
+      "sum_s": null,
+      "timeout_queries": [
+        18
+      ],
+      "usage_limit_bytes": 34359738368
+    },
+    {
+      "available_sum_s": 61.744647,
+      "budget_gib": 32,
+      "cpu_validated": false,
+      "monitor_period": "10ms",
+      "name": "gpu32GiB/proactive-compression",
+      "proactive": true,
+      "reported_sum_s": null,
+      "requested_lower_bound_s": null,
+      "requested_queries": 22,
+      "requested_sum_s": null,
+      "spill_compression": true,
+      "status": "failed",
+      "successful_queries": 2,
+      "sum_s": null,
+      "timeout_queries": [],
+      "usage_limit_bytes": 34359738368
+    }
+  ],
+  "complete": false,
+  "errors": [
+    "Q3 non-timeout failure: Interrupted"
+  ],
+  "execution_mode": "32gib_proactive_pair",
+  "gate_passed": false,
+  "matrix_complete": false,
+  "queries": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22
+  ]
+}

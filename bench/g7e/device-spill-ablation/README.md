@@ -126,3 +126,13 @@ report a lower bound: the successful-query subtotal plus 600 seconds per
 timeout, prefixed with `>`. Unfinished queries retain null measured runtimes.
 No 64 GiB or full-baseline-budget case is selected. The regular gated matrix
 and Q10–Q22 continuation retain their existing behavior.
+
+The [December 14 comparison](results/20261214-proactive32/RESULTS.md) saves
+the completed proactive/no-compression suite beside the original baseline.
+Q9 completed in **414.494254 s**; Q18 remained **>600 s**. Reported totals are
+**>2,269.917350 s** without proactive spilling and **>2,263.679760 s** with it.
+These are lower bounds. On the same 20 completed queries, proactive spilling
+took **1,249.185506 s**, versus **1,069.917350 s** without it (16.76% longer).
+The compression-on suite was stopped by the user during Q3 startup; its two
+completed queries and partial traces are preserved separately from the
+comparison. The instance was left running.

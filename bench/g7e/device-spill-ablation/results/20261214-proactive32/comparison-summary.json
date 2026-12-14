@@ -1,0 +1,53 @@
+{
+  "baseline": {
+    "lower_bound_s": 2269.91735,
+    "reported_sum_s": ">2269.917350",
+    "successful_queries": 20,
+    "successful_query_sum_s": 1069.91735,
+    "sum_s": null,
+    "timeout_queries": [
+      9,
+      18
+    ]
+  },
+  "common_baseline_sum_s": 1069.91735,
+  "common_completed_queries": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    19,
+    20,
+    21,
+    22
+  ],
+  "common_proactive_sum_s": 1249.185506,
+  "common_runtime_change_percent": 16.755327502633733,
+  "compression_on_stopped": true,
+  "gpu_budget_gib": 32,
+  "proactive": {
+    "lower_bound_s": 2263.67976,
+    "reported_sum_s": ">2263.679760",
+    "successful_queries": 21,
+    "successful_query_sum_s": 1663.67976,
+    "sum_s": null,
+    "timeout_queries": [
+      18
+    ]
+  },
+  "query_timeout_s": 600,
+  "scale_factor": 10000,
+  "spill_compression": false
+}
