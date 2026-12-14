@@ -1175,6 +1175,7 @@ def _build_precmd_temp_sql(
     extension = EXTENSION_PATH.replace("'", "''")
     parts = [
         f"LOAD '{extension}';",
+        "SET enable_external_file_cache = false;",
         "SET gpu_execution = false;",
         "CREATE TEMP TABLE _timings (seq INTEGER, step VARCHAR, ts TIMESTAMP);",
         "INSERT INTO _timings VALUES (0, 'start', current_timestamp);",
