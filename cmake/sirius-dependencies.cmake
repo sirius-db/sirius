@@ -230,6 +230,13 @@ if(SIRIUS_ENABLE_MELD_UNITS)
   get_directory_property(
     SIRIUS_MELD_INCLUDE_DIRS DIRECTORY "${SIMPATICO_MELD_SOURCE_DIR}"
                                        INCLUDE_DIRECTORIES)
+  # The group table over a key range a batch is known to span, which Meld ships
+  # beside its libraries rather than in them, and which reads Meld's headers
+  # through that tree's directories too.
+  add_subdirectory("${SIMPATICO_MELD_SOURCE_DIR}/apps/meld-group-range"
+                   "${CMAKE_BINARY_DIR}/meld-group-range" EXCLUDE_FROM_ALL)
+  target_include_directories(MeldGroupRange SYSTEM
+                             PRIVATE ${SIRIUS_MELD_INCLUDE_DIRS})
   endblock()
   message(
     STATUS "Sirius: Meld's execution units from ${SIMPATICO_MELD_SOURCE_DIR}")

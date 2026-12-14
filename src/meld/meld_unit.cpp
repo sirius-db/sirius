@@ -28,6 +28,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
@@ -41,16 +43,21 @@
 #include <api/simpatico_codegen.hpp>
 #include <arrow/api.h>
 #include <cucascade/cudf/gpu_data_representation.hpp>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/StringExtras.h>
 #include <meld-builtin/Builtin.h>
 #include <meld/Dialect/Codec/IR/CodecOps.h>
+#include <meld/Dialect/Meld/IR/MeldOps.h>
 #include <meld/Execution/BoundTable.h>
 #include <meld/Execution/DeviceMemory.h>
 #include <meld/Execution/Dictionary.h>
 #include <meld/Execution/EncodedColumn.h>
+#include <meld/Execution/GroupTable.h>
 #include <meld/Execution/JitEngine.h>
 #include <meld/Execution/PtxCompiler.h>
 #include <meld/Execution/RunPlan.h>
 #include <meld/Execution/Target.h>
+#include <meldgrouprange/RangeGroupTable.h>
 #include <mlir/IR/BuiltinOps.h>
 #include <mlir/IR/Diagnostics.h>
 #include <mlir/IR/MLIRContext.h>
@@ -81,6 +88,7 @@ void register_once()
   std::call_once(registered, [] {
     mlir::meld::registerBuiltinLowering();
     mlir::meld::registerBuiltinExecution();
+    mlir::meld::registerRangeGroupTable();
   });
 }
 
@@ -646,6 +654,87 @@ struct meld_join_table {
 
 namespace {
 
+/// The lowest and highest of @p column's values, where it is a plain integer column on the GPU
+/// holding no NULL and some rows.
+std::optional<std::pair<std::int64_t, std::int64_t>> range_of(mlir::meld::BoundColumn const& column,
+                                                              ::cuda::stream_ref stream)
+{
+  if (column.encoded()) { return std::nullopt; }
+  auto const type = cudf_type_of(*column.field->type());
+  if (!type || (type->id() != cudf::type_id::INT32 && type->id() != cudf::type_id::INT64)) {
+    return std::nullopt;
+  }
+  auto value_of = [&](cudf::scalar const& scalar) -> std::int64_t {
+    if (type->id() == cudf::type_id::INT32) {
+      return static_cast<cudf::numeric_scalar<std::int32_t> const&>(scalar).value(stream);
+    }
+    return static_cast<cudf::numeric_scalar<std::int64_t> const&>(scalar).value(stream);
+  };
+  std::optional<std::pair<std::int64_t, std::int64_t>> range;
+  for (auto const& chunk : column.chunks) {
+    if (chunk.nullCount != 0 || !chunk.channels.empty()) { return std::nullopt; }
+    if (chunk.rows == 0) { continue; }
+    cudf::column_view const view(*type,
+                                 static_cast<cudf::size_type>(chunk.rows),
+                                 chunk.values.data,
+                                 nullptr,
+                                 0,
+                                 static_cast<cudf::size_type>(chunk.offset));
+    auto const [low, high] = cudf::minmax(view, stream);
+    auto const chunk_range = std::pair{value_of(*low), value_of(*high)};
+    range                  = range ? std::pair{std::min(range->first, chunk_range.first),
+                              std::max(range->second, chunk_range.second)}
+                                   : chunk_range;
+  }
+  return range;
+}
+
+/// Gives each grouping by one integer column whose keys @p tables hold in a narrow enough range the
+/// range table, telling the column the range it holds, and answers the chooser that says so.
+///
+/// A range table finds a group's slot by subtracting rather than by hashing and probing, and its
+/// slots run from the lowest key to the highest: every one of them is cleared, and walked when the
+/// groups are squeezed together, so it is only taken where there are not many more slots than rows.
+mlir::meld::GroupTableChooser choose_group_tables(mlir::ModuleOp module,
+                                                  llvm::StringMap<mlir::meld::BoundTable>& tables,
+                                                  ::cuda::stream_ref stream)
+{
+  constexpr std::int64_t slots_per_row = 2;
+  // Below this many slots a range table is worth it whatever the rows.
+  constexpr std::int64_t few_slots = std::int64_t{1} << 16;
+
+  llvm::DenseSet<mlir::Operation*> ranged;
+  module.walk([&](mlir::meld::AggregateOp aggregate) {
+    auto const keys = mlir::meld::groupKeyColumnsOf(aggregate);
+    if (keys.size() != 1 || !keys.front()) { return; }
+    auto table =
+      tables.find(llvm::join(keys.front().table.getAsValueRange<mlir::StringAttr>(), "."));
+    if (table == tables.end()) { return; }
+    for (auto& column : table->second.columns) {
+      if (column.field->name() != keys.front().column.strref()) { continue; }
+      auto const& metadata = column.field->metadata();
+      if (metadata && metadata->Contains(mlir::meld::rangeLowMetadata)) {
+        ranged.insert(aggregate);
+        return;
+      }
+      auto const range = range_of(column, stream);
+      // A key below zero would be widened to a word the range does not start from.
+      if (!range || range->first < 0) { return; }
+      auto const slots = range->second - range->first + 1;
+      if (slots > std::max(few_slots, slots_per_row * table->second.rows)) { return; }
+      column.field = column.field->WithMetadata(
+        arrow::key_value_metadata({mlir::meld::rangeLowMetadata, mlir::meld::rangeSlotsMetadata},
+                                  {std::to_string(range->first), std::to_string(slots)}));
+      ranged.insert(aggregate);
+      return;
+    }
+  });
+  return [ranged = std::move(ranged)](mlir::meld::AggregateOp aggregate) -> llvm::StringRef {
+    return ranged.contains(aggregate) ? llvm::StringRef(mlir::meld::rangeGroupTableKind)
+                                      : llvm::StringRef(mlir::meld::openAddressingGroupTableKind);
+  };
+}
+
 std::unique_ptr<cudf::table> run_bound(session& session,
                                        parsed_plan& parsed,
                                        mlir::meld::BoundTable bound,
@@ -663,7 +752,8 @@ std::unique_ptr<cudf::table> run_bound(session& session,
   if (build) { tables[parsed.build->tableName] = std::move(*build); }
   auto options = gpu_options(rmm::get_current_cuda_device().value(), memory);
   if (join_table) { options.joinTables = join_table->tables; }
-  options.planKey = parsed.text;
+  options.planKey          = parsed.text;
+  options.chooseGroupTable = choose_group_tables(*parsed.module, tables, stream);
   stream.sync();
   auto answers = [&] {
     nvtx_scoped_range run_plan_range{"meld_unit::run_plan"};

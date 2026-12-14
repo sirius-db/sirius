@@ -114,6 +114,8 @@ if(SIRIUS_ENABLE_MELD_UNITS)
   list(
     APPEND
     SIRIUS_LINK_LIBRARIES
+    # Ahead of Meld's libraries, which it calls into.
+    $<BUILD_INTERFACE:MeldGroupRange>
     $<BUILD_INTERFACE:MLIRMeldDialect>
     $<BUILD_INTERFACE:MLIRMeldExecution>
     $<BUILD_INTERFACE:MLIRIR>
