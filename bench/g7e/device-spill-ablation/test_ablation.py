@@ -1,6 +1,9 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 """CPU-only checks for configuration isolation and the expensive-run gate."""
 import importlib.util
+import contextlib
+import io
+import json
 from pathlib import Path
 import unittest
 
@@ -13,6 +16,45 @@ SPEC.loader.exec_module(study)
 
 
 class AblationTests(unittest.TestCase):
+    def test_continuation_cannot_run_other_queries_or_cases(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(
+                study.main(
+                    [
+                        "--source-dir",
+                        "/missing-engine",
+                        "--input",
+                        "s3://unused/input",
+                        "--references",
+                        "/missing-refs",
+                        "--output",
+                        "/missing-output",
+                        "--continue-q10-q22-from",
+                        "/missing-old-output",
+                        "--dry-run",
+                    ]
+                ),
+                0,
+            )
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["queries"], list(range(10, 23)))
+        self.assertEqual(plan["cases"], study.cases()[:1])
+        self.assertEqual(plan["execution_mode"], "q10_q22_continuation")
+
+    def test_continuation_sum_is_never_a_full_suite_total(self):
+        selected = list(range(10, 23))
+        rows = [dict(status="success", runtime_s=1.0)] * 13
+        result = study.totals(rows, "running", selected)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["requested_sum_s"], 13.0)
+        self.assertIsNone(result["sum_s"])
+        result = study.totals(
+            rows[:12] + [dict(status="failed", runtime_s=None)], "failed", selected
+        )
+        self.assertEqual(result["available_sum_s"], 12.0)
+        self.assertIsNone(result["requested_sum_s"])
+
     def test_only_the_three_requested_controls_change(self):
         baseline = yaml.safe_load(study.BASE.read_text())
         for case in study.cases():

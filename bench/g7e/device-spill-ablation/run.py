@@ -83,19 +83,58 @@ def config_text(case):
     return text
 
 
-def totals(records, state):
+def totals(records, state, selected=QUERIES):
     successful = [row for row in records if row["status"] == "success"]
     available = math.fsum(row["runtime_s"] for row in successful)
-    complete = len(successful) == 22 and not any(
+    complete = len(successful) == len(selected) and not any(
         row["status"] != "success" for row in records
     )
     return dict(
         status="complete" if complete else state,
         successful_queries=len(successful),
-        requested_queries=22,
+        requested_queries=len(selected),
         available_sum_s=available,
-        sum_s=available if complete else None,
+        sum_s=available if complete and selected == QUERIES else None,
+        requested_sum_s=available if complete else None,
         cpu_validated=complete,
+    )
+
+
+def scope(continuation):
+    """A requested continuation cannot advance the feasibility gate or matrix."""
+    return (cases()[:1], list(range(10, 23))) if continuation else (cases(), QUERIES)
+
+
+def verify_previous(previous, identity, fixed, references, objects, manifest):
+    """Require the original failed gate, identical inputs and the same engine."""
+    proof = json.loads((previous / "provenance.json").read_text())
+    first = cases()[0]
+    if proof["source_commit"] != PIN or proof["ec2"] != identity:
+        raise ValueError(
+            "Continuation must use the same pinned engine and EC2 instance"
+        )
+    by_name = lambda hashes: {Path(p).name: value for p, value in hashes.items()}
+    if by_name(proof["fixed_sha256"]) != by_name(fixed):
+        raise ValueError("Engine, baseline or harness differs from the original run")
+    if proof["reference_sha256"] != references:
+        raise ValueError("CPU references differ from the original run")
+    if (
+        json.loads((previous / "input-inventory.json").read_text()) != objects
+        or (previous / "dataset-manifest.json").read_bytes() != manifest
+    ):
+        raise ValueError("Dataset differs from the original run")
+    if (previous / first["name"] / "config.yaml").read_text() != config_text(first):
+        raise ValueError("Continuation config differs from the original run")
+    if json.loads((previous / "summary.json").read_text())["gate_passed"]:
+        raise ValueError("Expected the original failed gate")
+    for q in range(1, 10):
+        row = json.loads(
+            (previous / first["name"] / f"q{q:02}-result.json").read_text()
+        )
+        if row["query"] != q or row["status"] != ("success" if q < 9 else "failed"):
+            raise ValueError("Expected Q1–Q8 success and Q9 failure")
+    return dict(
+        output=str(previous), provenance_sha256=sha(previous / "provenance.json")
     )
 
 
@@ -132,8 +171,11 @@ def main(argv=None):
     parser.add_argument("--references", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--continue-q10-q22-from", type=Path, metavar="PREVIOUS_OUTPUT")
     args = parser.parse_args(argv)
-    planned = cases()
+    continuation = args.continue_q10_q22_from is not None
+    planned, selected = scope(continuation)
+    execution_mode = "q10_q22_continuation" if continuation else "gated_matrix"
     if args.dry_run:
         print(
             json.dumps(
@@ -141,7 +183,11 @@ def main(argv=None):
                     engine_commit=PIN,
                     scale_factor=10000,
                     iterations=1,
-                    queries=QUERIES,
+                    queries=selected,
+                    execution_mode=execution_mode,
+                    previous_output=(
+                        str(args.continue_q10_q22_from) if continuation else None
+                    ),
                     gate=planned[0],
                     cases=planned,
                     configs={c["name"]: config_text(c) for c in planned},
@@ -200,6 +246,16 @@ def main(argv=None):
         ):
             reference_hashes[str(ref / name)] = sha(ref / name)
 
+    previous = None
+    if continuation:
+        previous = verify_previous(
+            args.continue_q10_q22_from.resolve(strict=True),
+            identity,
+            fixed,
+            reference_hashes,
+            objects,
+            manifest_bytes,
+        )
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     (output / "dataset-manifest.json").write_bytes(manifest_bytes)
@@ -210,7 +266,10 @@ def main(argv=None):
             engine_commit=PIN,
             scale_factor=10000,
             iterations=1,
-            queries=QUERIES,
+            queries=selected,
+            execution_mode=execution_mode,
+            previous=previous,
+            continue_after_query_failure=continuation,
             cases=planned,
             query_timeout_s=600,
             setup_timeout_s=1800,
@@ -221,6 +280,8 @@ def main(argv=None):
         output / "provenance.json",
         dict(
             source_commit=PIN,
+            execution_mode=execution_mode,
+            previous=previous,
             ec2=identity,
             dataset=dataset,
             fixed_sha256=fixed,
@@ -255,14 +316,22 @@ def main(argv=None):
         if index is not None:
             states[planned[index]["name"]] = state
         summary = [
-            dict(**case, **totals(rows[case["name"]], states[case["name"]]))
+            dict(**case, **totals(rows[case["name"]], states[case["name"]], selected))
             for case in planned
         ]
         save(
             output / "summary.json",
             dict(
                 cases=summary,
-                gate_passed=summary[0]["status"] == "complete",
+                execution_mode=execution_mode,
+                queries=selected,
+                gate_passed=not continuation and summary[0]["status"] == "complete",
+                matrix_complete=not continuation
+                and not campaign_errors
+                and all(c["status"] == "complete" for c in summary),
+                attempted_all_requested_queries=all(
+                    len(r) == len(selected) for r in rows.values()
+                ),
                 errors=campaign_errors,
                 complete=not campaign_errors
                 and all(c["status"] == "complete" for c in summary),
@@ -300,6 +369,7 @@ def main(argv=None):
                 "successful_queries",
                 "requested_queries",
                 "sum_s",
+                "requested_sum_s",
                 "available_sum_s",
             ]
             writer = csv.DictWriter(
@@ -317,7 +387,7 @@ def main(argv=None):
         runner.storage_for(config)
         states[case["name"]] = "running"
         publish()
-        for q in QUERIES:
+        for q in selected:
             row = dict(
                 query=q,
                 status="failed",
@@ -449,9 +519,9 @@ def main(argv=None):
                 ),
                 flush=True,
             )
-            if row["status"] != "success":
+            if row["status"] != "success" and not continuation:
                 return False
-        return True
+        return all(row["status"] == "success" for row in rows[case["name"]])
 
     publish()
     complete = False

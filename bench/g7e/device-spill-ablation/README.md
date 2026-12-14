@@ -90,3 +90,14 @@ pixi run python -m unittest discover -s bench/g7e/device-spill-ablation -p 'test
 The [December 13 feasibility attempt](results/20261213/RESULTS.md) preserves
 Q1–Q8's validated partial sum and Q9's 600-second timeout. The gate did not
 pass, so the other eight configurations were not run.
+
+To explicitly continue that failed attempt with **only Q10–Q22**, add
+`--continue-q10-q22-from /path/to/original-ablation-output` and choose a new
+`--output` directory. This mode attempts every remaining query once, even if
+another query fails. It checks that the original attempt has Q1–Q8 successful
+and Q9 failed, and that the instance, engine/binary/harness hashes, baseline,
+effective case YAML, S3 inventory, and independent references still match.
+The previous output is read only. Q9 remains failed and the gate stays closed;
+no other budget or spilling condition starts. `requested_sum_s` is the Q10–Q22
+subtotal only if all 13 validate; `available_sum_s` labels partial coverage.
+The full-suite `sum_s` remains null in this mode.
