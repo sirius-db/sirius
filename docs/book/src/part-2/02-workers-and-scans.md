@@ -1,23 +1,25 @@
 # Workers and scans
 
-On four GPUs, the fact that each worker has *some* orders is enough for a filter. To finish a
-grouped sum, it matters whether each worker has *all* the orders for its groups. A worker set
-names the participants. A distribution records what each operator can assume about their rows.
+On four GPUs of one process, the fact that each worker has *some* orders is enough for a filter.
+To finish a grouped sum, it matters whether each worker has *all* the orders for its groups. A
+worker set groups the participants. A distribution records what each operator can assume about
+their rows.
 
 ## Workers and worker sets
 
-A **worker** is a logical execution slot bound to exactly one GPU. A **worker set** is a named
-group of workers, created with `WorkerSet::create` from a name and a size.
+A **worker** is a logical execution slot. Preparation binds each worker to exactly one GPU of
+this process. A **worker set** is a group of workers, created with `WorkerSet::create` from a
+size.
 
 ```cpp
 #include <sirius/sirius.hpp>
 using namespace sirius;
 
 Result<void> declare_sets() {
-  SIRIUS_TRY(head, WorkerSet::create("head", 1));
-  SIRIUS_TRY(compute, WorkerSet::create("compute", 4));
-  WorkerRef third = compute.at(2);         // printed compute#2
-  WorkerSet local = WorkerSet::local();    // "local", size 1: the default for every leaf
+  SIRIUS_TRY(one, WorkerSet::create(1));
+  SIRIUS_TRY(four, WorkerSet::create(4));
+  SIRIUS_TRY(other_four, WorkerSet::create(4));   // a third set, distinct from four
+  WorkerSet local = WorkerSet::local();           // size 1: the default for every leaf
   return {};
 }
 ```
@@ -25,27 +27,38 @@ Result<void> declare_sets() {
 use sirius::prelude::*;
 
 fn declare_sets() -> Result<(), PlanError> {
-    let head = WorkerSet::try_new("head", 1)?;
-    let compute = WorkerSet::try_new("compute", 4)?;
-    let third = compute.at(2);         // printed compute#2
-    let local = WorkerSet::local();    // "local", size 1: the default for every leaf
+    let one = WorkerSet::try_new(1)?;
+    let four = WorkerSet::try_new(4)?;
+    let other_four = WorkerSet::try_new(4)?;   // a third set, distinct from four
+    let local = WorkerSet::local();            // size 1: the default for every leaf
     Ok(())
 }
 ```
 
-A set prints as `compute[4]` and its workers as `compute#0` through `compute#3`. The plan header
-lists the sets in declaration order:
+Sets have no names. A set is its handle: each call to `create` makes a distinct set, so `four`
+and `other_four` are two sets of size 4. A copy of a handle refers to the same set. Code names the
+variables by size or role, such as `one`, `four` or `gather_set`, and prose calls a set by its
+size: the one-worker set and the four-worker set.
+
+`explain()` numbers the sets in the order they first appear, reading the tree from the root, and
+prints each with its size. Worker 2 of `set1` prints as `set1#2`. The default set prints as
+`local[1]` and its worker as `local#0`. The plan header lists the sets:
 
 ```text
-Plan "q1_shipped_revenue" (joined)
-worker sets: head[1], compute[4]
+Plan "q1_shipped_revenue"
+worker sets: set0[1], set1[4]
 ```
+
+Set numbers belong to one printout. Errors and reports identify a worker the same way, by set and
+index.
 
 Worker sets have three properties.
 
-- **Workers are logical.** `compute#2` is a name. At prepare time, bindings map each worker to an
-  `Endpoint`, a (process, GPU) pair, so the same plan runs on four GPUs in one machine or on two
-  hosts with two GPUs each. See [Stages and bindings](04-ports-and-bindings.md).
+- **Workers are logical.** `set1#2` is a slot in the plan. At prepare time, `Bindings::local()`
+  places each worker on one of this context's GPUs
+  ([Bindings: where, never what](04-ports-and-bindings.md#bindings-where-never-what)). A plan runs
+  in one process. To use two machines, the host writes one plan per process and connects their
+  ports ([Ports to other executions](01-everything-in-the-plan.md#ports-to-other-executions)).
 - **Sizes are part of the plan.** The partition count of a hash exchange, the number of range
   boundaries and the shard assignment of a scan all depend on the set size, and every worker has
   to agree on them.
@@ -53,37 +66,15 @@ Worker sets have three properties.
   `WorkerSet::local()` returns. On a size-1 set every relation is on one worker, so those plans
   needed no exchanges.
 
-A plan may use several sets. The running example uses `head[1]` for the final steps and
-`compute[4]` for the rest. Workers of different sets may share a GPU: in the cluster deployment
-`head#0` and `compute#0` are bound to the same device. Bindings decide that, and the plan does not
-change.
+A plan may use several sets. The running example uses the one-worker set for the final steps and
+the four-worker set for the rest. Workers of different sets may share a GPU: with
+`Bindings::local()` on a context with four GPUs, `set0#0` and `set1#0` both run on GPU 0. They
+remain two workers. Bindings decide that, and the plan does not change.
 
-### Sized and unsized sets
-
-Every set so far is **sized**: the plan states its size. A set can also be **unsized**, printed
-`scan[?]`. You still name its workers by index, but the plan does not say how many there are.
-
-```cpp
-SIRIUS_TRY(scan, WorkerSet::unsized("scan"));   // printed scan[?]
-WorkerRef me = scan.at(2);                      // printed scan#2
-```
-```rust
-let scan = WorkerSet::try_new_unsized("scan")?;   // printed scan[?]
-let me = scan.at(2);                              // printed scan#2
-```
-
-Workers agree on edges, not on which siblings run beside them. A worker that scans and sends its
-rows to another set never needs to know how many siblings it has, so its plan can leave that
-number out.
-
-Only the hosting set of an **instance plan**, a plan built for one worker (see [Instance
-plans](04-ports-and-bindings.md#instance-plans)), may be unsized, and only while nothing in the
-plan depends on its size. These sets are always sized: the sender set of every edge the plan
-receives, the target set of every edge it sends on, a set whose scans use a shard rule, and a set
-a `Decide` controls. [Validation](07-validation.md) gives the full list as V24.
-
-A plan that one program builds for all its workers uses sized sets only, as do the plans in this
-chapter.
+A plan never needs to know how many other plans run beside it. A plan that sends to or receives
+from another execution knows each such edge through its port contract, which states the senders
+and the partitions. The contracts are all the plans of one query must agree on
+([Port contracts](04-ports-and-bindings.md#port-contracts)).
 
 ## Putting a scan on a set
 
@@ -91,14 +82,14 @@ A leaf says which set does the work. A scan says it with `ScanOptions`.
 
 ```cpp
 SIRIUS_TRY(lineitem_rows, Relation::scan(lineitem,
-    ScanOptions::on(compute)
+    ScanOptions::on(four)
         .with_columns({"l_orderkey", "l_linenumber", "l_extendedprice", "l_discount",
                        "l_shipdate"})
         .with_shards(Shards::files_round_robin())));
 ```
 ```rust
 let lineitem_rows = Relation::scan(&lineitem,
-    ScanOptions::on(&compute)
+    ScanOptions::on(&four)
         .with_columns(&["l_orderkey", "l_linenumber", "l_extendedprice", "l_discount",
                         "l_shipdate"])
         .with_shards(Shards::files_round_robin()))?;
@@ -110,26 +101,30 @@ the set and the shard rule:
 
 ```text
 Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-              on compute[4]  shards=files_round_robin
+              on set1[4]  shards=files_round_robin
 ```
 
-For a static shard rule, the builder assigns the splits when it builds the scan. `Relation::scan` takes the file list of the
-`TableSource` and the size of the set, and stores in the plan the exact splits each worker reads.
-Two processes that build the same plan therefore agree on who reads what without talking to each
-other, and no coordinator hands out files at run time. The fingerprint covers those lists, so the
-handshake at `start` checks the agreement ([Every process prepares the same
-plan](04-ports-and-bindings.md#every-process-prepares-the-same-plan)).
+For a static shard rule, the builder assigns the splits when it builds the scan.
+`Relation::scan` takes the file list of the `TableSource` and the size of the set, and stores in
+the plan the exact splits each worker reads. No coordinator hands out files at run time, and the
+fingerprint covers those lists. When a query spans processes, the host gives each process's plan
+its own share of the files, for example as that plan's `TableSource` file list.
 
-In instance form, the scan prints one worker's list. `lineitem` has 256 files, so `compute#2`
-reads 64 of them:
+`ExplainOptions::defaults().with_shards(true)` prints each worker's list under the scan.
+`lineitem` has 256 files, so each worker reads 64 of them:
 
 ```text
 Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-              files=[2, 6, 10, ..., 254] (64 of 256)
+              on set1[4]  shards=files_round_robin
+              set1#0: files=[0, 4, 8, ..., 252] (64 of 256)
+              set1#1: files=[1, 5, 9, ..., 253] (64 of 256)
+              set1#2: files=[2, 6, 10, ..., 254] (64 of 256)
+              set1#3: files=[3, 7, 11, ..., 255] (64 of 256)
 ```
 
 The one exception to build-time resolution is `Shards::dynamic()`, which lets the workers of the
-set claim splits at run time. See
+set claim splits at run time. It works within one plan; handing out splits across processes is the
+host's job. See
 [Dynamic splits](../part-5/08-running-at-scale.md#dynamic-splits) and
 [open question 22](../reference/open-questions.md#22-dynamic-split-assignment).
 
@@ -145,25 +140,21 @@ kinds.
 | `byte_ranges(target_bytes)` | Files are laid end to end in list order and cut at every multiple of `target_bytes`; range j goes to worker j mod n; a row group belongs to the range holding its start | `arbitrary(W)` | Files are uneven in size; the cost is reading partial files |
 | `replicated()` | Every worker reads every split | `replicated(W)` | The table is small: reading `nation` on every worker can replace a broadcast exchange ([Broadcast join](../part-3/03-broadcast-join.md) compares the two) |
 | `explicit_splits(per_worker)` | Worker `k` reads exactly `per_worker[k]` | `arbitrary(W)` | You supply each worker's list |
-| `splits(list)` | The one worker an instance plan runs as reads exactly `list` | `arbitrary(W)` | The host's scheduler hands out scan work one instance at a time |
+| `splits(list)` | The plan reads exactly `list`, dealt round-robin over the set: split `i` goes to worker `i mod n` | `arbitrary(W)` | The host's scheduler assigns scan ranges to each plan |
 | `dynamic()` | The set's workers claim the splits at run time, each exactly once; the claims are recorded in the report | `arbitrary(W)` | Some workers are slower than others: a worker that finishes early claims more splits |
 
-For a partitioned scan the assignments should cover each split once. In an instance plan the
-host must establish coverage across instances. A replicated scan deliberately reads each split on
-every worker.
+For a partitioned scan the assignments should cover each split once. When a query spans several
+plans, the host must make sure their scans together cover each split once. A replicated scan
+deliberately reads each split on every worker.
 
 `files_round_robin` and `byte_ranges` are builder conveniences
 ([rule 5](01-everything-in-the-plan.md#the-ownership-rule)): they compute the lists from the
-`TableSource`'s file list, and the joined and split forms print the rule as a label for those
-lists. Neither opens a file. `byte_ranges` cuts by sizes that you declare
-([Sized files](#sized-files)).
+`TableSource`'s file list, and `explain()` prints the rule as a label for those lists. Neither
+opens a file. `byte_ranges` cuts by sizes that you declare ([Sized files](#sized-files)).
 
-`files_round_robin`, `byte_ranges`, `explicit_splits` and `dynamic` need a sized set, because the
-lists, or the claims, depend on its size.
-
-`splits` is legal only in an instance plan, and it works on an unsized set. The host writes into
-each instance plan the splits its scheduler assigned to that plan's worker. Covering the whole
-source exactly once is then the host's job.
+`splits` suits a host that schedules scan ranges itself, such as StarRocks. Its scheduler assigns
+ranges to each fragment instance, and the host writes them into the plan it supplies for that
+fragment instance. Covering the whole source exactly once across plans is then the host's job.
 
 Whoever computes them, the splits are in the plan, never in the bindings
 ([rule 4](01-everything-in-the-plan.md#the-ownership-rule)).
@@ -179,7 +170,7 @@ Shards by_file = Shards::files_round_robin();
 Shards by_bytes = Shards::byte_ranges(256 << 20);   // about 256 MiB per range
 Shards everywhere = Shards::replicated();
 SIRIUS_TRY(by_hand, Shards::explicit_splits({{{"data/nation.parquet", std::nullopt}}}));
-SIRIUS_TRY(given, Shards::splits({{"lineitem/07.parquet", std::nullopt}}));   // instance plans
+SIRIUS_TRY(given, Shards::splits({{"lineitem/07.parquet", std::nullopt}}));   // a host's ranges
 Shards claimed = Shards::dynamic();   // claimed at run time
 ```
 ```rust
@@ -189,7 +180,7 @@ let everywhere = Shards::replicated();
 let by_hand = Shards::explicit_splits(vec![vec![Split { uri: "data/nation.parquet".into(),
                                                         byte_range: None }]])?;
 let given = Shards::splits(vec![Split { uri: "lineitem/07.parquet".into(),
-                                        byte_range: None }])?;   // instance plans
+                                        byte_range: None }])?;   // a host's ranges
 let claimed = Shards::dynamic();   // claimed at run time
 ```
 
@@ -197,14 +188,15 @@ The outer list of `explicit_splits` has one entry per worker of the scan's set, 
 suits a set of size 1. The factory does not know the set, so `Relation::scan` checks the count.
 The factory itself fails on a malformed split list.
 
-In instance form, a scan with `splits` prints its list, abbreviated when it is long:
+A scan with `splits` prints its count. Under `with_shards(true)` it also lists each worker's
+splits, abbreviated when the list is long:
 
 ```text
-Scan lineitem [l_orderkey, l_extendedprice, l_discount]
-              splits=[lineitem/07.parquet[0, 256MiB), lineitem/07.parquet[256MiB, 512MiB), lineitem/19.parquet] (3 splits)
+Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on local[1]  shards=splits (3 splits)
+              local#0: splits=[lineitem/07.parquet[0, 256MiB), lineitem/07.parquet[256MiB, 512MiB), lineitem/19.parquet] (3 splits)
 ```
 
-Here `files_round_robin` deals the 16 `customer` files to `compute[4]`.
+Here `files_round_robin` deals the 16 `customer` files to the four-worker set.
 
 ```mermaid
 flowchart TB
@@ -213,10 +205,10 @@ flowchart TB
   src --> g1["files 1, 5, 9, 13"]
   src --> g2["files 2, 6, 10, 14"]
   src --> g3["files 3, 7, 11, 15"]
-  g0 --> c0["compute#0"]
-  g1 --> c1["compute#1"]
-  g2 --> c2["compute#2"]
-  g3 --> c3["compute#3"]
+  g0 --> c0["set1#0"]
+  g1 --> c1["set1#1"]
+  g2 --> c2["set1#2"]
+  g3 --> c3["set1#3"]
 ```
 
 ### Sized files
@@ -232,7 +224,7 @@ std::vector<DataFile> files;
 for (const auto& [uri, bytes] : listing) files.push_back(DataFile::sized(uri, bytes));
 SIRIUS_TRY(sized, TableSource::parquet("lineitem", std::move(files), lineitem_fields));
 SIRIUS_TRY(by_range, Relation::scan(sized,
-    ScanOptions::on(compute).with_shards(Shards::byte_ranges(256 << 20))));
+    ScanOptions::on(four).with_shards(Shards::byte_ranges(256 << 20))));
 ```
 ```rust
 // listing: (uri, size in bytes) pairs from your catalog; lineitem_fields: the lineitem schema
@@ -240,7 +232,7 @@ let mut files = Vec::new();
 for (uri, bytes) in &listing { files.push(DataFile::sized(uri, *bytes)); }
 let sized = TableSource::parquet("lineitem", files, &lineitem_fields)?;
 let by_range = Relation::scan(&sized,
-    ScanOptions::on(&compute).with_shards(Shards::byte_ranges(256 << 20)))?;
+    ScanOptions::on(&four).with_shards(Shards::byte_ranges(256 << 20)))?;
 ```
 
 `Relation::scan` cuts the ranges by arithmetic on the declared sizes: it lays the files end to end
@@ -251,14 +243,14 @@ follow:
 - **Every file must be sized.** `byte_ranges` over a source with an unsized file fails at
   `Relation::scan` with `invalid_plan`. The other shard kinds do not use sizes to assign splits.
 - **Sizes are plan facts.** The fingerprint covers every declared size, under every shard kind.
-  Two processes that declare different sizes for one file hold different plans, and `start` fails
-  with `binding_mismatch` (V25) when the peers check the closed plan. The check precedes row
-  transfer on that edge. Take the sizes from one place that every
-  process shares, such as a catalog.
-- **A wrong size is caught.** When a worker opens a sized file whose size differs from the declared
-  one, the execution fails with `source_mismatch`
-  ([The source check](../part-1/05-relations-and-plans.md#the-source-check)). `TableSource::parquet`
-  rejects a declared size of 0, because no Parquet file is empty.
+  Take the sizes from one place, such as a catalog.
+- **A wrong size is caught.** By default a worker checks a sized file when it opens it
+  (`SourceCheck::at_open`). A size that differs from the declared one fails the execution with
+  `source_mismatch`. With `PrepareOptions::defaults().with_source_check(SourceCheck::at_prepare)`,
+  `prepare_with` checks every bound file first and fails there, before the plan produces any row
+  ([Checking sources early](../part-1/06-prepare-and-execute.md#checking-sources-early),
+  [The source check](../part-1/05-relations-and-plans.md#the-source-check)).
+  `TableSource::parquet` rejects a declared size of 0, because no Parquet file is empty.
 
 ## The Distribution property
 
@@ -293,6 +285,7 @@ the one worker.
 | `Scan` | `arbitrary(W)`, or `replicated(W)` with `shards=replicated` |
 | `Values` | `single(W)`, or `replicated(W)` |
 | `Input` | `arbitrary(W)` |
+| `ExchangeSource` | Set by its contract: `hashed(keys, sig)` for a hash source, with the signature its contract states; `replicated(W)` for broadcast; `single(W)` for gather; `arbitrary(W)` for round robin |
 | `Filter` | Retained rows stay on their workers. A filter preserves identical replicas only if each copy gets the same predicate result. |
 | `Project` | Preserves hash or range placement when it passes the keys through unchanged. Preserving identical replicas also requires the same expression results on each worker. |
 | `Aggregate partial` / `combine` | Keeps hash or range partitioning only if every partition key survives as a grouping column. For grouping sets each partition key must occur in every set. Otherwise those partitioning facts are lost |
@@ -314,13 +307,13 @@ plans. [Open question 27](../reference/open-questions.md#27-requirements-as-data
 Applied to the orders side of the urgent-March-revenue plan from the previous chapter, the rules
 give:
 
-1. The scan gives `arbitrary(compute[4])`; the filter and the runtime filter build keep it.
+1. The scan gives `arbitrary(set1[4])`; the filter and the runtime filter build keep it.
 2. Exchange `x2` turns it into `hashed([o_orderkey], sig)`.
 3. The inner join with the lineitem side, hashed the same way by `x1`, gives every output row equal
    `l_orderkey` and `o_orderkey`, so its output is hashed on either one.
 4. The projection keeps `o_orderkey` as a plain column, so the result is still hashed and the
    single-phase aggregate runs without another exchange (V6).
-5. The gather `x3` makes it `single(head[1])`, so one worker produces this result.
+5. The gather `x3` makes it `single(set0[1])`, so one worker produces this result.
 
 A left join would be hashed on `l_orderkey` only, because an unmatched line item has a null
 `o_orderkey` but stays on the worker its own key hashed to. The projection drops `l_orderkey`, so
@@ -340,9 +333,9 @@ mistakes are common when you move a plan off `local[1]`.
 
 ### A grouped aggregate over scattered rows
 
-Move the scan of Part I's pricing summary to `compute[4]` and call the filtered and projected rows
-`priced`. The rows of one group are now spread over four workers, so a single-phase aggregate
-could produce up to four answers per group. The builder rejects it.
+Move the scan of Part I's pricing summary to the four-worker set and call the filtered and
+projected rows `priced`. The rows of one group are then spread over four workers, so a
+single-phase aggregate could produce up to four answers per group. The builder rejects it.
 
 ```cpp
 auto attempt = priced.aggregate({"l_returnflag", "l_linestatus"}, measures);
@@ -360,24 +353,25 @@ if let Err(err) = attempt {
 ```
 
 ```text
-invalid_plan: V6: Aggregate keys=[l_returnflag, l_linestatus] reads arbitrary(compute[4]);
+invalid_plan: V6: Aggregate keys=[l_returnflag, l_linestatus] reads arbitrary(set1[4]);
 a group's rows may be on several workers. Use aggregate_partial and aggregate_final with an
 exchange, or hash on the keys first.
 ```
 
 Under V6, a grouped single-phase or final aggregate needs its input `single`, or `hashed` on a
-subset of the group keys. An ungrouped single-phase or final aggregate needs `single`. `relation.aggregate(...)` checks this
-when you call it, and `Plan::create` checks it again over the whole graph.
+subset of the group keys. An ungrouped single-phase or final aggregate needs `single`.
+`relation.aggregate(...)` checks this when you call it, and `Plan::create` checks it again over
+the whole graph.
 
 There are two fixes. The first moves the rows so each group lands on one worker, and keeps the
 single-phase aggregate:
 
 ```cpp
-SIRIUS_TRY(by_group, priced.exchange(Exchange::hash({"l_returnflag", "l_linestatus"}, compute)));
+SIRIUS_TRY(by_group, priced.exchange(Exchange::hash({"l_returnflag", "l_linestatus"}, four)));
 SIRIUS_TRY(totals, by_group.aggregate({"l_returnflag", "l_linestatus"}, measures));
 ```
 ```rust
-let by_group = priced.exchange(&Exchange::hash(&["l_returnflag", "l_linestatus"], &compute,
+let by_group = priced.exchange(&Exchange::hash(&["l_returnflag", "l_linestatus"], &four,
                                                Partitions::one_per_worker(), HashScheme::v1()))?;
 let totals = by_group.aggregate(&["l_returnflag", "l_linestatus"], measures)?;
 ```
@@ -386,13 +380,13 @@ The second aggregates in two phases, which moves partial states instead of rows;
 [Two-phase aggregation, end to end](03-exchanges.md#two-phase-aggregation-end-to-end).
 
 V7 guards replicated inputs: a partial or single-phase aggregate never consumes `replicated` rows
-on a set larger than one. If you scan `lineitem` with `shards=replicated` on `compute[4]`, every
+on a set larger than one. If you scan `lineitem` with `shards=replicated` on `set1[4]`, every
 worker sees every row, so per-worker sums would count everything four times.
 
 ### A join across two sets
 
-In the BUILDING-customers query, `customer` is scanned on `compute[4]` and `nation` on `head[1]`.
-A direct join would not say which workers run it or how the nation rows get there.
+In the BUILDING-customers query, `customer` is scanned on the four-worker set and `nation` on the
+one-worker set. A direct join would not say which workers run it or how the nation rows get there.
 
 ```cpp
 SIRIUS_TRY(on, JoinOn::keys({{"c_nationkey", "n_nationkey"}}));
@@ -406,11 +400,14 @@ let cross_set = building.join(&nations, JoinType::Inner, on, JoinOptions::defaul
 ```
 
 ```text
-invalid_plan: Join inputs are on different worker sets (compute[4] and head[1]); insert an exchange
+invalid_plan: Join inputs are on different worker sets (set1[4] and set0[1]); insert an exchange
 ```
 
+Sets of equal size are no exception. A set is its handle, so a join of a relation on `four` with
+one on `other_four` fails the same way, though both sets have four workers.
+
 The fix is the broadcast exchange from the previous chapter,
-`nations.exchange(Exchange::broadcast(compute))`. Both inputs are then on `compute[4]`, the build
+`nations.exchange(Exchange::broadcast(four))`. Both inputs are then on `set1[4]`, the build
 side is `replicated`, and the join derives `mode=broadcast_build`.
 
 Hashing both inputs on the corresponding join keys would also bring matching rows together.
