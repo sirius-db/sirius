@@ -233,8 +233,13 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   // Contribute to the accumulated filter before scattering to partitions: each batch of a group
   // on its own, as the observer accounts for its input batch by batch.
   if (_input_observer) {
+    // The IDs are resolved once for the group. A null batch has no ID, and then an index no
+    // longer names the same batch in both lists: the observer gets no ID.
+    auto const ids     = input.original_batch_ids();
+    auto const aligned = ids.size() == input.get_data_batches().size();
     for (std::size_t i = 0; i < input_batches.size(); ++i) {
-      if (auto const id = _input_observer->before_transform(input, i, input_batches[i], stream)) {
+      auto const original = aligned ? std::optional{ids[i]} : std::nullopt;
+      if (auto const id = _input_observer->before_transform(original, input_batches[i], stream)) {
         publication_ids.push_back(*id);
       }
     }
