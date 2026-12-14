@@ -201,6 +201,7 @@ mod tests {
             &postcard::to_allocvec(events.as_slice()).unwrap(),
         );
         let error = load_browser_service(&bytes).err().unwrap();
+        assert_eq!(error.code(), "analyzer-failure");
         assert!(error.to_string().contains("has no events"), "{error}");
     }
 }
