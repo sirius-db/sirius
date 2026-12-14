@@ -13,6 +13,11 @@
 #include <string_view>
 
 namespace sirius {
+class Bindings;
+class Context;
+class PrepareOptions;
+class PreparedPlan;
+
 /// Predicate operator for Expression::compare(). Values may be copied between threads.
 /// @code{.cpp}
 /// auto predicate = id->compare(sirius::Comparison::greater, *ten);
@@ -175,8 +180,8 @@ class PlanNode {
   ~PlanNode() noexcept { sirius_plan_node_release(handle_); }
 
   /// Describe a local Parquet file or an S3 object with an explicit schema.
-  /// Construction copies the location and retains the schema. Opening the source and
-  /// checking its schema and engine support are deferred to future preparation. Relative
+  /// Construction copies the location and retains the schema. Preparation checks engine
+  /// support. The file schema is checked at open and optionally during preparation. Relative
   /// paths use the working directory at preparation time. Plan descriptions redact S3 locations.
   /// See [sirius_plan_scan_parquet in the C reference](../c/plan_8h.html) for the URI grammar
   /// and preparation restrictions. Invalid locations return ErrorCode::invalid_argument.
@@ -359,7 +364,27 @@ class Plan {
     }
   }
 
+  /// Prepare this plan on a context; the same as Context::prepare() with this plan, and
+  /// with the same errors. Defined in `<sirius/context/context.hpp>`.
+  /// @code{.cpp}
+  /// auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  /// if (!prepared) return std::unexpected(prepared.error());
+  /// @endcode
+  [[nodiscard]] inline std::expected<PreparedPlan, Error> prepare(const Context& context,
+                                                                  Bindings bindings) const noexcept;
+  /// Prepare this plan on a context with explicit options; the same as Context::prepare_with()
+  /// with this plan, and with the same errors. Defined in `<sirius/context/context.hpp>`.
+  /// @code{.cpp}
+  /// auto options = sirius::PrepareOptions::defaults().with_source_check(
+  ///   sirius::SourceCheck::at_prepare);
+  /// auto prepared = plan->prepare_with(**context, sirius::Bindings::local(), options);
+  /// @endcode
+  [[nodiscard]] inline std::expected<PreparedPlan, Error> prepare_with(
+    const Context& context, Bindings bindings, PrepareOptions options) const noexcept;
+
  private:
+  friend class Context;
+  friend class PreparedPlan;
   explicit Plan(sirius_plan* owned) noexcept : handle_(owned) {}
   sirius_plan* handle_;
 };
