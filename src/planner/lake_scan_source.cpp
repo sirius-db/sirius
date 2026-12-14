@@ -143,6 +143,15 @@ op::scan::bound_read_view capture_lake_scan(duckdb::BoundTableFunction const&,
   return view;
 }
 
+op::scan::materializer_kind lake_scan_materializer(duckdb::FunctionData const* bind_data)
+{
+  auto const* bind = dynamic_cast<lake_scan_bind_data const*>(bind_data);
+  if (bind && bind->declaration &&
+      bind->declaration->entry.value->header().profile == lake::profile::iceberg)
+    return op::scan::materializer_kind::iceberg;
+  return op::scan::materializer_kind::parquet;
+}
+
 op::scan::certification_result certify_lake_scan(op::scan::bound_table_scan const&,
                                                  op::sirius_physical_table_scan const&,
                                                  duckdb::ClientContext&,

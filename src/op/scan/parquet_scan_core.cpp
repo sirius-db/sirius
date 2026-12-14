@@ -1838,6 +1838,27 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       throw std::invalid_argument(refused->text);
     return std::get<std::shared_ptr<mapping_result const>>(outcome)->compiled;
   };
+  // Projection and row-group pruning must not hide a schema mismatch.
+  if (_info->declared_fields) {
+    auto const declared =
+      check_declared_parquet_fields(metadata,
+                                    *_info->declared_fields,
+                                    _info->names,
+                                    _info->bound_types,
+                                    resolved_metadata->original_logical_annotations);
+    if (!declared.approved) {
+      if (_info->profiles->counters) _info->profiles->counters->record(declared.reason);
+      if (_info->declared) {
+        refuse_declared_file(declared.reason == verdict_reason::iceberg_schema_invalid_field_id
+                               ? lake::reason::lake_data_corrupt
+                               : lake::reason::lake_file_schema,
+                             file_index,
+                             declared.text);
+      }
+      throw unsupported_physical_input(
+        _info->contract_id, file_path, declared.reason, declared.text + ": " + file_path);
+    }
+  }
   if (_info->physical_schema) {
     materialization_program schema_program;
     schema_program.contract   = execution_contract();
@@ -1920,7 +1941,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       verdict_reason::parquet_encrypted,
       "Encrypted Parquet column metadata is not GPU-decodable: " + file_path);
   }
-  if (_info->validate_declared_schema) {
+  if (_info->validate_declared_schema && !_info->declared_fields) {
     auto const declared = check_declared_parquet_schema(
       metadata, _info->names, _info->bound_types, resolved_metadata->original_logical_annotations);
     if (!declared.approved) {

@@ -41,9 +41,10 @@ request.
 The byte ranges of a file are sorted and adjacent ranges are merged; an empty list, an empty
 range, overlapping ranges and a range that ends beyond the declared size are refused.
 
-`lake::lake_capabilities` says what the build reads. Its defaults serve whole and ranged
-`parquet_files` only; the Iceberg profile and position deletes are off until their readers
-exist. Equality deletes and deletion vectors are always refused.
+`lake::lake_capabilities` says what a build reads, and `lake::validate` checks a request against
+one. Its defaults serve whole and ranged `parquet_files` only. `lake::engine_capabilities()` is
+what this engine reads: both profiles, and no position deletes until their reader exists.
+Equality deletes and deletion vectors are always refused.
 
 ## Three kinds of limit
 
@@ -78,12 +79,13 @@ built request, and `request::identity_bytes()` gives its size without building i
 
 An authorized caller declares the scans of one build with `lake::declare_scans`
 (`src/op/scan/lake/lake_scan_catalog.hpp`). There is no SQL statement that declares a scan. The
-call validates every request and the statement's totals, checks that this build can route every
-location, and then installs all the scans as one generation or none of them. It opens nothing.
-`lake::retire_scans` removes a generation; a statement that has bound a scan keeps its request.
-Scan ids only grow: an id that is repeated, or not above every id declared on the connection
-before, is refused as `lake_duplicate_scan`. An id therefore names one declaration for the life
-of its connection, whenever a statement that names it is bound.
+call validates every request against `engine_capabilities()`, checks what this build executes of
+it, validates the statement's totals, checks that this build can route every location, and then
+installs all the scans as one generation or none of them. It opens nothing. `lake::retire_scans`
+removes a generation; a statement that has bound a scan keeps its request. Scan ids only grow:
+an id that is repeated, or not above every id declared on the connection before, is refused as
+`lake_duplicate_scan`. An id therefore names one declaration for the life of its connection,
+whenever a statement that names it is bound.
 
 A plan reads a declared scan through the table function `sirius_lake_scan(BIGINT)`
 (`src/planner/lake_scan_source.hpp`), whose argument is the scan's id. Its bind returns the
@@ -117,6 +119,44 @@ phase when that statement ends: for example
 `lake_object_size`, `lake_file_schema`, `lake_data_corrupt` or `lake_physical_encoding` from a
 file, `lake_missing_evidence` when the scan cannot be certified, and `lake_executor` when a GPU
 task fails.
+
+### Profile `iceberg`
+
+A request of profile `iceberg` names its columns by field id, and a file is read by those ids,
+never by its column names: a column that was renamed is read, and a column that has the declared
+name under another id is not. The request is lowered without a table: no manifest is read and no
+catalog or secret is asked.
+
+**What this build executes.** Six column types: BOOLEAN, INTEGER, BIGINT, FLOAT, DOUBLE and
+VARCHAR. The grammar admits six more, and `lake::validate` passes them; `declare_scans` refuses
+a request of this profile that declares one of them as `lake_column_type`, in validation,
+whether or not a statement would read the column, and opens nothing. A file that lists a
+position delete is refused in validation as `lake_position_deletes`.
+
+**At open.** Every declared column is proved against the file's footer before anything of the
+file is read, also a column the statement does not read and also in a file without row groups
+(`check_declared_parquet_fields`):
+
+- a field id occurs once in the footer, nested fields included;
+- the footer has field ids, and every top-level field has one;
+- a declared column whose id the file has is one top-level field of exactly the declared type,
+  stored as the Parquet format stores that type;
+- a declared column whose id no top-level field of the file has reads NULL when the column
+  is declared `null_if_absent`, and refuses the file when it is `required`; a nested field
+  that carries the id is not that column. A value that is present is always read.
+
+A refusal of the proof is `lake_file_schema`, except a footer with a repeated id, which is
+`lake_data_corrupt`; both fail the statement in execution, and no row of the refused file is
+given out. Nothing is converted: a BIGINT column over a 32-bit field and a DOUBLE column over a
+FLOAT field are refused.
+
+**Reading.** The columns a statement reads are selected by id through an immutable mapping that
+is compiled for each file from its footer (`field_id_mapping`), so the files of one scan may
+store their fields in different orders and under different names. The scan is read by the
+Iceberg source: each file has a visibility of its own, which is complete and empty because the
+request declares the file without deletes. Ranges, COUNT and pinned tables are as for
+`parquet_files`: a row group belongs to the range its start falls in, rows are counted after
+they are decoded, and a pinned table of the same files does not serve the scan.
 
 ## Object stores
 
@@ -516,10 +556,10 @@ the plan, which reads a declared scan by its reserved name.
 
 **Not served yet.** A fragment is admitted as the one, complete instance of its attempt, or as
 one of the two instances of a gather, which the next section describes; any other plan of
-several fragments is refused as a whole. Only Parquet is read. The engine reads the profile
-`parquet_files` only: a declared scan with the profile `iceberg` is translated, and the engine
-refuses it until that profile and position deletes have their readers. Equality deletes,
-deletion vectors, partition values and row lineage are refused here.
+several fragments is refused as a whole. Only Parquet is read. The engine reads both profiles; a
+declared scan of the profile `iceberg` whose file lists a position delete is translated, and the
+engine refuses it until position deletes have their reader. Equality deletes, deletion vectors,
+partition values and row lineage are refused here.
 
 ## Running two fragments of a query on the StarRocks compute node
 

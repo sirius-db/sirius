@@ -718,6 +718,85 @@ physical_profile_result check_declared_parquet_schema(
   return result;
 }
 
+physical_profile_result check_declared_parquet_fields(
+  cudf::io::parquet::FileMetaData const& metadata,
+  std::span<declared_field const> declared_fields,
+  std::span<std::string const> declared_names,
+  std::span<duckdb::LogicalType const> declared_types,
+  std::span<uint8_t const> original_annotations)
+{
+  physical_profile_result result;
+  // As for the check by name: the refusal is decided before its text is built.
+  auto refuse = [&](verdict_reason reason, auto const& describe) {
+    result.reason = reason;
+    try {
+      result.text = describe();
+    } catch (std::bad_alloc const&) {
+      result.text.clear();
+    }
+    return std::move(result);
+  };
+  if (declared_fields.size() != declared_types.size() ||
+      declared_fields.size() != declared_names.size())
+    throw std::logic_error("declared Parquet fields have mismatched ids, names and types");
+  // An id names one field of the whole schema, nested fields included.
+  std::unordered_set<int32_t> seen;
+  for (std::size_t index = 1; index < metadata.schema.size(); ++index) {
+    auto const& id = metadata.schema[index].field_id;
+    if (id && *id > 0 && !seen.insert(*id).second)
+      return refuse(verdict_reason::iceberg_schema_invalid_field_id, [&] {
+        return "Parquet footer has field id " + std::to_string(*id) + " twice";
+      });
+  }
+  if (seen.empty())
+    return refuse(verdict_reason::iceberg_schema_no_field_ids,
+                  [] { return std::string("Parquet file has no field ids"); });
+  std::unordered_map<int32_t, std::size_t> top_level;
+  for (auto const index : io::parquet_helpers::root_children(metadata)) {
+    auto const& field = metadata.schema[index];
+    if (!field.field_id || *field.field_id <= 0)
+      return refuse(verdict_reason::iceberg_schema_no_field_ids,
+                    [&] { return "Parquet column '" + field.name + "' has no field id"; });
+    top_level.emplace(*field.field_id, index);
+  }
+  for (std::size_t d = 0; d < declared_fields.size(); ++d) {
+    auto const id    = declared_fields[d].id;
+    auto const found = top_level.find(id);
+    if (found == top_level.end()) {
+      if (declared_fields[d].null_if_absent) continue;
+      return refuse(verdict_reason::iceberg_schema_missing_field, [&] {
+        return "Parquet file has no column of field id " + std::to_string(id) + ", declared '" +
+               declared_names[d] + "'";
+      });
+    }
+    duckdb::LogicalType actual;
+    try {
+      actual =
+        io::parquet_helpers::root_child_decoded_type(metadata, found->second, original_annotations);
+    } catch (std::bad_alloc const&) {
+      throw;
+    } catch (std::exception const& e) {
+      return refuse(verdict_reason::iceberg_schema_promoted_type, [&] {
+        return "Parquet column of field id " + std::to_string(id) +
+               " has a type this scan does not read: " + e.what();
+      });
+    }
+    if (actual != declared_types[d])
+      return refuse(verdict_reason::iceberg_schema_promoted_type, [&] {
+        return "Parquet column of field id " + std::to_string(id) + " is " + actual.ToString() +
+               ", declared " + declared_types[d].ToString();
+      });
+    if (!stores_declared_type(metadata.schema[found->second], declared_types[d]))
+      return refuse(verdict_reason::iceberg_schema_promoted_type, [&] {
+        return "Parquet column of field id " + std::to_string(id) +
+               " is not stored as the Parquet format stores " + declared_types[d].ToString();
+      });
+  }
+  result.approved   = true;
+  result.validation = check_bit(later_check::schema_per_file);
+  return result;
+}
+
 physical_profile_result check_iceberg_file_schema(cudf::io::parquet::FileMetaData const& metadata,
                                                   iceberg_table_schema const& table,
                                                   std::string_view probe_path,

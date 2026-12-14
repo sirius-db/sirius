@@ -52,6 +52,7 @@ class iceberg_ingestible_table_info : public parquet_ingestible_table_info {
   /// When absent on the legacy path, L0 adapts delete_data without changing the producer.
   std::optional<iceberg_delete_sets> delete_sets;
   std::shared_ptr<iceberg_dv_preparation> deferred;
+  bool exact_delete_keys = false;
 };
 
 /**

@@ -206,7 +206,12 @@ outcome statement_report::result() const noexcept
   return {outcome_class::failed, reason::lake_internal, phase::validation, {}};
 }
 
-lake_capabilities engine_capabilities() noexcept { return {}; }
+lake_capabilities engine_capabilities() noexcept
+{
+  lake_capabilities serves;
+  serves.iceberg = true;
+  return serves;
+}
 
 std::string local_path_of(std::string const& location)
 {
@@ -225,6 +230,28 @@ std::string local_path_of(std::string const& location)
 }
 
 namespace {
+
+// The Iceberg request grammar admits more types than this reader supports.
+bool executes(sirius::logical_type const& type) noexcept
+{
+  switch (type.id()) {
+    case sirius::type_id::BOOLEAN:
+    case sirius::type_id::INTEGER:
+    case sirius::type_id::BIGINT:
+    case sirius::type_id::FLOAT:
+    case sirius::type_id::DOUBLE:
+    case sirius::type_id::VARCHAR: return true;
+    default: return false;
+  }
+}
+
+void check_execution(request const& request)
+{
+  if (request.header().profile != profile::iceberg) return;
+  for (auto const& column : request.columns())
+    if (!executes(column.type))
+      refuse(reason::lake_column_type, "the iceberg profile does not execute this column type");
+}
 
 /// What declaring a generation leaves with its caller.
 struct declared_generation {
@@ -246,8 +273,10 @@ declared_generation declare(duckdb::ClientContext& context,
     requests.push_back(scan.value.get());
   }
   auto const serves = engine_capabilities();
-  for (auto const* request : requests)
+  for (auto const* request : requests) {
     validate(*request, limits, serves);
+    check_execution(*request);
+  }
   validate_statement(requests, limits);
   auto routes = bind_routes(requests, options.stores, options.capabilities, options.observer.get());
 

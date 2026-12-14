@@ -124,7 +124,7 @@ iceberg_gpu_ingestible::iceberg_gpu_ingestible(std::unique_ptr<iceberg_ingestibl
       _table_path);
   }
 
-  if (has_deletes || has_equality || !legacy)
+  if ((has_deletes || has_equality || !legacy) && !bind.exact_delete_keys)
     build_delete_key_map(bind.resolved_file_paths, legacy, sets);
   if (legacy && has_deletes) {
     SIRIUS_LOG_DEBUG("[iceberg_gpu_ingestible] '{}': positional deletes for {} data file(s)",

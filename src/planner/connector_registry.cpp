@@ -397,7 +397,8 @@ connector make_sirius_lake_scan_connector()
           .decline_reason             = nullptr,
           .provider                   = std::nullopt,
           .certify                    = certify_lake_scan,
-          .capture                    = capture_lake_scan};
+          .capture                    = capture_lake_scan,
+          .materializer               = lake_scan_materializer};
 }
 
 std::array<connector, 7> const entries{make_seq_scan_connector(),

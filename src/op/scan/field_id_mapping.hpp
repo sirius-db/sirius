@@ -22,6 +22,8 @@ struct field_requirement {
   std::optional<duckdb::Value> missing_value;
   bool allow_int32_to_int64  = false;
   bool allow_float_to_double = false;
+
+  bool nested_id_is_absent = false;
 };
 
 // Opt-in applies only to top-level scalar selections; nested output is not mapped.

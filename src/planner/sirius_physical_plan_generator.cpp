@@ -1534,7 +1534,9 @@ void certify_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
   }
 
   auto materializer_kind = sirius::op::scan::materializer_kind::parquet;
-  if (entry->kind == sirius::op::scan::source_kind::duckdb_native) {
+  if (entry->materializer) {
+    materializer_kind = entry->materializer(scan.bind_data.get());
+  } else if (entry->kind == sirius::op::scan::source_kind::duckdb_native) {
     materializer_kind = sirius::op::scan::materializer_kind::duckdb_native;
   } else if (entry->function_name == "iceberg_scan") {
     materializer_kind = sirius::op::scan::materializer_kind::iceberg;
@@ -2287,7 +2289,15 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
   auto sirius_ctx = context.registered_state
                       ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
                       : nullptr;
-  auto info       = std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
+
+  namespace lake     = sirius::op::scan::lake;
+  bool const iceberg = request.header().profile == lake::profile::iceberg;
+  auto iceberg_info =
+    iceberg ? std::make_unique<sirius::op::scan::iceberg_ingestible_table_info>() : nullptr;
+  auto parquet_info =
+    iceberg ? nullptr : std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
+  sirius::op::scan::parquet_ingestible_table_info* const info =
+    iceberg ? iceberg_info.get() : parquet_info.get();
   populate_parquet_schema(*info, scan, context);
   auto declared         = std::make_shared<sirius::op::scan::declared_read>();
   declared->observer    = bind->declaration->observer;
@@ -2351,7 +2361,52 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
   info->read_views               = scan.read_views;
   info->validate_declared_schema = true;
   info->cached_rows_allowed      = false;
-  auto leaf = make_gpu_scan_leaf(std::move(info), scan, op_params, mode, sirius_ctx.get(), context);
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> leaf;
+  if (iceberg) {
+    using namespace sirius::op::scan;
+    std::vector<declared_field> fields;
+    std::vector<field_requirement> requirements;
+    for (auto const& column : request.columns()) {
+      bool const nullable_absent = column.missing == lake::missing_policy::null_if_absent;
+      auto const type            = sirius::to_duckdb(column.type);
+      fields.push_back({column.field_id, nullable_absent});
+      field_requirement requirement{column.field_id, type, std::nullopt};
+      if (nullable_absent) requirement.missing_value = duckdb::Value(type);
+      // Projection and footer validation must agree on what counts as absent.
+      requirement.nested_id_is_absent = nullable_absent;
+      requirements.push_back(std::move(requirement));
+    }
+    info->declared_fields            = std::move(fields);
+    info->field_mapping_requirements = std::move(requirements);
+    info->prepare_field_mapping      = [](std::shared_ptr<parquet_metadata const> footer,
+                                     std::string const& identity,
+                                     materialization_program program,
+                                     std::vector<field_requirement> wanted) {
+      return std::make_shared<field_id_mapping const>(
+        field_id_mapping::compile(std::move(footer),
+                                  identity,
+                                  std::move(program),
+                                  std::move(wanted),
+                                  field_mapping_scope::top_level_scalars));
+    };
+    for (auto const& file : request.files()) {
+      if (file.visibility != lake::visibility::proved_empty)
+        throw duckdb::InternalException(
+          "sirius_lake_scan reached its lowering with a file whose deletes this build does not "
+          "read");
+    }
+    // Delete sets already use scan paths. Suffix matching could conflate distinct files.
+    iceberg_info->table_path        = std::string(k_lake_scan_function);
+    iceberg_info->exact_delete_keys = true;
+    auto& sets                      = iceberg_info->delete_sets.emplace();
+    for (auto const& path : info->resolved_file_paths)
+      sets.emplace(path, std::make_shared<iceberg_delete_set const>(path));
+    leaf =
+      make_gpu_scan_leaf(std::move(iceberg_info), scan, op_params, mode, sirius_ctx.get(), context);
+  } else {
+    leaf =
+      make_gpu_scan_leaf(std::move(parquet_info), scan, op_params, mode, sirius_ctx.get(), context);
+  }
   report->mark_lowered();
   return leaf;
 }

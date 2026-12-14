@@ -71,6 +71,19 @@ physical_profile_result check_declared_parquet_schema(
   std::span<duckdb::LogicalType const> declared_types,
   std::span<uint8_t const> original_logical_annotations = {});
 
+struct declared_field {
+  int32_t id = 0;
+  /// An id found only in a nested field still counts as absent.
+  bool null_if_absent = false;
+};
+
+physical_profile_result check_declared_parquet_fields(
+  cudf::io::parquet::FileMetaData const&,
+  std::span<declared_field const> declared_fields,
+  std::span<std::string const> declared_names,
+  std::span<duckdb::LogicalType const> declared_types,
+  std::span<uint8_t const> original_logical_annotations = {});
+
 struct iceberg_table_schema {
   struct field {
     std::string name;

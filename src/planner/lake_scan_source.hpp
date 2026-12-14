@@ -60,6 +60,9 @@ void register_lake_scan_function(duckdb::DatabaseInstance& instance);
                                                           duckdb::FunctionData const* bind_data,
                                                           duckdb::ClientContext&);
 
+[[nodiscard]] op::scan::materializer_kind lake_scan_materializer(
+  duckdb::FunctionData const* bind_data);
+
 /// Supported, with the footer, the physical profile and the declared schema checked per file.
 [[nodiscard]] op::scan::certification_result certify_lake_scan(
   op::scan::bound_table_scan const&,

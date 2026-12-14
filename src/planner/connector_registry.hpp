@@ -103,6 +103,8 @@ struct connector {
   std::optional<scan_manager::preparation_request> (*prepare)(op::sirius_physical_table_scan&,
                                                               operator_params const&,
                                                               duckdb::ClientContext&) = nullptr;
+
+  op::scan::materializer_kind (*materializer)(duckdb::FunctionData const*) = nullptr;
 };
 
 enum class lookup_decline : uint8_t {

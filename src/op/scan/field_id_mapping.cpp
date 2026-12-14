@@ -211,7 +211,12 @@ field_id_mapping field_id_mapping::compile(std::shared_ptr<parquet_metadata cons
     auto target = flat_type(field.type);
     operation op{std::move(field), {}, target, target};
     auto found = index.find(op.field.id);
-    if (found == index.end()) {
+
+    bool const nested_only = found != index.end() &&
+                             scope == field_mapping_scope::top_level_scalars &&
+                             op.field.nested_id_is_absent && op.field.missing_value &&
+                             !root_ordinals.contains(found->second);
+    if (found == index.end() || nested_only) {
       if (!op.field.missing_value)
         throw mapping_error(refusal_rule::missing_typed_default,
                             "missing field requires an explicitly typed default");
