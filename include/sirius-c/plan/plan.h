@@ -20,12 +20,12 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * A plan is a tree of nodes. Its leaf is a Parquet scan of a local file or of an S3 object. Over
- * it are filters, project nodes, aggregates, sorts and top-N nodes. Expressions are column
- * references, literals, comparisons, AND, OR and NOT, arithmetic, CASE, NULL tests, casts and
- * calls of the builtin functions `like`, `year` and `substring`. Each node retains its input.
- * Nodes are never fused or reordered. Node chains and expression trees are limited to 256
- * levels to bound traversal and destruction stack use.
+ * A plan is a tree of nodes. Its leaves are Parquet scans of a local file or of an S3 object. Over
+ * them are filters, project nodes, aggregates, sorts, top-N nodes, hash joins of seven types and
+ * nested-loop joins. Expressions are column references, literals, comparisons, AND, OR and NOT,
+ * arithmetic, CASE, NULL tests, casts and calls of the builtin functions `like`, `year` and
+ * `substring`. Each node retains its inputs. Nodes are never fused or reordered. Node chains and
+ * expression trees are limited to 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -45,12 +45,14 @@ typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
 enum {
-  SIRIUS_NODE_PARQUET_SCAN = 1,
-  SIRIUS_NODE_FILTER       = 2,
-  SIRIUS_NODE_AGGREGATE    = 3,
-  SIRIUS_NODE_PROJECT      = 4,
-  SIRIUS_NODE_SORT         = 5,
-  SIRIUS_NODE_TOP_N        = 6
+  SIRIUS_NODE_PARQUET_SCAN     = 1,
+  SIRIUS_NODE_FILTER           = 2,
+  SIRIUS_NODE_AGGREGATE        = 3,
+  SIRIUS_NODE_PROJECT          = 4,
+  SIRIUS_NODE_SORT             = 5,
+  SIRIUS_NODE_TOP_N            = 6,
+  SIRIUS_NODE_HASH_JOIN        = 7,
+  SIRIUS_NODE_NESTED_LOOP_JOIN = 8
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -446,6 +448,102 @@ SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                                                   size_t measure_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of the rows a hash join returns, named by its left and right input. */
+typedef uint32_t sirius_join_type;
+enum {
+  SIRIUS_JOIN_INNER                = 1,
+  SIRIUS_JOIN_LEFT_SEMI            = 2,
+  SIRIUS_JOIN_LEFT                 = 3,
+  SIRIUS_JOIN_RIGHT_SEMI           = 4,
+  SIRIUS_JOIN_RIGHT_ANTI           = 5,
+  SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI = 6,
+  SIRIUS_JOIN_RIGHT                = 7
+};
+/** Fixed-width selector of the build side of a join: the input whose rows the join holds, a
+ * hash join in its hash table, while it reads the other input. SIRIUS_JOIN_BUILD_AUTO states no
+ * side and leaves the choice to preparation. The build side changes neither the rows a join
+ * returns nor its output columns. */
+typedef uint32_t sirius_join_build_side;
+enum { SIRIUS_JOIN_BUILD_AUTO = 0, SIRIUS_JOIN_BUILD_LEFT = 1, SIRIUS_JOIN_BUILD_RIGHT = 2 };
+/** Join two inputs on equal keys. left is the first input and right the second: `left_keys[i]`
+ * and `right_keys[i]` are zero-based columns of one type, and key_count is at least 1. The inputs
+ * are not swapped.
+ *
+ * SIRIUS_JOIN_INNER returns the pairs of rows whose keys are equal and not NULL: the output is
+ * left's columns, then right's, and their names are unique together. SIRIUS_JOIN_LEFT_SEMI
+ * returns each left row that has such a match in right, one time: the output is left's columns
+ * only. SIRIUS_JOIN_LEFT, a left outer join, returns each left row with each of its matches,
+ * and one time with NULL right columns if it has none: the output is the inner join's, with
+ * right's columns nullable. SIRIUS_JOIN_RIGHT_SEMI returns each right row that has a match in
+ * left, one time: the output is right's columns only. SIRIUS_JOIN_RIGHT_ANTI returns each right
+ * row that has no match in left: the output is right's columns only.
+ * SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it returns each left row that has no match
+ * in right, but no row at all if a right key is NULL, and no left row whose key is NULL unless
+ * right is empty. Its output is left's columns only and key_count is 1. A NULL right key counts
+ * only where the join reads it, so the join must read every right row, not a part of them.
+ * SIRIUS_JOIN_RIGHT, a right outer join, returns each right row with each of its
+ * matches, and one time with NULL left columns if it has none: the output is the inner join's,
+ * with left's columns nullable. Any other type is refused.
+ *
+ * build_side names the input whose rows make the hash table: left for SIRIUS_JOIN_BUILD_LEFT and
+ * right for SIRIUS_JOIN_BUILD_RIGHT. SIRIUS_JOIN_BUILD_AUTO leaves the choice to preparation.
+ * Any other value is refused. Every type takes each of the three: construction checks types,
+ * not what an engine supports. left, right and out_node must not be NULL.
+ * @code{.c}
+ * size_t order_key = 0, line_key = 0;
+ * sirius_plan_node *joined = NULL;
+ * sirius_status status =
+ *   sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_RIGHT, &order_key,
+ *                         &line_key, 1, &joined, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* left,
+                                                  const sirius_plan_node* right,
+                                                  sirius_join_type type,
+                                                  sirius_join_build_side build_side,
+                                                  const size_t* left_keys,
+                                                  const size_t* right_keys,
+                                                  size_t key_count,
+                                                  sirius_plan_node** out_node,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Pair each row of left, the first input, with each row of right, the second: an inner
+ * nested-loop join without a condition. The output is left's columns, then right's, and their
+ * names are unique together. The inputs are not swapped. A condition on the pairs is a filter
+ * over this node (sirius_plan_filter()), whose predicate reads the output columns. build_side
+ * names the input whose rows the join holds while it reads the other, as for
+ * sirius_plan_hash_join(): any of the three values is accepted and any other is refused. The
+ * join pairs the rows it reads, so it must read every row of the input it holds, not a part of
+ * them. left, right and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *pairs = NULL;
+ * sirius_status status =
+ *   sirius_plan_nested_loop_join(sums, total, SIRIUS_JOIN_BUILD_RIGHT, &pairs, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_nested_loop_join(const sirius_plan_node* left,
+                                                         const sirius_plan_node* right,
+                                                         sirius_join_build_side build_side,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Borrow the right input, the second, of a hash join or a nested-loop join; NULL for any other
+ * node and for a NULL node. sirius_plan_node_input() gives the left input. The returned node is
+ * owned by node. Retain it before releasing node if it is needed independently.
+ * @code{.c}
+ * sirius_plan_node *right = sirius_plan_node_right_input(joined);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_plan_node* sirius_plan_node_right_input(const sirius_plan_node* node)
+  SIRIUS_C_NOEXCEPT;
+/** Return the build side that a hash join or a nested-loop join states. Any other node and a
+ * NULL node state none and also give SIRIUS_JOIN_BUILD_AUTO, so check the node kind to tell a
+ * join that leaves the choice to preparation from a node that is not a join.
+ * @code{.c}
+ * sirius_join_build_side side = sirius_plan_node_join_build_side(joined);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_join_build_side sirius_plan_node_join_build_side(const sirius_plan_node* node)
+  SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of the direction of a sort key: least value first, or greatest. */
 typedef uint32_t sirius_sort_direction;
 enum { SIRIUS_SORT_ASCENDING = 0, SIRIUS_SORT_DESCENDING = 1 };
@@ -510,7 +608,8 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a node that has one; NULL for a scan or a NULL node. The returned node is
+/** Borrow the input of a node that has one, or the left input of a hash join or a nested-loop
+ * join; NULL for a scan or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);

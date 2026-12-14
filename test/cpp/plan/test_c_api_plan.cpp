@@ -1776,6 +1776,212 @@ TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",
   CHECK(sirius_plan_sort(leaf.get(), keys, 2, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
+TEST_CASE("C hash joins over file scans state the columns of each join type", "[public_plan][plan]")
+{
+  const sirius_field order_fields[] = {{"o_key", 5, SIRIUS_TYPE_INT64, 0},
+                                       {"o_status", 8, SIRIUS_TYPE_STRING, 0}};
+  const sirius_field line_fields[]  = {{"l_key", 5, SIRIUS_TYPE_INT64, 1},
+                                       {"l_price", 7, SIRIUS_TYPE_FLOAT64, 0}};
+  auto table                        = [](const sirius_field* fields, std::string_view path) {
+    sirius_schema* raw_schema = nullptr;
+    REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+    schema_handle columns(raw_schema, sirius_schema_release);
+    return scan(columns.get(), path);
+  };
+  auto orders      = table(order_fields, "orders.parquet");
+  auto lines       = table(line_fields, "lineitem.parquet");
+  const size_t key = 0;
+  auto join        = [&](const sirius_plan_node* right,
+                  sirius_join_type type,
+                  sirius_join_build_side build_side,
+                  sirius_error** error = nullptr) {
+    sirius_plan_node* out = nullptr;
+    auto status =
+      sirius_plan_hash_join(orders.get(), right, type, build_side, &key, &key, 1, &out, error);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  auto message = [](sirius_error* error) {
+    REQUIRE(error != nullptr);
+    std::string text(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return text;
+  };
+
+  // Left's columns, then right's: a semi or an anti join keeps one input, and an outer join
+  // makes the other input's columns nullable. The build side changes neither a column nor
+  // which input is the left and which the right.
+  const sirius_join_build_side sides[] = {
+    SIRIUS_JOIN_BUILD_AUTO, SIRIUS_JOIN_BUILD_LEFT, SIRIUS_JOIN_BUILD_RIGHT};
+  const std::pair<sirius_join_type, const char*> expected[] = {
+    {SIRIUS_JOIN_INNER, "o_key Int64, o_status String, l_key Int64?, l_price Float64"},
+    {SIRIUS_JOIN_LEFT_SEMI, "o_key Int64, o_status String"},
+    {SIRIUS_JOIN_LEFT, "o_key Int64, o_status String, l_key Int64?, l_price Float64?"},
+    {SIRIUS_JOIN_RIGHT_SEMI, "l_key Int64?, l_price Float64"},
+    {SIRIUS_JOIN_RIGHT_ANTI, "l_key Int64?, l_price Float64"},
+    {SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, "o_key Int64, o_status String"},
+    {SIRIUS_JOIN_RIGHT, "o_key Int64?, o_status String?, l_key Int64?, l_price Float64"}};
+  for (const auto& [type, columns] : expected) {
+    for (auto build_side : sides) {
+      CAPTURE(type, build_side);
+      auto [status, joined] = join(lines.get(), type, build_side);
+      REQUIRE(status == SIRIUS_SUCCESS);
+      CHECK(sirius_plan_node_get_kind(joined.get()) == SIRIUS_NODE_HASH_JOIN);
+      CHECK(sirius_plan_node_input(joined.get()) == orders.get());
+      CHECK(sirius_plan_node_right_input(joined.get()) == lines.get());
+      CHECK(sirius_plan_node_join_build_side(joined.get()) == build_side);
+      CHECK(columns_of(joined.get()) == columns);
+    }
+  }
+
+  // A description shows the build side.
+  auto built_left  = join(lines.get(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_LEFT).second;
+  auto built_right = join(lines.get(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_RIGHT).second;
+  auto unstated    = join(lines.get(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_AUTO).second;
+  CHECK(
+    std::string(sirius_plan_describe(plan(built_left.get()).get())) ==
+    "HashJoin inner [o_key] = [l_key] build=left\n"
+    "├─ ParquetScan(path=\"orders.parquet\")\n"
+    "└─ ParquetScan(path=\"lineitem.parquet\")\n"
+    "Output: \"o_key\": Int64, \"o_status\": String, \"l_key\": Int64?, \"l_price\": Float64\n");
+  CHECK(
+    std::string(sirius_plan_describe(plan(built_right.get()).get())) ==
+    "HashJoin inner [o_key] = [l_key] build=right\n"
+    "├─ ParquetScan(path=\"orders.parquet\")\n"
+    "└─ ParquetScan(path=\"lineitem.parquet\")\n"
+    "Output: \"o_key\": Int64, \"o_status\": String, \"l_key\": Int64?, \"l_price\": Float64\n");
+  CHECK(
+    std::string(sirius_plan_describe(plan(unstated.get()).get())) ==
+    "HashJoin inner [o_key] = [l_key] build=auto\n"
+    "├─ ParquetScan(path=\"orders.parquet\")\n"
+    "└─ ParquetScan(path=\"lineitem.parquet\")\n"
+    "Output: \"o_key\": Int64, \"o_status\": String, \"l_key\": Int64?, \"l_price\": Float64\n");
+
+  // A build side is one of the three, keys pair up by position and type, and a name is in the
+  // output one time.
+  sirius_error* error   = nullptr;
+  sirius_plan_node* out = nullptr;
+  const size_t beyond = 2, text_key = 1;
+  CHECK(join(lines.get(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_RIGHT + 1, &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Unknown join build side");
+  CHECK(join(lines.get(), SIRIUS_JOIN_RIGHT + 1, SIRIUS_JOIN_BUILD_AUTO, &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Unknown join type");
+  auto keyed = [&](const size_t* left_key, const size_t* right_key, size_t count) {
+    return sirius_plan_hash_join(orders.get(),
+                                 lines.get(),
+                                 SIRIUS_JOIN_INNER,
+                                 SIRIUS_JOIN_BUILD_RIGHT,
+                                 left_key,
+                                 right_key,
+                                 count,
+                                 &out,
+                                 &error);
+  };
+  CHECK(keyed(&key, &key, 0) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Expected at least one pair of join keys");
+  CHECK(keyed(&key, &beyond, 1) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Join key column is out of range");
+  CHECK(keyed(&text_key, &text_key, 1) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Join key types differ");
+  CHECK(join(orders.get(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_RIGHT, &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Duplicate output column name");
+  CHECK(join(orders.get(), SIRIUS_JOIN_LEFT_SEMI, SIRIUS_JOIN_BUILD_RIGHT).first == SIRIUS_SUCCESS);
+  CHECK(join(nullptr, SIRIUS_JOIN_INNER, SIRIUS_JOIN_BUILD_RIGHT, &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Join input is NULL");
+  CHECK(out == nullptr);
+}
+
+TEST_CASE("C nested-loop joins over file scans pair their inputs", "[public_plan][plan]")
+{
+  const sirius_field order_fields[] = {{"o_key", 5, SIRIUS_TYPE_INT64, 0},
+                                       {"o_status", 8, SIRIUS_TYPE_STRING, 0}};
+  const sirius_field line_fields[]  = {{"l_key", 5, SIRIUS_TYPE_INT64, 1},
+                                       {"l_price", 7, SIRIUS_TYPE_FLOAT64, 0}};
+  auto table                        = [](const sirius_field* fields, std::string_view path) {
+    sirius_schema* raw_schema = nullptr;
+    REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+    schema_handle columns(raw_schema, sirius_schema_release);
+    return scan(columns.get(), path);
+  };
+  auto orders           = table(order_fields, "orders.parquet");
+  auto lines            = table(line_fields, "lineitem.parquet");
+  sirius_plan_node* out = nullptr;
+  auto pair_up          = [&](sirius_join_build_side build_side) {
+    REQUIRE(sirius_plan_nested_loop_join(orders.get(), lines.get(), build_side, &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto pairs = pair_up(SIRIUS_JOIN_BUILD_RIGHT);
+  CHECK(sirius_plan_node_get_kind(pairs.get()) == SIRIUS_NODE_NESTED_LOOP_JOIN);
+  CHECK(sirius_plan_node_input(pairs.get()) == orders.get());
+  // Each input's columns as that input declares them.
+  CHECK(columns_of(pairs.get()) == "o_key Int64, o_status String, l_key Int64?, l_price Float64");
+  // The right input is the second whatever the build side, and the join gives the stated side.
+  auto built_left = pair_up(SIRIUS_JOIN_BUILD_LEFT);
+  auto unstated   = pair_up(SIRIUS_JOIN_BUILD_AUTO);
+  for (auto* joined : {pairs.get(), built_left.get(), unstated.get()}) {
+    CHECK(sirius_plan_node_input(joined) == orders.get());
+    CHECK(sirius_plan_node_right_input(joined) == lines.get());
+  }
+  CHECK(sirius_plan_node_join_build_side(pairs.get()) == SIRIUS_JOIN_BUILD_RIGHT);
+  CHECK(sirius_plan_node_join_build_side(built_left.get()) == SIRIUS_JOIN_BUILD_LEFT);
+  CHECK(sirius_plan_node_join_build_side(unstated.get()) == SIRIUS_JOIN_BUILD_AUTO);
+  CHECK(columns_of(built_left.get()) == columns_of(pairs.get()));
+  CHECK(std::string(sirius_plan_describe(plan(built_left.get()).get()))
+          .starts_with("NestedLoopJoin inner build=left\n"));
+  CHECK(std::string(sirius_plan_describe(plan(unstated.get()).get()))
+          .starts_with("NestedLoopJoin inner build=auto\n"));
+
+  // The condition is a filter over the pairs. A filter has an input and no right input, and a
+  // scan has neither. A node that is not a join states no build side.
+  auto matched =
+    filter(pairs.get(), compare(column(pairs.get(), 0).get(), column(pairs.get(), 2).get()).get());
+  CHECK(sirius_plan_node_input(matched.get()) == pairs.get());
+  CHECK(sirius_plan_node_right_input(matched.get()) == nullptr);
+  CHECK(sirius_plan_node_join_build_side(matched.get()) == SIRIUS_JOIN_BUILD_AUTO);
+  CHECK(sirius_plan_node_input(orders.get()) == nullptr);
+  CHECK(sirius_plan_node_right_input(orders.get()) == nullptr);
+  CHECK(sirius_plan_node_join_build_side(orders.get()) == SIRIUS_JOIN_BUILD_AUTO);
+  CHECK(sirius_plan_node_right_input(nullptr) == nullptr);
+  CHECK(sirius_plan_node_join_build_side(nullptr) == SIRIUS_JOIN_BUILD_AUTO);
+  CHECK(
+    std::string(sirius_plan_describe(plan(matched.get()).get())) ==
+    "e1 = $0\n"
+    "e2 = $2\n"
+    "e0 = e1 = e2\n"
+    "Filter(e0)\n"
+    "└─ NestedLoopJoin inner build=right\n"
+    "   ├─ ParquetScan(path=\"orders.parquet\")\n"
+    "   └─ ParquetScan(path=\"lineitem.parquet\")\n"
+    "Output: \"o_key\": Int64, \"o_status\": String, \"l_key\": Int64?, \"l_price\": Float64\n");
+
+  // A build side that is none of the three, a column name on both inputs, and no input.
+  auto refusal = [&](const sirius_plan_node* left,
+                     const sirius_plan_node* right,
+                     sirius_join_build_side build_side) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_nested_loop_join(left, right, build_side, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string message(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return message;
+  };
+  CHECK(refusal(orders.get(), lines.get(), SIRIUS_JOIN_BUILD_RIGHT + 1) ==
+        "Unknown join build side");
+  CHECK(refusal(orders.get(), orders.get(), SIRIUS_JOIN_BUILD_RIGHT) ==
+        "Duplicate output column name");
+  CHECK(refusal(nullptr, lines.get(), SIRIUS_JOIN_BUILD_RIGHT) == "Join input is NULL");
+  CHECK(refusal(orders.get(), nullptr, SIRIUS_JOIN_BUILD_RIGHT) == "Join input is NULL");
+  CHECK(sirius_plan_nested_loop_join(
+          orders.get(), lines.get(), SIRIUS_JOIN_BUILD_RIGHT, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+}
+
 TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
           "[public_plan][plan]")
 {
