@@ -404,6 +404,48 @@ TEST_CASE("decimal128 partial sums - the merge falls back unless the total stays
   CHECK_NOTHROW(check({half->view(), int64_partials->view(), empty->view()}));
 }
 
+TEST_CASE("decimal128 partial sums - partials that met in one column are measured",
+          "[aggregate][decimal_sum_overflow]")
+{
+  constexpr auto max128 = std::numeric_limits<__int128>::max();
+  auto const check      = [](std::vector<cudf::column_view> const& partials) {
+    sirius::op::require_decimal128_partial_sums_in_range(
+      partials, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  };
+  constexpr auto big   = __int128{1} << 126;
+  constexpr auto small = __int128{1} << 64;
+  auto const one_big   = d128({big});
+  auto const one_small = d128({small});
+  // One partial per batch: 2^126 + 2^64 stays below 2^127.
+  CHECK_NOTHROW(check({one_big->view(), one_small->view()}));
+  // The same partials in one column, as a PARTITION that hashed both batches in one task leaves
+  // them: rows x max |v| is 2^127, the sum of the magnitudes is not.
+  auto const both = d128({big, small});
+  CHECK_NOTHROW(check({both->view()}));
+  auto const mixed_signs = d128({-big, small, -small, 0});
+  CHECK_NOTHROW(check({mixed_signs->view(), one_small->view()}));
+  // A total that could pass 2^127 still falls back, whatever the signs.
+  auto const two_big  = d128({big, big});
+  auto const opposite = d128({big, -big});
+  CHECK_THROWS_AS(check({two_big->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({opposite->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({both->view(), both->view()}), sirius::not_implemented_exception);
+  auto const near_max = d128({max128 - small, small, 1});
+  CHECK_THROWS_AS(check({near_max->view()}), sirius::not_implemented_exception);
+  auto const lowest = d128({std::numeric_limits<__int128>::min(), 1});
+  CHECK_THROWS_AS(check({lowest->view()}), sirius::not_implemented_exception);
+  // The measured bound is too high by up to 10^10 per row: a total that close to 2^127 falls back.
+  constexpr auto unit    = __int128{10'000'000'000};
+  auto const three_under = d128({max128 - 3 * unit, unit});
+  auto const one_under   = d128({max128 - unit, unit});
+  CHECK_NOTHROW(check({three_under->view()}));
+  CHECK_THROWS_AS(check({one_under->view()}), sirius::not_implemented_exception);
+  // NULL partials count for nothing.
+  auto with_null = d128({big, big, small});
+  set_validity(*with_null, 0b101);
+  CHECK_NOTHROW(check({with_null->view()}));
+}
+
 TEST_CASE("decimal sum narrowing - nulls, empty input and no candidates",
           "[aggregate][decimal_sum_overflow]")
 {

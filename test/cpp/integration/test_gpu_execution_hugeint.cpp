@@ -168,3 +168,20 @@ TEST_CASE_METHOD(HugeintFixture,
   compare_gpu_vs_cpu("SELECT k, SUM(u) s FROM h GROUP BY k;");
   compare_gpu_vs_cpu("SELECT SUM(u) s FROM h;");
 }
+
+TEST_CASE_METHOD(HugeintFixture,
+                 "hugeint - SUM over HUGEINT partials that one PARTITION task hashed together",
+                 "[integration][gpu_execution][hugeint][partition_input_group]")
+{
+  // One row per table, so the aggregate leaves two batches of partials for the one group:
+  // 32767 * L, just over 2^126, and L = 2^111 + 2^100. With two keys and two or more partitions
+  // the PARTITION under the merge hashes both in one task and they meet in one batch. Their sum
+  // fits HUGEINT; twice the larger one does not.
+  run_ok("CREATE TABLE big AS SELECT 1::INTEGER a, 2::INTEGER b, 32767::SMALLINT x;");
+  run_ok("CREATE TABLE little AS SELECT 1::INTEGER a, 2::INTEGER b, 1::SMALLINT x;");
+  run_ok("CHECKPOINT;");
+  run_ok("SET hash_partition_bytes = 1;");
+  compare_gpu_vs_cpu(
+    "SELECT a, b, SUM(x::HUGEINT * 2597416079867642043666744867815424) s "
+    "FROM (SELECT * FROM big UNION ALL SELECT * FROM little) GROUP BY a, b;");
+}
