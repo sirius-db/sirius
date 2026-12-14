@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -153,6 +154,13 @@ class describer {
  private:
   /// The label of @p expression, which is defined the first time it is asked for.
   std::string label_of(const sirius_expression& expression);
+  /// The line of @p node, without its inputs.
+  std::string node_text(const sirius_plan_node& node);
+  /// The lines of @p node and of what is under it: @p first before its own line, @p rest before
+  /// the lines of its inputs.
+  std::string tree_text(const sirius_plan_node& node,
+                        const std::string& first,
+                        const std::string& rest);
   std::unordered_map<const sirius_expression*, size_t> ids_;
   std::string definitions_;
 };
@@ -220,35 +228,155 @@ std::string describer::label_of(const sirius_expression& expression)
   definitions_ += label + " = " + value + "\n";
   return label;
 }
+const sirius_plan_node* input_of(const sirius_plan_node& node)
+{
+  if (auto value = std::get_if<filter>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<aggregate>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<project>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<sort>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<top_n>(&node.value)) { return value->input.get(); }
+  return nullptr;
+}
+/// The names of @p schema's fields, or of those at @p columns, as `a, b`.
+std::string column_names(const sirius_schema& schema, const std::vector<size_t>* columns = nullptr)
+{
+  std::string result;
+  auto count = columns ? columns->size() : schema.fields.size();
+  for (size_t i = 0; i < count; ++i) {
+    if (i) { result += ", "; }
+    result += absl::CHexEscape(schema.fields[columns ? (*columns)[i] : i].name);
+  }
+  return result;
+}
+/// The keys of a sort or a top-N over @p schema, as `a asc, b desc nulls first`.
+std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_key>& keys)
+{
+  std::string result;
+  for (const auto& key : keys) {
+    if (!result.empty()) { result += ", "; }
+    result += absl::CHexEscape(schema.fields[key.column].name) +
+              (key.descending ? " desc" : " asc") + (key.nulls_first ? " nulls first" : "");
+  }
+  return result;
+}
+std::string describer::node_text(const sirius_plan_node& node)
+{
+  if (auto scan = std::get_if<parquet_scan>(&node.value)) {
+    struct {
+      std::string operator()(local_file const& file) const
+      {
+        return "ParquetScan(path=" + quote(file.path) + ")";
+      }
+      std::string operator()(s3_object const&) const
+      {
+        return "ParquetScan(uri=\"" + std::string(sirius::io::s3::redacted_s3_location) + "\")";
+      }
+    } show;
+    return std::visit(show, scan->source());
+  }
+  if (auto value = std::get_if<filter>(&node.value)) {
+    return "Filter(" + label_of(*value->predicate) + ")";
+  }
+  if (auto value = std::get_if<project>(&node.value)) {
+    std::string columns;
+    for (size_t i = 0; i < value->columns.size(); ++i) {
+      if (i) { columns += ", "; }
+      columns +=
+        absl::CHexEscape(node.schema->fields[i].name) + " := " + label_of(*value->columns[i]);
+    }
+    return "Project [" + columns + "]";
+  }
+  if (auto value = std::get_if<sort>(&node.value)) {
+    return "Sort [" + sort_keys_text(*node.schema, value->keys) + "]";
+  }
+  if (auto value = std::get_if<top_n>(&node.value)) {
+    return "TopN " + std::to_string(value->limit) + " [" +
+           sort_keys_text(*node.schema, value->keys) + "]";
+  }
+  const auto& value = std::get<aggregate>(node.value);
+  const auto& input = *value.input->schema;
+  std::string measures;
+  for (size_t i = 0; i < value.measures.size(); ++i) {
+    const auto& measure = value.measures[i];
+    if (i) { measures += ", "; }
+    constexpr std::array functions{"sum", "avg", "min", "max", "count"};
+    measures += absl::CHexEscape(node.schema->fields[value.keys.size() + i].name) + " := ";
+    measures += measure.function == SIRIUS_AGGREGATE_COUNT_STAR
+                  ? "count(*)"
+                  : std::string(functions[measure.function - SIRIUS_AGGREGATE_SUM]) + "(" +
+                      absl::CHexEscape(input.fields[measure.column].name) + ")";
+  }
+  return "Aggregate single keys=[" + column_names(input, &value.keys) + "] measures=[" + measures +
+         "]";
+}
+std::string describer::tree_text(const sirius_plan_node& node,
+                                 const std::string& first,
+                                 const std::string& rest)
+{
+  auto result = first + node_text(node) + '\n';
+  if (auto* input = input_of(node)) { result += tree_text(*input, rest + "└─ ", rest + "   "); }
+  return result;
+}
+/// The type of @p function over an input column of type @p input; nullopt where the function
+/// is not defined for that type. A count of rows reads no column.
+std::optional<sirius_data_type> measure_type(sirius_aggregate_function function,
+                                             sirius_data_type input) noexcept
+{
+  bool const number =
+    input == SIRIUS_TYPE_INT32 || input == SIRIUS_TYPE_INT64 || input == SIRIUS_TYPE_FLOAT64;
+  switch (function) {
+    case SIRIUS_AGGREGATE_COUNT_STAR:
+    case SIRIUS_AGGREGATE_COUNT: return SIRIUS_TYPE_INT64;
+    case SIRIUS_AGGREGATE_MIN:
+    case SIRIUS_AGGREGATE_MAX: return input;
+    case SIRIUS_AGGREGATE_SUM:
+      if (!number) { return std::nullopt; }
+      return input == SIRIUS_TYPE_FLOAT64 ? SIRIUS_TYPE_FLOAT64 : SIRIUS_TYPE_INT64;
+    case SIRIUS_AGGREGATE_AVG:
+      if (!number) { return std::nullopt; }
+      return SIRIUS_TYPE_FLOAT64;
+  }
+  return std::nullopt;
+}
+/// The keys of a sort or a top-N over @p input.
+std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
+                                   const sirius_sort_key* keys,
+                                   size_t key_count)
+{
+  require(keys && key_count, "Expected at least one sort key");
+  std::vector<sort_key> result;
+  std::set<size_t> columns;
+  for (size_t i = 0; i < key_count; ++i) {
+    require(keys[i].column < input.schema->fields.size(), "Sort key column is out of range");
+    require(columns.insert(keys[i].column).second, "Duplicate sort key column");
+    require(
+      keys[i].direction == SIRIUS_SORT_ASCENDING || keys[i].direction == SIRIUS_SORT_DESCENDING,
+      "Unknown sort direction");
+    require(keys[i].nulls == SIRIUS_NULLS_LAST || keys[i].nulls == SIRIUS_NULLS_FIRST,
+            "Unknown NULL order");
+    result.push_back({keys[i].column,
+                      keys[i].direction == SIRIUS_SORT_DESCENDING,
+                      keys[i].nulls == SIRIUS_NULLS_FIRST});
+  }
+  return result;
+}
 std::string describer::text(const sirius_plan_node& root)
 {
   std::string result;
-  auto* node         = &root;
-  size_t indentation = 0;
-  while (node) {
-    result.append(indentation, ' ');
-    if (auto scan = std::get_if<parquet_scan>(&node->value)) {
-      struct {
-        std::string& out;
-        void operator()(local_file const& file) const
-        {
-          out += "ParquetScan(path=" + quote(file.path) + ")\n";
-        }
-        void operator()(s3_object const&) const
-        {
-          out += "ParquetScan(uri=\"";
-          out += sirius::io::s3::redacted_s3_location;
-          out += "\")\n";
-        }
-      } show{result};
-      std::visit(show, scan->source());
-      node = nullptr;
-    } else {
-      const auto& value = std::get<filter>(node->value);
-      result += "Filter(" + label_of(*value.predicate) + ")\n";
-      node = value.input.get();
+  // A file scan under filters keeps the chain form; anything else is a tree, root first.
+  bool tree = false;
+  for (auto* node = &root; node; node = input_of(*node)) {
+    tree = tree || !(std::holds_alternative<parquet_scan>(node->value) ||
+                     std::holds_alternative<filter>(node->value));
+  }
+  if (tree) {
+    result = tree_text(root, "", "");
+  } else {
+    size_t depth = 0;
+    for (auto* node = &root; node; node = input_of(*node), ++depth) {
+      result.append(2 * depth, ' ');
+      result += node_text(*node) + '\n';
     }
-    indentation += 2;
   }
   result += "Output: ";
   for (size_t i = 0; i < root.schema->fields.size(); ++i) {
@@ -685,6 +813,116 @@ sirius_status sirius_plan_filter(const sirius_plan_node* input,
       acquire(input->schema.get()), filter{acquire(input), acquire(predicate)}, input->depth + 1);
   });
 }
+sirius_status sirius_plan_project(const sirius_plan_node* input,
+                                  const sirius_named_expression* columns,
+                                  size_t column_count,
+                                  sirius_plan_node** out_node,
+                                  sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Project input is NULL");
+    require(columns && column_count, "Expected at least one output column");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    project value{acquire(input), {}};
+    std::vector<field> output;
+    std::set<std::string> names;
+    for (size_t i = 0; i < column_count; ++i) {
+      const auto* expression = columns[i].expression;
+      require(expression != nullptr, "Output expression is NULL");
+      require(!expression->scope || expression->scope.get() == input,
+              "Output expression belongs to another input scope");
+      auto name = bytes(columns[i].name, columns[i].name_size);
+      require(is_valid_utf8(name), "Output column name is not UTF-8");
+      require(names.insert(name).second, "Duplicate output column name");
+      value.columns.push_back(acquire(expression));
+      output.push_back({std::move(name), expression->type, expression->nullable});
+    }
+    owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
+  });
+}
+sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
+                                    sirius_aggregate_phase phase,
+                                    const size_t* keys,
+                                    size_t key_count,
+                                    const sirius_measure* measures,
+                                    size_t measure_count,
+                                    sirius_plan_node** out_node,
+                                    sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Aggregate input is NULL");
+    require(phase == SIRIUS_AGGREGATE_SINGLE, "Unknown aggregate phase");
+    require(key_count || measure_count, "Expected at least one key or measure");
+    require((keys || !key_count) && (measures || !measure_count), "Keys or measures are NULL");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    const auto& columns = input->schema->fields;
+    aggregate value{acquire(input), {}, {}};
+    std::vector<field> output;
+    std::set<std::string> names;
+    for (size_t i = 0; i < key_count; ++i) {
+      require(keys[i] < columns.size(), "Key column is out of range");
+      require(std::find(value.keys.begin(), value.keys.end(), keys[i]) == value.keys.end(),
+              "Duplicate key column");
+      value.keys.push_back(keys[i]);
+      output.push_back(columns[keys[i]]);
+      names.insert(columns[keys[i]].name);
+    }
+    for (size_t i = 0; i < measure_count; ++i) {
+      const auto& measure = measures[i];
+      require(measure.function >= SIRIUS_AGGREGATE_COUNT_STAR &&
+                measure.function <= SIRIUS_AGGREGATE_COUNT,
+              "Unknown aggregate function");
+      bool counts = measure.function == SIRIUS_AGGREGATE_COUNT_STAR ||
+                    measure.function == SIRIUS_AGGREGATE_COUNT;
+      bool counts_rows      = measure.function == SIRIUS_AGGREGATE_COUNT_STAR;
+      sirius_data_type type = SIRIUS_TYPE_INT64;
+      if (!counts_rows) {
+        require(measure.column < columns.size(), "Measure column is out of range");
+        auto defined = measure_type(measure.function, columns[measure.column].type);
+        require(defined.has_value(),
+                measure.function == SIRIUS_AGGREGATE_SUM ? "Sum column is not a number"
+                                                         : "Average column is not a number");
+        type = *defined;
+      }
+      auto name = bytes(measure.name, measure.name_size);
+      require(is_valid_utf8(name), "Measure name is not UTF-8");
+      require(names.insert(name).second, "Duplicate output column name");
+      value.measures.push_back({measure.function, counts_rows ? 0 : measure.column});
+      output.push_back({std::move(name), type, !counts});
+    }
+    owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
+  });
+}
+sirius_status sirius_plan_sort(const sirius_plan_node* input,
+                               const sirius_sort_key* keys,
+                               size_t key_count,
+                               sirius_plan_node** out_node,
+                               sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Sort input is NULL");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    sort value{acquire(input), sort_keys_of(*input, keys, key_count)};
+    return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
+  });
+}
+sirius_status sirius_plan_top_n(const sirius_plan_node* input,
+                                uint64_t limit,
+                                const sirius_sort_key* keys,
+                                size_t key_count,
+                                sirius_plan_node** out_node,
+                                sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Top-N input is NULL");
+    require(limit != 0, "A top-N keeps at least one row");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    top_n value{acquire(input), sort_keys_of(*input, keys, key_count), limit};
+    return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
+  });
+}
 sirius_data_type sirius_expression_type(const sirius_expression* value) noexcept
 {
   return value ? value->type : 0;
@@ -695,16 +933,18 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 }
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
-  return node ? (std::holds_alternative<parquet_scan>(node->value) ? SIRIUS_NODE_PARQUET_SCAN
-                                                                   : SIRIUS_NODE_FILTER)
-              : 0;
+  if (!node) { return 0; }
+  constexpr std::array<sirius_plan_node_kind, 6> kinds{SIRIUS_NODE_PARQUET_SCAN,
+                                                       SIRIUS_NODE_FILTER,
+                                                       SIRIUS_NODE_AGGREGATE,
+                                                       SIRIUS_NODE_PROJECT,
+                                                       SIRIUS_NODE_SORT,
+                                                       SIRIUS_NODE_TOP_N};
+  return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {
-  if (node) {
-    if (auto value = std::get_if<filter>(&node->value)) { return value->input.get(); }
-  }
-  return nullptr;
+  return node ? const_cast<sirius_plan_node*>(input_of(*node)) : nullptr;
 }
 sirius_schema* sirius_plan_node_schema(const sirius_plan_node* node) noexcept
 {
