@@ -1,0 +1,72 @@
+{
+  "attempted_all_requested_queries": true,
+  "cases": [
+    {
+      "available_sum_s": 1825.328639,
+      "budget_gib": "all",
+      "cpu_validated": false,
+      "monitor_period": "0ms",
+      "name": "gpu-all/no-proactive-no-compression",
+      "oom_queries": [
+        9
+      ],
+      "proactive": false,
+      "query_timeout_s": 1800,
+      "reported_sum_s": "OOM",
+      "requested_lower_bound_s": null,
+      "requested_queries": 22,
+      "requested_sum_s": null,
+      "spill_compression": false,
+      "status": "failed",
+      "successful_queries": 21,
+      "sum_s": null,
+      "timeout_queries": [],
+      "usage_limit_bytes": null
+    },
+    {
+      "available_sum_s": 2245.343096,
+      "budget_gib": "all",
+      "cpu_validated": true,
+      "monitor_period": "10ms",
+      "name": "gpu-all/proactive-no-compression",
+      "oom_queries": [],
+      "proactive": true,
+      "query_timeout_s": 1800,
+      "reported_sum_s": "2245.343096",
+      "requested_lower_bound_s": null,
+      "requested_queries": 22,
+      "requested_sum_s": 2245.343096,
+      "spill_compression": false,
+      "status": "complete",
+      "successful_queries": 22,
+      "sum_s": 2245.343096,
+      "timeout_queries": [],
+      "usage_limit_bytes": null
+    },
+    {
+      "available_sum_s": 2171.520539,
+      "budget_gib": "all",
+      "cpu_validated": true,
+      "monitor_period": "10ms",
+      "name": "gpu-all/proactive-compression",
+      "oom_queries": [],
+      "proactive": true,
+      "query_timeout_s": 1800,
+      "reported_sum_s": "2171.520539",
+      "requested_lower_bound_s": null,
+      "requested_queries": 22,
+      "requested_sum_s": 2171.520539,
+      "spill_compression": true,
+      "status": "complete",
+      "successful_queries": 22,
+      "sum_s": 2171.520539,
+      "timeout_queries": [],
+      "usage_limit_bytes": null
+    }
+  ],
+  "complete": false,
+  "continuation_measurements": 57,
+  "errors": [],
+  "initial_measurements": 9,
+  "requested_measurements": 66
+}

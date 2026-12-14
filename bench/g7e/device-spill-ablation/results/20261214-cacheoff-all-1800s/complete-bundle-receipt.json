@@ -1,0 +1,28 @@
+{
+  "basename": "g7e8-sf10k-all-budget-complete-20261214.tar",
+  "bytes": 403363840,
+  "cpu_validated_answers": 65,
+  "engine_oom_queries": {
+    "no-proactive-no-compression": [
+      9
+    ]
+  },
+  "raw_archives": [
+    {
+      "basename": "g7e8-sf10k-spill-ablation-cacheoff-all-1800s-20261214-results.tar.gz",
+      "bytes": 16071493,
+      "directory": "initial-run",
+      "payloads": 374,
+      "sha256": "3df306865953c1a1b4aaf381c2b2f64bed4b25b42739f4c9d0e926e3682eb217"
+    },
+    {
+      "basename": "g7e8-sf10k-spill-ablation-cacheoff-all-after-q9-1800s-20261214-results.tar.gz",
+      "bytes": 387167245,
+      "directory": "continuation",
+      "payloads": 2107,
+      "sha256": "78953ccce24fe49938107b44de932ffe72227d7b6c76390cdbce9e5f9c4eb573"
+    }
+  ],
+  "requested_measurements": 66,
+  "sha256": "9e9431a9911d53f8986c583f47982c1520a47fff6406c381bc02a65fcaf7611a"
+}

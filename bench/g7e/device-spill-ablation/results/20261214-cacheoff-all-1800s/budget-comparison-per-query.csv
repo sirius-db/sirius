@@ -1,0 +1,67 @@
+condition,query,32 GiB,64 GiB,All (0.85 fraction),query_limit_s
+No proactive / no compression,1,53.639248,54.232586,55.224395,1800
+No proactive / no compression,2,9.057369,9.236896,9.325454,1800
+No proactive / no compression,3,58.218725,54.230659,53.899108,1800
+No proactive / no compression,4,30.719494,30.646213,31.380641,1800
+No proactive / no compression,5,66.862064,63.815034,63.118760,1800
+No proactive / no compression,6,41.735437,41.437079,40.956247,1800
+No proactive / no compression,7,78.487995,73.606837,72.855676,1800
+No proactive / no compression,8,85.341453,85.960612,85.958738,1800
+No proactive / no compression,9,>1800,>1800,OOM,1800
+No proactive / no compression,10,62.723384,62.364983,62.280793,1800
+No proactive / no compression,11,13.681243,13.590017,14.058555,1800
+No proactive / no compression,12,44.590039,45.113062,46.265710,1800
+No proactive / no compression,13,85.433497,227.512950,68.525868,1800
+No proactive / no compression,14,62.243978,58.415074,56.408658,1800
+No proactive / no compression,15,57.594959,54.833438,55.918440,1800
+No proactive / no compression,16,9.679130,8.344601,9.119220,1800
+No proactive / no compression,17,49.396963,49.272732,49.756147,1800
+No proactive / no compression,18,950.572994,871.368376,803.027021,1800
+No proactive / no compression,19,70.928510,71.261321,70.764296,1800
+No proactive / no compression,20,65.635491,64.673576,65.447892,1800
+No proactive / no compression,21,106.596396,95.787647,93.993347,1800
+No proactive / no compression,22,17.638187,16.951312,17.043673,1800
+Proactive / no compression,1,52.929854,53.362322,54.168808,1800
+Proactive / no compression,2,9.087501,9.253111,9.368133,1800
+Proactive / no compression,3,57.644378,54.979240,55.380051,1800
+Proactive / no compression,4,31.744808,30.678301,30.980984,1800
+Proactive / no compression,5,70.268010,64.521867,63.940768,1800
+Proactive / no compression,6,41.844313,42.860676,44.571943,1800
+Proactive / no compression,7,80.135957,73.356358,72.901550,1800
+Proactive / no compression,8,90.162066,86.953511,86.407212,1800
+Proactive / no compression,9,310.913372,271.575751,237.631411,1800
+Proactive / no compression,10,64.810721,64.826428,62.098537,1800
+Proactive / no compression,11,13.856133,12.983452,13.379670,1800
+Proactive / no compression,12,45.732430,46.762679,45.770677,1800
+Proactive / no compression,13,180.600387,257.473482,167.477501,1800
+Proactive / no compression,14,71.121797,62.431055,60.342421,1800
+Proactive / no compression,15,59.453329,55.493700,55.204701,1800
+Proactive / no compression,16,10.681371,8.720917,8.965529,1800
+Proactive / no compression,17,49.265055,50.237514,49.540368,1800
+Proactive / no compression,18,977.013523,877.502884,871.846386,1800
+Proactive / no compression,19,70.785019,70.629700,71.168001,1800
+Proactive / no compression,20,66.618196,66.878703,65.870239,1800
+Proactive / no compression,21,150.260876,99.893984,97.199661,1800
+Proactive / no compression,22,18.600500,17.042364,21.128545,1800
+Proactive / compression,1,53.504615,54.557455,53.617980,1800
+Proactive / compression,2,9.454854,9.346728,9.791313,1800
+Proactive / compression,3,56.527002,53.797858,53.201924,1800
+Proactive / compression,4,32.166571,30.656179,31.082543,1800
+Proactive / compression,5,68.476357,64.507162,65.293502,1800
+Proactive / compression,6,41.231451,42.124488,41.788990,1800
+Proactive / compression,7,77.546669,73.484543,76.163041,1800
+Proactive / compression,8,88.580007,86.479512,87.147645,1800
+Proactive / compression,9,210.115887,460.961185,309.464772,1800
+Proactive / compression,10,63.633096,61.740527,61.799286,1800
+Proactive / compression,11,13.370898,13.759868,15.474227,1800
+Proactive / compression,12,45.358407,46.531597,45.274160,1800
+Proactive / compression,13,394.776280,308.610118,264.861337,1800
+Proactive / compression,14,62.797163,57.377453,59.350501,1800
+Proactive / compression,15,58.657992,55.263105,55.702888,1800
+Proactive / compression,16,9.550835,8.887852,8.920548,1800
+Proactive / compression,17,50.054400,50.372947,50.857574,1800
+Proactive / compression,18,714.398744,646.263557,631.342056,1800
+Proactive / compression,19,70.330655,71.464890,70.784121,1800
+Proactive / compression,20,66.056722,65.247610,66.863833,1800
+Proactive / compression,21,103.019891,98.168786,94.688298,1800
+Proactive / compression,22,17.219322,16.688279,18.050000,1800

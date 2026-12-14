@@ -1,0 +1,39 @@
+{
+  "all_available_answers_and_gpu_proofs_valid": true,
+  "all_configs_follow_requested_ablation": true,
+  "attempts": 66,
+  "cases": [
+    {
+      "attempts": 22,
+      "available_sum_s": 1825.328639,
+      "case": "gpu-all/no-proactive-no-compression",
+      "full_sum_s": null,
+      "status": "failed",
+      "successful_queries": 21
+    },
+    {
+      "attempts": 22,
+      "available_sum_s": 2245.343096,
+      "case": "gpu-all/proactive-no-compression",
+      "full_sum_s": 2245.343096,
+      "status": "complete",
+      "successful_queries": 22
+    },
+    {
+      "attempts": 22,
+      "available_sum_s": 2171.520539,
+      "case": "gpu-all/proactive-compression",
+      "full_sum_s": 2171.520539,
+      "status": "complete",
+      "successful_queries": 22
+    }
+  ],
+  "complete": false,
+  "external_file_cache": false,
+  "gate_passed": false,
+  "independently_cpu_validated_measurements": 65,
+  "nvme_ktls_cache_process_protocol_verified": true,
+  "query_timeout_s": 1800,
+  "requested_measurements": 66,
+  "source_and_reference_hashes_verified": true
+}

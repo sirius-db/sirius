@@ -1,0 +1,239 @@
+{
+  "budget_cases": {
+    "32 GiB": {
+      "No proactive / no compression": {
+        "reported_sum_s": ">3820.776556",
+        "successful_queries": 21,
+        "successful_query_sum_s": 2020.776556,
+        "sum_s": null,
+        "timeout_queries": [
+          9
+        ],
+        "total_lower_bound_s": 3820.776556
+      },
+      "Proactive / compression": {
+        "reported_sum_s": "2306.827818",
+        "successful_queries": 22,
+        "successful_query_sum_s": 2306.827818,
+        "sum_s": 2306.827818,
+        "timeout_queries": [],
+        "total_lower_bound_s": null
+      },
+      "Proactive / no compression": {
+        "reported_sum_s": "2523.529596",
+        "successful_queries": 22,
+        "successful_query_sum_s": 2523.529596,
+        "sum_s": 2523.529596,
+        "timeout_queries": [],
+        "total_lower_bound_s": null
+      }
+    },
+    "64 GiB": {
+      "No proactive / no compression": {
+        "reported_sum_s": ">3852.655005",
+        "successful_queries": 21,
+        "successful_query_sum_s": 2052.655005,
+        "sum_s": null,
+        "timeout_queries": [
+          9
+        ],
+        "total_lower_bound_s": 3852.655005
+      },
+      "Proactive / compression": {
+        "reported_sum_s": "2376.291699",
+        "successful_queries": 22,
+        "successful_query_sum_s": 2376.291699,
+        "sum_s": 2376.291699,
+        "timeout_queries": [],
+        "total_lower_bound_s": null
+      },
+      "Proactive / no compression": {
+        "reported_sum_s": "2378.417999",
+        "successful_queries": 22,
+        "successful_query_sum_s": 2378.417999,
+        "sum_s": 2378.417999,
+        "timeout_queries": [],
+        "total_lower_bound_s": null
+      }
+    },
+    "All (0.85 fraction)": {
+      "No proactive / no compression": {
+        "oom_queries": [
+          9
+        ],
+        "reported_sum_s": "OOM",
+        "successful_queries": 21,
+        "successful_query_sum_s": 1825.328639,
+        "sum_s": null,
+        "timeout_queries": [],
+        "total_lower_bound_s": null
+      },
+      "Proactive / compression": {
+        "oom_queries": [],
+        "reported_sum_s": "2171.520539",
+        "successful_queries": 22,
+        "successful_query_sum_s": 2171.520539,
+        "sum_s": 2171.520539,
+        "timeout_queries": [],
+        "total_lower_bound_s": null
+      },
+      "Proactive / no compression": {
+        "oom_queries": [],
+        "reported_sum_s": "2245.343096",
+        "successful_queries": 22,
+        "successful_query_sum_s": 2245.343096,
+        "sum_s": 2245.343096,
+        "timeout_queries": [],
+        "total_lower_bound_s": null
+      }
+    }
+  },
+  "cases": {
+    "No proactive / no compression": {
+      "oom_queries": [
+        9
+      ],
+      "reported_sum_s": "OOM",
+      "successful_queries": 21,
+      "successful_query_sum_s": 1825.328639,
+      "sum_s": null,
+      "timeout_queries": [],
+      "total_lower_bound_s": null
+    },
+    "Proactive / compression": {
+      "oom_queries": [],
+      "reported_sum_s": "2171.520539",
+      "successful_queries": 22,
+      "successful_query_sum_s": 2171.520539,
+      "sum_s": 2171.520539,
+      "timeout_queries": [],
+      "total_lower_bound_s": null
+    },
+    "Proactive / no compression": {
+      "oom_queries": [],
+      "reported_sum_s": "2245.343096",
+      "successful_queries": 22,
+      "successful_query_sum_s": 2245.343096,
+      "sum_s": 2245.343096,
+      "timeout_queries": [],
+      "total_lower_bound_s": null
+    }
+  },
+  "compression_change_by_budget": {
+    "32 GiB": {
+      "change_percent": -8.58724932,
+      "delta_s": -216.701778
+    },
+    "64 GiB": {
+      "change_percent": -0.08939976,
+      "delta_s": -2.1263
+    },
+    "All (0.85 fraction)": {
+      "change_percent": -3.28780742,
+      "delta_s": -73.822557
+    }
+  },
+  "compression_change_percent": -3.28780742,
+  "compression_delta_s": -73.822557,
+  "enable_external_file_cache": false,
+  "gpu_budget_gib": "all",
+  "gpu_usage_limit_fraction": 0.85,
+  "iterations_per_query": 1,
+  "matched_queries_across_budgets": {
+    "No proactive / no compression": {
+      "queries": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22
+      ],
+      "sums_s": {
+        "32 GiB": 2020.776556,
+        "64 GiB": 2052.655005,
+        "All (0.85 fraction)": 1825.328639
+      }
+    },
+    "Proactive / compression": {
+      "queries": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22
+      ],
+      "sums_s": {
+        "32 GiB": 2306.827818,
+        "64 GiB": 2376.291699,
+        "All (0.85 fraction)": 2171.520539
+      }
+    },
+    "Proactive / no compression": {
+      "queries": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22
+      ],
+      "sums_s": {
+        "32 GiB": 2523.529596,
+        "64 GiB": 2378.417999,
+        "All (0.85 fraction)": 2245.343096
+      }
+    }
+  },
+  "metadata_cache": "unchanged",
+  "query_timeout_s": 1800,
+  "scale_factor": 10000
+}

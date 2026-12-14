@@ -1,0 +1,4 @@
+name,budget_gib,proactive,spill_compression,status,successful_queries,available_sum_s,sum_s,reported_sum_s
+gpu-all/no-proactive-no-compression,all,False,False,failed,21,1825.328639,,OOM
+gpu-all/proactive-no-compression,all,True,False,complete,22,2245.343096,2245.343096,2245.343096
+gpu-all/proactive-compression,all,True,True,complete,22,2171.520539,2171.520539,2171.520539

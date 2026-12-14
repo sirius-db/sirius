@@ -208,3 +208,14 @@ verified terminal engine retry-exhaustion OOM as `OOM` and continues; it still
 stops on setup, cache/config/kTLS, answer-validation or other unknown failures.
 An OOM has a null successful runtime and no full-suite sum or timeout bound;
 validated-query subtotals are reported separately. It is never called `>1800`.
+
+The [December 14 all-budget comparison](results/20261214-cacheoff-all-1800s/RESULTS.md)
+saves all three baseline-fraction cases beside the matching 32/64 GiB runs.
+At `usage_limit_fraction: 0.85`, Q9 exhausts 100 engine OOM retries without
+proactive spilling; the other 21 validated queries sum to **1,825.328639 s**,
+with no full-suite sum. The proactive/raw suite validates 22/22 queries in
+**2,245.343096 s**, and proactive/compressed validates 22/22 in **2,171.520539 s**
+(**3.2878%** lower). The initial nine attempts and the 57-query continuation
+are preserved in separate verified archives; no query is measured twice.
+Exact configs/SQL, all query timings, the three-budget comparison, CPU checks,
+Quent/source archive receipts, and OOM diagnostics are saved with the results.

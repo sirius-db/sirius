@@ -1,0 +1,171 @@
+{
+  "cases": [
+    {
+      "budget_gib": "all",
+      "monitor_period": "0ms",
+      "name": "gpu-all/no-proactive-no-compression",
+      "proactive": false,
+      "spill_compression": false,
+      "usage_limit_bytes": null
+    },
+    {
+      "budget_gib": "all",
+      "monitor_period": "10ms",
+      "name": "gpu-all/proactive-no-compression",
+      "proactive": true,
+      "spill_compression": false,
+      "usage_limit_bytes": null
+    },
+    {
+      "budget_gib": "all",
+      "monitor_period": "10ms",
+      "name": "gpu-all/proactive-compression",
+      "proactive": true,
+      "spill_compression": true,
+      "usage_limit_bytes": null
+    }
+  ],
+  "continuation_from": {
+    "completed_queries": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "engine_oom_queries": [
+      9
+    ],
+    "output": "/home/ec2-user/g7e8-sf10k-spill-ablation-cacheoff-all-1800s-20261214/output",
+    "provenance_sha256": "a9ed2a172f83393ba39e33a4c2bf936b36497e13f10efb89bbf81201fbd68a96",
+    "result_sha256": {
+      "gpu-all/no-proactive-no-compression/q01-result.json": "2abde340c9a0cbef24eb38d9a93e9aeb7b9864d9353a7aa1afea1edb1ea7f7b7",
+      "gpu-all/no-proactive-no-compression/q02-result.json": "ffead1d7bb544f7f4eb3c1c02212f2f224806e67374772ecb5d059e7dc9f5f40",
+      "gpu-all/no-proactive-no-compression/q03-result.json": "08bdf8f24b282fff5d6935469e4171cfdc03164302f311956770bdf9f2f28950",
+      "gpu-all/no-proactive-no-compression/q04-result.json": "fc24d9eec33af771e7cc5f28d66ad00d1222020267d6d73629556ff2953fdc30",
+      "gpu-all/no-proactive-no-compression/q05-result.json": "46b628cb6721f6edec9f78b07f3cf2560734d6241498965b3f00f97c0b21326c",
+      "gpu-all/no-proactive-no-compression/q06-result.json": "bd7a97ce5517008f87310e974cc96872a04e29a1f1700e8beb15f430ea17a5de",
+      "gpu-all/no-proactive-no-compression/q07-result.json": "1cc06662b5374e04ea096181653e723c28f6a210179804efe5e810a0c31ee224",
+      "gpu-all/no-proactive-no-compression/q08-result.json": "313bc9c3d81ff161891c3c7b7624954f26dd18034c9e5e816e41358f2b0033d8",
+      "gpu-all/no-proactive-no-compression/q09-result.json": "a2185a756eab983745dfc8a2a93caf6804e358c4f3010d07bd05d481138e7491"
+    },
+    "skipped_queries": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ]
+  },
+  "continue_after_query_failure": false,
+  "continue_after_query_timeout": true,
+  "enable_external_file_cache": false,
+  "engine_commit": "26b5caba3e2c96290fdc63d4cf40ac42572eaab8",
+  "execution_mode": "all_cache_off_after_q9",
+  "gate": "gpu-all/no-proactive-no-compression",
+  "iterations": 1,
+  "previous": {
+    "output": "/home/ec2-user/g7e8-sf10k-spill-ablation-20261213/output",
+    "provenance_sha256": "9b09f5a9e67cf428fb033ffd6a9a463a54ce90fa9038489cf6d401a9bf228849"
+  },
+  "queries": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22
+  ],
+  "queries_by_case": {
+    "gpu-all/no-proactive-no-compression": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22
+    ],
+    "gpu-all/proactive-compression": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22
+    ],
+    "gpu-all/proactive-no-compression": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22
+    ]
+  },
+  "query_timeout_s": 1800,
+  "requested_measurements": 57,
+  "scale_factor": 10000,
+  "setup_timeout_s": 1800
+}

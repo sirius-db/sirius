@@ -1,0 +1,22 @@
+[
+  {
+    "condition": "No proactive / no compression",
+    "error": "Worker exit 1; timeout=False",
+    "failure_elapsed_s": 749.134796,
+    "failure_type": "engine_oom_retry_exhausted",
+    "last_native_lines": [
+      "[2026-12-14 20:08:07.269] [info] [task_scheduler.cpp:324] Task queue interrupted, exiting management event loop.",
+      "[2026-12-14 20:08:07.269] [info] [gpu_pipeline_executor.cpp:143] GPU Pipeline Executor: task queue interrupted, stopping publisher loop",
+      "[2026-12-14 20:08:07.272] [info] [sirius_scan_manager.cpp:1487] [sirius_scan_manager] cache summary: fs_cache: global[reads=0 hits=0 h2d=0 miss=0 evictions=0] last_cycle[reads=0 hits=0 h2d=0 miss=0 evictions=0]"
+    ],
+    "linux_oom_kill": false,
+    "query": 9,
+    "query_timeout_s": 1800,
+    "reported_runtime_s": "OOM",
+    "scratch_cleanup": {
+      "bytes": 0,
+      "files": 0
+    },
+    "source_campaign": "g7e8-sf10k-spill-ablation-cacheoff-all-1800s-20261214"
+  }
+]
