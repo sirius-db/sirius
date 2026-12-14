@@ -139,15 +139,13 @@ TEST_CASE_METHOD(VectorSearchFixture,
                  "[integration][gpu_execution][array][vss][vector_search]")
 {
   // Many lists over few rows, so a single list holds far fewer than k vectors.
-  // Probing few lists then underfills and cuVS pads the k slots. The result must
+  // Probing one list then underfills and cuVS pads the k slots. The result must
   // drop that padding: fewer than k rows, every id real and none repeated. A leaked
   // fused dummy maps to a list's first row, so it would show up as a repeated id.
   //
-  // The lists nearest the query can be empty: on these points, which lie on one line, k-means
-  // leaves some lists without vectors, and cuVS can rank such a list first even for a query that
-  // is itself a data point (#1992). The search then probes more lists until it returns rows; the
-  // nearest non-empty lists still hold far fewer than k vectors. vec is shifted so that the query
-  // is in the middle of the data, away from its ends, where empty lists are more frequent.
+  // The query is a data point away from the origin. A list that k-means leaves empty keeps a
+  // zero centroid, so a query at the origin ties with every empty list, and cuVS can probe an
+  // empty one first: n_probes => 1 then returns no rows (#1992).
   run_ok(
     "CREATE TABLE vs_uf AS SELECT i AS id, "
     "[i - 2500, i - 2500, i - 2500]::FLOAT[3] AS vec FROM range(5000) t(i);");
@@ -156,17 +154,10 @@ TEST_CASE_METHOD(VectorSearchFixture,
   run_ok("SELECT * FROM sirius_create_ann_index('vs_uf', 'vec', metric => 'l2', n_lists => 64);");
 
   constexpr int k = 200;  // <= 256 -> fused block-sort path
-  std::vector<std::vector<std::string>> rows;
-  int n_probes = 0;
-  while (rows.empty() && n_probes < 8) {
-    ++n_probes;
-    rows = ok_col(*con,
-                  "SELECT id FROM sirius_knn_search('vs_uf', 'vec', [0.0, 0.0, 0.0]::FLOAT[3], "
-                  "k => " +
-                    std::to_string(k) + ", n_probes => " + std::to_string(n_probes) +
-                    ", output_columns => ['id']);");
-  }
-  INFO("n_probes = " << n_probes);
+  auto rows       = ok_col(
+    *con,
+    "SELECT id FROM sirius_knn_search('vs_uf', 'vec', [1000.0, 1000.0, 1000.0]::FLOAT[3], k => " +
+      std::to_string(k) + ", n_probes => 1, output_columns => ['id']);");
 
   REQUIRE_FALSE(rows.empty());
   REQUIRE(static_cast<int>(rows.size()) < k);  // underfill: padding was dropped
