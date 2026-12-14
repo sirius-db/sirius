@@ -27,7 +27,10 @@
 #include "partitioned_join_test_utils.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/late_mat_plan_pass.hpp"
+#include "sirius_context.hpp"
+#include "utils/compressed_materialization_recorder.hpp"
 #include "utils/data_utils.hpp"
+#include "utils/sirius_test_env.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <rmm/error.hpp>
@@ -1392,8 +1395,10 @@ struct grouped_partition_fixture {
   cucascade::shared_data_repository input;
   cucascade::shared_data_repository consumer_repo;
 
-  explicit grouped_partition_fixture(partition_spec spec, std::size_t partitions = 4)
-    : router(types, 6, std::move(spec))
+  explicit grouped_partition_fixture(partition_spec spec,
+                                     std::size_t partitions          = 4,
+                                     duckdb::SiriusContext* observer = nullptr)
+    : router(types, 6, std::move(spec), MemoryBarrierType::FULL, observer)
   {
     auto in  = std::make_unique<sirius_physical_operator::port>();
     in->type = MemoryBarrierType::PARTIAL;
@@ -1572,6 +1577,47 @@ TEST_CASE("a PARTITION that keeps a single key's order takes one batch per task"
   }
   CHECK(tasks == 3);
   CHECK(f.consumer_repo.total_size() == 12);
+}
+
+TEST_CASE("a hash PARTITION counts the narrow columns of every batch of its input group",
+          "[physical_partition][partition_input_group]")
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  auto con = sirius::test::g_integration_env->make_connection();
+  auto ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  // The INTEGER key may arrive as INT16: a narrow carrier.
+  auto const native = [&] {
+    return make_numeric_batch<int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32);
+  };
+  auto const narrow = [&] {
+    return make_numeric_batch<int16_t>(*space, {4, 5}, cudf::type_id::INT16);
+  };
+  struct group_case {
+    std::vector<bool> narrow_batches;
+    uint64_t expected;
+  };
+  auto const group = GENERATE(group_case{{true}, 1},
+                              group_case{{false, true}, 1},
+                              group_case{{true, false, true}, 2},
+                              group_case{{false, false}, 0});
+
+  grouped_partition_fixture f(partition_spec{{0}}, 4, ctx.get());
+  f.router.set_physical_types({cudf::data_type{cudf::type_id::INT16}});
+  for (bool const is_narrow : group.narrow_batches) {
+    f.input.add_data_batch(is_narrow ? narrow() : native());
+  }
+  sirius::test::compressed_materialization_recorder recorder(ctx->get_event_publisher());
+  auto input = f.router.get_next_task_input_data();
+  REQUIRE(input);
+  REQUIRE(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() ==
+          group.narrow_batches.size());
+  auto output = f.router.execute(*input, default_stream());
+  CHECK(recorder.snapshot().partition_narrow_columns == group.expected);
 }
 
 TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an opaque consumer",

@@ -203,16 +203,19 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
     auto& publisher = _compressed_materialization_observer->get_event_publisher();
     // Inspect columns only when someone observes this activity.
     if (publisher.has_subscribers(sirius::event::event_type::compressed_materialization)) {
-      auto const view = get_cudf_table_view(input_batch_ro);
-      auto const width =
-        std::min<std::size_t>(static_cast<std::size_t>(view.num_columns()), types.size());
       uint64_t narrow_columns = 0;
-      for (std::size_t column_idx = 0; column_idx < width; ++column_idx) {
-        auto const actual = view.column(static_cast<cudf::size_type>(column_idx)).type();
-        // An alternate carrier (a widened SUM partial) is wider, not narrow.
-        if (actual != sirius::require_cudf_type(types[column_idx]) &&
-            !is_alternate_physical_type(column_idx, actual)) {
-          ++narrow_columns;
+      // Every batch of the task's input: a group can hold native and narrow batches.
+      for (auto const& batch : input_batches) {
+        auto const view = get_cudf_table_view(batch);
+        auto const width =
+          std::min<std::size_t>(static_cast<std::size_t>(view.num_columns()), types.size());
+        for (std::size_t column_idx = 0; column_idx < width; ++column_idx) {
+          auto const actual = view.column(static_cast<cudf::size_type>(column_idx)).type();
+          // An alternate carrier (a widened SUM partial) is wider, not narrow.
+          if (actual != sirius::require_cudf_type(types[column_idx]) &&
+              !is_alternate_physical_type(column_idx, actual)) {
+            ++narrow_columns;
+          }
         }
       }
       if (narrow_columns > 0) {
