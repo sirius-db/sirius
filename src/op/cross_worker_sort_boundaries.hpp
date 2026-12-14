@@ -62,6 +62,9 @@ class cross_worker_sort_boundaries {
     //! Partitions this process keeps, at most.
     std::size_t num_parts = 1;
     telemetry::batch_telemetry_info telemetry;
+    //! Whether make() may cut inside the rows equal to a boundary: it then returns
+    //! sort_boundaries::equal_key_fractions.
+    bool split_equal_keys = false;
   };
 
   /**

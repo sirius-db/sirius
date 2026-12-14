@@ -32,6 +32,7 @@
 #include "cudf/types.hpp"
 #include "cudf/unary.hpp"
 #include "cudf/utilities/memory_resource.hpp"
+#include "cudf/utilities/span.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "expression/ast/node.hpp"
@@ -43,6 +44,7 @@
 #include "memory/size_arithmetic.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/join/gather_map.hpp"
+#include "op/join/index_buffer.hpp"
 #include "op/join/kept_build_marks.hpp"
 #include "op/join/output_slices.hpp"
 #include "op/key_preparation.hpp"
@@ -71,6 +73,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace sirius {
 namespace op {
@@ -1556,7 +1559,7 @@ static join_side_keys_result prepare_join_keys(const ::cucascade::read_only_data
   return result;
 }
 
-static cudf::column_view as_gather_map(rmm::device_uvector<cudf::size_type> const& indices)
+static cudf::column_view as_gather_map(cudf::device_span<cudf::size_type const> indices)
 {
   return join::as_gather_map(indices, "HASH_JOIN");
 }
@@ -1694,8 +1697,8 @@ static std::unique_ptr<operator_data> gather_join_output(
   const cudf::table_view& right_full,
   std::vector<cudf::size_type> const& lhs_col_idxs,
   std::vector<cudf::size_type> const& rhs_col_idxs,
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices,
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices,
+  join::index_buffer_ptr left_indices,
+  join::index_buffer_ptr right_indices,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref stream,
   const telemetry::batch_telemetry_info& telemetry_info,
@@ -1723,8 +1726,8 @@ static std::unique_ptr<operator_data> gather_join_output(
 // concat-folded per partition (join_concat_all), so every match for a probe row is in this task:
 // the per-task dedupe is complete and so is the duplicate-match check built on it.
 static std::unique_ptr<cudf::table> keep_one_match_per_probe_row(
-  rmm::device_uvector<cudf::size_type> const& left_indices,
-  rmm::device_uvector<cudf::size_type> const& right_indices,
+  cudf::device_span<cudf::size_type const> left_indices,
+  cudf::device_span<cudf::size_type const> right_indices,
   ::cuda::stream_ref stream)
 {
   cudf::table_view const pairs{{as_gather_map(left_indices), as_gather_map(right_indices)}};
@@ -1744,7 +1747,7 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
   const cudf::table_view& right_full,
   std::vector<cudf::size_type> const& lhs_col_idxs,
   std::vector<cudf::size_type> const& rhs_col_idxs,
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_indices,
+  cudf::device_span<cudf::size_type const> build_indices,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref stream,
   const telemetry::batch_telemetry_info& telemetry_info = {})
@@ -1759,7 +1762,7 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
 
   // Right (build): gather using build_indices; unmatched entries are JoinNoneValue → NULLIFY.
   cudf::table_view right_cols = right_full.select(rhs_col_idxs);
-  cudf::column_view right_map = as_gather_map(*build_indices);
+  cudf::column_view right_map = as_gather_map(build_indices);
   auto right_result =
     cudf::gather(right_cols, right_map, cudf::out_of_bounds_policy::NULLIFY, stream);
   for (auto& col : right_result->release()) {
@@ -1881,11 +1884,10 @@ static std::unique_ptr<cudf::column> make_bool_column(bool value,
 }
 
 /// @brief Writes @p value into the rows of @p column that @p indices names.
-static std::unique_ptr<cudf::column> scatter_bool(
-  std::unique_ptr<cudf::column> column,
-  rmm::device_uvector<cudf::size_type> const& indices,
-  bool value,
-  ::cuda::stream_ref stream)
+static std::unique_ptr<cudf::column> scatter_bool(std::unique_ptr<cudf::column> column,
+                                                  cudf::device_span<cudf::size_type const> indices,
+                                                  bool value,
+                                                  ::cuda::stream_ref stream)
 {
   if (indices.size() == 0) { return column; }
   cudf::numeric_scalar<bool> scalar(value, true, stream);
@@ -1900,7 +1902,7 @@ static std::unique_ptr<cudf::column> scatter_bool(
 /// @brief The mark values of a MARK join: true at the left rows in @p semi_indices, false
 /// elsewhere, with no null mask.
 static std::unique_ptr<cudf::column> make_mark_column(
-  rmm::device_uvector<cudf::size_type> const& semi_indices,
+  cudf::device_span<cudf::size_type const> semi_indices,
   cudf::size_type num_left_rows,
   ::cuda::stream_ref stream)
 {
@@ -1964,7 +1966,7 @@ static std::unique_ptr<operator_data> make_mark_join_output(
 ///                      to the returned operator_data.
 /// @param stream        CUDA stream on which all device operations are launched.
 static std::unique_ptr<operator_data> resolve_mark_join_result(
-  rmm::device_uvector<cudf::size_type> const& semi_indices,
+  cudf::device_span<cudf::size_type const> semi_indices,
   cudf::table_view const& left_full,
   std::vector<cudf::size_type> const& lhs_output_col_idxs,
   cudf::table_view const& probe_keys,
@@ -2076,7 +2078,7 @@ static std::unique_ptr<cudf::column> logical_and(cudf::column_view const& lhs,
 /// @param probe_groups   The probe's correlation key columns (post-cast).
 /// @param probe_in_key   The probe's IN key column.
 static std::unique_ptr<operator_data> resolve_correlated_mark_join_result(
-  rmm::device_uvector<cudf::size_type> const& match_indices,
+  cudf::device_span<cudf::size_type const> match_indices,
   correlated_mark_build& build,
   cudf::table_view const& probe_groups,
   cudf::column_view const& probe_in_key,
@@ -2230,7 +2232,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
     // Mark the kept rows that match this probe batch, without materializing (probe, kept) pairs.
     auto probe_keys =
       prepare_join_keys(input_batches[0], left_key_col_indices, _hash_key_types, stream);
-    std::unique_ptr<rmm::device_uvector<cudf::size_type>> matched;
+    join::index_buffer_ptr matched;
     if (num_equality_conditions == conditions.size()) {
       auto probe_table = make_right_filtered_join(probe_keys.keys, compare_nulls(), stream);
       matched          = probe_table.semi_join(slot.kept_keys, stream);
@@ -2252,7 +2254,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
       }
       if (filter_pairs) {
         auto [probe_idx, build_idx] = slot.hash_table->inner_join(probe_keys.keys, pairs, stream);
-        if (!probe_idx->is_empty()) {
+        if (probe_idx->size() != 0) {
           build_idx = cudf::filter_join_indices(probe_full,
                                                 build_full,
                                                 *probe_idx,
@@ -2349,7 +2351,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
   }
 
   cudf::table_view left_full, right_full;
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices, right_indices;
+  join::index_buffer_ptr left_indices, right_indices;
 
   if (_join_mode == HASH_JOIN_MODE::BUILD_PROBE) {
     // Each partition owns one hash table. The incoming batch carries its partition index
@@ -2525,7 +2527,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                     right_full,
                                                     lhs_output_columns.col_idxs,
                                                     rhs_output_columns.col_idxs,
-                                                    std::move(build_indices),
+                                                    {build_indices->data(), build_indices->size()},
                                                     *input_batches[0].get_memory_space(),
                                                     stream,
                                                     batch_telemetry());
@@ -2734,7 +2736,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                 right_full,
                                                 lhs_output_columns.col_idxs,
                                                 rhs_output_columns.col_idxs,
-                                                std::move(build_indices),
+                                                {build_indices->data(), build_indices->size()},
                                                 *input_batches[0].get_memory_space(),
                                                 stream,
                                                 batch_telemetry());
@@ -2772,7 +2774,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       // much larger than the left (output) side, building on the smaller left via cudf::mark_join
       // is faster (see issue #510 microbenchmark). Crossover is hardware-dependent and configured
       // via operator_params::mark_join_build_switch_ratio (0 disables).
-      auto const resolve_marks = [&](rmm::device_uvector<cudf::size_type> const& semi_indices) {
+      auto const resolve_marks = [&](cudf::device_span<cudf::size_type const> semi_indices) {
         if (mark_is_correlated()) {
           auto const build = make_correlated_mark_build(
             correlated_mark_group_keys(right_keys), correlated_mark_in_key(right_keys), stream);

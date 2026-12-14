@@ -16,9 +16,16 @@
 
 #pragma once
 
-// TODO: Remove with the cudf port patch and CMake workaround after cudf#24173 ships.
-// cuDF 26.10 needs <variant> before its AST header.
-// clang-format off
-#include <variant>  // IWYU pragma: keep
-#include <cudf/ast/expressions.hpp>  // IWYU pragma: export
-// clang-format on
+#include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
+
+#include <utility>
+
+namespace sirius::op::join {
+
+// Follow cuDF's owning index type across its RMM and CUDA buffer APIs.
+using index_pair       = decltype(cudf::inner_join(std::declval<cudf::table_view const&>(),
+                                             std::declval<cudf::table_view const&>()));
+using index_buffer_ptr = index_pair::first_type;
+
+}  // namespace sirius::op::join

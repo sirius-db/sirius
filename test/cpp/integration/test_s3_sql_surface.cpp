@@ -4808,6 +4808,104 @@ TEST_CASE("S3 remote Puffin is admitted at the statement ceiling and refused one
   CHECK(reads_started == 1);
 }
 
+TEST_CASE("S3 Iceberg position deletes apply in their partition and row lineage is read",
+          "[s3][integration][iceberg][virtual_columns]")
+{
+  auto env = load_s3_test_env();
+  if (should_skip_s3_env(env)) return;
+  s3_sql_fixture fixture(*env);
+  auto& con = fixture.con;
+  require_query_ok(con, "LOAD avro");
+  require_query_ok(con, "LOAD iceberg");
+  require_query_ok(con, "SET unsafe_enable_version_guessing=true");
+  // Tables of generate_sequence_lineage_fixtures.py, whose metadata records them in the bucket.
+  sirius::test::scratch_dir directory("s3_sequence_lineage");
+  std::string const prefix = "sequence-lineage";
+  auto const remote        = "s3://" + env->bucket + "/" + prefix;
+  auto const command =
+    "python3 -B test/cpp/integration/data/generate_sequence_lineage_fixtures.py --out '" +
+    directory.path().string() + "' --location '" + remote + "' > /dev/null";
+  REQUIRE(std::system(command.c_str()) == 0);
+  auto const scan = [&](std::string const& table) {
+    for (auto const& entry : fs::recursive_directory_iterator(directory.path() / table)) {
+      if (!entry.is_regular_file()) continue;
+      auto const key = prefix + "/" + fs::relative(entry.path(), directory.path()).generic_string();
+      REQUIRE(sirius::test::put_s3_test_object(key, read_binary_file(entry.path())));
+    }
+    auto const metadata = read_text_file(directory.path() / table / "metadata/v1.metadata.json");
+    auto const id       = metadata.find(':', metadata.find("current-snapshot-id"));
+    REQUIRE(id != std::string::npos);
+    return "iceberg_scan(" + sql_quote(remote + "/" + table + "/metadata/v1.metadata.json") +
+           ", snapshot_from_id=" + std::to_string(std::stoll(metadata.substr(id + 1))) + ")";
+  };
+  auto const stats = [&] { return sirius::test::get_transparent_execution_stats(con); };
+  auto const rows  = [&](std::string const& sql) {
+    return collect_rows(*require_query_ok(con, sql));
+  };
+  using rows_t = std::vector<std::vector<std::string>>;
+  set_gpu_execution(con, true);
+  // The rows are the ones the same tables give on a local disk, where DuckDB reads them too.
+  require_query_ok(con, "SET enable_duckdb_fallback=false");
+
+  // A delete stored under fruit=q applies to q.parquet alone: 13 rows, and 10 by sequence
+  // number. Both delete manifests and one data manifest are read from the bucket for that.
+  auto before = stats();
+  CHECK(rows("SELECT count FROM " + scan("position_partition") + " ORDER BY count") ==
+        rows_t{{"2"},
+               {"3"},
+               {"4"},
+               {"5"},
+               {"6"},
+               {"7"},
+               {"8"},
+               {"9"},
+               {"10"},
+               {"11"},
+               {"12"},
+               {"13"},
+               {"14"}});
+  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 3);
+
+  // A manifest in the bucket is opened by its name too: m[1].avro and d[1].avro, and not the
+  // m1.avro and d1.avro a listing matches those to, which store the files in other partitions.
+  CHECK(rows("SELECT count FROM " + scan("position_pattern") + " ORDER BY count") ==
+        rows_t{{"1"}, {"3"}, {"5"}});
+  // So are the manifests an equality delete is planned from: e[1].avro, which stores the delete
+  // in q.parquet's partition, and not e1.avro, which stores it in another.
+  CHECK(rows("SELECT count FROM " + scan("equality_pattern") + " ORDER BY count") ==
+        rows_t{{"1"}, {"3"}, {"5"}});
+  // A delete from before a decimal column was promoted is still listed after its data file was
+  // written again. Under fewer digits it is of the file's partition, and declines nothing.
+  CHECK(rows("SELECT count FROM " + scan("partition_decimal_rewritten") + " ORDER BY count") ==
+        rows_t{{"1"}, {"2"}, {"3"}, {"4"}, {"5"}});
+  // Manifests of one spec that write a day as a date and as an int are each read alone, and
+  // the day compares: the deletes apply to the file of their day and not to the next day's.
+  CHECK(rows("SELECT count FROM " + scan("partition_day_mixed") + " ORDER BY count") ==
+        rows_t{{"1"}, {"3"}, {"5"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}});
+
+  // b.parquet and b2.parquet store both lineage columns, which the reader takes beside the
+  // mapped ones; the other files inherit theirs or have none.
+  CHECK(rows("SELECT _row_id, _last_updated_sequence_number, count FROM " + scan("row_lineage") +
+             " ORDER BY 1, 3") ==
+        rows_t{{"7", "2", "6"},       {"9", "2", "8"},       {"12", "2", "10"},
+               {"100", "1", "1"},     {"101", "1", "2"},     {"102", "1", "3"},
+               {"103", "1", "4"},     {"104", "1", "5"},     {"105", "1", "1"},
+               {"106", "1", "2"},     {"107", "1", "3"},     {"108", "1", "4"},
+               {"109", "1", "5"},     {"201", "1", "7"},     {"203", "1", "9"},
+               {"NULL", "NULL", "1"}, {"NULL", "NULL", "2"}, {"NULL", "NULL", "3"},
+               {"NULL", "NULL", "4"}, {"NULL", "NULL", "5"}, {"NULL", "NULL", "11"},
+               {"NULL", "NULL", "12"}});
+
+  // A decline has no CPU to fall back to here: the statement fails and says why.
+  auto const reason =
+    static_cast<std::size_t>(sirius::op::scan::verdict_reason::iceberg_position_order);
+  before          = stats();
+  auto const zero = con.Query("SELECT count FROM " + scan("partition_names"));
+  REQUIRE(zero->HasError());
+  CHECK(zero->GetError().find("differ in type") != std::string::npos);
+  CHECK(stats().semantic_declines[reason] == before.semantic_declines[reason] + 1);
+}
+
 TEST_CASE("S3 mapped Parquet normalizes IDs on the bulk reader",
           "[s3][integration][field_id_mapping]")
 {

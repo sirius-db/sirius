@@ -167,6 +167,11 @@ for 30 days after being marked stale the issue or PR is closed. For issues and P
 time, use the `stale ignore` label to exempt the item from the stale check. This is a new process
 so we are asking for feedback on it in our announcements discussion section.
 
+### Skipping CI
+
+Sometimes PRs are documentation changes and do not require CI. If you would like to skip CI
+for a PR, please add `[skip ci]` to your PR title in order to skip the check and test workflows.
+
 ### Reviewer assignment
 
 Sirius uses [CODEOWNERS](.github/CODEOWNERS) to automatically route PRs to the right reviewers based on the files changed. Reviewers are assigned from component teams (e.g. `sirius-core`, `sirius-io`) — one member per team via load balancing. You do not need to manually request reviewers.

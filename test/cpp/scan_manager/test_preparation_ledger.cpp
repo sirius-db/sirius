@@ -1080,6 +1080,36 @@ TEST_CASE("DV profile qualifies only complete bounded inputs and keeps append-on
   }
 }
 
+TEST_CASE(
+  "A deletion vector is given to the data file it names, not to one whose path ends in "
+  "that path",
+  "[scan_preparation][iceberg][ledger]")
+{
+  using namespace sirius::op::scan;
+  test_reservation_provider provider;
+  provider.grant_bytes = 64 * 1024;
+  auto ledger          = std::make_shared<preparation_ledger>(provider);
+  auto discovery       = std::make_shared<iceberg_delete_discovery>();
+  IcebergDeleteFileEntry dv;
+  dv.file_format           = "puffin";
+  dv.file_path             = "a.puffin";
+  dv.content_offset        = 4;
+  dv.content_size_in_bytes = 44;
+  dv.record_count          = 2;
+  dv.file_size_in_bytes    = 400;
+  dv.referenced_data_file  = "t/a.parquet";
+  discovery->deletion_vector_entries.push_back(dv);
+  // By path suffix the vector's name fits both files, which finds two files for one name.
+  std::vector<std::string> paths{"t/a.parquet", "n/t/a.parquet"};
+  discovery->exact_data_files = {paths[0], paths[1]};
+  auto e                      = iceberg_dv_preparation::envelope(*discovery, paths);
+  REQUIRE(ledger->admit(std::array{e}, host).deferred);
+  auto prepared = std::make_shared<iceberg_dv_preparation>(7, "table", paths, discovery, *ledger);
+  REQUIRE(prepared->files().size() == 2);
+  CHECK(prepared->files()[0].dv != nullptr);
+  CHECK(prepared->files()[1].dv == nullptr);
+}
+
 TEST_CASE("Charged DV descriptor names outlive the plan through the last published split consumer",
           "[scan_preparation][iceberg][ledger]")
 {

@@ -3227,6 +3227,16 @@ static void SetEnableEqualJoinSharing(ClientContext& context, SetScope scope, Va
                    params->enable_equal_join_sharing);
 }
 
+static void SetEnableSubqueryAggregateReuse(ClientContext& context,
+                                            SetScope scope,
+                                            Value& parameter)
+{
+  auto* params                            = get_operator_params(context, scope);
+  params->enable_subquery_aggregate_reuse = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_SUBQUERY_AGGREGATE_REUSE to {}",
+                   params->enable_subquery_aggregate_reuse);
+}
+
 static void SetEnableExistsMinmaxRewrite(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto* params                         = get_operator_params(context, scope);
@@ -3927,6 +3937,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_equal_join_sharing),
                     SetEnableEqualJoinSharing);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_subquery_aggregate_reuse",
+                    "reuse an IN subquery's per-key aggregates instead of scanning its rows again",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_subquery_aggregate_reuse),
+                    SetEnableSubqueryAggregateReuse);
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_exists_minmax_rewrite",

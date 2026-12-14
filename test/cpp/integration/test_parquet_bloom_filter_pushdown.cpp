@@ -14,20 +14,19 @@
  * limitations under the License.
  */
 
-// Regression test for parquet bloom filter probes in libcudf 26.08
-// (rapidsai/cudf#24319). DuckDB writes bloom filters by default, and cuDF's
-// reader probes them with the equality conjuncts of the pushed-down filter.
-// The probe hashes the literal as the cuDF type instead of the parquet physical
-// type, so equality on TINYINT and SMALLINT dropped row groups that hold the
-// value, and equality on DECIMAL threw "Mismatched predicate column and literal
-// types". Sirius now keeps those conjuncts out of the reader filter and applies
-// them post-decode.
+// Regression tests for parquet bloom filter probes (rapidsai/cudf#24319).
+// DuckDB writes bloom filters by default, and cuDF's reader probes them with
+// the equality conjuncts of the pushed-down filter. A probe that hashes the
+// literal as the cuDF type instead of the parquet physical type drops row
+// groups that hold the value for TINYINT and SMALLINT, and throws "Mismatched
+// predicate column and literal types" for DECIMAL.
 
 #include <catch.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_temp_directory.hpp>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -52,6 +51,10 @@ class ParquetBloomFilterFixture : public sirius::test::GpuExecutionFixture {
              "CREATE TABLE bf AS SELECT i::INTEGER AS id, (i % 7)::TINYINT AS t,"
              "  (i % 5)::SMALLINT AS s, (i % 11)::INTEGER AS n,"
              "  ((i % 11) - 5)::DECIMAL(5,2) AS d, ((i % 13) - 5)::DECIMAL(18,2) AS d18,"
+             "  (i % 7)::UTINYINT AS ut, (i % 5)::USMALLINT AS us,"
+             "  ((i % 9) * 0.5)::FLOAT AS f, ((i % 9) * 0.25)::DOUBLE AS dbl,"
+             "  TIMESTAMP '2020-01-01' + to_hours(i % 7) AS ts,"
+             "  (TIMESTAMP '2020-01-01' + to_hours(i % 7))::TIMESTAMP_NS AS ts_ns,"
              "  (i % 2)::INTEGER AS part"
              "  FROM range(300000) AS r(i)",
              "COPY (SELECT * EXCLUDE (part) FROM bf) TO '" + pq_path +
@@ -63,6 +66,19 @@ class ParquetBloomFilterFixture : public sirius::test::GpuExecutionFixture {
         if (r->HasError()) { UNSCOPED_INFO("fixture setup error: " << r->GetError()); }
         REQUIRE_FALSE(r->HasError());
       }
+
+      // The equality tests only exercise the reader's probes if every row group has a bloom
+      // filter for the column.
+      for (auto const& column : bloom_columns) {
+        INFO(column);
+        std::string const sql =
+          "SELECT count(*) = 6 AND bool_and(bloom_filter_offset IS NOT NULL AND "
+          "coalesce(bloom_filter_length, 0) > 0) FROM parquet_metadata('" +
+          pq_path + "') WHERE path_in_schema = '" + column + "'";
+        auto metadata = gen.Query(sql);
+        REQUIRE_FALSE(metadata->HasError());
+        REQUIRE(metadata->Collection().GetValue(0, 0).GetValue<bool>());
+      }
     }
 
     scan_      = "read_parquet('" + pq_path + "')";
@@ -70,6 +86,9 @@ class ParquetBloomFilterFixture : public sirius::test::GpuExecutionFixture {
   }
 
  protected:
+  static constexpr std::array bloom_columns = {
+    "t", "s", "d", "d18", "ut", "us", "f", "dbl", "ts", "ts_ns"};
+
   sirius::test::scratch_dir dir_{"bloom_filter"};
   std::string scan_;
   std::string hive_scan_;
@@ -159,9 +178,26 @@ TEST_CASE_METHOD(ParquetBloomFilterFixture,
   compare_gpu_vs_cpu("SELECT COUNT(*) FROM " + scan_ + " WHERE d18 = 7");
 }
 
-// Only the equality is kept out of the reader. The range conjunct is still
-// pushed, so the scan is partially filtered by the reader and must apply the
-// equality post-decode.
+// The other GPU-readable types Sirius kept out of the reader probes before cuDF 26.12, except
+// TIMESTAMP_S, which DuckDB writes as microseconds. Floating equality reaches the reader as a
+// NaN-aware OR.
+TEST_CASE_METHOD(ParquetBloomFilterFixture,
+                 "parquet equality on unsigned, floating and timestamp types with bloom filters",
+                 "[integration][gpu_execution][scan][parquet][pushdown]")
+{
+  run_ok("SET enable_duckdb_fallback = false");
+  for (auto const& predicate : {"ut = 3",
+                                "us = 3",
+                                "f = 1.5",
+                                "dbl = 0.75",
+                                "ts = TIMESTAMP '2020-01-01 03:00:00'",
+                                "ts_ns = TIMESTAMP_NS '2020-01-01 03:00:00'"}) {
+    CAPTURE(predicate);
+    compare_gpu_vs_cpu("SELECT COUNT(*) FROM " + scan_ + " WHERE " + std::string{predicate});
+  }
+}
+
+// Equalities pushed into the reader next to range conjuncts.
 TEST_CASE_METHOD(ParquetBloomFilterFixture,
                  "parquet equality with bloom filters next to a pushed conjunct",
                  "[integration][gpu_execution][scan][parquet][pushdown]")

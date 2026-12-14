@@ -400,6 +400,11 @@ class scan_operator_input : public op::operator_data {
   /// `sirius_gpu_scan_operator::cached_view_possible`, stamped by
   /// `sirius_gpu_scan_operator::get_next_task_input_data` before any reservation estimate runs.
   bool cached_view_possible{false};
+  /// `sirius_gpu_scan_operator::passes_compressed_batches`, stamped like cached_view_possible.
+  bool keep_compressed{false};
+  /// Set by prepare_for_processing where keep_compressed holds and the batch is compressed on the
+  /// GPU it runs on, with nothing to apply to it: execute then hands the batch on undecoded.
+  bool compressed_passthrough{false};
   /// Possible membership applications attached to this split's current decoded rows.
   std::vector<applied_entry> decode_attached;
   /// The scan's per-output-column normalization targets, set when the scan's output assembly is a

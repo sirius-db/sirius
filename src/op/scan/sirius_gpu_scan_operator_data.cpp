@@ -278,7 +278,16 @@ void scan_operator_input::prepare_for_processing(
   }
   auto batch = std::get<std::shared_ptr<cucascade::data_batch>>(materialization_info);
 
-  if (batch && !stolen_table && !stolen_table_consumed) {
+  if (batch && keep_compressed && !mvcc_keep_mask.has_mask()) {
+    auto ro         = batch->to_read_only();
+    auto const* rep = dynamic_cast<sirius::compressed_device_representation const*>(ro.get_data());
+    compressed_passthrough = rep != nullptr && rep->has_table() && !rep->pushdown_scan() &&
+                             !rep->visibility_mask().has_mask() && requested_memory_space &&
+                             ro.get_memory_space() &&
+                             ro.get_memory_space()->get_id() == requested_memory_space->get_id();
+  }
+
+  if (batch && !stolen_table && !stolen_table_consumed && !compressed_passthrough) {
     bool needs_upload      = false;
     bool needs_device_copy = false;
     {

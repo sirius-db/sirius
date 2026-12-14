@@ -22,6 +22,7 @@
 #include "log/logging.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
+#include "op/sort_equal_key_cut.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -37,18 +38,6 @@
 
 namespace sirius {
 namespace op {
-
-namespace {
-double batch_cut_offset(std::uint64_t id)
-{
-  // SplitMix64 maps batch IDs to a reproducible offset with 53 bits of precision.
-  id += 0x9e3779b97f4a7c15ULL;
-  id = (id ^ (id >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  id = (id ^ (id >> 27)) * 0x94d049bb133111ebULL;
-  id ^= id >> 31;
-  return static_cast<double>(id >> 11) * 0x1.0p-53;
-}
-}  // namespace
 
 sirius_physical_sort_partition::sirius_physical_sort_partition(sirius_physical_order* order_by)
   : sirius_physical_sort_partition(order_by->types,
@@ -102,8 +91,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
       boundaries.num_columns() < static_cast<cudf::size_type>(orders.size())) {
     throw internal_exception("Sort partition cannot split equal keys with incomplete boundaries");
   }
-  bool const split_equal_keys =
-    std::any_of(fractions.begin(), fractions.end(), [](double fraction) { return fraction > 0; });
+  bool const split_equal_keys = splits_equal_keys(fractions);
 
   // Compare on the leading sort keys the boundaries hold, which a batch sorted on the full key is
   // also sorted on. lower_bound cuts before the first row not less than each boundary, so
@@ -196,19 +184,8 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
                                     cudaMemcpyDeviceToHost,
                                     stream.get()));
       CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
-      auto const offset = batch_cut_offset(batch.get_batch_id());
-      int32_t previous  = 0;
-      for (std::size_t i = 0; i < num_splits; ++i) {
-        auto const lo  = splits_host[i];
-        auto const hi  = upper_host[i];
-        auto const cut = lo + static_cast<int32_t>(
-                                std::floor(fractions[i] * static_cast<double>(hi - lo) + offset));
-        if (lo < 0 || hi < lo || cut < previous || cut > hi) {
-          throw internal_exception("Sort partition equal-key cuts are out of order");
-        }
-        splits_host[i] = cut;
-        previous       = cut;
-      }
+      cut_within_equal_keys(
+        splits_host, upper_host, fractions, batch_cut_offset(batch.get_batch_id()));
     }
 
     // Build slice indices: [0, split[0], split[0], split[1], ..., split[P-2], num_rows]
