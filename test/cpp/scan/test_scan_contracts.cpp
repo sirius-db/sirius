@@ -167,14 +167,15 @@ struct registry_child {
 
 void start_registry_child(registry_child& child)
 {
-  child.output_path =
-    std::filesystem::temp_directory_path() /
-    ("sirius_registry_trust_child_" + std::to_string(::getpid()) + "_" + child.phase + ".log");
-  auto const fd = ::open(child.output_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  // A new file under a name nobody can know before; output_path stays empty if it is not created.
+  auto name =
+    (std::filesystem::temp_directory_path() / "sirius_registry_trust_child_XXXXXX").string();
+  auto const fd = ::mkstemp(name.data());
   if (fd < 0) {
     child.spawn_error = errno;
     return;
   }
+  child.output_path = name;
   sirius::test::child_process_environment environment{child.environment};
   char* arguments[] = {child.executable.data(), child.filter.data(), nullptr};
   posix_spawn_file_actions_t actions;
@@ -1272,6 +1273,8 @@ TEST_CASE("Scan registry rejects registered replacements before or after first l
       {"SIRIUS_REGISTRY_TRUST_PHASE", phase},
       {"SIRIUS_TEST_SHARED_CONFIG_OVERRIDE", config.string()},
       {"SIRIUS_REGISTRY_PRELOAD_CHILD", preload ? "1" : "0"},
+      // The child's main() then builds no shared environment before its case asks for one.
+      {"SIRIUS_TEST_CHILD_PROCESS", "1"},
       {"CUDA_VISIBLE_DEVICES", std::string(visible_gpus.substr(0, visible_gpus.find(',')))}};
     children.push_back(std::move(child));
   }
