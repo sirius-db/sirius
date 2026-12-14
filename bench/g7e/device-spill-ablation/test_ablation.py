@@ -1,0 +1,101 @@
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+"""CPU-only checks for configuration isolation and the expensive-run gate."""
+import importlib.util
+from pathlib import Path
+import unittest
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("g7e_spill_ablation", HERE / "run.py")
+study = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(study)
+
+
+class AblationTests(unittest.TestCase):
+    def test_only_the_three_requested_controls_change(self):
+        baseline = yaml.safe_load(study.BASE.read_text())
+        for case in study.cases():
+            with self.subTest(case=case["name"]):
+                config = yaml.safe_load(study.config_text(case))
+                gpu = config["sirius"]["memory"]["gpu"]
+                if case["budget_gib"] == "all":
+                    self.assertEqual(gpu["usage_limit_fraction"], 0.85)
+                    self.assertNotIn("usage_limit_bytes", gpu)
+                else:
+                    self.assertEqual(
+                        gpu.pop("usage_limit_bytes"), case["budget_gib"] * 1024**3
+                    )
+                    self.assertNotIn("usage_limit_fraction", gpu)
+                    gpu["usage_limit_fraction"] = 0.85
+                monitor = config["sirius"]["executor"]["downgrade"].pop(
+                    "monitor_period"
+                )
+                self.assertEqual(monitor, "10ms" if case["proactive"] else "0ms")
+                self.assertEqual(
+                    config["sirius"]["compression"]["enable_spill_compression"],
+                    case["spill_compression"],
+                )
+                config["sirius"]["compression"]["enable_spill_compression"] = True
+                self.assertEqual(config, baseline)
+
+    def test_failed_gate_starts_no_other_case(self):
+        started = []
+        finished = []
+
+        def execute(case):
+            started.append(case)
+            return False
+
+        self.assertFalse(
+            study.run_matrix(
+                study.cases(), execute, lambda i, s: finished.append((i, s))
+            )
+        )
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]["budget_gib"], 32)
+        self.assertFalse(started[0]["proactive"])
+        self.assertFalse(started[0]["spill_compression"])
+        self.assertEqual(finished, [(0, "failed")])
+
+    def test_later_failure_also_stops_the_matrix(self):
+        started = []
+
+        def execute(case):
+            started.append(case)
+            return len(started) < 4
+
+        self.assertFalse(study.run_matrix(study.cases(), execute, lambda *_: None))
+        self.assertEqual(len(started), 4)
+
+    def test_all_nine_cases_run_once_in_order_when_successful(self):
+        started = []
+        self.assertTrue(
+            study.run_matrix(
+                study.cases(),
+                lambda c: started.append(c["name"]) or True,
+                lambda *_: None,
+            )
+        )
+        self.assertEqual(len(started), len(set(started)))
+        self.assertEqual(len(started), 9)
+        self.assertEqual(
+            [c["budget_gib"] for c in study.cases()],
+            [32, 32, 32, 64, 64, 64, "all", "all", "all"],
+        )
+
+    def test_incomplete_case_has_no_full_suite_sum(self):
+        rows = [dict(status="success", runtime_s=1.0)] * 21
+        rows.append(dict(status="failed", runtime_s=2.0))
+        result = study.totals(rows, "failed")
+        self.assertEqual(result["successful_queries"], 21)
+        self.assertEqual(result["available_sum_s"], 21.0)
+        self.assertIsNone(result["sum_s"])
+        self.assertFalse(result["cpu_validated"])
+        result = study.totals([dict(status="success", runtime_s=1.0)] * 22, "running")
+        self.assertEqual(result["sum_s"], 22.0)
+        self.assertTrue(result["cpu_validated"])
+
+
+if __name__ == "__main__":
+    unittest.main()

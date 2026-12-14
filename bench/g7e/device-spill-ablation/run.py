@@ -1,0 +1,496 @@
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+"""SF10k cold spilling ablation; the 32 GiB no-proactive/raw case is a gate."""
+
+import argparse
+import csv
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+import re
+import resource
+import subprocess
+import sys
+import traceback
+
+HERE = Path(__file__).resolve().parent
+GUIDE = HERE.parent / "guide-26b5caba"
+BASE = GUIDE / "configs/balanced-cold.yaml"
+PIN = "26b5caba3e2c96290fdc63d4cf40ac42572eaab8"
+QUERIES = list(range(1, 23))
+CONDITIONS = (
+    ("no-proactive-no-compression", False, False),
+    ("proactive-no-compression", True, False),
+    ("proactive-compression", True, True),
+)
+
+
+def save(path, value):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def cases():
+    return [
+        dict(
+            name=f"gpu{budget}GiB/{name}" if budget != "all" else f"gpu-all/{name}",
+            budget_gib=budget,
+            usage_limit_bytes=budget * 1024**3 if budget != "all" else None,
+            proactive=proactive,
+            spill_compression=compression,
+            monitor_period="10ms" if proactive else "0ms",
+        )
+        for budget in (32, 64, "all")
+        for name, proactive, compression in CONDITIONS
+    ]
+
+
+def config_text(case):
+    text = BASE.read_text()
+    if case["budget_gib"] != "all":
+        text, count = re.subn(
+            r"(?m)^(\s*)usage_limit_fraction: 0\.85$",
+            rf"\g<1>usage_limit_bytes: {case['usage_limit_bytes']}",
+            text,
+        )
+        if count != 1:
+            raise ValueError("Review the changed baseline GPU usage limit")
+    text, count = re.subn(
+        r"(?m)^(    downgrade:\n      num_threads: 2)$",
+        rf"\g<1>\n      monitor_period: {case['monitor_period']}",
+        text,
+    )
+    if count != 1:
+        raise ValueError("Review the changed baseline downgrade executor")
+    text, count = re.subn(
+        r"(?m)^(\s*enable_spill_compression:) true$",
+        rf"\g<1> {str(case['spill_compression']).lower()}",
+        text,
+    )
+    if count != 1:
+        raise ValueError("Review the changed baseline spill-compression setting")
+    return text
+
+
+def totals(records, state):
+    successful = [row for row in records if row["status"] == "success"]
+    available = math.fsum(row["runtime_s"] for row in successful)
+    complete = len(successful) == 22 and not any(
+        row["status"] != "success" for row in records
+    )
+    return dict(
+        status="complete" if complete else state,
+        successful_queries=len(successful),
+        requested_queries=22,
+        available_sum_s=available,
+        sum_s=available if complete else None,
+        cpu_validated=complete,
+    )
+
+
+def run_matrix(planned, execute, publish):
+    """Never start a later case until the gate and each preceding case pass."""
+    for index, case in enumerate(planned):
+        if not execute(case):
+            publish(index, "failed")
+            return False
+        publish(index, "complete")
+    return True
+
+
+def dependencies():
+    sys.path.insert(0, str(GUIDE))
+    spec = importlib.util.spec_from_file_location(
+        "g7e_guide_recipe", GUIDE / "replay.py"
+    )
+    guide = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guide)
+    import supervisor
+    import collect
+    import validation
+    from checks import ec2_identity, verify_s3
+    from ktls_guard import snapshot
+
+    return guide, supervisor, collect, validation, ec2_identity, verify_s3, snapshot
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-dir", type=Path, required=True)
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--references", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    planned = cases()
+    if args.dry_run:
+        print(
+            json.dumps(
+                dict(
+                    engine_commit=PIN,
+                    scale_factor=10000,
+                    iterations=1,
+                    queries=QUERIES,
+                    gate=planned[0],
+                    cases=planned,
+                    configs={c["name"]: config_text(c) for c in planned},
+                ),
+                indent=2,
+            )
+        )
+        return 0
+
+    guide, runner, collect, validation, identity_fn, verify_s3, tls = dependencies()
+    import yaml
+
+    engine = args.source_dir.resolve(strict=True)
+    if (
+        subprocess.check_output(
+            ["git", "-C", str(engine), "rev-parse", "HEAD"], text=True
+        ).strip()
+        != PIN
+    ):
+        parser.error("Use the clean built 26b5caba engine checkout")
+    subprocess.run(
+        ["git", "-C", str(engine), "diff", "--exit-code", "HEAD"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    identity = identity_fn()
+    if identity["instanceType"] != "g7e.8xlarge":
+        parser.error("This study requires g7e.8xlarge")
+    dataset = verify_s3(args.input, identity["region"])
+    import boto3
+
+    client = boto3.client("s3", region_name=identity["region"])
+    objects, manifest_bytes, manifest = guide.inventory(client, args.input)
+    if manifest["scale_factor"] != 10000:
+        parser.error("The input must be a complete SF10000 dataset")
+    tls()
+    extension = (
+        engine / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
+    )
+    native = engine / "build/release/install/lib64/libsirius.so.0.0.0"
+    harness = engine / "test/tpch_performance/performance_test.py"
+    queries = engine / "test/tpch_performance/queries.py"
+    fixed = {str(p): sha(p) for p in (BASE, extension, native, harness, queries)}
+    reference_hashes = {}
+    for q in QUERIES:
+        ref = args.references / f"q{q:02}"
+        proof = json.loads((ref / "provenance.json").read_text())
+        if (
+            not proof["independent_cpu"]
+            or sha(ref / "result.txt") != proof["sha256"]
+            or proof["matching_sql_sha256"] != sha(queries)
+        ):
+            parser.error(f"Independent CPU reference mismatch for Q{q}")
+        for name in ["result.txt", "provenance.json"] + (
+            ["expanded-ties.txt"] if q in (3, 18) else []
+        ):
+            reference_hashes[str(ref / name)] = sha(ref / name)
+
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "dataset-manifest.json").write_bytes(manifest_bytes)
+    save(output / "input-inventory.json", objects)
+    save(
+        output / "plan.json",
+        dict(
+            engine_commit=PIN,
+            scale_factor=10000,
+            iterations=1,
+            queries=QUERIES,
+            cases=planned,
+            query_timeout_s=600,
+            setup_timeout_s=1800,
+            gate=planned[0]["name"],
+        ),
+    )
+    save(
+        output / "provenance.json",
+        dict(
+            source_commit=PIN,
+            ec2=identity,
+            dataset=dataset,
+            fixed_sha256=fixed,
+            reference_sha256=reference_hashes,
+            runner_sha256={
+                str(p.relative_to(HERE.parents[2])): sha(p)
+                for directory in (HERE, GUIDE, HERE.parents[1] / "common")
+                for p in directory.glob("*.py")
+            },
+            protocol="one fresh engine and drop_caches=3 per query; one iteration; no warmup",
+            base_config=yaml.safe_load(BASE.read_text()),
+        ),
+    )
+    configs = {}
+    for case in planned:
+        dest = output / case["name"]
+        dest.mkdir(parents=True)
+        config = dest / "config.yaml"
+        config.write_text(config_text(case))
+        configs[case["name"]] = config
+    runner.ENGINE, runner.REGION, runner.INPUT = engine, identity["region"], args.input
+    runner.ITERATIONS, runner.WORKER = 1, HERE / "worker.py"
+    sys.path.insert(0, str(engine / "test/tpch_performance"))
+    import performance_test as module
+
+    rows = {case["name"]: [] for case in planned}
+    states = {case["name"]: "not_started" for case in planned}
+    campaign_errors = []
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+    def publish(index=None, state=None):
+        if index is not None:
+            states[planned[index]["name"]] = state
+        summary = [
+            dict(**case, **totals(rows[case["name"]], states[case["name"]]))
+            for case in planned
+        ]
+        save(
+            output / "summary.json",
+            dict(
+                cases=summary,
+                gate_passed=summary[0]["status"] == "complete",
+                errors=campaign_errors,
+                complete=not campaign_errors
+                and all(c["status"] == "complete" for c in summary),
+            ),
+        )
+        flat = [
+            dict(case=case["name"], **row)
+            for case in planned
+            for row in rows[case["name"]]
+        ]
+        with (output / "per-query.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(
+                stream,
+                fieldnames=(
+                    "case",
+                    "query",
+                    "status",
+                    "runtime_s",
+                    "gpu_monitor_requests",
+                    "host_monitor_requests",
+                    "error",
+                ),
+                extrasaction="ignore",
+                lineterminator="\n",
+            )
+            writer.writeheader()
+            writer.writerows(flat)
+        with (output / "totals.csv").open("w", newline="") as stream:
+            fields = [
+                "name",
+                "budget_gib",
+                "proactive",
+                "spill_compression",
+                "status",
+                "successful_queries",
+                "requested_queries",
+                "sum_s",
+                "available_sum_s",
+            ]
+            writer = csv.DictWriter(
+                stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n"
+            )
+            writer.writeheader()
+            writer.writerows(summary)
+
+    def execute(case):
+        case_output = output / case["name"]
+        config = configs[case["name"]]
+        config_hash = sha(config)
+        runner.ROOT = case_output
+        (case_output / "session.sql").write_text(guide.recipe(10000, "cold")[1])
+        runner.storage_for(config)
+        states[case["name"]] = "running"
+        publish()
+        for q in QUERIES:
+            row = dict(
+                query=q,
+                status="failed",
+                runtime_s=None,
+                gpu_monitor_requests=None,
+                host_monitor_requests=None,
+                error=None,
+            )
+            save(output / "progress.json", dict(case=case, query=q, phase="starting"))
+            record = None
+            try:
+                if sha(BASE) != fixed[str(BASE)]:
+                    raise ValueError("Baseline config changed")
+                if sha(config) != config_hash:
+                    raise ValueError("Ablation config changed")
+                record = runner.run_worker(
+                    10000,
+                    "cold",
+                    [q],
+                    config,
+                    output_root=case_output / f"worker{q:03}",
+                )
+                worker = Path(record["directory"])
+                row["worker"] = str(worker)
+                row["runtime_s"] = collect.timings(worker).get((q, 1))
+                if record["exit_code"] or record["timed_out"]:
+                    raise ValueError(
+                        f"Worker exit {record['exit_code']}; timeout={record['timed_out']}"
+                    )
+                if not record["kernel_tls"]["correct"]:
+                    raise ValueError("Native S3 kTLS verification failed")
+                journal = collect.events(worker)
+                if any(e.get("phase") == "warmup" for e in journal):
+                    raise ValueError("Unexpected warmup")
+                row["gpu"] = collect.gpu_evidence(worker, q, 1, journal)
+                row["config_and_quent"] = collect.verify_config(worker, config)
+                if (
+                    row["runtime_s"] is None
+                    or not row["gpu"]["correct"]
+                    or not row["config_and_quent"]
+                ):
+                    raise ValueError(
+                        "Missing timing, GPU, immutable-config or Quent evidence"
+                    )
+                logs = list(worker.glob(f"benchmark/*/sirius/q{q}/sirius.log"))
+                if len(logs) != 1:
+                    raise ValueError(
+                        "Expected one native query log for monitor verification"
+                    )
+                text = logs[0].read_text(errors="replace")
+                for tier in ("gpu", "host"):
+                    row[f"{tier}_monitor_requests"] = text.count(
+                        f"[downgrade][monitor] [{tier.upper()}:0] memory pressure:"
+                    )
+                if not case["proactive"] and (
+                    row["gpu_monitor_requests"] or row["host_monitor_requests"]
+                ):
+                    raise ValueError(
+                        "Proactive monitor request with monitor_period=0ms"
+                    )
+                ref = args.references / f"q{q:02}"
+                candidate = collect.answer(worker, "sirius", q, 1)
+                row["answer_sha256"] = sha(candidate)
+                row["answer"] = validation.validate_answer(
+                    module,
+                    ref / "result.txt",
+                    candidate,
+                    q,
+                    ref / "expanded-ties.txt" if q in (3, 18) else None,
+                )
+                if not row["answer"]["correct"]:
+                    raise ValueError("Independent CPU answer mismatch")
+                row["status"] = "success"
+            except (Exception, KeyboardInterrupt) as error:
+                row["error"] = str(error) or "Interrupted"
+                row["traceback"] = traceback.format_exc()
+            if record is None:
+                saved_record = (
+                    case_output
+                    / f"worker{q:03}"
+                    / "runs/sf10000/cold"
+                    / f"q{q:02}"
+                    / "worker-record.json"
+                )
+                if saved_record.exists():
+                    record = json.loads(saved_record.read_text())
+            if row["status"] != "success" and record and record.get("pid"):
+                started = int(datetime.fromisoformat(record["started_utc"]).timestamp())
+                try:
+                    kernel = subprocess.run(
+                        [
+                            "sudo",
+                            "-n",
+                            "journalctl",
+                            "-k",
+                            "--since",
+                            f"@{started}",
+                            "--no-pager",
+                            "-o",
+                            "short-iso",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    (case_output / f"q{q:02}-kernel.log").write_text(
+                        kernel.stdout + kernel.stderr
+                    )
+                    row["kernel_journal_exit_code"] = kernel.returncode
+                    row["linux_oom_kill"] = bool(
+                        kernel.returncode == 0
+                        and f"Killed process {record['pid']} " in kernel.stdout
+                    )
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    row["kernel_diagnostic_error"] = str(error)
+            row["worker_record"] = record
+            rows[case["name"]].append(row)
+            save(case_output / f"q{q:02}-result.json", row)
+            publish()
+            print(
+                json.dumps(
+                    dict(
+                        case=case["name"],
+                        query=q,
+                        status=row["status"],
+                        runtime_s=row["runtime_s"],
+                        error=row["error"],
+                    )
+                ),
+                flush=True,
+            )
+            if row["status"] != "success":
+                return False
+        return True
+
+    publish()
+    complete = False
+    try:
+        complete = run_matrix(planned, execute, publish)
+        after, after_manifest, _ = guide.inventory(client, args.input)
+        if after != objects or after_manifest != manifest_bytes:
+            raise ValueError("Dataset changed during the ablation")
+        if any(sha(Path(p)) != value for p, value in fixed.items()):
+            raise ValueError("Config, engine binary or harness changed")
+        if any(sha(Path(p)) != value for p, value in reference_hashes.items()):
+            raise ValueError("Independent CPU references changed")
+        save(
+            output / "postflight.json",
+            dict(dataset_unchanged=True, engine_and_baseline_unchanged=True),
+        )
+    except (Exception, KeyboardInterrupt) as error:
+        complete = False
+        campaign_errors.append(str(error) or "Interrupted")
+        for name, state in states.items():
+            if state == "running":
+                states[name] = "failed"
+        save(
+            output / "campaign-error.json",
+            dict(error=str(error), traceback=traceback.format_exc()),
+        )
+    finally:
+        for name, state in states.items():
+            if state == "not_started":
+                states[name] = "skipped_after_failure"
+        publish()
+        save(
+            output / "finished.json",
+            dict(
+                complete=complete, finished_utc=datetime.now(timezone.utc).isoformat()
+            ),
+        )
+    return 0 if complete else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

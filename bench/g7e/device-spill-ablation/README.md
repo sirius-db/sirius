@@ -1,0 +1,88 @@
+# G7e SF10k spilling ablation
+
+This study derives every configuration from the existing
+[SF10k guide cold preset](../guide-26b5caba/configs/balanced-cold.yaml).
+The engine stays pinned to clean main commit
+`26b5caba3e2c96290fdc63d4cf40ac42572eaab8`.
+
+Run **32 GiB**, **64 GiB**, then **all baseline GPU memory**. At each budget,
+run these conditions in order:
+
+| Condition | `executor.downgrade.monitor_period` | Spill compression |
+| --- | --- | --- |
+| No proactive spilling, no compression | `0ms` | `false` |
+| Proactive spilling, no compression | `10ms` | `false` |
+| Proactive spilling and compression | `10ms` | `true` |
+
+The first condition at 32 GiB is a required feasibility gate. All 22 queries
+must complete on the GPU and pass independent CPU answer checks before any
+other condition starts. The matrix stops at the first query, protocol, or
+answer failure, preserving partial results and leaving later cases unrun.
+There are no automatic retries. A fresh output directory is required.
+
+GiB means binary units: the absolute GPU usage limits are **34,359,738,368**
+and **68,719,476,736** bytes. The `all` case retains the baseline's
+`usage_limit_fraction: 0.85`; it does not raise the physical-memory limit to
+100%. GPU reservation remains 0.85, GPU trigger/stop remain 0.8/0.6, and
+host trigger/stop remain 0.9/0.8. Setting the monitor period to zero disables
+the periodic GPU and host downgrade monitors, while allocation-pressure
+spill requests and their downgrade workers remain available. The no-proactive
+condition also checks native logs for unexpected monitor requests. The
+baseline's idle scan-cache eviction policy remains unchanged.
+
+Host memory remains 200 GiB, with 400 initial pools; local NVMe spill capacity
+remains 1 TiB at `/opt/dlami/nvme/spill`. Pipeline threads remain 4, downgrade
+threads 2, REST reactors 8, and read-ahead 16. Session SQL retains 24 threads
+and disables CPU fallback. The script changes only the GPU usage limit,
+monitor period, and spill-compression switch in its derived YAMLs. The guide
+supervisor adds a distinct Quent output directory to each effective copy.
+
+Each query runs **once in a fresh Sirius process**, in Q1–Q22 order. Linux
+page/dentry/inode caches are cleared before every process. There is no extra
+warmup. The preserved guide worker uses the pinned harness's original timing
+function and `--mode isolated`, without its `--profile` override. Startup,
+cache clearing, export, and answer validation are outside query timing.
+The guide's **600-second query timeout** and **1800-second setup timeout**
+remain unchanged. A timeout means incomplete within that limit, not proof that
+the query could never finish with a longer limit.
+
+On an already prepared London `g7e.8xlarge`, with the built engine checkout
+separate from this runner checkout:
+
+```bash
+sudo modprobe tls
+tmux new-session -d -s g7e-sf10k-spill-ablation \
+  'PIXI_BIN=/path/to/pixi bash bench/g7e/device-spill-ablation/run_sf10k.sh \
+    --source-dir /path/to/clean-built-sirius-26b5caba \
+    --input s3://YOUR_LONDON_BUCKET/datasets/tpch_sf10000_regenerated/ \
+    --references /path/to/independent-sf10000-cpu-references \
+    --output /path/to/new-ablation-output'
+```
+
+Reference directories contain `q01/result.txt` through `q22/result.txt`, their
+independent CPU provenance, and expanded Q3/Q18 tie candidates as described in
+the [guide runner](../guide-26b5caba/README.md). Add `--dry-run` to inspect all
+nine cases and YAMLs without AWS, an engine, GPU allocation, or output creation.
+
+The runner verifies the actual EC2 type, same-region S3 bucket, eight tables,
+generation-manifest inventory and scale factor, clean pinned engine, reference
+provenance, and local instance-store spill mount. Every worker verifies kTLS,
+GPU execution, immutable effective config, Quent capture, and its answer. The
+query worker is preferred over the controller for an OS OOM kill so the
+controller can retain the failure. Neither the runner nor its worker launches,
+stops, or terminates an EC2 instance, formats storage, or stages S3 data locally.
+
+The output contains `plan.json`, immutable per-case `config.yaml`, session SQL,
+`summary.json`, `per-query.csv`, `totals.csv`, progress and completion records,
+source/config/binary/reference hashes, dataset inventories, per-query results,
+native logs, effective configs, cache/storage/kTLS proofs, answers and Quent
+profiles. Failed workers also retain available kernel evidence. A full-suite
+sum is reported only when all 22 queries in that case succeed and validate;
+partial sums are labeled separately. The run postchecks dataset, source-config,
+binary, harness, and reference fingerprints.
+
+CPU-only protocol checks:
+
+```bash
+pixi run python -m unittest discover -s bench/g7e/device-spill-ablation -p 'test_*.py' -v
+```
