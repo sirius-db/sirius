@@ -1488,6 +1488,69 @@ TEST_CASE("a hash PARTITION's input group stops at concat_batch_bytes",
   CHECK(claimed == expected);
 }
 
+TEST_CASE("a hash PARTITION's input group leaves its GPU room for the task's working set",
+          "[physical_partition][partition_input_group]")
+{
+  // A GPU of 220 MiB and batches of 40 MB. A task holds its inputs, a reordered copy of each and
+  // its outputs at once: this GPU has room for that with one batch per task (200 MB with the other
+  // batch waiting), not with both batches in one task (240 MB).
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(
+    1, {.gpu_bytes = std::size_t{220} << 20, .gpu_reservation_fraction = 0.9});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto const fixture_with_budget = [](grouped_partition_fixture& f) {
+    // The byte budget alone would take every batch below in one task.
+    auto params                = std::make_shared<sirius::operator_params>();
+    params->concat_batch_bytes = uint64_t{1} << 30;
+    f.router.set_pipeline(std::make_shared<sirius::pipeline::sirius_pipeline>(
+      sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)}));
+  };
+  auto const batch_of = [&](int rows) {
+    std::vector<int32_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    return make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32);
+  };
+
+  {
+    grouped_partition_fixture f(partition_spec{{0}});
+    fixture_with_budget(f);
+    constexpr int rows = 10'000'000;
+    f.input.add_data_batch(batch_of(rows));
+    f.input.add_data_batch(batch_of(rows));
+    std::size_t tasks    = 0;
+    std::size_t received = 0;
+    while (auto input = f.router.get_next_task_input_data()) {
+      CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() == 1);
+      std::unique_ptr<operator_data> output;
+      REQUIRE_NOTHROW(output = f.router.execute(*input, default_stream()));
+      f.router.sink(*output, default_stream());
+      output.reset();
+      // The consumer takes the task's output before the next task runs.
+      for (std::size_t partition = 0; partition < f.consumer_repo.num_partitions(); ++partition) {
+        while (auto batch = f.consumer_repo.pop_next_data_batch(partition)) {
+          received += static_cast<std::size_t>(sirius::get_cudf_table_view(*batch).num_rows());
+        }
+      }
+      ++tasks;
+    }
+    CHECK(tasks == 2);
+    CHECK(received == 2 * std::size_t{rows});
+  }
+
+  // Batches that are a small part of the GPU are still taken together, up to an eighth of what it
+  // may use (25.9 MB here): two of 10 MB, not three.
+  grouped_partition_fixture f(partition_spec{{0}});
+  fixture_with_budget(f);
+  for (int i = 0; i < 3; ++i) {
+    f.input.add_data_batch(batch_of(2'500'000));
+  }
+  std::vector<std::size_t> claimed;
+  while (auto input = f.router.get_next_task_input_data()) {
+    claimed.push_back(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size());
+  }
+  CHECK(claimed == std::vector<std::size_t>{2, 1});
+}
+
 TEST_CASE("a PARTITION that keeps a single key's order takes one batch per task",
           "[physical_partition][partition_input_group]")
 {

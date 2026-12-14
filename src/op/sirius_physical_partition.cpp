@@ -505,7 +505,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   // moves a strings column to 64-bit offsets. A batch's size can be an estimate (a projection's
   // view), so hash_partition() checks the characters again. Neither bounds a dictionary carrier
   // that concatenate_carriers() decodes: its strings can be larger than the group.
-  auto const group_bytes =
+  auto group_bytes =
     std::min<uint64_t>(operator_options().concat_batch_bytes,
                        static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()));
   if (!routing || routing->mode != partition_mode::hash ||
@@ -545,6 +545,14 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
       bytes       = memory::saturating_add(bytes, batch_bytes);
       // A first batch that could not be read is a task of its own.
       if (group_space == nullptr) { break; }
+      // A task holds its inputs, a reordered copy of each and its outputs at once, about three
+      // times its group, and a retry after an out-of-memory holds the same group again. A group
+      // on a GPU therefore stays under an eighth of what that GPU may use: batches that fit one
+      // at a time never fail for being taken together.
+      if (group.size() == 1 && group_space->get_tier() == cucascade::memory::Tier::GPU &&
+          group_space->get_max_memory() > 0) {
+        group_bytes = std::min<uint64_t>(group_bytes, group_space->get_max_memory() / 8);
+      }
     }
   }
   if (group.empty()) { return nullptr; }
