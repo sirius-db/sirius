@@ -29,6 +29,11 @@ namespace sirius::op {
 
 namespace {
 
+template <class... Ts>
+struct overloaded : Ts... {
+  using Ts::operator()...;
+};
+
 std::pair<__int128_t, __int128_t> key_type_limits(cudf::data_type type)
 {
   using cudf::type_id;
@@ -75,13 +80,150 @@ bool has_group_prefix(window_key_tuple const& key, window_key_tuple const& group
   return compare_group_prefix(key, group_key) == std::strong_ordering::equal;
 }
 
-std::optional<__int128_t> signed_rows_offset(frame_bound const& bound)
+window_key_tuple with_order_value(window_key_tuple group_key, window_key_value order_val)
 {
-  if (std::holds_alternative<frame_unbounded>(bound)) { return std::nullopt; }
-  if (std::holds_alternative<frame_current_row>(bound)) { return 0; }
-  auto const& offset = std::get<frame_row_offset>(bound);
-  return offset.preceding ? -static_cast<__int128_t>(offset.rows)
-                          : static_cast<__int128_t>(offset.rows);
+  group_key.push_back(std::move(order_val));
+  return group_key;
+}
+
+struct outward_rows {
+  bool needed = false;
+  std::optional<__int128_t> limit;  // nullopt means unbounded
+};
+
+outward_rows rows_needed_on_side(frame_bound const& bound, bool is_preceding)
+{
+  if (std::holds_alternative<frame_unbounded>(bound)) { return {true, std::nullopt}; }
+  if (auto const* off = std::get_if<frame_row_offset>(&bound);
+      off && off->preceding == is_preceding && off->rows > 0) {
+    return {true, static_cast<__int128_t>(off->rows)};
+  }
+  return {};
+}
+
+void plan_rows_side(std::span<window_range_descriptor const> descriptors,
+                    std::size_t primary_index,
+                    window_key_tuple const& group_key,
+                    frame_bound const& bound,
+                    bool is_preceding,
+                    std::vector<window_slice_request>& out)
+{
+  auto [needed, remaining] = rows_needed_on_side(bound, is_preceding);
+  if (!needed) { return; }
+
+  auto const step_batch = [&](std::size_t b) -> bool {
+    if (remaining && *remaining <= 0) { return false; }
+    auto const& desc     = descriptors[b];
+    auto const& near_key = is_preceding ? desc.last_key : desc.first_key;
+    auto const& far_key  = is_preceding ? desc.first_key : desc.last_key;
+    if (!has_group_prefix(near_key, group_key)) { return false; }
+    if (!has_group_prefix(far_key, group_key)) {
+      std::optional<cudf::size_type> cap;
+      if (remaining) {
+        cap = static_cast<cudf::size_type>(
+          std::min<__int128_t>(*remaining, static_cast<__int128_t>(desc.rows)));
+      }
+      out.emplace_back(b, window_slice_request::group_boundary{group_key, is_preceding, cap});
+      return false;
+    }
+    if (!remaining || *remaining >= desc.rows) {
+      out.emplace_back(b, window_slice_request::whole_batch{});
+      if (remaining) { *remaining -= desc.rows; }
+      return true;
+    }
+    auto const take  = static_cast<cudf::size_type>(*remaining);
+    auto const slice = is_preceding
+                         ? window_slice_request::row_subrange{desc.rows - take, desc.rows}
+                         : window_slice_request::row_subrange{0, take};
+    out.emplace_back(b, slice);
+    return false;
+  };
+
+  if (is_preceding) {
+    for (std::size_t b = primary_index; b-- > 0 && step_batch(b);) {}
+  } else {
+    for (std::size_t b = primary_index + 1; b < descriptors.size() && step_batch(b); ++b) {}
+  }
+}
+
+void add_key_interval_requests(std::span<window_range_descriptor const> descriptors,
+                               window_key_spec const& spec,
+                               std::size_t b_begin,
+                               std::size_t b_end,
+                               window_key_tuple const& group_key,
+                               std::optional<window_key_tuple> const& lower,
+                               std::optional<window_key_tuple> const& upper,
+                               std::vector<window_slice_request>& out)
+{
+  if (lower && upper && compare_window_keys(spec, *lower, *upper) > 0) { return; }
+  for (std::size_t b = b_begin; b < b_end; ++b) {
+    auto const& desc = descriptors[b];
+    if (compare_group_prefix(desc.last_key, group_key) < 0 ||
+        compare_group_prefix(desc.first_key, group_key) > 0) {
+      continue;
+    }
+    if (lower && compare_window_keys(spec, desc.last_key, *lower) < 0) { continue; }
+    if (upper && compare_window_keys(spec, desc.first_key, *upper) > 0) { continue; }
+    bool const starts_inside = lower ? compare_window_keys(spec, desc.first_key, *lower) >= 0
+                                     : has_group_prefix(desc.first_key, group_key);
+    bool const ends_inside   = upper ? compare_window_keys(spec, desc.last_key, *upper) <= 0
+                                     : has_group_prefix(desc.last_key, group_key);
+    if (starts_inside && ends_inside) {
+      out.emplace_back(b, window_slice_request::whole_batch{});
+    } else {
+      out.emplace_back(b, window_slice_request::key_range{group_key, lower, upper});
+    }
+  }
+}
+
+void plan_offset_range_side(std::span<window_range_descriptor const> descriptors,
+                            window_key_spec const& spec,
+                            std::size_t primary_index,
+                            window_key_tuple const& near_group,
+                            bool single_group,
+                            framed_window_plan::offset_range_frame const& range,
+                            bool is_preceding,
+                            std::vector<window_slice_request>& out)
+{
+  using kind             = framed_window_plan::range_endpoint::kind;
+  auto const b_begin     = is_preceding ? std::size_t{0} : primary_index + 1;
+  auto const b_end       = is_preceding ? primary_index : descriptors.size();
+  auto const& cursor     = descriptors[primary_index];
+  auto const& near_val   = is_preceding ? cursor.first_key.back() : cursor.last_key.back();
+  auto const& far_val    = is_preceding ? cursor.last_key.back() : cursor.first_key.back();
+  auto const& outward_ep = is_preceding ? range.start : range.end;
+  auto const& inward_ep  = is_preceding ? range.end : range.start;
+
+  if (near_val.is_null()) {
+    if (outward_ep.type == kind::unbounded && !range.clamp_reversed) {
+      add_key_interval_requests(
+        descriptors, spec, b_begin, b_end, near_group, std::nullopt, std::nullopt, out);
+    } else {
+      auto const nk = with_order_value(near_group, {range.key_type, std::monostate{}});
+      add_key_interval_requests(descriptors, spec, b_begin, b_end, near_group, nk, nk, out);
+    }
+    return;
+  }
+  if (range.clamp_reversed) { return; }
+
+  auto const dir = spec.order.directions.at(0);
+  std::optional<window_key_tuple> outward_bound;
+  if (outward_ep.type != kind::unbounded) {
+    auto val = offset_range_endpoint_value(near_val, outward_ep, /*is_start=*/is_preceding, dir);
+    if (!val) { return; }
+    outward_bound = with_order_value(near_group, std::move(*val));
+  }
+
+  std::optional<window_key_tuple> inward_bound;
+  if (single_group && !far_val.is_null() && inward_ep.type != kind::unbounded) {
+    auto val = offset_range_endpoint_value(far_val, inward_ep, /*is_start=*/!is_preceding, dir);
+    if (!val) { return; }
+    inward_bound = with_order_value(near_group, std::move(*val));
+  }
+
+  auto const& lo = is_preceding ? outward_bound : inward_bound;
+  auto const& hi = is_preceding ? inward_bound : outward_bound;
+  add_key_interval_requests(descriptors, spec, b_begin, b_end, near_group, lo, hi, out);
 }
 
 cudf::size_type device_bound(cudf::table_view haystack_keys,
@@ -191,194 +333,35 @@ std::vector<window_slice_request> plan_primary_ghost_requests(
   std::size_t const n     = descriptors.size();
 
   std::vector<window_slice_request> requests;
-  auto const add = [&](std::size_t b, window_slice_request::kind_t kind) {
-    requests.push_back({b, std::move(kind)});
-  };
-
-  auto const add_closed_key_interval = [&](std::size_t b_begin,
-                                           std::size_t b_end,
-                                           window_key_tuple const& group_key,
-                                           std::optional<window_key_tuple> const& lower,
-                                           std::optional<window_key_tuple> const& upper) {
-    if (lower && upper && compare_window_keys(spec, *lower, *upper) > 0) { return; }
-    for (std::size_t b = b_begin; b < b_end; ++b) {
-      auto const& desc = descriptors[b];
-      if (compare_group_prefix(desc.last_key, group_key) < 0 ||
-          compare_group_prefix(desc.first_key, group_key) > 0) {
-        continue;
-      }
-      if (lower && compare_window_keys(spec, desc.last_key, *lower) < 0) { continue; }
-      if (upper && compare_window_keys(spec, desc.first_key, *upper) > 0) { continue; }
-      bool const starts_inside = lower ? compare_window_keys(spec, desc.first_key, *lower) >= 0
-                                       : has_group_prefix(desc.first_key, group_key);
-      bool const ends_inside   = upper ? compare_window_keys(spec, desc.last_key, *upper) <= 0
-                                       : has_group_prefix(desc.last_key, group_key);
-      if (starts_inside && ends_inside) {
-        add(b, window_slice_request::whole_batch{});
-      } else {
-        add(b, window_slice_request::key_range{group_key, lower, upper});
-      }
-    }
-  };
-
   for (auto const& frame : plan.frames) {
-    if (std::holds_alternative<framed_window_plan::empty_frame>(frame.strategy)) { continue; }
-
-    if (std::holds_alternative<framed_window_plan::rows_frame>(frame.strategy)) {
-      auto const start_rel = signed_rows_offset(frame.definition.start);
-      auto const end_rel   = signed_rows_offset(frame.definition.end);
-
-      if (!start_rel || *start_rel < 0) {
-        std::optional<__int128_t> remaining =
-          start_rel ? std::optional<__int128_t>{-*start_rel} : std::nullopt;
-        for (std::size_t b = primary_index; b-- > 0;) {
-          if (remaining && *remaining <= 0) { break; }
-          auto const& desc = descriptors[b];
-          if (!has_group_prefix(desc.last_key, g_first)) { break; }
-          if (has_group_prefix(desc.first_key, g_first)) {
-            if (!remaining || *remaining >= desc.rows) {
-              add(b, window_slice_request::whole_batch{});
-              if (remaining) { *remaining -= desc.rows; }
-            } else {
-              auto const take = static_cast<cudf::size_type>(*remaining);
-              add(b, window_slice_request::row_subrange{desc.rows - take, desc.rows});
-              break;
-            }
-          } else {
-            std::optional<cudf::size_type> cap;
-            if (remaining) {
-              cap = static_cast<cudf::size_type>(
-                std::min<__int128_t>(*remaining, static_cast<__int128_t>(desc.rows)));
-            }
-            add(b, window_slice_request::group_boundary{g_first, true, cap});
-            break;
-          }
-        }
-      }
-
-      if (!end_rel || *end_rel > 0) {
-        std::optional<__int128_t> remaining = end_rel;
-        for (std::size_t b = primary_index + 1; b < n; ++b) {
-          if (remaining && *remaining <= 0) { break; }
-          auto const& desc = descriptors[b];
-          if (!has_group_prefix(desc.first_key, g_last)) { break; }
-          if (has_group_prefix(desc.last_key, g_last)) {
-            if (!remaining || *remaining >= desc.rows) {
-              add(b, window_slice_request::whole_batch{});
-              if (remaining) { *remaining -= desc.rows; }
-            } else {
-              auto const take = static_cast<cudf::size_type>(*remaining);
-              add(b, window_slice_request::row_subrange{0, take});
-              break;
-            }
-          } else {
-            std::optional<cudf::size_type> cap;
-            if (remaining) {
-              cap = static_cast<cudf::size_type>(
-                std::min<__int128_t>(*remaining, static_cast<__int128_t>(desc.rows)));
-            }
-            add(b, window_slice_request::group_boundary{g_last, false, cap});
-            break;
-          }
-        }
-      }
-      continue;
-    }
-
-    if (auto const* peer = std::get_if<framed_window_plan::peer_range_frame>(&frame.strategy)) {
-      using kind = framed_window_plan::range_endpoint::kind;
-      if (peer->start.type == kind::unbounded) {
-        add_closed_key_interval(0, primary_index, g_first, std::nullopt, std::nullopt);
-      } else {
-        add_closed_key_interval(0, primary_index, g_first, cursor.first_key, cursor.first_key);
-      }
-      if (peer->end.type == kind::unbounded) {
-        add_closed_key_interval(primary_index + 1, n, g_last, std::nullopt, std::nullopt);
-      } else {
-        add_closed_key_interval(primary_index + 1, n, g_last, cursor.last_key, cursor.last_key);
-      }
-      continue;
-    }
-
-    auto const& range = std::get<framed_window_plan::offset_range_frame>(frame.strategy);
-    using kind        = framed_window_plan::range_endpoint::kind;
-    auto const dir    = spec.order.directions.at(0);
-    auto const [min_rep, max_rep] = key_type_limits(range.key_type);
-
-    auto const with_order = [](window_key_tuple group, window_key_value order_val) {
-      group.push_back(std::move(order_val));
-      return group;
-    };
-    auto const null_key = [&](window_key_tuple const& group) {
-      return with_order(group, {range.key_type, std::monostate{}});
-    };
-    auto const first_non_null_key = [&](window_key_tuple const& group) {
-      return with_order(group, {range.key_type, dir == cudf::order::ASCENDING ? min_rep : max_rep});
-    };
-    auto const last_non_null_key = [&](window_key_tuple const& group) {
-      return with_order(group, {range.key_type, dir == cudf::order::ASCENDING ? max_rep : min_rep});
-    };
-    auto const endpoint_key = [&](window_key_tuple const& group,
-                                  window_key_value const& k,
-                                  framed_window_plan::range_endpoint const& ep,
-                                  bool is_start) -> std::optional<window_key_tuple> {
-      auto val = offset_range_endpoint_value(k, ep, is_start, dir);
-      if (!val) { return std::nullopt; }
-      return with_order(group, std::move(*val));
-    };
-
-    auto const& k_first   = cursor.first_key.back();
-    auto const& k_last    = cursor.last_key.back();
-    bool const first_null = k_first.is_null();
-    bool const last_null  = k_last.is_null();
-
-    // Preceding reach in `0 .. primary_index` (group `g_first`).
-    if (first_null) {
-      if (range.start.type == kind::unbounded && !range.clamp_reversed) {
-        add_closed_key_interval(0, primary_index, g_first, std::nullopt, std::nullopt);
-      } else {
-        auto const nk = null_key(g_first);
-        add_closed_key_interval(0, primary_index, g_first, nk, nk);
-      }
-    } else if (!range.clamp_reversed) {
-      bool valid = true;
-      std::optional<window_key_tuple> lo;
-      if (range.start.type != kind::unbounded) {
-        lo    = endpoint_key(g_first, k_first, range.start, true);
-        valid = lo.has_value();
-      }
-      std::optional<window_key_tuple> hi = last_non_null_key(g_first);
-      if (valid && single_group && !last_null && range.end.type != kind::unbounded) {
-        hi    = endpoint_key(g_first, k_last, range.end, false);
-        valid = hi.has_value();
-      }
-      if (valid) { add_closed_key_interval(0, primary_index, g_first, lo, hi); }
-    }
-
-    // Following reach in `primary_index + 1 .. n` (group `g_last`).
-    if (last_null) {
-      if (range.end.type == kind::unbounded && !range.clamp_reversed) {
-        add_closed_key_interval(primary_index + 1, n, g_last, std::nullopt, std::nullopt);
-      } else {
-        auto const nk = null_key(g_last);
-        add_closed_key_interval(primary_index + 1, n, g_last, nk, nk);
-      }
-    } else if (!range.clamp_reversed) {
-      bool valid                         = true;
-      std::optional<window_key_tuple> lo = first_non_null_key(g_last);
-      if (single_group && !first_null && range.start.type != kind::unbounded) {
-        lo    = endpoint_key(g_last, k_first, range.start, true);
-        valid = lo.has_value();
-      }
-      std::optional<window_key_tuple> hi;
-      if (valid && range.end.type != kind::unbounded) {
-        hi    = endpoint_key(g_last, k_last, range.end, false);
-        valid = hi.has_value();
-      }
-      if (valid) { add_closed_key_interval(primary_index + 1, n, g_last, lo, hi); }
-    }
+    std::visit(
+      overloaded{
+        [](framed_window_plan::empty_frame const&) {},
+        [&](framed_window_plan::rows_frame const&) {
+          plan_rows_side(
+            descriptors, primary_index, g_first, frame.definition.start, true, requests);
+          plan_rows_side(descriptors, primary_index, g_last, frame.definition.end, false, requests);
+        },
+        [&](framed_window_plan::peer_range_frame const& peer) {
+          using kind = framed_window_plan::range_endpoint::kind;
+          auto const pre =
+            peer.start.type == kind::unbounded ? std::nullopt : std::optional{cursor.first_key};
+          auto const post =
+            peer.end.type == kind::unbounded ? std::nullopt : std::optional{cursor.last_key};
+          add_key_interval_requests(
+            descriptors, spec, 0, primary_index, g_first, pre, pre, requests);
+          add_key_interval_requests(
+            descriptors, spec, primary_index + 1, n, g_last, post, post, requests);
+        },
+        [&](framed_window_plan::offset_range_frame const& range) {
+          plan_offset_range_side(
+            descriptors, spec, primary_index, g_first, single_group, range, true, requests);
+          plan_offset_range_side(
+            descriptors, spec, primary_index, g_last, single_group, range, false, requests);
+        },
+      },
+      frame.strategy);
   }
-
   return requests;
 }
 
@@ -430,59 +413,58 @@ std::vector<std::pair<cudf::size_type, cudf::size_type>> resolve_batch_slices_on
   intervals.reserve(requests.size());
 
   for (auto const& kind : requests) {
-    if (auto const* sub = std::get_if<window_slice_request::row_subrange>(&kind)) {
-      intervals.emplace_back(sub->begin_row, sub->end_row);
-    } else if (auto const* gb = std::get_if<window_slice_request::group_boundary>(&kind)) {
-      auto const group_view = active_batch_table.select(spec.group_columns);
-      if (gb->suffix) {
-        auto lb =
-          gb->group_key.empty()
-            ? 0
-            : device_bound(group_view, gb->group_key, group_orders, group_nulls, false, stream, mr);
-        if (gb->max_rows && num_rows - lb > *gb->max_rows) { lb = num_rows - *gb->max_rows; }
-        intervals.emplace_back(lb, num_rows);
-      } else {
-        auto ub =
-          gb->group_key.empty()
-            ? num_rows
-            : device_bound(group_view, gb->group_key, group_orders, group_nulls, true, stream, mr);
-        if (gb->max_rows && ub > *gb->max_rows) { ub = *gb->max_rows; }
-        intervals.emplace_back(0, ub);
-      }
-    } else {
-      auto const& kr       = std::get<window_slice_request::key_range>(kind);
-      auto const full_view = active_batch_table.select(full_cols);
-      cudf::size_type lo   = 0;
-      if (kr.lower) {
-        if (compare_window_keys(spec, source_desc.first_key, *kr.lower) < 0) {
-          lo = device_bound(full_view, *kr.lower, full_orders, full_nulls, false, stream, mr);
-        }
-      } else if (!kr.group_key.empty() && !has_group_prefix(source_desc.first_key, kr.group_key)) {
-        lo = device_bound(active_batch_table.select(spec.group_columns),
-                          kr.group_key,
-                          group_orders,
-                          group_nulls,
-                          false,
-                          stream,
-                          mr);
-      }
+    std::visit(
+      overloaded{
+        [](window_slice_request::whole_batch const&) {},
+        [&](window_slice_request::row_subrange const& sub) {
+          intervals.emplace_back(sub.begin_row, sub.end_row);
+        },
+        [&](window_slice_request::group_boundary const& gb) {
+          auto const group_view = active_batch_table.select(spec.group_columns);
+          if (gb.suffix) {
+            auto lb = gb.group_key.empty()
+                        ? 0
+                        : device_bound(
+                            group_view, gb.group_key, group_orders, group_nulls, false, stream, mr);
+            if (gb.max_rows && num_rows - lb > *gb.max_rows) { lb = num_rows - *gb.max_rows; }
+            intervals.emplace_back(lb, num_rows);
+          } else {
+            auto ub = gb.group_key.empty()
+                        ? num_rows
+                        : device_bound(
+                            group_view, gb.group_key, group_orders, group_nulls, true, stream, mr);
+            if (gb.max_rows && ub > *gb.max_rows) { ub = *gb.max_rows; }
+            intervals.emplace_back(0, ub);
+          }
+        },
+        [&](window_slice_request::key_range const& kr) {
+          auto const full_view  = active_batch_table.select(full_cols);
+          auto const group_view = active_batch_table.select(spec.group_columns);
+          cudf::size_type lo    = 0;
+          if (kr.lower) {
+            if (compare_window_keys(spec, source_desc.first_key, *kr.lower) < 0) {
+              lo = device_bound(full_view, *kr.lower, full_orders, full_nulls, false, stream, mr);
+            }
+          } else if (!kr.group_key.empty() &&
+                     !has_group_prefix(source_desc.first_key, kr.group_key)) {
+            lo =
+              device_bound(group_view, kr.group_key, group_orders, group_nulls, false, stream, mr);
+          }
 
-      cudf::size_type hi = num_rows;
-      if (kr.upper) {
-        if (compare_window_keys(spec, source_desc.last_key, *kr.upper) > 0) {
-          hi = device_bound(full_view, *kr.upper, full_orders, full_nulls, true, stream, mr);
-        }
-      } else if (!kr.group_key.empty() && !has_group_prefix(source_desc.last_key, kr.group_key)) {
-        hi = device_bound(active_batch_table.select(spec.group_columns),
-                          kr.group_key,
-                          group_orders,
-                          group_nulls,
-                          true,
-                          stream,
-                          mr);
-      }
-      intervals.emplace_back(lo, hi);
-    }
+          cudf::size_type hi = num_rows;
+          if (kr.upper) {
+            if (compare_window_keys(spec, source_desc.last_key, *kr.upper) > 0) {
+              hi = device_bound(full_view, *kr.upper, full_orders, full_nulls, true, stream, mr);
+            }
+          } else if (!kr.group_key.empty() &&
+                     !has_group_prefix(source_desc.last_key, kr.group_key)) {
+            hi =
+              device_bound(group_view, kr.group_key, group_orders, group_nulls, true, stream, mr);
+          }
+          intervals.emplace_back(lo, hi);
+        },
+      },
+      kind);
   }
 
   intervals.erase(
