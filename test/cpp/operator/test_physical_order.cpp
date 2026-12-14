@@ -1073,6 +1073,38 @@ TEST_CASE("sirius_physical_order coalescing starts a run only within what its GP
   CHECK(sort.sorted_run(*second) == std::vector<int64_t>{4, 5, 6});
 }
 
+TEST_CASE("sirius_physical_order retries a claimed group as separate runs and releases its claim",
+          "[physical_order][coalesce]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space);
+
+  auto limits                 = limits_of(std::size_t{1} << 30);
+  limits.max_run_rows         = 6;
+  limits.max_concurrent_bytes = 1;
+  coalescing_sort sort(limits);
+  auto& op = sort.op;
+  op.push_data_batch("default", make_1col_batch(*space, {5, 1, 9}));
+  op.push_data_batch("default", make_1col_batch(*space, {4, 8, 2}));
+  op.push_data_batch("default", make_1col_batch(*space, {7, 3, 6}));
+  op.push_data_batch("default", make_1col_batch(*space, {10, 12, 11}));
+  auto input = op.get_next_task_input_data();
+  REQUIRE(input);
+  REQUIRE(coalescing_sort::batches_of(*input).size() == 2);
+  CHECK(op.get_next_task_input_data() == nullptr);
+
+  input->set_delivery({.original_task_id = 1, .retry_count = 1});
+  auto output         = op.execute(*input, cudf::get_default_stream());
+  auto const& batches = coalescing_sort::batches_of(*output);
+  REQUIRE(batches.size() == 2);
+  CHECK(copy_column_to_host<int64_t>(sirius::get_cudf_table_view(*batches[0]).column(0)) ==
+        std::vector<int64_t>{1, 5, 9});
+  CHECK(copy_column_to_host<int64_t>(sirius::get_cudf_table_view(*batches[1]).column(0)) ==
+        std::vector<int64_t>{2, 4, 8});
+  CHECK(op.counters().concatenated_bytes == 0);
+  REQUIRE(op.get_next_task_input_data());
+}
+
 TEST_CASE("sirius_physical_order reports a backlog of unsorted input", "[physical_order][coalesce]")
 {
   auto* space = get_default_gpu_space();
