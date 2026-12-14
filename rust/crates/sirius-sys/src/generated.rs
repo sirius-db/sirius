@@ -81,6 +81,8 @@ pub const SIRIUS_NODE_PARQUET_SPLIT_SCAN: _bindgen_ty_3 = 9;
 pub const SIRIUS_NODE_EXCHANGE_SINK: _bindgen_ty_3 = 10;
 pub const SIRIUS_NODE_EXCHANGE_SOURCE: _bindgen_ty_3 = 11;
 pub const SIRIUS_NODE_OUTPUT: _bindgen_ty_3 = 12;
+pub const SIRIUS_NODE_RUNTIME_FILTER_SINK: _bindgen_ty_3 = 13;
+pub const SIRIUS_NODE_RUNTIME_FILTER_SOURCE: _bindgen_ty_3 = 14;
 pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;
@@ -388,6 +390,13 @@ const _: () = {
         "Offset of field: sirius_port::state_count",
     ][::core::mem::offset_of!(sirius_port, state_count) - 48usize];
 };
+/** What the source end of a runtime filter waits for. NEVER: its input starts at once and the
+ filter applies to the rows read after it arrives. BUILD: the node produces no row before the
+ sink of the filter has its input complete.*/
+pub type sirius_filter_wait = u32;
+pub const SIRIUS_FILTER_WAIT_NEVER: _bindgen_ty_15 = 0;
+pub const SIRIUS_FILTER_WAIT_BUILD: _bindgen_ty_15 = 1;
+pub type _bindgen_ty_15 = ::core::ffi::c_uint;
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
     /** Acquire another owning reference without allocating. A null handle is allowed.
@@ -1069,6 +1078,44 @@ unsafe extern "C" {
         input: *const sirius_plan_node,
         name: *const ::core::ffi::c_char,
         name_size: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** The sink of runtime filter filter_id: lets every row of input pass, and gives the filter the
+ values of column once its input is complete. The node keeps its input's schema. column is a
+ zero-based column of input.
+
+ A filter id names one filter port of an execution: one sink gives the filter its values, and
+ any number of sources, in any plan of the execution, apply it. The contract of the port is
+ the type of the column. Construction checks neither that contract nor that a sink and a
+ source of one id are in one plan, and it accepts either node over any input: which positions
+ an engine runs is not checked here. input and out_node must not be NULL.
+ ```c
+ sirius_plan_node *held = NULL;
+ sirius_status status = sirius_plan_runtime_filter_sink(orders, 5, 0, &held, NULL);
+ ```*/
+    pub fn sirius_plan_runtime_filter_sink(
+        input: *const sirius_plan_node,
+        filter_id: u32,
+        column: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** A source of runtime filter filter_id: keeps the rows of input whose column can match a value
+ the filter holds. It can let extra rows pass and never drops a row that matches. The node
+ keeps its input's schema. column is a zero-based column of input, and wait is one of the two
+ values of sirius_filter_wait; any other is refused. The filter id is that of
+ sirius_plan_runtime_filter_sink(). input and out_node must not be NULL.
+ ```c
+ sirius_plan_node *kept = NULL;
+ sirius_status status =
+   sirius_plan_runtime_filter_source(lines, 5, 0, SIRIUS_FILTER_WAIT_BUILD, &kept, NULL);
+ ```*/
+    pub fn sirius_plan_runtime_filter_source(
+        input: *const sirius_plan_node,
+        filter_id: u32,
+        column: usize,
+        wait: sirius_filter_wait,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;

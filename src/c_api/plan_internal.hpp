@@ -187,6 +187,17 @@ struct output {
   owner<sirius_plan_node> input;
   std::string name;
 };
+struct runtime_filter_sink {
+  owner<sirius_plan_node> input;
+  uint32_t filter_id;
+  size_t column;
+};
+struct runtime_filter_source {
+  owner<sirius_plan_node> input;
+  uint32_t filter_id;
+  size_t column;
+  sirius_filter_wait wait;
+};
 inline constexpr size_t max_depth = 256;
 }  // namespace sirius::c_api::plan
 
@@ -244,7 +255,9 @@ struct sirius_plan_node {
                                   sirius::c_api::plan::sort,
                                   sirius::c_api::plan::hash_join,
                                   sirius::c_api::plan::top_n,
-                                  sirius::c_api::plan::nested_loop_join>;
+                                  sirius::c_api::plan::nested_loop_join,
+                                  sirius::c_api::plan::runtime_filter_sink,
+                                  sirius::c_api::plan::runtime_filter_source>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;
