@@ -63,6 +63,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -225,14 +226,13 @@ std::shared_ptr<cucascade::data_batch> gpu_batch(std::unique_ptr<cudf::table> ta
   return batch;
 }
 
-/// One million rows, one column per default plan: a run of INT64s (delta -> rle), sorted
+/// One million rows by default, one column per default plan: a run of INT64s (delta -> rle), sorted
 /// INT64 keys (delta -> bitpack), nullable small INT32s, DECIMAL(38,2) values (bitpack), a
 /// low-cardinality string column (dictionary) and a nullable high-cardinality string
 /// column with empty values (str_split).
-std::unique_ptr<cudf::table> compressible_table()
+std::unique_ptr<cudf::table> compressible_table(std::size_t rows = 1'000'000)
 {
-  constexpr std::size_t rows = 1'000'000;
-  auto stream                = utils::default_stream();
+  auto stream = utils::default_stream();
 
   std::vector<std::int64_t> keys(rows);
   std::iota(keys.begin(), keys.end(), std::int64_t{1'000'000});
@@ -1397,6 +1397,105 @@ TEST_CASE("spill compression: restore timing", "[.restore_bench]")
         ms.front(),
         ms.back(),
         bytes / 1e6 / median);
+    }
+  }
+}
+
+TEST_CASE("spill compression: spill and restore timing across threads", "[.pool_bench]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto* gpu_mr   = env().gpu->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  auto& registry = sirius::converter_registry::get();
+  constexpr std::size_t nbatches = 8;
+  std::vector<rmm::cuda_stream> streams(nbatches);
+
+  auto run = [&](std::size_t threads, bool report) {
+    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+    std::vector<table_digest> expected;
+    std::size_t bytes = 0;
+    for (std::size_t b = 0; b < nbatches; ++b) {
+      batches.push_back(gpu_batch(compressible_table(500'000)));
+      expected.push_back(digest(*batches.back()));
+      bytes += batches.back()->to_read_only().get_data()->get_size_in_bytes();
+    }
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    auto parallel = [&](auto&& body) {
+      std::atomic<std::size_t> next{0};
+      std::vector<std::thread> workers;
+      auto const start = std::chrono::steady_clock::now();
+      for (std::size_t t = 0; t < threads; ++t) {
+        workers.emplace_back([&, t] {
+          for (std::size_t i; (i = next.fetch_add(1)) < nbatches;) {
+            body(i, streams[t]);
+          }
+          streams[t].synchronize();
+        });
+      }
+      for (auto& w : workers) {
+        w.join();
+      }
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+        .count();
+    };
+    std::atomic<int> failed{0};
+    std::atomic<int> uncompressed{0};
+    auto const spill_ms = parallel([&](std::size_t i, rmm::cuda_stream& s) {
+      sirius::convertible_data_batch convertible(batches[i]);
+      if (!convertible.convert({env().host}, s, *env().mgr, true).has_value()) {
+        failed.fetch_add(1);
+      } else if (!holds<sirius::compressed_host_representation>(*batches[i])) {
+        uncompressed.fetch_add(1);
+      }
+    });
+    INFO("threads " << threads << ", uncompressed " << uncompressed.load());
+    REQUIRE(failed.load() == 0);
+    REQUIRE(uncompressed.load() == 0);
+    std::vector<table_digest> restored_digests(nbatches);
+    auto const restore_ms = parallel([&](std::size_t i, rmm::cuda_stream& s) {
+      auto ro           = batches[i]->to_read_only();
+      auto const* host  = ro.get_data();
+      auto const needed = host->get_uncompressed_data_size_in_bytes() * 6 / 5;
+      std::unique_ptr<cucascade::memory::reservation> reservation;
+      while ((reservation = env().gpu->make_reservation_or_null(needed)) == nullptr) {
+        std::this_thread::yield();
+      }
+      if (!gpu_mr->attach_reservation_to_tracker(s, std::move(reservation))) {
+        failed.fetch_add(1);
+        return;
+      }
+      auto restored = registry.convert<cucascade::gpu_table_representation>(*host, env().gpu, s);
+      s.synchronize();
+      if (!report) {
+        restored_digests[i] =
+          digest(restored->cast<cucascade::gpu_table_representation>().get_table_view());
+      }
+      restored.reset();
+      s.synchronize();
+      gpu_mr->reset_stream_reservation(s);
+    });
+    REQUIRE(failed.load() == 0);
+    if (!report) {
+      for (std::size_t i = 0; i < nbatches; ++i) {
+        CHECK(restored_digests[i] == expected[i]);
+      }
+      return;
+    }
+    std::printf(
+      "POOL threads=%zu batches=%zu uncompressed=%.1f MB spill=%.2f ms (%.1f GB/s) "
+      "restore=%.2f ms (%.1f GB/s)\n",
+      threads,
+      nbatches,
+      bytes / 1e6,
+      spill_ms,
+      bytes / 1e6 / spill_ms,
+      restore_ms,
+      bytes / 1e6 / restore_ms);
+  };
+  run(2, false);
+  for (int rep = 0; rep < 3; ++rep) {
+    for (std::size_t threads : {1, 2, 4, 8}) {
+      run(threads, true);
     }
   }
 }
