@@ -39,17 +39,18 @@ sirius:
 
 ### Workers and memory spaces
 
-A worker is bound to one endpoint. It uses that device's GPU memory space and the HOST space of the
-device's NUMA node. Two things follow from the bindings, not from the plan:
+`Bindings::local()` places each worker of a plan on one of this context's GPUs. A worker uses that
+GPU's memory space and the HOST space of the GPU's NUMA node. Two things follow from the bindings:
 
-- Within one engine, workers on GPUs of the same NUMA node can share a HOST space. On the cluster from the
-  [running example](../part-3/00-running-example.md), if host A's two GPUs sit on one NUMA node,
-  `compute#0` and `compute#1` spill into the same pinned host memory.
-- Workers that share an endpoint share a GPU pool. `head#0` and `compute#0` both live on host A's
-  GPU 0, so the final gather and a compute stage instance draw on the same reservations.
+- Workers on GPUs of the same NUMA node share a HOST space. On a machine whose GPUs 0 and 1 sit on
+  one NUMA node, `set1#0` and `set1#1` of a four-worker set spill into the same pinned host memory.
+- Workers that share a GPU share its pool. With the one-worker set and the four-worker set of the
+  [running example](../part-3/00-running-example.md), `set0#0` and `set1#0` both live on GPU 0, so
+  the final gather and the work feeding it draw on the same reservations.
 
-The same `compute[4]` plan can use four GPUs on one machine or two GPUs on each of two machines. The
-binding changes both memory sharing and the cost of transfers.
+Every plan that runs in this process shares the same memory spaces, whichever query it belongs to.
+On two machines, each process runs its own plan, and ports join the plans. Each process manages its
+own tiers, and a port edge between them moves rows through the transport.
 
 A chunk loaded with `pin_table` already lives on a particular GPU. With fixed shards, the plan
 assigns the chunk to a logical worker and the bindings later select that worker's GPU. The two
@@ -65,7 +66,9 @@ inputs onto the device. A request is capped at the most the GPU space can grant.
 After a recoverable allocation failure, the executor can save intermediate data and the operator
 index, release its locks and requeue the task for a fresh reservation. Some allocation failures
 raise the task's reservation floor. The normal limit is 100 retries with a 50 ms backoff. After
-exhaustion the query fails. These retries stay within one stage attempt. [GPU
+exhaustion the execution fails. These retries stay inside one execution, and no receiver notices
+them. They are the only retries in the engine: a failed execution is never rerun by Sirius
+([Failure, cancellation and recovery](07-failure-cancellation-and-recovery.md#recovery-belongs-to-the-host)). [GPU
 executor](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/pipeline/gpu_pipeline_executor.cpp)
 
 ## The downgrade executor
@@ -81,6 +84,17 @@ room to materialize it again. The design calls for cancellation checks during lo
 [Downgrade
 executor](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/downgrade/downgrade_executor.cpp)
 
+The memory spaces belong to the process, so the downgrade executor works across every plan that
+runs there. The scheduler runs the tasks of many plans like an async runtime
+([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). A task
+waiting on input yields and holds no reservation, but the batches it will read still wait in a
+repository, and they can be chosen for eviction like any other idle batch. Which plan's idle
+batches go first, and in what order the tasks of concurrent plans get GPU memory, is
+[open](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans).
+A join whose probe side arrives through a port before its
+build side shows why it matters: the probe batches wait, are evicted and spill, and the plan runs
+slower than the same join inside one plan.
+
 ## Every place data waits is a repository
 
 [Rule 7 of the lowering](01-from-plan-to-pipelines.md#the-lowering-rules) gives every
@@ -89,11 +103,11 @@ executor looks in every repository. That covers every place an explicit plan mak
 
 | Why data waits | Where it waits | Example |
 |---|---|---|
-| A blocking input is not complete yet | The repository in front of the blocking node | Q7's join build input |
+| A blocking input is not complete yet | The repository in front of the blocking node | Q7's join build input; probe rows that arrived through a source port before the build side finished |
 | A required value has not arrived | The consumer's input repository; for a decided or range exchange, the router's input repository | Q5's lineitem rows waiting for `d1`; Q6b's rows waiting for `b1` |
 | A receiver consumes more slowly than a sender produces | That receiver's own send and receive repositories | Any hash exchange with skew |
 | A live input produces faster than the plan consumes | The input channel's repository | A live `Input` channel, which comes later |
-| A spooled exchange keeps its output for a retry | The sender's send repository, which is not emptied when its batches are sent | Q4 with `durability=spooled` |
+| A spooled edge holds a sender's output until the sender finished | The sender's send repository, which is not emptied when its batches are sent | Q4's port `x2` with `durability=spooled`, in the orders plan's send repositories |
 
 The second row is the one an explicit plan adds. Rows queue in the router's input repository
 because no destination is known until the value arrives; see
@@ -149,15 +163,15 @@ allocation](https://github.com/sirius-db/sirius/issues/2371)
 
 ## Out-of-core local operators
 
-Spilling handles data that waits, not data that an operator needs all at once. A hash join builds
-a hash table over its whole build input, a sort orders its whole input, and today's `MERGE_SORT`
-and `MERGE_GROUP_BY` concatenate a whole partition before they work on it. None of that fits if
+Spilling handles data that waits. It cannot help with data an operator needs all at once. A hash
+join builds a hash table over its whole build input, a sort orders its whole input, and today's
+`MERGE_SORT` and `MERGE_GROUP_BY` concatenate a whole partition before they work on it. None of that fits if
 the input is larger than GPU memory, and a cuDF column must hold fewer than 2^31 rows in any case.
 
 Today the engine sizes partitions from measured bytes. This routes rows to GPUs and targets an average partition size
 ([Where each decision goes](04-adaptivity-in-the-engine.md#where-each-decision-goes)). In the
 explicit plan the exchange's partition count only routes. With `Partitions::fixed(16)` on
-`compute[4]`, each worker owns four partitions of whatever size the data has, and a skewed key can
+a four-worker set, each worker owns four partitions of whatever size the data has, and a skewed key can
 send most of a table to one worker.
 
 So the engine needs operators that bound their own working set, however the plan routed the rows:
@@ -204,7 +218,7 @@ change. Required state has no such escape.
 
 ## Seeing memory in the report
 
-`ExecutionReport::spills()` lists what moved between tiers, alongside the per-stage and
+`ExecutionReport::spills()` lists what moved between tiers, alongside the per-worker and
 per-exchange records:
 
 ```cpp

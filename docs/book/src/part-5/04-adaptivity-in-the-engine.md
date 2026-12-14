@@ -22,17 +22,18 @@ its `PARTITION` makes the input complete before the operator runs. The operator 
   least `num_gpus * 1.25` times larger. A candidate is replicated only if it also qualifies for
   `BUILD_PROBE`.
 - **Partition count.** Otherwise the "natural" count is the measured bytes divided by a
-  per-partition byte target, rounded up. The GPU-count minimum applies once the input clears the small-table threshold.
+  per-partition byte target, rounded up. The GPU-count minimum applies once the input clears the
+  small-table threshold.
 - **Join algorithm.** `BUILD_PROBE`, which builds one resident hash table per partition, when the
   table fits and the join type allows it; otherwise `STANDARD`.
 - **Placement.** Which GPU each partition runs on.
 
-The choice is applied atomically: the join changes its mode and resizes its port repositories.
-Until then the non-sizing inputs wait, and `partition_exchange::hint` nominates the sizing input
-first.
+The choice is applied atomically: the join changes its mode and resizes the repositories behind
+its operator ports. Until then the non-sizing inputs wait, and `partition_exchange::hint`
+nominates the sizing input first.
 
-The problem is that a decision about where rows go lives inside an operator, where no other
-process can see it.
+The problem is that a decision about where rows go lives inside an operator, where the host can
+neither see nor replay it.
 
 ## Where each decision goes
 
@@ -45,19 +46,20 @@ bindings. The rest stays with the engine.
 | Partition count across GPUs | Worker set size, `Partitions::fixed`, or `Partitions::decided_by` |
 | `BUILD_PROBE` or `STANDARD` | Engine-owned: a local algorithm on one worker |
 | Partition count inside one GPU, for memory | Engine-owned: local sub-partitioning |
-| Placement on GPUs | The default or explicit partition map selects the worker. Bindings select its GPU. |
+| Placement on GPUs | The default or explicit partition map selects the worker. `Bindings::local()` selects its GPU. |
 
 Partition count appears twice because today's count does two jobs. It **routes**: partition *p*
-runs on one GPU, so the count decides which GPU sees which rows. It also **targets an average partition size**:
-a merge or join task processes one whole partition, which is why the count derives from a
-per-partition byte target. `MERGE_GROUP_BY` raises it further so that an average partition holds at
+runs on one GPU, so the count decides which GPU sees which rows. It also **targets an average
+partition size**: a merge or join task processes one whole partition, which is why the count
+derives from a per-partition byte target. `MERGE_GROUP_BY` raises it further so that an average partition holds at
 most 2^30 rows; a cuDF column must hold fewer than 2^31.
 
 The explicit design separates the two. Every sender must agree on how many pieces the *exchange*
-produces, so that count is in the plan. How finely one worker slices its own share to fit in memory
-concerns no other worker, so it stays with the engine.
+produces, so that count is in the plan. On a port the count is part of the port contract, and
+Sirius checks both ends when the edge connects. How finely one worker slices its own share to fit
+in memory concerns no other worker, so it stays with the engine.
 
-The engine then no longer bounds a worker's share: it is whatever the plan routes there. Local
+So the engine does not bound a worker's share: it is whatever the plan routes there. Local
 operators must handle a share larger than GPU memory
 ([Out-of-core local operators](06-memory.md#out-of-core-local-operators)).
 
@@ -71,17 +73,15 @@ toward the broadcast threshold. [Q5 builder and plan](../part-3/05-adaptive-join
    `partition_input_stats` at today's sizing `PARTITION`, but it never blocks: the build rows flow
    on to x2's router, which has no mode yet, and wait in its input repository.
 2. **`s2 = ValueExchange merge s1`** sums the four per-worker counts and delivers the total to
-   every worker of `compute[4]`. Inside one process this is a sum over local channels. Across
-   processes it is the small value collective from
-   [Runtime values in the engine](03-runtime-values-in-the-engine.md), which the engine may reduce
-   as a tree.
+   every worker of the four-worker set. The plan runs in one process, so this is a sum over local
+   channels, as in [Runtime values in the engine](03-runtime-values-in-the-engine.md).
 3. **`d1 = Decide threshold(...)`** is a pure function from `s2` to a label. Each worker evaluates
    it where `choose_layouts` runs today: when a router of a decided exchange first needs a mode.
 4. **The decided exchanges** lower to routers whose mode is unset until `d1` arrives. Both wait on
    the value channel through `on_signal`, so no thread blocks. Under `broadcast`, x2's router
    becomes `partition_mode::broadcast` and x1's router becomes a forward, which inside one process
-   means each probe batch stays on its logical worker. Under `partitioned`, both
-   routers become `partition_mode::hash`.
+   means each probe batch stays on its logical worker. Under `partitioned`, both routers become
+   `partition_mode::hash`.
 
 Inside one worker:
 
@@ -99,8 +99,8 @@ flowchart LR
 `d1` is unknown until the orders side finishes, but the lineitem scan does not wait for it. Its
 batches queue in x1's router input repository, which can spill.
 
-Today's non-sizing inputs wait behind the sizing input the same way. The reason for the wait is now
-a dotted edge in the plan instead of a flag inside `partition_exchange`.
+Today's non-sizing inputs wait behind the sizing input the same way. In the explicit plan, the
+reason for the wait is a dotted edge that anyone reading the plan can see.
 
 ### Every worker computes the same label
 
@@ -131,27 +131,32 @@ On a day with few orders, the join and its inputs in the resolved plan read:
 
 ```text
 Join inner keys=[l_orderkey == o_orderkey] build=right  mode=broadcast_build
-├─ Exchange x1 forward -> compute[4]
-│  └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]  shards=files_round_robin
-└─ Exchange x2 broadcast -> compute[4]
+├─ Exchange x1 forward -> set1[4]
+│  └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
+└─ Exchange x2 broadcast -> set1[4]
    └─ Observe bytes ~> s1
       └─ Filter o_orderdate == 1995-03-15
-         └─ Scan orders [o_orderkey, o_orderdate]  on compute[4]  shards=files_round_robin
+         └─ Scan orders [o_orderkey, o_orderdate]  on set1[4]  shards=files_round_robin
 ```
 
 Comparing two resolved plans would show whether their joins took different paths.
 
 ## Deciding the partition count
 
-Q5's variant decides the partition count instead of the mode: `d2 = Decide partition_count(s2.bytes,
+Q5's variant decides the partition count: `d2 = Decide partition_count(s2.bytes,
 target=1GiB, min=4, max=64)`, used as `partitions=<~d2` on both x1 and x2. The rule is ceil(bytes /
 target), clamped to the range. Today's sizing function also rounds up. It applies its GPU-count
 floor only above a small-table threshold. [Partition
 sizing](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/op/partition/partition_sizing.hpp)
 
 Both sides must use the same Decision (V20), or matching keys would land in different partitions.
-Today the shared `partition_exchange` enforces that inside one process by binding the build and
-probe routers to one decision. V20 checks it across processes.
+Today the shared `partition_exchange` enforces that by binding the build and probe routers to one
+decision. V20 checks it inside a plan, when the plan is built.
+
+A decided exchange never sits on a port: its Decision would have to cross plans. Across processes,
+the partition count of a port is a fixed field of its contract, and Sirius checks both ends when the
+edge connects. A host that wants an adaptive choice across processes measures and decides itself,
+then writes the chosen exchanges into each plan.
 
 ## Lowering Choose
 
@@ -160,21 +165,26 @@ Today's engine has no counterpart to
 once, from one operator tree. Lowering a `Choose` reuses the pieces that decided exchanges need.
 The linked section builds one for Q2 (pricing summary).
 
-- **Every arm is built.** The pipelines, ports, exchange sinks and exchange sources of every arm
-  exist from `prepare`, so handshakes and admission do not depend on the label.
-- **A stage of the losing arms waits, then closes.** Its pipelines depend on the Decision's value
-  channel, as a decided router does. When the label names another arm, the stage instance closes its exchange streams without executing the unused operators.
-- **A shared stage drops the losing pipelines.** In a stage that holds nodes of several arms, the
-  shared nodes run as usual and their output ports buffer, in spillable memory, until the label
-  arrives. Then the engine connects the chosen arm's pipelines to those ports, and the other arms'
-  sinks send end of stream with no rows.
+- **Every arm is built.** The pipelines, exchanges and ports of every arm exist from `prepare`, so
+  first contact on a port and scheduling do not depend on the label.
+- **Pipelines of a losing arm wait, then close.** They depend on the Decision's value channel, as a
+  decided router does. When the label names another arm, they close their exchange streams without
+  executing the unused operators. Their sink ports, if any, send end of stream with no rows, so a
+  plan at the other end of the port sees an empty edge and finishes as usual.
+- **Shared nodes buffer until the label arrives.** Nodes below the `Choose` that feed several arms
+  run as usual, and their output waits in a spillable repository. Then the engine connects the
+  chosen arm's pipelines to that repository, and the other arms' sinks send end of stream with no
+  rows.
 - **Nothing runs on empty input.** A losing arm is never run on zero rows to make it finish,
   because an ungrouped aggregate would turn zero rows into one.
 - **Every exchange inside an arm carries the label digest**, like a decided exchange, so a worker
-  that ran the wrong arm fails the execution instead of mixing rows from two arms.
+  that ran the wrong arm fails the execution and never mixes rows from two arms. The digest stays
+  inside the plan. A port in an arm carries no label: the plan at its other end sees rows from the
+  chosen arm, or end of stream from a losing one.
 
-The `Decide` itself lowers as above, evaluated where its input is global. For Q2 that is `head#0`,
-which delivers the label to `compute[4]` through a one-sender `ValueExchange`.
+The `Decide` itself lowers as above, evaluated where its input is global. For Q2 that is the worker
+of the one-worker set, `set0#0`, which delivers the label to the four-worker set through a
+one-sender `ValueExchange`.
 
 ## What does not map one to one
 

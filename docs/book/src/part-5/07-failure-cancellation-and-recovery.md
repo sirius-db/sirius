@@ -1,40 +1,48 @@
 # Failure, cancellation and recovery
 
 The distributed SQL engine generally aborts a failed query across ranks. When the transport loses a
-peer, subsequent distributed queries can fail until all ranks restart. The proposed API would also
-let a host retry an individual stage if its inputs remain available and the failed attempt has
-exposed no irreversible output. [Current failure
+peer, subsequent distributed queries can fail until all ranks restart. [Current failure
 handling](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#limits)
 · [Lost-peer recovery](https://github.com/sirius-db/sirius/issues/2373)
 
+The proposal keeps Sirius simple. A failure ends the executions it touches, cleanly: every worker
+stops, every port closes, and every `wait()` returns an error that names where the failure began.
+Nothing hangs and no reader sees a partial answer as a complete one. What to rerun is the host's
+choice. A host that wants to recover part of a query carries the edges it wants to recover itself.
+
 ## How an execution ends
 
-An attempt has one outcome. A stage instance that succeeds on retry has two entries in the report, one for each attempt.
+An execution has one outcome, and so does each of its workers.
 
-| Outcome | A stage instance | An execution | `wait()` returns |
+| Outcome | A worker | An execution | `wait()` returns |
 |---|---|---|---|
-| `succeeded` | Produced its full output, sent end of stream on every exchange it feeds, and ended every value edge it produces. | Every output was read to its end. | The report |
-| `closed` | Stopped early because every receiver of its output closed, or never ran because it belongs only to arms of a `Choose` that were not chosen. It still sent end of stream and ended every value edge it produces. | The host closed every output before its end, by dropping its `BatchReader`. | The report |
-| `failed` | Hit an error of its own. | Some instance failed and was not retried. | The originating error, such as `execution`, `source_mismatch`, `transport`, `binding_mismatch` or `runtime_unavailable` |
-| `cancelled` | Stopped because the execution was cancelled, or because a failure elsewhere reached it. | `request_cancel()` was called, or the `Execution` was dropped. | A `cancelled` error |
+| `succeeded` | Produced its full output, sent end of stream on every exchange and sink port it feeds, and ended every value edge it produces. | Every output was read to its end, and every sink port sent end of stream. | The report |
+| `closed` | Stopped early because every receiver of its output closed, or never ran because it belongs only to arms of a `Choose` that were not chosen. It still sent end of stream and ended every value edge it produces. | The host closed every output before its end, by dropping its `BatchReader`, or every receiving port of its sink ports closed. | The report |
+| `failed` | Hit an error of its own. | Some worker failed, or a source port lost a sender that did not succeed. | The originating error, such as `execution`, `source_mismatch`, `transport`, `binding_mismatch` or `runtime_unavailable` |
+| `cancelled` | Stopped because the execution was cancelled, or because a failure elsewhere in the execution reached it. | `request_cancel()` was called, or the `Execution` was dropped. | A `cancelled` error |
+
+`report.workers()` gives each worker's outcome, with its rows, bytes and time. A query that runs as
+several plans has one execution per plan. The host combines their reports with
+`ExecutionReport::combine` and decides what their outcomes mean for the query.
 
 The proposal defines the cases where all readers drain or all close early. The outcome for a mixture
 of drained and early-closed readers still needs a rule.
 
-In Q6c (any 100 orders), the final `Limit 100` on `head#0` closes `x1`
-as soon as it has its rows. An S1 instance that was still scanning ends `closed`; one whose local
-`Limit` had already produced its 100 rows ends `succeeded` (see
-[How the plan stops work](../part-3/06-sort-top-n-and-limit.md#how-the-plan-stops-work)). A stage
-of an arm that a [`Choose`](../part-2/06-adaptive-plans.md#choosing-between-subtrees) did not pick
-waits for the label, then ends `closed` without reading anything.
+In Q6c (any 100 orders), the final `Limit 100` on `set0#0` closes `x1` as soon as it has its rows. A
+worker of the four-worker set that was still scanning ends `closed`; one whose local `Limit` had
+already produced its 100 rows ends `succeeded` (see
+[How the plan stops work](../part-3/06-sort-top-n-and-limit.md#how-the-plan-stops-work)). A worker
+that belongs only to an arm that a
+[`Choose`](../part-2/06-adaptive-plans.md#choosing-between-subtrees) did not pick waits for the
+label, then ends `closed` without reading anything, and sends end of stream on its sink ports.
 
 Today's engine has the in-process half: an operator that has exhausted its limit lets its pipeline
 finish early (`is_limit_exhausted()` in `src/op/sirius_physical_operator.hpp`).
 
-If a single instance fails, the error names its worker and plan location. Instances stopped
-by that failure end `cancelled`. If two ranks fail independently, each can observe a different
-error first. The proposal still needs to say what a combined report or a reader returns in
-that case. [Coordination and failure](../reference/open-questions.md#4-coordination-and-failure)
+If a worker fails, the error names the plan, the worker, and the node or port where it failed.
+Workers stopped by that failure end `cancelled`. If two plans fail independently, each `wait()`
+returns its own error, and the two may differ. The proposal still needs to say what a combined
+report returns in that case. [Coordination and failure](../reference/open-questions.md#4-coordination-and-failure)
 
 ## Close is not end of stream
 
@@ -43,16 +51,18 @@ stream** goes downstream, from a sender to each receiver: "you have everything I
 you."
 
 A closed sender drops whatever it has not sent and still sends end of stream, because a receiver
-is complete only after one end of stream from every sender in its sender set (see
+is complete only after one end of stream from every sender (see
 [Exchanges](../part-2/03-exchanges.md#the-exchange-protocol)). A receiver that closed one input may
-still be waiting on others.
+still be waiting on others. The same holds on a port edge: a source port that closes, such as one
+under a satisfied `Limit`, tells every sender position on its edge, and each sending plan still
+sends end of stream.
 
-Value consumers can outlive a stage's data consumers. A stage closing early must therefore
-settle each value it promised.
+Value consumers can outlive the data consumers of the same worker. A worker closing early must
+therefore settle each value it promised.
 
 | Value | What happens on early close |
 |---|---|
-| Filter | An incomplete build ends `skipped`. Its missing keys could otherwise cause the probe to discard matches. A missing share disables the merged filter. |
+| Filter | An incomplete build ends `skipped`. Its missing keys could otherwise cause the probe to discard matches. A missing share disables the merged filter. A value sink port sends no share, and the value source publishes no filter. |
 | Statistics | `Observe` publishes the prefix it saw, marked `truncated`. The merge retains that flag if any producer closed early. |
 | Boundaries, Decision, Assignment | A consumer that still needs one of these values must receive a valid result or fail. |
 
@@ -61,52 +71,60 @@ needs that fact must see a complete count or fail. [Mark join requirements](../p
 
 ## Fail-stop, along the edges
 
-Failure travels **along the plan's edges, in both directions**. It cannot go to a list of peers,
-because an open plan has none: the StarRocks instance plan for `frag1#2` names `frag3[4]` as its
-target, but has no list of every worker of the query (see
-[Under someone else's scheduler: StarRocks](../part-4/02-starrocks.md)). The two directions:
+Inside a plan, any failure fails the execution. The failing worker stops, and the failure travels
+along the plan's exchange and value edges to every other worker of the execution, which ends
+`cancelled`.
 
-- **Downstream**, on every exchange and value edge the failed instance sends on. A receiver that
-  gets a failure message stops waiting for end of stream.
-- **Upstream**, on every exchange and value edge the failed instance receives from, the way a
-  close travels. A sender that gets a failure message stops producing.
+Across plans, a plan has no list of peers, only its ports, so failure travels along the connected
+edges:
 
-When an unrecoverable failure reaches a worker, it cancels its local instances and forwards the
-failure on their edges. In a connected plan with responsive peers this reaches the rest of the
-execution.
+- **Downstream, a failed sender fails its receivers.** Each plan that receives on a source port of
+  that edge fails too, with an error located at its source port. A receiver can never finish with
+  a sender's rows missing.
+- **Upstream, a failed receiver closes its senders.** When a plan fails, its ports close. A sending
+  plan sees the close on its sink port and stops sending on that edge. If every receiver of its
+  output closed, it ends `closed`.
 
-Cancellation uses the same path: `request_cancel()` on any process starts the flood. A message
-that arrives twice is ignored, so a host that also cancels every instance itself (the StarRocks
-frontend does) does no harm. In the rare plan with parts that share no edge, a closed plan also
-notifies every peer in its bindings; an open plan relies on its host.
+A value port edge is the exception. A failed sender of a filter share does not fail the receiver;
+the value source publishes no filter and the apply lets every row through
+([Value ports](../part-2/04-ports-and-bindings.md#value-ports)).
 
-Here is a failure of S3 on `compute#2` in Q4 (urgent March revenue) from
-[Partitioned join and runtime filters](../part-3/04-partitioned-join-and-runtime-filters.md). Each
-arrow is labelled with the edge that carries the failure:
+Cancellation uses the same path. `request_cancel()` cancels one execution, and its ports close. A
+sender that was cancelled before its end of stream fails its receivers like any other sender that
+did not succeed. A host usually cancels every plan of its query itself, as the StarRocks frontend
+does; a cancel that arrives twice does no harm. Plans of one query that share no edge never hear of
+each other's failure, so the host handles those.
+
+Here is a failure in Q4 (urgent March revenue) across two processes, from
+[Conventions](../conventions.md#mermaid-diagrams): process B scans `orders` and sends the urgent
+orders on port `x2` and a filter on value port `f1` to process A, which joins. A worker of B's
+plan runs out of memory. Each arrow is labelled with the edge that carries the failure:
 
 ```mermaid
 flowchart LR
-  F["S3 · compute#2 (failed)"]
-  S1["S1 · compute#0..3"]
-  S2["S2 · compute#0..3"]
-  S3["S3 · compute#0, #1, #3"]
-  S4["S4 · head#0"]
-  HOST["readers and wait() on every process"]
-  F -->|"upstream on x1"| S1
-  F -->|"upstream on x2"| S2
-  F -->|"downstream on x3"| S4
-  S1 -->|"downstream on x1"| S3
-  S2 -->|"downstream on x2"| S3
-  S2 -->|"downstream on f1 → f2"| S1
-  S4 --> HOST
+  subgraph B["process B"]
+    b1["q4_orders_side · set0[4]<br/>set0#2 failed"]
+  end
+  subgraph A["process A"]
+    a1["q4_lineitem_side · set0[1], set1[4]<br/>fails at x2"]
+  end
+  HOST["host: wait() on both plans"]
+  b1 -->|"x2: a failed sender fails its receivers"| a1
+  b1 -.->|"f1: no filter, never a failure"| a1
+  b1 --> HOST
+  a1 --> HOST
 ```
 
-A cancellation caused by this failure should preserve the original error, for example
+`q4_orders_side` fails, and its own `wait()` returns the original error. `q4_lineitem_side` fails at
+its source port `x2`, and its error keeps the original one:
 
 ```text
-execution: stage S3 on compute#2 failed in Join inner keys=[l_orderkey == o_orderkey]:
-out of memory after 100 reservation retries
+execution: port x2 in plan "q4_lineitem_side": sender 2 failed:
+out of memory after 100 reservation retries in RuntimeFilterBuild keys=[o_orderkey] on set0#2
 ```
+
+If the join in process A fails instead, A's ports close. B's sink port `x2` sees the close, and B
+stops sending and ends `closed`. The host learns of the failure from A's `wait()`.
 
 A filter that fails degrades to absent and does not fail the execution. A required value that
 fails or is skipped fails it with `execution` (see
@@ -123,38 +141,41 @@ waiting for a timeout.
 
 ### The first-contact deadline
 
-A peer may never answer the handshake that every process runs at `start` (see
-[Exchanges in the engine](02-exchanges-in-the-engine.md#agreement-before-the-first-byte)): its
-process never started, it crashed before `start`, or the host declared more workers than it runs.
-The receiver would then wait forever for an end of stream.
+At `start`, each port contacts the other ends of its edge and compares contracts
+([First contact](../part-2/04-ports-and-bindings.md#first-contact)). The other end may never
+answer: its plan was never started, its process crashed before `start`, or the host connected the
+edge to more senders than it runs. A receiver would then wait forever for an end of stream.
 
-So every edge has a **first-contact deadline**. After `start`, each peer of the edge must answer the
-handshake within it, or the edge fails with `transport`. It is a prepare option, because it
-describes the deployment:
+So every data port has a **first-contact deadline**. After `start`, every other end of the edge
+must answer within it, or the port fails with `transport`. It is a prepare option, because it
+describes the deployment. `with_first_contact_deadline` is proposed:
 
 ```cpp
-auto options = PrepareOptions::defaults().with_first_contact_deadline(std::chrono::seconds(30));
-SIRIUS_TRY(prepared, context.prepare_with(plan, std::move(bindings), std::move(options)));
+auto options = PrepareOptions::defaults()
+                   .with_first_contact_deadline(std::chrono::seconds{30});   // proposed
+SIRIUS_TRY(prepared, context.prepare_with(plan, Bindings::local(), std::move(options)));
 ```
 
 ```rust
-let options = PrepareOptions::default().with_first_contact_deadline(std::time::Duration::from_secs(30));
-let prepared = context.prepare_with(&plan, bindings, options)?;
+let options = PrepareOptions::default()
+    .with_first_contact_deadline(Duration::from_secs(30));   // proposed
+let prepared = context.prepare_with(&plan, Bindings::local(), options)?;
 ```
 
 The deadline is always finite; `PrepareOptions::defaults()` sets 60 seconds. It covers first
 contact only. Whether a peer that answered is still alive later is the transport's business, and
 whether that needs heartbeats is
-[open question 4](../reference/open-questions.md#4-coordination-and-failure).
+[open question 4](../reference/open-questions.md#4-coordination-and-failure). Value ports have no
+deadline: a filter that never arrives is skipped.
 
-The typical case is a host whose plans disagree on a set size. Suppose the StarRocks frontend
-builds the `frag3` instance plans for six lineitem senders (`frag1[6]`) but starts only five
-`frag1` instances. Every edge signature that exists matches, so the handshake finds no
-disagreement, and `frag3#2` never hears from `frag1#5`:
+The typical case is a host whose plans disagree on a count. Suppose a host writes a source port
+`x11` whose contract expects six senders, then starts only five sending plans of one worker each.
+Every contract that does exist matches, so first contact finds no difference, and sender position 5
+never answers:
 
 ```text
-transport: first-contact deadline (30s) expired on exchange x11: frag3#2 heard from 5 of 6
-senders in frag1[6]; frag1#5 never answered
+transport: first-contact deadline (30s) expired on port x11 in plan "q7_join_side", partition 2:
+heard from 5 of 6 senders; sender 5 never answered
 ```
 
 ### When the device itself fails
@@ -166,217 +187,198 @@ still proceed without a context. [Context lifetime](../part-1/03-context-and-ses
 
 A host can fall back to its own engine for later queries. Replaying the **current** query needs a
 separate check. The host may already have seen rows, or a write may already have taken effect. The
-DuckDB extension checks these conditions before CPU replay. A peer reporting `runtime_unavailable`
-should identify the affected worker, since the receiving process's own engine may still be healthy.
+DuckDB extension checks these conditions before CPU replay.
 [Replay
 admission](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/transparent/replay_admission.hpp)
 
-A retry after a fatal device error must account for the loss of that process and anything it held,
-including spools. [Stage retry](#retrying-a-stage-instance)
+When a sending plan's engine becomes unavailable, its receivers in other processes fail at their
+source ports, with an error that names the port and the sender position. Their own engines stay
+healthy. A host that reruns the query must account for the lost process and anything it held,
+including spooled output.
 
 ## Every message has a key
 
 [Exchanges](../part-2/03-exchanges.md#the-exchange-protocol) and
-[Exchanges in the engine](02-exchanges-in-the-engine.md#the-protocol) address a **stream** by four
-logical ids: the execution id, the edge id, the sender worker and the receiver worker. Recovery
-has to name a message within a stream, so the full key adds an attempt, a reserved epoch and a
-sequence number:
+[Exchanges in the engine](02-exchanges-in-the-engine.md#the-protocol) address a **stream** by its
+execution id, its edge id, its sender and its partition. A sequence number names a message within
+the stream:
 
-`(execution id, attempt, epoch, edge id, sender, receiver, sequence)`
+`(execution id, edge id, sender, partition, sequence)`
 
 | Field | Set by | What it is for |
 |---|---|---|
-| execution id | The host, once per execution | Keeps two executions apart, even of the same plan. |
-| attempt | The engine; 0 unless the sending instance was retried | Tells a receiver which run of the sending instance produced the message. |
-| epoch | Reserved, always 0 | Iteration and streaming later; see [Extension points](../reference/extension-points.md#reserved-now-epochs). |
-| edge id | `Plan::create`, or the host in an open plan | Which exchange (`x1`) or value edge (`f2`). |
-| sender, receiver | The plan | Which pair of workers, such as `compute#0` to `compute#2`. |
-| sequence | The sender, counting from 0 per stream and attempt | Makes duplicates and gaps detectable. |
+| execution id | The host: an opaque `ExecutionId`, shared by every plan of one host query | Keeps two executions apart, even of the same plans. |
+| edge id | The host for a port (`x2`, `f1`); `Plan::create` for an edge inside one plan | Which exchange or value edge. |
+| sender | The sender position: on a port, from the port contract; inside a plan, the sending worker's index | Which sending worker. A receiver counts one end of stream per position. |
+| partition | The partition the message is for; on a broadcast or gather edge, the receiver's position | Which receiving stream. |
+| sequence | The sender, counting from 0 per stream | Makes duplicates and gaps detectable. |
 
-On a hash exchange, the batch from `compute#0` carrying partition 2 of `x1` might be keyed
-`(E, 0, 0, x1, compute#0, compute#2, 17)`. End of stream carries a sequence number too, so a
-receiver can tell a complete stream from one with a gap. When a transport redelivers a message
-after a reconnect, the receiver already has that sequence number and drops the copy.
+On Q4's port `x2`, the batch that `set0#0` of the orders side sends for partition 2 might be keyed
+`(E, x2, 0, 2, 17)`. End of stream carries a sequence number too, so a receiver can tell a complete
+stream from one with a gap. When a transport redelivers a message after a reconnect, the receiver
+already has that sequence number and drops the copy.
 
-The proposal requires a fresh `ExecutionId` for each new execution on a hosted worker. A duplicate
-start must be detected across context handles that share that worker, or a delayed message could
-arrive in an unrelated execution with the same keys.
+Edges inside a plan never leave its process. The engine routes them within the plan's own
+execution, so two plans of one query that both number an in-plan exchange `x1` never mix rows. Port
+edge ids are the host's, and the host keeps them distinct within a query.
+
+Within one context, each sender position and each received partition of a port edge can be bound
+once per execution id. One process may hold both ends of an edge, as process B does for Q2's `x1`
+in [Ports and bindings](../part-2/04-ports-and-bindings.md#running-it). A plan prepared with a port
+that claims a position or partition already bound under the same execution id fails, because a
+delayed message could otherwise reach the wrong plan:
 
 ```text
-binding_mismatch: execution id 3f9c0a1e... was already used by compute#2 in this context; every
-execution needs a fresh ExecutionId
+binding_mismatch: port x2 of execution 3f9c0a1e...: sender positions 0..3 are already bound in
+this context; a rerun needs a new ExecutionId
 ```
 
-The rule is per worker because one query can put several instance plans on one compute node, as
-StarRocks does. They host different workers, so they share the query's id, and they are admitted
-as one unit (see [Admission across processes](08-running-at-scale.md#admission-across-processes)).
-
-Re-running a whole execution takes a new `ExecutionId`. Re-running one stage instance stays inside
-the same execution, under the same id, with a new attempt.
+A rerun of a query, or of any of its plans, is a new execution and takes a new `ExecutionId`.
 
 ## Durability: pipelined or spooled
 
-A stage instance can be re-run only if its receivers have not consumed part of its output.
-Otherwise a rerun would hand them some rows twice, or a mixture of two answers if the rerun is not
-deterministic. So every exchange has a **durability**:
+Every port contract has a **durability**, and so does every exchange inside a plan:
 
-- **`Durability::pipelined()`**, the default. Rows flow to receivers as they are produced. A
+- **`Durability::pipelined`**, the default. Rows flow to receivers as they are produced. A
   receiver may be consuming a sender's batches while the sender is still running.
-- **`Durability::spooled()`**. The sender's output is **retained until the execution ends**, and a
-  receiver consumes a sender attempt's output **only after that sender attempt completed**, like a
-  shuffle file. A receiver never sees part of an attempt that failed.
+- **`Durability::spooled`**. A receiver consumes a sender's output **only after that sender
+  finished**, like a shuffle file. The sender **keeps its output until its execution ends**.
 
-Both sides must agree on durability: it is part of the edge signature that open plans compare at
-the handshake, and the fingerprint covers it.
+Durability is part of the port contract, so both ends of a port edge must agree; first contact
+compares it with the other fields. It is a setting of the edge, and it never changes the plan's
+shape: streaming and materialized edges connect the same plans.
+
+Spooling gives a host an edge that behaves like a materialized one: a consumer never sees part of a
+sender's output while the sender still runs. A host that wants its edges materialized, such as one
+used to running a fragment's producers to the end first, asks for it in the contract and keeps the
+same plans.
 
 Where the spool lives is the engine's business. It is an ordinary send repository that is not
 emptied when its batches are sent, so it spills to host memory and disk like every other
 repository (see [Memory](06-memory.md)). Today nothing in the engine retains an exchange's output
 after it is consumed.
 
-For example, Q4's join could read spooled copies of the hash exchanges and write a spooled
-gather. If the join fails before completing its attempt, the host can retry just that instance
-while its input spools remain available.
+For example, Q4's join plan in process A could read the orders through a spooled source port. Its
+contract and the sink port's in process B both state `Durability::spooled()`:
 
-```text
-Output "result" on head[1]
-└─ Exchange x3 gather -> head[1]  durability=spooled
-   └─ Aggregate keys=[o_orderkey, o_orderdate] ...
-      └─ Project ...
-         └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
-            ├─ Exchange x1 hash(l_orderkey) -> compute[4]  durability=spooled
-            │  └─ ...
-            └─ Exchange x2 hash(o_orderkey) -> compute[4]  durability=spooled
-               └─ ...
+```cpp
+SIRIUS_TRY(by_order, PortMode::hash({"o_orderkey"}, 4, HashScheme::v1()));
+SIRIUS_TRY(x2_in, PortContract::builder(by_order)
+                      .senders(4)
+                      .receives({0, 1, 2, 3})
+                      .durability(Durability::spooled())
+                      .source());
+```
+```rust
+let by_order = PortMode::hash(&["o_orderkey"], 4, HashScheme::v1())?;
+let x2_in = PortContract::builder(&by_order)
+    .senders(4)
+    .receives([0, 1, 2, 3])
+    .durability(Durability::spooled())
+    .source()?;
 ```
 
-Use `with_durability(Durability::spooled())` on the exchange. On a decided exchange the setting
-applies to all alternatives. [Full Q4 plan](../part-3/04-partitioned-join-and-runtime-filters.md)
+```text
+Plan "q4_lineitem_side"
+worker sets: set0[1], set1[4]
+ports: x2 in, f1 in
+values:
+  f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
+Output "result" on set0[1]
+└─ Exchange x3 gather -> set0[1]
+   └─ Aggregate keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
+      └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
+         └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
+            ├─ Exchange x1 hash(l_orderkey) -> set1[4]
+            │  └─ RuntimeFilterApply [l_orderkey] <~ f1  wait=up_to(20ms)
+            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
+            └─ ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]  durability=spooled
+```
 
-In split and instance form both halves of the edge carry it, at the end of the line:
-`ExchangeSink x3 gather -> [head#0]  durability=spooled` and
-`ExchangeSource x1 partition=2/4 <- senders=[compute#0..3]  durability=spooled`.
+In process B the sink port prints
+`ExchangeSink x2 hash(o_orderkey) partitions=4 -> port  durability=spooled`. On an in-plan exchange,
+use `with_durability(Durability::spooled())`; on a decided exchange the setting applies to all
+alternatives. [Full Q4 plan](../part-3/04-partitioned-join-and-runtime-filters.md)
 
-A receiver can consume output from a completed sender while another sender is still running. The
-spool retains completed output until the execution ends. The costs are storage and the wait for each
-sender to complete.
+A receiver can consume output from a sender that finished while another sender is still running.
+The costs are storage and the wait for each sender to finish.
 
-The cost varies by edge. In Q4, `x3` follows an aggregate, which emits nothing until its input is
-complete, so the extra wait on `x3` starts only when that sender begins emitting aggregate rows.
-Spooling `x1` prevents S3 from probing rows from a sender while that same scan attempt is still
-running.
+The cost varies by edge. Here the join builds on `x2`, and a build waits for all of its input in
+any case, so spooling `x2` costs little time. Spooling the probe side `x1` would keep the join from
+probing any sender's rows while that sender's scan still runs.
 
 Value edges have no durability property. Values are small and bounded, so the engine keeps every
-value share until the execution ends, and a re-run instance receives the values it consumes again.
+value share until the execution ends.
 
-## Retrying a stage instance
+## Recovery belongs to the host
 
-Stage retry re-runs a whole stage instance under a new attempt, and every peer of that instance
-takes part. It is unrelated to the engine's task retry after a failed memory reservation (see
-[Memory](06-memory.md#reservations-and-retries)), which happens within one attempt and which no
-receiver notices.
+Sirius never reruns an execution. A failure ends the executions it reaches, as described above,
+and the host reruns what it chooses, as new executions with a new `ExecutionId`.
 
-A failed stage instance is **retryable** when all of these hold:
+The engine's task retry after a failed memory reservation (see
+[Memory](06-memory.md#reservations-and-retries)) is unrelated. It happens inside one execution,
+before the task has produced anything, and no receiver notices it.
 
-1. Every data input can be reopened at the same snapshot or replayed in full from a surviving spool. A list of filenames alone cannot guarantee that the files still hold the same rows.
-2. Every exchange it sends on is spooled, so no receiver has consumed any of the failed attempt's
-   output.
-3. Every value it produces is either not yet published, or its producing subtree is
-   `deterministic` or `per_execution` (see
-   [Extension points](../reference/extension-points.md#determinism-classes)), so a rerun publishes
-   the same share. A re-published share carries a digest, and a share that differs from one already
-   merged fails the execution with `execution`, like the decision digests in
-   [Protocol facts](../reference/node-catalog.md#protocol-facts).
-4. Every node it runs is `none` or `idempotent` in its side-effect class.
-5. It has not closed a spooled input. A receiver that closed an input gave up the rest of it, so it
-   cannot read that input in full again.
+### Rerunning a query
 
-A retried instance runs the same plan under attempt n+1. Its receivers discard buffered output from
-the failed attempt and reject late messages from that attempt. Because a spooled receiver consumes
-only a completed attempt, the rerun **need not be deterministic**. A re-run lineitem scan in Q4 may
-prune more rows than the original, because by then the merged filter `f2` has arrived; the receivers
-get attempt 1's rows and never see attempt 0.
+The simplest recovery reruns every plan of the query. The host prepares the same plans again, gives
+them a new execution id, connects their ports and starts them. Nothing from the failed run is
+reused, so the rerun needs no rule about what its receivers already consumed.
 
-The `Output` stage is never retried once its first batch has reached the host's reader: the host
-has seen those rows. The stages feeding it can still be retried, if the exchange into `Output` is
-spooled.
+Moving work to another process is the same step: the host starts the plan there, in that
+process's context, and connects its ports again. Bindings stay local to each process.
 
-### A worked retry: Q4 on two hosts
+### Recovering part of a query: host-carried edges
 
-In Q4 the join stage S3 on `compute#2` reads partition 2 from spooled exchanges `x1` and
-`x2` and sends results to `head#0` on spooled `x3`. Suppose its first attempt runs out of GPU
-memory. Its process is still healthy and the input spools are intact.
+A host that wants to rerun only part of a query carries the edges between the parts itself. Rows
+leave the producing plan through an `Output`, the host stores them in its own exchange storage, and
+the consuming plan reads them through an `Input`
+([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)). If the consumer
+fails, the host reruns the consumer alone, as a new execution that binds the stored rows again as a
+[completed input](../part-1/06-prepare-and-execute.md#feeding-completed-inputs). Its producers
+never rerun.
 
-1. `head#0` discards batches buffered from the failed attempt. It may already have delivered
-   rows from other senders that completed successfully.
-2. Once memory becomes available on the same GPU, the host requests attempt 1 of S3 on
-   `compute#2`. The upstream senders replay partition 2 from their completed spools.
-3. `head#0` ignores late messages from attempt 0 of S3 and releases attempt 1's rows once that
-   attempt completes. The report records the failed and successful attempts separately.
+This is how Trino's fault-tolerant execution and Spark recover: the exchange storage belongs to
+the engine's host, which also decides what to retry. Sirius sees ordinary plans with outputs and
+inputs, and no port between them.
 
-The upstream senders themselves never restarted. Their replayed batches still have the original
-sender attempt and sequence numbers. The restarted **receiver** needs fresh read positions for
-those streams, or it will discard its replay as duplicate data. The retry protocol must distinguish
-these legitimate replays from messages left over from the earlier receiver attempt.
-[Message identity](#every-message-has-a-key)
+For Q4, a host could carry the urgent orders this way. The orders plan ends in an `Output` on its
+four workers, and the host stores each worker's batches. The join plan reads them through an
+`Input` on its four-worker set, one source per worker index, and hashes them on `o_orderkey` with an
+in-plan exchange, as it hashes `lineitem`. With the orders inside the join plan, the plan builds
+its runtime filter itself, as Q4 does in one process. If the join runs out of memory, the
+host reruns only the join plan, perhaps on another GPU or with a larger memory quota.
 
-A lost process is a different case. Its completed spools may be gone, and a downstream
-consumer may already have exposed their rows to the host. Re-running the producer under a new
-attempt can give different rows or a different order. An unchanged filter digest says nothing
-about the data in that spool. Recovery here would need a surviving copy or a way to prove that
-every affected consumer can restart from a consistent point. If output already reached a host
-that cannot roll it back, recovery may be impossible. The proposed stage retry alone does not
-cover this case. [Retry protocol](../reference/open-questions.md#28-retry-api-and-who-decides)
+Whether Sirius should also rerun a plan from its spooled ports is
+[open question 41](../reference/open-questions.md#41-rerunning-from-spooled-ports).
 
 ### Who decides
 
-The host knows whether another attempt is worth its cost. An overflow will recur with the
-same input, while memory pressure might ease on a different GPU. The proposed engine would
-identify an eligible failed instance and report its error and attempt number. In a closed plan
-every participant must agree on the retry and any replacement endpoint. In an open plan the
-scheduler can notify the affected peers.
-
-A tentative API uses `Execution::next_event` and `Execution::retry_stage`. How long to wait for
-the host, how to fence old attempts and how a replacement process joins a running execution are
-open questions. [Retry API and ownership](../reference/open-questions.md#28-retry-api-and-who-decides)
-
-## Binding epochs
-
-A **binding epoch** identifies a version of the worker-to-endpoint map. The initial map has
-epoch 0. The proposed counter advances for every retry. Moving a worker requires all affected peers to agree on its new endpoint
-before routing data there. Closed-plan peers can compare binding digests. Open instances need
-their scheduler to supply the changed endpoints.
-
-```text
-binding epoch=1:
-  compute#0 -> hostA/gpu0
-  compute#1 -> hostA/gpu1
-  compute#2 -> hostC/gpu0
-  compute#3 -> hostB/gpu1
-  head#0    -> hostA/gpu0
-```
-
-Here `compute#2` moves to host C. A problem remains if only its join stage restarts. Spools
-from **other** stages of `compute#2` may still live on host B. Looking up those spools solely
-through the new worker binding would send a replay request to the wrong process. The retry API
-needs a way to locate retained output and fence earlier attempts. The separate epoch reserved
-in the message key is for future iteration or streaming. [Retry API](../reference/open-questions.md#28-retry-api-and-who-decides)
+The host knows whether another run is worth its cost. An overflow will recur with the same input,
+while memory pressure might ease on a different GPU or after other queries finish. Sirius gives the
+host what it needs to decide: each failed plan's `wait()` returns the originating error, located at
+a plan, a worker and a node or port, and `report.workers()` gives each worker's outcome.
 
 ## Side effects decide what may rerun
 
-Re-running a stage instance re-runs every node in it. Retry condition 4 reads each node's
-[side-effect class](../reference/extension-points.md#side-effect-classes):
+Rerunning a plan reruns every node in it. Each node's
+[side-effect class](../reference/extension-points.md#side-effect-classes) tells the host what a
+rerun repeats:
 
-| Node | Side-effect class | May a retry re-run it? |
+| Node | Side-effect class | May the host rerun it? |
 |---|---|---|
-| Read-only relational nodes and Parquet scans | `none` | If their inputs still meet the replay conditions |
+| Read-only relational nodes and Parquet scans | `none` | Yes, if its inputs still hold the same rows. A list of filenames alone cannot guarantee that. |
 | A registered scan kind that holds a lease, keyed by the `ExecutionId`, on host state such as a snapshot | `idempotent`, while the lease holds | Yes, if the lease is still valid |
-| `Input` | `effectful`: a channel is read once | No |
-| `Output`, once its first batch has reached the host | `effectful` | No |
+| `Input` | `effectful`: a channel is read once | Only with a new source; a host-carried edge supplies the stored rows again |
+| `Output`, once its first batch has reached the host | `effectful` | Only if the host can discard the rows it already read |
+
+A rerun need not be deterministic. If a rerun of Q4's lineitem scan gets the merged filter earlier
+than the failed run did, it prunes more rows; the results are the same, because the filter is
+optional.
 
 The current DuckDB extension supports Parquet export through `COPY TO`. A write in the proposed
 public plan would need to specify when output becomes visible and which effects can survive a failed
-attempt. [Parquet export](https://github.com/sirius-db/sirius/pull/2575)
+execution. [Parquet export](https://github.com/sirius-db/sirius/pull/2575)
 
 The DuckDB extension checks whole-query CPU replay separately. A cancelled query, a changed
 transaction, non-rollbackable effects or a result already emitted can each veto a replay. [CPU
@@ -390,7 +392,7 @@ admission](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05
 | Spark | The driver's scheduler can retry a failed task and recompute missing shuffle output from its inputs. |
 | Trino | The coordinator can retry a query or, with task-level fault tolerance and an exchange manager, a failed task. |
 | Ballista | The scheduler can retry failed tasks and regenerate missing shuffle output. |
-| Proposed Sirius API | The host can request a stage-instance retry across eligible spooled edges. |
+| Proposed Sirius API | Sirius fails the connected executions cleanly. The host reruns the query or the plans it chooses, and recovers part of a query through host-carried edges. |
 
 [Related designs](../appendix/related-designs.md) compares how these systems schedule stages and
 transfer intermediate results.

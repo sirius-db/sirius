@@ -22,27 +22,29 @@ implementation](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f429378454
 Under the proposal each execution creates a typed channel for each `ValueId`. The plan names
 its producers and consumers. `prepare` can wire their dependencies, but the pending values,
 snapshots and completion state belong to one execution. Otherwise a second run could read a
-filter or decision left by the first.
+filter or decision left by the first. A value port's channel belongs to one execution too, and its
+messages carry the host's execution id, so shares from another run of the same plans never reach it.
 
 ## From one filter to its engine parts
 
-In Q7, each orders worker builds `f2` before its hash exchange. The workers merge those
-partial filters into `f3`, and the lineitem scans wait up to 20 ms for it. The abbreviated
-plan shows the build and probe inputs of the join. [Q7 builder and full plan](../part-3/07-a-three-table-query.md)
+In Q7, run in one process with four GPUs, each orders worker builds `f2` before its hash exchange.
+The workers merge those partial filters into `f3`, and the lineitem scans wait up to 20 ms for it.
+The abbreviated plan shows the build and probe inputs of the join. [Q7 builder and full
+plan](../part-3/07-a-three-table-query.md)
 
 ```text
-Plan "q7_shipping_priority" (joined)
-worker sets: head[1], compute[4]
+Plan "q7_shipping_priority"
+worker sets: set0[1], set1[4]
 values:
-  f3 = ValueExchange merge f2 -> compute[4]
+  f3 = ValueExchange merge f2 -> set1[4]
 ...
 └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x3)
-   ├─ Exchange x1 hash(l_orderkey) -> compute[4]
+   ├─ Exchange x1 hash(l_orderkey) -> set1[4]
    │  └─ Project [l_orderkey, rev = l_extendedprice * (1 - l_discount)]
    │     └─ RuntimeFilterApply [l_orderkey] <~ f3  wait=up_to(20ms)
    │        └─ Filter l_shipdate > 1995-03-15
    │           └─ Scan lineitem ...
-   └─ Exchange x3 hash(o_orderkey) -> compute[4]
+   └─ Exchange x3 hash(o_orderkey) -> set1[4]
       └─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f2
          └─ Project [o_orderkey, o_orderdate, o_shippriority]
             └─ ...
@@ -57,12 +59,12 @@ one. In the explicit plan, the position of the `RuntimeFilterBuild` node picks t
 |---|---|---|---|
 | `replicated`, or on a size-1 set | `global` | Whole build: the complete input is on this worker | `observe_whole_build`, for a build that arrives as one delivery (single-partition and broadcast builds) |
 | `hashed` on exactly the filter keys | `partition(xK)` | Accumulation over this worker's partitions | `hash_join_partition_observer` accumulates a Bloom filter inside the build-side `PARTITION` (`try_begin_accumulation`, `contribute`, `publish_if_final`) |
-| Anything else (`arbitrary`) | `partial` | A pass-through accumulating stage | `BUILD_FILTER`, a separate stage for right semi and right anti joins that accumulates from the build input and passes every batch through unchanged |
+| Anything else (`arbitrary`) | `partial` | A pass-through accumulating operator | `BUILD_FILTER`, a separate operator for right semi and right anti joins that accumulates from the build input and passes every batch through unchanged |
 
 In the full Q7 plan, `f1` sits above a broadcast exchange, so it is a whole-build filter: global,
-with no merge. `f2` sits below x3 on arbitrary rows, so each `compute` worker runs a pass-through
-stage. The stage adds every batch's keys to its partial Bloom filter and publishes when its local
-input ends.
+with no merge. `f2` sits below x3 on arbitrary rows, so each worker of the four-worker set runs a
+pass-through operator. It adds every batch's keys to its partial Bloom filter and publishes when
+its local input ends.
 
 ### ValueExchange: today's root-GPU merge, generalized
 
@@ -75,31 +77,64 @@ The OR is valid because every partial shares one `accumulated_bloom_geometry` (i
 `src/op/dynamic_filter/complete_build_inventory.hpp`). It is sized before any insert, from the
 certified total build row count.
 
-The distributed SQL engine already all-gathers partial Bloom arrays and combines them with bitwise
-OR. A missing contribution can disable publication for the query. [Cross-rank filter
+The distributed SQL engine already all-gathers partial Bloom arrays across ranks and combines them
+with bitwise OR. A missing contribution can disable publication for the query. [Cross-rank filter
 merge](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#dynamic-filters-across-ranks)
 
 The root-GPU merge is a `ValueExchange merge` among the workers of one process. The explicit plan
 makes two changes:
 
-- **The geometry comes from the plan.** A certified row count is local to one process, so the plan
-  states the geometry and V13 checks that every partial agrees
+- **The geometry comes from the plan.** The plan states the geometry, and V13 checks that every
+  partial agrees
   ([Filter specs and geometry agreement](../part-2/05-runtime-filters.md#filter-specs-and-geometry-agreement)).
-- **The merge is a small collective over the exchange transport**, using the merge rule of the
-  filter's kind. The merged filter is published only if every partial was
+- **The merge is a small collective over local channels**, using the merge rule of the filter's
+  kind. The merged filter is published only if every partial was
   ([Merging to global](../part-2/05-runtime-filters.md#merging-to-global)).
 
 Bloom OR gives the same bits in any merge order when the geometry and key hashing agree. The engine
-chooses the shape: all-to-all, a tree, a ring, or one GPU per host as in today's root-GPU merge. See
-[The logical edge and its physical
+chooses the shape among the process's GPUs: all-to-all, a tree, a ring, or one root GPU as in
+today's merge. See [The logical edge and its physical
 shape](../part-2/01-everything-in-the-plan.md#the-logical-edge-and-its-physical-shape) and [Value
 merges at scale](08-running-at-scale.md#value-merges-all-to-all-in-the-plan-a-tree-on-the-wire).
 
 The filter **kind** follows the same split. Today the publisher picks an in-list, a hashed in-list
 or a Bloom filter at run time, from the build size and the probe GPU's L2 cache size. In the
-explicit plan the spec fixes the kind of a filter that is merged across workers. The engine still
-chooses among the allowed kinds for a filter that never leaves a worker
-([Inside one worker](../part-2/01-everything-in-the-plan.md#inside-one-worker)).
+explicit plan the spec fixes the kind of a filter that is merged across workers or sent through a
+value port. The engine still chooses among the allowed kinds for a filter that never leaves a
+worker ([Inside one worker](../part-2/01-everything-in-the-plan.md#inside-one-worker)).
+
+### Filters across plans: value ports
+
+Across two processes, each Q7 plan holds an orders side and a lineitem side
+([A three-table query](../part-3/07-a-three-table-query.md#across-two-processes)). The orders
+side sends its shares of `f2` through the value sink `f3`. The value source `f3` merges the
+shares of both plans, and the lineitem side's apply reads `<~ f3`, as in the one-process plan
+([Value ports](../part-2/04-ports-and-bindings.md#value-ports) ·
+[Filters across plans](../part-2/05-runtime-filters.md#filters-across-plans)):
+
+```text
+values:
+  ValueSink f3 spec=bloom(fixed 8MiB) keys=[int64] -> port  senders=2..3/4
+  f3 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
+```
+
+The engine lowers them to the pieces above:
+
+- **The value sink** sends each worker's published share once, over the port transport, keyed by
+  the execution id, the value id and the worker's sender position. A share that ends `skipped`,
+  `failed` or `cancelled` sends that completion state in its place.
+- **The value source** merges shares as they arrive, with the merge rule from its contract: OR of
+  the bit arrays for Bloom. The contract fixes the geometry (`BloomGeometry::fixed`), so the OR is
+  valid without any row count. When every sender position has published, the source publishes the
+  merged filter on its local channel, and the applies read it as they read a `ValueExchange` result.
+- **A missing share skips the filter.** If any sender's share is skipped, failed, or never
+  arrives, the source publishes nothing and ends `skipped`. The applies let every row through.
+  A value port has no first-contact deadline and never fails its consumer, so a late filter costs
+  pruning and nothing else.
+
+The other value kinds stay inside one plan. Statistics, Boundaries, a Decision or an Assignment
+never cross a port. A host that needs one across processes computes it itself and writes it into
+each plan.
 
 ### RuntimeFilterApply: a snapshot, or a short wait
 
@@ -115,7 +150,8 @@ fused apply to the scan's consumer and an unfused one to `DYNAMIC_FILTER`.
 With `wait=never`, the consumer takes a snapshot at each checkpoint, as today. With
 `wait=up_to(20ms)`, the scan's first task answers `WAITING_FOR_INPUT_DATA` until `f3` reaches a
 terminal state or 20 milliseconds pass, then proceeds with the snapshot it has. A bounded wait
-never fails the execution: if the filter never arrives, the scan runs unfiltered.
+never fails the execution: if the filter never arrives, the scan runs unfiltered. The apply works
+the same whether its filter comes from a `ValueExchange` or a value source.
 
 When no value arrives, a timer in the task creator must re-nominate the scan by firing the same
 hook as an arriving value (next section). The task creator in `src/creator/` has no timer today,
@@ -148,9 +184,11 @@ sequenceDiagram
 
 The task creator must register the hook before testing readiness, or use an equivalent
 synchronized check. Otherwise the consumer can miss its only wakeup. While the value is pending,
-input batches wait in a spillable repository.
+input batches wait in a spillable repository. A waiting consumer holds no thread, no GPU and no
+memory reservation, so the tasks of other plans in the process run meanwhile
+([Several plans, one process](01-from-plan-to-pipelines.md#several-plans-one-process)).
 
-## Boundaries instead of a pointer
+## Boundaries as a value
 
 Today's distributed sort samples its input in `SORT_SAMPLE`, which overrides its task hint to wait
 for enough samples, then computes splitters. `SORT_PARTITION` reads the splitters through a raw
@@ -158,44 +196,50 @@ pointer installed with `set_sample_op`. When several ranks participate, a hook p
 The current sample and Bloom collectives can occupy a GPU worker thread while waiting for other
 ranks. [Issue #2375](https://github.com/sirius-db/sirius/issues/2375)
 
-Q6b (full sort) from [Sort, top-N and limit](../part-3/06-sort-top-n-and-limit.md) makes that edge
-explicit:
+Q6b (full sort) from [Sort, top-N and limit](../part-3/06-sort-top-n-and-limit.md), in one process
+with four GPUs, makes that edge explicit:
 
 ```text
-Plan "q6b_orders_sorted" (joined)
-worker sets: head[1], compute[4]
+Plan "q6b_orders_sorted"
+worker sets: set0[1], set1[4]
 values:
-  s2 = ValueExchange merge s1 -> compute[4]
-  b1 = ComputeBoundaries s2 -> compute[4]
-Output "result" on head[1]
-└─ Exchange x2 gather order=by_worker -> head[1]
+  s2 = ValueExchange merge s1 -> set1[4]
+  b1 = ComputeBoundaries s2 -> set1[4]
+Output "result" on set0[1]
+└─ Exchange x2 gather order=by_worker -> set0[1]
    └─ Sort [o_orderdate asc, o_totalprice desc]
-      └─ Exchange x1 range([o_orderdate asc, o_totalprice desc]) <~ b1 -> compute[4]
+      └─ Exchange x1 range([o_orderdate asc, o_totalprice desc]) <~ b1 -> set1[4]
          └─ Observe key_sample([o_orderdate asc, o_totalprice desc], 1024/worker) ~> s1
             └─ Filter o_orderdate >= 1996-01-01 and o_orderdate < 1997-01-01
-               └─ Scan orders [o_orderkey, o_orderdate, o_totalprice]  on compute[4]  shards=files_round_robin
+               └─ Scan orders [o_orderkey, o_orderdate, o_totalprice]  on set1[4]  shards=files_round_robin
 ```
 
 The lowering splits today's operator pair along the edges:
 
 - `Observe` becomes a pass-through sampler, the sampling half of `SORT_SAMPLE`. It never blocks and
   publishes its sample at its input's end of stream.
-- `ValueExchange` pools the four samples, ordered by sender index so that arrival order cannot
-  matter, and delivers the pool to every worker.
+- `ValueExchange` pools the four samples over local channels, ordered by sender index so that
+  arrival order cannot matter, and delivers the pool to every worker.
 - `ComputeBoundaries` is a pure function from the pooled sample to three splitters, evaluated on
-  each worker. A digest on each delivered `Boundaries` value checks that all workers computed the
-  same splitters. A mismatch fails the execution with an `execution` error instead of routing rows
-  to the wrong range (see
+  each worker. A digest on each delivered `Boundaries` value checks that all workers of the plan
+  computed the same splitters. A mismatch fails the execution with an `execution` error, so no row
+  goes to the wrong range (see
   [Why every worker picks the same label](../part-2/06-adaptive-plans.md#why-every-worker-picks-the-same-label)).
 - The range `Exchange` lowers to `SORT_PARTITION`, which reads `b1` from its channel and waits for
   it through `on_signal`.
 
 The same value could feed two range exchanges, and the report shows when it arrived.
 
+A range exchange never sits on a port, because its Boundaries would have to cross plans. A host
+that sorts across processes arranges it itself. For example, each process sorts its own rows and
+sends them on a gather sink port, and one plan receives them through a gather source port with
+`order=merge`.
+
 ## What the report shows
 
 Every value node leaves a record in `ExecutionReport::values()`
 ([How a filter ends](../part-2/05-runtime-filters.md#how-a-filter-ends)). For Q7, a filter's
 pruned rows per worker and its arrival time relative to its consumers show whether
-`wait=up_to(20ms)` paid off. Decisions also appear in `decisions()`; see
+`wait=up_to(20ms)` paid off. A value source records whether the merged filter was published or
+`skipped`, and which sender positions were missing. Decisions also appear in `decisions()`; see
 [Adaptivity in the engine](04-adaptivity-in-the-engine.md).
