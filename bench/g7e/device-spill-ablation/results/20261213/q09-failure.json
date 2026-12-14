@@ -1,0 +1,20 @@
+{
+  "explicit_cuda_memory_allocation_error_lines": 0,
+  "first_host_staging_error_timestamp_utc": "2026-12-14 04:44:55.196",
+  "gpu_scan_reschedule_lines": 65,
+  "host_error": "rest_reactor: pinned staging exhausted; std::bad_alloc: out_of_memory in fixed_size_host_memory_resource",
+  "host_pinned_staging_error_lines": 114,
+  "interpretation": "Q9 was still satisfying demand-spill reservations when the 600-second guide timeout terminated it. Host staging OOMs/retries were observed earlier; no Linux OOM kill was recorded. This does not establish infeasibility with a longer timeout.",
+  "kernel_journal_exit_code": 0,
+  "largest_task_retry_index": 1,
+  "last_host_staging_error_timestamp_utc": "2026-12-14 04:44:58.902",
+  "last_native_line": "[2026-12-14 04:54:12.311] [info] [gpu_pipeline_executor.cpp:341] [downgrade][reserve] pipeline 24 task 1232: needed 2761659387 bytes (shortfall 13655855), downgrade freed 226800640 bytes, reservation satisfied",
+  "linux_oom_kill": false,
+  "measured_runtime_s": null,
+  "on_demand_reservation_satisfied_lines": 319,
+  "proactive_monitor_lines": 0,
+  "query": 9,
+  "query_timeout_s": 600,
+  "timed_out": true,
+  "worker_exit_code": -15
+}

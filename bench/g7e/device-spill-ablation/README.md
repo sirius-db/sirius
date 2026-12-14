@@ -86,3 +86,7 @@ CPU-only protocol checks:
 ```bash
 pixi run python -m unittest discover -s bench/g7e/device-spill-ablation -p 'test_*.py' -v
 ```
+
+The [December 13 feasibility attempt](results/20261213/RESULTS.md) preserves
+Q1–Q8's validated partial sum and Q9's 600-second timeout. The gate did not
+pass, so the other eight configurations were not run.

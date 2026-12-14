@@ -1,0 +1,77 @@
+{
+  "base_config_sha256": "b33dc1f656ee5efd0c546fab6e3464cc6bb78c6b87884e95ea91811b75a6a776",
+  "binary_and_harness_sha256": {
+    "libsirius.so.0.0.0": "bc4ba136c281e18e844f293c23d2de889412b5591d7fa595c4f92d251344cae0",
+    "performance_test.py": "ad4af1a647e08a063959f63acaee2d42024e7d348c7603b6c4ffbc1ee52be44e",
+    "queries.py": "c9ae5a51870ced2e1f7aec82eb58517536fa66615c94ba1d3e3953d6b41d0e8b",
+    "sirius.duckdb_extension": "3848b786c3f3e7d4276c7cb9fafaefd153894891a44b02aa42fd9d263ba7db60"
+  },
+  "completed_queries": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "dataset": {
+    "bucket": "sae-dataproc-aws-dev-sirius-scratch-eu-west-2",
+    "region": "eu-west-2",
+    "tables_present": [
+      "region",
+      "nation",
+      "supplier",
+      "customer",
+      "part",
+      "partsupp",
+      "orders",
+      "lineitem"
+    ]
+  },
+  "dataset_engine_and_references_unchanged": true,
+  "date_timezone": "America/Chicago",
+  "ec2": {
+    "architecture": "x86_64",
+    "availabilityZone": "eu-west-2c",
+    "instanceType": "g7e.8xlarge",
+    "region": "eu-west-2"
+  },
+  "engine_commit": "26b5caba3e2c96290fdc63d4cf40ac42572eaab8",
+  "experiment_started_date": "2026-12-13",
+  "failed_query": 9,
+  "full_suite_sum_s": null,
+  "gate_passed": false,
+  "generation_manifest_sha256": "18eeeaf6bf3611bb89087c70aeaf3157a94b85cced29a328de7b75685bae9412",
+  "iterations_per_query": 1,
+  "measured_config_sha256": "aa915ac81589ec5960143426552f43a550ff0e25d9e319fef2344ae755bbaa09",
+  "parquet_files": 868,
+  "raw_archive": {
+    "basename": "g7e8-sf10k-spill-ablation-20261213-results.tar.gz",
+    "bytes": 6924879,
+    "payloads": 388,
+    "sha256": "4b969657d56417f642cc8750c7378304fc5cdab6607fcf45d9aab7b345e10e5d"
+  },
+  "remaining_configurations_run": false,
+  "runner_commit": "e7d2b6311c0044d504c3628996a9d4ed7618efcb",
+  "runner_source_archive_sha256": "6d37a99e0a266e84eba850b40ba4ebc129ab0209d469fb8a6169ab2283193627",
+  "scale_factor": 10000,
+  "source_sha256": {
+    "bench/common/checks.py": "19260588267b0e55a5aefa1dc65250e6ecf01af7e98ec82ef91e2a6a0129c1a6",
+    "bench/common/replay.py": "fcd8bebc5129087b38b544e61eafd37c2c60b380fc795b3f3a87b17f0d2d9e0b",
+    "bench/common/test_replay.py": "f4f430b8ff7d76aff738443a17cb5d1632c9bd162d9c4b80a88eba0ffe2d64c2",
+    "bench/g7e/device-spill-ablation/run.py": "246d325fc34e25013ccdd4fe7d84bbc503d9fa80f99da66efa960ae36e9c329a",
+    "bench/g7e/device-spill-ablation/test_ablation.py": "b42fe45ad3b03a576e0be00fdbce8f0b52e4684ac119bb16f09814152bfc602c",
+    "bench/g7e/device-spill-ablation/worker.py": "6e91958c37429ff551b2d9150051abbae95110fa3714bd75cb9dec9baad56fdd",
+    "bench/g7e/guide-26b5caba/collect.py": "11172fffa4c0f867b747c00fd0a0ebcab447d6b9e8716bda5007a76bf3ac274f",
+    "bench/g7e/guide-26b5caba/ktls_guard.py": "c3354e8171e82ac6ee4d94a70068eb05eb1d5df0584c9ed99dd1b2e6dc3d2a95",
+    "bench/g7e/guide-26b5caba/replay.py": "a742f039a5ee5fbfad7f0e40d16465a9e80405f9b73332a62e75966fba78a2ec",
+    "bench/g7e/guide-26b5caba/supervisor.py": "e42ffa05aa4b013ac5c69e273827ae4b69e0c9e7590165227a06263e2ce7422b",
+    "bench/g7e/guide-26b5caba/test_reproduction.py": "3251a021bbacfa7a04815bda3b55f541a23e55ece34ac8cb1cf7c66e200349ff",
+    "bench/g7e/guide-26b5caba/validation.py": "18326f0387b4b25f083d86be5d0db5c153c4d38e99fa1a559f24c43be06f0a9a",
+    "bench/g7e/guide-26b5caba/worker.py": "9f7a673999444e4ea15b67a2b96e945948c39973a3ffa57d3afd57b18418810b"
+  },
+  "successful_query_partial_sum_s": 424.047329,
+  "total_parquet_bytes": 2905868752031
+}

@@ -1,0 +1,85 @@
+{
+  "all_available_answers_and_gpu_proofs_valid": true,
+  "all_configs_follow_requested_ablation": true,
+  "attempts": 9,
+  "cases": [
+    {
+      "attempts": 9,
+      "available_sum_s": 424.047329,
+      "case": "gpu32GiB/no-proactive-no-compression",
+      "full_sum_s": null,
+      "status": "failed",
+      "successful_queries": 8
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu32GiB/proactive-no-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu32GiB/proactive-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu64GiB/no-proactive-no-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu64GiB/proactive-no-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu64GiB/proactive-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu-all/no-proactive-no-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu-all/proactive-no-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    },
+    {
+      "attempts": 0,
+      "available_sum_s": 0.0,
+      "case": "gpu-all/proactive-compression",
+      "full_sum_s": null,
+      "status": "skipped_after_failure",
+      "successful_queries": 0
+    }
+  ],
+  "complete": false,
+  "gate_passed": false,
+  "independently_cpu_validated_measurements": 8,
+  "nvme_ktls_cache_process_protocol_verified": true,
+  "requested_measurements": 198,
+  "source_and_reference_hashes_verified": true
+}

@@ -1,0 +1,10 @@
+name,budget_gib,proactive,spill_compression,status,successful_queries,requested_queries,sum_s,available_sum_s
+gpu32GiB/no-proactive-no-compression,32,False,False,failed,8,22,,424.047329
+gpu32GiB/proactive-no-compression,32,True,False,skipped_after_failure,0,22,,0.0
+gpu32GiB/proactive-compression,32,True,True,skipped_after_failure,0,22,,0.0
+gpu64GiB/no-proactive-no-compression,64,False,False,skipped_after_failure,0,22,,0.0
+gpu64GiB/proactive-no-compression,64,True,False,skipped_after_failure,0,22,,0.0
+gpu64GiB/proactive-compression,64,True,True,skipped_after_failure,0,22,,0.0
+gpu-all/no-proactive-no-compression,all,False,False,skipped_after_failure,0,22,,0.0
+gpu-all/proactive-no-compression,all,True,False,skipped_after_failure,0,22,,0.0
+gpu-all/proactive-compression,all,True,True,skipped_after_failure,0,22,,0.0
