@@ -32,7 +32,7 @@ Moving a collaborator or maintainer to emeritus or removing them also removes th
 
 ## Approval process
 
-In Sirius, only maintainers vote on governance changes (e.g. nominations, emeritus, process, etc.). These proposals can be submitted via discussions, issues and/or PRs using the following process:
+In Sirius, only maintainer votes are binding on governance changes (e.g. nominations, emeritus, process, etc.). These proposals can be submitted via discussions, issues and/or PRs using the following process:
 
 1. Proposals are opened with a description of the change along with alternatives, considerations and supporting evidence for the team to review.
 2. Once ready for approval, the author mentions `@sirius-db/sirius-maintainers` to start the review process from maintainers.
