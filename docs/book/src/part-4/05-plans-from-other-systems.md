@@ -41,9 +41,10 @@ It reads Velox plan nodes and makes builder calls. If a node cannot be translate
 It accepts three kinds of input:
 
 1. **One plan fragment**, a `core::PlanNode` tree with no remote exchanges. It becomes a plan on
-   `local[1]`, or one instance plan.
-2. **Axiom's multi-fragment plan.** The fragments and the links between them become one closed
-   joined plan.
+   `local[1]`. A task of a fragment that has remote exchanges would become one open plan, with a
+   port for each of them ([Other levels](#other-levels)).
+2. **Axiom's multi-fragment plan.** For a runner that runs every fragment in one process, the
+   fragments and the links between them become one plan.
 3. **A serialized Velox plan** from a file, a test corpus or another Velox-based system. Velox
    reads it back into plan nodes through its own registry, and it is then input 1 or 2. The
    serialized form carries no splits and changes with Velox, so the adapter is pinned to the Velox
@@ -55,11 +56,12 @@ It accepts three kinds of input:
 #include <sirius/velox.hpp>
 namespace axo = facebook::axiom::optimizer;
 
+// workers: the set for kSource and kFixed fragments; gather_set: the one-worker set for kSingle.
 sirius::Result<sirius::Plan> to_sirius(const axo::PlanAndStats& planned,
-                                       const sirius::WorkerSet& compute,
-                                       const sirius::WorkerSet& head,
+                                       const sirius::WorkerSet& workers,
+                                       const sirius::WorkerSet& gather_set,
                                        sirius::velox::ScanSplits splits) {
-  auto options = sirius::velox::AdapterOptions::on(compute, head)
+  auto options = sirius::velox::AdapterOptions::on(workers, gather_set)
                      .with_connector("hive", sirius::velox::hive_parquet())
                      .with_splits(std::move(splits));   // per TableScanNode id: every split
   return sirius::velox::translate(*planned.plan, std::move(options));
@@ -83,16 +85,16 @@ The example adapter defaults to one worker for an exchange-free plan. Distributi
 
 | Velox | Sirius Plan IR |
 |---|---|
-| A fragment bounded by exchanges | A stage when the fragment boundaries match Sirius exchange boundaries |
+| A fragment bounded by exchanges | In one process, the part of the plan between two `Exchange` nodes. Across processes, one open plan per task of the fragment. |
 | `PartitionedOutputNode` on keys, with its `ExchangeNode` | `Exchange::hash(keys, T)` with `HashScheme::v1`. Both ends are Sirius, so the hash need not match Velox's |
-| `PartitionedOutputNode` broadcast, arbitrary, single | `Exchange::broadcast(T)`, `Exchange::round_robin(T)`, `Exchange::gather(head)` |
-| `MergeExchangeNode` | `Exchange::gather(head, GatherOrder::merge(keys))` over sorted input |
+| `PartitionedOutputNode` broadcast, arbitrary, single | `Exchange::broadcast(T)`, `Exchange::round_robin(T)`, `Exchange::gather(gather_set)` |
+| `MergeExchangeNode` | `Exchange::gather(gather_set, GatherOrder::merge(keys))` over sorted input |
 | `LocalPartitionNode`, `LocalMergeNode` | Worker-local routing can be omitted if no consumer relies on it. A local merge that establishes ordering must preserve that order |
 | `AggregationNode` single, partial, intermediate, final | `aggregate`, `aggregate_partial`, `aggregate_combine`, `aggregate_final`, with Sirius state types. A partial and final pair with only a local exchange between them becomes one `aggregate` |
-| `GroupIdNode` directly below an `AggregationNode` | `aggregate_sets`: preserve the grouping-set order and cast the zero-based ordinal to Velox’s `BIGINT`. SQL’s `GROUPING` bitmask is a separate projection |
+| `GroupIdNode` directly below an `AggregationNode` | `aggregate_sets`: preserve the grouping-set order and cast the zero-based ordinal to Velox's `BIGINT`. SQL's `GROUPING` bitmask is a separate projection |
 | `WindowNode` | `Window`, for the three forms the IR defines |
 | `HashJoinNode` | `Join` for supported key, residual and null semantics. Its mode is derived from the inputs: `broadcast_build` over a broadcast build, `co_partitioned` over two matching hash exchanges, `single` on one worker |
-| `TopNNode`, `LimitNode`, `OrderByNode` | `TopN`, `Limit`, `Sort` per worker, a gather, and the final step on `head[1]` |
+| `TopNNode`, `LimitNode`, `OrderByNode` | `TopN`, `Limit`, `Sort` per worker, a gather, and the final step on the one-worker set |
 | `TopNRowNumberNode` that emits no row number | `top_n_per_key` |
 | `TableScanNode` with its splits | `Relation::scan` over a `TableSource`, with `explicit_splits` or `dynamic` shards |
 | Filters pushed into the table handle | A `Filter` above the `Scan`; the caller may run `rewrite::push_filters_into_scans` before preparing |
@@ -111,13 +113,13 @@ Two worker sets suffice for the illustrated plan. Fragment counts, partition ass
 
 | Axiom | Sirius Plan IR |
 |---|---|
-| `MultiFragmentPlan` | One closed, joined `Plan` |
-| `kSource` and `kFixed` fragments | `compute[N]`, with N the GPU count the caller planned for (`maxRemotePartitions = N`) |
-| `kSingle` | `head[1]` |
+| `MultiFragmentPlan`, run in one process | One `Plan` |
+| `kSource` and `kFixed` fragments | A set of N workers, `WorkerSet::create(N)`, with N the GPU count the caller planned for (`maxRemotePartitions = N`) |
+| `kSingle` | A one-worker set |
 | The link from an `ExchangeNode` to the fragment that feeds it | The edge of one `Exchange` node |
-| One `TaskStats` per fragment | The `ExecutionReport`, one stage per fragment |
+| One `TaskStats` per fragment | The `ExecutionReport`: per worker in `report.workers()`, per exchange in `report.exchanges()` |
 
-Take Q7 from [A multi-stage query](../part-3/07-a-three-table-query.md#the-question), planned for
+Take Q7 from [A three-table query](../part-3/07-a-three-table-query.md#the-question), planned for
 four GPUs. Suppose the optimizer broadcasts the filtered customers and hashes both sides of the second join on order key. This gives five illustrative fragments:
 
 ```text
@@ -140,7 +142,7 @@ E  kSingle            TopNNode 10, final
                       └─ ExchangeNode <- D
 ```
 
-The adapter walks the fragments from the leaves up and produces the joined plan of
+The adapter walks the fragments from the leaves up and produces the plan of
 [Q7 in Part III](../part-3/07-a-three-table-query.md), with three differences that are Axiom's
 choices:
 
@@ -150,15 +152,18 @@ choices:
   connector.
 - There are no runtime filters.
 
-`rewrite::split` cuts that plan at its four exchanges, the places where Axiom cut its fragments.
-Every distribution fact is Axiom's, and the validator checks each: the join is `co_partitioned`
+The plan's four `Exchange` nodes sit where Axiom cut its fragments. Every distribution fact is
+Axiom's, and the validator checks each: the join is `co_partitioned`
 because both exchanges hash an int64 key into the same four partitions (V8), and the single-phase
 `Aggregate` is legal because its input is hashed on a group key (V6). A structurally invalid translation fails validation. A translator that chooses the wrong column consistently can still produce a valid plan with the wrong meaning.
 
 The caller is an Axiom `Runner` subclass. It prepares the plan with `Bindings::local()`, reads the
-one `Output` on `head#0`, and turns each batch into a Velox `RowVector` through the Arrow C data
+one `Output` on the one-worker set, and turns each batch into a Velox `RowVector` through the Arrow C data
 interface. Fallback happens once, before anything runs: if the adapter or `prepare` returns
-`unsupported`, or `runtime_unavailable`, Axiom's own runner executes the whole query.
+`unsupported`, or `runtime_unavailable`, Axiom's own runner executes the whole query. A runner that
+spreads the fragments over several processes writes one open plan per task instead, as a
+[StarRocks](02-starrocks.md) compute node does, with the limits listed under
+[Other levels](#other-levels).
 
 ### Runtime filters across fragments
 
@@ -170,7 +175,9 @@ exchange requires contributions from every build partition.
 The proposed translator could add `RuntimeFilterBuild` at the orders input, merge compatible
 Bloom filters with a `ValueExchange`, and apply the merged filter at the lineitem scan.
 `wait=never` lets that scan start immediately. A bounded wait gives the build a head start.
-Neither choice changes which rows the join is allowed to return. [Runtime filters](../part-2/05-runtime-filters.md)
+Neither choice changes which rows the join is allowed to return. When the two tasks run in
+different processes, the shares cross a value port, and the filter stays optional
+([Value ports](../part-2/04-ports-and-bindings.md#value-ports)). [Runtime filters](../part-2/05-runtime-filters.md)
 
 An adaptive broadcast would defer a second decision. Where the
 estimate is close to the limit, the caller can build the join with
@@ -229,7 +236,8 @@ fn from_substrait(bytes: &[u8], local: &WorkerSet,
 - **Where the plan runs.** Substrait has no worker sets. The example adapter maps an exchange-free plan to `local[1]`. A caller targeting several GPUs must choose a distribution when the incoming plan leaves it open.
 - **Agreement between workers.** Substrait's `ExchangeRel` has a partition count and can map
   partition IDs to targets. Its scatter-by-fields form names fields without fixing a hash
-  algorithm. Map the declared routing to worker sets and bindings. Reject a route the adapter
+  algorithm. Map the declared routing to `Exchange` nodes inside one process, or to port contracts
+  between processes. Reject a route the adapter
   cannot reproduce, including an exact round robin if the Sirius exchange only balances
   approximately. [Substrait exchange definition](https://github.com/substrait-io/substrait/blob/main/proto/substrait/algebra.proto#L475-L525)
 
@@ -237,6 +245,7 @@ fn from_substrait(bytes: &[u8], local: &WorkerSet,
   The call specifies the phase. If an intermediate result is visible to another engine, the
   converter must produce the type and values that engine expects. When Sirius owns the partial,
   merge and final operations and the state is private to them, it can use its own representation.
+  Between two Sirius plans, partial state crosses a port whose contract carries its state types.
   [Substrait aggregate functions](https://substrait.io/expressions/aggregate_functions/)
 - **Function semantics.** Resolve the function and its options against the referenced extension, including overflow and rounding behavior. Each function the converter accepts maps to a built-in or registered function with the
   same behavior, and anything else is `unsupported`
@@ -253,13 +262,13 @@ optimizer or scheduler. Its main use is as a native backend for Spark through
 Gluten builds the task's plan nodes and attaches the file splits Spark assigned to it.
 
 That task plan is the adapter's first kind of input: one fragment with no remote exchanges. It
-becomes one closed plan on `local[1]`. If the whole task translates, Sirius runs it on the GPU in
+becomes one plan on `local[1]`, without ports. If the whole task translates, Sirius runs it on the GPU in
 place of the Bolt task, and its output goes to the same places through Arrow. Spark keeps its
 shuffle, adaptive re-planning, retries and speculation. Mixed execution is safe only if either engine produces an output the next stage can read with the same meaning.
 
 | Bolt or Spark | Plan IR |
 |---|---|
-| One Spark task | One closed plan on `local[1]`, prepared and started once |
+| One Spark task | One plan on `local[1]`, without ports, prepared and started once |
 | The task attempt id | An `ExecutionId` the host encodes from the application id and the attempt id |
 | The task's file splits | `Shards::explicit_splits`, with one list for worker 0 |
 | A shuffle read, a broadcast variable, a JVM iterator | `Input`, bound as a completed input |
@@ -273,7 +282,7 @@ with a shuffled join on the order key and 200 shuffle partitions. One map task o
 stage translates to:
 
 ```text
-Plan "q4_lineitem_task" (joined)
+Plan "q4_lineitem_task"
 worker sets: local[1]
 Output "to_shuffle" on local[1]
 └─ Project [pid = spark.pmod(spark.hash(l_orderkey), 200), l_orderkey, l_extendedprice,
@@ -293,7 +302,10 @@ every row of both inputs is on its one worker.
 The Bloom filter arrives resolved. Spark's driver evaluates it before the lineitem stage runs, so
 the task sees a constant, and the plan has no value edge, scope or wait.
 
-If a task fails the support check before starting, the host can use its existing CPU path. The translator checks the operators, types and function semantics, and `Context::check` checks engine support. A host can cache checks shared by tasks, but each task's bindings and device still need validation.
+If a task fails the support check before starting, the host can use its existing CPU path. The
+translator checks the operators, types and function semantics, and `prepare` checks engine support
+and reports what it cannot run as `unsupported`. A host can cache the translator's checks shared by
+tasks, but each task's plan is still prepared on its own.
 
 ### Dialect semantics
 
@@ -319,25 +331,33 @@ finish with an in-range total and miss the ANSI error. [Spark sum implementation
   probes or a wrapping sum, the function must be the host's, registered under its own namespace in
   the translator's `Registry`
   ([Closed and open lists](../reference/extension-points.md#closed-and-open-lists)). Its identity
-  is in the fingerprint, and an identity this engine build does not implement fails `check` (V21).
+  is in the fingerprint, and an identity this engine build does not implement fails `prepare` with
+  `unsupported` (V21).
 
 Aggregate state needs the same care. When Spark puts a shuffle between a partial and a final
 aggregate, the state columns cross an edge Sirius does not own, and Spark's buffers are not
 Sirius's [state types](../reference/node-catalog.md#aggregate-state-types). Either both halves run
 on Sirius, which gives up per-task fallback for those two stages, or the states are registered
-Spark-compatible state types that either engine can read. Using Sirius states at both ends would also require a way to declare a state-typed input after the shuffle. Which dialect
-items become registered functions and state types is
-[open question 31](../reference/open-questions.md#31-dialect-semantics).
+Spark-compatible state types that either engine can read. Using Sirius states at both ends would
+also require a way to declare a state-typed input after the shuffle. A port between two Sirius
+plans carries state types in its contract, but a Spark shuffle is a host-carried edge with no port.
+Which dialect items become registered functions and state types is
+[open question 31](../reference/open-questions.md#31-dialect-semantics), and how state types are
+spelled for a host outside Sirius is
+[open question 39](../reference/open-questions.md#39-state-types-in-port-contracts).
 
 ### Many tasks, one GPU
 
 A Spark executor runs several tasks at once, and each may want the same GPU.
 
 - **One `Context` per executor process**, shared by every task in it. Each task prepares its own
-  plan. Concurrent executions on one engine, which this needs, are part of
-  [open question 15](../reference/open-questions.md#15-one-context-per-process).
-- **Admission in `start`.** A task's plan has no peers, so `start()` returns when this process
-  admits the execution. A task that is not admitted waits there while its Spark slot stays busy.
+  plan ([open question 15](../reference/open-questions.md#15-one-context-per-process)).
+- **One scheduler for every task.** Sirius runs the pipelines of every task's plan as tasks of one
+  scheduler, like an async runtime, and sets no limit on the number of concurrent executions. A
+  task waiting for input yields and holds no GPU. Under memory pressure, buffered rows spill
+  ([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). How
+  the scheduler orders tasks and chooses what to spill across many executions is
+  [open question 38](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans).
 - **Quotas as prepare options.** A task's share of GPU memory and spill space is a
   `PrepareOptions` setting, never a plan fact
   ([Quotas and priority](../part-5/08-running-at-scale.md#quotas-and-priority)).
@@ -349,16 +369,16 @@ When Spark kills a task, the host calls `request_cancel()` on the execution.
 A converter can meet a system at other levels than the two above.
 [Beyond three hosts](04-one-ir-three-integrations.md#beyond-three-hosts) puts them side by side.
 
-- **Open instance plans under a foreign runtime.** A worker that receives one task of a fragment,
-  from a distributed Axiom runtime or a Presto coordinator, could build an open instance plan for
-  it, as a [StarRocks](02-starrocks.md) compute node does. Two things block this. Every worker on
-  a Sirius exchange must be a Sirius worker, because `HashScheme::v1` is not Velox's or Presto's
+- **Open plans under a foreign runtime.** A worker that receives one task of a fragment, from a
+  distributed Axiom runtime or a Presto coordinator, could build an open plan for it, as a
+  [StarRocks](02-starrocks.md) compute node does. Two things block this. Every plan on
+  a Sirius port edge must be a Sirius plan, because `HashScheme::v1` is not Velox's or Presto's
   hash and Sirius does not speak their exchange protocols
   ([open question 18](../reference/open-questions.md#18-hash-scheme-stability)). Those runtimes
   also stream splits into running tasks, while a Sirius scan fixes its splits when the plan is
   built ([open question 30](../reference/open-questions.md#30-host-fed-split-channels)).
 - **A pushdown connector.** Axiom offers each subtree whose tables belong to one connector to that
-  connector. A "sirius" connector would translate the subtree, run it as a closed plan when its
+  connector. A "sirius" connector would translate the subtree, run it as a plan without ports when its
   virtual table is scanned, and return the rows. The offered subtree carries no distribution
   decisions, so it runs on `local[1]` unless the connector writes the exchanges.
 - **Operator by operator.** Velox and Bolt let a driver adapter replace operators inside a task,
@@ -377,10 +397,10 @@ A translator can report these cases before submitting a task.
 | Window functions and frames outside the three `Window` forms; generators | No form | [Open question 29](../reference/open-questions.md#29-windows-over-a-global-order-prefix-value-mode) |
 | Writes | The proposed public IR has no write node. Upstream SQL supports [Parquet output](https://github.com/sirius-db/sirius/pull/2575). | [Additive later](../reference/extension-points.md#additive-later) |
 | Dialects: function names and behavior, hashing, overflow, decimal rules, aggregate state layouts | Translator casts or registered functions; until they exist, the plan or task falls back | Open questions [16](../reference/open-questions.md#16-expression-semantics) and [31](../reference/open-questions.md#31-dialect-semantics) |
-| State-typed inputs | The API cannot declare an `Input` with state types, which a reduce task that receives Sirius states needs | [Open question 31](../reference/open-questions.md#31-dialect-semantics) |
+| State-typed inputs | The API cannot declare an `Input` with state types, which a reduce task that receives Sirius states needs. A port carries state types in its contract; their spelling for other hosts is open. | Open questions [31](../reference/open-questions.md#31-dialect-semantics) and [39](../reference/open-questions.md#39-state-types-in-port-contracts) |
 | Null-aware joins that also replicate one arbitrary row | `NullRouting::to_all` covers the nulls; a global build row count through `JoinOptions::with_build_rows` gives the same fact | [Open question 17](../reference/open-questions.md#17-join-coverage) |
 | Bucketed tables read without a shuffle | The converter returns `unsupported` unless asked to insert a hash exchange | [Open question 13](../reference/open-questions.md#13-hints-and-certified-properties) |
 | Splits streamed into running tasks | The caller drains every split source before building the plan | [Open question 30](../reference/open-questions.md#30-host-fed-split-channels) |
-| Live inputs | Shuffle reads and host iterators bind as completed inputs | Open questions [20](../reference/open-questions.md) and [21](../reference/open-questions.md#21-input-buffer-limits) |
-| Many executions per GPU | Executions on one engine may run one at a time | [Open question 15](../reference/open-questions.md#15-one-context-per-process) |
+| Live inputs | Shuffle reads and host iterators bind as completed inputs | Open questions [20](../reference/open-questions.md#20-live-inputs) and [21](../reference/open-questions.md#21-input-buffer-limits) |
+| Many executions per GPU | One scheduler runs them all, with no limit on their number. How it orders tasks and chooses what to spill across executions is open. | Open questions [15](../reference/open-questions.md#15-one-context-per-process) and [38](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans) |
 | Scope and home of the converters | `sirius::velox` and `sirius::substrait`, libraries outside the core Sirius API | [Open question 32](../reference/open-questions.md#32-a-velox-plan-adapter) |

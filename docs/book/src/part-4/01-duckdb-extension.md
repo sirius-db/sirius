@@ -27,40 +27,47 @@ plan. Nothing has reached Sirius yet.
 ## One process, N workers
 
 A [worker](../part-2/02-workers-and-scans.md) is bound to exactly one GPU, so a machine
-with four admitted GPUs gives the extension `compute[4]`. The extension also declares `head[1]` to
-receive the final result. `Bindings::local()` binds each set round-robin over the context's device
-endpoints.
+with four admitted GPUs gives the extension a set of four workers, made with
+`WorkerSet::create(4)`. The extension also makes a one-worker set to receive the final result.
+`explain()` prints them as `set1[4]` and `set0[1]`. `Bindings::local()` places each set
+round-robin over this context's GPUs, starting at GPU 0.
 
 The proposed integration shares one runtime across Sirius-enabled DuckDB databases in the
 process. The extension prepares each query on that runtime. Upstream documents one active
-context per process as a caller responsibility. Enforcing it and sharing the runtime across
-databases are separate lifecycle changes. [Runtime ownership](https://github.com/sirius-db/sirius/issues/2448) · [Process-wide enforcement](https://github.com/sirius-db/sirius/issues/2457)
+context per process as a caller responsibility. A prepared plan keeps the engine alive, and the
+engine counts as active until the last prepared plan is gone. Enforcing one active engine and
+sharing the runtime across databases are separate lifecycle changes. [Runtime ownership](https://github.com/sirius-db/sirius/issues/2448) · [Process-wide enforcement](https://github.com/sirius-db/sirius/issues/2457)
 
-A small query does not have to use every GPU. The extension can build `compute[2]`, which
-`Bindings::local()` puts on the first two device endpoints. The set size is part of the plan, so
-`explain()` shows the choice. To pick specific GPUs, the extension uses `Bindings::builder()`
-(Part II, [Stages and bindings](../part-2/04-ports-and-bindings.md)).
+A small query does not have to use every GPU. The extension can build a set of two workers, which
+`Bindings::local()` puts on GPUs 0 and 1. The set size is part of the plan, so `explain()` shows
+the choice. Which GPUs a context admits is a context setting. Choosing specific GPUs for one plan
+is [open question 35](../reference/open-questions.md#35-choosing-gpus-at-admission) (Part II,
+[Ports and bindings](../part-2/04-ports-and-bindings.md#bindings-where-never-what)).
 
-On a four-GPU machine, `head#0` shares GPU 0 with `compute#0`, so its contribution to the final gather needs no inter-device transfer.
+On a four-GPU machine, `set0#0` shares GPU 0 with `set1#0`, so the rows `set1#0` sends to the
+final gather stay on that GPU.
 
 ```mermaid
 flowchart TB
-  subgraph hostA["host A · one process"]
-    h0["head#0"] --> g0["GPU 0"]
-    c0["compute#0"] --> g0
-    c1["compute#1"] --> g1["GPU 1"]
-    c2["compute#2"] --> g2["GPU 2"]
-    c3["compute#3"] --> g3["GPU 3"]
+  subgraph A["one process · q5_day_revenue"]
+    h0["set0#0 · gpu0"]
+    c0["set1#0 · gpu0"]
+    c1["set1#1 · gpu1"]
+    c2["set1#2 · gpu2"]
+    c3["set1#3 · gpu3"]
   end
 ```
 
-The arrows are bindings. Rows move between these workers only through an `Exchange` in the plan,
-even inside one process. The transport for each endpoint pair (same device, or a peer copy between
-GPUs) comes from the bindings and never changes what a worker receives.
+Each box is a worker and the GPU it is bound to. Rows move between these workers only through an
+`Exchange` in the plan, even inside one process. The engine carries each exchange between two
+workers by a hand-off on the same device or a peer copy between GPUs. Neither changes what a
+worker receives.
 
 One process driving every GPU of one machine is single-node multi-GPU (SNMG) execution. Sirius
-has no SNMG mode: it is an ordinary `compute[N]` plan bound to one process. The same plan runs
-unchanged on N processes with one GPU each, or on several hosts. Putting every GPU in one process
+has no SNMG mode: it is an ordinary plan on a set of N workers, bound to one process with
+`Bindings::local()`. A plan always runs in one process. Across processes the host writes one plan
+per process, and the plans connect through their ports
+([Distributed Sirius](03-distributed-sirius.md)). Putting every GPU in one process
 has two consequences:
 
 - **The GPUs share one engine**, and with it the memory tiers, the pinned host memory of each NUMA
@@ -101,7 +108,7 @@ The proposed adapter can map these engine types directly or with the restriction
 | `UHUGEINT` | No full-range mapping. A 64-bit carrier requires a range check. |
 | `SQLNULL` | None; a null always has a type, so the extension gives an untyped null column one |
 
-A map can travel as a list of key-value structs if the adapter preserves DuckDB’s map semantics. `TIME`, `TIMESTAMP_TZ`, `INTERVAL` and `BLOB` are not in `type_id`.
+A map can travel as a list of key-value structs if the adapter preserves DuckDB's map semantics. `TIME`, `TIMESTAMP_TZ`, `INTERVAL` and `BLOB` are not in `type_id`.
 
 ### A scan the host owns
 
@@ -125,10 +132,9 @@ let orders = TableSource::registered("duckdb.native", "orders", &orders_fields, 
 let lineitem = TableSource::parquet("lineitem", host_query.files("lineitem"), &lineitem_fields)?;
 ```
 
-The handle keeps the snapshot alive. A fingerprint shared across processes needs a stable
-identifier for the table and snapshot. A pointer is meaningful only in its owning process.
-How a scan kind supplies this identity, creates the handle and retains it through execution
-remains open. [Host-registered scan kinds](../reference/open-questions.md#14-host-registered-scan-kinds)
+The handle keeps the snapshot alive. It is meaningful only in its own process, and that is
+enough, because the plan that holds it runs only there. How a scan kind creates the handle,
+identifies it in the plan's fingerprint and retains it through execution remains open. [Host-registered scan kinds](../reference/open-questions.md#14-host-registered-scan-kinds)
 
 A registered scan still has shards: whatever units the kind lists from its handle. For
 `duckdb.native` those are the snapshot's row groups, and `files_round_robin` deals them as it
@@ -151,10 +157,11 @@ placed on 1995-03-15. The number of matching orders is not known in advance. Her
 2. DuckDB's optimizer produced a join-filter edge from `o_orderkey` to `l_orderkey`, so the plan
    carries an imported runtime filter.
 
-The build side's date filter and adaptive exchange are the same as in Part III.
+The build side's date filter and adaptive exchange are the same as in Part III. `four` is the
+four-worker set and `one` the one-worker set.
 
 ```cpp
-SIRIUS_TRY(orders_scan, Relation::scan(orders, ScanOptions::on(compute)
+SIRIUS_TRY(orders_scan, Relation::scan(orders, ScanOptions::on(four)
                                                    .with_columns({"o_orderkey", "o_orderdate"})));
 SIRIUS_TRY(order_date, orders_scan.column("o_orderdate"));
 SIRIUS_TRY(day, Value::date32(1995, 3, 15));
@@ -162,14 +169,14 @@ SIRIUS_TRY(on_day, order_date.eq(Expression::literal(day)));
 SIRIUS_TRY(orders_on_day, orders_scan.filter(on_day));
 
 SIRIUS_TRY(observed, orders_on_day.observe(StatisticsSpec::bytes()));     // ~> s1
-SIRIUS_TRY(total, observed.statistics.merge_to(compute));                // s2, global
+SIRIUS_TRY(total, observed.statistics.merge_to(four));                // s2, global
 SIRIUS_TRY(d1, Decision::threshold(total, Metric::bytes, 64 << 20, "broadcast", "partitioned"));
-SIRIUS_TRY(x2, Exchange::decided_by(d1, {{"broadcast", Exchange::broadcast(compute)},
-                                         {"partitioned", Exchange::hash({"o_orderkey"}, compute)}}));
+SIRIUS_TRY(x2, Exchange::decided_by(d1, {{"broadcast", Exchange::broadcast(four)},
+                                         {"partitioned", Exchange::hash({"o_orderkey"}, four)}}));
 SIRIUS_TRY(build_side, observed.relation.exchange(x2));
 ```
 ```rust
-let orders_scan = Relation::scan(&orders, ScanOptions::on(&compute)
+let orders_scan = Relation::scan(&orders, ScanOptions::on(&four)
                                               .with_columns(&["o_orderkey", "o_orderdate"]))?;
 let order_date = orders_scan.column("o_orderdate")?;
 let day = Value::date32(1995, 3, 15)?;
@@ -177,11 +184,11 @@ let on_day = order_date.eq(&Expression::literal(day))?;
 let orders_on_day = orders_scan.filter(&on_day)?;
 
 let observed = orders_on_day.observe(StatisticsSpec::bytes())?;   // ~> s1
-let total = observed.statistics.merge_to(&compute)?;              // s2, global
+let total = observed.statistics.merge_to(&four)?;              // s2, global
 let d1 = Decision::threshold(&total, Metric::Bytes, 64 << 20, "broadcast", "partitioned")?;
 let x2 = Exchange::decided_by(&d1, vec![
-    ("broadcast", Exchange::broadcast(&compute)),
-    ("partitioned", Exchange::hash(&["o_orderkey"], &compute, Partitions::one_per_worker(),
+    ("broadcast", Exchange::broadcast(&four)),
+    ("partitioned", Exchange::hash(&["o_orderkey"], &four, Partitions::one_per_worker(),
                                    HashScheme::v1())),
 ])?;
 let build_side = observed.relation.exchange(&x2)?;
@@ -192,13 +199,13 @@ The imported filter is built *above* `x2`, at the join's build input, where Duck
 ```cpp
 SIRIUS_TRY(geometry, BloomGeometry::fixed(8 << 20));
 SIRIUS_TRY(built, build_side.build_runtime_filter({"o_orderkey"}, RuntimeFilterSpec::bloom(geometry)));
-SIRIUS_TRY(merged, built.filter.merge_to(compute));                      // f1 -> f2, global
+SIRIUS_TRY(merged, built.filter.merge_to(four));                      // f1 -> f2, global
 
-SIRIUS_TRY(lineitem_scan, Relation::scan(lineitem, ScanOptions::on(compute).with_columns(
+SIRIUS_TRY(lineitem_scan, Relation::scan(lineitem, ScanOptions::on(four).with_columns(
                                              {"l_orderkey", "l_extendedprice", "l_discount"})));
 SIRIUS_TRY(pruned, lineitem_scan.apply_runtime_filter(merged, {"l_orderkey"}, WaitPolicy::never()));
 SIRIUS_TRY(x1, Exchange::decided_by(d1, {{"broadcast", Exchange::forward()},
-                                         {"partitioned", Exchange::hash({"l_orderkey"}, compute)}}));
+                                         {"partitioned", Exchange::hash({"l_orderkey"}, four)}}));
 SIRIUS_TRY(probe_side, pruned.exchange(x1));
 
 SIRIUS_TRY(on, JoinOn::keys({{"l_orderkey", "o_orderkey"}}));
@@ -208,14 +215,14 @@ SIRIUS_TRY(joined, probe_side.join(built.relation, JoinType::inner, std::move(on
 ```rust
 let geometry = BloomGeometry::fixed(8 << 20)?;
 let built = build_side.build_runtime_filter(&["o_orderkey"], RuntimeFilterSpec::bloom(geometry))?;
-let merged = built.filter.merge_to(&compute)?;                    // f1 -> f2, global
+let merged = built.filter.merge_to(&four)?;                    // f1 -> f2, global
 
-let lineitem_scan = Relation::scan(&lineitem, ScanOptions::on(&compute).with_columns(
+let lineitem_scan = Relation::scan(&lineitem, ScanOptions::on(&four).with_columns(
     &["l_orderkey", "l_extendedprice", "l_discount"]))?;
 let pruned = lineitem_scan.apply_runtime_filter(&merged, &["l_orderkey"], WaitPolicy::never())?;
 let x1 = Exchange::decided_by(&d1, vec![
     ("broadcast", Exchange::forward()),
-    ("partitioned", Exchange::hash(&["l_orderkey"], &compute, Partitions::one_per_worker(),
+    ("partitioned", Exchange::hash(&["l_orderkey"], &four, Partitions::one_per_worker(),
                                    HashScheme::v1())),
 ])?;
 let probe_side = pruned.exchange(&x1)?;
@@ -224,31 +231,31 @@ let on = JoinOn::keys(&[("l_orderkey", "o_orderkey")])?;
 let joined = probe_side.join(&built.relation, JoinType::Inner, on, JoinOptions::default())?;
 ```
 
-The rest (the revenue projection, the partial aggregate, the gather to `head[1]` and the final
+The rest (the revenue projection, the partial aggregate, the gather to `one` and the final
 aggregate) is Q5 unchanged. `explain()` prints the whole plan:
 
 ```text
-Plan "q5_day_revenue" (joined)
-worker sets: head[1], compute[4]
+Plan "q5_day_revenue"
+worker sets: set0[1], set1[4]
 values:
-  s2 = ValueExchange merge s1 -> compute[4]
+  s2 = ValueExchange merge s1 -> set1[4]
   d1 = Decide threshold(s2.bytes, at_most=64MiB) -> [broadcast, partitioned]
-  f2 = ValueExchange merge f1 -> compute[4]
-Output "result" on head[1]
+  f2 = ValueExchange merge f1 -> set1[4]
+Output "result" on set0[1]
 └─ Aggregate final keys=[o_orderkey, o_orderdate]
-   └─ Exchange x3 gather -> head[1]
+   └─ Exchange x3 gather -> set0[1]
       └─ Aggregate partial keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
          └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
             └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=decided(d1)
-               ├─ Exchange x1 <~ d1 {broadcast: forward, partitioned: hash(l_orderkey)} -> compute[4]
+               ├─ Exchange x1 <~ d1 {broadcast: forward, partitioned: hash(l_orderkey)} -> set1[4]
                │  └─ RuntimeFilterApply [l_orderkey] <~ f2  wait=never
-               │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]
+               │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]
                │                      shards=files_round_robin
                └─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
-                  └─ Exchange x2 <~ d1 {broadcast: broadcast, partitioned: hash(o_orderkey)} -> compute[4]
+                  └─ Exchange x2 <~ d1 {broadcast: broadcast, partitioned: hash(o_orderkey)} -> set1[4]
                      └─ Observe bytes ~> s1
                         └─ Filter o_orderdate == 1995-03-15
-                           └─ Scan orders [o_orderkey, o_orderdate]  on compute[4]
+                           └─ Scan orders [o_orderkey, o_orderdate]  on set1[4]
                                           shards=files_round_robin
                                           kind=duckdb.native
 ```
@@ -264,50 +271,52 @@ The checks use the meet of the two distributions, `arbitrary`. The node prints `
 and V16 says a partial filter is never applied
 ([Scope](../part-2/05-runtime-filters.md#scope-which-rows-does-a-filter-know-about)).
 
-`merge_to(compute)` makes the filter usable under both labels. The `ValueExchange` ORs the four
+`merge_to(four)` makes the filter usable under both labels. The `ValueExchange` ORs the four
 Bloom filters (same fixed geometry, so V13 holds) and delivers one `global` filter to every worker.
 Under `broadcast` the four filters are identical, so the merge is a small cost that a non-adaptive
 broadcast plan would not pay.
 
-In the stage graph, the two dotted value edges race the lineitem scan:
+Two value edges race the lineitem scan. The statistics `s1` leave the orders side, merge into
+`s2` and decide `d1`, which both `x1` and `x2` wait for. The filter `f1` leaves the build input of
+the join, merges into `f2` and reaches the `RuntimeFilterApply` above the lineitem scan. Every
+worker of `set1[4]` runs both sides, so it scans line items while the orders side is still
+producing these values.
 
-```mermaid
-flowchart LR
-  subgraph S1["S1 · compute[4]"]
-    S1n["Scan lineitem → RuntimeFilterApply"]
-  end
-  subgraph S2["S2 · compute[4]"]
-    S2n["Scan orders → Filter → Observe"]
-  end
-  subgraph S3["S3 · compute[4]"]
-    S3n["RuntimeFilterBuild → Join → Project → Aggregate partial"]
-  end
-  subgraph S4["S4 · head[1]"]
-    S4n["Aggregate final → Output"]
-  end
-  S1 -->|"x1 <~ d1"| S3
-  S2 -->|"x2 <~ d1"| S3
-  S3 -->|"x3 gather"| S4
-  S2 -.->|"s1 → s2 merge → d1"| S1
-  S3 -.->|"f1 → f2 merge"| S1
-```
-
-The lineitem scan can start before the filter arrives. Its rows wait in `x1`'s spillable input queue until `d1` arrives,
-because no destination is known before then. With `wait=never`, the apply node lets batches
+The lineitem scan can start before the filter arrives. Its rows wait in `x1`'s spillable input
+queue until `d1` arrives, because no destination is known before then. With `wait=never`, the apply node lets batches
 through until `f2` is published and prunes the ones it sees after that
 ([Waiting, or not](../part-2/05-runtime-filters.md#waiting-or-not)).
 
-## Check, prepare, and the typed rejection
+## Prepare and the typed rejection
 
-Before anything runs, sirius-duckdb asks whether this engine build can run the plan.
-`Context::check` runs V21 and V22: every node, type, function and value kind is supported, and
-every registered scan kind is implemented. `prepare` runs them again, this time against the GPUs
-it binds, then runs the binding checks
-([Engine support](../part-2/07-validation.md#engine-support-check-and-prepare)).
+Before anything runs, sirius-duckdb asks whether this engine build can run the plan. `prepare`
+accepts any valid plan. On the GPUs it binds, it checks that every node, type, function and value
+kind is supported and that every registered scan kind is implemented (V21 and V22), then checks
+the bindings ([Validation](../part-2/07-validation.md)). A plan it cannot run fails with
+`unsupported`, and nothing has started.
 
-A rejection from either call follows the same path. If Sirius returns `unsupported` or
-`runtime_unavailable` before execution starts, the extension can give the query back to DuckDB
-when a CPU plan is available and fallback is enabled. Other errors retain their original cause.
+The extension can also check the Parquet files before anything starts:
+
+```cpp
+auto options = PrepareOptions::defaults().with_source_check(SourceCheck::at_prepare);
+SIRIUS_TRY(prepared, context.prepare_with(plan, Bindings::local(), std::move(options)));
+```
+```rust
+let options = PrepareOptions::default().with_source_check(SourceCheck::AtPrepare);
+let prepared = context.prepare_with(&plan, Bindings::local(), options)?;
+```
+
+With `SourceCheck::at_prepare`, prepare reads the footer of every bound file and compares it with
+the plan: the scanned columns' names and types, each declared size, and for each field declared
+required, a REQUIRED column in the footer. A file that does not match fails with `source_mismatch`,
+located at the scan. By default the check runs when a worker opens the file
+([Checking sources early](../part-1/06-prepare-and-execute.md#checking-sources-early)).
+
+These rejections share one path. If prepare returns `unsupported`, `source_mismatch` or
+`runtime_unavailable`, no rows have reached DuckDB, so the extension can give the query back to
+DuckDB when a CPU plan is available and fallback is enabled. Other errors retain their original
+cause. A `source_mismatch` found when a worker opens a file during execution follows the rules
+below.
 
 After execution starts, the host must account for cleanup, side effects and any output it has
 already delivered. Replaying a read after the client saw its first batch could return the same
@@ -317,7 +326,7 @@ Cancellation also needs to reach the client as cancellation. [Upstream query lif
 
 ## Running it: readers and interrupts
 
-`start()` consumes the prepared plan. The only `Output` worker is `head#0`, so `outputs` holds one
+`start()` consumes the prepared plan. The only `Output` worker is `set0#0`, so `outputs` holds one
 reader. sirius-duckdb wires the host's interrupt to a `CancellationHandle`, then pulls batches and
 copies them into the host's result chunks.
 
@@ -358,14 +367,14 @@ batches are still being produced.
 
 | Binding | sirius-duckdb |
 |---|---|
-| Workers to endpoints | `Bindings::local()`: `compute#i` to GPU i, `head#0` to GPU 0 |
-| Named inputs to sources | None in Q5. An input would use `BindingsBuilder::input`, with a completed `InputSource` first. |
+| Workers to GPUs | `Bindings::local()`: `set1#i` to GPU i, `set0#0` to GPU 0 |
+| Named inputs to sources | None in Q5. An input would be bound with `Bindings::builder().input(name, source)` and a completed `InputSource` ([Named inputs](../part-2/04-ports-and-bindings.md#named-inputs)). |
 | Scan splits | None. Every scan's splits are fixed in the plan when it is built. |
-| Execution id | Generated locally. This example has no remote peers. |
+| Execution id | Generated locally. The plan has no ports, so no other execution shares it. |
 
 Besides the bindings, `prepare` only resolves worker-local `auto` properties, such as a join's
-build side. Q5 has none: its join says `build=right`. `prepared.plan()` is the plan the extension
-built.
+build side. `prepared.plan()` returns the plan as prepared. Q5 has nothing to resolve, because its
+join says `build=right`, so it equals the plan the extension built.
 
 ## Changes to the DuckDB integration
 
@@ -391,15 +400,15 @@ while the query runs. After the change, a placement lives in one of three places
 
 | Today, on several GPUs in one process | After the change |
 |---|---|
-| Admission narrows each query to the first *k* GPUs of the engine's list (`gpus_per_query`, or fewer from estimated scan bytes when `admission_bytes_per_gpu` is set). | The plan fixes how many: `compute[k]`. The bindings say which. Whether admission may choose them for `Bindings::local()` is [open question 35](../reference/open-questions.md#35-choosing-gpus-at-admission). |
+| Admission narrows each query to the first *k* GPUs of the engine's list (`gpus_per_query`, or fewer from estimated scan bytes when `admission_bytes_per_gpu` is set). | The plan fixes how many: a set of *k* workers. The bindings say which. Whether admission may choose them for `Bindings::local()` is [open question 35](../reference/open-questions.md#35-choosing-gpus-at-admission). |
 | The scan manager hands out scan splits one at a time, round robin over the GPUs by default. | A `Shards` kind, fixed when the scan is built, or `Shards::dynamic()` when workers should claim splits at run time. |
 | `pin_table` spreads a table's chunks round robin over the GPUs, and a scan runs each chunk on the GPU that holds it. | Not settled: [open question 34](../reference/open-questions.md#34-scans-over-gpu-resident-data). |
-| The task creator places other tasks by locality: on the GPU holding most of their input bytes, or on a GPU of the NUMA node holding them. Any ready GPU may claim a task with no preference. | A stage instance runs on its worker's GPU. Moving rows to another GPU is an `Exchange`. |
+| The task creator places other tasks by locality: on the GPU holding most of their input bytes, or on a GPU of the NUMA node holding them. Any ready GPU may claim a task with no preference. | A worker's part of the plan runs on that worker's GPU. Moving rows to another GPU is an `Exchange`. |
 | Partition *p* goes to `active_gpu_ids[p % n]`. | Partition *p* goes to worker *p* mod \|W\|, and the bindings map workers to GPUs. |
 | Every task of a `BUILD_PROBE` partition must run on the GPU that holds its hash table. The pin is a correctness constraint, carried across an OOM reschedule. | A partition belongs to one worker and a worker to one GPU, so the constraint holds by construction. |
-| A broadcast join places one build copy per GPU. | A `broadcast` exchange to `compute[k]`: one copy per worker. |
+| A broadcast join places one build copy per GPU. | A `broadcast` exchange to a set of *k* workers: one copy per worker. |
 | Joins and sorts choose their partition count at run time from measured bytes, and often partition into as many GPUs as there are, even when fewer would do. | `Partitions::fixed`, `one_per_worker`, or `Partitions::decided_by` to choose the count at run time. A count below the set size leaves some workers without partitions, and the report shows it. |
-| A batch needed on another GPU is cloned there by a peer copy or through host staging. | The engine's transport for that endpoint pair ([Exchanges in the engine](../part-5/02-exchanges-in-the-engine.md)). |
+| A batch needed on another GPU is cloned there by a peer copy or through host staging. | The engine's transport for that pair of GPUs ([Exchanges in the engine](../part-5/02-exchanges-in-the-engine.md)). |
 | Each GPU builds a partial Bloom filter, and the partials are merged. | `RuntimeFilterBuild` with `partial` scope, merged through a `ValueExchange`. |
 | The background prefetcher (off by default) runs only for a query admitted onto exactly one GPU. With more, it could upload a batch to a GPU other than the one its scan task runs on. | With fixed shards and bindings, every split's GPU is known at prepare, so a prefetcher has a target. Under `Shards::dynamic()` it is known when a worker claims the split. This stays engine work. |
 
