@@ -150,7 +150,7 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
   std::size_t sorted_batches     = 0;
   std::size_t runs               = 0;
   std::size_t concatenated_bytes = 0;
-  auto const record              = [&] {
+  auto const finish              = [&] {
     _tasks.fetch_add(1, std::memory_order_relaxed);
     _input_batches.fetch_add(sorted_batches, std::memory_order_relaxed);
     _runs.fetch_add(runs, std::memory_order_relaxed);
@@ -160,6 +160,14 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
     process.input_batches.fetch_add(sorted_batches, std::memory_order_relaxed);
     process.runs.fetch_add(runs, std::memory_order_relaxed);
     process.concatenated_bytes.fetch_add(concatenated_bytes, std::memory_order_relaxed);
+    if (!_coalesce) { return; }
+
+    SIRIUS_LOG_DEBUG("ORDER_BY: sorted {} input batches as {} runs", sorted_batches, runs);
+    // The claim is filed under the ID its first batch had when it was claimed. A retry that moved
+    // to another GPU holds a clone of that batch, with another ID.
+    if (auto const claimed = input.original_batch_ids(); !claimed.empty()) {
+      finish_claim(claimed.front());
+    }
   };
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
@@ -179,7 +187,15 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
     if (sorted_batch) { output_batches.push_back(std::move(sorted_batch)); }
   };
 
-  if (!_coalesce) {
+  auto const* delivery = input.delivery();
+  auto const retry     = delivery && delivery->retry_count != 0;
+  // A retry keeps the claimed input, but sorting each batch bounds the scratch space and
+  // avoids allocating the concatenation again.
+  if (!_coalesce || retry) {
+    if (_coalesce) {
+      SIRIUS_LOG_DEBUG("ORDER_BY: sorting claimed batches separately on retry {}",
+                       delivery->retry_count);
+    }
     for (auto const& batch : input_batches) {
       auto* space = batch.get_memory_space();
       if (!space) { continue; }
@@ -187,7 +203,7 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
       ++sorted_batches;
       ++runs;
     }
-    record();
+    finish();
     return std::make_unique<pipelineable_operator_data>(output_batches);
   }
 
@@ -248,14 +264,7 @@ std::unique_ptr<operator_data> sirius_physical_order::execute(const operator_dat
     unit.push_back(batch);
   }
   flush();
-  record();
-
-  SIRIUS_LOG_DEBUG("ORDER_BY: sorted {} input batches as {} runs", sorted_batches, runs);
-  // The claim is filed under the ID its first batch had when it was claimed. A retry that moved
-  // to another GPU holds a clone of that batch, with another ID.
-  if (auto const claimed = input.original_batch_ids(); !claimed.empty()) {
-    finish_claim(claimed.front());
-  }
+  finish();
   return std::make_unique<pipelineable_operator_data>(output_batches);
 }
 
