@@ -523,6 +523,46 @@ TEST_CASE("narrow integer arithmetic - a cast between the types checks the sign 
   CHECK(try_cast_fits<uint16_t>(std::vector<uint8_t>{0, 255}, strategy) == valids{true, true});
 }
 
+TEMPLATE_TEST_CASE(
+  "narrow integer arithmetic - a scan's OR filter overflows only on the rows it squares",
+  "[expression_evaluator][narrow_integer_arithmetic]",
+  int8_t,
+  int16_t,
+  uint8_t,
+  uint16_t)
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  CAPTURE(strategy);
+
+  // DuckDB pushes `#0 = <value> OR #0 * #0 = 4` into the scan as one filter and squares only the
+  // rows that the first operand does not pass. The square of the first row overflows.
+  std::vector<TestType> const values{std::numeric_limits<TestType>::max(), TestType{2}};
+  auto const input  = table_of(values);
+  auto const filter = [](TestType value) {
+    std::vector<std::unique_ptr<ast_node>> operands;
+    operands.push_back(make_cmp(comparison_type::equal, reference<TestType>(), literal(value)));
+    operands.push_back(
+      make_cmp(comparison_type::equal,
+               arithmetic<TestType>(function_id::mul, reference<TestType>(), reference<TestType>()),
+               literal(TestType{4})));
+    return make_conj(sirius::ast::conjunction::kind::op_or, std::move(operands));
+  };
+  auto const select = [&](ast_node const& predicate) {
+    sirius::expression_evaluator evaluator(sirius::filter_set_predicate{&predicate},
+                                           cudf::get_current_device_resource_ref(),
+                                           cudf::get_default_stream(),
+                                           sirius::expression_query_policy{strategy});
+    return copy_column_to_host<TestType>(evaluator.select(input->view())->view().column(0));
+  };
+
+  // The first operand passes the first row.
+  CHECK(select(*filter(values.front())) == values);
+  // The first operand passes only the second row.
+  CHECK_THROWS_WITH(select(*filter(values.back())), overflow_message<TestType>(function_id::mul));
+}
+
 TEMPLATE_TEST_CASE("narrow integer arithmetic - the standalone translator declines it",
                    "[expression_evaluator][narrow_integer_arithmetic]",
                    int8_t,

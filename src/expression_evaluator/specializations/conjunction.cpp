@@ -183,6 +183,44 @@ evaluate_result expression_evaluator::evaluate_predicate(sirius::ast::node const
     [&] { return evaluate_conjunction_selectively(alt); });
 }
 
+evaluate_result expression_evaluator::evaluate_filter_set_predicate(sirius::ast::node const& expr)
+{
+  auto const eager = [&] {
+    return evaluate(expr, evaluation_mode::MATERIALIZE, nvrtc::operand_position::filter_set);
+  };
+  if (!expr.holds<sirius::ast::conjunction>()) { return eager(); }
+  // Only an AND joins the filters of a Filter Set; an OR is one filter, which DuckDB runs with
+  // `Select`.
+  auto const& alt   = expr.get<sirius::ast::conjunction>();
+  bool const is_set = alt.op == sirius::ast::conjunction::kind::op_and;
+  return with_selective_retry(eager, [&] {
+    return is_set ? evaluate_filter_set_selectively(alt) : evaluate_conjunction_selectively(alt);
+  });
+}
+
+std::unique_ptr<cudf::column> expression_evaluator::evaluate_filter_set_selectively(
+  sirius::ast::conjunction const& alt)
+{
+  // DuckDB runs the filters in an order of its own, so none of them is the earlier one: each
+  // evaluates every row, as a predicate. The mask of each is a null-free BOOL8 column.
+  std::unique_ptr<cudf::column> passed;
+  for (auto const& filter : alt.children) {
+    auto mask = evaluate_mask_on_selected_rows(*filter, nullptr);
+    passed    = passed ? cudf::binary_operation(passed->view(),
+                                             mask->view(),
+                                             cudf::binary_operator::LOGICAL_AND,
+                                             cudf::data_type{cudf::type_id::BOOL8},
+                                             _stream,
+                                             _mr)
+                       : std::move(mask);
+  }
+  if (!passed) {
+    throw invalid_input_exception(
+      "[expression_evaluator:conjunction] conjunction has no children — malformed AST.");
+  }
+  return passed;
+}
+
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_conjunction_selectively(
   sirius::ast::conjunction const& alt)
 {

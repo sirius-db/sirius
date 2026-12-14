@@ -321,7 +321,9 @@ class expression_evaluator {
    * skipping row groups by zone map, so no order of the AND's operands is DuckDB's. Under
    * `NVRTC_JIT` a filter therefore raises Overflow Poison only on the rows that no other filter of
    * the set excludes, in whatever order the filters are written; an AND directly under the
-   * predicate's AND belongs to the set. The other strategies evaluate the predicate like any other.
+   * predicate's AND belongs to the set. An error that an operation throws is raised for every row
+   * of its filter, whatever the other filters exclude. Within one filter DuckDB keeps the written
+   * order, so an OR raises such an error only for the rows its earlier operands leave undecided.
    * select(), select_with_survivors() and evaluate() all evaluate the predicate this way, and only
    * the truth of each row of evaluate()'s column is meaningful.
    *
@@ -423,7 +425,8 @@ class expression_evaluator {
    * An operand then raises no error for a row that an earlier operand decided. DuckDB keeps the
    * plan's operand order whenever an operand can raise, so this matches DuckDB for a predicate in
    * plan order, such as a FILTER operator's. DuckDB's scans order their filters by cost, so scans
-   * leave it off and construct the evaluator from a filter_set_predicate instead.
+   * leave it off and construct the evaluator from a filter_set_predicate instead, which
+   * short-circuits only within one filter.
    *
    * This covers the errors an operation throws. The Overflow Poison of an `NVRTC_JIT` kernel
    * follows the same rows without it, through Poison Scopes.
@@ -781,6 +784,18 @@ class expression_evaluator {
    */
   evaluate_result evaluate_predicate(sirius::ast::node const& expr);
   std::unique_ptr<cudf::column> evaluate_conjunction_selectively(
+    sirius::ast::conjunction const& expr);
+
+  /**
+   * @brief Evaluates @p expr in MATERIALIZE mode as the predicate of a Filter Set.
+   *
+   * An AND or OR at the top evaluates eagerly. If that raises a row-dependent error, an OR, which
+   * is one filter, evaluates as evaluate_predicate() does, and an AND evaluates each of its filters
+   * as a predicate over every row. Any other node evaluates as usual. The result is true for the
+   * rows that pass, and may read false where a value-context AND or OR reads NULL.
+   */
+  evaluate_result evaluate_filter_set_predicate(sirius::ast::node const& expr);
+  std::unique_ptr<cudf::column> evaluate_filter_set_selectively(
     sirius::ast::conjunction const& expr);
 
   // Return a cached strict numeric restoration for one input reference. MATERIALIZE mode receives
