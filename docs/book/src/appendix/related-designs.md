@@ -92,19 +92,21 @@ AggregateExec: mode=FinalPartitioned, gby=[l_returnflag@0 as l_returnflag], aggr
 
 ```text
 Aggregate final keys=[l_returnflag]
-└─ Exchange x1 hash(l_returnflag) -> compute[4]
+└─ Exchange x1 hash(l_returnflag) -> set1[4]
    └─ Aggregate partial keys=[l_returnflag] measures=[sum_qty = sum(l_quantity)]
       │  -> (l_returnflag string, sum_qty sum_state<decimal(38,2)>)
-      └─ Scan lineitem [l_returnflag, l_quantity]  on compute[4]  shards=files_round_robin
+      └─ Scan lineitem [l_returnflag, l_quantity]  on set1[4]  shards=files_round_robin
 ```
 
 The trees match node for node and differ in what each line commits to:
 
 - `Hash(..., 4)` names four partitions of one process and leaves the hash function to the engine.
-  `Exchange x1` names a target set of four workers that may live in different processes, and its
-  partitioning signature includes `HashScheme::v1`.
+  `Exchange x1` names a target set of four workers, each on a GPU of one process, and its
+  partitioning signature includes `HashScheme::v1`. Across processes the same edge is a sink port
+  in one plan and a source port in another, and both port contracts name `HashScheme::v1`.
 - The DataFusion partial aggregate's state is whatever its accumulators return. The Sirius partial
-  aggregate prints its state type in the schema.
+  aggregate prints its state type in the schema, so across a port the state type is part of the
+  port contract, and both ends compare it.
 
 ### Dynamic filters
 
@@ -165,14 +167,18 @@ can roll back the affected consumer and regenerate missing partitions. Ballista 
 adaptive planning path that uses statistics from completed stages. Failure handling on that
 path has separate limitations. [Shuffle design](https://datafusion.apache.org/ballista/contributors-guide/shuffle.html) · [Adaptive scheduler](https://datafusion.apache.org/ballista/contributors-guide/architecture.html)
 
-The proposed Sirius counterpart is a spooled exchange. A surviving spool can feed another
-attempt. A lost spool raises a harder question if a downstream stage has already used its
-contents. [Retrying a stage instance](../part-5/07-failure-cancellation-and-recovery.md#retrying-a-stage-instance)
+Sirius leaves recovery to the host. A failed sender fails its receivers, ports close, and the
+host reruns what it chooses. A host that wants Ballista's recovery point carries the edge itself:
+the producer's rows leave through an `Output`, the host stores them, and the consumer reads them
+through an `Input`, so a failed consumer reruns alone
+([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)). A spooled port keeps
+a sender's rows until its execution ends; whether Sirius should rerun a consumer from those spools
+is [open question 41](../reference/open-questions.md#41-rerunning-from-spooled-ports).
 
 ### datafusion-distributed
 
 [datafusion-distributed](https://github.com/datafusion-contrib/datafusion-distributed) is a
-library, not an engine, for building distributed engines on DataFusion. A distributed plan is an
+library for building distributed engines on DataFusion. A distributed plan is an
 ordinary DataFusion physical plan with a few extra nodes that stream Arrow data between machines.
 
 A distributed planner runs after DataFusion's own physical planning. It walks the single-process
@@ -184,6 +190,8 @@ the plan and sends each task's stage to one of the available workers; a user-sup
 choose which.
 
 In the proposed API the frontend chooses the exchanges. The Sirius validator checks the properties each consumer requires.
+Where datafusion-distributed ships each task its stage, a Sirius host writes one plan per process,
+and the network boundaries are ports whose contracts both ends check.
 
 ### Comet
 
@@ -198,8 +206,9 @@ The shuffle is the relevant part for Sirius. Native and Spark operators must agr
 row goes, so Comet's
 [native shuffle](https://datafusion.apache.org/comet/contributor-guide/native_shuffle.html)
 implements Spark-compatible hash partitioning: Murmur3 with seed 42, then the hash modulo the
-partition count. Round-robin shuffles raise a separate replay question. A different input order on retry can send rows to different partitions. For a range partitioning, Spark samples the data and computes the boundaries on the
-driver, and Comet uses them.
+partition count. Round-robin shuffles raise a separate replay question: a different input order
+on retry can send rows to different partitions. For a range partitioning, Spark samples the data
+and computes the boundaries on the driver, and Comet uses them.
 
 Sirius calls this contract a hash scheme. In Comet it is an engineering promise between two code
 bases. In Sirius it is a named, versioned part of the plan: `HashScheme::v1` fixes the function,
@@ -216,7 +225,7 @@ re-optimizes the plan during execution from runtime statistics. It coalesces sma
 partitions, turns a sort-merge join into a broadcast or shuffled hash join when a side turns out
 small, and splits skewed join partitions. The driver, which sees all statistics, does the
 re-planning. In Sirius a `Decide` node picks among alternatives that are all in the plan, so the
-stage graph never changes
+plan never changes
 ([Adaptive plans](../part-2/06-adaptive-plans.md#the-adaptive-loop)), and moderate skew gets an
 explicit partition-to-worker assignment
 ([Skew](../part-5/08-running-at-scale.md#skew-more-partitions-than-workers)). A
@@ -233,8 +242,11 @@ for broadcast joins; for partitioned joins the coordinator collects and distribu
 [fault-tolerant execution](https://trino.io/docs/current/admin/fault-tolerant-execution.html)
 enabled, the retry policy `QUERY` retries a whole query and `TASK` retries individual tasks, which
 requires an exchange manager that spools intermediate data. Sirius is also pipelined by default
-and spooled by choice, but chooses per exchange where Trino chooses for a whole query
+and spooled by choice, and chooses per exchange and per port where Trino chooses for a whole query
 ([Durability](../part-5/07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled)).
+Recovery in the style of `TASK` retries is the host's: it carries the edges it wants to recover
+from through its own exchange storage, as Trino's exchange manager does
+([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)).
 
 **Snowflake.** The paper
 [The Snowflake Elastic Data Warehouse](https://dl.acm.org/doi/10.1145/2882903.2903741) (SIGMOD 2016)
@@ -245,7 +257,9 @@ asks its peers for more, and a peer with files left transfers ownership of one f
 query, which the paper calls *file stealing*. Worker failures are handled by retrying queries. The
 Sirius counterpart of file stealing is `Shards::dynamic()`, written in the plan as
 `shards=dynamic`: the workers of a set claim the splits of a scan at run time, exactly once each
-([Dynamic splits](../part-5/08-running-at-scale.md#dynamic-splits)).
+([Dynamic splits](../part-5/08-running-at-scale.md#dynamic-splits)). Those workers are the GPUs
+of one process. Moving splits between processes is the host's job, as it decides which splits each
+plan reads.
 
 ## The Velox family
 
@@ -262,8 +276,8 @@ Part IV.
   libcudf-backed operators. Operators it does not support fall back to the CPU, and a separate,
   also experimental exchange moves device buffers between workers. It accelerates operators inside
   Velox tasks and leaves the plan and the data movement to Velox. Sirius works one level up: it
-  takes a whole plan in which every exchange, filter edge and decision is a node, checks it, and
-  runs it across GPUs and hosts.
+  takes a whole plan for one process, in which every exchange, filter edge and decision is a node,
+  checks it, and runs it across that process's GPUs. Across processes, plans connect through ports.
 - **Axiom.** [Axiom](https://github.com/facebookincubator/axiom) is Meta's set of front-end
   components for Velox, with a cost-based optimizer that cuts the plan into fragments with explicit
   exchanges. It hands its decisions over as a public object, which is what a layer under a planner
@@ -278,8 +292,6 @@ Part IV.
   side must still route rows exactly as Spark would, the contract [Comet](#comet) keeps with its
   native shuffle.
 
-
-
 ## What Sirius borrows
 
 - **Input requirements.** Suppose an inner equijoin matches `l_orderkey` to `o_orderkey`.
@@ -290,7 +302,10 @@ Part IV.
 - **Aggregate states.** DataFusion's accumulator declares state fields and knows how to merge
   them. A distributed average, for example, must preserve enough information to weight each
   partial result. Sirius proposes naming the state type and its merge and final functions so
-  a receiving worker can check their identity. [State types](../reference/node-catalog.md#aggregate-state-types)
+  a receiving worker can check their identity. Across processes the state types are part of the
+  port contract, and how a contract spells them is
+  [open question 39](../reference/open-questions.md#39-state-types-in-port-contracts).
+  [State types](../reference/node-catalog.md#aggregate-state-types)
 - **Refinable filters.** A top-N bound can become tighter as better rows arrive. A scan can
   use an older bound safely if it only prunes rows that cannot enter the result. Supporting
   several publications of one value would need a rule for which updates a consumer can use.
@@ -298,7 +313,7 @@ Part IV.
 
 ## Where Sirius differs
 
-In a cross-worker hash join, “four partitions” is insufficient. Both senders must agree on how
+In a cross-worker hash join, "four partitions" is insufficient. Both senders must agree on how
 to encode keys, hash them and assign partitions to workers. Naming a scheme gives the peers
 something to compare. Independently built implementations also need a specification precise
 enough to compute the same result. [Hash scheme stability](../reference/open-questions.md#18-hash-scheme-stability)
@@ -306,11 +321,17 @@ enough to compute the same result. [Hash scheme stability](../reference/open-que
 The equivalent issue for a runtime filter is coverage. A filter built from one quarter of the
 orders cannot reject line items on the other three workers until the necessary shares have
 been combined. Naming the producer, key and scope lets a consumer check what it can infer.
-[Runtime filter scope](../part-2/05-runtime-filters.md#scope-which-rows-does-a-filter-know-about)
+Across plans, a value port's contract names the filter kind, the key types and the number of
+shares, and the filter stays optional: a missing share leaves the consumer unfiltered.
+[Runtime filter scope](../part-2/05-runtime-filters.md#scope-which-rows-does-a-filter-know-about) ·
+[Value ports](../part-2/04-ports-and-bindings.md#value-ports)
 
-An open fragment only describes its own side of a boundary. Comparing signatures can detect
-a schema or routing mismatch on that edge. Questions about the whole query, such as whether
-a filter removes rows an outer join should preserve, require more information.
+Across processes every Sirius plan is open: its exchange sinks and sources are ports. A port
+contract states the schema with its state types, the partitioning, the partitions a source
+receives and the senders. Each plan is valid on its own, and Sirius checks both ends of a
+connected edge and fails on any difference, before any row crosses. A rule that needs the whole
+query, such as whether a received filter removes rows an outer join in another plan should keep,
+is the host's.
 [Open-plan composition](../reference/open-questions.md#9-open-plan-composition)
 
 ## Positioning: the layer under a planner
