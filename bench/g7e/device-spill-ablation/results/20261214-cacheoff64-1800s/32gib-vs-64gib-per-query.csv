@@ -1,0 +1,67 @@
+condition,query,32gib_runtime_s,64gib_runtime_s,query_limit_s
+No proactive / no compression,1,53.639248,54.232586,1800
+No proactive / no compression,2,9.057369,9.236896,1800
+No proactive / no compression,3,58.218725,54.230659,1800
+No proactive / no compression,4,30.719494,30.646213,1800
+No proactive / no compression,5,66.862064,63.815034,1800
+No proactive / no compression,6,41.735437,41.437079,1800
+No proactive / no compression,7,78.487995,73.606837,1800
+No proactive / no compression,8,85.341453,85.960612,1800
+No proactive / no compression,9,>1800,>1800,1800
+No proactive / no compression,10,62.723384,62.364983,1800
+No proactive / no compression,11,13.681243,13.590017,1800
+No proactive / no compression,12,44.590039,45.113062,1800
+No proactive / no compression,13,85.433497,227.512950,1800
+No proactive / no compression,14,62.243978,58.415074,1800
+No proactive / no compression,15,57.594959,54.833438,1800
+No proactive / no compression,16,9.679130,8.344601,1800
+No proactive / no compression,17,49.396963,49.272732,1800
+No proactive / no compression,18,950.572994,871.368376,1800
+No proactive / no compression,19,70.928510,71.261321,1800
+No proactive / no compression,20,65.635491,64.673576,1800
+No proactive / no compression,21,106.596396,95.787647,1800
+No proactive / no compression,22,17.638187,16.951312,1800
+Proactive / no compression,1,52.929854,53.362322,1800
+Proactive / no compression,2,9.087501,9.253111,1800
+Proactive / no compression,3,57.644378,54.979240,1800
+Proactive / no compression,4,31.744808,30.678301,1800
+Proactive / no compression,5,70.268010,64.521867,1800
+Proactive / no compression,6,41.844313,42.860676,1800
+Proactive / no compression,7,80.135957,73.356358,1800
+Proactive / no compression,8,90.162066,86.953511,1800
+Proactive / no compression,9,310.913372,271.575751,1800
+Proactive / no compression,10,64.810721,64.826428,1800
+Proactive / no compression,11,13.856133,12.983452,1800
+Proactive / no compression,12,45.732430,46.762679,1800
+Proactive / no compression,13,180.600387,257.473482,1800
+Proactive / no compression,14,71.121797,62.431055,1800
+Proactive / no compression,15,59.453329,55.493700,1800
+Proactive / no compression,16,10.681371,8.720917,1800
+Proactive / no compression,17,49.265055,50.237514,1800
+Proactive / no compression,18,977.013523,877.502884,1800
+Proactive / no compression,19,70.785019,70.629700,1800
+Proactive / no compression,20,66.618196,66.878703,1800
+Proactive / no compression,21,150.260876,99.893984,1800
+Proactive / no compression,22,18.600500,17.042364,1800
+Proactive / compression,1,53.504615,54.557455,1800
+Proactive / compression,2,9.454854,9.346728,1800
+Proactive / compression,3,56.527002,53.797858,1800
+Proactive / compression,4,32.166571,30.656179,1800
+Proactive / compression,5,68.476357,64.507162,1800
+Proactive / compression,6,41.231451,42.124488,1800
+Proactive / compression,7,77.546669,73.484543,1800
+Proactive / compression,8,88.580007,86.479512,1800
+Proactive / compression,9,210.115887,460.961185,1800
+Proactive / compression,10,63.633096,61.740527,1800
+Proactive / compression,11,13.370898,13.759868,1800
+Proactive / compression,12,45.358407,46.531597,1800
+Proactive / compression,13,394.776280,308.610118,1800
+Proactive / compression,14,62.797163,57.377453,1800
+Proactive / compression,15,58.657992,55.263105,1800
+Proactive / compression,16,9.550835,8.887852,1800
+Proactive / compression,17,50.054400,50.372947,1800
+Proactive / compression,18,714.398744,646.263557,1800
+Proactive / compression,19,70.330655,71.464890,1800
+Proactive / compression,20,66.056722,65.247610,1800
+Proactive / compression,21,103.019891,98.168786,1800
+Proactive / compression,22,17.219322,16.688279,1800

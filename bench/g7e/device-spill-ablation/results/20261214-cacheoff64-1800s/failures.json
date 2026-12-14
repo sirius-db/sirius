@@ -1,0 +1,21 @@
+[
+  {
+    "condition": "No proactive / no compression",
+    "error": "Worker exit -15; timeout=True",
+    "host_staging_error_lines": 26,
+    "last_native_lines": [
+      "[2026-12-14 15:12:49.749] [info] [gpu_pipeline_executor.cpp:341] [downgrade][reserve] pipeline 24 task 1553: needed 2660658496 bytes (shortfall 57647015), downgrade freed 226679280 bytes, reservation satisfied",
+      "[2026-12-14 15:13:00.339] [info] [gpu_pipeline_executor.cpp:341] [downgrade][reserve] pipeline 24 task 1555: needed 2661360691 bytes (shortfall 58261146), downgrade freed 226590920 bytes, reservation satisfied",
+      "[2026-12-14 15:13:10.808] [info] [gpu_pipeline_executor.cpp:341] [downgrade][reserve] pipeline 24 task 1557: needed 2660753116 bytes (shortfall 57843011), downgrade freed 226779680 bytes, reservation satisfied"
+    ],
+    "linux_oom_kill": false,
+    "query": 9,
+    "query_timeout_s": 1800,
+    "reported_runtime_s": ">1800",
+    "reservation_satisfied_lines": 359,
+    "scratch_cleanup": {
+      "bytes": 54834632020,
+      "files": 381
+    }
+  }
+]

@@ -1,0 +1,13 @@
+{
+  "all_owned_batch_files": false,
+  "at_utc": "2026-12-14T14:34:11.654160+00:00",
+  "bytes": 77,
+  "files": 1,
+  "name_inventory_sha256": "6dda7026ceb1a03e64922e36927c71c899adc69c982db35bc92a3eef3f386a8d",
+  "no_files_deleted": true,
+  "no_gpu_workers": true,
+  "no_open_file_descriptors": true,
+  "only_previous_owner_marker": true,
+  "preserved_as": "/mnt/datasets/spill-preserved-before-cacheoff-64gib-20261214",
+  "source": "/mnt/datasets/spill"
+}

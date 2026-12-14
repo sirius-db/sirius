@@ -174,3 +174,14 @@ output directory and fresh owned NVMe scratch directory. This selects only
 the three 64 GiB cases (68,719,476,736 bytes), Q1–Q22 once per case, with the
 same cache-OFF policy, 1,800-second timeout, validation and timeout continuation.
 The pinned engine, input data and other YAML fields remain identical.
+
+The [December 14 64 GiB results](results/20261214-cacheoff64-1800s/RESULTS.md)
+save all 66 attempts and a per-query comparison with the cache-OFF 32 GiB run.
+The 64 GiB suite totals are **>3,852.655005 s** without proactive spilling or
+compression (Q9 **>1800 s**), **2,378.417999 s** with proactive spilling alone,
+and **2,376.291699 s** with proactive spilling and compression. Both proactive
+suites validated 22/22 queries. Compression changes their totals by only
+**-2.126300 s (-0.0894%)** in this single-iteration run: Q9 and Q13 are slower,
+while Q18 is faster. All completed answers, effective configs, applied cache
+policy/timers, kTLS, local NVMe and fresh-engine/cache-clearing proofs are audited.
+Earlier results remain unchanged.
