@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -179,6 +180,7 @@ class leaf_slab_resource {
                                std::size_t bytes,
                                std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
+    if (bytes == 0) { return nullptr; }
     if (auto* const slice = bump(bytes, alignment)) { return slice; }
     return upstream_.allocate(stream, bytes, alignment);
   }
@@ -188,12 +190,13 @@ class leaf_slab_resource {
                   std::size_t bytes,
                   std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    if (!owns(ptr)) { upstream_.deallocate(stream, ptr, bytes, alignment); }
+    if (ptr != nullptr && !owns(ptr)) { upstream_.deallocate(stream, ptr, bytes, alignment); }
   }
 
   [[nodiscard]] void* allocate_sync(std::size_t bytes,
                                     std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
+    if (bytes == 0) { return nullptr; }
     if (auto* const slice = bump(bytes, alignment)) { return slice; }
     return upstream_.allocate_sync(bytes, alignment);
   }
@@ -202,7 +205,7 @@ class leaf_slab_resource {
                        std::size_t bytes,
                        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    if (!owns(ptr)) { upstream_.deallocate_sync(ptr, bytes, alignment); }
+    if (ptr != nullptr && !owns(ptr)) { upstream_.deallocate_sync(ptr, bytes, alignment); }
   }
 
   [[nodiscard]] bool operator==(leaf_slab_resource const& other) const noexcept
@@ -216,11 +219,13 @@ class leaf_slab_resource {
   void* bump(std::size_t bytes, std::size_t alignment)
   {
     alignment          = std::max(alignment, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    auto const size    = slab_->buffer.size();
     auto used          = slab_->used.load(std::memory_order_relaxed);
     std::size_t offset = 0;
     do {
+      if (used > size || alignment - 1 > size - used) { return nullptr; }
       offset = (used + alignment - 1) / alignment * alignment;
-      if (offset + bytes > slab_->buffer.size()) { return nullptr; }
+      if (offset > size || bytes > size - offset) { return nullptr; }
     } while (!slab_->used.compare_exchange_weak(used, offset + bytes, std::memory_order_relaxed));
     return static_cast<std::byte*>(slab_->buffer.data()) + offset;
   }
@@ -248,24 +253,34 @@ exec::static_thread_pool& column_decode_pool()
 }
 
 /// Runs the allocations and frees of a converting thread's decode workers on that thread while it
-/// waits for them, so that they draw on its reservation as they would if it decoded alone.
+/// waits for them, so that they draw on its reservation as they would if it decoded alone. Handing
+/// a job over allocates nothing, so that a free cannot fail on the way.
 class caller_allocations {
  public:
   explicit caller_allocations(std::size_t workers) : remaining_{workers} {}
 
-  /// Runs @p fn on the converting thread. Called from a worker.
-  void run(std::function<void()> const& fn)
+  /// Runs @p fn on the converting thread and returns its exception, if any. Called from a worker.
+  template <typename Fn>
+  std::exception_ptr run(Fn& fn) noexcept
   {
-    job pending{&fn};
+    job pending{[](void* f) { (*static_cast<Fn*>(f))(); }, &fn};
     {
       std::lock_guard lock(mutex_);
-      jobs_.push_back(&pending);
+      pending.next = std::exchange(jobs_, &pending);
       wake_.notify_one();
     }
+    // An allocation takes the converting thread microseconds, less than waking from a wait, which
+    // would slow the restore down by a fifth. So wait only for a converting thread that is slow.
+    auto const spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds{200};
     while (!pending.done.load(std::memory_order_acquire)) {
+      if (std::chrono::steady_clock::now() > spin_until) {
+        std::unique_lock lock(mutex_);
+        finished_.wait(lock, [&] { return pending.done.load(std::memory_order_acquire); });
+        break;
+      }
       std::this_thread::yield();
     }
-    if (pending.error) { std::rethrow_exception(pending.error); }
+    return pending.error;
   }
 
   /// Called from a worker that has no more jobs to run.
@@ -281,31 +296,40 @@ class caller_allocations {
   {
     std::unique_lock lock(mutex_);
     for (;;) {
-      wake_.wait(lock, [&] { return !jobs_.empty() || remaining_ == 0; });
-      if (jobs_.empty()) { return; }
-      auto const pending = std::exchange(jobs_, {});
+      wake_.wait(lock, [&] { return jobs_ != nullptr || remaining_ == 0; });
+      if (jobs_ == nullptr) { return; }
+      auto* const pending = std::exchange(jobs_, nullptr);
       lock.unlock();
-      for (auto* const j : pending) {
+      for (auto* j = pending; j != nullptr; j = j->next) {
         try {
-          (*j->fn)();
+          j->invoke(j->fn);
         } catch (...) {
           j->error = std::current_exception();
         }
-        j->done.store(true, std::memory_order_release);
       }
       lock.lock();
+      // A worker may return, and its job go, once its done is set.
+      for (auto* j = pending; j != nullptr;) {
+        auto* const next = j->next;
+        j->done.store(true, std::memory_order_release);
+        j = next;
+      }
+      finished_.notify_all();
     }
   }
 
  private:
   struct job {
-    std::function<void()> const* fn;
+    void (*invoke)(void*);
+    void* fn;
+    job* next = nullptr;
     std::exception_ptr error;
     std::atomic<bool> done{false};
   };
   std::mutex mutex_;
   std::condition_variable wake_;
-  std::vector<job*> jobs_;
+  std::condition_variable finished_;
+  job* jobs_ = nullptr;
   std::size_t remaining_;
 };
 
@@ -314,7 +338,8 @@ thread_local caller_allocations* t_caller_allocations = nullptr;
 
 /// The device resource of decode workers: on a worker allocating for a converting thread, it
 /// allocates and frees on that thread; anywhere else it is the adaptor itself. Decoded columns free
-/// through it long after their decode, so each adaptor's state has one for the process's life.
+/// through it long after their decode, and cuDF's buffers hold resources by reference, so each
+/// adaptor's state has one for the process's life: one per GPU memory space ever made.
 class decode_worker_resource {
  public:
   static decode_worker_resource& of(
@@ -339,7 +364,7 @@ class decode_worker_resource {
                                std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
     void* ptr = nullptr;
-    on_caller([&] { ptr = upstream_.allocate(stream, bytes, alignment); });
+    allocate_on_caller([&] { ptr = upstream_.allocate(stream, bytes, alignment); });
     return ptr;
   }
 
@@ -348,14 +373,14 @@ class decode_worker_resource {
                   std::size_t bytes,
                   std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    on_caller([&] { upstream_.deallocate(stream, ptr, bytes, alignment); });
+    free_on_caller([&] { upstream_.deallocate(stream, ptr, bytes, alignment); });
   }
 
   [[nodiscard]] void* allocate_sync(std::size_t bytes,
                                     std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
     void* ptr = nullptr;
-    on_caller([&] { ptr = upstream_.allocate_sync(bytes, alignment); });
+    allocate_on_caller([&] { ptr = upstream_.allocate_sync(bytes, alignment); });
     return ptr;
   }
 
@@ -363,7 +388,7 @@ class decode_worker_resource {
                        std::size_t bytes,
                        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    on_caller([&] { upstream_.deallocate_sync(ptr, bytes, alignment); });
+    free_on_caller([&] { upstream_.deallocate_sync(ptr, bytes, alignment); });
   }
 
   [[nodiscard]] bool operator==(decode_worker_resource const& other) const noexcept
@@ -375,12 +400,35 @@ class decode_worker_resource {
 
  private:
   template <typename Fn>
-  static void on_caller(Fn&& fn)
+  static void allocate_on_caller(Fn&& fn)
   {
     if (auto* const caller = t_caller_allocations) {
-      caller->run(std::function<void()>{std::forward<Fn>(fn)});
+      if (auto const error = caller->run(fn)) { std::rethrow_exception(error); }
     } else {
       fn();
+    }
+  }
+
+  template <typename Fn>
+  static void free_on_caller(Fn&& fn) noexcept
+  {
+    std::exception_ptr error;
+    if (auto* const caller = t_caller_allocations) {
+      error = caller->run(fn);
+    } else {
+      try {
+        fn();
+      } catch (...) {
+        error = std::current_exception();
+      }
+    }
+    if (!error) { return; }
+    try {
+      std::rethrow_exception(error);
+    } catch (std::exception const& e) {
+      SIRIUS_LOG_ERROR("[compression_converters] a decode worker's free failed: {}", e.what());
+    } catch (...) {
+      SIRIUS_LOG_ERROR("[compression_converters] a decode worker's free failed");
     }
   }
 
@@ -402,14 +450,18 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   simpatico::payload_flush_fn const& flush = {},
   std::size_t payload_bytes                = 0)
 {
+  auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  if (!gpu_mr) {
+    throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
+  }
+  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
   // A full read's leaves, which take about its payload's bytes, share one allocation.
   // Decode borrows the leaves, so none outlives the table, which goes before the slab.
   std::optional<leaf_slab> slab;
   std::optional<leaf_slab_resource> leaf_mr;
   if (payload_bytes > 0 && !selected_indices.has_value()) {
-    auto const upstream = rmm::mr::get_current_device_resource_ref();
-    slab.emplace(payload_bytes, stream, upstream);
-    leaf_mr.emplace(*slab, upstream);
+    slab.emplace(payload_bytes, stream, mr);
+    leaf_mr.emplace(*slab, mr);
   }
   // Reconstruct only the requested columns. read_compressed_table_subset_from_memory
   // fetches just those columns' payload buffers, so serving a projection of a wide
@@ -420,18 +472,12 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   simpatico::compressed_table subset =
     selected_indices.has_value()
       ? simpatico::read_compressed_table_subset_from_memory(
-          header,
-          fetch,
-          *selected_indices,
-          stream,
-          rmm::mr::get_current_device_resource_ref(),
-          &read_error,
-          flush)
+          header, fetch, *selected_indices, stream, mr, &read_error, flush)
       : simpatico::read_compressed_table_from_memory(
           header,
           fetch,
           stream,
-          rmm::mr::get_current_device_resource_ref(),
+          mr,
           &read_error,
           leaf_mr ? std::optional{rmm::device_async_resource_ref{*leaf_mr}} : std::nullopt,
           flush);
@@ -439,11 +485,6 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
     throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
   }
 
-  auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
-  if (!gpu_mr) {
-    throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
-  }
-  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
   // `subset` already holds only the projected columns, so the scan's request —
   // which is indexed by projected position — lines up with 0..num_columns.
   std::vector<std::size_t> selection(subset.num_columns());
@@ -470,12 +511,12 @@ std::unique_ptr<cudf::table> decompress_host_columns_on_workers(
   compressed_host_representation const& rep,
   const cucascade::memory::memory_space& space,
   ::cuda::stream_ref stream,
-  cucascade::memory::reservation_aware_resource_adaptor const& gpu_mr,
+  cucascade::memory::reservation_aware_resource_adaptor& gpu_mr,
   bool reserved)
 {
   auto const n  = rep.column_names().size();
   auto const mr = rmm::device_async_resource_ref{decode_worker_resource::of(gpu_mr)};
-  leaf_slab slab(rep.get_size_in_bytes(), stream, rmm::mr::get_current_device_resource_ref());
+  leaf_slab slab(rep.get_size_in_bytes(), stream, rmm::device_async_resource_ref{gpu_mr});
   leaf_slab_resource leaf_mr(slab, mr);
   auto const slab_ready = stream.record_event();
   auto const header     = rep.header();
@@ -564,8 +605,9 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   [[maybe_unused]] cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::host_to_gpu"};
-  auto& rep          = source.cast<compressed_host_representation>();
-  auto const& space  = gpu_decode_space(target_memory_space, "host-to-GPU decompression", stream);
+  auto& rep         = source.cast<compressed_host_representation>();
+  auto const& space = gpu_decode_space(target_memory_space, "host-to-GPU decompression", stream);
+  rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{space.get_device_id()}};
   auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
   // A spilled batch decodes in full, its columns on threads of their own. A reservation tracked
   // per stream covers only allocations on `stream`, so then it decodes on the calling thread.

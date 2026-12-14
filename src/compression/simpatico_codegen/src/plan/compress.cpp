@@ -139,9 +139,11 @@ std::unordered_map<std::string, cudf::column_view> borrow_str_split_channels(
     return {};
   }
   cudf::strings_column_view const scv(column);
-  if (scv.offsets().size() != column.size() + 1) return {};
+  if (scv.offsets().size() != column.size() + 1 || scv.offsets().offset() != 0) return {};
   std::int64_t const chars_bytes = scv.chars_size(stream);
   if (chars_bytes <= 0 || chars_bytes > std::numeric_limits<cudf::size_type>::max()) return {};
+  // The borrowed offsets index the chars from the column's head.
+  if (scv.chars_begin(stream) != column.head<char>()) return {};
   return {{"offsets", scv.offsets()},
           {"chars",
            cudf::column_view(cudf::data_type{cudf::type_id::UINT8},
@@ -740,6 +742,86 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
     if (error_out) {
       *error_out =
         std::string("compress: encode failed on the device: ") + cudaGetErrorString(status);
+    }
+    return nullptr;
+  }
+  if (error_out) error_out->clear();
+  return plan_tree;
+}
+
+std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& column,
+                                             ::cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr,
+                                             std::string* error_out)
+{
+  nvtx_scoped_range nvtx_range{"simpatico::store_owned_column"};
+  constexpr std::string_view kIdentityPlan = "input -> identity\n";
+  auto const view                          = column->view();
+  bool const is_string                     = view.type().id() == cudf::type_id::STRING;
+  // What compress_column's identity leaf would copy: the column's data, or a compact string
+  // column's offsets and chars.
+  bool const adoptable =
+    view.size() > 0 && view.offset() == 0 &&
+    (is_string ? !borrow_str_split_channels(view, stream).empty()
+               : cudf::is_fixed_width(view.type()) && view.num_children() == 0);
+  if (!adoptable) { return compress_column(view, kIdentityPlan, stream, mr, error_out); }
+  std::int64_t const chars_bytes =
+    is_string ? cudf::strings_column_view(view).chars_size(stream) : 0;
+
+  struct stream_wait {
+    ::cuda::stream_ref stream;
+    bool waited{false};
+    ~stream_wait()
+    {
+      if (!waited) { (void)cudaStreamSynchronize(stream.get()); }
+    }
+  } wait_on_exit{stream};
+
+  auto tree = plan_tree_from_dsl(kIdentityPlan, error_out);
+  if (!tree) return nullptr;
+  auto plan_tree  = std::make_unique<PlanTree>(std::move(*tree));
+  NodeId identity = 0;
+  for (NodeId i = 1; i < plan_tree->nodes.size() && identity == 0; ++i) {
+    for (auto const& src : plan_tree->nodes[i].input_sources) {
+      if (src == ValueId{0, 0}) { identity = i; }
+    }
+  }
+  if (identity == 0) {
+    if (error_out) *error_out = "store: the identity plan has no node on its input";
+    return nullptr;
+  }
+  // The mask, a column's smallest buffer, is copied into the sidecar; the rest moves.
+  (void)strip_validity(view, plan_tree->validity, stream, mr);
+
+  auto const type = view.type();
+  auto const rows = view.size();
+  auto contents   = column->release();
+  column.reset();
+  std::unique_ptr<compressed_representation> rep;
+  if (is_string) {
+    auto chars = std::make_unique<cudf::column>(
+      cudf::data_type{cudf::type_id::UINT8},
+      static_cast<cudf::size_type>(chars_bytes),
+      std::move(*contents.data),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      0);
+    rep = std::make_unique<str_split_compressed_representation>(
+      rows, std::move(contents.children.front()), std::move(chars));
+  } else {
+    rep = std::make_unique<identity_compressed_representation>(std::make_unique<cudf::column>(
+      type,
+      rows,
+      std::move(*contents.data),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      0));
+  }
+  plan_tree->nodes[identity].meta = rep->describe_meta();
+  plan_tree->nodes[identity].rep  = std::move(rep);
+
+  wait_on_exit.waited = true;
+  if (auto const status = cudaStreamSynchronize(stream.get()); status != cudaSuccess) {
+    if (error_out) {
+      *error_out = std::string("store: failed on the device: ") + cudaGetErrorString(status);
     }
     return nullptr;
   }

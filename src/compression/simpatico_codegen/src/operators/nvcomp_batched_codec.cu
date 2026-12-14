@@ -211,7 +211,8 @@ void batched_decompress_bytes(batched_codec_ops const& ops,
                    std::min(head.size() * sizeof(std::uint64_t), frame_size & ~std::size_t{7}));
   std::size_t const num_chunks = static_cast<std::size_t>(head[0]);
   std::size_t const chunk      = static_cast<std::size_t>(head[1]);
-  if (num_chunks == 0 || chunk == 0 || 16 + num_chunks * sizeof(std::size_t) > frame_size) {
+  if (frame_size < 16 || num_chunks == 0 || chunk == 0 ||
+      num_chunks > (frame_size - 16) / sizeof(std::size_t)) {
     throw std::runtime_error("nvcomp batched: corrupt frame header");
   }
 

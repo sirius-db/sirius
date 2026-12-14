@@ -1030,6 +1030,20 @@ compressed_table compress_with_plan(cudf::table_view table,
   return compress_columns_parallel(table, plans, pool, mr, column_names);
 }
 
+compressed_column store_column(std::unique_ptr<cudf::column>& column,
+                               ::cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr)
+{
+  if (!column) throw plan_error("store: no column");
+  compressed_column out;
+  out.dtype    = column->type();
+  out.num_rows = column->size();
+  std::string err;
+  out.plan_tree = store_owned_column(column, stream, mr, &err);
+  if (!out.plan_tree) throw plan_error(err.empty() ? "store failed" : err);
+  return out;
+}
+
 // ── decompress ────────────────────────────────────────────────────────────────
 
 std::unique_ptr<cudf::table> decompress(const compressed_table& table,

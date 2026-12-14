@@ -67,6 +67,15 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
                                           rmm::device_async_resource_ref mr,
                                           std::string* error_out);
 
+/// The plan tree compress_column builds for @p column under ``input -> identity``, adopting the
+/// column's buffers instead of copying them when its shape allows, which leaves @p column null.
+/// Otherwise the buffers are copied and @p column is left as it was. Either way the null mask is
+/// copied. Returns nullptr on error.
+std::unique_ptr<PlanTree> store_owned_column(std::unique_ptr<cudf::column>& column,
+                                             ::cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr,
+                                             std::string* error_out);
+
 /// Compress a single column with ONE operator and return the resulting
 /// ``compressed_representation``.  A thin wrapper for the BFS explorer:
 ///

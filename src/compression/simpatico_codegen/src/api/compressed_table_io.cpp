@@ -1081,6 +1081,11 @@ std::vector<std::uint8_t> assemble_compressed_table_header(
   std::uint64_t& out_payload_bytes,
   std::span<std::uint64_t const> column_offsets)
 {
+  if (!column_offsets.empty() && column_offsets.size() != records.size()) {
+    throw std::invalid_argument(
+      "assemble_compressed_table_header: " + std::to_string(column_offsets.size()) +
+      " column offsets for " + std::to_string(records.size()) + " columns");
+  }
   std::vector<std::uint8_t> hdr;
   hdr.push_back('H');
   hdr.push_back('P');
@@ -1346,14 +1351,14 @@ compressed_table read_parsed_compressed_column(
   std::optional<rmm::device_async_resource_ref> leaf_mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory,parsed]"};
-  auto& state = parsed.state();
-  if (column >= state.records.size() || state.taken[column]) {
+  if (column >= parsed.size() || parsed.state().taken[column]) {
     if (error_out) {
       *error_out = "read_parsed_compressed_column: column " + std::to_string(column) +
                    " is out of range or already read";
     }
     return {};
   }
+  auto& state         = parsed.state();
   state.taken[column] = 1;
   std::vector<ColRecord> selected;
   selected.push_back(std::move(state.records[column]));

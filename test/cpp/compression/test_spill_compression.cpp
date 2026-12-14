@@ -51,10 +51,12 @@
 #include <liburing.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <numeric>
@@ -985,9 +987,9 @@ TEST_CASE("spill IO: a released batch whose write fails is rebuilt for its spill
   scoped_disk_context install(context);
   direct_spill_input input(false);
 
-  auto ro            = input.batch->to_read_only();
-  auto const& source = *ro.get_data();
-  sirius::compression::scoped_spill_release release(source);
+  auto mut           = input.batch->to_mutable();
+  auto const& source = *mut.get_data();
+  sirius::compression::scoped_spill_release release(mut);
   REQUIRE_THROWS_AS(input.registry.convert<sirius::compressed_disk_representation>(
                       source, env().disk, env().stream),
                     sirius::compression::spill_source_released);
@@ -1204,6 +1206,199 @@ TEST_CASE("spill compression: columns released as they encode", "[compression][s
   move_to(batch, env().gpu);
   REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
   CHECK(digest(*batch) == expected);
+}
+
+TEST_CASE("spill compression: a released batch needs headroom for its largest column only",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto stream = utils::default_stream();
+
+  constexpr std::size_t rows    = 8 << 20;
+  constexpr std::size_t columns = 8;
+  std::vector<std::unique_ptr<cudf::column>> table_columns;
+  std::vector<std::int64_t> keys(rows);
+  for (std::size_t c = 0; c < columns; ++c) {
+    for (std::size_t i = 0; i < rows; ++i) {
+      keys[i] = static_cast<std::int64_t>(i * (c + 1));
+    }
+    table_columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys, stream));
+  }
+  auto batch          = gpu_batch(std::make_unique<cudf::table>(std::move(table_columns)));
+  auto const expected = digest(*batch);
+  auto const bytes    = batch->to_read_only().get_data()->get_size_in_bytes();
+  // Batch-wide headroom at the default fraction is out of reach, a column's share is not.
+  REQUIRE(env().gpu->make_reservation_or_null(bytes * 3 / 2) == nullptr);
+
+  move_to(batch, env().host);
+  REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+  auto ro = batch->to_read_only();
+  CHECK(ro.get_data()->get_size_in_bytes() < bytes / 4);
+  // convert() would reserve the batch's size besides what the decode allocates, which together
+  // exceed this pool.
+  auto restored = sirius::converter_registry::get().convert<cucascade::gpu_table_representation>(
+    *ro.get_data(), env().gpu, stream);
+  CHECK(digest(restored->cast<cucascade::gpu_table_representation>().get_table_view()) == expected);
+}
+
+TEST_CASE("spill compression: a released batch follows the fraction settings",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  auto s              = enabled_settings();
+  auto batch          = gpu_batch(compressible_table());
+  auto const expected = digest(*batch);
+
+  SECTION("an unreachable encode headroom spills it uncompressed")
+  {
+    s.encode_reserve_fraction = 1e6;
+    scoped_settings settings(s);
+    move_to(batch, env().host);
+    CHECK(holds<cucascade::host_data_representation>(*batch));
+  }
+  SECTION("it stays compressed whatever its ratio")
+  {
+    s.max_compressed_fraction = 0;
+    scoped_settings settings(s);
+    move_to(batch, env().host);
+    CHECK(holds<sirius::compressed_host_representation>(*batch));
+  }
+  move_to(batch, env().gpu);
+  CHECK(digest(*batch) == expected);
+}
+
+namespace {
+
+/// Reads the batch each time a probe callback exposes it, as batch telemetry does.
+struct reading_probe : cucascade::idata_batch_probe {
+  std::shared_ptr<std::vector<std::size_t>> sizes;
+  explicit reading_probe(std::shared_ptr<std::vector<std::size_t>> s) : sizes(std::move(s)) {}
+  void conversion_completed(cucascade::idata_representation const& data, bool) noexcept override
+  {
+    sizes->push_back(data.get_size_in_bytes());
+  }
+  void data_replaced(cucascade::idata_representation const& data) noexcept override
+  {
+    sizes->push_back(data.get_size_in_bytes());
+  }
+};
+
+}  // namespace
+
+TEST_CASE("spill compression: a released spill that fails leaves its probe a readable batch",
+          "[compression][spill][io]")
+{
+  if (!has_gpu()) { return; }
+  using context_type = sirius::test::spill_io_test_context;
+  scoped_settings settings(enabled_settings());
+  auto context              = std::make_shared<context_type>();
+  context->write_completion = context_type::completion::failure;
+  scoped_disk_context install(context);
+
+  auto stream = utils::default_stream();
+  auto sizes  = std::make_shared<std::vector<std::size_t>>();
+  auto batch  = cucascade::data_batch::make(
+    1,
+    std::make_unique<cucascade::gpu_table_representation>(compressible_table(), *env().gpu, stream),
+    std::make_unique<reading_probe>(sizes));
+  batch->to_mutable().get_data()->record_writer_event(stream);
+  auto const expected = digest(*batch);
+
+  // The uncompressed fallback may fail on the same injected write.
+  sirius::convertible_data_batch convertible(batch);
+  try {
+    (void)convertible.convert({env().disk}, env().stream, *env().mgr, true);
+  } catch (std::exception const&) {
+  }
+  CHECK(context->observed().calls >= 1);
+  CHECK_FALSE(sizes->empty());
+  if (!holds<cucascade::gpu_table_representation>(*batch)) { move_to(batch, env().gpu); }
+  CHECK(digest(*batch) == expected);
+}
+
+TEST_CASE("spill compression: restore timing", "[.restore_bench]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto stream    = utils::default_stream();
+  auto* gpu_mr   = env().gpu->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  auto& registry = sirius::converter_registry::get();
+
+  auto columns_of = [](std::unique_ptr<cudf::table> t) { return t->release(); };
+  struct shape {
+    char const* name;
+    std::vector<std::unique_ptr<cudf::column>> columns;
+  };
+  std::vector<shape> shapes;
+  {
+    shape wide{"wide (18 columns)", {}};
+    for (int copy = 0; copy < 3; ++copy) {
+      for (auto& c : columns_of(compressible_table())) {
+        wide.columns.push_back(std::move(c));
+      }
+    }
+    shapes.push_back(std::move(wide));
+    shapes.push_back({"mixed (6 columns)", columns_of(compressible_table())});
+    auto narrow_source = columns_of(compressible_table());
+    shape narrow{"narrow (2 columns)", {}};
+    narrow.columns.push_back(std::move(narrow_source[1]));
+    narrow.columns.push_back(std::move(narrow_source[5]));
+    shapes.push_back(std::move(narrow));
+  }
+
+  for (auto& s : shapes) {
+    auto const ncols = s.columns.size();
+    std::unique_ptr<cucascade::idata_representation> host;
+    table_digest expected;
+    std::size_t bytes = 0;
+    {
+      cucascade::gpu_table_representation gpu(
+        std::make_unique<cudf::table>(std::move(s.columns)), *env().gpu, stream);
+      expected = digest(gpu.get_table_view());
+      bytes    = gpu.get_size_in_bytes();
+      host     = registry.convert<sirius::compressed_host_representation>(gpu, env().host, stream);
+      stream.sync();
+    }
+    for (bool const attach : {true, false}) {
+      std::vector<double> ms;
+      for (int it = 0; it < 13; ++it) {
+        if (attach) {
+          REQUIRE(gpu_mr->attach_reservation_to_tracker(
+            stream, env().gpu->make_reservation_or_null(2 * bytes)));
+        }
+        auto const start = std::chrono::steady_clock::now();
+        auto restored =
+          registry.convert<cucascade::gpu_table_representation>(*host, env().gpu, stream);
+        stream.sync();
+        auto const stop = std::chrono::steady_clock::now();
+        if (it == 0) {
+          CHECK(digest(restored->cast<cucascade::gpu_table_representation>().get_table_view()) ==
+                expected);
+        }
+        restored.reset();
+        stream.sync();
+        if (attach) { gpu_mr->reset_stream_reservation(stream); }
+        if (it >= 3) {
+          ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+        }
+      }
+      std::sort(ms.begin(), ms.end());
+      auto const median = ms[ms.size() / 2];
+      std::printf(
+        "restore %-20s %-10s cols=%zu uncompressed=%.1f MB compressed=%.1f MB median=%.3f ms "
+        "min=%.3f ms max=%.3f ms (%.1f GB/s)\n",
+        s.name,
+        attach ? "reserved" : "unreserved",
+        ncols,
+        bytes / 1e6,
+        host->get_size_in_bytes() / 1e6,
+        median,
+        ms.front(),
+        ms.back(),
+        bytes / 1e6 / median);
+    }
+  }
 }
 
 TEST_CASE("spill compression: a registered converter leaves its source intact",

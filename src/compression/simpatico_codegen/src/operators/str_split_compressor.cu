@@ -48,7 +48,10 @@ std::unique_ptr<cudf::column> str_split_compressed_representation::decompress(
 std::unique_ptr<cudf::column> str_split_compressed_representation::release_strings(
   decode_frame& frame)
 {
-  if (num_rows == 0 || !channels_[0]) { return decompress(frame); }
+  if (channels_.size() < 2 || !channels_[0] || !channels_[1]) {
+    throw std::logic_error("str_split: its channels were already released");
+  }
+  if (num_rows == 0) { return decompress(frame); }
   auto offsets = std::move(channels_[0]);
   auto chars   = std::move(channels_[1]);
   channels_.clear();

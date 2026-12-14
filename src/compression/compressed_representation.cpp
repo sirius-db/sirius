@@ -135,7 +135,8 @@ void add_pinned_payload_to_device(cuda::device_copy_batch& batch,
                                   std::size_t size)
 {
   if (size == 0) { return; }
-  if (blob.payload == nullptr || offset + size > blob.payload_bytes) {
+  if (blob.payload == nullptr || blob.payload->block_size() == 0 || offset > blob.payload_bytes ||
+      size > blob.payload_bytes - offset) {
     throw std::out_of_range("pinned payload has no bytes at offset " + std::to_string(offset));
   }
   add_pinned_blocks_to_device(batch, *blob.payload, offset, dst_device, size);
@@ -145,7 +146,7 @@ void for_each_pinned_payload_span(
   pinned_compressed_blob const& blob,
   std::function<void(std::byte const* data, std::size_t size)> const& fn)
 {
-  if (blob.payload == nullptr) { return; }
+  if (blob.payload == nullptr || blob.payload->block_size() == 0) { return; }
   std::size_t const block_size = blob.payload->block_size();
   auto bytes                   = blob.payload_bytes;
   for (std::size_t block = 0; bytes > 0; ++block) {
