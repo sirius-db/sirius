@@ -18,6 +18,7 @@
 // the writer does not hand to Meld.
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "meld/meld_plan_writer.hpp"
 #include "meld/meld_unit.hpp"
 
@@ -171,7 +172,12 @@ std::unique_ptr<cudf::column> longs(std::vector<std::optional<std::int64_t>> con
              data.data(),
              data.size() * sizeof(std::int64_t),
              cudaMemcpyHostToDevice);
-  rmm::device_buffer device_mask(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream);
+  auto device_mask =
+    cudf::create_null_mask(column->size(), cudf::mask_state::UNINITIALIZED, stream);
+  cudaMemcpy(device_mask.data(),
+             mask.data(),
+             mask.size() * sizeof(cudf::bitmask_type),
+             cudaMemcpyHostToDevice);
   column->set_null_mask(std::move(device_mask), nulls);
   stream.sync();
   return column;
@@ -226,7 +232,7 @@ std::unique_ptr<cudf::column> decimals(std::vector<std::int64_t> const& unscaled
 }
 
 /// A null mask with a bit set for each row @p valid says holds a value, and how many do not.
-std::pair<rmm::device_buffer, cudf::size_type> null_mask_of(std::vector<bool> const& valid)
+std::pair<sirius::bitmask_buffer, cudf::size_type> null_mask_of(std::vector<bool> const& valid)
 {
   std::vector<cudf::bitmask_type> mask(
     cudf::bitmask_allocation_size_bytes(valid.size()) / sizeof(cudf::bitmask_type), 0);
@@ -238,8 +244,13 @@ std::pair<rmm::device_buffer, cudf::size_type> null_mask_of(std::vector<bool> co
       ++nulls;
     }
   }
-  auto stream = cudf::get_default_stream();
-  rmm::device_buffer device_mask(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream);
+  auto stream      = cudf::get_default_stream();
+  auto device_mask = cudf::create_null_mask(
+    static_cast<cudf::size_type>(valid.size()), cudf::mask_state::UNINITIALIZED, stream);
+  cudaMemcpy(device_mask.data(),
+             mask.data(),
+             mask.size() * sizeof(cudf::bitmask_type),
+             cudaMemcpyHostToDevice);
   stream.sync();
   return {std::move(device_mask), nulls};
 }
@@ -633,11 +644,17 @@ TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_pl
              cudaMemcpyHostToDevice);
   stream.sync();
   auto flag =
-    cudf::make_strings_column(3, std::move(offsets_column), std::move(chars_buffer), 0, {});
+    cudf::make_strings_column(3,
+                              std::move(offsets_column),
+                              std::move(chars_buffer),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
   auto x = doubles({64.0, 1.0, 2.0});
   // Past the first row, so that the offsets are read from where the batch starts in them.
-  auto const batch = cudf::slice(cudf::table_view({x->view(), flag->view()}), {1, 3}).front();
-  auto answer      = unit->run(batch, stream, cudf::get_current_device_resource_ref());
+  auto const batch =
+    cudf::slice(cudf::table_view(std::vector<cudf::column_view>{x->view(), flag->view()}), {1, 3})
+      .front();
+  auto answer = unit->run(batch, stream, cudf::get_current_device_resource_ref());
 
   auto flags = host_strings(answer->view().column(0));
   auto sums  = host_values<double>(answer->view().column(1));
