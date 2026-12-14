@@ -314,6 +314,10 @@ jobs:
             --failure-summary "$GITHUB_STEP_SUMMARY" -- --abort --reporter console
 
       - name: Run GPU SQL tests
+        env:
+          # The folder of the C++ step, emptied for every job: the nvrtc_jit lines of the SQL
+          # files do not depend on kernels that an earlier job left on the runner.
+          SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
         run: |
           python3 scripts/run_sql_tests.py
           # A selection that runs nothing, or less than it names, must fail a runner.
