@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -638,4 +639,65 @@ TEST_CASE_METHOD(scan_sharing_fixture,
   std::string const condition =
     "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'";
   CHECK(rewrites(shared(condition, "avg(c_acctbal)", condition + " AND c_nationkey = 3")) == 0);
+}
+
+TEST_CASE("scan sharing charges expression copies cumulatively without overflow",
+          "[scan_sharing][plan]")
+{
+  sirius::planner::scan_sharing::expansion_budget budget;
+  auto const limit = budget.remaining();
+  REQUIRE(budget.consume(1));
+  CHECK_FALSE(budget.consume(std::numeric_limits<std::size_t>::max()));
+  CHECK_FALSE(budget.consume(limit));
+  CHECK(budget.consume(limit - 1));
+  CHECK_FALSE(budget.consume(1));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing expands only required projections within one candidate budget",
+                 "[scan_sharing][plan]")
+{
+  auto const chain = [](int levels, std::string const& term) {
+    std::string sql = "SELECT c_custkey AS v FROM customer";
+    for (int i = 0; i < levels; ++i) {
+      sql = "SELECT v + " + term + " AS v FROM (" + sql + ")";
+    }
+    return sql;
+  };
+  auto const aggregate_over = [](std::string const& rows, std::string const& aggregate) {
+    return "SELECT c_custkey, (SELECT " + aggregate + " FROM (" + rows + ")) FROM customer";
+  };
+
+  // Only the outer reader uses v. Expanding it would retain over 260,000 nodes.
+  CHECK(rewrites("SELECT v, (SELECT sum(c_custkey) FROM customer) FROM (" + chain(16, "v") + ")") ==
+        1);
+  CHECK(rewrites("SELECT v, (SELECT sum(c_custkey) FROM customer) FROM "
+                 "(SELECT random() AS v FROM customer)") == 0);
+  CHECK(rewrites(aggregate_over(chain(16, "1"), "sum(v)")) == 1);
+  CHECK(rewrites(aggregate_over(chain(12, "v"), "sum(v)")) == 0);
+  // Each argument fits alone. Together they exceed the candidate's allowance.
+  auto const rows = chain(9, "v");
+  CHECK(rewrites(aggregate_over(rows, "sum(v)")) == 1);
+  CHECK(rewrites(aggregate_over(rows, "min(v)")) == 1);
+  CHECK(rewrites(aggregate_over(rows, "sum(v) + min(v)")) == 0);
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing budgets both scans and every aggregate filter copy",
+                 "[scan_sharing][plan]")
+{
+  auto const query = [](int constants) {
+    std::string argument = "greatest(c_custkey";
+    for (int i = 0; i < constants; ++i) {
+      argument += ", 1";
+    }
+    return "SELECT c_custkey, (SELECT sum(" + argument +
+           ")) + min(c_custkey) FROM customer WHERE c_nationkey = 1 AND c_custkey > 10) "
+           "FROM customer WHERE c_nationkey = 1";
+  };
+  // Three pushed comparisons cost four nodes each (including the replacement column).
+  // Two FILTER copies cost three each. The two arguments cost five plus the constants.
+  constexpr int at_limit = 4096 - (3 * 4 + 2 * 3 + 5);
+  CHECK(rewrites(query(at_limit)) == 1);
+  CHECK(rewrites(query(at_limit + 1)) == 0);
 }
