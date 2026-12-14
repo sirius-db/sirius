@@ -35,7 +35,7 @@ else
   pixi=pixi
 fi
 mkdir -p "$output/diagnostics"
-export SIRIUS_PRE_SQL='SET enable_duckdb_fallback = false;'
+export SIRIUS_PRE_SQL='SET enable_duckdb_fallback = false; SET enable_external_file_cache = false;'
 export SIRIUS_LOG_LEVEL=debug
 cd "$repo"
 

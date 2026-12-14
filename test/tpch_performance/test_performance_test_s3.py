@@ -75,6 +75,27 @@ def tpch_keys(prefix="tpch/"):
 
 
 class PerformanceTestS3Tests(unittest.TestCase):
+    def test_external_cache_policy_for_sirius_and_duckdb(self):
+        for gpu in (False, True):
+            with self.subTest(gpu=gpu):
+                con = Mock()
+                with patch.object(
+                    benchmark.duckdb, "connect", return_value=con
+                ) as connect, patch.dict(
+                    os.environ,
+                    {"SIRIUS_PRE_SQL": "SET enable_external_file_cache = true;"},
+                ):
+                    benchmark.open_connection(
+                        "unused.duckdb", gpu_execution=gpu, data_source="duckdb"
+                    )
+                self.assertEqual(
+                    connect.call_args.kwargs["config"]["enable_external_file_cache"],
+                    str(not gpu).lower(),
+                )
+                con.execute.assert_called_with(
+                    f"SET enable_external_file_cache = {str(not gpu).lower()};"
+                )
+
     def test_discovers_bucket_region_files_and_precise_pin_globs(self):
         session = FakeSession(tpch_keys(), head_error=True)
         source = benchmark.S3Input("s3://bench-bucket/tpch", session=session)

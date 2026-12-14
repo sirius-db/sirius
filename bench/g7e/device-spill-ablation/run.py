@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import re
 import resource
@@ -95,7 +96,42 @@ def query_timed_out(row):
     )
 
 
-def totals(records, state, selected=QUERIES):
+def claim_scratch(path, owner):
+    """Only a fresh, empty directory can become disposable benchmark scratch."""
+    path = path.resolve(strict=True)
+    if any(path.iterdir()):
+        raise ValueError(
+            "Cache-OFF reruns require an empty NVMe spill directory; preserve existing files first"
+        )
+    marker = path / ".ablation-owner"
+    marker.write_text(str(owner))
+    return path, path.stat().st_ino, str(owner)
+
+
+def clear_scratch(claim):
+    path, inode, owner = claim
+    if (
+        path.is_symlink()
+        or path.stat().st_ino != inode
+        or (path / ".ablation-owner").read_text() != owner
+    ):
+        raise ValueError("Owned scratch directory changed")
+    files = [p for p in path.iterdir() if p.name != ".ablation-owner"]
+    if any(
+        p.is_symlink()
+        or not p.is_file()
+        or p.stat().st_uid != os.getuid()
+        or not re.fullmatch(r"batch_[A-Za-z0-9]+\.cucascade", p.name)
+        for p in files
+    ):
+        raise ValueError("Unexpected file in owned scratch; refusing cleanup")
+    result = dict(files=len(files), bytes=sum(p.stat().st_size for p in files))
+    for p in files:
+        p.unlink()
+    return result
+
+
+def totals(records, state, selected=QUERIES, query_timeout_s=600):
     successful = [row for row in records if row["status"] == "success"]
     available = math.fsum(row["runtime_s"] for row in successful)
     complete = len(successful) == len(selected) and not any(
@@ -105,7 +141,9 @@ def totals(records, state, selected=QUERIES):
     bounded = len(records) == len(selected) and len(successful) + len(timeouts) == len(
         selected
     )
-    lower_bound = available + 600 * len(timeouts) if bounded and timeouts else None
+    lower_bound = (
+        available + query_timeout_s * len(timeouts) if bounded and timeouts else None
+    )
     return dict(
         status="complete" if complete else state,
         successful_queries=len(successful),
@@ -114,6 +152,7 @@ def totals(records, state, selected=QUERIES):
         sum_s=available if complete and selected == QUERIES else None,
         requested_sum_s=available if complete else None,
         cpu_validated=complete,
+        query_timeout_s=query_timeout_s,
         timeout_queries=[r["query"] for r in timeouts],
         requested_lower_bound_s=lower_bound,
         reported_sum_s=(
@@ -124,8 +163,10 @@ def totals(records, state, selected=QUERIES):
     )
 
 
-def scope(continuation, proactive_pair=False):
+def scope(continuation, proactive_pair=False, cache_off_trio=False):
     """A requested continuation cannot advance the feasibility gate or matrix."""
+    if cache_off_trio:
+        return cases()[:3], QUERIES
     if proactive_pair:
         return cases()[1:3], QUERIES
     return (cases()[:1], list(range(10, 23))) if continuation else (cases(), QUERIES)
@@ -204,17 +245,29 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--continue-q10-q22-from", type=Path, metavar="PREVIOUS_OUTPUT")
     mode.add_argument("--proactive-32gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
+    mode.add_argument("--cache-off-32gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
     args = parser.parse_args(argv)
     continuation = args.continue_q10_q22_from is not None
     proactive_pair = args.proactive_32gib_from is not None
-    previous_output = args.continue_q10_q22_from or args.proactive_32gib_from
-    planned, selected = scope(continuation, proactive_pair)
-    execution_mode = (
-        "32gib_proactive_pair"
-        if proactive_pair
-        else "q10_q22_continuation" if continuation else "gated_matrix"
+    cache_off_trio = args.cache_off_32gib_from is not None
+    tolerate_timeouts = proactive_pair or cache_off_trio
+    query_timeout_s = 1800 if cache_off_trio else 600
+    previous_output = (
+        args.continue_q10_q22_from
+        or args.proactive_32gib_from
+        or args.cache_off_32gib_from
     )
-    gated_matrix = not (continuation or proactive_pair)
+    planned, selected = scope(continuation, proactive_pair, cache_off_trio)
+    execution_mode = (
+        "32gib_cache_off_trio"
+        if cache_off_trio
+        else (
+            "32gib_proactive_pair"
+            if proactive_pair
+            else "q10_q22_continuation" if continuation else "gated_matrix"
+        )
+    )
+    gated_matrix = not (continuation or tolerate_timeouts)
     if args.dry_run:
         print(
             json.dumps(
@@ -224,6 +277,8 @@ def main(argv=None):
                     iterations=1,
                     queries=selected,
                     execution_mode=execution_mode,
+                    query_timeout_s=query_timeout_s,
+                    enable_external_file_cache=False,
                     previous_output=(str(previous_output) if previous_output else None),
                     gate=planned[0],
                     cases=planned,
@@ -307,9 +362,10 @@ def main(argv=None):
             execution_mode=execution_mode,
             previous=previous,
             continue_after_query_failure=continuation,
-            continue_after_query_timeout=proactive_pair,
+            continue_after_query_timeout=tolerate_timeouts,
             cases=planned,
-            query_timeout_s=600,
+            query_timeout_s=query_timeout_s,
+            enable_external_file_cache=False,
             setup_timeout_s=1800,
             gate=planned[0]["name"],
         ),
@@ -319,6 +375,8 @@ def main(argv=None):
         dict(
             source_commit=PIN,
             execution_mode=execution_mode,
+            query_timeout_s=query_timeout_s,
+            enable_external_file_cache=False,
             previous=previous,
             ec2=identity,
             dataset=dataset,
@@ -342,6 +400,7 @@ def main(argv=None):
         configs[case["name"]] = config
     runner.ENGINE, runner.REGION, runner.INPUT = engine, identity["region"], args.input
     runner.ITERATIONS, runner.WORKER = 1, HERE / "worker.py"
+    runner.QUERY_TIMEOUT_S = query_timeout_s
     sys.path.insert(0, str(engine / "test/tpch_performance"))
     import performance_test as module
 
@@ -349,12 +408,33 @@ def main(argv=None):
     states = {case["name"]: "not_started" for case in planned}
     campaign_errors = []
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    scratch = None
+    if cache_off_trio:
+        runner.storage_for(next(iter(configs.values())))
+        spill = yaml.safe_load(next(iter(configs.values())).read_text())["sirius"][
+            "memory"
+        ]["disk"]["downgrade_root_dirs"]
+        scratch = claim_scratch(Path(spill), output)
+        save(
+            output / "owned-scratch.json",
+            dict(
+                path=str(scratch[0]),
+                inode=scratch[1],
+                owner=scratch[2],
+                cleanup="new batch files only, after each exited query worker",
+            ),
+        )
 
     def publish(index=None, state=None):
         if index is not None:
             states[planned[index]["name"]] = state
         summary = [
-            dict(**case, **totals(rows[case["name"]], states[case["name"]], selected))
+            dict(
+                **case,
+                **totals(
+                    rows[case["name"]], states[case["name"]], selected, query_timeout_s
+                ),
+            )
             for case in planned
         ]
         save(
@@ -452,6 +532,10 @@ def main(argv=None):
                     output_root=case_output / f"worker{q:03}",
                 )
                 worker = Path(record["directory"])
+                if record.get("query_timeout_s") != query_timeout_s:
+                    raise ValueError(
+                        "Worker query-timeout setting differs from the experiment plan"
+                    )
                 row["worker"] = str(worker)
                 row["runtime_s"] = collect.timings(worker).get((q, 1))
                 if record["exit_code"] or record["timed_out"]:
@@ -461,6 +545,17 @@ def main(argv=None):
                 if not record["kernel_tls"]["correct"]:
                     raise ValueError("Native S3 kTLS verification failed")
                 journal = collect.events(worker)
+                policies = [
+                    e for e in journal if e.get("event") == "duckdb_cache_policy"
+                ]
+                if (
+                    len(policies) != 1
+                    or policies[0].get("enable_external_file_cache") is not False
+                ):
+                    raise ValueError(
+                        "Missing runtime proof that DuckDB external file cache is OFF"
+                    )
+                row["enable_external_file_cache"] = False
                 if any(e.get("phase") == "warmup" for e in journal):
                     raise ValueError("Unexpected warmup")
                 row["gpu"] = collect.gpu_evidence(worker, q, 1, journal)
@@ -545,8 +640,10 @@ def main(argv=None):
                 except (OSError, subprocess.TimeoutExpired) as error:
                     row["kernel_diagnostic_error"] = str(error)
             row["worker_record"] = record
+            if scratch:
+                row["scratch_cleanup"] = clear_scratch(scratch)
             row["reported_runtime_s"] = (
-                ">600"
+                f">{query_timeout_s}"
                 if query_timed_out(row)
                 else f"{row['runtime_s']:.6f}" if row["status"] == "success" else None
             )
@@ -566,7 +663,7 @@ def main(argv=None):
                 flush=True,
             )
             if row["status"] != "success" and not continuation:
-                if proactive_pair:
+                if tolerate_timeouts:
                     if query_timed_out(row):
                         continue
                     raise ValueError(f"Q{q} non-timeout failure: {row['error']}")
@@ -577,7 +674,7 @@ def main(argv=None):
     complete = False
     try:
         complete = run_matrix(
-            planned, execute, publish, continue_after_failure=proactive_pair
+            planned, execute, publish, continue_after_failure=tolerate_timeouts
         )
         after, after_manifest, _ = guide.inventory(client, args.input)
         if after != objects or after_manifest != manifest_bytes:

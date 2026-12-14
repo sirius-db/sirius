@@ -20,6 +20,23 @@ See [G7e](g7e/README.md), [GB300](gb300/README.md) and [M9gd](m9gd/README.md) fo
 results and limitations. These are read-only query experiments, not official
 TPC-H benchmark submissions. No reproducer provisions or stops instances.
 
+## External file cache policy
+
+For **every Sirius experiment** in this PR (G7e and GB300, all scale factors,
+cold/hot/pinned, sweeps, ablations and profiled runs), explicitly set
+`SET enable_external_file_cache = false;` before registering or reading input
+and before timed queries. Verify with
+`SELECT current_setting('enable_external_file_cache');` and save the value.
+For **standalone DuckDB CPU experiments and CPU references**, keep it ON:
+`SET enable_external_file_cache = true;`. Keep Parquet metadata cache settings
+as previously specified; disabling external file cache does not disable metadata
+cache. Apply the same policy when using a separately pinned engine checkout.
+
+This policy applies to new runs. Historical saved timings, measured source
+capsules and traces remain unchanged; earlier G7e spill-ablation results used
+DuckDB's external file cache ON and 600-second query limits. New cache-OFF,
+1,800-second reruns must be saved separately and labeled accordingly.
+
 ## G7e: the guide-derived recipe
 
 The single G7e reproducer targets the saved `26b5caba` London measurements.

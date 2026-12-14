@@ -1,5 +1,8 @@
 # G7e guide runs on `26b5caba`
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 These are the configurations and worker protocol used for the
 [November 23 London results](../results/guide-ktls-20261123/README.md).
 The portable adapter preserves the measured timing calls, per-iteration answer

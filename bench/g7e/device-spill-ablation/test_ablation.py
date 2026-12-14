@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import unittest
+import tempfile
 
 import yaml
 
@@ -16,6 +17,59 @@ SPEC.loader.exec_module(study)
 
 
 class AblationTests(unittest.TestCase):
+    def test_owned_scratch_preserves_existing_and_unexpected_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "old.cucascade").write_text("preserve")
+            with self.assertRaises(ValueError):
+                study.claim_scratch(path, "run")
+            (path / "old.cucascade").unlink()
+            claim = study.claim_scratch(path, "run")
+            (path / "batch_abcdef.cucascade").write_text("temporary")
+            self.assertEqual(study.clear_scratch(claim)["files"], 1)
+            (path / "unexpected.txt").write_text("preserve")
+            with self.assertRaises(ValueError):
+                study.clear_scratch(claim)
+            self.assertTrue((path / "unexpected.txt").exists())
+
+    def test_cache_off_trio_and_1800_second_bounds(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            study.main(
+                [
+                    "--source-dir",
+                    "/none",
+                    "--input",
+                    "s3://unused/prefix",
+                    "--references",
+                    "/none",
+                    "--output",
+                    "/none",
+                    "--cache-off-32gib-from",
+                    "/old",
+                    "--dry-run",
+                ]
+            )
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["cases"], study.cases()[:3])
+        self.assertEqual(plan["query_timeout_s"], 1800)
+        self.assertIs(plan["enable_external_file_cache"], False)
+        rows = [dict(query=q, status="success", runtime_s=1.0) for q in range(1, 22)]
+        rows.append(
+            dict(
+                query=22,
+                status="failed",
+                runtime_s=None,
+                worker_record=dict(
+                    timed_out=True,
+                    last_event=dict(event="query_begin", phase="measurement"),
+                ),
+            )
+        )
+        result = study.totals(rows, "failed", query_timeout_s=1800)
+        self.assertEqual(result["reported_sum_s"], ">1821.000000")
+        self.assertIsNone(result["sum_s"])
+
     def test_proactive_pair_selects_only_the_two_32gib_cases(self):
         planned, selected = study.scope(False, proactive_pair=True)
         self.assertEqual(planned, study.cases()[1:3])

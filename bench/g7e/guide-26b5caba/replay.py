@@ -25,7 +25,9 @@ def recipe(sf, profile):
     suffix = "pinned" if profile == "pinned" and family == "cpu-budget" else profile
     if suffix == "pinned":
         suffix = "hot"
-    session = "SET enable_duckdb_fallback = false;"
+    session = (
+        "SET enable_duckdb_fallback = false; SET enable_external_file_cache = false;"
+    )
     if sf >= 1000:
         session += " SET threads = 24;"
     return HERE / "configs" / f"{family}-{suffix}.yaml", session + "\n"

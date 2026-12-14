@@ -1,5 +1,8 @@
 # GB300 SF1000 host-pin cumulative ablation
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 The measured [results](RESULTS.md), exact totals, and per-query timings are
 saved alongside this runner.
 

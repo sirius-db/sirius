@@ -94,7 +94,9 @@ def child_env(hardware, profile, source_dir=None):
     ):
         env.pop(key, None)
     env["SIRIUS_BUILD_PATH"] = str((source_dir or ROOT) / "sirius-duckdb/build/release")
-    env["SIRIUS_PRE_SQL"] = "SET enable_duckdb_fallback = false;"
+    env["SIRIUS_PRE_SQL"] = (
+        "SET enable_duckdb_fallback = false; SET enable_external_file_cache = false;"
+    )
     env["SIRIUS_LOG_BACKEND"] = "spdlog"
     if env.get("SIRIUS_LOG_LEVEL") not in ("trace", "debug", "info"):
         env["SIRIUS_LOG_LEVEL"] = "info"

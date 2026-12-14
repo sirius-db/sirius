@@ -21,6 +21,7 @@ from ktls_guard import snapshot as tls_snapshot, validate as tls_validate
 # Configured by replay.py before a worker starts. No machine-specific defaults.
 ROOT = ENGINE = REGION = INPUT = PINNED_INPUT = None
 ITERATIONS = 1
+QUERY_TIMEOUT_S = None
 WORKER = Path(__file__).with_name("worker.py")
 EVENT_PREFIX = "@@CORE_RC_EVENT "
 
@@ -218,9 +219,15 @@ def run_worker(
                             seconds = (
                                 1800
                                 if kind == "reference"
-                                else (180 if sf <= 300 else 300 if sf == 1000 else 600)
+                                else (
+                                    QUERY_TIMEOUT_S
+                                    or (
+                                        180 if sf <= 300 else 300 if sf == 1000 else 600
+                                    )
+                                )
                             )
                             deadline = time.monotonic() + seconds
+                            record["query_timeout_s"] = seconds
                         elif item["event"] == "pin_begin":
                             deadline = time.monotonic() + (600 if sf == 1000 else 300)
                         elif item["event"] in ("query_end", "query_error", "pin_end"):

@@ -27,7 +27,7 @@ p=argparse.ArgumentParser()
 for name in ("input","scale-factor","engine","profile","iterations","queries","config","output","name","pin"):
     p.add_argument("--"+name)
 a=p.parse_args()
-assert os.environ["SIRIUS_PRE_SQL"]=="SET enable_duckdb_fallback = false;"
+assert os.environ["SIRIUS_PRE_SQL"]=="SET enable_duckdb_fallback = false; SET enable_external_file_cache = false;"
 assert a.profile=="cold" and a.iterations=="1"
 r=Path(a.output)/"fake"
 (r/"csv").mkdir(parents=True)
@@ -192,7 +192,10 @@ with (r/"csv/runtimes.csv").open("w") as f:
         self.assertNotIn("SIRIUS_DISABLE", env)
         self.assertNotIn("SIRIUS_CONFIG_FILE", env)
         self.assertNotIn("SIRIUS_PIN_COMPRESSION_TABLES", env)
-        self.assertEqual(env["SIRIUS_PRE_SQL"], "SET enable_duckdb_fallback = false;")
+        self.assertEqual(
+            env["SIRIUS_PRE_SQL"],
+            "SET enable_duckdb_fallback = false; SET enable_external_file_cache = false;",
+        )
         self.assertEqual(
             replay.child_env("gb300", "pinned")["SIRIUS_PIN_COMPRESSION_TABLES"],
             "lineitem,orders",

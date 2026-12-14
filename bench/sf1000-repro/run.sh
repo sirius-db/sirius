@@ -35,7 +35,7 @@ fi
 #   parquet_metadata_cache=true -> DuckDB keeps the parsed Parquet footers instead of re-parsing
 #     them at every bind (2-4 ms per query on the short queries). Inputs that are not Parquet
 #     ignore it.
-export SIRIUS_PRE_SQL="SET pin_table_compression = true; \
+export SIRIUS_PRE_SQL="SET enable_external_file_cache = false; SET pin_table_compression = true; \
 SET pin_table_input_compression_plan_dir = '$PLANS'; \
 SET expression_evaluator_strategy = 'ast_jit'; \
 SET parquet_metadata_cache = true"

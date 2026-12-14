@@ -1,5 +1,8 @@
 # GB300 device-memory spill sweep
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 Run one unpinned TPC-H query per process using the saved GB300 cold config.
 Set a fixed host cap of **384 GiB**, then sweep
 `sirius.memory.gpu.usage_limit_bytes` and the Quent output path. The GPU caps

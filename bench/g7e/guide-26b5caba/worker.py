@@ -106,6 +106,16 @@ def main():
         args.engine_root / "sirius-duckdb/build/release"
     )
     m = importlib.import_module("performance_test")
+    original_connect = m.duckdb.connect
+
+    def cache_aware_connect(*a, **kw):
+        kw["config"] = {
+            **kw.get("config", {}),
+            "enable_external_file_cache": str(args.kind == "reference").lower(),
+        }
+        return original_connect(*a, **kw)
+
+    m.duckdb.connect = cache_aware_connect
     original_multi = m._execute_multi
 
     def observed_multi(con, sql):
@@ -204,6 +214,7 @@ def main():
             con = original_open(
                 source, gpu_execution=False, data_source=data_source, s3_input=s3_input
             )
+            con.execute("SET enable_external_file_cache = true;")
             if args.cpu_temp:
                 args.cpu_temp.mkdir(parents=True, exist_ok=True)
                 free = os.statvfs(args.cpu_temp)
@@ -217,6 +228,13 @@ def main():
         con = original_open(
             source, gpu_execution=True, data_source=data_source, s3_input=s3_input
         )
+        con.execute("SET enable_external_file_cache = false;")
+        actual = con.execute(
+            "SELECT current_setting('enable_external_file_cache')"
+        ).fetchone()[0]
+        if actual is not False:
+            raise ValueError("Sirius requires DuckDB external file cache OFF")
+        event("duckdb_cache_policy", enable_external_file_cache=actual)
         event("engine_started", pid=os.getpid(), warmup=False)
         return con
 

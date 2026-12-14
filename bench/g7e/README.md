@@ -1,5 +1,8 @@
 # G7e.8xlarge benchmarks
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 G7e publishes one configuration family: the **guide-derived presets** used by
 our selected `26b5caba` London results. The reproducer selects the appropriate
 guide preset by scale; there is no custom-config choice or `--config` override.

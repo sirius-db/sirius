@@ -1,5 +1,8 @@
 # GB300 host-cap spill sweep
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 Run one unpinned TPC-H query per process with the saved
 `bench/gb300/configs/cold.yaml`, changing only the host cap and proportional
 initial pool count. The five caps are 32, 64, 128, 256, and 450 GiB. The saved

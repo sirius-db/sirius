@@ -1,5 +1,8 @@
 # Core-extension RC blog: cold-S3 TPC-H settings
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 Exact settings used for the November 2026 Sirius and DuckDB comparison at
 SF100, SF1K, SF3K, and SF10K. These are measured recipes for the hardware below;
 they do not change the engine defaults or establish that each setting is
@@ -69,7 +72,7 @@ pixi run -e cuda12 python test/tpch_performance/performance_test.py \
   --input "$TPCH_INPUT" --scale-factor 10000 --engine cpu \
   --iterations 1 --mode isolated --output results/cpu-sf10000
 CPU_RESULTS='/absolute/path/to/results/cpu-sf10000/tpch_TIMESTAMP_RUN'
-SIRIUS_PRE_SQL="$(cat "$REPRO_DIR/configs/sirius-12xl.sql")" \
+SIRIUS_PRE_SQL="$(cat "$REPRO_DIR/configs/sirius-12xl.sql"); SET enable_external_file_cache = false;" \
   pixi run -e cuda12 python test/tpch_performance/performance_test.py \
   --input "$TPCH_INPUT" --scale-factor 10000 --engine gpu \
   --iterations 1 --mode isolated \
@@ -77,7 +80,7 @@ SIRIUS_PRE_SQL="$(cat "$REPRO_DIR/configs/sirius-12xl.sql")" \
   --duckdb-results "$CPU_RESULTS" --output results/tuned-12xl-sf10000
 ```
 
-For defaults, clear the same tuning variables and omit `SIRIUS_PRE_SQL` and
+For defaults, clear the same tuning variables and use `SIRIUS_PRE_SQL="SET enable_external_file_cache = false;"` and omit
 `--config`. The harness enables GPU execution in both regimes. The CPU invocation
 above captures reference answers; it is not the separately built CPU comparison.
 

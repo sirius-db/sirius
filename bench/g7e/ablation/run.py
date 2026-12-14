@@ -299,7 +299,7 @@ def main():
                 yaml.safe_dump(stage_config(base, stage), sort_keys=False)
             )
             (directory / "session.sql").write_text(
-                "SET enable_duckdb_fallback = false; SET threads = 24; SET pin_table_compression = false;\n"
+                "SET enable_duckdb_fallback = false; SET enable_external_file_cache = false; SET threads = 24; SET pin_table_compression = false;\n"
             )
             record = runner.run_worker(
                 1000,

@@ -108,7 +108,7 @@ for stage in "${stages[@]}"; do
     26) label=fused_decode;   narrow=true;  compress=true;  fused=true;  build_probe=true;  dynamic=true ;;
   esac
   stage_dir="$output/stage${stage}-${label}"
-  sql="SET enable_duckdb_fallback = false;"
+  sql="SET enable_duckdb_fallback = false; SET enable_external_file_cache = false;"
   pin_option=--no-pin-compression
   stage_compression_tables=""
   if [[ "$compress" == true ]]; then

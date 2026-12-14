@@ -1,5 +1,8 @@
 # GB300 SF10000 GPU-budget spilling ablation
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 This study repeats the [device-memory sweep](../device-spill-sweep/README.md)
 with spill compression disabled in both conditions. The only difference between
 conditions is the downgrade monitor: `monitor_period: 0ms` disables periodic,

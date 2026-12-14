@@ -243,6 +243,11 @@ def run_query(sf, cap, query, output, timeout):
         try:
             completed = subprocess.run(
                 command,
+                env={
+                    **os.environ,
+                    "SIRIUS_PRE_SQL": os.environ.get("SIRIUS_PRE_SQL", "").rstrip("; ")
+                    + "; SET enable_external_file_cache = false;",
+                },
                 cwd=ROOT,
                 stdout=log,
                 stderr=subprocess.STDOUT,

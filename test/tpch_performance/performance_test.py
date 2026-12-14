@@ -733,7 +733,10 @@ def open_connection(source, gpu_execution=False, data_source="parquet", s3_input
              Read-only avoids write locks / accidental WAL and is correct for a
              read-only benchmark; it mirrors how run_tpch_duckdb.sh opens the file.
     """
-    config = {"allow_unsigned_extensions": "true"}
+    config = {
+        "allow_unsigned_extensions": "true",
+        "enable_external_file_cache": str(not gpu_execution).lower(),
+    }
     s3_source = data_source != "duckdb" and is_s3_source(source)
     if s3_source and gpu_execution:
         # s3:// must resolve through Sirius's own sirius_httpfs, not DuckDB's
@@ -785,6 +788,10 @@ def open_connection(source, gpu_execution=False, data_source="parquet", s3_input
         if pre_sql:
             log(f"Executing SIRIUS_PRE_SQL: {pre_sql}")
             _execute_multi(con, pre_sql)
+    # Benchmark policy: Sirius owns its file cache; standalone DuckDB retains it.
+    external_cache = not gpu_execution
+    con.execute(f"SET enable_external_file_cache = {str(external_cache).lower()};")
+    log(f"DuckDB enable_external_file_cache = {external_cache}")
     return con
 
 
@@ -1193,6 +1200,7 @@ def _build_precmd_temp_sql(
     pre_sql = os.environ.get("SIRIUS_PRE_SQL", "").strip()
     if pre_sql:
         parts.append(pre_sql.rstrip(";") + ";")
+    parts.append("SET enable_external_file_cache = false;")
 
     if pin != "none":
         parts.append(emit_pin(qnum, source, data_source))

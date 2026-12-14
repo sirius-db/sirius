@@ -130,7 +130,7 @@ run_suite() {
   local name=$1 cte=$2 queries=$3 label=$4 dir=$WORK/src/$1 cfg=$5
   local tag="${name}_cte${cte}_${label}_pin${PIN}${GPU_LIMIT:+_gpu$GPU_LIMIT}"
   log "run $tag"
-  export SIRIUS_PRE_SQL="${EXTRA_PRE_SQL:-} SET delim_join_as_cte = $cte;"
+  export SIRIUS_PRE_SQL="${EXTRA_PRE_SQL:-} SET delim_join_as_cte = $cte; SET enable_external_file_cache = false;"
   (cd "$dir" && pixi run python test/tpch_performance/performance_test.py \
       --input "$DATA" --scale-factor "$SF" --iterations "$ITERATIONS" --engine gpu \
       --pin "$PIN" --queries "$queries" --config "$cfg" \

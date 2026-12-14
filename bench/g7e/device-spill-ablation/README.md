@@ -1,5 +1,9 @@
 # G7e SF10k spilling ablation
 
+New runs follow the [benchmark-wide external-cache policy](../../README.md#external-file-cache-policy):
+Sirius OFF, standalone DuckDB ON; metadata cache is unchanged. Historical
+results below remain cache-ON measurements.
+
 This study derives every configuration from the existing
 [SF10k guide cold preset](../guide-26b5caba/configs/balanced-cold.yaml).
 The engine stays pinned to clean main commit
@@ -136,3 +140,21 @@ took **1,249.185506 s**, versus **1,069.917350 s** without it (16.76% longer).
 The compression-on suite was stopped by the user during Q3 startup; its two
 completed queries and partial traces are preserved separately from the
 comparison. The instance was left running.
+
+For the three-condition **32 GiB external-cache-OFF rerun**, use
+`--cache-off-32gib-from /path/to/original-ablation-output` with a new output
+directory. It selects no-proactive/raw, proactive/raw, then proactive/compressed,
+Q1–Q22 once per case, with an **1,800-second timed-query limit**. It continues
+after query timeouts, displays them as `>1800`, and reports suite lower bounds
+using 1,800 seconds per timeout. Runtime events must prove external file cache
+is OFF in every completed worker. Fresh engines, cache clears, kTLS, same-region
+S3, local NVMe, exact YAML and Quent/answer validation are retained. Prior
+cache-ON / 600-second results and original engine binaries stay unchanged.
+
+This longer mode requires a fresh empty spill directory on the verified NVMe
+mount. Preserve any earlier spill directory before starting. The runner claims
+the new directory with an owner marker, then removes only newly created
+`batch_*.cucascade` scratch files after each worker has exited. It checks the
+directory inode/owner marker and rejects unexpected entries. Earlier spill
+files, datasets, results, logs and profiles are preserved. Cleanup is outside
+query timing and prevents a timeout from consuming the next query's disk budget.

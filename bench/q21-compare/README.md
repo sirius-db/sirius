@@ -1,5 +1,8 @@
 # Q21 comparison: main vs PR #2468 vs kept-side semi/anti build
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 `run.sh` builds three Sirius versions and runs TPC-H q21 and the full q1-q22 suite on each, under
 `delim_join_as_cte = true` and `false`, then writes `results/summary.md`.
 

@@ -1,5 +1,8 @@
 # GB300 benchmarks
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 Use the [shared replay entry point](../README.md) with this hardware's
 [configs](configs/) and [selected results](results/README.md).
 

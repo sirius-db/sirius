@@ -51,8 +51,9 @@ def prefer_query_for_oom_kill():
         os.close(fd)
 
 
-def make_config(cap_gb, host_cap_gib, trace_dir, monitor_period=None,
-                spill_compression=True):
+def make_config(
+    cap_gb, host_cap_gib, trace_dir, monitor_period=None, spill_compression=True
+):
     source = BASE_CONFIG.read_text()
     source, count = re.subn(
         r"(?m)^(\s*)usage_limit_fraction: 0\.95$",
@@ -147,8 +148,17 @@ def write_reports(output, sf, caps, host_cap_gib, queries):
     temporary.replace(path)
 
 
-def run_query(sf, cap, host_cap_gib, query, output, timeout, runtime_root,
-              monitor_period, spill_compression):
+def run_query(
+    sf,
+    cap,
+    host_cap_gib,
+    query,
+    output,
+    timeout,
+    runtime_root,
+    monitor_period,
+    spill_compression,
+):
     query_dir = (
         output / f"host{host_cap_gib}Gi" / f"sf{sf}" / f"gpu{cap}GB" / f"q{query:02}"
     )
@@ -160,8 +170,9 @@ def run_query(sf, cap, host_cap_gib, query, output, timeout, runtime_root,
     trace_dir = query_dir / "quent"
     trace_dir.mkdir()
     config = query_dir / "config.yaml"
-    config.write_text(make_config(cap, host_cap_gib, trace_dir, monitor_period,
-                                  spill_compression))
+    config.write_text(
+        make_config(cap, host_cap_gib, trace_dir, monitor_period, spill_compression)
+    )
     benchmark_root = query_dir / "benchmark"
     command = [
         sys.executable,
@@ -204,6 +215,11 @@ def run_query(sf, cap, host_cap_gib, query, output, timeout, runtime_root,
         try:
             completed = subprocess.run(
                 command,
+                env={
+                    **os.environ,
+                    "SIRIUS_PRE_SQL": os.environ.get("SIRIUS_PRE_SQL", "").rstrip("; ")
+                    + "; SET enable_external_file_cache = false;",
+                },
                 cwd=runtime_root,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -228,7 +244,9 @@ def run_query(sf, cap, host_cap_gib, query, output, timeout, runtime_root,
                         result["gpu_monitor_requests"]
                         or result["host_monitor_requests"]
                     ):
-                        raise ValueError("monitor requests appeared with monitor_period=0ms")
+                        raise ValueError(
+                            "monitor requests appeared with monitor_period=0ms"
+                        )
                     runtime, gpu_host, host_disk, gpu_disk = measure_moves(
                         trace_dir, find_runtime_csv(benchmark_root), query
                     )
@@ -253,7 +271,9 @@ def main():
     parser.add_argument("--caps", default="32,64,128,256")
     parser.add_argument("--host-cap-gib", type=int, default=384)
     parser.add_argument("--monitor-period", default=None)
-    parser.add_argument("--spill-compression", choices=("true", "false"), default="true")
+    parser.add_argument(
+        "--spill-compression", choices=("true", "false"), default="true"
+    )
     parser.add_argument("--runtime-root", type=Path, default=ROOT)
     parser.add_argument("--queries", default=",".join(map(str, range(1, 23))))
     parser.add_argument(
@@ -273,7 +293,8 @@ def main():
     if not dataset.is_dir():
         parser.error(f"dataset missing: {dataset}")
     if not (
-        runtime_root / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
+        runtime_root
+        / "sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension"
     ).is_file():
         parser.error("built Sirius extension is missing")
     print(
@@ -314,8 +335,15 @@ def main():
                 flush=True,
             )
             result = run_query(
-                args.sf, cap, args.host_cap_gib, query, output, args.timeout,
-                runtime_root, args.monitor_period, args.spill_compression == "true"
+                args.sf,
+                cap,
+                args.host_cap_gib,
+                query,
+                output,
+                args.timeout,
+                runtime_root,
+                args.monitor_period,
+                args.spill_compression == "true",
             )
             write_reports(output, args.sf, caps, args.host_cap_gib, queries)
             print(

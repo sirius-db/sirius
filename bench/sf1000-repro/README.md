@@ -1,5 +1,8 @@
 # TPC-H SF1000 reproduction — 8.180 s on GB300
 
+New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
+runs keep it **ON**. See the [benchmark-wide policy](../README.md#external-file-cache-policy). Historical results retain their original cache settings.
+
 Reproduces an **8.180 s** TPC-H SF1000 suite (22 queries, best-of-3, 22/22 byte-identical),
 against a **15.99 s** starting point — **−48.8%**.
 
