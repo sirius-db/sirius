@@ -57,9 +57,13 @@ the [worked example](#worked-example-q2s-partial-aggregate)).
 ## What lowering receives
 
 In the proposed API, `prepare` checks the plan and its bindings, resolves worker-local properties
-marked `auto`, and lowers the whole plan. Lowering is internal: its output is a graph of engine
-pipelines, which the API does not expose. A plan is everything one execution runs in one process,
-so lowering sees every node and every worker of the plan at once.
+marked `auto`, and lowers the whole plan. The resulting internal pipeline graph describes the
+operators and their connections. Lowering sees every node and every worker of the plan at once.
+
+[`start`](../part-1/06-prepare-and-execute.md#preparing-a-plan) instantiates the operators for
+one execution. For example, `prepare` resolves a hash join's `auto` build side and records which
+pipeline feeds the build input. At `start`, the engine creates the join operator with fresh
+state. During execution, the operator builds its hash table from the build input before probing it.
 
 This is Q2 (pricing summary) in one process with four GPUs, from
 [Aggregation](../part-3/02-aggregation.md):

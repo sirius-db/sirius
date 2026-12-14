@@ -52,13 +52,16 @@ Preparation does four things, in order:
 3. **Binds.** Workers are placed on this context's GPUs, named inputs bound to their sources, and
    the workers of each `Output` to readers. A relative scan path is resolved against the working
    directory. Missing or inconsistent bindings fail with `binding_mismatch`.
-4. **Snapshots resources.** The prepared plan holds what it needs to start. Nothing runs yet. At
-   `start` the scheduler admits the plan's tasks, and each port the host connected makes first
-   contact with the other end of its edge.
+4. **Lowers the plan and snapshots resources.** The prepared plan holds an internal
+   [pipeline graph](../part-5/01-from-plan-to-pipelines.md#what-lowering-receives) describing
+   the operators and their connections, along with the resources needed to start.
 
-Preparation changes no node, routing or partitioning: it never replans, falls back or rewrites. It
-lowers the plan to the engine's pipelines internally, and that form is not part of the API.
-Bindings say *where*, never *what*
+`prepare` does not instantiate operators. At `start`, the engine creates the operator instances
+and their mutable state for this execution. The scheduler admits the plan's tasks, and each
+port the host connected makes first contact with the other end of its edge.
+
+Preparation preserves the plan's nodes, routing and partitioning. It never replans, falls back
+or rewrites the plan. Bindings say *where*, never *what*
 ([Bindings: where, never what](../part-2/04-ports-and-bindings.md#bindings-where-never-what)). To
 apply a rewrite such as `rewrite::push_filters_into_scans`, call it on the plan before you prepare
 it; see [Plan-to-plan rewrites](../part-5/05-plan-to-plan-rewrites.md).
