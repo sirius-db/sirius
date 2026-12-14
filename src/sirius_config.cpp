@@ -706,6 +706,7 @@ try {
   ops.enable_dense_count_join                  = op.enable_dense_count_join.get();
   ops.enable_delim_aggregate_reuse             = op.enable_delim_aggregate_reuse.get();
   ops.enable_equal_join_sharing                = op.enable_equal_join_sharing.get();
+  ops.enable_subquery_aggregate_reuse          = op.enable_subquery_aggregate_reuse.get();
   ops.prove_unique_keys                        = op.pin_table_prove_unique_keys.get();
   ops.unique_exact_max_bytes                   = op.pin_table_unique_exact_max_bytes.get().count();
   ops.iceberg_equality_key_bounds_max_bytes =

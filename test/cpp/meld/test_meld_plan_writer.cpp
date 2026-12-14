@@ -22,7 +22,9 @@
 #include "meld/meld_unit.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -34,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -210,6 +213,113 @@ std::unique_ptr<cudf::column> doubles(std::vector<double> const& values)
   return column;
 }
 
+/// A DECIMAL(15,2) column of @p unscaled values, as cuDF holds one: 64 bits at scale -2.
+std::unique_ptr<cudf::column> decimals(std::vector<std::int64_t> const& unscaled)
+{
+  auto column = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -2},
+                                              static_cast<cudf::size_type>(unscaled.size()));
+  cudaMemcpy(column->mutable_view().data<std::int64_t>(),
+             unscaled.data(),
+             unscaled.size() * sizeof(std::int64_t),
+             cudaMemcpyHostToDevice);
+  return column;
+}
+
+/// A null mask with a bit set for each row @p valid says holds a value, and how many do not.
+std::pair<rmm::device_buffer, cudf::size_type> null_mask_of(std::vector<bool> const& valid)
+{
+  std::vector<cudf::bitmask_type> mask(
+    cudf::bitmask_allocation_size_bytes(valid.size()) / sizeof(cudf::bitmask_type), 0);
+  cudf::size_type nulls = 0;
+  for (std::size_t row = 0; row < valid.size(); ++row) {
+    if (valid[row]) {
+      mask[row / 32] |= cudf::bitmask_type{1} << (row % 32);
+    } else {
+      ++nulls;
+    }
+  }
+  auto stream = cudf::get_default_stream();
+  rmm::device_buffer device_mask(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream);
+  stream.sync();
+  return {std::move(device_mask), nulls};
+}
+
+/// A strings column as cuDF holds one: 32-bit offsets into its chars, NULL where @p values is.
+std::unique_ptr<cudf::column> strings(std::vector<std::optional<std::string>> const& values)
+{
+  auto stream = cudf::get_default_stream();
+  std::vector<std::int32_t> offsets{0};
+  std::string chars;
+  std::vector<bool> valid;
+  for (auto const& text : values) {
+    chars += text.value_or("");
+    offsets.push_back(static_cast<std::int32_t>(chars.size()));
+    valid.push_back(text.has_value());
+  }
+  auto offsets_column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                                  static_cast<cudf::size_type>(offsets.size()));
+  cudaMemcpy(offsets_column->mutable_view().data<std::int32_t>(),
+             offsets.data(),
+             offsets.size() * sizeof(std::int32_t),
+             cudaMemcpyHostToDevice);
+  rmm::device_buffer chars_buffer(chars.data(), chars.size(), stream);
+  auto [mask, nulls] = null_mask_of(valid);
+  stream.sync();
+  return cudf::make_strings_column(static_cast<cudf::size_type>(values.size()),
+                                   std::move(offsets_column),
+                                   std::move(chars_buffer),
+                                   nulls,
+                                   std::move(mask));
+}
+
+std::vector<std::optional<std::string>> host_strings(cudf::column_view const& column)
+{
+  auto stream = cudf::get_default_stream();
+  cudf::strings_column_view strings(column);
+  auto offsets = host_values<std::int32_t>(strings.offsets());
+  std::string chars(static_cast<std::size_t>(strings.chars_size(stream)), '\0');
+  cudaMemcpy(chars.data(), strings.chars_begin(stream), chars.size(), cudaMemcpyDeviceToHost);
+  std::vector<cudf::bitmask_type> mask(
+    cudf::bitmask_allocation_size_bytes(column.size() + column.offset()) /
+    sizeof(cudf::bitmask_type));
+  if (column.nullable()) {
+    cudaMemcpy(mask.data(),
+               column.null_mask(),
+               mask.size() * sizeof(cudf::bitmask_type),
+               cudaMemcpyDeviceToHost);
+  }
+  std::vector<std::optional<std::string>> values;
+  for (cudf::size_type row = 0; row < column.size(); ++row) {
+    auto const bit = row + column.offset();
+    bool const valid =
+      !column.nullable() || (mask[bit / 32] >> (bit % 32) & cudf::bitmask_type{1}) != 0;
+    auto const first = static_cast<std::size_t>(*offsets[bit]);
+    auto const last  = static_cast<std::size_t>(*offsets[bit + 1]);
+    values.push_back(valid ? std::optional(chars.substr(first, last - first)) : std::nullopt);
+  }
+  return values;
+}
+
+/// A DATE column of days from 1970-01-01, as cuDF holds one, NULL where @p days is.
+std::unique_ptr<cudf::column> dates(std::vector<std::optional<std::int32_t>> const& days)
+{
+  std::vector<std::int32_t> data;
+  std::vector<bool> valid;
+  for (auto const& day : days) {
+    data.push_back(day.value_or(0));
+    valid.push_back(day.has_value());
+  }
+  auto column = cudf::make_timestamp_column(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
+                                            static_cast<cudf::size_type>(days.size()));
+  cudaMemcpy(column->mutable_view().data<std::int32_t>(),
+             data.data(),
+             data.size() * sizeof(std::int32_t),
+             cudaMemcpyHostToDevice);
+  auto [mask, nulls] = null_mask_of(valid);
+  column->set_null_mask(std::move(mask), nulls);
+  return column;
+}
+
 template <typename T>
 T scalar_at(cudf::column_view const& column)
 {
@@ -289,14 +399,74 @@ TEST_CASE("write_meld_plan writes a Q6 of doubles that Meld runs", "[meld_plan_w
   CHECK(scalar_at<std::int64_t>(answer->view().column(3)) == 3);
 }
 
-TEST_CASE("write_meld_plan does not hand Meld decimals", "[meld_plan_writer]")
+TEST_CASE("write_meld_plan writes a Q6 of decimals that Meld runs", "[meld_plan_writer]")
 {
-  filtered_aggregates query;
-  auto chain           = query.chain();
-  chain.input_types[0] = logical_type::make_decimal(15, 2);
+  // WHERE quantity < 24 AND discount BETWEEN 0.05 AND 0.07, then sum(price * discount), over
+  // (quantity, price, discount) of DECIMAL(15,2), as DuckDB binds TPC-H's Q6.
+  auto const money   = logical_type::make_decimal(15, 2);
+  auto const product = logical_type::make_decimal(30, 4);
+  auto decimal       = [&](std::int64_t unscaled) {
+    return std::make_unique<ast::node>(
+      ast::constant(sirius::value{sirius::decimal64{unscaled, 2}}, money));
+  };
+  ast::between range;
+  range.input = ref(2, money);
+  range.lower = decimal(5);
+  range.upper = decimal(7);
+  ast::conjunction both;
+  both.op = ast::conjunction::kind::op_and;
+  both.children.push_back(less_than(ref(0, money), decimal(2400)));
+  both.children.push_back(std::make_unique<ast::node>(std::move(range)));
+  ast::node filter(std::move(both));
+  std::vector<std::unique_ptr<ast::node>> factors;
+  factors.push_back(ref(1, money));
+  factors.push_back(ref(2, money));
+  ast::node revenue(ast::function_call(sirius::function_id::mul, std::move(factors), product));
+
+  sirius::meld::meld_chain chain;
+  chain.input_types = {money, money, money};
+  chain.steps.emplace_back(sirius::meld::meld_chain::filter{&filter});
+  chain.steps.emplace_back(sirius::meld::meld_chain::projection{{&revenue}});
+  chain.partials = {{kind::sum, 0}};
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+  // The sum of DECIMAL(30,4) is a DECIMAL(38,4), which cuDF holds in 128 bits at scale -4.
+  CHECK(unit->answer_types() ==
+        std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::DECIMAL128, -4}});
+
+  auto quantity = decimals({1700, 3600, 800, 2800, 200});
+  auto price    = decimals({1795455, 4598316, 1021096, 3962034, 261842});
+  auto discount = decimals({6, 9, 5, 7, 5});
+  cudf::table_view batch({quantity->view(), price->view(), discount->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  // Rows 0, 2 and 4 pass; rows 1 and 3 have too many. The total is exact.
+  CHECK(scalar_at<__int128_t>(answer->view().column(0)) ==
+        __int128_t{1795455} * 6 + __int128_t{1021096} * 5 + __int128_t{261842} * 5);
+}
+
+TEST_CASE("write_meld_plan says why it refuses a decimal literal of another scale than its type",
+          "[meld_plan_writer]")
+{
+  auto const money  = logical_type::make_decimal(15, 2);
+  auto const filter = less_than(
+    ref(0, money),
+    std::make_unique<ast::node>(ast::constant(sirius::value{sirius::decimal64{24, 1}}, money)));
+  sirius::meld::meld_chain chain;
+  chain.input_types = {money};
+  chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
+  chain.partials = {{kind::sum, 0}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
-  CHECK(why.find("DECIMAL") != std::string::npos);
+  CHECK(why.find("decimal literal of scale 1") != std::string::npos);
 }
 
 TEST_CASE("write_meld_plan does not hand Meld an integer sum", "[meld_plan_writer]")
@@ -385,6 +555,220 @@ TEST_CASE("write_meld_plan does not hand Meld a floating point key", "[meld_plan
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("floating point key") != std::string::npos);
+}
+
+TEST_CASE("write_meld_plan writes a grouping by strings that Meld runs", "[meld_plan_writer]")
+{
+  // SELECT flag, status, sum(x) GROUP BY flag, status, over (x, flag, status).
+  auto const varchar = logical_type::make(type_id::VARCHAR);
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64, varchar, varchar};
+  chain.keys        = {1, 2};
+  chain.partials    = {{kind::sum, 0}};
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+
+  auto x      = doubles({1.0, 2.0, 4.0, 8.0, 16.0, 32.0});
+  auto flag   = strings({"A", "N", "A", std::nullopt, "N", "longer than eight"});
+  auto status = strings({"F", "O", "F", "O", "F", "F"});
+  cudf::table_view batch({x->view(), flag->view(), status->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  using key  = std::pair<std::optional<std::string>, std::optional<std::string>>;
+  auto flags = host_strings(answer->view().column(0));
+  auto stats = host_strings(answer->view().column(1));
+  auto sums  = host_values<double>(answer->view().column(2));
+  std::map<key, double> groups;
+  for (std::size_t row = 0; row < flags.size(); ++row) {
+    REQUIRE(sums[row]);
+    groups[{flags[row], stats[row]}] = *sums[row];
+  }
+  CHECK(groups == std::map<key, double>{{{"A", "F"}, 5.0},
+                                        {{"N", "O"}, 2.0},
+                                        {{"N", "F"}, 16.0},
+                                        {{std::nullopt, "O"}, 8.0},
+                                        {{"longer than eight", "F"}, 32.0}});
+}
+
+TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_plan_writer]")
+{
+  auto const varchar = logical_type::make(type_id::VARCHAR);
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64, varchar};
+  chain.keys        = {1};
+  chain.partials    = {{kind::sum, 0}};
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(why);
+  REQUIRE(unit);
+
+  // The rows the batch reads start past where 32-bit offsets reach, after a first row whose
+  // characters are left uninitialized.
+  auto stream                       = cudf::get_default_stream();
+  std::int64_t const base           = std::int64_t{1} << 31;
+  std::vector<std::int64_t> offsets = {0, base + 1, base + 2, base + 4};
+  auto offsets_column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                                  static_cast<cudf::size_type>(offsets.size()));
+  cudaMemcpy(offsets_column->mutable_view().data<std::int64_t>(),
+             offsets.data(),
+             offsets.size() * sizeof(std::int64_t),
+             cudaMemcpyHostToDevice);
+  std::string const chars = "XANO";
+  rmm::device_buffer chars_buffer(static_cast<std::size_t>(base) + chars.size(), stream);
+  stream.sync();
+  cudaMemcpy(static_cast<char*>(chars_buffer.data()) + base,
+             chars.data(),
+             chars.size(),
+             cudaMemcpyHostToDevice);
+  stream.sync();
+  auto flag =
+    cudf::make_strings_column(3, std::move(offsets_column), std::move(chars_buffer), 0, {});
+  auto x = doubles({64.0, 1.0, 2.0});
+  // Past the first row, so that the offsets are read from where the batch starts in them.
+  auto const batch = cudf::slice(cudf::table_view({x->view(), flag->view()}), {1, 3}).front();
+  auto answer      = unit->run(batch, stream, cudf::get_current_device_resource_ref());
+
+  auto flags = host_strings(answer->view().column(0));
+  auto sums  = host_values<double>(answer->view().column(1));
+  std::map<std::optional<std::string>, double> groups;
+  for (std::size_t row = 0; row < flags.size(); ++row) {
+    REQUIRE(sums[row]);
+    groups[flags[row]] = *sums[row];
+  }
+  CHECK(groups == std::map<std::optional<std::string>, double>{{"A", 1.0}, {"NO", 2.0}});
+}
+
+TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that Meld runs",
+          "[meld_plan_writer]")
+{
+  // Over (type, comment, date, price), the sum of the price where each of these holds, as
+  // DuckDB binds them in Q2, Q9, Q12, Q13, Q14, Q16, Q22 and Q7-Q9. A CASE without an ELSE is
+  // NULL where no WHEN holds.
+  auto const varchar = logical_type::make(type_id::VARCHAR);
+  auto const bigint  = logical_type::make(type_id::BIGINT);
+  auto const boolean = logical_type::make(type_id::BOOLEAN);
+  auto text          = [&](std::string value) {
+    return std::make_unique<ast::node>(ast::constant(sirius::value{std::move(value)}, varchar));
+  };
+  auto integer = [&](std::int64_t value) {
+    return std::make_unique<ast::node>(ast::constant(sirius::value{value}, bigint));
+  };
+  auto function = [&](sirius::function_id id,
+                      std::vector<std::unique_ptr<ast::node>> arguments,
+                      logical_type type) {
+    return std::make_unique<ast::node>(
+      ast::function_call(id, std::move(arguments), std::move(type)));
+  };
+  auto args = [](auto... arguments) {
+    std::vector<std::unique_ptr<ast::node>> list;
+    (list.push_back(std::move(arguments)), ...);
+    return list;
+  };
+  auto matches = [&](sirius::function_id id, std::uint32_t column, std::string pattern) {
+    return function(id, args(ref(column, varchar), text(std::move(pattern))), boolean);
+  };
+  auto in_list = [&](
+                   std::unique_ptr<ast::node> probe, std::vector<std::string> listed, bool not_in) {
+    ast::in_list list;
+    list.probe   = std::move(probe);
+    list.negated = not_in;
+    for (auto& value : listed) {
+      list.values.push_back(text(std::move(value)));
+    }
+    return std::make_unique<ast::node>(std::move(list));
+  };
+  auto price_where = [&](std::unique_ptr<ast::node> condition, bool otherwise_zero) {
+    std::vector<ast::case_expr::when_then> cases;
+    cases.push_back({std::move(condition), ref(3)});
+    return std::make_unique<ast::node>(
+      ast::case_expr(std::move(cases), otherwise_zero ? literal(0.0) : nullptr, f64));
+  };
+  auto substring = [&](std::uint32_t column, std::int64_t offset, std::int64_t count) {
+    return function(sirius::function_id::substring,
+                    args(ref(column, varchar), integer(offset), integer(count)),
+                    varchar);
+  };
+  ast::comparison in_1995;
+  in_1995.op = sirius::comparison_type::equal;
+  in_1995.left =
+    function(sirius::function_id::year, args(ref(2, logical_type::make(type_id::DATE))), bigint);
+  in_1995.right = integer(1995);
+
+  std::vector<std::unique_ptr<ast::node>> projections;
+  projections.push_back(price_where(matches(sirius::function_id::prefix, 0, "PROMO"), true));
+  projections.push_back(
+    price_where(matches(sirius::function_id::like, 1, "%special%requests%"), true));
+  projections.push_back(price_where(matches(sirius::function_id::suffix, 0, "BRASS"), false));
+  projections.push_back(price_where(matches(sirius::function_id::contains, 1, "green"), true));
+  projections.push_back(price_where(std::make_unique<ast::node>(std::move(in_1995)), true));
+  projections.push_back(
+    price_where(in_list(ref(0, varchar), {"PROMO BRUSHED BRASS", "STANDARD"}, true), true));
+  projections.push_back(price_where(matches(sirius::function_id::not_like, 1, "special%"), true));
+  projections.push_back(price_where(in_list(substring(0, 1, 5), {"PROMO", "ECONO"}, false), true));
+  projections.push_back(price_where(in_list(substring(1, 1, 2),
+                                            {"\xC3\xBC"
+                                             "b"},
+                                            false),
+                                    true));
+
+  sirius::meld::meld_chain chain;
+  chain.input_types = {varchar, varchar, logical_type::make(type_id::DATE), f64};
+  sirius::meld::meld_chain::projection projected;
+  for (auto const& projection : projections) {
+    projected.expressions.push_back(projection.get());
+  }
+  chain.steps.emplace_back(std::move(projected));
+  for (std::uint32_t column = 0; column < projections.size(); ++column) {
+    chain.partials.push_back({kind::sum, column});
+  }
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+
+  // 1995-01-01, 1994-12-31, 1995-12-31, 1996-02-29 and 1995-06-15.
+  auto type    = strings({"PROMO BRUSHED BRASS",
+                          "STANDARD POLISHED TIN",
+                          "PROMO PLATED STEEL",
+                          std::nullopt,
+                          "ECONOMY BRASS",
+                          "STANDARD"});
+  auto comment = strings({"special requests",
+                          "forest green",
+                          "requests special",
+                          "carefully special packages requests",
+                          std::nullopt,
+                          "\xC3\xBC"
+                          "ber green"});
+  auto date    = dates({9131, 9130, 9495, 9555, std::nullopt, 9296});
+  auto price   = doubles({1.0, 2.0, 4.0, 8.0, 16.0, 32.0});
+  cudf::table_view batch({type->view(), comment->view(), date->view(), price->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  // Row 3's type and row 4's comment and date are NULL, which match nothing, NOT IN included.
+  std::vector<double> const expected{
+    1 + 4, 1 + 8, 1 + 16, 2 + 32, 1 + 4 + 32, 2 + 4 + 16, 2 + 4 + 8 + 32, 1 + 4 + 16, 32};
+  REQUIRE(answer->num_columns() == static_cast<cudf::size_type>(expected.size()));
+  for (std::size_t column = 0; column < expected.size(); ++column) {
+    INFO("measure " << column);
+    CHECK(scalar_at<double>(answer->view().column(column)) == expected[column]);
+  }
 }
 
 TEST_CASE("partials_of does not hand Meld a DISTINCT aggregate", "[meld_plan_writer]")

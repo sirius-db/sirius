@@ -72,10 +72,7 @@ namespace sirius::op::scan {
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
 /**
- * @brief Parquet bind-data carrier; factory for @c parquet_gpu_ingestible.
- *
- * Populated once by the pipeline converter from the DuckDB
- * @c parquet_scan binding, parked on the gpu scan operator until
+ * @brief Parquet scan description; factory for @c parquet_gpu_ingestible.
  */
 class parquet_ingestible_table_info : public ingestible_table_info {
  public:
@@ -107,6 +104,9 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// once across scan instances. One file keeps one entry even when this scan owns several of
   /// its ranges: the bound read view requires one entry per bound file.
   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> resolved_file_ranges;
+  /// Parallel to @ref resolved_file_paths when the scan reads a row-lineage column, else empty.
+  /// A file without an entry has no first row id: its rows read NULL, whatever it stores.
+  std::vector<std::optional<file_row_lineage>> resolved_file_lineage;
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
   duckdb::vector<std::string> names;
@@ -129,8 +129,16 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// Schema (P-space) indices of value-delete keys, already reachable through @ref column_ids
   /// and @ref projection_ids. The plan gives those the query does not output the DELETE_KEY role.
   std::vector<std::size_t> delete_key_primary_indices;
+  /// The bound schema is a caller's declaration, not what a binder read from the files: every
+  /// file is checked against all of it at open, whether or not a column is read.
+  bool validate_declared_schema = false;
+  /// A pinned table is matched by file set and column names; it knows neither the scan's byte
+  /// ranges nor a declared type.
+  bool cached_rows_allowed = true;
 
   parquet_ingestible_table_info() = default;
+
+  bool allows_cached_rows() const override { return cached_rows_allowed; }
 
   /// True when file @p index is read whole (no ranges, or a `(0,0)` range among them).
   [[nodiscard]] bool reads_whole_file(std::size_t index) const
@@ -388,6 +396,9 @@ class parquet_file_scan_info : public scan_info {
   /// Adapter-owned identity of a value-based visibility rule (for Iceberg: the equality-delete
   /// groups that apply). The coalescer keeps files whose values differ out of one batch.
   std::shared_ptr<void const> visibility_class;
+  /// The scan reads a row-lineage column this file stores. The reader takes such a file by
+  /// column index and alone, so the coalescer gives it batches of its own.
+  bool stores_row_lineage = false;
   // Set by the core only for a qualified Iceberg virtual-column route/expression.
   bool position_filter_eligible   = false;
   bool requires_row_positions     = false;

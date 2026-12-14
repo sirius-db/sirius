@@ -19,6 +19,8 @@
 #include "device_compressed_blob.hpp"
 #include "memory/size_arithmetic.hpp"
 
+#include <rmm/mr/per_device_resource.hpp>
+
 #include <cuda_runtime.h>
 
 #include <cucascade/error.hpp>
@@ -285,6 +287,28 @@ compressed_device_representation::compressed_device_representation(
     _selected_indices(std::move(selected_indices)),
     _column_sizes(std::move(column_sizes))
 {
+}
+
+std::shared_ptr<simpatico::fused_column_encoding const> compressed_device_blob::fused_encoding(
+  std::size_t column, ::cuda::stream_ref stream) const
+{
+  std::scoped_lock held(_fused_encodings_mutex);
+  _fused_encodings.resize(table.columns.size());
+  auto& kept = _fused_encodings.at(column);
+  if (!kept) {
+    std::shared_ptr<simpatico::fused_column_encoding const> encoding;
+    if (auto const& plan = table.columns[column].plan_tree) {
+      // Every buffer it names is the chunk's, but naming one may write it on `stream`, before a
+      // run on another stream reads it.
+      auto found = simpatico::fused_encoding_of(*plan, stream);
+      stream.sync();
+      if (found) {
+        encoding = std::make_shared<simpatico::fused_column_encoding const>(std::move(*found));
+      }
+    }
+    kept = std::move(encoding);
+  }
+  return *kept;
 }
 
 bool compressed_device_representation::has_table() const noexcept { return _blob != nullptr; }

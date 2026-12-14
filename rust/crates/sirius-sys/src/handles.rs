@@ -132,6 +132,7 @@ macro_rules! immutable_handle {
     };
 }
 
+#[cfg(not(sirius_embedded_engine))]
 immutable_handle!(
     /// An immutable configuration snapshot. Each clone can outlive the builder.
     ConfigHandle,
@@ -140,6 +141,7 @@ immutable_handle!(
     c_api::sirius_context_config_release
 );
 
+#[cfg(not(sirius_embedded_engine))]
 immutable_handle!(
     /// Clones share immutable native settings and can build configurations concurrently.
     /// Changing settings requires a new native handle so existing clones retain their settings.
@@ -149,6 +151,7 @@ immutable_handle!(
     c_api::sirius_context_config_builder_release
 );
 
+#[cfg(not(sirius_embedded_engine))]
 impl ConfigBuilderHandle {
     /// Creates a builder with built-in defaults.
     ///

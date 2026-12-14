@@ -1,5 +1,7 @@
 // Shared test utilities for codegen tests.
 #pragma once
+#include "codegen/device_buffer.hpp"
+
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/null_mask.hpp>
@@ -336,7 +338,8 @@ inline std::unique_ptr<cudf::column> make_string_column(int num_rows, ::cuda::st
                       stream.get()) != cudaSuccess)
     throw std::runtime_error("make_string_column: offsets copy failed");
 
-  rmm::device_buffer chars_buf(chars.size(), stream);
+  auto chars_buf = simpatico::make_column_data_buffer(
+    chars.size(), stream, cudf::get_current_device_resource_ref());
   if (!chars.empty() &&
       cudaMemcpyAsync(
         chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice, stream.get()) !=
@@ -346,7 +349,7 @@ inline std::unique_ptr<cudf::column> make_string_column(int num_rows, ::cuda::st
 
   return cudf::make_strings_column(num_rows,
                                    std::move(offsets_col),
-                                   std::move(chars_buf),
+                                   simpatico::strings_data_buffer(std::move(chars_buf)),
                                    0,
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
@@ -453,7 +456,8 @@ inline std::unique_ptr<cudf::column> make_strings_column(std::vector<std::string
                   offsets.size() * sizeof(std::int32_t),
                   cudaMemcpyHostToDevice,
                   stream.get());
-  rmm::device_buffer chars_buf(chars.size(), stream);
+  auto chars_buf = simpatico::make_column_data_buffer(
+    chars.size(), stream, cudf::get_current_device_resource_ref());
   if (!chars.empty())
     cudaMemcpyAsync(
       chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice, stream.get());
@@ -462,7 +466,7 @@ inline std::unique_ptr<cudf::column> make_strings_column(std::vector<std::string
     stream.sync();
     return cudf::make_strings_column(n,
                                      std::move(offsets_col),
-                                     std::move(chars_buf),
+                                     simpatico::strings_data_buffer(std::move(chars_buf)),
                                      0,
                                      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   }
@@ -483,8 +487,11 @@ inline std::unique_ptr<cudf::column> make_strings_column(std::vector<std::string
                   cudaMemcpyHostToDevice,
                   stream.get());
   stream.sync();
-  return cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), nulls, std::move(mask_buf));
+  return cudf::make_strings_column(n,
+                                   std::move(offsets_col),
+                                   simpatico::strings_data_buffer(std::move(chars_buf)),
+                                   nulls,
+                                   std::move(mask_buf));
 }
 
 // Single-column STRING table from explicit values (+ optional validity).

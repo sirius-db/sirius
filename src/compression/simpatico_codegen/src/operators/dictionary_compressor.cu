@@ -272,11 +272,11 @@ std::unique_ptr<cudf::column> try_decode_constant_width(cudf::strings_column_vie
   if (nbytes > std::numeric_limits<cudf::size_type>::max()) return nullptr;
 
   auto offsets = make_constant_width_offsets(n_rows, static_cast<std::int32_t>(width), stream, mr);
-  rmm::device_buffer chars(nbytes, stream, mr);
+  auto chars   = make_column_data_buffer(nbytes, stream, mr);
   auto output =
     cudf::make_strings_column(n_rows,
                               std::move(offsets),
-                              std::move(chars),
+                              strings_data_buffer(std::move(chars)),
                               0,
                               cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 
@@ -606,7 +606,7 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
 
   auto offsets = cudf::make_fixed_width_column(
     cudf::data_type{cudf::type_id::INT32}, n_rows + 1, cudf::mask_state::UNALLOCATED, stream, mr);
-  rmm::device_buffer chars(static_cast<std::size_t>(total_bytes), stream, mr);
+  auto chars = make_column_data_buffer(static_cast<std::size_t>(total_bytes), stream, mr);
   {
     auto const kernel = vec ? small_dict_gather<true> : small_dict_gather<false>;
     auto const smem   = static_cast<std::size_t>(small_dict_stage_bytes(max_len)) + table_bytes;
@@ -621,13 +621,13 @@ std::unique_ptr<cudf::column> try_decode_small_dictionary(cudf::strings_column_v
       num_tiles,
       tile_base.data(),
       offsets->mutable_view().data<int32_t>(),
-      static_cast<char*>(chars.data()));
+      reinterpret_cast<char*>(chars.data()));
     throw_if_cuda_error(cudaGetLastError(), "dictionary decode: small-dictionary gather");
   }
   return cudf::make_strings_column(
     n_rows,
     std::move(offsets),
-    std::move(chars),
+    strings_data_buffer(std::move(chars)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }

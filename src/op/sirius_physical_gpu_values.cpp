@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_gpu_values.hpp"
 
+#include "cudf/column_data_buffer.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/type_conversions.hpp"
@@ -66,7 +67,7 @@ std::unique_ptr<cudf::column> empty_bound_column(duckdb::LogicalType const& type
     return std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::STRING},
       0,
-      rmm::device_buffer{},
+      make_column_data_buffer(0, stream, mr),
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
       0,
       std::move(children));
@@ -198,12 +199,12 @@ void stage_null_row(column_staging& s, const sirius::logical_type& type)
   s.null_count++;
 }
 
-rmm::device_buffer to_device(const void* host_data,
+column_data_buffer to_device(const void* host_data,
                              std::size_t bytes,
                              ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
-  rmm::device_buffer buf(bytes, stream, mr);
+  auto buf = make_column_data_buffer(bytes, stream, mr);
   if (bytes > 0) {
     CUDF_CUDA_TRY(
       cudaMemcpyAsync(buf.data(), host_data, bytes, cudaMemcpyHostToDevice, stream.get()));
@@ -234,11 +235,12 @@ std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
       to_device(s.offsets.data(), s.offsets.size() * sizeof(int32_t), stream, mr),
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
       0);
-    return cudf::make_strings_column(num_rows,
-                                     std::move(offsets_col),
-                                     to_device(s.chars.data(), s.chars.size(), stream, mr),
-                                     s.null_count,
-                                     std::move(null_mask));
+    return cudf::make_strings_column(
+      num_rows,
+      std::move(offsets_col),
+      strings_data_buffer(to_device(s.chars.data(), s.chars.size(), stream, mr)),
+      s.null_count,
+      std::move(null_mask));
   }
 
   return std::make_unique<cudf::column>(

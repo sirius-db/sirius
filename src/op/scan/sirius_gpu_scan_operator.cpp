@@ -15,6 +15,7 @@
  */
 
 // sirius
+#include "compression/compressed_representation.hpp"
 #include "op/scan/table_scan/split_validation.hpp"
 #include "sirius_config.hpp"
 
@@ -802,6 +803,7 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::get_next_task_input
     scan_input->enable_fused_scan_filter        = operator_options().enable_fused_scan_filter;
     scan_input->fused_scan                      = operator_options().fused_scan;
     scan_input->cached_view_possible            = cached_view_possible();
+    scan_input->keep_compressed                 = passes_compressed_batches();
     // Only this side knows a deferral is installed, and only a decode told before it runs can
     // report which rows it kept.
     scan_input->late_mat_wants_survivors = !deferred_output().empty();
@@ -814,6 +816,14 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::get_next_task_input
     scan_input->update(cucascade::io::cache::scan_stage::queued);
   }
   return std::move(*next);
+}
+
+bool sirius_gpu_scan_operator::passes_compressed_batches() const
+{
+  return _passes_compressed_batches && !_dynamic_filter_consumer && deferred_output().empty() &&
+         !has_physical_overrides() && _ingestible && !_ingestible->has_row_filter() &&
+         _ingestible->output_assembly_is_leading_identity() &&
+         _ingestible->materialized_column_order().size() == types.size();
 }
 
 bool sirius_gpu_scan_operator::cached_view_possible() const noexcept
@@ -917,6 +927,28 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
         "scan input is assigned to GPU " + std::to_string(space->get_device_id()) +
           " but the scan executes on GPU " + std::to_string(current));
     }
+  }
+
+  if (scan_input->compressed_passthrough) {
+    std::unique_ptr<::cucascade::idata_representation> compressed;
+    std::size_t emitted_rows = 0;
+    {
+      auto ro = scan_input->get_cached_batch()->to_read_only();
+      auto const& rep =
+        dynamic_cast<sirius::compressed_device_representation const&>(*ro.get_data());
+      emitted_rows = static_cast<std::size_t>(rep.num_rows());
+      compressed   = rep.clone(stream);
+    }
+    auto const emitted_bytes = compressed->get_size_in_bytes();
+    auto const batch_id      = ::sirius::get_next_batch_id();
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches{
+      ::cucascade::data_batch::make(batch_id, std::move(compressed))};
+    {
+      std::lock_guard<std::mutex> guard(_emitted_mutex);
+      _emitted_rows += emitted_rows;
+      _emitted_bytes += emitted_bytes;
+    }
+    return std::make_unique<pipelineable_operator_data>(std::move(batches));
   }
 
   auto receipt        = decode_receipt(*this, *scan_input);

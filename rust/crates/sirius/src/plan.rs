@@ -1,4 +1,5 @@
 use sirius_plan_builder::{Plan as BuilderPlan, PlanError, PlanNode};
+use sirius_sys::handles::plan as native;
 
 /// A single-root physical plan. The plan retains its operators, expressions, and
 /// metadata. Clones may be inspected concurrently on different threads.
@@ -25,6 +26,26 @@ impl From<BuilderPlan> for Plan {
 }
 
 impl Plan {
+    /// Import a serialized Substrait protobuf as an owned plan.
+    ///
+    /// The input is borrowed only during translation. Importing a plan does not
+    /// open its data sources or require an engine context.
+    ///
+    /// # Errors
+    ///
+    /// Malformed or unsupported plans return [`PlanError::InvalidArgument`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sirius::{Plan, PlanError};
+    ///
+    /// assert!(matches!(Plan::try_from_substrait(&[0xff]), Err(PlanError::InvalidArgument(_))));
+    /// ```
+    pub fn try_from_substrait(bytes: &[u8]) -> Result<Self, PlanError> {
+        Ok(Self(native::Plan::try_from_substrait(bytes)?.into()))
+    }
+
     /// Finish a plan by retaining its root and creating a diagnostic description.
     /// The plan may outlive the root handle passed by the caller.
     ///

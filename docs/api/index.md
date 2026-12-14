@@ -7,14 +7,20 @@ API.
 
 New fallible public C++ operations report errors through
 `std::expected<T, sirius::Error>`. Factory methods return allocation failures as
-`ErrorCode::allocation_failure`; the default builder constructor may throw.
+`ErrorCode::allocation_failure`. If only copying a failure's diagnostic fails, the error keeps
+its category and has an empty message. The default constructors of the builders and of the
+object-store registry may throw.
 Constructing an argument, such as a filesystem path, can also throw before entering a factory.
 The public API therefore requires C++23 and standard-library support for
-`std::expected`.
+`std::expected`; the object-store builder and registry also use its monadic operations
+(`__cpp_lib_expected >= 202211L`).
 
 - @ref sirius::Context "Engine context" owns an initialized engine. Only one active context per process is supported.
 - @ref sirius::ContextConfigBuilder "Configuration builder" assembles settings from defaults or YAML.
 - @ref sirius::ContextConfig "Context configuration" holds an immutable, validated configuration.
+- @ref sirius::ObjectStoreConfigBuilder "Object-store configuration builder" assembles the settings of one object store.
+- @ref sirius::ObjectStoreConfig "Object-store configuration" holds an immutable, validated set of those settings.
+- @ref sirius::ObjectStoreRegistry "Object-store registry" maps URI prefixes to object-store configurations.
 - @ref sirius::Plan "Physical plans" describe typed scans and filters without creating a context.
 - @ref sirius::Error "Errors" describe failures returned by the API.
 
@@ -49,6 +55,12 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
 }
 ```
 
+If the caller already has a serialized Substrait protobuf plan, pass its bytes to
+sirius::Plan::from_substrait(). The factory returns an owned plan that can be
+inspected with `root()` or `describe()` before creating a context. It supports
+one local Parquet scan with nullable i64 columns and comparison filters. Set both
+byte-range fields (`start` and `length`) to zero for a whole-file scan.
+
 ## More documentation
 
 - [Build and development guide](https://github.com/sirius-db/sirius/blob/main/docs/DEVELOPMENT.md)
@@ -57,7 +69,8 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
 
 ## Binary compatibility
 
-The C++ configuration, context, and plan classes are header-only wrappers over the public C ABI.
+The C++ configuration, context, plan, and object-store classes are header-only wrappers over
+the public C ABI.
 Their standard-library objects are created and destroyed by the application's
 C++ toolchain. Link `sirius::sirius` (or `sirius::sirius_static`) and enable C++23
 on your target:

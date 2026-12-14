@@ -1,6 +1,7 @@
 target_sources(
   sirius_objects
   PRIVATE aggregate_binding.cpp
+          bound_parquet_scan.cpp
           connector_registry.cpp
           decimal_sum_input_bounds.cpp
           delim_cte_proof.cpp
@@ -19,6 +20,7 @@ target_sources(
           query.cpp
           query_index.cpp
           scan_column_origin.cpp
+          subquery_aggregate_reuse.cpp
           sirius_physical_plan_generator.cpp
           substrait_scan_ranges.cpp
           sirius_plan_copy.cpp

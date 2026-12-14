@@ -2206,10 +2206,10 @@ void run_concurrent_admission(std::string const& variant,
     };
     if (!rejects_write(first) || rejects_write(second))
       throw std::runtime_error("concurrent windows lost their checkpoint-key ownership");
-    second_window.finish();
+    std::move(second_window).finish();
     if (!rejects_write(first))
       throw std::runtime_error("retiring another window removed the owner's transaction guard");
-    first_window.finish();
+    std::move(first_window).finish();
     if (rejects_write(first))
       throw std::runtime_error("retired window retained its transaction guard");
     out.b_completed = true;

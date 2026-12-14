@@ -18,6 +18,7 @@
 #include "pipeline/completion_handler.hpp"
 #include "scan_manager/preparation_coordinator.hpp"
 #include "sirius_context.hpp"
+#include "sirius_engine.hpp"
 #include "transparent/replay_admission.hpp"
 #include "utils/duckdb_table_identity.hpp"
 #include "utils/gpu_execution_fixture.hpp"
@@ -118,6 +119,63 @@ TEST_CASE("replay admission checks transactions cancellation and nonrollbackable
   REQUIRE_FALSE(bound->HasError());
   auto properties = bound->GetStatementProperties();
   CHECK_FALSE(properties.IsReadOnly());
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Explicit CPU replay can run inside another query's open window",
+                 "[integration][transparent][late_failure][native_window]")
+{
+  run_ok("SET enable_duckdb_fallback=true");
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  auto outer   = duckdb::SiriusContext::StandaloneQueryScope(*runtime, *con->context, "outer");
+  auto before  = runtime->get_transparent_execution_stats();
+  auto rows    = con->Query("CALL gpu_execution('SELECT 42')");
+  if (rows->HasError()) UNSCOPED_INFO(rows->GetError());
+  REQUIRE_FALSE(rows->HasError());
+  CHECK(rows->Collection().GetValue(0, 0).GetValue<int>() == 42);
+  auto after = runtime->get_transparent_execution_stats();
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks + 1);
+  CHECK(after.lease_held_at_replay == before.lease_held_at_replay);
+  CHECK(runtime->get_query_lifecycle_registry().accepts_work(outer.query_id()));
+  CHECK(runtime->admission_counts().active_queries == 1);
+  CHECK_FALSE(std::move(outer).finish().failure());
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Invalid host options unwind opening and leave admission reusable",
+                 "[integration][query_lifecycle][native_window]")
+{
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  run_ok("SET sirius_test_internal_start_mode='invalid'");
+  REQUIRE_THROWS_AS(
+    duckdb::SiriusContext::StandaloneQueryScope(*runtime, *con->context, "bad options"),
+    duckdb::SiriusBeginWindowFailureException);
+  CHECK(runtime->admission_counts().active_queries == 0);
+  CHECK(runtime->get_query_lifecycle_registry().size() == 0);
+  CHECK_FALSE(duckdb::get_sirius_connection_state(*con->context)->execution_window_active);
+  run_ok("SET sirius_test_internal_start_mode='read_only'");
+  duckdb::SiriusContext::StandaloneQueryScope retry(*runtime, *con->context, "retry");
+  CHECK_FALSE(std::move(retry).finish().failure());
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Native engine validates a Meld request against the linked build",
+                 "[integration][query_lifecycle][native_window]")
+{
+  auto runtime = sirius::test::get_registered_sirius_context(*con);
+  auto active  = duckdb::SiriusContext::AdmittedQuery::acquire(*runtime).open("meld");
+  auto options =
+    std::make_shared<const sirius::operator_params>(runtime->get_config().get_operator_params());
+  duckdb::Value meld;
+  // The SQL option is registered exactly when the linked engine has Meld support.
+  if (con->context->TryGetCurrentSetting("meld_units", meld)) {
+    REQUIRE_NOTHROW(sirius::sirius_engine(active, {options, true, true}));
+  } else {
+    REQUIRE_THROWS_WITH(
+      sirius::sirius_engine(active, {options, true, true}),
+      Catch::Matchers::ContainsSubstring("requires a Sirius build with Meld support"));
+  }
+  CHECK_FALSE(std::move(active).finish().failure());
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
@@ -370,7 +428,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     CHECK(injections->hold_footer_index == 2);
     CHECK(injections->hold_published_batch);
     CHECK(window.injections() == injections);
-    window.finish();
+    std::move(window).finish();
   }
   CHECK(state->get_transparent_execution_stats().setting_lookups_per_attempt ==
         before.setting_lookups_per_attempt + 10);
@@ -379,7 +437,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     CHECK(window.injections()->gpu_task_retry_limit == 9);
     CHECK(window.injections()->gpu_task_retry_backoff_ms == 9);
     CHECK(window.injections()->hold_footer_index == 9);
-    window.finish();
+    std::move(window).finish();
   }
   CHECK(state->get_transparent_execution_stats().setting_lookups_per_attempt ==
         before.setting_lookups_per_attempt + 20);
@@ -572,7 +630,7 @@ TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
                       initial_error ? "original query failure" : "reader close failed");
     if (mode == outcome::error_then_unwind)
       throw classified_execution_error(late_failure_cause::gpu_error, "original query failure");
-    window.finish();
+    std::move(window).finish();
   } catch (classified_execution_error const& error) {
     failed = true;
     CHECK(initial_error);
@@ -595,6 +653,6 @@ TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
       duckdb::SiriusRuntimeUnavailableException);
   } else {
     duckdb::SiriusContext::StandaloneQueryScope next(*state, *con->context, "after_read_error");
-    CHECK_NOTHROW(next.finish());
+    CHECK_NOTHROW(std::move(next).finish());
   }
 }

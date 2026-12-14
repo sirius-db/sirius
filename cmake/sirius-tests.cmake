@@ -1,5 +1,22 @@
 find_package(Catch2 3 REQUIRED CONFIG)
 
+if(CMAKE_GENERATOR STREQUAL "Ninja")
+  add_subdirectory(test/cmake/duckdb_free)
+endif()
+
+# BFD scans archives in link order, exposing missing plan-builder linker roots.
+add_executable(c_substrait_consumer EXCLUDE_FROM_ALL
+               test/cmake/installed_consumer/substrait.c)
+target_include_directories(c_substrait_consumer PRIVATE test/cpp/plan)
+target_link_libraries(c_substrait_consumer PRIVATE sirius_core)
+set_target_properties(
+  c_substrait_consumer
+  PROPERTIES C_STANDARD 99
+             C_STANDARD_REQUIRED ON
+             C_EXTENSIONS OFF
+             LINKER_LANGUAGE CXX
+             LINKER_TYPE BFD)
+
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Export DuckDB's host API for third-party extensions such as Iceberg.
@@ -25,13 +42,21 @@ add_dependencies(sirius_unittest sirius_extension_host)
 
 # Compile the public API test separately so engine tests remain C++20.
 add_library(
-  sirius_public_api_test OBJECT test/cpp/config/test_context_config.cpp
-                                test/cpp/config/test_public_context.cpp)
+  sirius_public_api_test OBJECT
+  test/cpp/config/test_context_config.cpp
+  test/cpp/config/test_public_context.cpp
+  test/cpp/object_store_scope/test_cpp_object_store.cpp
+  test/cpp/plan/test_cpp_substrait.cpp
+  test/cpp/plan/substrait.c)
 target_compile_features(sirius_public_api_test PRIVATE cxx_std_23)
 target_compile_definitions(sirius_public_api_test
                            PRIVATE CCCL_IGNORE_DEPRECATED_STREAM_REF_HEADER)
-set_target_properties(sirius_public_api_test PROPERTIES CXX_SCAN_FOR_MODULES
-                                                        OFF)
+set_target_properties(
+  sirius_public_api_test
+  PROPERTIES CXX_SCAN_FOR_MODULES OFF
+             C_STANDARD 99
+             C_STANDARD_REQUIRED ON
+             C_EXTENSIONS OFF)
 target_include_directories(
   sirius_public_api_test BEFORE
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp
@@ -127,7 +152,8 @@ if(SIRIUS_ENABLE_MELD_UNITS)
     sirius_unittest
     PRIVATE test/cpp/meld/test_meld_plan_writer.cpp
             test/cpp/meld/test_meld_unit.cpp
-            test/cpp/meld/test_meld_units_integration.cpp)
+            test/cpp/meld/test_meld_units_integration.cpp
+            test/cpp/meld/test_meld_units_tpch.cpp)
 endif()
 
 target_link_libraries(
@@ -660,6 +686,38 @@ set_target_properties(
              CXX_STANDARD_REQUIRED ON
              CXX_SCAN_FOR_MODULES OFF
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
+
+# The test defines the object-store C functions, and the few context and plan
+# functions the shared error conversion needs, to record what the C++ wrappers
+# pass; no production source may be linked.
+add_executable(sirius_object_store_cpp_abi_unittest
+               test/cpp/object_store_scope/test_cpp_object_store_abi.cpp)
+target_compile_features(sirius_object_store_cpp_abi_unittest PRIVATE cxx_std_23)
+target_include_directories(sirius_object_store_cpp_abi_unittest PRIVATE include)
+target_link_libraries(sirius_object_store_cpp_abi_unittest
+                      PRIVATE Catch2::Catch2WithMain Threads::Threads)
+set_target_properties(
+  sirius_object_store_cpp_abi_unittest
+  PROPERTIES CXX_SCAN_FOR_MODULES OFF RUNTIME_OUTPUT_DIRECTORY
+                                      "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
+# The test replaces operator new, which the static ThreadSanitizer runtime of
+# Clang defines as well; link the shared runtime there.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _sirius_build_type)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+   AND "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_sirius_build_type}}" MATCHES
+       "-fsanitize=([^ ]*,)?thread")
+  execute_process(
+    COMMAND ${CMAKE_CXX_COMPILER} -print-runtime-dir
+    OUTPUT_VARIABLE _sirius_clang_runtime_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  target_link_options(sirius_object_store_cpp_abi_unittest PRIVATE
+                      -shared-libsan)
+  set_property(
+    TARGET sirius_object_store_cpp_abi_unittest
+    APPEND
+    PROPERTY BUILD_RPATH "${_sirius_clang_runtime_dir}")
+endif()
 
 # Cargo links by library name. Isolate the host-only plan ABI from the engine.
 add_library(sirius_rust_plan_test_library SHARED EXCLUDE_FROM_ALL

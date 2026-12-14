@@ -204,6 +204,25 @@ impl Expression {
 }
 
 impl Plan {
+    /// Import an owned plan from borrowed Substrait protobuf bytes.
+    #[cfg(feature = "substrait-import")]
+    pub fn try_from_substrait(bytes: &[u8]) -> Result<Self, Error> {
+        // SAFETY: bytes remains readable for the call and factory supplies writable outputs.
+        factory(|out, err| unsafe {
+            c_api::sirius_plan_from_substrait(bytes.as_ptr(), bytes.len(), out, err)
+        })
+        .map(Self)
+    }
+
+    /// Transfer this owning reference to the caller, who must release it with
+    /// `sirius_plan_release` exactly once.
+    #[doc(hidden)]
+    pub fn into_raw(self) -> *mut c_api::sirius_plan {
+        let pointer = self.0.as_ptr();
+        std::mem::forget(self);
+        pointer
+    }
+
     /// Create a plan retaining its root.
     pub fn from_root(root: &PlanNode) -> Result<Self, Error> {
         // SAFETY: root remains live throughout construction.

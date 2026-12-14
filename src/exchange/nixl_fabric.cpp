@@ -1387,6 +1387,14 @@ void nixl_fabric::notify(worker_t peer, std::string notification)
   check(_agent->genNotif(_peers.at(peer).agent, notification, &extra), "genNotif");
 }
 
+void nixl_fabric::progress_shutdown()
+{
+  // status() polls the writer. Peers write into the main agent, which has no progress thread.
+  // The transport is stopping, so incoming notifications need no copies or callbacks.
+  nixl_notifs_t ignored;
+  check(_agent->getNotifs(ignored), "getNotifs");
+}
+
 void nixl_fabric::poll(std::vector<fabric_notification>& out)
 {
   check_lanes();

@@ -366,7 +366,7 @@ TEST_CASE_METHOD(fragment_fixture,
     query_window window(*sirius_ctx, *con->context, "frag_control");
     // execute() routes through task_creator::prepare_for_query, which requires
     // register_query to have already run for the engine's exact query id — that only
-    // happens for the window's own id (begin_execution_window calls it), so the engine must be
+    // happens for the window's own id during AdmittedQuery::open, so the engine must be
     // built on window.query_id() rather than with_initialized_engine's default synthesized one.
     sirius::test::with_initialized_engine(
       *con,
@@ -380,7 +380,7 @@ TEST_CASE_METHOD(fragment_fixture,
         rows = result->RowCount();
       },
       window.query_id());
-    window.finish();
+    std::move(window).finish();
     return rows;
   };
 
@@ -416,7 +416,7 @@ TEST_CASE_METHOD(fragment_fixture,
       CHECK(registry.get_spill_order(window.query_id()) != nullptr);
     },
     window.query_id());
-  window.finish();
+  std::move(window).finish();
 }
 
 // ============================================================================
@@ -1490,7 +1490,7 @@ TEST_CASE_METHOD(fragment_fixture,
   // Engine destruction and the execution window can both retire the same query.
   REQUIRE_NOTHROW(runtime->retire_query_work(query_id, retirement::cancelled));
   CHECK_FALSE(retained.expired());
-  window.finish();
+  std::move(window).finish();
   CHECK(retained.expired());
   CHECK(runtime->get_data_repository_manager(query_id) == nullptr);
   REQUIRE_NOTHROW(runtime->retire_query_work(query_id, retirement::cancelled));

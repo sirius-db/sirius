@@ -224,8 +224,10 @@ struct column_decode_caps {
 
   /// The plan resolves a set-membership predicate WITHOUT materialising the
   /// column — its root value is produced by a `dictionary` node, so the
-  /// predicate is answered against the keys. Pushing a predicate into any other
-  /// plan is correct but pointless: it only moves the comparison.
+  /// predicate is answered against the keys, or by a `str_split` whose chars are
+  /// an `onpair_strings` leaf, so it is answered by comparing codes. Pushing a
+  /// predicate into any other plan is correct but pointless: it only moves the
+  /// comparison.
   bool can_answer_equality = false;
 
   /// The bytes of the keys of the `dictionary` value root, when the compress walk recorded them;
@@ -246,6 +248,33 @@ struct column_decode_caps {
 
 /// Probe @p tree once for everything a decode needs to know about it.
 column_decode_caps probe_column(PlanTree const& tree);
+
+/// A column whose plan a reader can decode as it reads each row, as Meld's units do: what the
+/// reader binds in place of the decoded column.
+struct fused_column_encoding {
+  /// The text of the `codec.scheme` that decodes it (codegen/bridge/meld_backend.hpp). Its element
+  /// type is @c type's storage, a float's being the integer of its width.
+  std::string scheme;
+  /// The type the plan decodes to.
+  cudf::data_type type{};
+  std::int64_t num_rows = 0;
+  struct buffer {
+    void const* data  = nullptr;
+    std::size_t bytes = 0;
+  };
+  /// Device buffers, one per channel in the order the scheme binds them.
+  std::vector<buffer> channels;
+  /// The rows' validity bitmask; absent when no row is NULL.
+  buffer validity;
+  std::int64_t null_count = 0;
+};
+
+/// The encoding of @p tree's column, or nothing unless its value is one fused region of the codecs
+/// Meld decodes (bitpack, FOR, zigzag, raw) with every channel stored as it is, each bitpack with
+/// the word offsets its rep keeps, of a signed integer or float type, and not all NULL. Every
+/// buffer is the plan tree's, which must outlive every read.
+std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
+                                                       ::cuda::stream_ref stream);
 
 /// Wave 1: decode @p tree's root bitpack region fused with the inclusive
 /// decoded-domain range @p pred, writing selection-mask words into

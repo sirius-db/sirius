@@ -16,7 +16,8 @@
 
 #pragma once
 
-#include <cudf/bitmask_buffer.hpp>
+#include "cudf/bitmask_buffer.hpp"
+
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>

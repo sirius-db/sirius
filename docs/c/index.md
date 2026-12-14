@@ -153,6 +153,13 @@ and sirius_plan_from_root() to build a scan with an integer predicate. See the
 [complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/plan.c)
 for error handling and ownership cleanup.
 
+Use sirius_plan_from_substrait() to construct the same owned plan handle from
+serialized Substrait protobuf bytes. It accepts a single local Parquet scan with
+nullable i64 columns and optional column-to-literal comparison filters. Set both
+byte-range fields (`start` and `length`) to zero for a whole-file scan. The
+caller can release the input buffer when the call returns. Release a successful
+result with sirius_plan_release().
+
 Nodes retain their inputs and expressions. Releasing temporary handles does not
 invalidate the finished plan. Column references belong to one exact input node;
 even a node with an identical schema has a different scope. Obtain new references

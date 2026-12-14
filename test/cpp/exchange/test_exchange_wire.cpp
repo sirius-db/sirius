@@ -17,6 +17,7 @@
 // The exchange's wire format: headers, and how a stream maps to column buffers.
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "exchange/wire.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "sirius/exception.hpp"
@@ -433,15 +434,19 @@ TEST_CASE("plan_stream refuses a type it cannot send, and sizes INT64 string off
   auto offsets_column     = std::make_unique<cudf::column>(
     cudf::data_type{cudf::type_id::INT64},
     static_cast<cudf::size_type>(offsets.size()),
-    rmm::device_buffer(offsets.data(), offsets.size() * sizeof(std::int64_t), stream),
+    sirius::copy_column_data_buffer(offsets.data(),
+                                    offsets.size() * sizeof(std::int64_t),
+                                    stream,
+                                    cudf::get_current_device_resource_ref()),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
     0);
-  auto const strings =
-    cudf::make_strings_column(3,
-                              std::move(offsets_column),
-                              rmm::device_buffer(chars.data(), chars.size(), stream),
-                              0,
-                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
+  auto const strings = cudf::make_strings_column(
+    3,
+    std::move(offsets_column),
+    sirius::strings_data_buffer(sirius::copy_column_data_buffer(
+      chars.data(), chars.size(), stream, cudf::get_current_device_resource_ref())),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
   auto const meta = plan_stream(cudf::table_view{{strings->view()}}, stream, bytes);
   REQUIRE(meta.size() == 1);
   CHECK(meta[0].data_size == chars.size());

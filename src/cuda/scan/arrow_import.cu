@@ -1,4 +1,5 @@
 /* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
+#include "cudf/column_data_buffer.hpp"
 #include "op/scan/arrow/arrow_device_import.hpp"
 
 #include <cudf/column/column_factories.hpp>
@@ -212,12 +213,12 @@ std::unique_ptr<cudf::table> import_arrow_device_columns(ArrowArray const& root,
         window.first,
         field.format == "U");
       CUDF_CUDA_TRY(cudaGetLastError());
-      rmm::device_buffer chars(window.last - window.first, stream, mr);
+      auto chars = make_column_data_buffer(window.last - window.first, stream, mr);
       if (chars.size())
         copy(
           chars.data(), static_cast<uint8_t const*>(child.buffers[2]) + window.first, chars.size());
       column = cudf::make_strings_column(
-        rows, std::move(offsets), std::move(chars), nulls, std::move(mask));
+        rows, std::move(offsets), strings_data_buffer(std::move(chars)), nulls, std::move(mask));
     } else {
       column =
         cudf::make_fixed_width_column(field.type, rows, cudf::mask_state::UNALLOCATED, stream, mr);

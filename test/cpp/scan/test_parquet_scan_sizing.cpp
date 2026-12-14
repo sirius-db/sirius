@@ -28,6 +28,7 @@
 #include <duckdb/planner/filter/in_filter.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 #include <duckdb/planner/planner.hpp>
+#include <helper/type_conversions.hpp>
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/scan/parquet_gpu_ingestible.hpp>
 #include <op/scan/parquet_schema_mapping.hpp>
@@ -1724,6 +1725,151 @@ TEST_CASE_METHOD(
     *splits.front(), *space, cudf::get_default_stream(), false, nullptr);
   CHECK(decoded.table.num_rows() == 6144);
   CHECK(reader->reader_calls() == 0);
+}
+
+TEST_CASE_METHOD(carrier_file_fixture,
+                 "parquet preparation refuses row lineage it cannot read from a file",
+                 "[scan][parquet][iceberg][virtual_columns]")
+{
+  // The fixture's 6144 rows with a stored `_row_id` under the field id Iceberg reserves for it.
+  {
+    sirius::test::scoped_sirius_disable disable;
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    for (auto const* type : {"INTEGER", "BIGINT"}) {
+      auto result =
+        con.Query("COPY (SELECT *, id::" + std::string{type} + " AS _row_id FROM read_parquet(" +
+                  sirius::test::sql_literal(path("a")) + ")) TO " +
+                  scratch.file_literal(std::string{type} + ".parquet") +
+                  " (FORMAT PARQUET, ROW_GROUP_SIZE 2048, FIELD_IDS {_row_id: 2147483540})");
+      REQUIRE_FALSE(result->HasError());
+    }
+    // The stored column ahead of every other: the first a field mapping can count rows with.
+    auto result = con.Query(
+      "COPY (SELECT id AS _row_id, * FROM read_parquet(" + sirius::test::sql_literal(path("a")) +
+      ")) TO " + scratch.file_literal("FIRST.parquet") +
+      " (FORMAT PARQUET, ROW_GROUP_SIZE 2048, FIELD_IDS {_row_id: 2147483540})");
+    REQUIRE_FALSE(result->HasError());
+  }
+  // Empty when preparation accepts the file, else the refusal's text. A file without a first
+  // row id has no row lineage. A mapped scan reads the file by field id; none of the scan's
+  // fields is in these files, so the mapping reads one column of its choice for the row count.
+  auto scan_of = [&](std::string const& file, std::optional<int64_t> first_row_id, bool mapped) {
+    auto const id = duckdb::COLUMN_IDENTIFIER_ROW_ID;
+    auto info     = make_info({});
+    if (mapped) {
+      info->contract_id = 1;
+      std::vector<scan::field_requirement> fields;
+      for (std::size_t i = 0; i < info->names.size(); ++i) {
+        auto const type = sirius::to_duckdb(info->returned_types[i]);
+        fields.push_back({static_cast<int32_t>(100 + i), type, duckdb::Value(type)});
+      }
+      info->field_mapping_requirements = std::move(fields);
+      info->prepare_field_mapping      = [](std::shared_ptr<scan::parquet_metadata const> metadata,
+                                       std::string const& identity,
+                                       scan::materialization_program program,
+                                       std::vector<scan::field_requirement> fields) {
+        return std::make_shared<scan::field_id_mapping const>(scan::field_id_mapping::compile(
+          std::move(metadata), identity, std::move(program), std::move(fields)));
+      };
+    }
+    info->resolved_file_paths    = {file};
+    info->column_ids             = {duckdb::ColumnIndex(id)};
+    info->projected_output_count = 1;
+    info->virtual_columns        = {{id,
+                                     "_row_id",
+                                     sirius::logical_type::make(sirius::type_id::BIGINT),
+                                     scan::scan_plan::parquet_virtual_column_kind::ROW_ID}};
+    info->resolved_file_lineage.emplace_back();
+    if (first_row_id) info->resolved_file_lineage.back() = scan::file_row_lineage{*first_row_id, 1};
+    return scan::make_ingestible(std::move(info));
+  };
+  auto refusal = [&](std::string const& file,
+                     std::optional<int64_t> first_row_id,
+                     bool mapped = false) -> std::string {
+    auto reader = scan_of(file, first_row_id, mapped);
+    try {
+      (void)read_file(*reader);
+    } catch (scan::unsupported_physical_input const& error) {
+      CHECK(error.reason == scan::verdict_reason::iceberg_row_lineage);
+      return error.what();
+    }
+    return {};
+  };
+  auto const contains = [](std::string const& text, char const* part) {
+    return text.find(part) != std::string::npos;
+  };
+  // The last of the 6144 rows may hold the largest row id.
+  auto const last_first_row_id = std::numeric_limits<int64_t>::max() - 6143;
+  CHECK(refusal(path("a"), last_first_row_id) == "");
+  CHECK(contains(refusal(path("a"), last_first_row_id + 1), "exceed 64 bits"));
+  CHECK(
+    contains(refusal(scratch.file("INTEGER.parquet"), 0), "not a top-level signed 64-bit integer"));
+  // What a file without row lineage stores is not read.
+  CHECK(refusal(scratch.file("INTEGER.parquet"), std::nullopt) == "");
+  // Without a field mapping the reader takes its columns by name.
+  CHECK(contains(refusal(scratch.file("BIGINT.parquet"), 0), "read by column name"));
+  CHECK(refusal(scratch.file("BIGINT.parquet"), std::nullopt) == "");
+  // With one the stored column is read by index, unless the mapping already reads it for the
+  // row count: cuDF returns a column once however often it is selected.
+  CHECK(refusal(scratch.file("BIGINT.parquet"), 0, true) == "");
+  CHECK(contains(refusal(scratch.file("FIRST.parquet"), 0, true), "row-count carrier"));
+  // Over plain Parquet a scan of virtual columns alone runs no reader, and the rows it makes
+  // from the footer have no lineage: file indexes would be handed out as row ids.
+  auto reader = scan_of(path("a"), 0, false);
+  std::vector<std::unique_ptr<scan::parquet_file_scan_info>> files;
+  files.push_back(read_file(*reader));
+  auto splits       = coalesce_files(*reader, std::move(files));
+  auto manager      = sirius::test::operator_utils::initialize_memory_manager();
+  auto const* space = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  CHECK_THROWS_WITH(reader->materialize_metadata_to_table(
+                      *splits.front(), *space, cudf::get_default_stream(), false, nullptr),
+                    Catch::Matchers::ContainsSubstring("does not produce row lineage"));
+}
+
+TEST_CASE("parquet coalescer gives a file that stores row lineage batches of its own",
+          "[scan][parquet][iceberg][virtual_columns]")
+{
+  bool const stored = GENERATE(false, true);
+  CAPTURE(stored);
+  auto info                    = std::make_unique<scan::parquet_ingestible_table_info>();
+  info->names                  = {"x"};
+  info->returned_types         = {sirius::logical_type::make(sirius::type_id::INTEGER)};
+  info->column_ids             = {duckdb::ColumnIndex(0)};
+  info->projected_output_count = 1;
+  info->contract_id            = 1;
+  auto reader                  = std::make_shared<scan::parquet_gpu_ingestible>(std::move(info),
+                                                               scan::parquet_source_kind::ICEBERG);
+  auto coalescer               = reader->create_batch_coalescer();
+  std::vector<std::unique_ptr<scan::scan_info>> batches;
+  for (int index : {0, 1}) {
+    auto file                = std::make_unique<scan::parquet_file_scan_info>();
+    file->file_index         = index;
+    file->file_path          = std::to_string(index) + ".parquet";
+    file->stores_row_lineage = stored;
+    file->set_contract_payload(
+      1, {{.contract_id = 1, .split_id = 0, .input_identity = file->file_path}}, {{}});
+    file->row_groups.push_back({0, 2000, 2000, 10, 100});
+    file->row_groups.push_back({1, 2000, 2000, 10, 100});
+    // One row group a quantum: a quantum continues its file and is not a boundary.
+    std::size_t cursor = 0;
+    for (;;) {
+      auto step = coalescer->advance(*file, cursor, 1);
+      if (step.batch) batches.push_back(std::move(step.batch));
+      if (step.finished) break;
+    }
+  }
+  for (auto& batch : coalescer->flush())
+    batches.push_back(std::move(batch));
+  // The two files share reader options and have no mapping: only the stored lineage parts them.
+  REQUIRE(batches.size() == (stored ? 2 : 1));
+  for (auto const& batch : batches) {
+    auto const& split = dynamic_cast<scan::parquet_split_info const&>(*batch);
+    REQUIRE(split.rg_slices.size() == (stored ? 1 : 2));
+    for (auto const& slice : split.rg_slices)
+      CHECK(slice.row_group_indices.size() == 2);
+  }
 }
 
 TEST_CASE_METHOD(carrier_file_fixture,
