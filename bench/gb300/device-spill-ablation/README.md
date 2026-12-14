@@ -38,3 +38,6 @@ They do not cap every device allocation reported by NVIDIA tools. Tier-movement
 counts are cumulative DataBatch destination bytes, not peak occupancy. Compare
 successful-query counts before comparing aggregate runtimes. The benchmark
 requests OS page-cache clearing, but a fully cold cache is not guaranteed.
+
+The completed 2026-12-14 run, comparison, and exact per-query data are in
+[RESULTS.md](RESULTS.md).
