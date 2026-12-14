@@ -212,6 +212,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/cpp/expression_evaluator/test_nvrtc_lifetime_fault.cpp
     test/cpp/operator/test_dynamic_filter_accumulation_fault.cpp
     test/cpp/utils/cuda_status_fault.cpp
+    test/cpp/utils/test_cuda_status_fault.cpp
     src/sirius_extension_entry.cpp
     test/cpp/utils/sirius_extension_loader.cpp)
   target_include_directories(
@@ -238,6 +239,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--wrap=cudaMemcpyAsync"
     "LINKER:--wrap=cudaMemcpyBatchAsync"
     "LINKER:--wrap=cudaStreamSynchronize"
+    "LINKER:--wrap=cudaStreamQuery"
     "LINKER:--wrap=cuLaunchKernel"
     "LINKER:--wrap=_ZN9cucascade6memory21exclusive_stream_pool14acquire_streamENS1_21stream_acquire_policyE"
     "LINKER:--wrap=cudaMemcpyPeerAsync"
