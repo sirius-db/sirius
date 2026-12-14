@@ -131,6 +131,10 @@ class sirius_physical_partition : public sirius_physical_operator {
   std::atomic<uint64_t> _hash_input_batches{0};
   std::atomic<uint64_t> _hash_output_batches{0};
   std::atomic<bool> _grouped_input{false};
+  /// claim_input_group()'s copy of the input queue's batch IDs and the first one it has not
+  /// passed yet, under `lock`.
+  std::vector<uint64_t> _claim_ids;
+  std::size_t _claim_next{0};
 };
 
 }  // namespace sirius::op

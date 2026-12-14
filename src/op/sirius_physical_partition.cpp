@@ -532,9 +532,24 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   std::vector<std::shared_ptr<cucascade::data_batch>> group;
   uint64_t bytes                                     = 0;
   cucascade::memory::memory_space const* group_space = nullptr;
-  for (auto const id : port->repo->get_batch_ids(0)) {
+  // The queue's IDs are copied when the last copy has been walked to its end, not once per task:
+  // a task stops at the first batch that does not fit, and the next task starts there.
+  bool copied  = false;
+  bool skipped = false;
+  while (true) {
+    if (_claim_next == _claim_ids.size()) {
+      if (copied) { break; }
+      _claim_ids  = port->repo->get_batch_ids(0);
+      _claim_next = 0;
+      copied      = true;
+      continue;
+    }
+    auto const id    = _claim_ids[_claim_next];
     auto const batch = port->repo->get_data_batch_by_id(id, 0);
-    if (!batch) { continue; }
+    if (!batch) {
+      ++_claim_next;
+      continue;
+    }
     // A group is of one memory space, so that its task copies no batch from another GPU: where
     // a batch is tells where its task runs. A batch whose lock is taken (a spill in flight) joins
     // no group now.
@@ -544,9 +559,14 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
       space       = locked->get_memory_space();
       batch_bytes = locked->get_data()->get_uncompressed_data_size_in_bytes();
     }
-    if (!group.empty() && (space == nullptr || space != group_space)) { continue; }
+    if (!group.empty() && (space == nullptr || space != group_space)) {
+      skipped = true;
+      ++_claim_next;
+      continue;
+    }
     // A batch that passes the budget alone is a task of its own, as before.
     if (!group.empty() && batch_bytes > group_bytes - std::min(bytes, group_bytes)) { break; }
+    ++_claim_next;
     if (auto claimed = port->repo->pop_data_batch_by_id(id, 0)) {
       group.push_back(std::move(claimed));
       group_space = space;
@@ -563,6 +583,8 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
       }
     }
   }
+  // A batch that was passed over is first in line for the next task, which copies the IDs again.
+  if (skipped) { _claim_next = _claim_ids.size(); }
   if (group.empty()) { return nullptr; }
   return std::make_unique<pipelineable_operator_data>(std::move(group));
 }
