@@ -40,6 +40,7 @@
 #include <cudf/utilities/traits.hpp>
 
 // standard library
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -126,33 +127,55 @@ void require_hugeint_cast_in_range(cudf::column_view const& input,
   }
 }
 
+/// The bits of the integer type @p type that hold a magnitude: all but the sign bit of a signed
+/// type.
+int magnitude_bits(cudf::data_type type)
+{
+  return static_cast<int>(cudf::size_of(type)) * 8 - (cudf::is_signed(type) ? 1 : 0);
+}
+
 /// Whether every value of the integer type @p source is a value of the integer type @p target.
 bool holds_every_value(cudf::data_type source, cudf::data_type target)
 {
   if (cudf::is_boolean(source)) { return true; }
   if (cudf::is_signed(source) && cudf::is_unsigned(target)) { return false; }
-  // The bits that hold a magnitude: all but the sign bit of a signed type.
-  auto const magnitude_bits = [](cudf::data_type type) {
-    return cudf::size_of(type) * 8 - (cudf::is_signed(type) ? 1 : 0);
-  };
   return magnitude_bits(source) <= magnitude_bits(target);
 }
 
+/// Whether @p type is an integer type that its GPU column holds in full, so a cast into it can
+/// check DuckDB's range. HUGEINT has a DECIMAL128 carrier, and UHUGEINT a UINT64 carrier that
+/// holds only a part of its range.
+bool has_checked_integer_range(logical_type const& type)
+{
+  switch (type.id()) {
+    case type_id::TINYINT:
+    case type_id::SMALLINT:
+    case type_id::INTEGER:
+    case type_id::BIGINT:
+    case type_id::UTINYINT:
+    case type_id::USMALLINT:
+    case type_id::UINTEGER:
+    case type_id::UBIGINT: return true;
+    default: return false;
+  }
+}
+
 /**
- * @brief Casts @p input to @p target, an 8- or 16-bit integer type, with DuckDB's range check:
- * where a value lies outside @p target, TRY_CAST returns NULL for the row and CAST throws
+ * @brief Casts @p input to the integer type @p target with DuckDB's range check: where a value
+ * lies outside @p target, TRY_CAST returns NULL for the row and CAST throws
  * invalid_input_exception. Synchronizes the stream for a CAST that a value can fail.
  *
  * `cudf::cast` alone wraps such a value. With fallback enabled, runtime CPU replay then lets
  * DuckDB raise its own error, or none for a row it does not evaluate.
  *
  * @param input An integer column, or a floating-point column already rounded to integers.
+ * @param target A type has_checked_integer_range() accepts.
  */
-std::unique_ptr<cudf::column> cast_to_promoted_integer(cudf::column_view const& input,
-                                                       logical_type const& target,
-                                                       bool try_cast,
-                                                       ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
+std::unique_ptr<cudf::column> cast_to_integer(cudf::column_view const& input,
+                                              logical_type const& target,
+                                              bool try_cast,
+                                              ::cuda::stream_ref stream,
+                                              rmm::device_async_resource_ref mr)
 {
   auto const type = sirius::require_cudf_type(target);
   if (input.is_empty() ||
@@ -160,39 +183,44 @@ std::unique_ptr<cudf::column> cast_to_promoted_integer(cudf::column_view const& 
     return cudf::cast(input, type, stream, mr);
   }
 
-  auto const [minimum, maximum] = [&]() -> std::pair<int32_t, int32_t> {
-    switch (target.id()) {
-      case type_id::TINYINT:
-        return {std::numeric_limits<int8_t>::min(), std::numeric_limits<int8_t>::max()};
-      case type_id::SMALLINT:
-        return {std::numeric_limits<int16_t>::min(), std::numeric_limits<int16_t>::max()};
-      case type_id::UTINYINT: return {0, std::numeric_limits<uint8_t>::max()};
-      case type_id::USMALLINT: return {0, std::numeric_limits<uint16_t>::max()};
-      default: throw internal_exception("expected an 8- or 16-bit integer type");
-    }
-  }();
-  // Each limit is compared in a 64-bit type of the input's kind, which holds it and every input
-  // value exactly.
-  auto const boolean = cudf::data_type{cudf::type_id::BOOL8};
-  auto const compare = [&](cudf::binary_operator op, int32_t limit) {
-    auto const with = [&](cudf::scalar const& bound) {
-      return cudf::binary_operation(input, bound, op, boolean, stream, mr);
-    };
-    if (cudf::is_floating_point(input.type())) {
-      return with(cudf::numeric_scalar<double>(limit, true, stream, mr));
-    }
-    if (cudf::is_unsigned(input.type())) {
-      return with(cudf::numeric_scalar<uint64_t>(static_cast<uint64_t>(limit), true, stream, mr));
-    }
-    return with(cudf::numeric_scalar<int64_t>(limit, true, stream, mr));
+  // The target holds [-2^bits, 2^bits - 1] when signed and [0, 2^bits - 1] when not.
+  auto const bits      = magnitude_bits(type);
+  auto const is_signed = cudf::is_signed(type);
+  auto const boolean   = cudf::data_type{cudf::type_id::BOOL8};
+  // NULL where the input is NULL.
+  std::unique_ptr<cudf::column> in_range;
+  auto const require = [&](cudf::binary_operator op, cudf::scalar const& bound) {
+    auto holds = cudf::binary_operation(input, bound, op, boolean, stream, mr);
+    in_range   = in_range ? cudf::binary_operation(in_range->view(),
+                                                 holds->view(),
+                                                 cudf::binary_operator::LOGICAL_AND,
+                                                 boolean,
+                                                 stream,
+                                                 mr)
+                          : std::move(holds);
   };
-  // NULL where the input is NULL. NaN compares false, so it is out of range.
-  auto in_range = compare(cudf::binary_operator::LESS_EQUAL, maximum);
-  // An unsigned input has no value below a minimum.
-  if (!cudf::is_unsigned(input.type())) {
-    auto const above = compare(cudf::binary_operator::GREATER_EQUAL, minimum);
-    in_range         = cudf::binary_operation(
-      in_range->view(), above->view(), cudf::binary_operator::LOGICAL_AND, boolean, stream, mr);
+  // Each bound is compared in a 64-bit type of the input's kind, which holds it and every input
+  // value exactly.
+  if (cudf::is_floating_point(input.type())) {
+    // 2^bits is a double. NaN compares false, so it is out of range.
+    auto const end = std::ldexp(1.0, bits);
+    require(cudf::binary_operator::LESS, cudf::numeric_scalar<double>(end, true, stream, mr));
+    require(cudf::binary_operator::GREATER_EQUAL,
+            cudf::numeric_scalar<double>(is_signed ? -end : 0.0, true, stream, mr));
+  } else if (cudf::is_unsigned(input.type())) {
+    // An unsigned input has no value below a minimum. UBIGINT holds every unsigned value, so that
+    // cast returned above and bits is below 64.
+    require(cudf::binary_operator::LESS_EQUAL,
+            cudf::numeric_scalar<uint64_t>((uint64_t{1} << bits) - 1, true, stream, mr));
+  } else {
+    // BIGINT holds every signed value, so that cast returned above. No signed value lies above
+    // UBIGINT's maximum.
+    if (bits < 63) {
+      require(cudf::binary_operator::LESS_EQUAL,
+              cudf::numeric_scalar<int64_t>((int64_t{1} << bits) - 1, true, stream, mr));
+    }
+    require(cudf::binary_operator::GREATER_EQUAL,
+            cudf::numeric_scalar<int64_t>(is_signed ? -(int64_t{1} << bits) : 0, true, stream, mr));
   }
 
   if (try_cast) {
@@ -275,13 +303,12 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
     // cudf::cast alone would truncate toward zero.
     auto const rounded = cudf::round(input, 0, cudf::rounding_method::HALF_EVEN, _stream, _mr);
     result_column =
-      is_promoted_integer_type(alt.target_type)
-        ? cast_to_promoted_integer(rounded->view(), alt.target_type, alt.try_cast, _stream, _mr)
+      has_checked_integer_range(alt.target_type)
+        ? cast_to_integer(rounded->view(), alt.target_type, alt.try_cast, _stream, _mr)
         : cudf::cast(rounded->view(), return_type, _stream, _mr);
-  } else if (is_promoted_integer_type(alt.target_type) && cudf::is_integral(input.type())) {
-    // cudf::cast wraps a value outside the target. Only 8- and 16-bit targets are checked: a cast
-    // into a wider integer type still wraps.
-    result_column = cast_to_promoted_integer(input, alt.target_type, alt.try_cast, _stream, _mr);
+  } else if (has_checked_integer_range(alt.target_type) && cudf::is_integral(input.type())) {
+    // cudf::cast wraps a value outside the target.
+    result_column = cast_to_integer(input, alt.target_type, alt.try_cast, _stream, _mr);
   } else {
     if (alt.child->return_type().id() == type_id::HUGEINT) {
       require_hugeint_cast_in_range(input, alt.target_type, _stream, _mr);

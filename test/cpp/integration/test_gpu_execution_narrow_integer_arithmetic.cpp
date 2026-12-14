@@ -163,6 +163,31 @@ TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
 }
 
 TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
+                 "narrow integer arithmetic - a nested cast checks its inner cast",
+                 "[integration][gpu_execution][narrow_integer_arithmetic]")
+{
+  auto const strategy = GENERATE("materialize", "ast_interpret", "ast_jit");
+  CAPTURE(strategy);
+  run_ok("SET expression_evaluator_strategy = '" + std::string(strategy) + "';");
+  run_ok("SET enable_duckdb_fallback = true;");
+  run_ok("CREATE TABLE big_t(i BIGINT);");
+  run_ok("INSERT INTO big_t VALUES (0), (4294967296), (-4294967296), (NULL);");
+  run_ok("CHECKPOINT;");
+  run_ok("COPY big_t TO " + dir.file_literal("big.parquet") + " (FORMAT PARQUET);");
+
+  // Neither 4294967296 nor its negation is an INTEGER. Wrapped, each is 0, which the outer cast
+  // keeps and `% 8 = 0` passes.
+  for (auto const& source :
+       {std::string("big_t"), "read_parquet(" + dir.file_literal("big.parquet") + ")"}) {
+    expect_result_matches_cpu(
+      "SELECT i FROM " + source + " WHERE TRY_CAST(TRY_CAST(i AS INTEGER) AS TINYINT) % 8 = 0",
+      sirius::test::execution_path::gpu);
+  }
+  expect_error_matches_cpu("SELECT i FROM big_t WHERE CAST(CAST(i AS INTEGER) AS TINYINT) % 8 = 0",
+                           sirius::test::execution_path::cpu_replay);
+}
+
+TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
                  "narrow integer arithmetic - a scan filter does not square a row DuckDB skips",
                  "[integration][gpu_execution][narrow_integer_arithmetic]")
 {

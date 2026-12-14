@@ -31,13 +31,14 @@
 #include <limits>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace sirius::expr_test;
 
 // cuDF AST arithmetic returns INT32 for 8- and 16-bit operands. These expressions must keep
-// their declared type under every cuDF strategy, and neither they nor a cast into one of these
-// types may wrap.
+// their declared type under every cuDF strategy, and neither they nor a cast into an integer
+// type may wrap.
 
 namespace {
 
@@ -56,9 +57,19 @@ logical_type sql_type()
     return logical_type::make(type_id::SMALLINT);
   } else if constexpr (std::is_same_v<T, uint8_t>) {
     return logical_type::make(type_id::UTINYINT);
-  } else {
-    static_assert(std::is_same_v<T, uint16_t>);
+  } else if constexpr (std::is_same_v<T, uint16_t>) {
     return logical_type::make(type_id::USMALLINT);
+  } else if constexpr (std::is_same_v<T, int32_t>) {
+    return logical_type::make(type_id::INTEGER);
+  } else if constexpr (std::is_same_v<T, int64_t>) {
+    return logical_type::make(type_id::BIGINT);
+  } else if constexpr (std::is_same_v<T, uint32_t>) {
+    return logical_type::make(type_id::UINTEGER);
+  } else if constexpr (std::is_same_v<T, uint64_t>) {
+    return logical_type::make(type_id::UBIGINT);
+  } else {
+    static_assert(std::is_same_v<T, double>);
+    return logical_type::make(type_id::DOUBLE);
   }
 }
 
@@ -521,6 +532,70 @@ TEST_CASE("narrow integer arithmetic - a cast between the types checks the sign 
   // SMALLINT holds every TINYINT and USMALLINT every UTINYINT.
   CHECK(try_cast_fits<int16_t>(std::vector<int8_t>{-128, 127}, strategy) == valids{true, true});
   CHECK(try_cast_fits<uint16_t>(std::vector<uint8_t>{0, 255}, strategy) == valids{true, true});
+}
+
+TEST_CASE("narrow integer arithmetic - a cast into a 32- or 64-bit integer checks its range",
+          "[expression_evaluator][narrow_integer_arithmetic]")
+{
+  using valids                     = std::vector<bool>;
+  constexpr int64_t int32_least    = std::numeric_limits<int32_t>::min();
+  constexpr int64_t int32_greatest = std::numeric_limits<int32_t>::max();
+  constexpr int64_t two_to_32      = int64_t{1} << 32;
+
+  SECTION("INTEGER and UINTEGER")
+  {
+    auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                   expression_evaluator_strategy::AST_INTERPRET,
+                                   expression_evaluator_strategy::AST_JIT);
+    CAPTURE(strategy);
+    CHECK(try_cast_fits<int32_t>(
+            std::vector<int64_t>{
+              int32_least - 1, int32_least, int32_greatest, int32_greatest + 1, two_to_32},
+            strategy) == valids{false, true, true, false, false});
+    CHECK(try_cast_fits<uint32_t>(std::vector<int64_t>{-1, 0, two_to_32 - 1, two_to_32},
+                                  strategy) == valids{false, true, true, false});
+    CHECK(try_cast_fits<uint32_t>(std::vector<int32_t>{-1, 0}, strategy) == valids{false, true});
+    CHECK(try_cast_fits<int32_t>(std::vector<uint32_t>{2147483647U, 2147483648U}, strategy) ==
+          valids{true, false});
+    // The rounded value is checked: the second and the last row round past a limit.
+    CHECK(try_cast_fits<int32_t>(
+            std::vector<double>{2147483647.4, 2147483647.6, -2147483648.4, -2147483648.6},
+            strategy) == valids{true, false, true, false});
+
+    // TRY_CAST(TRY_CAST(#0 AS INTEGER) AS TINYINT) % 8 = 0. 2^32 wraps to 0, which is a TINYINT
+    // and passes.
+    auto nested_cast = make_cast(
+      make_cast(reference<int64_t>(), sql_type<int32_t>(), true), sql_type<int8_t>(), true);
+    auto const nested = evaluate(
+      *make_cmp(comparison_type::equal,
+                arithmetic<int8_t>(function_id::mod, std::move(nested_cast), literal(int8_t{8})),
+                literal(int8_t{0})),
+      table_of(std::vector<int64_t>{0, two_to_32})->view(),
+      strategy);
+    CHECK(copy_valids_to_host(nested->view().column(0)) == valids{true, false});
+
+    // CAST(#0 AS INTEGER)
+    CHECK_THROWS_AS(evaluate(*make_cast(reference<int64_t>(), sql_type<int32_t>(), false),
+                             table_of(std::vector<int64_t>{0, two_to_32})->view(),
+                             strategy),
+                    sirius::invalid_input_exception);
+  }
+  SECTION("BIGINT and UBIGINT")
+  {
+    // The cuDF AST casts into these two types itself, and wraps. Only the materialized
+    // conversion checks them.
+    auto const strategy               = expression_evaluator_strategy::MATERIALIZE;
+    constexpr uint64_t int64_greatest = std::numeric_limits<int64_t>::max();
+    CHECK(try_cast_fits<uint64_t>(std::vector<int64_t>{-1, 0, std::numeric_limits<int64_t>::max()},
+                                  strategy) == valids{false, true, true});
+    CHECK(try_cast_fits<int64_t>(std::vector<uint64_t>{int64_greatest, int64_greatest + 1},
+                                 strategy) == valids{true, false});
+    // 2^63 is one past BIGINT's maximum and 2^64 one past UBIGINT's.
+    CHECK(try_cast_fits<int64_t>(std::vector<double>{0x1p62, 0x1p63, -0x1p63, -0x1p64}, strategy) ==
+          valids{true, false, true, false});
+    CHECK(try_cast_fits<uint64_t>(std::vector<double>{-1.0, 0x1p63, 0x1p64}, strategy) ==
+          valids{false, true, false});
+  }
 }
 
 TEMPLATE_TEST_CASE(
