@@ -1,0 +1,21 @@
+{
+  "all_available_answers_and_gpu_proofs_valid": true,
+  "all_configs_follow_requested_ablation": true,
+  "attempts": 13,
+  "cases": [
+    {
+      "attempts": 13,
+      "available_sum_s": 645.870021,
+      "case": "gpu32GiB/no-proactive-no-compression",
+      "full_sum_s": null,
+      "status": "failed",
+      "successful_queries": 12
+    }
+  ],
+  "complete": false,
+  "gate_passed": false,
+  "independently_cpu_validated_measurements": 12,
+  "nvme_ktls_cache_process_protocol_verified": true,
+  "requested_measurements": 13,
+  "source_and_reference_hashes_verified": true
+}

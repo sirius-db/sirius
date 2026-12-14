@@ -101,3 +101,10 @@ The previous output is read only. Q9 remains failed and the gate stays closed;
 no other budget or spilling condition starts. `requested_sum_s` is the Q10–Q22
 subtotal only if all 13 validate; `available_sum_s` labels partial coverage.
 The full-suite `sum_s` remains null in this mode.
+
+The [Q10–Q22 continuation](results/20261213-q10-q22/RESULTS.md) completed
+12 of its 13 queries, with a **645.870021 s successful-query subtotal**.
+Q18 timed out at 600 seconds. Combined with the first attempt, 20 of 22
+queries validated, totaling **1,069.917350 s** across successful queries;
+Q9 and Q18 remain incomplete. No full-suite total is available and the other
+eight configurations remain unrun. Both attempt snapshots remain separate.

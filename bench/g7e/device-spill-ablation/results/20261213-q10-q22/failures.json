@@ -1,0 +1,22 @@
+[
+  {
+    "error": "Worker exit -15; timeout=True",
+    "exit_code": -15,
+    "explicit_cuda_memory_allocation_error_lines": 0,
+    "finished_utc": "2026-12-14T05:50:16.134656+00:00",
+    "host_pinned_staging_error_lines": 0,
+    "kernel_journal_exit_code": 0,
+    "last_native_lines": [
+      "[2026-12-14 05:48:36.021] [info] [gpu_pipeline_executor.cpp:341] [downgrade][reserve] pipeline 4 task 1006: needed 2374508791 bytes (shortfall 784601899), downgrade freed 791542824 bytes, reservation satisfied",
+      "[2026-12-14 05:48:36.707] [info] [gpu_pipeline_executor.cpp:341] [downgrade][reserve] pipeline 4 task 1007: needed 2374508803 bytes (shortfall 784546103), downgrade freed 791401752 bytes, reservation satisfied",
+      "[2026-12-14 05:48:37.701] [info] [gpu_pipeline_executor.cpp:341] [downgrade][reserve] pipeline 5 task 1010: needed 3977493840 bytes (shortfall 2387617924), downgrade freed 3414240453 bytes, reservation satisfied"
+    ],
+    "linux_oom_kill": false,
+    "on_demand_reservations": 673,
+    "query": 18,
+    "runtime_s": null,
+    "started_utc": "2026-12-14T05:40:04.616049+00:00",
+    "status": "failed",
+    "timed_out": true
+  }
+]

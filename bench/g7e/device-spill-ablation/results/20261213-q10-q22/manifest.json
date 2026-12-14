@@ -1,0 +1,60 @@
+{
+  "combined": {
+    "continuation_partial_sum_s": 645.870021,
+    "failed_queries": [
+      9,
+      18
+    ],
+    "full_suite_sum_s": null,
+    "gate_passed": false,
+    "original_partial_sum_s": 424.047329,
+    "remaining_configurations_run": false,
+    "requested_queries": 22,
+    "scale_factor": 10000,
+    "successful_queries": 20,
+    "successful_query_partial_sum_s": 1069.91735
+  },
+  "dataset": {
+    "bucket": "sae-dataproc-aws-dev-sirius-scratch-eu-west-2",
+    "region": "eu-west-2",
+    "tables_present": [
+      "region",
+      "nation",
+      "supplier",
+      "customer",
+      "part",
+      "partsupp",
+      "orders",
+      "lineitem"
+    ]
+  },
+  "dataset_engine_references_unchanged": true,
+  "date_timezone": "America/Chicago",
+  "ec2": {
+    "architecture": "x86_64",
+    "availabilityZone": "eu-west-2c",
+    "instanceType": "g7e.8xlarge",
+    "region": "eu-west-2"
+  },
+  "engine_commit": "26b5caba3e2c96290fdc63d4cf40ac42572eaab8",
+  "experiment_started_date": "2026-12-13",
+  "fixed_sha256": {
+    "balanced-cold.yaml": "b33dc1f656ee5efd0c546fab6e3464cc6bb78c6b87884e95ea91811b75a6a776",
+    "libsirius.so.0.0.0": "bc4ba136c281e18e844f293c23d2de889412b5591d7fa595c4f92d251344cae0",
+    "performance_test.py": "ad4af1a647e08a063959f63acaee2d42024e7d348c7603b6c4ffbc1ee52be44e",
+    "queries.py": "c9ae5a51870ced2e1f7aec82eb58517536fa66615c94ba1d3e3953d6b41d0e8b",
+    "sirius.duckdb_extension": "3848b786c3f3e7d4276c7cb9fafaefd153894891a44b02aa42fd9d263ba7db60"
+  },
+  "generation_manifest_sha256": "18eeeaf6bf3611bb89087c70aeaf3157a94b85cced29a328de7b75685bae9412",
+  "measured_config_sha256": "aa915ac81589ec5960143426552f43a550ff0e25d9e319fef2344ae755bbaa09",
+  "previous_provenance_sha256": "9b09f5a9e67cf428fb033ffd6a9a463a54ce90fa9038489cf6d401a9bf228849",
+  "previous_snapshot": "../20261213",
+  "raw_archive": {
+    "basename": "g7e8-sf10k-spill-ablation-q10-q22-20261213-results.tar.gz",
+    "bytes": 114839914,
+    "payloads": 513,
+    "sha256": "f7d915585d0f885781a3a15c977ed074d950c2a75f691c913f08e4ec347a0ec6"
+  },
+  "runner_commit": "4de692a61cd98d1d2f153f6faeac10d7ae7d5c83",
+  "runner_source_archive_sha256": "864ccf5a181e25283562a3cf780e3a8967835fd90bc5d46770146d6436fb4781"
+}

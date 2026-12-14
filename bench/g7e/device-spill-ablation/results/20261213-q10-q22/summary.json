@@ -1,0 +1,40 @@
+{
+  "attempted_all_requested_queries": true,
+  "cases": [
+    {
+      "available_sum_s": 645.870021,
+      "budget_gib": 32,
+      "cpu_validated": false,
+      "monitor_period": "0ms",
+      "name": "gpu32GiB/no-proactive-no-compression",
+      "proactive": false,
+      "requested_queries": 13,
+      "requested_sum_s": null,
+      "spill_compression": false,
+      "status": "failed",
+      "successful_queries": 12,
+      "sum_s": null,
+      "usage_limit_bytes": 34359738368
+    }
+  ],
+  "complete": false,
+  "errors": [],
+  "execution_mode": "q10_q22_continuation",
+  "gate_passed": false,
+  "matrix_complete": false,
+  "queries": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22
+  ]
+}

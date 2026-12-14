@@ -1,0 +1,14 @@
+case,query,status,runtime_s,gpu_monitor_requests,host_monitor_requests,error
+gpu32GiB/no-proactive-no-compression,10,success,61.830464,0,0,
+gpu32GiB/no-proactive-no-compression,11,success,13.329274,0,0,
+gpu32GiB/no-proactive-no-compression,12,success,45.132374,0,0,
+gpu32GiB/no-proactive-no-compression,13,success,84.901344,0,0,
+gpu32GiB/no-proactive-no-compression,14,success,63.978734,0,0,
+gpu32GiB/no-proactive-no-compression,15,success,59.103417,0,0,
+gpu32GiB/no-proactive-no-compression,16,success,10.115066,0,0,
+gpu32GiB/no-proactive-no-compression,17,success,49.347545,0,0,
+gpu32GiB/no-proactive-no-compression,18,failed,,,,Worker exit -15; timeout=True
+gpu32GiB/no-proactive-no-compression,19,success,70.271757,0,0,
+gpu32GiB/no-proactive-no-compression,20,success,66.211659,0,0,
+gpu32GiB/no-proactive-no-compression,21,success,105.129058,0,0,
+gpu32GiB/no-proactive-no-compression,22,success,16.519329,0,0,
