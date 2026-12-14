@@ -394,6 +394,18 @@ TEST_CASE("generator: uniform", "[generator_distributions]")
     REQUIRE(*std::min_element(v.begin(), v.end()) < 2.51);
     REQUIRE(*std::max_element(v.begin(), v.end()) > 7.49);
   }
+  SECTION("double covers a range wider than the largest double")
+  {
+    // hi - lo is infinite here. The sum of the draws would overflow, so count the signs.
+    const auto v =
+      draw<double>(make_column("u", value_type::float64, uniform, -1e308, 1e308), 10'000);
+    REQUIRE(std::all_of(v.begin(), v.end(), [](double x) { return x >= -1e308 && x < 1e308; }));
+    REQUIRE(*std::min_element(v.begin(), v.end()) < -0.9e308);
+    REQUIRE(*std::max_element(v.begin(), v.end()) > 0.9e308);
+    const auto negative = std::count_if(v.begin(), v.end(), [](double x) { return x < 0.0; });
+    REQUIRE(negative > 4'500);
+    REQUIRE(negative < 5'500);
+  }
 }
 
 TEST_CASE("generator: normal", "[generator_distributions]")

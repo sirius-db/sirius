@@ -232,7 +232,12 @@ struct double_draw_fn {
     const auto row = static_cast<std::uint64_t>(index);
     switch (p.dist) {
       case distribution::uniform: {
-        const double value = p.p1 + detail::to_unit(p.hash(row, detail::VALUE_A)) * (p.p2 - p.p1);
+        const double unit  = detail::to_unit(p.hash(row, detail::VALUE_A));
+        const double width = p.p2 - p.p1;
+        // hi - lo overflows for a range wider than the largest double: interpolate instead.
+        const double value = width <= std::numeric_limits<double>::max()
+                               ? p.p1 + unit * width
+                               : p.p1 * (1.0 - unit) + p.p2 * unit;
         // Rounding can land on hi; keep the interval half-open.
         return value >= p.p2 && p.p2 > p.p1 ? std::nextafter(p.p2, p.p1) : value;
       }
