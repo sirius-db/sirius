@@ -1781,6 +1781,11 @@ USE tpcds;
 statement ok
 SET gpu_execution = false;
 
+# The fixture's 1 KiB is for table w. A hash join also cuts its output to hash_partition_bytes, so
+# with that value these queries run on batches of a few rows (issue 3023).
+statement ok
+RESET hash_partition_bytes;
+
 # As DuckDB plans the query (the original optimizers), EXPLAIN only has to succeed: DuckDB may replace the
 # window with a self join there.
 statement ok
