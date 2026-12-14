@@ -151,8 +151,16 @@ struct measure {
   sirius_aggregate_function function;
   size_t column;
 };
+/// The state of one measure of a PARTIAL aggregate: its function and the type of its input,
+/// which is 0 for a COUNT_STAR.
+struct aggregate_state {
+  sirius_aggregate_function function;
+  sirius_data_type input;
+  bool operator==(const aggregate_state&) const = default;
+};
 struct aggregate {
   owner<sirius_plan_node> input;
+  sirius_aggregate_phase phase;
   std::vector<size_t> keys;
   std::vector<measure> measures;
 };
@@ -164,6 +172,8 @@ struct port {
   std::vector<size_t> keys;
   uint32_t partition_count;
   uint32_t sender_count;
+  // Of a sink: the states of its input. Of a source: the states it declares.
+  std::vector<aggregate_state> states;
 };
 struct exchange_sink {
   owner<sirius_plan_node> input;

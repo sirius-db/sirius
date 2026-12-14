@@ -57,12 +57,17 @@ enum class AggregateFunction : sirius_aggregate_function {
   max        = SIRIUS_AGGREGATE_MAX,
   count      = SIRIUS_AGGREGATE_COUNT  ///< Of the values of a column that are not NULL.
 };
-/// What PlanNode::aggregate() computes from its input: single, the only phase, computes the
-/// final value of each measure from the rows of the input.
+/// What PlanNode::aggregate() computes from its input: single computes the final value of each
+/// measure from the rows of the input, partial computes the state of each measure per group
+/// from those rows, and final merges the states of its input into the final values.
 /// @code{.cpp}
-/// auto phase = sirius::AggregatePhase::single;
+/// auto phase = sirius::AggregatePhase::partial;
 /// @endcode
-enum class AggregatePhase : sirius_aggregate_phase { single = SIRIUS_AGGREGATE_SINGLE };
+enum class AggregatePhase : sirius_aggregate_phase {
+  single  = SIRIUS_AGGREGATE_SINGLE,
+  partial = SIRIUS_AGGREGATE_PARTIAL,
+  final   = SIRIUS_AGGREGATE_FINAL
+};
 /// The rows PlanNode::hash_join() returns, where left is the joined node and right its
 /// argument: inner gives the pairs of rows with equal keys, left_semi each left row that has a
 /// match in right, one time, left, a left outer join, each left row with each of its matches,
@@ -102,10 +107,16 @@ enum class JoinBuildSide : sirius_join_build_side {
 ///   less than true, and have the column's type. What they give over a Float64 column that holds
 ///   NaN is not specified yet.
 /// - sum adds the values of an Int32, Int64 or Float64 column. The sum of an Int32 or of an
-///   Int64 column is Int64, and the sum of a Float64 column is Float64. A sum of integers that
-///   does not fit in Int64 fails the query; a selector of the overflow behaviour is a later
-///   addition.
+///   Int64 column is Int64, and the sum of a Float64 column is Float64. In the single phase a
+///   sum of integers that does not fit in Int64 fails the query; what the partial and the final
+///   phase do with such a sum is not specified yet. A selector of the overflow behaviour is a
+///   later addition.
 /// - avg gives the mean of an Int32, Int64 or Float64 column and is Float64.
+///
+/// In the partial phase the state of a measure is one column of that name and type, and of an
+/// avg two: the sum of its input under the measure's name, typed as a sum of that input, then
+/// its Int64 count under `<name>[count]`. In the final phase the column is the first column of
+/// the measure's state, also for a count_star.
 /// @code{.cpp}
 /// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
 /// @endcode
@@ -113,6 +124,16 @@ struct Measure {
   AggregateFunction function{AggregateFunction::count_star};  ///< What to compute.
   std::size_t column{};                                       ///< Zero-based input column.
   std::string name;                                           ///< Output column name.
+};
+/// The state of one measure of a partial aggregate: its function and the type of its input,
+/// which a count_star has not.
+/// @code{.cpp}
+/// sirius::AggregateState sum{sirius::AggregateFunction::sum, sirius::DataType::float64};
+/// sirius::AggregateState rows{sirius::AggregateFunction::count_star};
+/// @endcode
+struct AggregateState {
+  AggregateFunction function{AggregateFunction::count_star};  ///< What the measure computes.
+  std::optional<DataType> input;  ///< The type the measure reads; none for a count_star.
 };
 /// One split of a scan: the byte range [offset, offset + length) of a local Parquet file.
 /// A split owns the row groups that start inside its range.
@@ -143,7 +164,9 @@ enum class PartitionScheme : sirius_partition_scheme {
 enum class HashFunction : sirius_hash_function { murmur3 = SIRIUS_HASH_MURMUR3 };
 /// The contract of one end of an edge, which PlanNode::exchange_sink() and every
 /// PlanNode::exchange_source() of the edge state alike. The defaults are a single partition
-/// with one sender.
+/// with one sender and no states. The states are those of the partial aggregate whose output
+/// crosses the edge, in the last columns that cross it; a sink over a node that has states
+/// states them when its port names none.
 /// @code{.cpp}
 /// sirius::Port by_key{2, sirius::PartitionScheme::hash, sirius::HashFunction::murmur3, {0}, 4, 2};
 /// sirius::Port merged{3, sirius::PartitionScheme::single};
@@ -152,9 +175,10 @@ struct Port {
   std::uint32_t edge_id{};                          ///< The number the ends of the edge share.
   PartitionScheme scheme{PartitionScheme::single};  ///< How rows reach the partitions.
   std::optional<HashFunction> hash;                 ///< Stated by a hash scheme only.
-  std::vector<std::size_t> keys;     ///< Zero-based key columns, of a hash scheme only.
-  std::uint32_t partition_count{1};  ///< At least 1, and 1 for a single scheme.
-  std::uint32_t sender_count{1};     ///< The sinks that send on the edge, at least 1.
+  std::vector<std::size_t> keys;       ///< Zero-based key columns, of a hash scheme only.
+  std::uint32_t partition_count{1};    ///< At least 1, and 1 for a single scheme.
+  std::uint32_t sender_count{1};       ///< The sinks that send on the edge, at least 1.
+  std::vector<AggregateState> states;  ///< The states that cross the edge, in column order.
 };
 /// Direction of a SortKey. Values may be copied between threads.
 /// @code{.cpp}
@@ -781,19 +805,34 @@ class PlanNode {
     }
   }
 
-  /// Compute a grouped aggregation over this node: final values from its rows. The output is
-  /// the key columns in the given order followed by one column per measure, of the type
-  /// Measure states. Any phase but AggregatePhase::single, a key or measure column out of
-  /// range, a repeated key, a sum or an avg of a column that is not Int32, Int64 or Float64, a
-  /// repeated output name, or neither a key nor a measure returns ErrorCode::invalid_argument.
-  /// With keys and no measure, the aggregate gives the distinct keys. Without keys the output
-  /// is exactly one row, also over an input of no rows: there a count_star and a count are 0
-  /// and every other measure is NULL. With keys, an input of no rows gives no rows.
+  /// Compute a grouped aggregation over this node in the stated phase. With
+  /// AggregatePhase::single the output is the key columns in the given order followed by one
+  /// column per measure, of the type Measure states. With AggregatePhase::partial it is the key
+  /// columns followed by the state columns of each measure, and the result has states: one
+  /// AggregateState per measure. With keys and no measure, the aggregate gives the distinct
+  /// keys. In the single phase without keys the output is exactly one row, also over an input
+  /// of no rows: there a count_star and a count are 0 and every other measure is NULL. With
+  /// keys, an input of no rows gives no rows.
+  ///
+  /// A node has states when it is a partial aggregate or an exchange source whose port states
+  /// them; its key columns are the columns before its state columns. With
+  /// AggregatePhase::final this node has states equal, in order, to the measures: each measure
+  /// has the function of its state and reads its first column, and the keys are this node's
+  /// key columns in order. With no measure this node has no state columns and the keys are all
+  /// its columns in order. The output columns are those a single phase gives over the rows
+  /// the states were computed from.
+  ///
+  /// An unknown phase, a key or measure column out of range, a repeated key, a sum or an avg of
+  /// a column that is not Int32, Int64 or Float64, a repeated output name, neither a key nor a
+  /// measure, or a final phase whose keys or measures are not those its input states returns
+  /// ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t keys[] = {0};
   /// sirius::Measure measures[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
-  /// auto counted = scan->aggregate(sirius::AggregatePhase::single, keys, measures);
-  /// if (!counted) return std::unexpected(counted.error());
+  /// auto partial = scan->aggregate(sirius::AggregatePhase::partial, keys, measures);
+  /// if (!partial) return std::unexpected(partial.error());
+  /// sirius::Measure merged[] = {{sirius::AggregateFunction::count_star, 1, "cnt"}};
+  /// auto counted = partial->aggregate(sirius::AggregatePhase::final, keys, merged);
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> aggregate(
     AggregatePhase phase,
@@ -993,7 +1032,8 @@ class PlanNode {
   /// The key columns of a hash scheme are columns of this node. An unknown scheme, a hash
   /// scheme without a hash function or a key, a key out of range or repeated, a key or a hash
   /// function of another scheme, no partition, more than one partition of a single scheme, no
-  /// sender, or a terminal input returns ErrorCode::invalid_argument.
+  /// sender, states that are not those of this node, or a terminal input returns
+  /// ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// sirius::Port port{2, sirius::PartitionScheme::hash, sirius::HashFunction::murmur3, {0}, 4, 2};
   /// auto sink = counted->exchange_sink(port);
@@ -1001,19 +1041,27 @@ class PlanNode {
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> exchange_sink(const Port& port) const noexcept
   {
-    const auto contract      = c_port(port);
-    sirius_plan_node* result = nullptr;
-    sirius_error* diagnostic = nullptr;
-    const auto status        = sirius_plan_exchange_sink(handle_, &contract, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return PlanNode(result);
+    try {
+      std::vector<sirius_aggregate_state> states;
+      const auto contract      = c_port(port, states);
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status = sirius_plan_exchange_sink(handle_, &contract, &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
   }
 
   /// The rows of partition @p partition of the edge of @p port. The schema declares the
   /// columns that arrive, by position; the key columns of a hash scheme are columns of it. The
-  /// source ends once the senders the port counts have ended the edge. A port that
-  /// exchange_sink() refuses, or a partition at or beyond its partition count, returns
-  /// ErrorCode::invalid_argument.
+  /// source ends once the senders the port counts have ended the edge. The states of the port
+  /// fit the schema: its last columns have the types of the state columns in order. A port
+  /// that breaks a rule of Port, states that do not fit, or a partition at or beyond the
+  /// partition count returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// auto source = sirius::PlanNode::exchange_source(counted->schema(), port, 3);
   /// if (!source) return std::unexpected(source.error());
@@ -1021,13 +1069,20 @@ class PlanNode {
   [[nodiscard]] static std::expected<PlanNode, Error> exchange_source(
     const Schema& schema, const Port& port, std::uint32_t partition) noexcept
   {
-    const auto contract      = c_port(port);
-    sirius_plan_node* result = nullptr;
-    sirius_error* diagnostic = nullptr;
-    const auto status =
-      sirius_plan_exchange_source(schema.handle_, &contract, partition, &result, &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return PlanNode(result);
+    try {
+      std::vector<sirius_aggregate_state> states;
+      const auto contract      = c_port(port, states);
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status =
+        sirius_plan_exchange_source(schema.handle_, &contract, partition, &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
   }
 
   /// Give this node's rows as a result of the plan, under a name. The result is a terminal: it
@@ -1079,15 +1134,22 @@ class PlanNode {
 
  private:
   explicit PlanNode(sirius_plan_node* owned) noexcept : handle_(owned) {}
-  static sirius_port c_port(const Port& port) noexcept
+  // `states` holds the state descriptors the result borrows.
+  static sirius_port c_port(const Port& port, std::vector<sirius_aggregate_state>& states)
   {
+    states.reserve(port.states.size());
+    for (const auto& state : port.states)
+      states.push_back({static_cast<sirius_aggregate_function>(state.function),
+                        state.input ? static_cast<sirius_data_type>(*state.input) : 0});
     return {port.edge_id,
             static_cast<sirius_partition_scheme>(port.scheme),
             port.hash ? static_cast<sirius_hash_function>(*port.hash) : 0,
             port.keys.data(),
             port.keys.size(),
             port.partition_count,
-            port.sender_count};
+            port.sender_count,
+            states.data(),
+            states.size()};
   }
   sirius_plan_node* handle_;
   friend class Plan;

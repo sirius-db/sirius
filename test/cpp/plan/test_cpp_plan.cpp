@@ -1286,3 +1286,237 @@ TEST_CASE("C++ year states the grouping key of TPC-H query 8", "[cpp_plan][plan]
   CHECK_FALSE(call("year", {scan.column(1).value()}).has_value());
   CHECK_FALSE(call("year", {o_year}).has_value());
 }
+
+TEST_CASE("A C++ partial and a final aggregate over a file scan state the columns of each phase",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"flag", DataType::string, false},
+                    {"price", DataType::float64, false},
+                    {"units", DataType::int64, true}};
+  auto scan = PlanNode::scan_parquet("missing.parquet", Schema::create(fields).value()).value();
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::sum, 1, "total"},
+                        {AggregateFunction::avg, 1, "mean"},
+                        {AggregateFunction::count, 2, "sold"}};
+
+  // The state of an average is its sum and its count, and any other state is one column.
+  auto partial = scan.aggregate(AggregatePhase::partial, keys, measures).value();
+  CHECK(partial.kind() == PlanNodeKind::aggregate);
+  CHECK(partial.input().value().kind() == PlanNodeKind::parquet_scan);
+  CHECK(columns_of(partial) == "flag total? mean? mean[count] sold");
+  CHECK(partial.schema().field(3).value().type == DataType::int64);
+  // The final phase reads each state at its first column and gives the columns of one phase.
+  Measure merged[] = {{AggregateFunction::sum, 1, "total"},
+                      {AggregateFunction::avg, 2, "mean"},
+                      {AggregateFunction::count, 4, "sold"}};
+  auto final_rows  = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  auto single      = scan.aggregate(AggregatePhase::single, keys, measures).value();
+  CHECK(columns_of(final_rows) == "flag total? mean? sold");
+  CHECK(columns_of(single) == columns_of(final_rows));
+  CHECK(final_rows.schema().field(2).value().type == DataType::float64);
+  CHECK(describe(final_rows) ==
+        "Aggregate final keys=[flag] measures=[total := sum(total), mean := avg(mean), "
+        "sold := count(sold)]\n"
+        "└─ Aggregate partial keys=[flag] measures=[total := sum(price), mean := avg(price), "
+        "sold := count(units)]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"flag\": String, \"total\": Float64?, \"mean\": Float64?, \"sold\": Int64\n");
+
+  // A final aggregate reads the states of its input, and a scan has none.
+  refused(scan.aggregate(AggregatePhase::final, keys, measures),
+          "Final aggregate input has no states");
+  refused(partial.aggregate(AggregatePhase::final, keys, measures),
+          "A final measure reads the first column of its state");
+  refused(scan.aggregate(static_cast<AggregatePhase>(4), keys, measures),
+          "Unknown aggregate phase");
+}
+
+TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]       = {{"RainToday", DataType::string, true}};
+  auto scan            = split_scan("FILES", fields);
+  std::size_t keys[]   = {0};
+  Measure count[]      = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto partial         = scan.aggregate(AggregatePhase::partial, keys, count).value();
+  Measure merged[]     = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto final_aggregate = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  CHECK(final_aggregate.kind() == PlanNodeKind::aggregate);
+  CHECK(final_aggregate.input().value().kind() == PlanNodeKind::aggregate);
+  CHECK(columns_of(final_aggregate) == "RainToday? cnt");
+  CHECK(final_aggregate.schema().field(1).value().type == DataType::int64);
+  CHECK(describe(final_aggregate) ==
+        "Aggregate final keys=[RainToday] measures=[cnt := count(*)]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[cnt := count(*)]\n"
+        "   └─ Scan FILES [RainToday]  shards=explicit_splits\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64\n");
+
+  // The key column is not the state a final count merges, and a sum is not a count.
+  refused(partial.aggregate(AggregatePhase::final, keys, count),
+          "A final measure reads the first column of its state");
+  Measure sum[] = {{AggregateFunction::sum, 1, "cnt"}};
+  refused(partial.aggregate(AggregatePhase::final, keys, sum),
+          "A final measure differs from the state of its input");
+
+  // Keys and no measure: the distinct keys, which are also the state between the phases.
+  auto distinct = scan.aggregate(AggregatePhase::partial, keys, {})
+                    .value()
+                    .aggregate(AggregatePhase::final, keys, {})
+                    .value();
+  CHECK(columns_of(distinct) == "RainToday?");
+  CHECK(describe(distinct) ==
+        "Aggregate final keys=[RainToday] measures=[]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[]\n"
+        "   └─ Scan FILES [RainToday]  shards=explicit_splits\n"
+        "Output: \"RainToday\": String?\n");
+  CHECK(scan.aggregate(AggregatePhase::single, keys, {}).has_value());
+  CHECK_FALSE(scan.aggregate(AggregatePhase::partial, {}, {}).has_value());
+}
+
+TEST_CASE("A C++ average keeps a sum and a count between its phases, and a sort keeps the schema",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"flag", DataType::string, true}, {"price", DataType::float64, true}};
+  auto scan          = split_scan("lineitem", fields);
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::avg, 1, "avg_price"},
+                        {AggregateFunction::count_star, 0, "rows"}};
+  auto partial       = scan.aggregate(AggregatePhase::partial, keys, measures).value();
+  CHECK(columns_of(partial) == "flag? avg_price? avg_price[count] rows");
+  CHECK(partial.schema().field(1).value().type == DataType::float64);
+  CHECK(partial.schema().field(2).value().type == DataType::int64);
+
+  // The final phase reads the sum at its column and the count after it, and gives one column.
+  Measure merged[] = {{AggregateFunction::avg, 1, "avg_price"},
+                      {AggregateFunction::count_star, 3, "rows"}};
+  auto final_rows  = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  CHECK(columns_of(final_rows) == "flag? avg_price? rows");
+  CHECK(final_rows.schema().field(1).value().type == DataType::float64);
+  Measure at_count[] = {{AggregateFunction::avg, 2, "avg_price"},
+                        {AggregateFunction::count_star, 3, "rows"}};
+  refused(partial.aggregate(AggregatePhase::final, keys, at_count),
+          "A final measure reads the first column of its state");
+  Measure of_string[] = {{AggregateFunction::avg, 0, "avg_flag"}};
+  refused(scan.aggregate(AggregatePhase::partial, {}, of_string), "Average column is not a number");
+
+  SortKey order[] = {{0}, {1, SortDirection::descending, NullOrder::first}};
+  auto sorted     = final_rows.sort(order).value();
+  CHECK(sorted.kind() == PlanNodeKind::sort);
+  CHECK(columns_of(sorted) == "flag? avg_price? rows");
+  CHECK(describe(sorted) ==
+        "Sort [flag asc, avg_price desc nulls first]\n"
+        "└─ Aggregate final keys=[flag] measures=[avg_price := avg(avg_price), "
+        "rows := count(*)]\n"
+        "   └─ Aggregate partial keys=[flag] measures=[avg_price := avg(price), "
+        "rows := count(*)]\n"
+        "      └─ Scan lineitem [flag, price]  shards=explicit_splits\n"
+        "Output: \"flag\": String?, \"avg_price\": Float64?, \"rows\": Int64\n");
+  SortKey outside[] = {{3}};
+  refused(final_rows.sort(outside), "Sort key column is out of range");
+}
+
+TEST_CASE("A C++ min and max have their column's type in every phase", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"part", DataType::int64, true},
+                        {"cost", DataType::float64, true},
+                        {"size", DataType::int32, true}};
+  auto scan          = split_scan("partsupp", fields);
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::min, 1, "least"}, {AggregateFunction::max, 1, "most"}};
+  auto partial       = scan.aggregate(AggregatePhase::partial, keys, measures).value();
+  CHECK(columns_of(partial) == "part? least? most?");
+  CHECK(partial.schema().field(1).value().type == DataType::float64);
+  CHECK(partial.schema().field(2).value().type == DataType::float64);
+
+  // Each state is one column, which the final phase reads at its position.
+  Measure merged[] = {{AggregateFunction::min, 1, "least"}, {AggregateFunction::max, 2, "most"}};
+  auto final_rows  = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  auto single      = scan.aggregate(AggregatePhase::single, keys, measures).value();
+  CHECK(columns_of(final_rows) == columns_of(single));
+  CHECK(final_rows.schema().field(2).value().type == DataType::float64);
+  CHECK(describe(final_rows) ==
+        "Aggregate final keys=[part] measures=[least := min(least), most := max(most)]\n"
+        "└─ Aggregate partial keys=[part] measures=[least := min(cost), most := max(cost)]\n"
+        "   └─ Scan partsupp [part, cost, size]  shards=explicit_splits\n"
+        "Output: \"part\": Int64?, \"least\": Float64?, \"most\": Float64?\n");
+  // The state of a maximum of an Int32 is an Int32.
+  Measure of_int32[] = {{AggregateFunction::max, 2, "largest"}};
+  auto largest       = scan.aggregate(AggregatePhase::partial, keys, of_int32).value();
+  CHECK(columns_of(largest) == "part? largest?");
+  CHECK(largest.schema().field(1).value().type == DataType::int32);
+}
+
+TEST_CASE("C++ exchange ports carry the states of a partial aggregate to a final one",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"RainToday", DataType::string, true}, {"Rainfall", DataType::float64, true}};
+  auto leaf      = split_scan("weather", fields);
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::count_star, 0, "cnt"},
+                        {AggregateFunction::avg, 1, "rain"}};
+  auto partial       = leaf.aggregate(AggregatePhase::partial, keys, measures).value();
+
+  // A sink over a partial aggregate sends its states, whether its port names none or the same.
+  const Port unstated{1, PartitionScheme::hash, HashFunction::murmur3, {0}, 2, 4};
+  auto stated   = unstated;
+  stated.states = {{AggregateFunction::count_star}, {AggregateFunction::avg, DataType::float64}};
+  auto sent     = partial.exchange_sink(unstated).value();
+  CHECK(describe(sent) == describe(partial.exchange_sink(stated).value()));
+
+  // A source declares the states that arrive in its last columns, and a final aggregate over
+  // it merges them: the columns of one phase over the scan.
+  auto arrived = PlanNode::exchange_source(partial.schema(), stated, 1).value();
+  CHECK(columns_of(arrived) == "RainToday? cnt rain? rain[count]");
+  Measure merged[] = {{AggregateFunction::count_star, 1, "cnt"},
+                      {AggregateFunction::avg, 2, "rain"}};
+  auto final_rows  = arrived.aggregate(AggregatePhase::final, keys, merged).value();
+  CHECK(columns_of(final_rows) == "RainToday? cnt rain?");
+  CHECK(columns_of(final_rows) ==
+        columns_of(leaf.aggregate(AggregatePhase::single, keys, measures).value()));
+  const Port single{2, PartitionScheme::single, {}, {}, 1, 2};
+  auto result =
+    PlanNode::exchange_source(final_rows.schema(), single, 0).value().output("result").value();
+
+  CHECK(describe(sent) + describe(final_rows.exchange_sink(single).value()) + describe(result) ==
+        "ExchangeSink edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4 "
+        "states=[count(*), avg(Float64)]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[cnt := count(*), "
+        "rain := avg(Rainfall)]\n"
+        "   └─ Scan weather [RainToday, Rainfall]  shards=explicit_splits\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64, \"rain\": Float64?, "
+        "\"rain[count]\": Int64\n"
+        "ExchangeSink edge=2 single partitions=1 senders=2\n"
+        "└─ Aggregate final keys=[RainToday] measures=[cnt := count(*), rain := avg(rain)]\n"
+        "   └─ ExchangeSource edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4 "
+        "states=[count(*), avg(Float64)] partition=1\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64, \"rain\": Float64?\n"
+        "Output \"result\"\n"
+        "└─ ExchangeSource edge=2 single partitions=1 senders=2 partition=0\n"
+        "Output: \"RainToday\": String?, \"cnt\": Int64, \"rain\": Float64?\n");
+
+  // A sink states the states of its input and no other, and none over a node without states.
+  auto other   = unstated;
+  other.states = {{AggregateFunction::count_star}, {AggregateFunction::sum, DataType::float64}};
+  refused(partial.exchange_sink(other), "The states of a sink's port are those of its input");
+  refused(leaf.exchange_sink(stated), "The states of a sink's port are those of its input");
+  refused(final_rows.exchange_sink(stated), "The states of a sink's port are those of its input");
+  // The states of a source fit its schema, and each names an input type its function reads.
+  refused(PlanNode::exchange_source(leaf.schema(), stated, 0), "Port states do not fit the schema");
+  refused(PlanNode::exchange_source(final_rows.schema(), stated, 0),
+          "Port states do not fit the schema");
+  auto unread   = unstated;
+  unread.states = {{AggregateFunction::sum}};
+  refused(PlanNode::exchange_source(partial.schema(), unread, 0),
+          "State input type does not fit its function");
+  unread.states = {{static_cast<AggregateFunction>(0), DataType::int64}};
+  refused(PlanNode::exchange_source(partial.schema(), unread, 0), "Unknown aggregate function");
+  // A source whose port names no states has none.
+  refused(PlanNode::exchange_source(partial.schema(), unstated, 0)
+            .value()
+            .aggregate(AggregatePhase::final, keys, merged),
+          "Final aggregate input has no states");
+}
