@@ -185,3 +185,13 @@ suites validated 22/22 queries. Compression changes their totals by only
 while Q18 is faster. All completed answers, effective configs, applied cache
 policy/timers, kTLS, local NVMe and fresh-engine/cache-clearing proofs are audited.
 Earlier results remain unchanged.
+
+To repeat all three conditions with the saved **all-GPU baseline budget**, use
+`--cache-off-all-from /path/to/original-ablation-output` and a fresh output and
+owned NVMe scratch directory. This selects only the three `gpu-all` cases,
+retains `usage_limit_fraction: 0.85` without a 32/64 GiB byte cap, and keeps
+GPU reservation fraction 0.85 and every other baseline setting. "All" here
+means the original baseline budget, rather than changing the usage fraction
+to 1.0. Each case runs Q1–Q22 once with fresh engines and cleared caches,
+external file cache OFF, a 1,800-second timed-query limit and continuation
+after query timeouts. The earlier 32/64 GiB measurements stay unchanged.

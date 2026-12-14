@@ -249,11 +249,19 @@ def main(argv=None):
     mode.add_argument("--proactive-32gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
     mode.add_argument("--cache-off-32gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
     mode.add_argument("--cache-off-64gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
+    mode.add_argument("--cache-off-all-from", type=Path, metavar="PREVIOUS_OUTPUT")
     args = parser.parse_args(argv)
     continuation = args.continue_q10_q22_from is not None
     proactive_pair = args.proactive_32gib_from is not None
-    cache_off_trio = bool(args.cache_off_32gib_from or args.cache_off_64gib_from)
-    cache_off_budget = 64 if args.cache_off_64gib_from else 32
+    cache_off_trio = bool(
+        args.cache_off_32gib_from
+        or args.cache_off_64gib_from
+        or args.cache_off_all_from
+    )
+    cache_off_budget = (
+        "all" if args.cache_off_all_from else 64 if args.cache_off_64gib_from else 32
+    )
+    cache_off_label = "all" if cache_off_budget == "all" else f"{cache_off_budget}gib"
     tolerate_timeouts = proactive_pair or cache_off_trio
     query_timeout_s = 1800 if cache_off_trio else 600
     previous_output = (
@@ -261,12 +269,13 @@ def main(argv=None):
         or args.proactive_32gib_from
         or args.cache_off_32gib_from
         or args.cache_off_64gib_from
+        or args.cache_off_all_from
     )
     planned, selected = scope(
         continuation, proactive_pair, cache_off_trio, cache_off_budget
     )
     execution_mode = (
-        f"{cache_off_budget}gib_cache_off_trio"
+        f"{cache_off_label}_cache_off_trio"
         if cache_off_trio
         else (
             "32gib_proactive_pair"
