@@ -1101,7 +1101,10 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // Declare one telemetry device group per GPU so thread/queue telemetry can
   // nest under its device instead of piling up flat under the engine.
   telemetry_context_ = sirius::telemetry::telemetry_context::create(
-    std::move(quent_context), config_.get_telemetry_config(), memory_manager_.get());
+    std::move(quent_context),
+    config_.get_telemetry_config(),
+    memory_manager_.get(),
+    sirius::telemetry::engine_binding_from_env());
 
   {
     auto disk_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);

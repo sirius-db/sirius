@@ -25,8 +25,10 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace sirius::pipeline {
@@ -42,6 +44,13 @@ namespace sirius::telemetry {
 /// Configures NVTX discovery and creates the Quent context described by `config`.
 /// Call it before topology discovery or anything else emits NVTX.
 [[nodiscard]] quent::Context make_quent_context(const sirius::telemetry_config& config);
+
+/// Who owns the telemetry Engine. local: this process. gateway: a distributed gateway.
+enum class engine_binding { local, gateway };
+
+/// Reads SIRIUS_TELEMETRY_ENGINE_BINDING, set by gateway launchers.
+/// Unset or "local" -> local; "gateway" -> gateway; anything else throws.
+[[nodiscard]] engine_binding engine_binding_from_env();
 
 /// Owns the top-level telemetry states for a single SiriusContext.
 class telemetry_context {
@@ -63,7 +72,8 @@ class telemetry_context {
   [[nodiscard]] static std::shared_ptr<const telemetry_context> create(
     quent::Context&& context,
     const telemetry_config& config,
-    const cucascade::memory::memory_reservation_manager* manager = nullptr);
+    const cucascade::memory::memory_reservation_manager* manager = nullptr,
+    engine_binding binding                                       = engine_binding::local);
 
   ~telemetry_context();
 
@@ -73,13 +83,9 @@ class telemetry_context {
   telemetry_context(telemetry_context&&)                 = delete;
   telemetry_context& operator=(telemetry_context&&)      = delete;
 
-  [[nodiscard]] const quent::engine::EngineId engine_id() const { return engine_handle_.id(); }
+  [[nodiscard]] const quent::engine::EngineId engine_id() const;
   [[nodiscard]] const quent::worker::WorkerId worker_id() const { return worker_handle_.id(); }
-  /// The single, session-scoped query group that every query in this context is reported under.
-  [[nodiscard]] const quent::query_group::QueryGroupId query_group_id() const
-  {
-    return default_query_group_handle_.id();
-  }
+  [[nodiscard]] const quent::query_group::QueryGroupId default_query_group_id() const;
 
   /// The `{engine}-{session_label}` query group, declared on first use; empty or
   /// nullopt falls back to the default session-scoped group. Thread-safe.
@@ -92,50 +98,29 @@ class telemetry_context {
 
   /// Group for threads serving more than one GPU.
   [[nodiscard]] quent::thread_group::ThreadGroupId shared_group_id() const
-  {
-    return shared_thread_group_handle_.id();
-  }
+  { return shared_thread_group_handle_.id(); }
   [[nodiscard]] const quent::Context& context() const { return context_; }
   [[nodiscard]] const std::shared_ptr<const memory_context>& get_memory_context() const
-  {
-    return memory_context_;
-  }
+  { return memory_context_; }
+
+  void bind_engine(quent::engine::EngineId gateway_engine_id, uint32_t exchange_worker_id) const;
 
  private:
   telemetry_context(quent::Context&& context,
                     const sirius::telemetry_config& config,
-                    const cucascade::memory::memory_reservation_manager* manager);
+                    const cucascade::memory::memory_reservation_manager* manager,
+                    engine_binding binding);
 
-  const gpu_device_telemtry_handles& fallback_gpu_device_telemtry_handles() const
-  {
-    std::call_once(fallback_flag_, [this] {
-      auto device = context_.gpu_device_observer()->handle();
-      device.declaration({
-        .label     = "gpu-fallback",
-        .worker_id = worker_handle_.id(),
-        // Sentinel: the fallback stands in for any undeclared ordinal.
-        .ordinal = std::numeric_limits<uint32_t>::max(),
-      });
-      auto manager_threads = context_.thread_group_observer()->handle();
-      manager_threads.declaration({.label         = "gpu-fallback-manager-threads",
-                                   .worker_id     = worker_handle_.id(),
-                                   .gpu_device_id = device.id()});
-      auto executor_threads = context_.thread_group_observer()->handle();
-      executor_threads.declaration({.label         = "gpu-fallback-executor-threads",
-                                    .worker_id     = worker_handle_.id(),
-                                    .gpu_device_id = device.id()});
-      fallback_gpu_device_handles_.emplace(gpu_device_telemtry_handles{
-        .device           = std::move(device),
-        .manager_threads  = std::move(manager_threads),
-        .executor_threads = std::move(executor_threads),
-      });
-    });
-    assert(fallback_gpu_device_handles_.has_value());
-    return *fallback_gpu_device_handles_;
-  }
+  const gpu_device_telemtry_handles& fallback_gpu_device_telemtry_handles() const;
 
   std::string engine_name_;
+  engine_binding binding_;
   quent::Context context_;
+
+  // Gateway: the gateway's id. Local: our own Engine. Set once.
+  using engine_info = std::variant<quent::engine::EngineId, quent::Handle<quent::Engine>>;
+  mutable std::once_flag engine_flag_;
+  mutable std::optional<engine_info> engine_info_;
 
   mutable std::mutex labeled_groups_mutex_;
   mutable std::map<std::string, quent::query_group::QueryGroupId> labeled_group_ids_;
@@ -144,9 +129,11 @@ class telemetry_context {
   mutable std::once_flag fallback_flag_;
   mutable std::optional<gpu_device_telemtry_handles> fallback_gpu_device_handles_;
 
-  quent::Handle<quent::Engine> engine_handle_;
-  quent::Handle<quent::Worker> worker_handle_;
-  quent::Handle<quent::QueryGroup> default_query_group_handle_;
+  // Declared on the first worker-created Query, under the bound Engine.
+  mutable std::once_flag default_query_group_flag_;
+  mutable std::optional<quent::Handle<quent::QueryGroup>> default_query_group_handle_;
+
+  mutable quent::Handle<quent::Worker> worker_handle_;
   quent::Handle<quent::ThreadGroup> shared_thread_group_handle_;
 
   std::shared_ptr<const memory_context> memory_context_;
@@ -154,11 +141,10 @@ class telemetry_context {
 
 // A POD to hold common identifiers for useful telemetry.
 struct query_telemetry_info {
-  /// Quent's own UUID for this query (`QueryHandle::uuid()`), authoritative within telemetry.
-  quent::Uuid telemetry_query_id;
-  quent::Uuid worker_id;
+  quent::worker_query::WorkerQueryId worker_query_id;
+  quent::worker::WorkerId worker_id;
   /// The engine-wide numeric query id (the execution window's id).
-  sirius::query_id_t query_id;
+  query_id_t query_id;
 };
 
 /// Emit plan-level telemetry (operator declarations, port declarations, edges)

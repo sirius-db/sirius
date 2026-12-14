@@ -141,11 +141,12 @@ struct readahead_query {
     sirius::pipeline::sirius_pipeline_build_state build;
     build.set_pipeline_source(*pipeline, op);
     auto query_id = sirius::make_query_id(id);
-    sirius::planner::query query({pipeline},
-                                 telemetry->context(),
-                                 query_id,
-                                 sirius::telemetry::query_telemetry_info{
-                                   quent::now_v7(), telemetry->worker_id().raw(), query_id});
+    sirius::planner::query query(
+      {pipeline},
+      telemetry->context(),
+      query_id,
+      sirius::telemetry::query_telemetry_info{
+        quent::worker_query::WorkerQueryId{quent::now_v7()}, telemetry->worker_id(), query_id});
     manager->prepare_for_query(query);
   }
 

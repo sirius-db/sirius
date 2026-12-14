@@ -19,12 +19,14 @@
 #include "log/logging.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/sirius_pipeline.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_config.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/nvtx_injection.hpp"
 
 #include <unistd.h>
 
+#include <cstdlib>
 #include <format>
 #include <memory>
 #include <optional>
@@ -34,6 +36,27 @@
 #include <vector>
 
 namespace sirius::telemetry {
+
+namespace {
+
+constexpr char const* ENGINE_BINDING_ENV_NAME     = "SIRIUS_TELEMETRY_ENGINE_BINDING";
+constexpr std::string_view LOCAL_ENGINE_BINDING   = "local";
+constexpr std::string_view GATEWAY_ENGINE_BINDING = "gateway";
+
+}  // namespace
+
+engine_binding engine_binding_from_env()
+{
+  char const* value = std::getenv(ENGINE_BINDING_ENV_NAME);
+  if (value == nullptr || value == LOCAL_ENGINE_BINDING) { return engine_binding::local; }
+  if (value == GATEWAY_ENGINE_BINDING) { return engine_binding::gateway; }
+
+  throw invalid_input_exception("{} must be one of: {}, {}; got '{}'",
+                                ENGINE_BINDING_ENV_NAME,
+                                LOCAL_ENGINE_BINDING,
+                                GATEWAY_ENGINE_BINDING,
+                                value);
+}
 
 quent::Context make_quent_context(const sirius::telemetry_config& config)
 {
@@ -49,36 +72,23 @@ quent::Context make_quent_context(const sirius::telemetry_config& config)
 std::shared_ptr<const telemetry_context> telemetry_context::create(
   quent::Context&& context,
   const sirius::telemetry_config& config,
-  const cucascade::memory::memory_reservation_manager* manager)
+  const cucascade::memory::memory_reservation_manager* manager,
+  engine_binding binding)
 {
   return std::shared_ptr<telemetry_context>(
-    new telemetry_context(std::move(context), config, manager));
+    new telemetry_context(std::move(context), config, manager, binding));
 }
 
 telemetry_context::telemetry_context(quent::Context&& context,
                                      const telemetry_config& config,
-                                     const cucascade::memory::memory_reservation_manager* manager)
+                                     const cucascade::memory::memory_reservation_manager* manager,
+                                     engine_binding binding)
   : engine_name_(config.engine_name),
+    binding_(binding),
     context_(std::move(context)),
-    engine_handle_(context_.engine_observer()->handle()),
     worker_handle_(context_.worker_observer()->handle()),
-    default_query_group_handle_(context_.query_group_observer()->handle()),
     shared_thread_group_handle_(context_.thread_group_observer()->handle())
 {
-  engine_handle_.init({.label = config.engine_name});
-  worker_handle_.init({
-    .parent_engine_id = engine_handle_.id(),
-    .process_id       = std::format("{}", getpid()),
-    .tag              = "worker",
-  });
-
-  // One session-scoped query group under this engine; every query in this context is reported
-  // under it, so a whole run shows up as a single group rather than one group per query.
-  default_query_group_handle_.declaration({
-    .label     = std::format("{}-default-session-{}", config.engine_name, getpid()),
-    .engine_id = engine_handle_.id(),
-  });
-
   // Per-GPU device groups plus per-thread-type buckets underneath, so the
   // viewer renders threads as an engine -> gpu-N -> thread-type tree instead
   // of a flat sibling list. Threads with no single GPU go under `shared`.
@@ -90,6 +100,9 @@ telemetry_context::telemetry_context(quent::Context&& context,
     .worker_id     = worker_handle_.id(),
     .gpu_device_id = std::nullopt,
   });
+
+  // Local: this process owns the Engine, declared now. Gateway: wait for bind_engine().
+  if (binding_ == engine_binding::local) { std::ignore = engine_id(); }
 
   std::unordered_map<int, quent::gpu_device::GpuDeviceId> device_id_to_quent_id;
   if (manager) {
@@ -138,16 +151,14 @@ telemetry_context::telemetry_context(quent::Context&& context,
 const quent::query_group::QueryGroupId telemetry_context::query_group_id_for(
   const std::optional<std::string>& session_label) const
 {
-  if (!session_label.has_value() || session_label->empty()) {
-    return default_query_group_handle_.id();
-  }
+  if (!session_label.has_value() || session_label->empty()) { return default_query_group_id(); }
   const std::lock_guard lock(labeled_groups_mutex_);
   auto it = labeled_group_ids_.find(*session_label);
   if (it == labeled_group_ids_.end()) {
     auto session_query_group_handle = context_.query_group_observer()->handle();
     session_query_group_handle.declaration({
       .label     = std::format("{}-{}", engine_name_, *session_label),
-      .engine_id = engine_handle_.id(),
+      .engine_id = engine_id(),
     });
     it = labeled_group_ids_.emplace(*session_label, session_query_group_handle.id()).first;
   }
@@ -166,6 +177,99 @@ telemetry_context::gpu_device_telemetry_handles(int device_id) const
 }
 
 telemetry_context::~telemetry_context() { memory_context_.reset(); }
+
+const telemetry_context::gpu_device_telemtry_handles&
+telemetry_context::fallback_gpu_device_telemtry_handles() const
+{
+  std::call_once(fallback_flag_, [this] {
+    auto device = context_.gpu_device_observer()->handle();
+    device.declaration({
+      .label     = "gpu-fallback",
+      .worker_id = worker_handle_.id(),
+      // Sentinel: the fallback stands in for any undeclared ordinal.
+      .ordinal = std::numeric_limits<uint32_t>::max(),
+    });
+    auto manager_threads = context_.thread_group_observer()->handle();
+    manager_threads.declaration({.label         = "gpu-fallback-manager-threads",
+                                 .worker_id     = worker_handle_.id(),
+                                 .gpu_device_id = device.id()});
+    auto executor_threads = context_.thread_group_observer()->handle();
+    executor_threads.declaration({.label         = "gpu-fallback-executor-threads",
+                                  .worker_id     = worker_handle_.id(),
+                                  .gpu_device_id = device.id()});
+    fallback_gpu_device_handles_.emplace(gpu_device_telemtry_handles{
+      .device           = std::move(device),
+      .manager_threads  = std::move(manager_threads),
+      .executor_threads = std::move(executor_threads),
+    });
+  });
+  assert(fallback_gpu_device_handles_.has_value());
+  return *fallback_gpu_device_handles_;
+}
+
+const quent::engine::EngineId telemetry_context::engine_id() const
+{
+  std::call_once(engine_flag_, [this] {
+    // no engine has been bound yet (no bind_engine call from gateway):
+    // declare a local engine
+    auto engine_handle = context_.engine_observer()->handle();
+    engine_handle.init({.label = engine_name_});
+    worker_handle_.init({
+      .parent_engine_id = engine_handle.id(),
+      .process_id       = std::format("{}", getpid()),
+      .tag              = "worker",
+    });
+
+    engine_info_.emplace(std::move(engine_handle));
+  });
+
+  assert(engine_info_.has_value());
+  if (auto const* id = std::get_if<quent::engine::EngineId>(&(*engine_info_))) { return *id; }
+  return std::get<quent::Handle<quent::Engine>>(*engine_info_).id();
+}
+
+const quent::query_group::QueryGroupId telemetry_context::default_query_group_id() const
+{
+  std::call_once(default_query_group_flag_, [this] {
+    const quent::engine::EngineId engine_id = this->engine_id();
+    auto default_query_group_handle         = context_.query_group_observer()->handle();
+    default_query_group_handle.declaration({
+      .label     = std::format("default-session-{}", getpid()),
+      .engine_id = engine_id,
+    });
+    default_query_group_handle_.emplace(std::move(default_query_group_handle));
+  });
+
+  assert(default_query_group_handle_.has_value());
+  return default_query_group_handle_->id();
+}
+
+void telemetry_context::bind_engine(quent::engine::EngineId gateway_engine_id,
+                                    uint32_t exchange_worker_id) const
+{
+  // Local binding: this process owns its Engine; a gateway may not take it over.
+  if (binding_ == engine_binding::local) {
+    throw invalid_input_exception("{} is {}: this process owns its telemetry Engine",
+                                  ENGINE_BINDING_ENV_NAME,
+                                  LOCAL_ENGINE_BINDING);
+  }
+
+  std::call_once(engine_flag_, [gateway_engine_id, exchange_worker_id, this] {
+    worker_handle_.init({
+      .parent_engine_id = gateway_engine_id,
+      .process_id       = std::format("{}", getpid()),
+      .tag              = std::format("worker-{}", exchange_worker_id),
+    });
+    engine_info_.emplace(gateway_engine_id);
+  });
+  if (engine_id() != gateway_engine_id) {
+    auto engine_id = this->engine_id().raw();
+    SIRIUS_LOG_WARN(
+      "An engine(id={:016x}{:016x}) has already been bound to this worker, skipping rebinding.",
+      engine_id.high_bits,
+      engine_id.low_bits);
+  }
+}
 
 void emit_plan_telemetry(const quent::Context& context,
                          const std::vector<std::shared_ptr<pipeline::sirius_pipeline>>& pipelines,
@@ -252,10 +356,9 @@ void emit_plan_telemetry(const quent::Context& context,
   }
 
   plan_handle.declaration({
-    .query_id  = quent::query::QueryId{telemetry_info.telemetry_query_id},
-    .label     = "pipeline_plan",
-    .edges     = std::move(edges),
-    .worker_id = quent::worker::WorkerId{telemetry_info.worker_id},
+    .worker_query_id = telemetry_info.worker_query_id,
+    .label           = "pipeline_plan",
+    .edges           = std::move(edges),
   });
 }
 

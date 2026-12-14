@@ -23,7 +23,7 @@ entities:
       declaration:
         attributes:
           label: string
-          engine_id: { scope-ref: Engine}
+          engine_id: { scope-ref: Engine }
 
   Worker:
     doc: A worker executing queries for an engine.
@@ -39,18 +39,19 @@ entities:
     events:
       declaration:
         attributes:
-          # parent: TODO(dhruv9vats): do we want nested plans?
-          query_id: { scope-ref: Query }
+          # Plan is nested under a WorkerQuery since
+          # each worker has an independent plan.
+          worker_query_id: { scope-ref: WorkerQuery }
           label: string
           edges: { list: Edge }
-          worker_id: { option: { ref: Worker } }
+          # parent: TODO(dhruv9vats): do we want nested plans?
 
   Operator:
     doc: A source, sink, or transformation within a query plan DAG
     events:
       declaration:
         attributes:
-          plan_id : { scope-ref: Plan }
+          plan_id: { scope-ref: Plan }
           # TODO(dhruv9vats): operators in nested plans.
           # parent_operator_ids: { list: { ref: Operator } }
           label: string
@@ -154,20 +155,37 @@ entities:
           label: string
 
 fsms:
+  WorkerQuery:
+    doc: A query progressing through planning and execution on one worker.
+    states:
+      init:
+        initial: true
+        attributes:
+          query_id: { scope-ref: Query }
+          worker_id: { ref: Worker }
+        to: [ planning, finished ]
+      planning:
+        to: [ executing, finished ]
+      executing:
+        to: [ finished ]
+      finished:
+        attributes:
+          success: bool
+
   Query:
-    doc: A query progressing through planning and execution.
+    doc: The logical lifecycle a of query.
     states:
       init:
         initial: true
         attributes:
           instance_name: string
           query_group_id: { scope-ref: QueryGroup }
-        to: [ planning, finished ]
-      planning:
-        to: [ executing, finished ]
-      executing:
-        to: [finished]
-      finished: {}
+        to: [ running, finished ]
+      running:
+        to: [ finished ]
+      finished:
+        attributes:
+          success: bool
 
   Task:
     doc: Scheduling and execution of one pipeline task.
@@ -243,4 +261,4 @@ fsms:
           dest_memory: { uses: MemorySpace }
           channel: { uses: Channel }
         to: [ stationary, destructed ]
-      destructed: {}
+      destructed: { }

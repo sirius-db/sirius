@@ -40,6 +40,7 @@
 #include "sirius_context.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/nvtx.hpp"
+#include "telemetry/uuid.hpp"
 
 #ifdef SIRIUS_WITH_MELD_UNITS
 #include "meld/meld_units_pass.hpp"
@@ -83,6 +84,20 @@ std::shared_ptr<const telemetry::telemetry_context> get_telemetry_context_from_c
   return sirius_ctx->get_telemetry_context();
 }
 
+// The gateway's Query for this statement (SET sirius_telemetry_query_uuid), or nullopt when none
+// was sent: single process, or a statement the gateway doesn't tag.
+std::optional<quent::query::QueryId> get_gateway_query_id(duckdb::ClientContext& context)
+{
+  // Keep the snapshot alive: a reference into a temporary shared_ptr would dangle.
+  auto const options = duckdb::query_operator_options(context);
+  if (options->telemetry_query_uuid.empty()) { return std::nullopt; }
+
+  // Validated by the SET, so it parses.
+  auto const uuid = sirius::telemetry::parse_uuid(options->telemetry_query_uuid);
+  assert(uuid.has_value());
+  return quent::query::QueryId{*uuid};
+}
+
 }  // namespace
 
 sirius_engine::sirius_engine(duckdb::ClientContext& context,
@@ -92,15 +107,27 @@ sirius_engine::sirius_engine(duckdb::ClientContext& context,
   : context(context),
     query_id_(query_id),
     telemetry_context_(get_telemetry_context_from_client_context(this->context)),
-    query_handle_(telemetry_context_->context()
-                    .query_observer()
-                    ->handle()
-                    .init({
-                      .instance_name  = query_label.value_or("unnamed_query"),
-                      .query_group_id = quent::query_group::QueryGroupId(
-                        telemetry_context_->query_group_id_for(session_label)),
-                    })
-                    .into_dynamic())
+    query_info_([&]() -> query_info {
+      // The gateway's Query when it sent one; otherwise this process declares its own.
+      if (auto const gateway_id = get_gateway_query_id(this->context)) { return *gateway_id; }
+
+      return telemetry_context_->context()
+        .query_observer()
+        ->handle()
+        .init({
+          .instance_name  = query_label.value_or("unnamed_query"),
+          .query_group_id = telemetry_context_->query_group_id_for(session_label),
+        })
+        .into_dynamic();
+    }()),
+    worker_query_handle_(telemetry_context_->context()
+                           .worker_query_observer()
+                           ->handle()
+                           .init({
+                             .query_id  = telemetry_query_uuid(),
+                             .worker_id = telemetry_context_->worker_id(),
+                           })
+                           .into_dynamic())
 {
 }
 
@@ -122,7 +149,10 @@ sirius_engine::~sirius_engine()
     }
   }
   try {
-    query_handle_.finished();
+    const bool success = outcome_ == execution_outcome::succeeded;
+    worker_query_handle_.finished({.success = success});
+    // The gateway finishes a Query it owns.
+    if (auto* query = own_query()) { query->finished({.success = success}); }
   } catch (std::exception const& e) {
     log::log_noexcept([&] { SIRIUS_LOG_ERROR("query telemetry finish failed: {}", e.what()); });
   }
@@ -184,9 +214,7 @@ void sirius_engine::cancel_dynamic_filter_publications() noexcept
 }
 
 bool sirius_engine::has_result_collector()
-{
-  return sirius_physical_plan->type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR;
-}
+{ return sirius_physical_plan->type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR; }
 
 duckdb::unique_ptr<duckdb::QueryResult> sirius_engine::get_result()
 {
@@ -213,7 +241,7 @@ void sirius_engine::initialize(duckdb::unique_ptr<op::sirius_physical_operator> 
 void sirius_engine::execute()
 {
   nvtx_scoped_range nvtx_range{"sirius::query"};
-  query_handle_.executing();
+  worker_query_handle_.executing();
 
   auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
   if (sirius_ctx == nullptr) {
@@ -223,11 +251,14 @@ void sirius_engine::execute()
   // Quent mints its own UUID for the query and its Init struct takes no caller-supplied id, so
   // telemetry stays UUID-native while the engine uses the numeric window id. Emit the mapping
   // once so log lines (keyed by query id) and telemetry (keyed by UUID) can be joined.
-  auto const telemetry_uuid = query_handle_.id().raw();
-  SIRIUS_LOG_INFO("query {} telemetry_query={:016x}{:016x}",
+  auto const query_uuid                  = telemetry_query_uuid().raw();
+  auto const telemetry_worker_query_uuid = worker_query_handle_.id().raw();
+  SIRIUS_LOG_INFO("query {} telemetry_query={:016x}{:016x} telemetry_worker_query={:016x}{:016x}",
                   query_id_,
-                  telemetry_uuid.high_bits,
-                  telemetry_uuid.low_bits);
+                  query_uuid.high_bits,
+                  query_uuid.low_bits,
+                  telemetry_worker_query_uuid.high_bits,
+                  telemetry_worker_query_uuid.low_bits);
 
   // This query's completion signal. Owned here, shared down to every task via its pipeline's
   // global state, so no cross-query subsystem holds a "current query" handler.
@@ -247,9 +278,9 @@ void sirius_engine::execute()
                                         query_id_,
                                         completion_handler_,
                                         telemetry::query_telemetry_info{
-                                          .telemetry_query_id = telemetry_uuid,
-                                          .worker_id = telemetry_context_->worker_id().raw(),
-                                          .query_id  = query_id_,
+                                          .worker_query_id = worker_query_handle_.id(),
+                                          .worker_id       = telemetry_context_->worker_id(),
+                                          .query_id        = query_id_,
                                         },
                                         [&client = context] { return client.IsInterrupted(); });
       // create_query stamped the scheduler priorities the spill order reads, and no task has
@@ -285,18 +316,21 @@ void sirius_engine::execute()
     if (query_) { pipeline::rethrow_finalize_failure(query_->get_pipelines()); }
     finish_scan_preparation(sirius_physical_plan.get());
     plan_users_quiescent_ = true;
+    outcome_              = execution_outcome::succeeded;
   } catch (const std::exception& e) {
     registry->report_failure(std::current_exception(), query_id_);
     log::log_noexcept([&] { SIRIUS_LOG_ERROR("Error executing query: {}", e.what()); });
     cancel_dynamic_filter_publications();
     // Retire asynchronous borrowers before the execution window can release repositories.
     quiesce_plan_users();
+    outcome_ = execution_outcome::failed;
     throw;
   } catch (...) {
     registry->report_failure(std::current_exception(), query_id_);
     log::log_noexcept([&] { SIRIUS_LOG_ERROR("Unknown error executing query"); });
     cancel_dynamic_filter_publications();
     quiesce_plan_users();
+    outcome_ = execution_outcome::failed;
     throw;
   }
 
@@ -325,7 +359,8 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
       "and review extension loading logs for errors.");
   }
 
-  query_handle_.planning();
+  if (auto* query = own_query()) { query->running(); }
+  worker_query_handle_.planning();
 
   sirius_physical_plan = &plan;
 
@@ -411,5 +446,14 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   pipeline::sirius_plan_printer plan_printer(new_scheduled);
   SIRIUS_LOG_INFO("Query Plan:\n{}", plan_printer.render());
 }
+
+quent::query::QueryId sirius_engine::telemetry_query_uuid() const
+{
+  if (auto const* id = std::get_if<quent::query::QueryId>(&query_info_)) { return *id; }
+  return std::get<quent::DynamicFsmHandle<quent::Query>>(query_info_).id();
+}
+
+quent::DynamicFsmHandle<quent::Query>* sirius_engine::own_query()
+{ return std::get_if<quent::DynamicFsmHandle<quent::Query>>(&query_info_); }
 
 }  // namespace sirius

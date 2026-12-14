@@ -41,6 +41,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace duckdb {
@@ -114,6 +115,8 @@ class sirius_engine {
   //! Whether the query has finished
   bool query_finished;
 
+  [[nodiscard]] quent::query::QueryId telemetry_query_uuid() const;
+
  private:
   void cancel_dynamic_filter_publications() noexcept;
   void quiesce_plan_users();
@@ -130,7 +133,17 @@ class sirius_engine {
   /// so a task still unwinding must be able to report without touching freed memory.
   std::shared_ptr<pipeline::completion_handler> completion_handler_;
   std::shared_ptr<const telemetry::telemetry_context> telemetry_context_;
-  quent::DynamicFsmHandle<quent::Query> query_handle_;
+
+  enum class execution_outcome { pending, succeeded, failed };
+  execution_outcome outcome_{execution_outcome::pending};
+
+  /// Our own Query, or the gateway's QueryId when the gateway leads the query.
+  using query_info = std::variant<quent::DynamicFsmHandle<quent::Query>, quent::query::QueryId>;
+  query_info query_info_;
+  /// Our own Query, or nullptr when the gateway owns it.
+  [[nodiscard]] quent::DynamicFsmHandle<quent::Query>* own_query();
+
+  quent::DynamicFsmHandle<quent::WorkerQuery> worker_query_handle_;
 };
 
 }  // namespace sirius
