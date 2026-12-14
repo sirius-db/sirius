@@ -1,0 +1,49 @@
+{
+  "16": {
+    "core_commit": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+    "enable_external_file_cache": true,
+    "memory_limit": "201.1 GiB",
+    "module_sha256": "294c125349fb39071d297022a556d339a669a66b9fea59f76ea76fe4c7b6c1d1",
+    "native_arch_on": true,
+    "page_size": 65536,
+    "parquet_metadata_cache": true,
+    "python_commit": "83c719961098611e769dc4bab0bda2bf149a2d1e",
+    "region": "us-east-1",
+    "threads": 64
+  },
+  "24": {
+    "cohort": "20261125-native64k",
+    "enable_external_file_cache": true,
+    "memory_limit": "296.7 GiB; SF10000 Q12 256 GiB",
+    "native_arch_on": true,
+    "note": "SF10000 assembled with retries and Q12-only lower memory limit; not a uniform-memory suite",
+    "page_size": 65536,
+    "parquet_metadata_cache": true,
+    "region": "us-east-1",
+    "threads": 96
+  },
+  "48": {
+    "core_commit": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+    "enable_external_file_cache": true,
+    "memory_limit": "603.7 GiB",
+    "module_sha256": "294c125349fb39071d297022a556d339a669a66b9fea59f76ea76fe4c7b6c1d1",
+    "native_arch_on": true,
+    "page_size": 65536,
+    "parquet_metadata_cache": true,
+    "python_commit": "83c719961098611e769dc4bab0bda2bf149a2d1e",
+    "region": "us-east-1",
+    "threads": 192
+  },
+  "8": {
+    "core_commit": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+    "enable_external_file_cache": true,
+    "memory_limit": "100.4 GiB",
+    "module_sha256": "294c125349fb39071d297022a556d339a669a66b9fea59f76ea76fe4c7b6c1d1",
+    "native_arch_on": true,
+    "page_size": 65536,
+    "parquet_metadata_cache": true,
+    "python_commit": "83c719961098611e769dc4bab0bda2bf149a2d1e",
+    "region": "us-east-1",
+    "threads": 32
+  }
+}

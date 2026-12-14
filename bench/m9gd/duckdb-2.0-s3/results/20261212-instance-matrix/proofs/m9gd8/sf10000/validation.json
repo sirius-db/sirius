@@ -1,0 +1,19 @@
+{
+  "policy": {
+    "failed_scale": 3000,
+    "first_failed_query": 3,
+    "forfeited_scales": [
+      3000,
+      10000
+    ],
+    "instance_retained": true,
+    "policy": "Forfeit failed scale and all larger scales on this instance; retain all evidence; no retries",
+    "skipped_scales": [
+      10000
+    ],
+    "stopped_at_utc": "2026-12-13T00:09:42Z"
+  },
+  "reason": "Skipped by user policy after failure at SF3000",
+  "scale_factor": 10000,
+  "skipped": true
+}

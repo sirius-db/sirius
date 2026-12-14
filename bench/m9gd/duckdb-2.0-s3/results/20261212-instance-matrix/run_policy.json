@@ -1,0 +1,9 @@
+{
+  "abort_on_first_query_failure": true,
+  "forfeit_entire_failing_scale": true,
+  "instance_action_after_completion": "retain_running",
+  "instance_action_after_failure": "retain_running",
+  "retain_partial_results_and_logs": true,
+  "retry_with_lower_memory": false,
+  "skip_all_larger_scales_on_same_instance": true
+}

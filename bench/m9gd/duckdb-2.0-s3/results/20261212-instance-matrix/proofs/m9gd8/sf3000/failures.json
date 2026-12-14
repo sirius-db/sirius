@@ -1,0 +1,53 @@
+[
+  {
+    "exit_code": -9,
+    "linux_oom_kill": true,
+    "missing": [
+      2
+    ],
+    "query": 3,
+    "stopped_by_user_policy": false,
+    "timed_out": false
+  },
+  {
+    "exit_code": -9,
+    "linux_oom_kill": true,
+    "missing": [
+      2
+    ],
+    "query": 5,
+    "stopped_by_user_policy": false,
+    "timed_out": false
+  },
+  {
+    "exit_code": -9,
+    "linux_oom_kill": true,
+    "missing": [
+      2
+    ],
+    "query": 7,
+    "stopped_by_user_policy": false,
+    "timed_out": false
+  },
+  {
+    "exit_code": -9,
+    "linux_oom_kill": true,
+    "missing": [
+      2
+    ],
+    "query": 8,
+    "stopped_by_user_policy": false,
+    "timed_out": false
+  },
+  {
+    "exit_code": -9,
+    "linux_oom_kill": false,
+    "missing": [
+      1,
+      2
+    ],
+    "query": 9,
+    "stopped_by_user_policy": true,
+    "timed_out": false
+  }
+]

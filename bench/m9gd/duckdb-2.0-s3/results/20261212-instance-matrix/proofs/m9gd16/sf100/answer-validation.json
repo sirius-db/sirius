@@ -1,0 +1,408 @@
+[
+  {
+    "iteration": 1,
+    "query": 1,
+    "seconds": 1.1578463929999998,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 1,
+    "seconds": 0.27787291600000685,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 2,
+    "seconds": 0.626811607999997,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 2,
+    "seconds": 0.28281700700000556,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 3,
+    "seconds": 1.7394576859999944,
+    "validation": {
+      "correct": true,
+      "detail": "correct ordered answer including legal LIMIT-boundary ties",
+      "expanded_cpu_rows": 10,
+      "rows": 10
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 3,
+    "seconds": 0.3306013950000022,
+    "validation": {
+      "correct": true,
+      "detail": "correct ordered answer including legal LIMIT-boundary ties",
+      "expanded_cpu_rows": 10,
+      "rows": 10
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 4,
+    "seconds": 1.370425057999995,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 4,
+    "seconds": 0.22994387999999333,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 5,
+    "seconds": 1.8964459770000133,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 5,
+    "seconds": 0.3788970119999959,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 6,
+    "seconds": 1.195094760999993,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 6,
+    "seconds": 0.1003212939999969,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 7,
+    "seconds": 2.167019890000006,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 7,
+    "seconds": 0.31685965700000907,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 8,
+    "seconds": 2.37006491999999,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 8,
+    "seconds": 0.3651420809999877,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 9,
+    "seconds": 3.266727080999999,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 9,
+    "seconds": 1.2235859740000024,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 10,
+    "seconds": 2.140105500000004,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 10,
+    "seconds": 0.7639080010000043,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 11,
+    "seconds": 0.7393514049999794,
+    "validation": {
+      "correct": true,
+      "detail": "matches pinned harness tolerance (float abs=1e-10, other values exact)",
+      "rows": 92698
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 11,
+    "seconds": 0.1636618750000025,
+    "validation": {
+      "correct": true,
+      "detail": "matches pinned harness tolerance (float abs=1e-10, other values exact)",
+      "rows": 92698
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 12,
+    "seconds": 1.264319252000007,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 12,
+    "seconds": 0.20562181500000065,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 13,
+    "seconds": 1.6168644569999913,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 13,
+    "seconds": 0.786718771000011,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 14,
+    "seconds": 1.7028627819999826,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 14,
+    "seconds": 0.21265391600002204,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 15,
+    "seconds": 1.354617802000007,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 15,
+    "seconds": 0.1817335400000104,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 16,
+    "seconds": 0.5536785169999803,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 16,
+    "seconds": 0.1695273309999834,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 17,
+    "seconds": 1.588679194000008,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 17,
+    "seconds": 0.2902241009999784,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 18,
+    "seconds": 1.7420727800000009,
+    "validation": {
+      "correct": true,
+      "detail": "correct ordered answer including legal LIMIT-boundary ties",
+      "expanded_cpu_rows": 100,
+      "rows": 100
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 18,
+    "seconds": 0.6143205609999995,
+    "validation": {
+      "correct": true,
+      "detail": "correct ordered answer including legal LIMIT-boundary ties",
+      "expanded_cpu_rows": 100,
+      "rows": 100
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 19,
+    "seconds": 1.4977061849999984,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 19,
+    "seconds": 0.21874935799999662,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 20,
+    "seconds": 2.1227572539999926,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 20,
+    "seconds": 0.32060864399997513,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 21,
+    "seconds": 2.430243219999994,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 21,
+    "seconds": 1.3141980579999881,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 1,
+    "query": 22,
+    "seconds": 0.8050759639999967,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  },
+  {
+    "iteration": 2,
+    "query": 22,
+    "seconds": 0.25472501600000896,
+    "validation": {
+      "correct": true,
+      "detail": "byte-exact independent CPU answer"
+    }
+  }
+]

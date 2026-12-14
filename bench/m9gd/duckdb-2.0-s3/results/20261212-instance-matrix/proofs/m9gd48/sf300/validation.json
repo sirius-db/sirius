@@ -1,0 +1,30 @@
+{
+  "all_available_correct": true,
+  "both_caches_enabled": true,
+  "complete": true,
+  "correct": 44,
+  "failures": [],
+  "fresh_processes": 22,
+  "measured": 44,
+  "memory_limit": "603.7 GiB",
+  "os_cache_clears": 22,
+  "page_size": 65536,
+  "requested": 44,
+  "scale_factor": 300,
+  "size": 48,
+  "threads": 192,
+  "totals": [
+    {
+      "available_sum_s": 44.657066340999904,
+      "iteration": 1,
+      "queries": 22,
+      "sum_s": 44.657066340999904
+    },
+    {
+      "available_sum_s": 12.988715009000032,
+      "iteration": 2,
+      "queries": 22,
+      "sum_s": 12.988715009000032
+    }
+  ]
+}

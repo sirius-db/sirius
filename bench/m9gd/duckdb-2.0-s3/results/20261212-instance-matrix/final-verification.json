@@ -1,0 +1,752 @@
+{
+  "all_archives_verified": true,
+  "all_available_answers_correct": true,
+  "archives": [
+    {
+      "bytes": 21332447,
+      "instance_size": 48,
+      "kind": "build",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/build-evidence.tar.gz",
+      "payload_files": 31,
+      "sha256": "b7e55514a64dd7ecbbdf7008b1a4c5e7c9ec2685f453bed4aaa52ab98ff8d96f"
+    },
+    {
+      "bytes": 3014315,
+      "instance_size": 48,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf100-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 100,
+      "sha256": "ff3913cb3e3cd329a805442664d7faba2e8a5761602f4b8e236f6d18ece30f03"
+    },
+    {
+      "bytes": 8179001,
+      "instance_size": 48,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf300-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 300,
+      "sha256": "dd177057191adf05770bc50c42fb9cfe37ba3b41d58bca4075cb28da02f35c80"
+    },
+    {
+      "bytes": 23202137,
+      "instance_size": 48,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf1000-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 1000,
+      "sha256": "b436018579b6a5cc0da71db6cbb4710e744645cf5dbaaa5c8ae0c4314ba15b8c"
+    },
+    {
+      "bytes": 63090231,
+      "instance_size": 48,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf3000-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 3000,
+      "sha256": "d2254c637823d1f1b4ef79b40d01cc5db44de8e9e5ae7e50e7910720093ceb29"
+    },
+    {
+      "bytes": 188490840,
+      "instance_size": 48,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf10000-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 10000,
+      "sha256": "251f771198c2c2b4bc77f1192ebdd194c4c7392f2a35b422c80f2b3f94fc47df"
+    },
+    {
+      "bytes": 21332392,
+      "instance_size": 16,
+      "kind": "build",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/build-evidence.tar.gz",
+      "payload_files": 31,
+      "sha256": "8c9df58fb4f8ad01c93f463b7e4eaf3905b165aaa30024f5ff534c7614813a0b"
+    },
+    {
+      "bytes": 3013795,
+      "instance_size": 16,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf100-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 100,
+      "sha256": "dbc9e36a3a7845c7a7ce3bdf07dd277a70eae4a5b748ac4b4a64e3d49c8e00e1"
+    },
+    {
+      "bytes": 8178887,
+      "instance_size": 16,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf300-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 300,
+      "sha256": "38fc5222b6ec1832d10711be83bae0c6c5c1924731eafc461fe59f3659880555"
+    },
+    {
+      "bytes": 23202058,
+      "instance_size": 16,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf1000-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 1000,
+      "sha256": "ade6b3686590eed815f4efbd462de59251de5093b1767603ac908053bd6378fd"
+    },
+    {
+      "bytes": 63090885,
+      "instance_size": 16,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf3000-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 3000,
+      "sha256": "ae639a20d61b536b0e42bb95a1315b2cfe2dbafc95431d6f8bc8092afb6a1ddc"
+    },
+    {
+      "bytes": 188490975,
+      "instance_size": 16,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf10000-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 10000,
+      "sha256": "b2a4c52d4508dd3611c9890ba4b67fdf566e768f9f57719f9a4a968ac503ec5c"
+    },
+    {
+      "bytes": 21332549,
+      "instance_size": 8,
+      "kind": "build",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/build-evidence.tar.gz",
+      "payload_files": 32,
+      "sha256": "17800164a692ccc097de9f523503d026b53d845763aef2c95d19514e3ed4d0aa"
+    },
+    {
+      "bytes": 3013837,
+      "instance_size": 8,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf100-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 100,
+      "sha256": "658a61035e81010fcdeb68921956dc2e2743e3475370668f826b75848f9d2e7c"
+    },
+    {
+      "bytes": 8178958,
+      "instance_size": 8,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf300-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 300,
+      "sha256": "de4c7685dc520e7c67884ffa1b489e9bbd1ac40b1f950da06f19ca59f2659300"
+    },
+    {
+      "bytes": 23201863,
+      "instance_size": 8,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf1000-full-results.tar.gz",
+      "payload_files": 239,
+      "scale_factor": 1000,
+      "sha256": "e40f9d1bbdb53675b54cc247ac4ea8008aadeedcd6bdce43f74e64b50b2c347a"
+    },
+    {
+      "bytes": 169203,
+      "instance_size": 8,
+      "kind": "queries",
+      "path": "/home/ec2-user/m9gd-matrix-native64k-20261212/sf3000-full-results.tar.gz",
+      "payload_files": 101,
+      "scale_factor": 3000,
+      "sha256": "8a74c3ca9317b94f560df9810d209f0e4c797949dea83ceba712d136fd91c4b8"
+    }
+  ],
+  "complete_suites": 13,
+  "finalized_at_utc": "2026-12-13T03:52:56Z",
+  "forfeited_scales": 1,
+  "requested_combinations": 15,
+  "resolved": 15,
+  "skipped_scales": 1,
+  "statuses": [
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "603.7 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 100,
+        "size": 48,
+        "threads": 192,
+        "totals": [
+          {
+            "available_sum_s": 27.058645066999986,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 27.058645066999986
+          },
+          {
+            "available_sum_s": 6.97362115500006,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 6.97362115500006
+          }
+        ]
+      },
+      "instance_size": 48,
+      "scale_factor": 100,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "603.7 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 300,
+        "size": 48,
+        "threads": 192,
+        "totals": [
+          {
+            "available_sum_s": 44.657066340999904,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 44.657066340999904
+          },
+          {
+            "available_sum_s": 12.988715009000032,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 12.988715009000032
+          }
+        ]
+      },
+      "instance_size": 48,
+      "scale_factor": 300,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "603.7 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 1000,
+        "size": 48,
+        "threads": 192,
+        "totals": [
+          {
+            "available_sum_s": 156.632588575,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 156.632588575
+          },
+          {
+            "available_sum_s": 37.958271968999895,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 37.958271968999895
+          }
+        ]
+      },
+      "instance_size": 48,
+      "scale_factor": 1000,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "603.7 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 3000,
+        "size": 48,
+        "threads": 192,
+        "totals": [
+          {
+            "available_sum_s": 801.5848436620001,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 801.5848436620001
+          },
+          {
+            "available_sum_s": 109.717019919,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 109.717019919
+          }
+        ]
+      },
+      "instance_size": 48,
+      "scale_factor": 3000,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "forfeited": false,
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "603.7 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 10000,
+        "size": 48,
+        "threads": 192,
+        "totals": [
+          {
+            "available_sum_s": 4848.843821010001,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 4848.843821010001
+          },
+          {
+            "available_sum_s": 2149.8576163079965,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 2149.8576163079965
+          }
+        ],
+        "user_policy": null
+      },
+      "instance_size": 48,
+      "scale_factor": 10000,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "201.1 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 100,
+        "size": 16,
+        "threads": 64,
+        "totals": [
+          {
+            "available_sum_s": 35.34822768599993,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 35.34822768599993
+          },
+          {
+            "available_sum_s": 9.002692202999981,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 9.002692202999981
+          }
+        ]
+      },
+      "instance_size": 16,
+      "scale_factor": 100,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "201.1 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 300,
+        "size": 16,
+        "threads": 64,
+        "totals": [
+          {
+            "available_sum_s": 80.44739532600002,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 80.44739532600002
+          },
+          {
+            "available_sum_s": 20.324525505999986,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 20.324525505999986
+          }
+        ]
+      },
+      "instance_size": 16,
+      "scale_factor": 300,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "201.1 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 1000,
+        "size": 16,
+        "threads": 64,
+        "totals": [
+          {
+            "available_sum_s": 247.99888286799995,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 247.99888286799995
+          },
+          {
+            "available_sum_s": 65.96064482900005,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 65.96064482900005
+          }
+        ]
+      },
+      "instance_size": 16,
+      "scale_factor": 1000,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "forfeited": false,
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "201.1 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 3000,
+        "size": 16,
+        "threads": 64,
+        "totals": [
+          {
+            "available_sum_s": 1233.975132128,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 1233.975132128
+          },
+          {
+            "available_sum_s": 572.6705843299997,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 572.6705843299997
+          }
+        ],
+        "user_policy": null
+      },
+      "instance_size": 16,
+      "scale_factor": 3000,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "forfeited": false,
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "201.1 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 10000,
+        "size": 16,
+        "threads": 64,
+        "totals": [
+          {
+            "available_sum_s": 6651.908766197003,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 6651.908766197003
+          },
+          {
+            "available_sum_s": 5533.289305723005,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 5533.289305723005
+          }
+        ],
+        "user_policy": null
+      },
+      "instance_size": 16,
+      "scale_factor": 10000,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "100.4 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 100,
+        "size": 8,
+        "threads": 32,
+        "totals": [
+          {
+            "available_sum_s": 54.176176706999996,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 54.176176706999996
+          },
+          {
+            "available_sum_s": 13.391005805999981,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 13.391005805999981
+          }
+        ]
+      },
+      "instance_size": 8,
+      "scale_factor": 100,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "100.4 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 300,
+        "size": 8,
+        "threads": 32,
+        "totals": [
+          {
+            "available_sum_s": 143.54307730200017,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 143.54307730200017
+          },
+          {
+            "available_sum_s": 34.68367132899999,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 34.68367132899999
+          }
+        ]
+      },
+      "instance_size": 8,
+      "scale_factor": 300,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": true,
+        "correct": 44,
+        "failures": [],
+        "fresh_processes": 22,
+        "measured": 44,
+        "memory_limit": "100.4 GiB",
+        "os_cache_clears": 22,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 1000,
+        "size": 8,
+        "threads": 32,
+        "totals": [
+          {
+            "available_sum_s": 503.5775830460001,
+            "iteration": 1,
+            "queries": 22,
+            "sum_s": 503.5775830460001
+          },
+          {
+            "available_sum_s": 148.16502235000002,
+            "iteration": 2,
+            "queries": 22,
+            "sum_s": 148.16502235000002
+          }
+        ]
+      },
+      "instance_size": 8,
+      "scale_factor": 1000,
+      "status": "complete"
+    },
+    {
+      "details": {
+        "all_available_correct": true,
+        "both_caches_enabled": true,
+        "complete": false,
+        "correct": 12,
+        "failures": [
+          {
+            "exit_code": -9,
+            "linux_oom_kill": true,
+            "missing": [
+              2
+            ],
+            "query": 3,
+            "stopped_by_user_policy": false,
+            "timed_out": false
+          },
+          {
+            "exit_code": -9,
+            "linux_oom_kill": true,
+            "missing": [
+              2
+            ],
+            "query": 5,
+            "stopped_by_user_policy": false,
+            "timed_out": false
+          },
+          {
+            "exit_code": -9,
+            "linux_oom_kill": true,
+            "missing": [
+              2
+            ],
+            "query": 7,
+            "stopped_by_user_policy": false,
+            "timed_out": false
+          },
+          {
+            "exit_code": -9,
+            "linux_oom_kill": true,
+            "missing": [
+              2
+            ],
+            "query": 8,
+            "stopped_by_user_policy": false,
+            "timed_out": false
+          },
+          {
+            "exit_code": -9,
+            "linux_oom_kill": false,
+            "missing": [
+              1,
+              2
+            ],
+            "query": 9,
+            "stopped_by_user_policy": true,
+            "timed_out": false
+          }
+        ],
+        "forfeited": true,
+        "fresh_processes": 9,
+        "measured": 12,
+        "memory_limit": "100.4 GiB",
+        "os_cache_clears": 9,
+        "page_size": 65536,
+        "requested": 44,
+        "scale_factor": 3000,
+        "size": 8,
+        "threads": 32,
+        "totals": [
+          {
+            "available_sum_s": 609.1132304149999,
+            "iteration": 1,
+            "queries": 8,
+            "sum_s": null
+          },
+          {
+            "available_sum_s": 44.1944583239997,
+            "iteration": 2,
+            "queries": 4,
+            "sum_s": null
+          }
+        ],
+        "user_policy": {
+          "failed_scale": 3000,
+          "first_failed_query": 3,
+          "forfeited_scales": [
+            3000,
+            10000
+          ],
+          "instance_retained": true,
+          "policy": "Forfeit failed scale and all larger scales on this instance; retain all evidence; no retries",
+          "skipped_scales": [
+            10000
+          ],
+          "stopped_at_utc": "2026-12-13T00:09:42Z"
+        }
+      },
+      "instance_size": 8,
+      "scale_factor": 3000,
+      "status": "forfeited"
+    },
+    {
+      "details": {
+        "policy": {
+          "failed_scale": 3000,
+          "first_failed_query": 3,
+          "forfeited_scales": [
+            3000,
+            10000
+          ],
+          "instance_retained": true,
+          "policy": "Forfeit failed scale and all larger scales on this instance; retain all evidence; no retries",
+          "skipped_scales": [
+            10000
+          ],
+          "stopped_at_utc": "2026-12-13T00:09:42Z"
+        },
+        "reason": "Skipped by user policy after failure at SF3000",
+        "scale_factor": 10000,
+        "skipped": true
+      },
+      "instance_size": 8,
+      "scale_factor": 10000,
+      "status": "skipped"
+    }
+  ],
+  "verified_measurements": 584
+}

@@ -1,0 +1,36 @@
+{
+  "hosts": {
+    "16": {
+      "enabled": true,
+      "result": null,
+      "source_matches": true,
+      "source_sha256": "6b3126a375b76d2929aad85c8e491938f9cec74822372e29b268811724c2c993"
+    },
+    "48": {
+      "enabled": true,
+      "result": null,
+      "source_matches": true,
+      "source_sha256": "6b3126a375b76d2929aad85c8e491938f9cec74822372e29b268811724c2c993"
+    },
+    "8": {
+      "enabled": true,
+      "result": {
+        "failed_scale": 3000,
+        "first_failed_query": 3,
+        "forfeited_scales": [
+          3000,
+          10000
+        ],
+        "instance_retained": true,
+        "policy": "Forfeit failed scale and all larger scales on this instance; retain all evidence; no retries",
+        "skipped_scales": [
+          10000
+        ],
+        "stopped_at_utc": "2026-12-13T00:09:42Z"
+      },
+      "source_matches": true,
+      "source_sha256": "6b3126a375b76d2929aad85c8e491938f9cec74822372e29b268811724c2c993"
+    }
+  },
+  "verified_at": 1797120886.8417993
+}

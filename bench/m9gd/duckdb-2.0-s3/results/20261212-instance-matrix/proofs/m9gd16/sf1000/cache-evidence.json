@@ -1,0 +1,816 @@
+[
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 40423938298,
+          "entries": 22627,
+          "loaded_bytes": 40423938298,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 31218,
+        "query": 1,
+        "wall_ns": 1797118997997929012
+      },
+      {
+        "cache": {
+          "bytes": 40423938298,
+          "entries": 22627,
+          "loaded_bytes": 40423938298,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 31218,
+        "query": 1,
+        "wall_ns": 1797119000396082012
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 1
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 4501968220,
+          "entries": 3295,
+          "loaded_bytes": 4501968220,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 31677,
+        "query": 2,
+        "wall_ns": 1797119004425822455
+      },
+      {
+        "cache": {
+          "bytes": 4501968220,
+          "entries": 3295,
+          "loaded_bytes": 4501968220,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 31677,
+        "query": 2,
+        "wall_ns": 1797119005015637231
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 2
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 40933294758,
+          "entries": 28650,
+          "loaded_bytes": 40933294758,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 32136,
+        "query": 3,
+        "wall_ns": 1797119017896617616
+      },
+      {
+        "cache": {
+          "bytes": 40933294758,
+          "entries": 28650,
+          "loaded_bytes": 40933294758,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 32136,
+        "query": 3,
+        "wall_ns": 1797119020977168577
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 3
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 22986089446,
+          "entries": 20421,
+          "loaded_bytes": 22986089446,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 32692,
+        "query": 4,
+        "wall_ns": 1797119028907538230
+      },
+      {
+        "cache": {
+          "bytes": 22986089446,
+          "entries": 20421,
+          "loaded_bytes": 22986089446,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 32692,
+        "query": 4,
+        "wall_ns": 1797119031171324936
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 4
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 50851230374,
+          "entries": 33173,
+          "loaded_bytes": 50851230374,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 33148,
+        "query": 5,
+        "wall_ns": 1797119045963913601
+      },
+      {
+        "cache": {
+          "bytes": 50851230374,
+          "entries": 33173,
+          "loaded_bytes": 50851230374,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 33148,
+        "query": 5,
+        "wall_ns": 1797119048619076814
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 5
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 35510552826,
+          "entries": 22627,
+          "loaded_bytes": 35510552826,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 33607,
+        "query": 6,
+        "wall_ns": 1797119058692688738
+      },
+      {
+        "cache": {
+          "bytes": 35510552826,
+          "entries": 22627,
+          "loaded_bytes": 35510552826,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 33607,
+        "query": 6,
+        "wall_ns": 1797119059451783463
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 6
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 57500770982,
+          "entries": 37672,
+          "loaded_bytes": 57500770982,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 34064,
+        "query": 7,
+        "wall_ns": 1797119076436131214
+      },
+      {
+        "cache": {
+          "bytes": 57500770982,
+          "entries": 37672,
+          "loaded_bytes": 57500770982,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 34064,
+        "query": 7,
+        "wall_ns": 1797119079226239458
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 7
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 75248381604,
+          "entries": 39221,
+          "loaded_bytes": 75248381604,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 34528,
+        "query": 8,
+        "wall_ns": 1797119101467503074
+      },
+      {
+        "cache": {
+          "bytes": 75248381604,
+          "entries": 39221,
+          "loaded_bytes": 75248381604,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 34528,
+        "query": 8,
+        "wall_ns": 1797119104425399276
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 8
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 76958254260,
+          "entries": 45276,
+          "loaded_bytes": 76958254260,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 35087,
+        "query": 9,
+        "wall_ns": 1797119128032618310
+      },
+      {
+        "cache": {
+          "bytes": 76958254260,
+          "entries": 45276,
+          "loaded_bytes": 76958254260,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 35087,
+        "query": 9,
+        "wall_ns": 1797119138021184415
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 9
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 44380586662,
+          "entries": 32442,
+          "loaded_bytes": 44380586662,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 35548,
+        "query": 10,
+        "wall_ns": 1797119151679881189
+      },
+      {
+        "cache": {
+          "bytes": 44380586662,
+          "entries": 32442,
+          "loaded_bytes": 44380586662,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 35548,
+        "query": 10,
+        "wall_ns": 1797119155330155385
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 10
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 4820683102,
+          "entries": 3109,
+          "loaded_bytes": 4820683102,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 36008,
+        "query": 11,
+        "wall_ns": 1797119159844567815
+      },
+      {
+        "cache": {
+          "bytes": 4820683102,
+          "entries": 3109,
+          "loaded_bytes": 4820683102,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 36008,
+        "query": 11,
+        "wall_ns": 1797119161402286667
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 11
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 32091812838,
+          "entries": 30561,
+          "loaded_bytes": 32091812838,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 36516,
+        "query": 12,
+        "wall_ns": 1797119171568230574
+      },
+      {
+        "cache": {
+          "bytes": 32091812838,
+          "entries": 30561,
+          "loaded_bytes": 32091812838,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 36516,
+        "query": 12,
+        "wall_ns": 1797119173183172432
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 12
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 33230331450,
+          "entries": 17277,
+          "loaded_bytes": 33230331450,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 37017,
+        "query": 13,
+        "wall_ns": 1797119185613675343
+      },
+      {
+        "cache": {
+          "bytes": 33230331450,
+          "entries": 17277,
+          "loaded_bytes": 33230331450,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 37017,
+        "query": 13,
+        "wall_ns": 1797119193622868354
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 13
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 53225334008,
+          "entries": 29022,
+          "loaded_bytes": 53225334008,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 37474,
+        "query": 14,
+        "wall_ns": 1797119209256642922
+      },
+      {
+        "cache": {
+          "bytes": 53225334008,
+          "entries": 29022,
+          "loaded_bytes": 53225334008,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 37474,
+        "query": 14,
+        "wall_ns": 1797119211237773911
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 14
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 49711057146,
+          "entries": 28487,
+          "loaded_bytes": 49711057146,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 37932,
+        "query": 15,
+        "wall_ns": 1797119225000479441
+      },
+      {
+        "cache": {
+          "bytes": 49711057146,
+          "entries": 28487,
+          "loaded_bytes": 49711057146,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 37932,
+        "query": 15,
+        "wall_ns": 1797119226413174910
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 15
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 2053498204,
+          "entries": 1520,
+          "loaded_bytes": 2053498204,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 38394,
+        "query": 16,
+        "wall_ns": 1797119229837823863
+      },
+      {
+        "cache": {
+          "bytes": 2053498204,
+          "entries": 1520,
+          "loaded_bytes": 2053498204,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 38394,
+        "query": 16,
+        "wall_ns": 1797119230889574875
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 16
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 45369476344,
+          "entries": 23240,
+          "loaded_bytes": 45369476344,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 38902,
+        "query": 17,
+        "wall_ns": 1797119244063073247
+      },
+      {
+        "cache": {
+          "bytes": 45369476344,
+          "entries": 23240,
+          "loaded_bytes": 45369476344,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 38902,
+        "query": 17,
+        "wall_ns": 1797119245689048673
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 17
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 20642939558,
+          "entries": 19804,
+          "loaded_bytes": 20642939558,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 39362,
+        "query": 18,
+        "wall_ns": 1797119256814309631
+      },
+      {
+        "cache": {
+          "bytes": 20642939558,
+          "entries": 19804,
+          "loaded_bytes": 20642939558,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 39362,
+        "query": 18,
+        "wall_ns": 1797119262941566440
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 18
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 52356793592,
+          "entries": 34520,
+          "loaded_bytes": 52356793592,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 39842,
+        "query": 19,
+        "wall_ns": 1797119277375181731
+      },
+      {
+        "cache": {
+          "bytes": 52356793592,
+          "entries": 34520,
+          "loaded_bytes": 52356793592,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 39842,
+        "query": 19,
+        "wall_ns": 1797119279015912270
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 19
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 60785584584,
+          "entries": 35931,
+          "loaded_bytes": 60785584584,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 40322,
+        "query": 20,
+        "wall_ns": 1797119296354000601
+      },
+      {
+        "cache": {
+          "bytes": 60785584584,
+          "entries": 35931,
+          "loaded_bytes": 60785584584,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 40322,
+        "query": 20,
+        "wall_ns": 1797119298160218505
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 20
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 39389955046,
+          "entries": 30605,
+          "loaded_bytes": 39389955046,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 40792,
+        "query": 21,
+        "wall_ns": 1797119316271262113
+      },
+      {
+        "cache": {
+          "bytes": 39389955046,
+          "entries": 30605,
+          "loaded_bytes": 39389955046,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 40792,
+        "query": 21,
+        "wall_ns": 1797119324150354841
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 21
+  },
+  {
+    "after": [
+      {
+        "cache": {
+          "bytes": 8310320698,
+          "entries": 4675,
+          "loaded_bytes": 8310320698,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 1,
+        "pid": 41348,
+        "query": 22,
+        "wall_ns": 1797119329407874324
+      },
+      {
+        "cache": {
+          "bytes": 8310320698,
+          "entries": 4675,
+          "loaded_bytes": 8310320698,
+          "spilled_bytes": 0
+        },
+        "event": "cache_snapshot",
+        "iteration": 2,
+        "pid": 41348,
+        "query": 22,
+        "wall_ns": 1797119331261021518
+      }
+    ],
+    "before": {
+      "bytes": 1590414,
+      "entries": 8,
+      "loaded_bytes": 1590414,
+      "spilled_bytes": 0
+    },
+    "query": 22
+  }
+]

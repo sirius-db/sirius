@@ -1,0 +1,47 @@
+{
+  "core_commit": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+  "engine": "DuckDB 2.0.0",
+  "external_file_cache": true,
+  "instance_types": [
+    "m9gd.8xlarge",
+    "m9gd.16xlarge",
+    "m9gd.24xlarge",
+    "m9gd.48xlarge"
+  ],
+  "master_archive": {
+    "basename": "m9gd-matrix-native64k-20261212-saved-results.tar.gz",
+    "bytes": 814134200,
+    "files": 537,
+    "resolved_combinations": 15,
+    "sha256": "97fcb13397caad7bbc6a93872cb2dfa247c12f6312563b8df9fa27033a2f47d4",
+    "verified_measurements": 584
+  },
+  "matrix_original_package_files_verified": 536,
+  "matrix_validated_measurements": 584,
+  "measured_matrix_date": "2026-12-12",
+  "parquet_metadata_cache": true,
+  "previous_24xlarge_date": "2026-11-25",
+  "previous_24xlarge_measurements": 220,
+  "published_date": "2026-12-14",
+  "scales": [
+    100,
+    300,
+    1000,
+    3000,
+    10000
+  ],
+  "source_sha256": {
+    "24xlarge/sf100.json": "384bcf01cf4dca1348baea5958287f4f1d1fc8c9dd4aeab346bb092e02f79485",
+    "24xlarge/sf1000.json": "3b237dad7aeb05a588c94112e384b521345a248dd19348d155ca53fb0c0c2931",
+    "24xlarge/sf10000.json": "9c75648e4d26c263db7e29478c9d47b8e0f8cdff3ab96d071b80171029f51b0a",
+    "24xlarge/sf300.json": "72562690f14eb0fcd33446b859ee48ffaffe0c2935854abb4c457f8433475cc1",
+    "24xlarge/sf3000.json": "6f56e2bbbad1e9bdd90bfeebb4d2662500c0eefd1a7758175628f462b3dc4edf",
+    "matrix/FINAL-VERIFICATION.json": "47ef7ee454fc0799ffb2c79ca42400019b36975493cf3f583c00c9b8fa34ce2a",
+    "matrix/PACKAGE-SHA256.json": "0e37f6b7d2ec517de9d842f5f6615d9078b4d1f9c73e4fbc388f00039e79e3d3",
+    "matrix/RUN_POLICY.json": "cb5527a1821f3ba5b0427c8586777c522e268d08cbb8baae7bd7971ff500c7d7",
+    "matrix/dataset-receipts.json": "b597353081b40672bbe59ae98aeb255b16e1979bac281baae7633fe7456ed37a",
+    "matrix/per-query.csv": "9fd481657ee6af91d675eddd8d53df4252ec65592b1e9b3ef5d6d06053264529"
+  },
+  "timezone": "America/Chicago",
+  "validated_measurements": 804
+}

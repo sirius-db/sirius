@@ -1,0 +1,97 @@
+{
+  "all_available_correct": true,
+  "both_caches_enabled": true,
+  "complete": false,
+  "correct": 12,
+  "failures": [
+    {
+      "exit_code": -9,
+      "linux_oom_kill": true,
+      "missing": [
+        2
+      ],
+      "query": 3,
+      "stopped_by_user_policy": false,
+      "timed_out": false
+    },
+    {
+      "exit_code": -9,
+      "linux_oom_kill": true,
+      "missing": [
+        2
+      ],
+      "query": 5,
+      "stopped_by_user_policy": false,
+      "timed_out": false
+    },
+    {
+      "exit_code": -9,
+      "linux_oom_kill": true,
+      "missing": [
+        2
+      ],
+      "query": 7,
+      "stopped_by_user_policy": false,
+      "timed_out": false
+    },
+    {
+      "exit_code": -9,
+      "linux_oom_kill": true,
+      "missing": [
+        2
+      ],
+      "query": 8,
+      "stopped_by_user_policy": false,
+      "timed_out": false
+    },
+    {
+      "exit_code": -9,
+      "linux_oom_kill": false,
+      "missing": [
+        1,
+        2
+      ],
+      "query": 9,
+      "stopped_by_user_policy": true,
+      "timed_out": false
+    }
+  ],
+  "forfeited": true,
+  "fresh_processes": 9,
+  "measured": 12,
+  "memory_limit": "100.4 GiB",
+  "os_cache_clears": 9,
+  "page_size": 65536,
+  "requested": 44,
+  "scale_factor": 3000,
+  "size": 8,
+  "threads": 32,
+  "totals": [
+    {
+      "available_sum_s": 609.1132304149999,
+      "iteration": 1,
+      "queries": 8,
+      "sum_s": null
+    },
+    {
+      "available_sum_s": 44.1944583239997,
+      "iteration": 2,
+      "queries": 4,
+      "sum_s": null
+    }
+  ],
+  "user_policy": {
+    "failed_scale": 3000,
+    "first_failed_query": 3,
+    "forfeited_scales": [
+      3000,
+      10000
+    ],
+    "instance_retained": true,
+    "policy": "Forfeit failed scale and all larger scales on this instance; retain all evidence; no retries",
+    "skipped_scales": [
+      10000
+    ],
+    "stopped_at_utc": "2026-12-13T00:09:42Z"
+  }
+}

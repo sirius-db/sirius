@@ -1,0 +1,39 @@
+{
+  "compile_commands_sha256": "6bd2b02460e4dd99ebbec6fa82b95b76801b7b0f2fa810673e2bffe82cc9d5b2",
+  "core_commit": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+  "cores": 32,
+  "defaults": {
+    "enable_external_file_cache": "true",
+    "memory_limit": "100.4 GiB",
+    "parquet_metadata_cache": "false",
+    "threads": "32"
+  },
+  "execution_compile_samples": [
+    {
+      "command": "/usr/bin/g++ -DDUCKDB -DDUCKDB_BUILD_LIBRARY -DDUCKDB_HAVE_FDATASYNC=1 -DDUCKDB_MAIN_LIBRARY -DDUCKDB_MAJOR_VERSION=2 -DDUCKDB_MINOR_VERSION=0 -DDUCKDB_PATCH_VERSION=0 -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/src/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fsst -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fmt/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/hyperloglog -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fastpforlib -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/skiplist -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/ska_sort -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fast_float -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/re2 -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/miniz -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/utf8proc/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/concurrentqueue -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/pcg -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/pdqsort -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/tdigest -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/mbedtls/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/httplib -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/jaro_winkler -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/vergesort -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/yyjson/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/zstd/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/jemalloc/include  -mcpu=native -DDUCKDB_ENABLE_JEMALLOC -O3 -DNDEBUG -ffunction-sections -fdata-sections -O3 -DNDEBUG   -std=c++17 -fPIC -o duckdb/src/execution/CMakeFiles/duckdb_execution.dir/ub_duckdb_execution.cpp.o -c /mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311/duckdb/src/execution/ub_duckdb_execution.cpp",
+      "directory": "/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311",
+      "file": "/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311/duckdb/src/execution/ub_duckdb_execution.cpp",
+      "output": "/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311/duckdb/src/execution/CMakeFiles/duckdb_execution.dir/ub_duckdb_execution.cpp.o"
+    },
+    {
+      "command": "/usr/bin/g++ -DDUCKDB -DDUCKDB_BUILD_LIBRARY -DDUCKDB_HAVE_FDATASYNC=1 -DDUCKDB_MAIN_LIBRARY -DDUCKDB_MAJOR_VERSION=2 -DDUCKDB_MINOR_VERSION=0 -DDUCKDB_PATCH_VERSION=0 -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/src/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fsst -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fmt/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/hyperloglog -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fastpforlib -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/skiplist -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/ska_sort -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/fast_float -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/re2 -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/miniz -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/utf8proc/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/concurrentqueue -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/pcg -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/pdqsort -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/tdigest -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/mbedtls/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/httplib -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/jaro_winkler -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/vergesort -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/yyjson/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/zstd/include -I/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/external/duckdb/third_party/jemalloc/include  -mcpu=native -DDUCKDB_ENABLE_JEMALLOC -O3 -DNDEBUG -ffunction-sections -fdata-sections -O3 -DNDEBUG   -std=c++17 -fPIC -o duckdb/src/execution/expression_executor/CMakeFiles/duckdb_expression_executor.dir/ub_duckdb_expression_executor.cpp.o -c /mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311/duckdb/src/execution/expression_executor/ub_duckdb_expression_executor.cpp",
+      "directory": "/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311",
+      "file": "/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311/duckdb/src/execution/expression_executor/ub_duckdb_expression_executor.cpp",
+      "output": "/mnt/nvme/builds/duckdb-native64k-20261212/duckdb-python/build/cpython-311/duckdb/src/execution/expression_executor/CMakeFiles/duckdb_expression_executor.dir/ub_duckdb_expression_executor.cpp.o"
+    }
+  ],
+  "kernel": "6.12.115-native64k-exp-20261125",
+  "module_path": "/home/ec2-user/m9gd-matrix-native64k-20261212/native-venv/lib64/python3.11/site-packages/_duckdb.cpython-311-aarch64-linux-gnu.so",
+  "module_sha256": "294c125349fb39071d297022a556d339a669a66b9fea59f76ea76fe4c7b6c1d1",
+  "native_arch_on": true,
+  "native_mcpu_verified": true,
+  "page_size": 65536,
+  "python_commit": "83c719961098611e769dc4bab0bda2bf149a2d1e",
+  "version": [
+    [
+      "v2.0.0",
+      "d54cbbe3df",
+      "Cyanoptera"
+    ]
+  ]
+}

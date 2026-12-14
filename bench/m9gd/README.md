@@ -17,3 +17,9 @@ The November 25 SF100–SF10000 selections use a native Release build and a
 **Q12 uses a 256 GiB memory limit**, while other queries use 296.7 GiB.
 That selection is not a uniform-memory full-suite run. The earlier 4 KiB
 baseline remains preserved in its dated folder.
+
+The [December 12 instance matrix](duckdb-2.0-s3/results/20261212-instance-matrix/RESULTS.md),
+published December 14, additionally saves m9gd.8xlarge, 16xlarge and 48xlarge
+results alongside the prior 24xlarge reference. It includes both iteration sums,
+per-query timings, exact settings, source/build/archive fingerprints and OOM
+cutoff evidence; external-file and metadata caches remain enabled.

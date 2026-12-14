@@ -1,0 +1,99 @@
+[
+  {
+    "bytes": 27679630327,
+    "files": 14,
+    "manifests": [
+      "datasets/tpch_sf100_plus2201_20261020/generation-manifest.jsonl"
+    ],
+    "prefix": "datasets/tpch_sf100_plus2201_20261020",
+    "scale_factor": 100,
+    "table_files": {
+      "customer": 1,
+      "lineitem": 6,
+      "nation": 1,
+      "orders": 2,
+      "part": 1,
+      "partsupp": 1,
+      "region": 1,
+      "supplier": 1
+    }
+  },
+  {
+    "bytes": 84134567274,
+    "files": 31,
+    "manifests": [
+      "datasets/tpch_sf300_plus2201_20261020/generation-manifest.jsonl"
+    ],
+    "prefix": "datasets/tpch_sf300_plus2201_20261020",
+    "scale_factor": 300,
+    "table_files": {
+      "customer": 1,
+      "lineitem": 18,
+      "nation": 1,
+      "orders": 5,
+      "part": 1,
+      "partsupp": 3,
+      "region": 1,
+      "supplier": 1
+    }
+  },
+  {
+    "bytes": 284000351092,
+    "files": 90,
+    "manifests": [
+      "datasets/tpch_sf1000/manifest.json"
+    ],
+    "prefix": "datasets/tpch_sf1000",
+    "scale_factor": 1000,
+    "table_files": {
+      "customer": 2,
+      "lineitem": 60,
+      "nation": 1,
+      "orders": 15,
+      "part": 2,
+      "partsupp": 8,
+      "region": 1,
+      "supplier": 1
+    }
+  },
+  {
+    "bytes": 860695195091,
+    "files": 263,
+    "manifests": [
+      "datasets/tpch_sf3000_regenerated/generation-manifest.jsonl",
+      "datasets/tpch_sf3000_regenerated/manifest.json"
+    ],
+    "prefix": "datasets/tpch_sf3000_regenerated",
+    "scale_factor": 3000,
+    "table_files": {
+      "customer": 5,
+      "lineitem": 180,
+      "nation": 1,
+      "orders": 45,
+      "part": 6,
+      "partsupp": 24,
+      "region": 1,
+      "supplier": 1
+    }
+  },
+  {
+    "bytes": 2905868752031,
+    "files": 868,
+    "manifests": [
+      "datasets/tpch_sf10000_regenerated/generation-manifest.jsonl",
+      "datasets/tpch_sf10000_regenerated/manifest.json"
+    ],
+    "prefix": "datasets/tpch_sf10000_regenerated",
+    "scale_factor": 10000,
+    "table_files": {
+      "customer": 15,
+      "lineitem": 600,
+      "nation": 1,
+      "orders": 150,
+      "part": 20,
+      "partsupp": 80,
+      "region": 1,
+      "supplier": 1
+    }
+  }
+]
