@@ -19,6 +19,7 @@
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_merge_sort.hpp"
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_ghost_slice.hpp"
 #include "op/sirius_physical_window_index.hpp"
 #include "op/window/framed.hpp"
 #include "op/window/range_index.hpp"
@@ -34,6 +35,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -121,8 +123,7 @@ std::vector<std::int32_t> reference_frame_members(std::vector<test_row> const& r
                                                   bool partitioned,
                                                   cudf::order dir,
                                                   cudf::null_order nulls,
-                                                  window_frame const& frame,
-                                                  std::int64_t detached_shift = 0)
+                                                  window_frame const& frame)
 {
   auto const same_grp = [&](std::size_t a, std::size_t b) {
     return !partitioned || rows[a].group == rows[b].group;
@@ -143,24 +144,15 @@ std::vector<std::int32_t> reference_frame_members(std::vector<test_row> const& r
   };
 
   if (frame.unit == frame_unit::rows) {
-    auto const rel = [](frame_bound const& b, bool is_start) -> std::optional<std::int64_t> {
+    auto const rel = [](frame_bound const& b) -> std::optional<std::int64_t> {
       if (std::holds_alternative<frame_unbounded>(b)) { return std::nullopt; }
       if (std::holds_alternative<frame_current_row>(b)) { return 0; }
       auto const& off = std::get<frame_row_offset>(b);
       return off.preceding ? -off.rows : off.rows;
     };
-    auto s_rel = rel(frame.start, true);
-    auto e_rel = rel(frame.end, false);
+    auto const s_rel = rel(frame.start);
+    auto const e_rel = rel(frame.end);
     if (s_rel && e_rel && *s_rel > *e_rel) { return {}; }
-    if (detached_shift != 0 && s_rel && e_rel) {
-      if (*e_rel < 0) {
-        *s_rel += detached_shift;
-        *e_rel += detached_shift;
-      } else {
-        *s_rel -= detached_shift;
-        *e_rel -= detached_shift;
-      }
-    }
     std::int64_t const cur = static_cast<std::int64_t>(row_idx);
     std::int64_t const gb  = static_cast<std::int64_t>(grp_begin);
     std::int64_t const ge  = static_cast<std::int64_t>(grp_end);
@@ -207,19 +199,19 @@ std::vector<std::int32_t> reference_frame_members(std::vector<test_row> const& r
       continue;
     }
     if (s_ep.type != framed_window_plan::range_endpoint::kind::unbounded) {
-      auto const lo_k = offset_range_endpoint_value(cur_k, s_ep, true, dir);
       if (cur_k.is_null()) {
         if (!cand_k.is_null()) { continue; }
       } else {
-        if (cand_k.is_null() || cmp_k(cand_k, lo_k) < 0) { continue; }
+        auto const lo_k = offset_range_endpoint_value(cur_k, s_ep, true, dir);
+        if (!lo_k || cand_k.is_null() || cmp_k(cand_k, *lo_k) < 0) { continue; }
       }
     }
     if (e_ep.type != framed_window_plan::range_endpoint::kind::unbounded) {
-      auto const hi_k = offset_range_endpoint_value(cur_k, e_ep, false, dir);
       if (cur_k.is_null()) {
         if (!cand_k.is_null()) { continue; }
       } else {
-        if (cand_k.is_null() || cmp_k(cand_k, hi_k) > 0) { continue; }
+        auto const hi_k = offset_range_endpoint_value(cur_k, e_ep, false, dir);
+        if (!hi_k || cand_k.is_null() || cmp_k(cand_k, *hi_k) > 0) { continue; }
       }
     }
     members.push_back(rows[j].row_id);
@@ -271,7 +263,6 @@ TEST_CASE(
                                    stream,
                                    sirius::telemetry::batch_telemetry_info{});
   };
-  // Partition 1 gets two slices to merge; partition 3 gets one; partition 5 gets one.
   sort_repo.add_data_batch(make_batch({{0, 1, 10}, {2, 1, 20}}), 1);
   sort_repo.add_data_batch(make_batch({{1, 1, 15}}), 1);
   sort_repo.add_data_batch(make_batch({{3, 1, 20}, {4, 1, std::nullopt}}), 3);
@@ -282,21 +273,17 @@ TEST_CASE(
   merge_port->type = MemoryBarrierType::FULL;
   merge_ptr->add_port("default", std::move(merge_port));
 
-  // Wire ordered repository into a consumer WINDOW.
   auto const i32 = cudf::data_type{cudf::type_id::INT32};
   auto plan      = plan_framed_window(
     {i32, i32, i32}, {1}, key_spec.order, {{aggregate_id::count_star, 0, default_window_frame()}});
-  auto out_types = types;
-  out_types.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
-  sirius_physical_window consumer(out_types, types, 3, plan, 6, framed_cut_mode::full_key);
+  sirius_physical_window_ghost_slice slicer(types, 6, plan, index);
   cucascade::shared_data_repository ordered_repo;
-  auto window_port  = std::make_unique<sirius_physical_operator::port>();
-  window_port->repo = &ordered_repo;
-  window_port->type = MemoryBarrierType::FULL;
-  consumer.add_port("default", std::move(window_port));
-  index_op.add_next_port_after_sink({&consumer, "default", {}});
+  auto slice_port  = std::make_unique<sirius_physical_operator::port>();
+  slice_port->repo = &ordered_repo;
+  slice_port->type = MemoryBarrierType::FULL;
+  slicer.add_port("default", std::move(slice_port));
+  index_op.add_next_port_after_sink({&slicer, "default", {}});
 
-  // Execute tasks out of position order and simulate a retry on position 3 before sink.
   std::vector<std::unique_ptr<operator_data>> tasks;
   while (auto task_in = merge_ptr->get_next_task_input_data()) {
     tasks.push_back(std::move(task_in));
@@ -307,10 +294,7 @@ TEST_CASE(
     dynamic_cast<pipelineable_operator_data&>(*tasks[idx]).prepare_for_processing(&space, stream);
     auto merged = merge_ptr->execute(*tasks[idx], stream);
     dynamic_cast<pipelineable_operator_data&>(*merged).prepare_for_processing(&space, stream);
-    if (idx == 1U) {
-      // Simulate a retry overwriting descriptor at position 3 before publication.
-      (void)index_op.execute(*merged, stream);
-    }
+    if (idx == 1U) { (void)index_op.execute(*merged, stream); }
     auto indexed = index_op.execute(*merged, stream);
     index_op.sink(*indexed, stream);
   }
@@ -330,84 +314,161 @@ TEST_CASE(
   CHECK(descs[2].rows == 1);
 }
 
-TEST_CASE("repository claims skip unreachable gap batches and pop on the final claimant",
-          "[window][window_index][gpu]")
+TEST_CASE(
+  "ghost slicer skips unreachable gap batches, drops empty sparse slices and evaluates in "
+  "parallel order",
+  "[window][window_index][gpu]")
 {
   auto manager = sirius::test::operator_utils::initialize_memory_manager();
   auto& space  = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
   auto mr      = sirius::test::operator_utils::get_resource_ref(space);
   auto stream  = space.acquire_stream();
 
-  // Four single-group batches on ascending key:
-  // pos 10: [0, 10]
-  // pos 20: [50, 60]   (gap for pos 40's displaced 100..90 PRECEDING frame)
-  // pos 30: [70, 80]   (sparse boundary: bbox [70, 80] overlaps [5, 15]? No; let pos 10 be [0, 12]
-  //                     and pos 15 be [8, 40] where keys are {8, 40} so [10, 20] trims empty!)
-  // pos 40: [100, 105]
+  // Schema: [payload_unused, arg, order_key] so active_slots = {1, 2} < prepared width 3.
   auto const i32 = cudf::data_type{cudf::type_id::INT32};
-  window_order const order{{1}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
-  window_frame const displaced{
+  window_order const order{{2}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
+  window_frame const sparse_f{
     frame_unit::range, frame_range_offset{90, true}, frame_range_offset{85, true}};
-  auto const plan = plan_framed_window({i32, i32}, {}, order, {{aggregate_id::sum, 0, displaced}});
+  window_frame const hit_f{
+    frame_unit::range, frame_range_offset{55, true}, frame_range_offset{45, true}};
+  auto const plan = plan_framed_window(
+    {i32, i32, i32}, {}, order, {{aggregate_id::sum, 1, sparse_f}, {aggregate_id::sum, 1, hit_f}});
 
-  auto const kv = [&](std::int32_t v) -> window_key_tuple { return {{i32, v}}; };
-  std::vector<window_range_descriptor> const descs{
-    {10, 2, 64, kv(0), kv(12)},     // batch 0: overlaps [10, 20]
-    {15, 2, 64, kv(8), kv(40)},     // batch 1: bbox [8, 40] overlaps [10, 20], even if sparse!
-    {25, 2, 64, kv(50), kv(60)},    // batch 2: wholly in the gap for cursor 3 ([100, 105])
-    {40, 2, 64, kv(100), kv(105)},  // batch 3: cursor wants [10, 20] -> claims {0, 1, 3}, skips 2!
+  // Five globally sorted batches for cursor 4 ([100, 105]):
+  // batch 0 (pos 10): keys {0, 8}      -> below [10, 20], skipped at host planning time
+  // batch 1 (pos 15): keys {9, 40}     -> bbox [9, 40] overlaps [10, 20], GPU search trims to 0
+  // batch 2 (pos 20): keys {50, 55}    -> inside [45, 60] for `hit_f`, keeps 2 active-column rows
+  // batch 3 (pos 25): keys {70, 80}    -> wholly in gap (60, 100), skipped at host planning time
+  // batch 4 (pos 40): keys {100, 105}  -> cursor 4
+  std::vector<std::pair<std::size_t, std::vector<test_row>>> const input_batches{
+    {10, {{900, 11, 0}, {901, 22, 8}}},
+    {15, {{902, 33, 9}, {903, 44, 40}}},
+    {20, {{904, 55, 50}, {905, 66, 55}}},
+    {25, {{906, 77, 70}, {907, 88, 80}}},
+    {40, {{908, 99, 100}, {909, 110, 105}}},
   };
 
-  window_repository_claims claims(descs, plan);
-  REQUIRE(claims.num_primaries() == 4);
-  // Cursor 3 ([100, 105]) needs keys [10, 20]: claims batches 0, 1, and itself (3), NOT batch 2!
-  CHECK(std::vector<std::size_t>(claims.claimed_batches_for(3).begin(),
-                                 claims.claimed_batches_for(3).end()) ==
-        std::vector<std::size_t>{0, 1, 3});
-  // Batch 2 is claimed ONLY by its own primary task 2.
-  CHECK(claims.initial_claim_count(2) == 1);
-  // Batches 0 and 1 are claimed by themselves and by cursor 3.
-  CHECK(claims.initial_claim_count(0) == 2);
-  CHECK(claims.initial_claim_count(1) == 2);
+  duckdb::vector<sirius::logical_type> const prepared{
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::INTEGER)};
+  duckdb::vector<sirius::logical_type> const output_types{
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::HUGEINT),
+    sirius::logical_type::make(sirius::type_id::HUGEINT)};
 
-  cucascade::shared_data_repository repo;
-  for (auto const& d : descs) {
-    auto b = sirius::make_data_batch(
-      make_test_table({{1, 0, 1}, {2, 0, 2}}, /*partitioned=*/false, stream, mr),
-      space,
-      stream,
-      sirius::telemetry::batch_telemetry_info{});
-    repo.add_data_batch_at_position(b, d.position);
+  auto index = std::make_shared<window_range_index>();
+  sirius_physical_window_index index_op(prepared, 10, window_key_spec{{}, order}, {}, index);
+  sirius_physical_window_ghost_slice slicer(prepared, 10, plan, index);
+  sirius_physical_window window(output_types, prepared, 2, plan, 10, framed_cut_mode::full_key);
+
+  cucascade::shared_data_repository indexed_repo;
+  cucascade::shared_data_repository sliced_repo;
+  {
+    auto p  = std::make_unique<sirius_physical_operator::port>();
+    p->repo = &indexed_repo;
+    p->type = MemoryBarrierType::FULL;
+    slicer.add_port("default", std::move(p));
+    index_op.add_next_port_after_sink({&slicer, "default", {}});
   }
-  REQUIRE(repo.total_size() == 4);
+  {
+    auto p  = std::make_unique<sirius_physical_operator::port>();
+    p->repo = &sliced_repo;
+    p->type = MemoryBarrierType::FULL;
+    window.add_port("default", std::move(p));
+    slicer.add_next_port_after_sink({&window, "default", {}});
+  }
 
-  // Claim primary 0: batch 0 still has 1 remaining claim (from primary 3), so pos 10 stays!
-  auto c0 = claims.claim_next(repo);
-  REQUIRE(c0.has_value());
-  CHECK(c0->neighbours.empty());
-  CHECK(repo.get_data_batch_by_position(10) != nullptr);
+  std::vector<test_row> all_rows;
+  for (auto const& [pos, b_rows] : input_batches) {
+    all_rows.insert(all_rows.end(), b_rows.begin(), b_rows.end());
+    auto batch = sirius::make_data_batch(make_test_table(b_rows, /*partitioned=*/true, stream, mr),
+                                         space,
+                                         stream,
+                                         sirius::telemetry::batch_telemetry_info{});
+    pipelineable_operator_data in({batch}, pos);
+    in.prepare_for_processing(&space, stream);
+    auto out = index_op.execute(in, stream);
+    index_op.sink(*out, stream);
+  }
 
-  // Claim primary 1: pos 15 stays for primary 3.
-  auto c1 = claims.claim_next(repo);
-  REQUIRE(c1.has_value());
-  CHECK(repo.get_data_batch_by_position(15) != nullptr);
+  // Batches 0 and 3 (gaps) have no outgoing ghost targets for cursor 4; batches 1 and 2 target 4.
+  index->finalize();
+  auto const source_plans = build_source_ghost_plans(index->descriptors(), plan);
+  REQUIRE(source_plans.size() == 5);
+  auto const targets_4 = [](std::vector<window_target_slice_plan> const& plans) {
+    return std::any_of(
+      plans.begin(), plans.end(), [](auto const& t) { return t.target_primary == 4; });
+  };
+  CHECK_FALSE(targets_4(source_plans[0]));
+  CHECK(targets_4(source_plans[1]));
+  CHECK(targets_4(source_plans[2]));
+  CHECK_FALSE(targets_4(source_plans[3]));
+  CHECK_FALSE(targets_4(source_plans[4]));
 
-  // Claim primary 2: batch 2 had only 1 claim, so pos 25 is popped immediately!
-  auto c2 = claims.claim_next(repo);
-  REQUIRE(c2.has_value());
-  CHECK(repo.get_data_batch_by_position(25) == nullptr);
+  // Claim all 5 source tasks and execute them in scrambled order `{3, 4, 1, 0, 2}`.
+  std::vector<std::unique_ptr<operator_data>> slice_tasks;
+  while (auto task_in = slicer.get_next_task_input_data()) {
+    slice_tasks.push_back(std::move(task_in));
+  }
+  REQUIRE(slice_tasks.size() == 5);
+  CHECK(indexed_repo.all_empty());
 
-  // Claim primary 3: pops pos 10, pos 15, and pos 40, leaving the repository completely empty!
-  auto c3 = claims.claim_next(repo);
-  REQUIRE(c3.has_value());
-  REQUIRE(c3->neighbours.size() == 2);
-  CHECK(c3->neighbours[0].first == 0);
-  CHECK(c3->neighbours[1].first == 1);
-  CHECK(repo.all_empty());
-  CHECK_FALSE(claims.claim_next(repo).has_value());
+  for (std::size_t idx : {3U, 4U, 1U, 0U, 2U}) {
+    dynamic_cast<pipelineable_operator_data&>(*slice_tasks[idx])
+      .prepare_for_processing(&space, stream);
+    auto out = slicer.execute(*slice_tasks[idx], stream);
+    slicer.sink(*out, stream);
+  }
+
+  // Batch 1's sparse key range [10, 20] trimmed to 0 rows, so partition 4 holds only position 2
+  // (active-only 2-column ghost from batch 2) and position 4 (3-column primary).
+  REQUIRE(sliced_repo.num_partitions() == 5);
+  CHECK(sliced_repo.get_positions(4) == std::vector<std::size_t>{2, 4});
+  {
+    auto ghost_handle = sliced_repo.get_data_batch_by_position(2, 4)->to_read_only();
+    auto const gv     = sirius::get_cudf_table_view(ghost_handle);
+    CHECK(gv.num_columns() == 2);
+    CHECK(gv.num_rows() == 2);
+  }
+
+  // Drain all 5 window tasks and compare with uncut evaluation.
+  std::vector<cudf::table_view> out_views;
+  std::vector<cucascade::read_only_data_batch> keep_alive;
+  while (auto win_in = window.get_next_task_input_data()) {
+    dynamic_cast<pipelineable_operator_data&>(*win_in).prepare_for_processing(&space, stream);
+    auto win_out = window.execute(*win_in, stream);
+    auto ro      = dynamic_cast<pipelineable_operator_data&>(*win_out).get_read_only_batches();
+    REQUIRE(ro.size() == 1);
+    out_views.push_back(sirius::get_cudf_table_view(ro[0]));
+    keep_alive.push_back(std::move(ro[0]));
+  }
+  CHECK(sliced_repo.all_empty());
+  auto combined = cudf::concatenate(out_views, stream, mr);
+
+  auto uncut      = make_test_table(all_rows, /*partitioned=*/true, stream, mr);
+  auto uncut_eval = evaluate_framed_window(plan, uncut->view(), stream, mr);
+  CHECK(sirius::test::operator_utils::copy_column_to_host<std::int32_t>(combined->view().column(0),
+                                                                        stream) ==
+        sirius::test::operator_utils::copy_column_to_host<std::int32_t>(uncut->view().column(0),
+                                                                        stream));
+  for (cudf::size_type c = 0; c < 2; ++c) {
+    auto const actual_col = combined->view().column(2 + c);
+    auto const exp_col    = uncut_eval->view().column(c);
+    auto const valid      = sirius::test::operator_utils::copy_validity_to_host(exp_col);
+    CHECK(sirius::test::operator_utils::copy_validity_to_host(actual_col) == valid);
+    auto const actual_sum =
+      sirius::test::operator_utils::copy_column_to_host<__int128_t>(actual_col, stream);
+    auto const expected_sum =
+      sirius::test::operator_utils::copy_column_to_host<__int128_t>(exp_col, stream);
+    for (std::size_t r = 0; r < valid.size(); ++r) {
+      if (valid[r]) { CHECK(actual_sum[r] == expected_sum[r]); }
+    }
+  }
 }
 
-TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut placements",
+TEST_CASE("planned ghost slices preserve exact frame-member row IDs across cut placements",
           "[window][window_index][gpu]")
 {
   auto manager = sirius::test::operator_utils::initialize_memory_manager();
@@ -418,15 +479,12 @@ TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut
   auto const partitioned = GENERATE(false, true);
   auto const descending  = GENERATE(false, true);
   auto const nulls_first = GENERATE(false, true);
-  auto const detached    = GENERATE(false, true);
-  CAPTURE(partitioned, descending, nulls_first, detached);
+  CAPTURE(partitioned, descending, nulls_first);
 
   auto const dir = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
   auto const nulls =
     (nulls_first != descending) ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
 
-  // Build a 12-row dataset with sparse keys, duplicate peer runs, NULL order keys, and (when
-  // partitioned) NULL and multi-group partitions so cuts hit mixed-group cursors and peer runs.
   std::vector<test_row> rows{
     {0, std::nullopt, std::nullopt},
     {0, std::nullopt, 10},
@@ -469,8 +527,6 @@ TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut
     rows[i].row_id = static_cast<std::int32_t>(100 + i);
   }
 
-  // Sibling frames: unbounded, bounded, peer-only, offset RANGE (including displaced and reversed),
-  // and ROWS (bounded, displaced preceding/following, and reversed).
   std::vector<window_frame> const frames{
     {frame_unit::range, frame_unbounded{}, frame_current_row{}},
     {frame_unit::range, frame_current_row{}, frame_unbounded{}},
@@ -487,8 +543,6 @@ TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut
   std::vector<cudf::data_type> input_types{i32, i32};
   if (partitioned) { input_types.push_back(i32); }
 
-  // Check both multi-sibling union plans and isolated displaced frames (so gap skipping is tested
-  // without a wider sibling filling the gap, as well as with siblings filling it).
   std::vector<std::vector<window_frame>> const frame_bundles{
     frames,
     {{frame_unit::range, frame_range_offset{35, true}, frame_range_offset{20, true}}},
@@ -499,8 +553,6 @@ TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut
   auto uncut_device   = make_test_table(rows, partitioned, stream, mr);
   std::size_t const n = rows.size();
 
-  // Enumerate cut placements: single batch, all 1-cut splits, and representative 2-cut and 3-cut
-  // splits (including 1-row batches, peer-splitting cuts, and mixed-group batches).
   std::vector<std::vector<cudf::size_type>> cut_sets;
   cut_sets.push_back({0, static_cast<cudf::size_type>(n)});
   for (cudf::size_type c1 = 1; c1 < static_cast<cudf::size_type>(n); ++c1) {
@@ -532,79 +584,76 @@ TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut
         auto view = cudf::slice(uncut_device->view(), {cuts[b], cuts[b + 1]}, stream).front();
         batch_views.push_back(view);
         auto [fk, lk] = extract_endpoint_keys(view, full_cols, 0, view.num_rows(), stream, mr);
-        // Leave intentional position gaps (`b * 3 + 1`) to exercise sparse range positions.
         index.record({b * 3 + 1, view.num_rows(), 64, std::move(fk), std::move(lk)});
       }
       index.finalize();
-      auto const descs = index.descriptors();
-      REQUIRE(descs.size() == num_batches);
+      auto const descs        = index.descriptors();
+      auto const source_plans = build_source_ghost_plans(descs, plan);
+
+      // Simulate WINDOW_GHOST_SLICE from the source-batch perspective into per-primary lists.
+      struct slice_entry {
+        std::size_t source_batch;
+        cudf::size_type begin_row;
+        cudf::size_type end_row;
+      };
+      std::vector<std::vector<slice_entry>> per_primary(num_batches);
+      for (std::size_t b = 0; b < num_batches; ++b) {
+        per_primary[b].push_back({b, 0, descs[b].rows});
+        for (auto const& target : source_plans[b]) {
+          auto const intervals = resolve_batch_slices_on_device(
+            descs[b], target.requests, plan, batch_views[b], stream, mr);
+          for (auto const& [lo, hi] : intervals) {
+            per_primary[target.target_primary].push_back({b, lo, hi});
+          }
+        }
+      }
 
       for (std::size_t primary = 0; primary < num_batches; ++primary) {
-        auto [segments, cursor_seg] = build_cursor_segments(descs, primary);
-        auto const planned = plan_window_interval(std::move(segments), cursor_seg, plan, detached);
+        auto entries = std::move(per_primary[primary]);
+        std::sort(entries.begin(), entries.end(), [](auto const& a, auto const& b) {
+          return a.source_batch != b.source_batch ? a.source_batch < b.source_batch
+                                                  : a.begin_row < b.begin_row;
+        });
 
-        std::vector<window_resolved_slice> resolved_slices;
-        for (auto const b : planned.claimed_batches) {
-          auto per_batch =
-            resolve_batch_slices_on_device(planned, plan, b, batch_views[b], stream, mr);
-          resolved_slices.insert(resolved_slices.end(), per_batch.begin(), per_batch.end());
-        }
-        auto const resolved =
-          finalize_resolved_window_slices(planned, descs, plan, std::move(resolved_slices));
-
-        // Assemble the host rows of the planned concatenation and verify strict source order.
         std::vector<test_row> concat_rows;
         std::vector<cudf::table_view> concat_views;
-        for (auto const& s : resolved.slices) {
-          auto const global_begin = cuts[s.batch_index] + s.begin_row;
-          auto const global_end   = cuts[s.batch_index] + s.end_row;
-          for (auto r = global_begin; r < global_end; ++r) {
+        cudf::size_type cursor_offset = 0;
+        cudf::size_type cursor_rows   = cuts[primary + 1] - cuts[primary];
+        for (auto const& e : entries) {
+          if (e.source_batch < primary) { cursor_offset += (e.end_row - e.begin_row); }
+          for (auto r = cuts[e.source_batch] + e.begin_row; r < cuts[e.source_batch] + e.end_row;
+               ++r) {
             concat_rows.push_back(rows[static_cast<std::size_t>(r)]);
           }
           concat_views.push_back(
-            cudf::slice(batch_views[s.batch_index], {s.begin_row, s.end_row}, stream).front());
+            cudf::slice(batch_views[e.source_batch], {e.begin_row, e.end_row}, stream).front());
         }
         for (std::size_t i = 1; i < concat_rows.size(); ++i) {
           REQUIRE(concat_rows[i - 1].row_id < concat_rows[i].row_id);
         }
-        REQUIRE(resolved.cursor_rows == cuts[primary + 1] - cuts[primary]);
 
-        // Compare exact ordered frame-member row IDs for every cursor row and every sibling frame.
-        for (cudf::size_type c_row = 0; c_row < resolved.cursor_rows; ++c_row) {
+        for (cudf::size_type c_row = 0; c_row < cursor_rows; ++c_row) {
           auto const uncut_idx  = static_cast<std::size_t>(cuts[primary] + c_row);
-          auto const concat_idx = static_cast<std::size_t>(resolved.cursor_offset + c_row);
+          auto const concat_idx = static_cast<std::size_t>(cursor_offset + c_row);
           REQUIRE(concat_rows[concat_idx].row_id == rows[uncut_idx].row_id);
-
           for (std::size_t f_idx = 0; f_idx < plan.frames.size(); ++f_idx) {
             auto const expected_members = reference_frame_members(
               rows, uncut_idx, partitioned, dir, nulls, plan.frames[f_idx].definition);
-            auto const actual_members =
-              reference_frame_members(concat_rows,
-                                      concat_idx,
-                                      partitioned,
-                                      dir,
-                                      nulls,
-                                      plan.frames[f_idx].definition,
-                                      resolved.detached_row_shifts[f_idx]);
+            auto const actual_members = reference_frame_members(
+              concat_rows, concat_idx, partitioned, dir, nulls, plan.frames[f_idx].definition);
             REQUIRE(actual_members == expected_members);
           }
         }
 
-        // Also run the GPU framed evaluator on the concatenated slices and verify exact match!
-        auto concat_table  = cudf::concatenate(concat_views, stream, mr);
-        auto adjusted_plan = apply_detached_row_shifts(plan, resolved.detached_row_shifts);
-        auto concat_eval = evaluate_framed_window(adjusted_plan, concat_table->view(), stream, mr);
+        auto concat_table = cudf::concatenate(concat_views, stream, mr);
+        auto eval         = evaluate_framed_window(
+          plan, concat_table->view(), cursor_offset, cursor_rows, stream, mr);
         for (cudf::size_type out_col = 0; out_col < uncut_eval->num_columns(); ++out_col) {
           auto expected_slice =
             cudf::slice(
               uncut_eval->view().column(out_col), {cuts[primary], cuts[primary + 1]}, stream)
               .front();
-          auto actual_slice =
-            cudf::slice(concat_eval->view().column(out_col),
-                        {resolved.cursor_offset, resolved.cursor_offset + resolved.cursor_rows},
-                        stream)
-              .front();
-          stream.sync();
+          auto actual_slice = eval->view().column(out_col);
           CHECK(sirius::test::operator_utils::copy_validity_to_host(actual_slice) ==
                 sirius::test::operator_utils::copy_validity_to_host(expected_slice));
           auto const actual_vals =
@@ -622,7 +671,7 @@ TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut
 }
 
 TEST_CASE(
-  "full-key framed window subdivides oversized cursors and fails irreducible one-row cursors",
+  "offset RANGE endpoints handle saturation and inward domain overflow without fencepost ghosts",
   "[window][window_index][gpu]")
 {
   auto manager = sirius::test::operator_utils::initialize_memory_manager();
@@ -630,158 +679,56 @@ TEST_CASE(
   auto mr      = sirius::test::operator_utils::get_resource_ref(space);
   auto stream  = space.acquire_stream();
 
-  // Schema: [row_id (payload), group, order_key, arg (hidden)].
-  std::vector<test_row> const rows{
-    {10, 1, 1},
-    {20, 1, 2},
-    {30, 1, 2},
-    {40, 1, 2},
-    {50, 1, 3},
-    {60, 1, 4},
-    {70, 2, 1},
-    {80, 2, 2},
-    {90, 2, 2},
-    {100, 2, 5},
-  };
+  auto const i8  = cudf::data_type{cudf::type_id::INT8};
   auto const i32 = cudf::data_type{cudf::type_id::INT32};
-  window_order const order{{2}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
-  std::vector<framed_aggregate> const aggs{
-    {aggregate_id::sum,
-     0,
-     {frame_unit::rows, frame_row_offset{2, true}, frame_row_offset{1, false}}},
-    {aggregate_id::count_star, 0, {frame_unit::range, frame_unbounded{}, frame_current_row{}}},
-    {aggregate_id::max,
-     0,
-     {frame_unit::rows, frame_row_offset{2, true}, frame_row_offset{1, true}}},
-  };
-  auto const plan = plan_framed_window({i32, i32, i32}, {1}, order, aggs);
 
-  auto uncut_table = make_test_table(rows, /*partitioned=*/true, stream, mr);
-  auto expected    = evaluate_framed_window(plan, uncut_table->view(), stream, mr);
-
-  duckdb::vector<sirius::logical_type> const prepared{
-    sirius::logical_type::make(sirius::type_id::INTEGER),
-    sirius::logical_type::make(sirius::type_id::INTEGER),
-    sirius::logical_type::make(sirius::type_id::INTEGER)};
-  duckdb::vector<sirius::logical_type> const outputs{
-    sirius::logical_type::make(sirius::type_id::INTEGER),
-    sirius::logical_type::make(sirius::type_id::HUGEINT),
-    sirius::logical_type::make(sirius::type_id::BIGINT),
-    sirius::logical_type::make(sirius::type_id::INTEGER)};
-
-  auto run_split_window = [&](std::optional<std::size_t> max_concat_rows,
-                              std::optional<std::size_t> max_cursor_bytes,
-                              std::size_t& out_subdivisions) {
-    sirius_physical_window window(
-      outputs, prepared, /*input_width=*/1, plan, rows.size(), framed_cut_mode::full_key);
-    window.set_max_concatenated_rows_for_testing(max_concat_rows);
-    window.set_max_cursor_bytes_for_testing(max_cursor_bytes);
-
-    window_key_spec const key_spec{{1}, order};
-    sirius_physical_window_index index_op(
-      prepared, rows.size(), key_spec, {}, window.range_index());
-    cucascade::shared_data_repository ordered_repo;
-    auto port  = std::make_unique<sirius_physical_operator::port>();
-    port->repo = &ordered_repo;
-    port->type = MemoryBarrierType::FULL;
-    window.add_port("default", std::move(port));
-    index_op.add_next_port_after_sink({&window, "default", {}});
-
-    // Cut inside both group 1's peer run of key=2 and group 2's peer run of key=2: [0..3), [3..8),
-    // [8..10).
-    std::vector<cudf::size_type> const cuts{0, 3, 8, 10};
-    for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
-      auto slice_view = cudf::slice(uncut_table->view(), {cuts[b], cuts[b + 1]}, stream).front();
-      auto batch = sirius::make_data_batch(std::make_unique<cudf::table>(slice_view, stream, mr),
-                                           space,
-                                           stream,
-                                           sirius::telemetry::batch_telemetry_info{});
-      pipelineable_operator_data in({batch}, b * 2);
-      in.prepare_for_processing(&space, stream);
-      auto indexed = index_op.execute(in, stream);
-      index_op.sink(*indexed, stream);
-    }
-
-    std::vector<cudf::table_view> emitted_views;
-    std::vector<cucascade::read_only_data_batch> keep_alive;
-    while (auto task_in = window.get_next_task_input_data()) {
-      dynamic_cast<pipelineable_operator_data&>(*task_in).prepare_for_processing(&space, stream);
-      auto task_out = window.execute(*task_in, stream);
-      auto ro_list  = dynamic_cast<pipelineable_operator_data&>(*task_out).get_read_only_batches();
-      for (auto& ro : ro_list) {
-        emitted_views.push_back(sirius::get_cudf_table_view(ro));
-        keep_alive.push_back(std::move(ro));
-      }
-    }
-    REQUIRE(ordered_repo.all_empty());
-    out_subdivisions = window.subdivision_count();
-    return cudf::concatenate(emitted_views, stream, mr);
-  };
-
-  SECTION("row-limit cap subdivides multi-row cursors and matches uncut output in order")
+  SECTION("inward displaced saturation returns nullopt instead of including extreme boundary key")
   {
-    // Middle batch [3..8) has 5 cursor rows plus ghosts from both [0..3) and [8..10), exceeding a
-    // 7-row concatenated cap until subdivided; every 1-row/2-row sub-cursor fits within 7 rows!
-    std::size_t subdivisions = 0;
-    auto combined            = run_split_window(/*max_concat_rows=*/7, std::nullopt, subdivisions);
-    CHECK(subdivisions > 0);
-    REQUIRE(combined->num_rows() == static_cast<cudf::size_type>(rows.size()));
-    CHECK(sirius::test::operator_utils::copy_column_to_host<std::int32_t>(
-            combined->view().column(0), stream) ==
-          std::vector<std::int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90, 100});
-    CHECK(sirius::test::operator_utils::copy_column_to_host<__int128_t>(combined->view().column(1),
-                                                                        stream) ==
-          sirius::test::operator_utils::copy_column_to_host<__int128_t>(expected->view().column(0),
-                                                                        stream));
-    CHECK(sirius::test::operator_utils::copy_column_to_host<std::int64_t>(
-            combined->view().column(2), stream) ==
-          sirius::test::operator_utils::copy_column_to_host<std::int64_t>(
-            expected->view().column(1), stream));
+    using ep = framed_window_plan::range_endpoint;
+    // ASCENDING INT8: `10 FOLLOWING` as start (`delta = -10`) from 125 overflows past 127 -> empty.
+    CHECK_FALSE(offset_range_endpoint_value(
+                  {i8, __int128_t{125}}, ep{ep::kind::offset, -10}, true, cudf::order::ASCENDING)
+                  .has_value());
+    // ASCENDING INT8: `10 PRECEDING` as end (`delta = -10`) from -125 overflows past -128 -> empty.
+    CHECK_FALSE(offset_range_endpoint_value(
+                  {i8, __int128_t{-125}}, ep{ep::kind::offset, -10}, false, cudf::order::ASCENDING)
+                  .has_value());
+    // Outward saturation still clamps to domain limit so boundary keys are included.
+    auto const outward_lo = offset_range_endpoint_value(
+      {i8, __int128_t{-125}}, ep{ep::kind::offset, 10}, true, cudf::order::ASCENDING);
+    REQUIRE(outward_lo.has_value());
+    CHECK(std::get<__int128_t>(outward_lo->value) == -128);
+
+    // Batch 0 = [-128, -128], Batch 1 = [-125, -120] under `RANGE BETWEEN 20 PRECEDING AND 10
+    // PRECEDING`? Wait: for -120, -120 - 10 = -130 < -128, so even -120 overflows inward and must
+    // NOT request batch 0!
+    window_order const order{{1}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
+    auto const plan = plan_framed_window(
+      {i32, i8},
+      {},
+      order,
+      {{aggregate_id::count_star,
+        0,
+        {frame_unit::range, frame_range_offset{20, true}, frame_range_offset{10, true}}}});
+    std::vector<window_range_descriptor> const descs{
+      {0, 2, 16, {{i8, __int128_t{-128}}}, {{i8, __int128_t{-128}}}},
+      {1, 2, 16, {{i8, __int128_t{-125}}}, {{i8, __int128_t{-120}}}},
+    };
+    CHECK(plan_primary_ghost_requests(descs, 1, plan).empty());
   }
-
-  SECTION("irreducible one-row cursor exceeding row limit fails with capacity error")
-  {
-    // Group 1 has 6 rows total and the RANGE UNBOUNDED PRECEDING frame at row 5 reads all 6 rows,
-    // so a concatenated row cap of 3 cannot even evaluate a 1-row cursor.
-    std::size_t subdivisions = 0;
-    CHECK_THROWS_WITH(run_split_window(/*max_concat_rows=*/3, std::nullopt, subdivisions),
-                      Catch::Matchers::ContainsSubstring("one-row cursor exceeds cuDF row limit"));
-  }
-
-  SECTION("irreducible one-row cursor exceeding memory budget fails with capacity error")
-  {
-    std::size_t subdivisions = 0;
-    CHECK_THROWS_WITH(
-      run_split_window(std::nullopt, /*max_cursor_bytes=*/16, subdivisions),
-      Catch::Matchers::ContainsSubstring("one-row cursor exceeds GPU memory capacity"));
-  }
-}
-
-TEST_CASE(
-  "offset RANGE and detached windows handle saturated endpoints, non-adjacent batches and "
-  "partial-gap siblings",
-  "[window][window_index][gpu]")
-{
-  auto manager = sirius::test::operator_utils::initialize_memory_manager();
-  auto& space  = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
-  auto mr      = sirius::test::operator_utils::get_resource_ref(space);
-  auto stream  = space.acquire_stream();
-
-  auto const descending  = GENERATE(false, true);
-  auto const nulls_first = GENERATE(false, true);
-  CAPTURE(descending, nulls_first);
-
-  auto const dir = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
-  auto const nulls =
-    (nulls_first != descending) ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
-  auto const i32 = cudf::data_type{cudf::type_id::INT32};
-  auto const kv  = [&](std::optional<std::int32_t> v) -> window_key_value {
-    if (!v) { return {i32, std::monostate{}}; }
-    return {i32, static_cast<__int128_t>(*v)};
-  };
 
   SECTION("saturated endpoints near INT32 limits match uncut evaluation across cuts")
   {
+    auto const descending  = GENERATE(false, true);
+    auto const nulls_first = GENERATE(false, true);
+    auto const dir         = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+    auto const nulls =
+      (nulls_first != descending) ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+    auto const kv = [&](std::optional<std::int32_t> v) -> window_key_value {
+      if (!v) { return {i32, std::monostate{}}; }
+      return {i32, static_cast<__int128_t>(*v)};
+    };
+
     auto const lo = std::numeric_limits<std::int32_t>::min();
     auto const hi = std::numeric_limits<std::int32_t>::max();
     std::vector<test_row> rows{
@@ -824,26 +771,33 @@ TEST_CASE(
       index.record({b, v.num_rows(), 64, std::move(fk), std::move(lk)});
     }
     index.finalize();
-    auto const descs = index.descriptors();
+    auto const descs        = index.descriptors();
+    auto const source_plans = build_source_ghost_plans(descs, plan);
+
+    std::vector<std::vector<std::pair<std::size_t, std::pair<cudf::size_type, cudf::size_type>>>>
+      per_primary(descs.size());
+    for (std::size_t b = 0; b < descs.size(); ++b) {
+      per_primary[b].push_back({b, {0, descs[b].rows}});
+      for (auto const& t : source_plans[b]) {
+        for (auto const& iv : resolve_batch_slices_on_device(
+               descs[b], t.requests, plan, batch_views[b], stream, mr)) {
+          per_primary[t.target_primary].push_back({b, iv});
+        }
+      }
+    }
 
     for (std::size_t p = 0; p < descs.size(); ++p) {
-      auto [segments, cseg] = build_cursor_segments(descs, p);
-      auto const planned    = plan_window_interval(std::move(segments), cseg, plan, true);
-      std::vector<window_resolved_slice> slices;
-      for (auto const b : planned.claimed_batches) {
-        auto bs = resolve_batch_slices_on_device(planned, plan, b, batch_views[b], stream, mr);
-        slices.insert(slices.end(), bs.begin(), bs.end());
-      }
-      auto const resolved =
-        finalize_resolved_window_slices(planned, descs, plan, std::move(slices));
+      auto& entries = per_primary[p];
+      std::sort(entries.begin(), entries.end());
       std::vector<cudf::table_view> views;
-      for (auto const& s : resolved.slices) {
-        views.push_back(
-          cudf::slice(batch_views[s.batch_index], {s.begin_row, s.end_row}, stream).front());
+      cudf::size_type cursor_offset = 0;
+      for (auto const& [b, iv] : entries) {
+        if (b < p) { cursor_offset += (iv.second - iv.first); }
+        views.push_back(cudf::slice(batch_views[b], {iv.first, iv.second}, stream).front());
       }
       auto concat = cudf::concatenate(views, stream, mr);
-      auto eval   = evaluate_framed_window(
-        plan, concat->view(), resolved.cursor_offset, resolved.cursor_rows, stream, mr);
+      auto eval =
+        evaluate_framed_window(plan, concat->view(), cursor_offset, descs[p].rows, stream, mr);
       for (cudf::size_type c = 0; c < uncut_eval->num_columns(); ++c) {
         auto exp =
           cudf::slice(uncut_eval->view().column(c), {cuts[p], cuts[p + 1]}, stream).front();
@@ -863,103 +817,6 @@ TEST_CASE(
                   eval->view().column(1), stream) ==
                 sirius::test::operator_utils::copy_column_to_host<std::int64_t>(exp, stream));
         }
-      }
-    }
-  }
-
-  SECTION(
-    "detached ROWS skips interior gap batches and shifts coordinates even when a sibling "
-    "partially fills the gap")
-  {
-    // 5 single-group batches of 3 rows each (15 rows total):
-    // batch 0: [0..3), batch 1: [3..6), batch 2: [6..9), batch 3: [9..12), batch 4: [12..15).
-    // For cursor = batch 4 ([12..15), width 3):
-    // - Frame 0: ROWS BETWEEN 10 PRECEDING AND 8 PRECEDING -> needs rows [2..7), touching batch 0
-    //   [2..3) and batch 1 [0..3) andbatch 2 [0..1), completely skipping batch 3 ([9..12))!
-    //   Wait: let's use ROWS BETWEEN 11 PRECEDING AND 9 PRECEDING -> needs rows [1..6), touching
-    //   ONLY batch 0 [1..3) and batch 1 [0..3), skipping BOTH batch 2 AND batch 3 (6 omitted rows)!
-    // - When paired with sibling Frame 1: ROWS BETWEEN 2 PRECEDING AND CURRENT ROW -> retains
-    //   batch 3 [1..3) (2 rows), while batch 2 (3 rows) + batch 3 [0..1) (1 row) = 4 rows stay
-    //   omitted, so detached_row_shifts[0] == 4!
-    std::vector<test_row> rows;
-    for (int i = 0; i < 15; ++i) {
-      rows.push_back({100 + i, 1, descending ? (150 - i * 10) : (i * 10)});
-    }
-    window_order const order{{2}, {dir}, {nulls}};
-    window_frame const detached_f{
-      frame_unit::rows, frame_row_offset{11, true}, frame_row_offset{9, true}};
-    window_frame const partial_sibling{
-      frame_unit::rows, frame_row_offset{2, true}, frame_current_row{}};
-
-    auto uncut = make_test_table(rows, /*partitioned=*/true, stream, mr);
-    std::vector<cudf::size_type> const cuts{0, 3, 6, 9, 12, 15};
-    window_range_index index;
-    std::vector<cudf::table_view> batch_views;
-    std::array<cudf::size_type, 2> const key_cols{1, 2};
-    for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
-      auto v = cudf::slice(uncut->view(), {cuts[b], cuts[b + 1]}, stream).front();
-      batch_views.push_back(v);
-      auto [fk, lk] = extract_endpoint_keys(v, key_cols, 0, v.num_rows(), stream, mr);
-      index.record({b, v.num_rows(), 64, std::move(fk), std::move(lk)});
-    }
-    index.finalize();
-    auto const descs = index.descriptors();
-
-    // Case 1: isolated detached ROWS skips batches 2 and 3 completely (shift H = 6).
-    {
-      auto const plan =
-        plan_framed_window({i32, i32, i32}, {1}, order, {{aggregate_id::sum, 0, detached_f}});
-      auto [segments, cseg] = build_cursor_segments(descs, 4);
-      auto const planned    = plan_window_interval(std::move(segments), cseg, plan, true);
-      CHECK(planned.claimed_batches == std::vector<std::size_t>{0, 1, 4});
-      std::vector<window_resolved_slice> slices;
-      for (auto const b : planned.claimed_batches) {
-        auto bs = resolve_batch_slices_on_device(planned, plan, b, batch_views[b], stream, mr);
-        slices.insert(slices.end(), bs.begin(), bs.end());
-      }
-      auto const resolved =
-        finalize_resolved_window_slices(planned, descs, plan, std::move(slices));
-      REQUIRE(resolved.detached_row_shifts == std::vector<std::int64_t>{6});
-    }
-
-    // Case 2: paired with a sibling that retains the tail of batch 3 -> skips batch 2 + batch 3[0],
-    // so shift H = 4, and GPU evaluation matches uncut output!
-    {
-      auto const plan = plan_framed_window(
-        {i32, i32, i32},
-        {1},
-        order,
-        {{aggregate_id::sum, 0, detached_f}, {aggregate_id::sum, 0, partial_sibling}});
-      auto const uncut_eval = evaluate_framed_window(plan, uncut->view(), stream, mr);
-
-      auto [segments, cseg] = build_cursor_segments(descs, 4);
-      auto const planned    = plan_window_interval(std::move(segments), cseg, plan, true);
-      CHECK(planned.claimed_batches == std::vector<std::size_t>{0, 1, 3, 4});
-
-      std::vector<window_resolved_slice> slices;
-      for (auto const b : planned.claimed_batches) {
-        auto bs = resolve_batch_slices_on_device(planned, plan, b, batch_views[b], stream, mr);
-        slices.insert(slices.end(), bs.begin(), bs.end());
-      }
-      auto const resolved =
-        finalize_resolved_window_slices(planned, descs, plan, std::move(slices));
-      REQUIRE(resolved.detached_row_shifts == std::vector<std::int64_t>{4, 0});
-
-      std::vector<cudf::table_view> views;
-      for (auto const& s : resolved.slices) {
-        views.push_back(
-          cudf::slice(batch_views[s.batch_index], {s.begin_row, s.end_row}, stream).front());
-      }
-      auto concat   = cudf::concatenate(views, stream, mr);
-      auto adjusted = apply_detached_row_shifts(plan, resolved.detached_row_shifts);
-      auto eval     = evaluate_framed_window(
-        adjusted, concat->view(), resolved.cursor_offset, resolved.cursor_rows, stream, mr);
-
-      for (cudf::size_type c = 0; c < 2; ++c) {
-        auto exp = cudf::slice(uncut_eval->view().column(c), {12, 15}, stream).front();
-        CHECK(sirius::test::operator_utils::copy_column_to_host<__int128_t>(eval->view().column(c),
-                                                                            stream) ==
-              sirius::test::operator_utils::copy_column_to_host<__int128_t>(exp, stream));
       }
     }
   }

@@ -25,6 +25,7 @@
 #include "op/window/cumulative.hpp"
 #include "op/window/frame.hpp"
 #include "op/window/framed.hpp"
+#include "op/window/range_index.hpp"
 #include "op/window/ranking.hpp"
 #include "op/window/whole_partition.hpp"
 #include "planner/sirius_plan_sort_exchange.hpp"

@@ -274,8 +274,7 @@ std::unique_ptr<cudf::column> all_null(cudf::data_type type,
                                        ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
-  auto scalar = cudf::make_default_constructed_scalar(type, stream, mr);
-  scalar->set_valid_async(false, stream);
+  auto const scalar = cudf::make_default_constructed_scalar(type, stream, mr);
   return cudf::make_column_from_scalar(*scalar, size, stream, mr);
 }
 

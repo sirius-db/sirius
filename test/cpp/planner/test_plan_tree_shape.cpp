@@ -4229,11 +4229,16 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   auto const order_slot = static_cast<duckdb::idx_t>(window.order().columns[0]);
 
   REQUIRE(window.children.size() == 1);
-  auto* index_op = window.children[0].get();
+  auto* slicer = window.children[0].get();
+  REQUIRE(slicer->type == SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE);
+  CHECK(slicer->is_sink());
+  CHECK_FALSE(window.is_sink());
+  CHECK(window.input_barrier_for(*slicer) == sirius::op::MemoryBarrierType::FULL);
+  REQUIRE(slicer->children.size() == 1);
+  auto* index_op = slicer->children[0].get();
   REQUIRE(index_op->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
   CHECK(index_op->is_sink());
-  CHECK_FALSE(window.is_sink());
-  CHECK(window.input_barrier_for(*index_op) == sirius::op::MemoryBarrierType::FULL);
+  CHECK(slicer->input_barrier_for(*index_op) == sirius::op::MemoryBarrierType::FULL);
   auto* merge = index_op->children[0].get();
   REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
   CHECK_FALSE(merge->is_sink());
@@ -4286,12 +4291,14 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   CHECK(outer.split_equal_keys() == sirius::op::split_equal_keys::yes);
   CHECK(outer.boundary_key_count() == outer.orders.size());
 
-  // The sort under the window fuses WINDOW_INDEX onto MERGE_SORT and cuts on the full window key.
+  // The sort under the window feeds WINDOW_GHOST_SLICE above the fused MERGE_SORT -> WINDOW_INDEX
+  // pipeline and cuts on the full window key.
   auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
   REQUIRE(window_op != nullptr);
   REQUIRE(window_op->children.size() == 1);
-  REQUIRE(window_op->children[0]->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
-  auto* inner_merge = window_op->children[0]->children[0].get();
+  REQUIRE(window_op->children[0]->type == SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE);
+  REQUIRE(window_op->children[0]->children[0]->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  auto* inner_merge = window_op->children[0]->children[0]->children[0].get();
   CHECK_FALSE(inner_merge->is_sink());
   auto& inner = sample_of(inner_merge);
   CHECK(&inner != &outer);

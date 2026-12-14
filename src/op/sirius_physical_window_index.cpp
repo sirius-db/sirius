@@ -17,13 +17,8 @@
 #include "op/sirius_physical_window_index.hpp"
 
 #include "data/data_batch_utils.hpp"
-#include "op/key_preparation.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
-
-#include <cudf/column/column_factories.hpp>
-#include <cudf/copying.hpp>
-#include <cudf/utilities/error.hpp>
 
 #include <stdexcept>
 #include <utility>
@@ -89,43 +84,8 @@ std::unique_ptr<operator_data> sirius_physical_window_index::execute(
   }
 
   auto mr = space->get_default_allocator();
-  // Gather the two boundary rows first, then widen any key column that requires its logical type
-  // (e.g. a RANGE offset's order key) on the 2-row table only.
-  std::vector<cudf::column_view> selected;
-  selected.reserve(_key_columns.size());
-  for (auto const col : _key_columns) {
-    selected.push_back(table.column(col));
-  }
-  cudf::table_view const keys_view(selected);
-
-  std::int32_t const host_indices[2] = {0, rows - 1};
-  auto indices                       = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, 2, cudf::mask_state::UNALLOCATED, stream, mr);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(indices->mutable_view().data<std::int32_t>(),
-                                host_indices,
-                                sizeof(host_indices),
-                                cudaMemcpyHostToDevice,
-                                stream.get()));
-  auto gathered =
-    cudf::gather(keys_view, indices->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
-
-  auto const gathered_view = gathered->view();
-  std::vector<std::unique_ptr<cudf::column>> restored_cols;
-  std::vector<cudf::column_view> endpoint_views(gathered_view.begin(), gathered_view.end());
-  for (std::size_t i = 0; i < _restore_key_types.size(); ++i) {
-    if (!_restore_key_types[i]) { continue; }
-    if (auto col = restore_prepared_key(endpoint_views[i], *_restore_key_types[i], stream, mr)) {
-      endpoint_views[i] = col->view();
-      restored_cols.push_back(std::move(col));
-    }
-  }
-
-  std::vector<cudf::size_type> all_endpoint_cols(endpoint_views.size());
-  for (std::size_t i = 0; i < endpoint_views.size(); ++i) {
-    all_endpoint_cols[i] = static_cast<cudf::size_type>(i);
-  }
   auto [first_key, last_key] =
-    extract_endpoint_keys(cudf::table_view(endpoint_views), all_endpoint_cols, 0, 2, stream, mr);
+    extract_endpoint_keys(table, _key_columns, 0, rows, stream, mr, _restore_key_types);
 
   _range_index->record({position,
                         rows,

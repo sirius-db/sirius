@@ -79,6 +79,7 @@
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "op/sirius_physical_union.hpp"
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_ghost_slice.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
@@ -1986,15 +1987,23 @@ void insert_gpu_pipeline_operators_recursive(
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::no));
       } else if (window.input_exchange() == sirius::op::window_exchange::sorted_full_key) {
-        slot->children[0] = sirius::planner::build_window_sort_exchange(
+        auto range_index  = std::make_shared<sirius::op::window_range_index>();
+        auto indexed_sort = sirius::planner::build_window_sort_exchange(
           std::move(slot->children[0]),
           keys,
           window.order(),
           slot->estimated_cardinality,
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::yes),
-          window.range_index(),
+          range_index,
           window.restore_key_types());
+        auto slicer = duckdb::make_uniq<sirius::op::sirius_physical_window_ghost_slice>(
+          window.prepared_types(),
+          slot->estimated_cardinality,
+          *window.framed_plan(),
+          std::move(range_index));
+        slicer->children.push_back(std::move(indexed_sort));
+        slot->children[0] = std::move(slicer);
       } else {
         slot->children[0] = build_window_exchange(std::move(slot->children[0]),
                                                   keys,
@@ -2021,25 +2030,19 @@ void insert_gpu_pipeline_operators_recursive(
     case sirius::op::SiriusPhysicalOperatorType::STREAMING_LIMIT: {
       // Children are fully expanded: global ORDER BY/TOP N now end in their merge operators.
       // An unresolved INSERTION_ORDER leaf is not proof of unordered input.
-      auto const has_inline_multi_batch = [](sirius::op::sirius_physical_operator const& input) {
+      auto const has_inline_replicate = [](sirius::op::sirius_physical_operator const& input) {
         auto const* current = &input;
-        while (true) {
+        while (!current->is_source()) {
           if (current->type == sirius::op::SiriusPhysicalOperatorType::REPLICATE) { return true; }
-          if (current->type == sirius::op::SiriusPhysicalOperatorType::WINDOW &&
-              current->Cast<sirius::op::sirius_physical_window>().input_exchange() ==
-                sirius::op::window_exchange::sorted_full_key) {
-            return true;
-          }
-          if (current->is_source() || current->children.size() != 1) { break; }
+          if (current->children.size() != 1) { break; }
           current = current->children.front().get();
         }
         return false;
       };
-      // REPLICATE or a subdivided full-key WINDOW can return several batches in one task,
-      // including through projection/filter. The barrier publishes them separately so LIMIT's
-      // one-batch claims remain valid.
+      // REPLICATE can return several batches in one task, including through projection/filter.
+      // The barrier publishes them separately so LIMIT's one-batch claims remain valid.
       if (slot->children.at(0)->output_order() == sirius::OrderPreservationType::NO_ORDER &&
-          !has_inline_multi_batch(*slot->children.at(0))) {
+          !has_inline_replicate(*slot->children.at(0))) {
         auto& limit      = slot->Cast<sirius::op::sirius_physical_streaming_limit>();
         auto replacement = duckdb::make_uniq<sirius::op::sirius_physical_unordered_streaming_limit>(
           limit.types,

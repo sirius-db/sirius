@@ -10,6 +10,7 @@ target_sources(
           window/cumulative.cpp
           window/float_extremum.cpp
           window/framed.cpp
+          window/key_value.cpp
           window/range_index.cpp
           window/ranking.cpp
           window/whole_partition.cpp
@@ -114,6 +115,7 @@ target_sources(
           sirius_physical_ungrouped_aggregate.cpp
           sirius_physical_union.cpp
           sirius_physical_window.cpp
+          sirius_physical_window_ghost_slice.cpp
           sirius_physical_window_index.cpp
           aggregate/average.cu
           aggregate/wide_integer_sum.cu

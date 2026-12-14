@@ -15,6 +15,7 @@
  */
 
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_ghost_slice.hpp"
 #include "op/window/range_index.hpp"
 #include "sirius_engine.hpp"
 
@@ -560,18 +561,23 @@ TEST_CASE_METHOD(
       *con,
       sql,
       [&](sirius::sirius_engine& engine) {
-        sirius::op::sirius_physical_window const* found = nullptr;
+        sirius::op::sirius_physical_window const* found              = nullptr;
+        sirius::op::sirius_physical_window_ghost_slice const* slicer = nullptr;
         for (auto const& pipe : engine.new_scheduled) {
           for (auto const& op_ref : pipe->get_operators()) {
             if (op_ref.get().type == sirius::op::SiriusPhysicalOperatorType::WINDOW) {
               found = &op_ref.get().Cast<sirius::op::sirius_physical_window>();
+            } else if (op_ref.get().type ==
+                       sirius::op::SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE) {
+              slicer = &op_ref.get().Cast<sirius::op::sirius_physical_window_ghost_slice>();
             }
           }
         }
         REQUIRE(found != nullptr);
+        REQUIRE(slicer != nullptr);
         engine.execute();
-        REQUIRE(found->range_index() != nullptr);
-        auto const descs = found->range_index()->descriptors();
+        REQUIRE(slicer->range_index() != nullptr);
+        auto const descs = slicer->range_index()->descriptors();
         REQUIRE(descs.size() > 1);
         sirius::op::window_key_spec const spec{found->partition_columns(), found->order()};
         bool group_straddled = false;
