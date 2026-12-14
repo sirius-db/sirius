@@ -622,23 +622,21 @@ std::unique_ptr<operator_data> sirius_physical_dense_count_join::execute(
              dense_admits(
                *layout, non_null_rows, total_rows, input_logical_bytes, _max_bins_bytes)) {
     chosen = strategy::DENSE;
+    dense_count_state state(*layout, stream, mr);
     SIRIUS_LOG_INFO(
       "[dense_count_join] dense path: keys in [{}, {}] (range {}, {}-bit slots), preserved "
-      "rows {} (null keys {}), counted rows {}",
+      "rows {} (null keys {}, {} passes), counted rows {} ({} passes)",
       min_max->first,
       min_max->second,
       layout->slots(),
       8 * layout->slot_bytes(),
       preserved_rows,
       preserved_null_keys,
-      counted_rows);
-    dense_count_state state(*layout, stream, mr);
-    for (auto const& col : preserved_keys) {
-      state.accumulate_preserved(col, stream);
-    }
-    for (std::size_t i = 0; i < counted_keys.size(); ++i) {
-      state.accumulate_counted(counted_keys[i], counted_values[i], stream);
-    }
+      state.accumulation_passes(preserved_rows),
+      counted_rows,
+      state.accumulation_passes(counted_rows));
+    state.accumulate_preserved(preserved_keys, stream);
+    state.accumulate_counted(counted_keys, counted_values, stream);
     output = state.emit(key_type, semantics, preserved_null_keys, bounds, stream, mr);
   } else {
     chosen = strategy::SPARSE;

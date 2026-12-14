@@ -132,7 +132,10 @@ std::vector<std::pair<int32_t, int64_t>> run_dense_count_state(
   const std::vector<int32_t>& counted,
   int32_t min_key,
   int32_t max_key,
-  std::size_t forced_slot_bytes = sizeof(uint32_t))
+  std::size_t forced_slot_bytes              = sizeof(uint32_t),
+  std::optional<std::size_t> window_bytes    = std::nullopt,
+  std::size_t counted_batches                = 1,
+  std::optional<std::size_t> expected_passes = std::nullopt)
 {
   auto mr     = get_resource_ref(space);
   auto stream = default_stream();
@@ -144,16 +147,26 @@ std::vector<std::pair<int32_t, int64_t>> run_dense_count_state(
     min_key, max_key, preserved_bound, static_cast<int64_t>(counted.size()));
   REQUIRE(layout);
   REQUIRE(layout->slot_bytes() == forced_slot_bytes);
-  dense_count_state state(*layout, stream, mr);
+  dense_count_state state(*layout, stream, mr, window_bytes);
+  if (expected_passes) {
+    CHECK(state.accumulation_passes(static_cast<int64_t>(counted.size())) == *expected_passes);
+  }
 
   auto preserved_batch = make_numeric_batch<int32_t>(space, preserved, cudf::type_id::INT32);
-  state.accumulate_preserved(sirius::get_cudf_table_view(*preserved_batch).column(0), stream);
-  std::shared_ptr<cucascade::data_batch> counted_batch;
-  if (!counted.empty()) {
-    counted_batch = make_numeric_batch<int32_t>(space, counted, cudf::type_id::INT32);
-    state.accumulate_counted(
-      sirius::get_cudf_table_view(*counted_batch).column(0), std::nullopt, stream);
+  state.accumulate_preserved({sirius::get_cudf_table_view(*preserved_batch).column(0)}, stream);
+  std::vector<std::shared_ptr<cucascade::data_batch>> counted_batch_owners;
+  std::vector<cudf::column_view> counted_keys;
+  auto const batch_rows = (counted.size() + counted_batches - 1) / counted_batches;
+  for (std::size_t lo = 0; lo < counted.size(); lo += batch_rows) {
+    auto const hi = std::min(counted.size(), lo + batch_rows);
+    counted_batch_owners.push_back(make_numeric_batch<int32_t>(
+      space,
+      std::vector<int32_t>(counted.begin() + static_cast<std::ptrdiff_t>(lo),
+                           counted.begin() + static_cast<std::ptrdiff_t>(hi)),
+      cudf::type_id::INT32));
+    counted_keys.push_back(sirius::get_cudf_table_view(*counted_batch_owners.back()).column(0));
   }
+  state.accumulate_counted(counted_keys, {}, stream);
 
   auto table        = state.emit(cudf::data_type{cudf::type_id::INT32},
                           dense_count_semantics::for_count_star(false),
@@ -550,6 +563,64 @@ TEST_CASE("dense_count_join accumulation agrees across the shared-memory gate",
   }
 }
 
+TEST_CASE("dense_count_join accumulates a histogram larger than its window in windowed passes",
+          "[dense_count_join]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space);
+
+  // Above the shared-memory gate, so the windowed path is the global-memory kernel. 4 KiB windows
+  // hold 1024 uint32 slots and 512 uint64 slots; the last window is partial.
+  constexpr int32_t slots            = 20000;
+  constexpr std::size_t window_bytes = 4096;
+  auto preserved                     = std::vector<int32_t>{};
+  for (int32_t k = 0; k < slots; k += 3) {
+    preserved.push_back(k);
+    if (k % 7 == 0) { preserved.push_back(k); }
+  }
+  preserved.push_back(slots - 1);
+  std::vector<int32_t> counted;
+  for (int64_t i = 0; i < int64_t{9} * slots; ++i) {
+    counted.push_back(static_cast<int32_t>((i * 7919) % slots));
+  }
+  for (int32_t stray : {-1, -1000, slots, slots + 1000}) {
+    counted.push_back(stray);
+  }
+  auto const expected = expected_dense_groups(preserved, counted, 0, slots);
+
+  SECTION("uint32 slots, one batch")
+  {
+    CHECK(run_dense_count_state(
+            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), window_bytes, 1, 20) ==
+          expected);
+  }
+  SECTION("uint32 slots, windows enclosing several batches")
+  {
+    CHECK(run_dense_count_state(
+            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), window_bytes, 5, 20) ==
+          expected);
+  }
+  SECTION("uint64 slots")
+  {
+    CHECK(run_dense_count_state(
+            *space, preserved, counted, 0, slots - 1, sizeof(uint64_t), window_bytes, 3, 40) ==
+          expected);
+  }
+  SECTION("windows disabled")
+  {
+    CHECK(run_dense_count_state(
+            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), std::size_t{0}, 1, 1) ==
+          expected);
+  }
+  SECTION("too few rows per slot for windows")
+  {
+    counted.resize(int64_t{7} * slots);
+    CHECK(run_dense_count_state(
+            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), window_bytes, 1, 1) ==
+          expected_dense_groups(preserved, counted, 0, slots));
+  }
+}
+
 TEST_CASE("dense_count_join admits a histogram at exactly the configured byte budget",
           "[dense_count_join]")
 {
@@ -910,8 +981,8 @@ TEST_CASE("dense_count_join emit validates products when the bounds allow overfl
   auto const layout = dense_count_layout::plan(/*min_key=*/5, /*max_key=*/8, 4, 5);
   REQUIRE(layout);
   dense_count_state state(*layout, stream, mr);
-  state.accumulate_preserved(sirius::get_cudf_table_view(*preserved).column(0), stream);
-  state.accumulate_counted(sirius::get_cudf_table_view(*counted).column(0), std::nullopt, stream);
+  state.accumulate_preserved({sirius::get_cudf_table_view(*preserved).column(0)}, stream);
+  state.accumulate_counted({sirius::get_cudf_table_view(*counted).column(0)}, {}, stream);
 
   // Bounds this coarse cannot rule the product out, so emit arms the device overflow flag and reads
   // it back; the actual products are tiny, so it must report clean and emit the unvalidated result.

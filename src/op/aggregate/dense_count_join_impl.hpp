@@ -132,20 +132,29 @@ class dense_count_layout {
  */
 class dense_count_state {
  public:
+  /**
+   * @param window_bytes Histogram bytes one accumulation pass may touch once a side carries at
+   *        least eight rows per slot; a larger histogram is accumulated in that many windows, one
+   *        pass over the side's keys each. Defaults to the device's L2 size; 0 disables windows.
+   */
   dense_count_state(dense_count_layout const& layout,
                     ::cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr);
+                    rmm::device_async_resource_ref mr,
+                    std::optional<std::size_t> window_bytes = std::nullopt);
 
-  /** @brief Accumulate non-NULL preserved keys, which must lie in the histogram domain. */
-  void accumulate_preserved(cudf::column_view const& keys, ::cuda::stream_ref stream);
+  /** @brief Passes over its keys that accumulating a side of @p rows rows takes. */
+  [[nodiscard]] std::size_t accumulation_passes(int64_t rows) const noexcept;
 
-  /** @brief Accumulate in-domain counted keys.
+  /** @brief Accumulate every batch of non-NULL preserved keys, which must lie in the domain. */
+  void accumulate_preserved(std::vector<cudf::column_view> const& keys, ::cuda::stream_ref stream);
+
+  /** @brief Accumulate every batch of in-domain counted keys.
    *
-   * @param count_argument COUNT argument column, absent for COUNT(*). Only its validity is read,
-   *        and it must have the same length as @p keys.
+   * @param count_arguments COUNT argument column per batch, each absent for COUNT(*), or empty
+   *        when none is. Only validity is read, and each must have its key batch's length.
    */
-  void accumulate_counted(cudf::column_view const& keys,
-                          std::optional<cudf::column_view> const& count_argument,
+  void accumulate_counted(std::vector<cudf::column_view> const& keys,
+                          std::vector<std::optional<cudf::column_view>> const& count_arguments,
                           ::cuda::stream_ref stream);
 
   /** @brief Emit `[key, BIGINT count]`, validating products when @p bounds allows overflow. */
@@ -177,6 +186,7 @@ class dense_count_state {
 
   dense_count_layout _layout;
   bins_variant _bins;
+  std::size_t _window_bytes;
 };
 
 /** @brief Build the `[key, BIGINT count]` table holding only the preserved-side NULL group.

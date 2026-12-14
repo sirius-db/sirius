@@ -165,10 +165,25 @@ decltype(auto) dispatch_key_type(cudf::type_id id, std::string_view what, Fn&& f
 
 // The scope is explicit because cudf::detail::atomic_add leaves cuda::atomic_ref at its default
 // thread_scope_system, which would emit system-scoped atomics on this file's hottest instruction.
+//
+// A device-scope add must be written as a PTX red: this file is compiled with -rdc=true, under
+// which ptxas lowers both cuda::atomic_ref::fetch_add and an atomicAdd whose result is unused to
+// an ATOM that waits on the old value instead of a fire-and-forget RED. That costs nothing while
+// every add misses to HBM, but once the adds hit in L2 it does: 50.3 ms against 36.8 ms over
+// 1.48B rows into 120 MB windows of a 150M-slot histogram on a GB300. Requires a global @p slot.
 template <cuda::thread_scope Scope, typename T>
+  requires std::same_as<T, uint32_t> || std::same_as<T, uint64_t>
 __device__ __forceinline__ void bin_add(T* slot, T delta)
 {
-  cuda::atomic_ref<T, Scope>{*slot}.fetch_add(delta, cuda::memory_order_relaxed);
+  if constexpr (Scope == cuda::thread_scope_device) {
+    if constexpr (std::same_as<T, uint32_t>) {
+      asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" ::"l"(slot), "r"(delta) : "memory");
+    } else {
+      asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" ::"l"(slot), "l"(delta) : "memory");
+    }
+  } else {
+    cuda::atomic_ref<T, Scope>{*slot}.fetch_add(delta, cuda::memory_order_relaxed);
+  }
 }
 
 // Both strategies emit the same product and so share its overflow test; a zero right operand
@@ -204,6 +219,17 @@ __device__ __forceinline__ bool key_bin_offset(KeyT const* __restrict__ keys,
   return !bounds_check || offset < static_cast<uint64_t>(slots);
 }
 
+/** @brief The histogram slots one accumulation pass may touch; the default admits every slot. */
+struct slot_window {
+  uint64_t lo    = 0;
+  uint64_t slots = std::numeric_limits<uint64_t>::max();
+
+  [[nodiscard]] bool whole() const noexcept
+  {
+    return slots == std::numeric_limits<uint64_t>::max();
+  }
+};
+
 template <typename KeyT, typename CountT>
 __global__ void accumulate_kernel(KeyT const* __restrict__ keys,
                                   cudf::bitmask_type const* __restrict__ key_mask,
@@ -214,6 +240,7 @@ __global__ void accumulate_kernel(KeyT const* __restrict__ keys,
                                   int64_t min_key,
                                   int64_t slots,
                                   bool bounds_check,
+                                  slot_window window,
                                   CountT* __restrict__ bins)
 {
   auto const stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -229,7 +256,8 @@ __global__ void accumulate_kernel(KeyT const* __restrict__ keys,
                        min_key,
                        slots,
                        bounds_check,
-                       offset)) {
+                       offset) &&
+        offset - window.lo < window.slots) {
       bin_add<cuda::thread_scope_device>(&bins[offset], CountT{1});
     }
   }
@@ -349,6 +377,7 @@ void accumulate_impl(cudf::column_view const& keys,
                      std::optional<cudf::column_view> const& count_argument,
                      dense_count_layout const& layout,
                      bool bounds_check,
+                     slot_window window,
                      CountT* bins,
                      ::cuda::stream_ref stream)
 {
@@ -376,7 +405,7 @@ void accumulate_impl(cudf::column_view const& keys,
   // Privatize whenever the domain fits in shared memory, except when the batch is too short for
   // the zeroing and flush passes to pay for the contention they remove.
   auto const budget_slots = static_cast<int64_t>(smem_histogram_budget() / sizeof(uint32_t));
-  auto const privatize    = slots <= budget_slots && contended;
+  auto const privatize    = window.whole() && slots <= budget_slots && contended;
   auto const smem_bytes =
     privatize ? static_cast<std::size_t>(slots) * sizeof(uint32_t) : std::size_t{0};
 
@@ -400,9 +429,11 @@ void accumulate_impl(cudf::column_view const& keys,
     }
     // Only a contended histogram is atomic-latency bound. One row per slot is a pure scatter, and
     // there the queued blocks are overhead: 807 us uncapped against 420 us resident over 150M rows
-    // into 150M slots.
-    auto const grid =
-      contended ? full_grid_for(n) : resident_grid_for(n, accumulate_kernel<KeyT, CountT>);
+    // into 150M slots. A windowed pass is only taken for a contended histogram, whatever this
+    // batch's share of its rows.
+    auto const grid = contended || !window.whole()
+                        ? full_grid_for(n)
+                        : resident_grid_for(n, accumulate_kernel<KeyT, CountT>);
     accumulate_kernel<KeyT, CountT>
       <<<grid, k_block_size, 0, stream.get()>>>(keys.template data<KeyT>(),
                                                 key_mask,
@@ -413,10 +444,61 @@ void accumulate_impl(cudf::column_view const& keys,
                                                 min_key,
                                                 slots,
                                                 bounds_check,
+                                                window,
                                                 bins);
   };
   dispatch_key_type(keys.type().id(), "key column", launch);
   CUDF_CUDA_TRY(cudaGetLastError());
+}
+
+[[nodiscard]] int64_t total_rows(std::vector<cudf::column_view> const& keys)
+{
+  int64_t rows = 0;
+  for (auto const& col : keys) {
+    rows += col.size();
+  }
+  return rows;
+}
+
+/** @brief Accumulate every batch of one side, one pass per L2-sized window when that pays.
+ *
+ * A histogram larger than L2 spends its atomics on HBM round trips. Restricting each pass to a
+ * window of slots that fits in L2 lets the atomics hit in L2 at the cost of rereading the keys
+ * once per pass, which wins only when each slot sees many rows. The window loop must enclose the
+ * batch loop: a 125M-row batch puts under one row on each slot of a 150M-slot histogram, so a
+ * window warmed by one batch is evicted before it is reused. TPC-H Q13 at SF1000 accumulates
+ * 1.48B rows into 150M uint32 slots: on a GB300 (121 MB L2) its five windowed passes took 36.7 ms
+ * against 63.5 ms in one pass.
+ */
+template <typename CountT>
+void accumulate_batches(std::vector<cudf::column_view> const& keys,
+                        std::vector<std::optional<cudf::column_view>> const& count_arguments,
+                        dense_count_layout const& layout,
+                        std::size_t passes,
+                        bool bounds_check,
+                        CountT* bins,
+                        ::cuda::stream_ref stream)
+{
+  if (!count_arguments.empty() && count_arguments.size() != keys.size()) {
+    throw sirius::internal_exception(
+      "dense_count_join: {} COUNT argument batches for {} key batches",
+      count_arguments.size(),
+      keys.size());
+  }
+  auto const window_slots = sirius::utils::ceil_div<uint64_t>(layout.slots(), passes);
+  for (std::size_t pass = 0; pass < passes; ++pass) {
+    auto const window =
+      passes == 1 ? slot_window{} : slot_window{pass * window_slots, window_slots};
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      accumulate_impl(keys[i],
+                      count_arguments.empty() ? std::nullopt : count_arguments[i],
+                      layout,
+                      bounds_check,
+                      window,
+                      bins,
+                      stream);
+    }
+  }
 }
 
 void write_null_group_row(cudf::column& key_col,
@@ -622,32 +704,57 @@ auto dense_count_state::make_bins(std::size_t slots,
 
 dense_count_state::dense_count_state(dense_count_layout const& layout,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     rmm::device_async_resource_ref mr,
+                                     std::optional<std::size_t> window_bytes)
   : _layout(layout),
     _bins(layout.slot_bytes() == sizeof(uint64_t)
             ? bins_variant{make_bins<uint64_t>(layout.slots(), stream, mr)}
-            : bins_variant{make_bins<uint32_t>(layout.slots(), stream, mr)})
+            : bins_variant{make_bins<uint32_t>(layout.slots(), stream, mr)}),
+    _window_bytes(
+      window_bytes.value_or(static_cast<std::size_t>(device_attribute<cudaDevAttrL2CacheSize>())))
 {
 }
 
-void dense_count_state::accumulate_preserved(cudf::column_view const& keys,
+std::size_t dense_count_state::accumulation_passes(int64_t rows) const noexcept
+{
+  auto const slots        = _layout.slots();
+  auto const window_slots = _window_bytes / _layout.slot_bytes();
+  auto const contended    = rows >= k_contended_rows_per_slot * static_cast<int64_t>(slots);
+  if (!contended || window_slots == 0 || slots <= window_slots) { return 1; }
+  return sirius::utils::ceil_div<std::size_t>(slots, window_slots);
+}
+
+void dense_count_state::accumulate_preserved(std::vector<cudf::column_view> const& keys,
                                              ::cuda::stream_ref stream)
 {
   std::visit(
     [&](auto& bins) {
       // No bounds check: the histogram is sized from these columns' global min/max.
-      accumulate_impl(keys, std::nullopt, _layout, /*bounds_check=*/false, bins.presence(), stream);
+      accumulate_batches(keys,
+                         {},
+                         _layout,
+                         accumulation_passes(total_rows(keys)),
+                         /*bounds_check=*/false,
+                         bins.presence(),
+                         stream);
     },
     _bins);
 }
 
-void dense_count_state::accumulate_counted(cudf::column_view const& keys,
-                                           std::optional<cudf::column_view> const& count_argument,
-                                           ::cuda::stream_ref stream)
+void dense_count_state::accumulate_counted(
+  std::vector<cudf::column_view> const& keys,
+  std::vector<std::optional<cudf::column_view>> const& count_arguments,
+  ::cuda::stream_ref stream)
 {
   std::visit(
     [&](auto& bins) {
-      accumulate_impl(keys, count_argument, _layout, /*bounds_check=*/true, bins.counts(), stream);
+      accumulate_batches(keys,
+                         count_arguments,
+                         _layout,
+                         accumulation_passes(total_rows(keys)),
+                         /*bounds_check=*/true,
+                         bins.counts(),
+                         stream);
     },
     _bins);
 }
