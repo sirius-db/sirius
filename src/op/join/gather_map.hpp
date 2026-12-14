@@ -18,8 +18,7 @@
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
-
-#include <rmm/device_uvector.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <cstddef>
 #include <limits>
@@ -36,7 +35,7 @@ inline constexpr std::size_t max_gather_map_rows =
 /**
  * @brief Narrow a join index-vector length to a cuDF row count.
  *
- * cuDF join APIs return their index vectors as `device_uvector`s whose length is a `size_t`, so a
+ * cuDF join APIs return index buffers whose length is a `size_t`, so a
  * join can emit more matches than a cuDF column can hold. Narrowing that length unchecked is not
  * safe: a count between 2^31 and 2^32 becomes negative and cuDF rejects it, but a count of 2^32
  * or more wraps to a small positive value, and a gather through that map silently drops rows.
@@ -63,7 +62,7 @@ inline constexpr std::size_t max_gather_map_rows =
  * @throws std::overflow_error if @p indices holds more than `max_gather_map_rows` entries.
  */
 [[nodiscard]] inline cudf::column_view as_gather_map(
-  rmm::device_uvector<cudf::size_type> const& indices, std::string_view what)
+  cudf::device_span<cudf::size_type const> indices, std::string_view what)
 {
   return cudf::column_view(cudf::data_type(cudf::type_id::INT32),
                            checked_gather_map_rows(indices.size(), what),

@@ -245,6 +245,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_equal_join_sharing)
       .describe("compute two equal joins under one operator once")
       .build();
+  config_option<bool> enable_subquery_aggregate_reuse =
+    option<bool>("enable_subquery_aggregate_reuse")
+      .fallback(defaults().enable_subquery_aggregate_reuse)
+      .describe("reuse an IN subquery's per-key aggregates instead of scanning its rows again")
+      .build();
   config_option<bool> pin_table_prove_unique_keys =
     option<bool>("pin_table_prove_unique_keys")
       .fallback(defaults().prove_unique_keys)
@@ -379,6 +384,7 @@ struct operator_options : block_base<operator_options> {
       enable_dense_count_join,
       enable_delim_aggregate_reuse,
       enable_equal_join_sharing,
+      enable_subquery_aggregate_reuse,
       pin_table_prove_unique_keys,
       pin_table_unique_exact_max_bytes,
       iceberg_equality_key_bounds_max_bytes,

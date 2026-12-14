@@ -116,7 +116,7 @@ pipeline->get_sink()->sink(output_data, stream);
 ```
 
 **`execute(stream)`** handles the full flow:
-1. Lock each input batch and convert to GPU if needed (`lock_or_prepare_batch`)
+1. Lock each input batch and convert to GPU if needed (`lock_and_prepare_batch`)
 2. Call `compute_task()` (iterates all operators' `execute()`)
 3. Call `publish_output()` (calls sink's `sink()` to push to downstream ports)
 4. Processing handles released automatically on scope exit
@@ -177,35 +177,13 @@ This is the gate. `compute_task(stream)` — which iterates the pipeline's opera
 
 **Layer 3 — `pipelineable_operator_data::prepare_for_processing` walks each batch and locks-or-clones it.**
 
-`src/op/sirius_physical_operator.cpp` — the method returns `void` and stores the resulting accessors:
+`src/op/sirius_physical_operator.cpp` — the method returns `void` and stores the resulting accessors in `_read_only_data_batches`.
 
-```cpp
-void pipelineable_operator_data::prepare_for_processing(
-  const ::cucascade::memory::memory_space* requested_memory_space, rmm::cuda_stream_view stream)
-{
-  std::vector<::cucascade::read_only_data_batch> ro_batches;
-  for (const auto& batch : _data_batches) {
-    auto ro = pipeline::lock_or_prepare_batch(batch, requested_memory_space, stream);
-    ...  // throws sirius::internal_exception if a batch cannot be locked
-    ro_batches.emplace_back(std::move(*ro));
-  }
-  _read_only_data_batches = std::move(ro_batches);
-  _data_batches = std::nullopt;  // accessors are the source of truth from here on
-}
-```
+Every batch is fed through `lock_and_prepare_batch`. There is no early-exit short-circuit — partial colocation is not possible; a batch that cannot be locked throws `sirius::internal_exception`. `_data_batches[i]` is always the batch behind accessor *i*: when a batch is cloned to another GPU, the clone replaces `_data_batches[i]` in place and the original ID is recorded in `_replaced_batch_ids`, so `original_batch_ids()` still identifies the logical input.
 
-Every batch is fed through `lock_or_prepare_batch`. There is no early-exit short-circuit — partial colocation is not possible; a batch that cannot be locked throws `sirius::internal_exception`. After the walk, `_data_batches` is reset to `std::nullopt`: accessor *i* may reference a cross-GPU *clone* rather than the original batch, so the idle batch view is lazily rebuilt from the accessors rather than kept alongside them.
+**Layer 4 — `lock_and_prepare_batch` does the actual clone/conversion.**
 
-**Layer 4 — `lock_or_prepare_batch` does the actual clone/conversion.**
-
-`src/pipeline/batch_lock_utils.hpp`:
-
-```cpp
-inline std::optional<cucascade::read_only_data_batch> lock_or_prepare_batch(
-  const std::shared_ptr<cucascade::data_batch>& batch,
-  const cucascade::memory::memory_space* requested_memory_space,
-  rmm::cuda_stream_view stream);
-```
+`src/pipeline/batch_lock_utils.hpp`. It returns either a lock on the existing batch (`lock_to_existing_batch`) or a new batch with a lock on it (`lock_to_new_batch`), or `std::nullopt` on failure.
 
 If the batch is already on `target_space`, it is locked in place under a shared (read) lock. If it lives on a *different GPU*, it is **cloned** into the target space under the same shared lock (`read_accessor.clone_to<...>`) — the source batch is never exclusively locked and never mutated, so concurrent readers on its home GPU proceed unhindered (see [Multi-GPU Architecture](multi-gpu-architecture.md)). Host/disk-resident batches are converted via `mut_accessor.convert_to<...>` (an upgrade, not a clone). The cross-GPU route goes through `cucascade::convert_gpu_to_gpu` (peer-DMA on server hardware, automatic host-staging on consumer hardware whose chipset misreports peer-access support). For HOST-targeted conversions the helper first attempts a caller-owned reservation (`make_reservation_or_null`) and passes it to the reservation-taking `convert_to` overload, using the conversion path described in [Memory Management](memory-management.md). Materialized result collection also attempts a HOST reservation, but this baseline falls back to conversion without one if the reservation is unavailable; that conversion may OOM. Mandatory reservation-backed collection is introduced by the later memory-progress PR (#2001).
 
@@ -248,7 +226,7 @@ If you are reading older operator code that says "all batches are expected to sh
 Two pieces of evidence corroborate that the contract holds for every currently-shipping operator:
 
 - **Phase 14 ship-validation** — `[mgpu]` 12/13 PASS, `[TPC-H][parquet]` 22/22 PASS, `[integration][TPC-H]` 48/48 PASS (71608 assertions). The single `[mgpu]` fail is the Phase-12-territory `physical_order - small sort stays single-GPU` `vector::_M_range_check`, fixed on `fix/order-small-sort-rangecheck` and unrelated to operator colocation.
-- **Phase 15 Wave 1 audit** — All 11 operator sites that read `valid_batches[0]->get_memory_space()` (or equivalent) are classified `SAFE` based on upstream-trace through `gpu_pipeline_task::execute -> pipelineable_operator_data::prepare_for_processing -> lock_or_prepare_batch`. The per-site classification table and justification were recorded in the Phase 15 audit log.
+- **Phase 15 Wave 1 audit** — All 11 operator sites that read `valid_batches[0]->get_memory_space()` (or equivalent) are classified `SAFE` based on upstream-trace through `gpu_pipeline_task::execute -> pipelineable_operator_data::prepare_for_processing -> lock_and_prepare_batch`. The per-site classification table and justification were recorded in the Phase 15 audit log.
 
 ### For new operator authors
 
@@ -257,14 +235,14 @@ When you write a new `sirius_physical_operator` subclass that calls `get_memory_
 ```cpp
 // INVARIANT: all input batches arrive on target_space via
 // gpu_pipeline_task::execute -> pipelineable_operator_data::prepare_for_processing
-// -> lock_or_prepare_batch.
+// -> lock_and_prepare_batch.
 // See docs/super-sirius/pipeline-execution.md "Per-task-device contract under SCHED-RR".
 cucascade::memory::memory_space* space = input_batches[0].get_memory_space();
 ```
 
 This makes the upstream-protection assumption explicit and reviewable. The comment is mandatory for any code touching `get_memory_space()` on a batch the operator did not itself construct. If your operator constructs an output batch (e.g. by calling `make_data_batch(table, mem_space, writer_stream)`), reads on *that* output are out of scope — the operator chose its own `mem_space` and is the authority for it.
 
-If you cannot satisfy the contract — for example, your operator legitimately needs to consume input batches from multiple GPUs without going through `pipelineable_operator_data` — then you must explicitly call `lock_or_prepare_batch` per batch yourself, or use `cucascade::convert_gpu_to_gpu` to colocate before reading. Do not assume `batches[0]`'s space is authoritative.
+If you cannot satisfy the contract — for example, your operator legitimately needs to consume input batches from multiple GPUs without going through `pipelineable_operator_data` — then you must explicitly call `lock_and_prepare_batch` per batch yourself, or use `cucascade::convert_gpu_to_gpu` to colocate before reading. Do not assume `batches[0]`'s space is authoritative.
 
 ## Pipeline Executor
 
@@ -466,15 +444,13 @@ Retryable execution failures are modeled as a small exception hierarchy: `task_r
 The GPU executor catches the **base** `task_reschedule_exception` and:
 
 1. Checks if the completion handler already has an error (skip if so)
-2. Increments `retry_count` (max 100 retries, `MAX_RETRIES`)
-3. Logs the retry attempt
-4. Marks the original task as rescheduled (skips pipeline completion tracking)
-5. Transitions intermediate data from idle to `task_created` state
-6. Creates a new rescheduled task via `create_rescheduled_task()` virtual factory
-7. Sleeps 50ms for backoff
-8. Reschedules the new task back through the manager loop
+2. Increments `retry_count`; past the retry cap it reports the error and the query fails
+3. Releases the read-only locks on the intermediate data, so it can be downgraded while queued
+4. Creates a new rescheduled task via `create_rescheduled_task()`, inheriting the retry reservation floor and device pin
+5. Sleeps a fixed backoff
+6. Resubmits the new task through `task_creator::reschedule()`, so it acquires a fresh reservation
 
-If max retries are exceeded, the error propagates and terminates the query.
+The cap and backoff live in `gpu_pipeline_executor::process_task`.
 
 ## Error Handling and Draining
 

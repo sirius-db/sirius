@@ -385,8 +385,10 @@ scan_plan build_scan_plan(duckdb::vector<duckdb::ColumnIndex> const& column_ids,
     auto const primary_idx = column_ids.at(column_ids_pos).GetPrimaryIndex();
     auto const definition  = virtual_by_id.find(primary_idx);
     if (duckdb::IsVirtualColumn(primary_idx) || definition != virtual_by_id.end()) {
-      // Count and empty markers are execution sentinels, not user columns.
-      if (primary_idx == duckdb::COLUMN_IDENTIFIER_ROW_ID ||
+      // Count and empty markers are execution sentinels, not user columns. An Iceberg scan
+      // binds the row-id column as `_row_id`, with a kind.
+      bool const bound_kind = definition != virtual_by_id.end() && definition->second->kind;
+      if ((primary_idx == duckdb::COLUMN_IDENTIFIER_ROW_ID && !bound_kind) ||
           primary_idx == duckdb::COLUMN_IDENTIFIER_EMPTY) {
         return;
       }

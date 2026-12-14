@@ -198,6 +198,21 @@ TEST_CASE("iceberg equality delete - anti-join mask honours n_rows", "[iceberg][
   REQUIRE(mask_to_host(mask->view()) == std::vector<uint8_t>{1, 0});
 }
 
+TEST_CASE("iceberg equality delete - mask helpers consume index subspans", "[iceberg][scan]")
+{
+  auto const indices = device_indices({5, cudf::JoinNoMatch, 3, cudf::JoinNoMatch});
+  cudf::device_span<cudf::size_type const> const probe{indices.data() + 1, 3};
+  auto mask = make_anti_join_mask(probe, 3, test_stream(), test_mr());
+  REQUIRE(mask_to_host(mask->view()) == std::vector<uint8_t>{1, 0, 1});
+
+  auto const next_indices = device_indices({cudf::JoinNoMatch, 7, cudf::JoinNoMatch});
+  clear_matched_rows(
+    {next_indices.data(), next_indices.size()}, mask->mutable_view(), test_stream());
+  REQUIRE(mask_to_host(mask->view()) == std::vector<uint8_t>{1, 0, 1});
+  clear_matched_rows({indices.data(), 3}, mask->mutable_view(), test_stream());
+  REQUIRE(mask_to_host(mask->view()) == std::vector<uint8_t>{0, 0, 0});
+}
+
 //===----------------------------------------------------------------------===//
 // build_equality_group + equality_delete_filter
 //===----------------------------------------------------------------------===//

@@ -27,10 +27,25 @@
 #include <cuda/stream>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <string>
 #include <vector>
+
+namespace cucascade {
+class idata_representation;
+}  // namespace cucascade
+
+namespace simpatico {
+class compressed_table;
+}  // namespace simpatico
+
+namespace sirius {
+struct compressed_device_blob;
+}  // namespace sirius
 
 namespace sirius::meld {
 
@@ -80,6 +95,25 @@ class meld_unit {
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref const& mr) const;
 
+  /**
+   * @brief Runs the plan over a compressed batch on the GPU, whose column `i` is column
+   * `columns[i]` of @p batch.
+   *
+   * Meld reads a column as Simpatico stored it where Meld decodes its plan, decoding each value
+   * where the plan reads it. Simpatico decodes the other columns first, and a column stored
+   * narrower than the plan reads it is widened. @p batch has to outlive the call.
+   */
+  [[nodiscard]] std::unique_ptr<cudf::table> run(simpatico::compressed_table const& batch,
+                                                 std::span<std::size_t const> columns,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref const& mr) const;
+
+  /// Runs the plan over a batch's data: a table on the GPU, or a compressed one there, whose
+  /// encodings are kept with its chunk for the next batch of it.
+  [[nodiscard]] std::unique_ptr<cudf::table> run(cucascade::idata_representation const& batch,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref const& mr) const;
+
   /// How many batches every unit in this process has run over.
   static std::uint64_t batches_run();
 
@@ -90,22 +124,43 @@ class meld_unit {
   /// How many rows every unit in this process has answered with, over every batch.
   static std::uint64_t rows_answered();
 
+  /// How many columns every unit in this process has read as they were compressed.
+  static std::uint64_t columns_read_encoded();
+
+  /// How many times a unit in this process has parsed its plan: once at check(), and again only
+  /// for a run that starts while every copy parsed before is in use.
+  static std::uint64_t plans_parsed();
+
+  ~meld_unit();
+
  private:
   meld_unit(std::string plan,
             std::vector<std::string> column_names,
             std::vector<cudf::data_type> answer_types,
-            std::chrono::nanoseconds check_time)
-    : _plan(std::move(plan)),
-      _column_names(std::move(column_names)),
-      _answer_types(std::move(answer_types)),
-      _check_time(check_time)
-  {
-  }
+            std::chrono::nanoseconds check_time);
+
+  struct parsed_copy;
+  class plan_lease;
+
+  /// The compressed run, over @p batch kept in @p blob where it is not null.
+  [[nodiscard]] std::unique_ptr<cudf::table> run(simpatico::compressed_table const& batch,
+                                                 compressed_device_blob const* blob,
+                                                 std::span<std::size_t const> columns,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref const& mr) const;
 
   std::string _plan;
   std::vector<std::string> _column_names;
   std::vector<cudf::data_type> _answer_types;
   std::chrono::nanoseconds _check_time;
+
+  /// The plan as check() and earlier runs parsed it, each copy in a context of its own, for a run
+  /// to take one rather than parse the plan anew. A copy is one run's at a time.
+  mutable std::mutex _parsed_mutex;
+  mutable std::vector<std::unique_ptr<parsed_copy>> _parsed;
+  /// The copies there are, kept or taken. `_parsed` holds room for all of them, so that a run
+  /// hands its copy back without allocating.
+  mutable std::size_t _copies = 0;
 };
 
 }  // namespace sirius::meld

@@ -637,4 +637,8 @@ TEST_CASE_METHOD(pushdown_fixture,
   CHECK(why(floats, {.min_rows_per_key = 2}) == reasons{"keys:not-grouped"});
   CHECK(pushed(per_customer("min(o_weight), max(o_weight)", "", "c_name, c_address"),
                {.min_rows_per_key = 2}) == 1);
+  // A non-floating blocked sum (`sum:decimal128`) is not misclassified as a floating-point sum,
+  // so repeating keys do not add a spurious `keys:not-grouped` reason.
+  CHECK(why(per_customer("sum(o_wide)", "", "c_name, c_address"), {.min_rows_per_key = 2}) ==
+        reasons{"sum:decimal128"});
 }

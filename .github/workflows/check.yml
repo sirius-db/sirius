@@ -25,6 +25,8 @@ concurrency:
 
 jobs:
   rust:
+    # Skips CI when `[skip ci]` is in the PR title
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,6 +60,8 @@ jobs:
         run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-server --all-targets -- -D warnings
 
   lint:
+    # Skips CI when `[skip ci]` is in the PR title
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]')
     runs-on: ubuntu-24.04
     env:
       # CPU runner: no GPU/driver, so pixi can't detect `__cuda` to match the
@@ -72,6 +76,9 @@ jobs:
 
       - name: Test the DuckDB revision check
         run: cmake -P test/cmake/duckdb_revision/test.cmake
+
+      - name: Test the static component's cuDF version check
+        run: cmake -P test/cmake/static_cudf_version/test.cmake
 
       - name: Test Rust notices with vendored sources
         run: cmake -P test/cmake/rust_third_party/test.cmake
@@ -112,6 +119,8 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   build:
+    # Skips CI when `[skip ci]` is in the PR title
+    if: github.event_name != 'pull_request' || !contains(github.event.pull_request.title, '[skip ci]')
     env:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: sccache
@@ -214,7 +223,7 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
-          version: v0.20.1
+          version: v0.21.0
 
       - name: Test DuckDB header detection
         if: matrix.build.arch == 'x64' && matrix.build.compiler == 'gcc' && matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
@@ -276,7 +285,7 @@ jobs:
           pixi run --locked cmake --build build/${{ matrix.build.build-type }} --target sirius_plan_unittest
           pixi run --locked build/${{ matrix.build.build-type }}/test/cpp/sirius_plan_unittest
 
-      - name: Test the object-store C++ wrappers against a recording C interface
+      - name: Test the C++ wrappers against a recording C interface
         if: >-
           matrix.build.compiler == 'gcc' && matrix.build.build-type == 'release'
           && matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
@@ -380,8 +389,12 @@ jobs:
     if: always()
     steps:
       - name: All checks ok
-        if: ${{ needs.lint.result == 'success' && needs.build.result == 'success' }}
+        if: >-
+          contains(fromJSON('["success", "skipped"]'), needs.lint.result) &&
+          contains(fromJSON('["success", "skipped"]'), needs.build.result)
         run: exit 0
       - name: Some checks failed
-        if: ${{ !(needs.lint.result == 'success' && needs.build.result == 'success') }}
+        if: >-
+          !(contains(fromJSON('["success", "skipped"]'), needs.lint.result) &&
+            contains(fromJSON('["success", "skipped"]'), needs.build.result))
         run: exit 1
