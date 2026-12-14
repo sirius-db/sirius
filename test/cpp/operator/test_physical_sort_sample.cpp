@@ -994,18 +994,30 @@ TEST_CASE("sirius_physical_sort_sample scales planner bytes by sampled rows",
   CHECK(sample_op.get_range_sample_stats().est_source == "planner");
 }
 
-TEST_CASE("a distributed sort shares a planner-derived scan projection as a query-wide estimate",
+TEST_CASE("a distributed sort shares observed rows separately from a projected total",
           "[physical_sort_sample]")
 {
   struct projected_scan : test_physical_operator {
-    projected_scan() : test_physical_operator(SiriusPhysicalOperatorType::GPU_SCAN, {}, 0) {}
+    explicit projected_scan(bool local)
+      : test_physical_operator(SiriusPhysicalOperatorType::GPU_SCAN, {}, 0), local(local)
+    {
+    }
+    bool local;
+    std::optional<std::size_t> total_source_input_bytes() const override
+    {
+      if (local) { return 16'384; }
+      return std::nullopt;
+    }
     std::optional<std::size_t> total_source_output_bytes() const override { return 16'384; }
-  } scan;
+  } scan{GENERATE(false, true)};
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
   const sirius::pipeline::pipeline_build_context ctx{nullptr};
   auto source = std::make_shared<mock_gpu_pipeline>(ctx);
   sirius::pipeline::sirius_pipeline_build_state build;
+  for (int i = 0; i < 4; ++i) {
+    source->get_memory_history().record({256, 512, 256});
+  }
   build.set_pipeline_source(*source, scan);
   build.set_pipeline_sink(*source, sirius::optional_ptr<sirius_physical_operator>(&scan), 0);
 
@@ -1021,8 +1033,15 @@ TEST_CASE("a distributed sort shares a planner-derived scan projection as a quer
   (void)sample.execute(*task, cudf::get_default_stream());
 
   CHECK(sample.get_range_sample_stats().est_source == "projected");
-  CHECK(hook->input.local == sirius::exchange::input_size{1'024, 256});
-  CHECK(hook->input.planner == sirius::exchange::input_size{16'384, 4'096});
+  if (scan.local) {
+    CHECK(hook->input.local == sirius::exchange::input_size{16'384, 4'096});
+    CHECK(hook->input.observed_rows == 256);
+    CHECK(hook->input.planner == sirius::exchange::input_size{});
+  } else {
+    CHECK(hook->input.local == sirius::exchange::input_size{1'024, 256});
+    CHECK(hook->input.planner == sirius::exchange::input_size{16'384, 4'096});
+    CHECK_FALSE(hook->input.observed_rows.has_value());
+  }
   // The plan's own rows go with it, as the planner gave them.
   CHECK(hook->plan_rows == 1'000);
 }

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -66,6 +67,9 @@ struct input_size {
 struct input_estimate {
   input_size local{};
   input_size planner{};
+  /// For a local runtime projection, how many of local.rows the sender actually read.
+  /// Otherwise local already contains the observed counts.
+  std::optional<std::uint64_t> observed_rows{};
 
   bool operator==(input_estimate const&) const = default;
 };

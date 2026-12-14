@@ -21,6 +21,7 @@
 #include "op/sort_range_count.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -74,6 +75,8 @@ struct sort_input_shares {
   __uint128_t counted_rows = 0;
   //! The bytes of those rows.
   __uint128_t counted_bytes = 0;
+  //! Rows of the largest cluster plan left after subtracting only rows actually read.
+  std::uint64_t unobserved_plan_rows = 0;
   //! The most rows any estimate gives for all workers: a worker's own, or the plan's.
   __uint128_t most_rows = 0;
 };
@@ -151,8 +154,12 @@ inline sort_input_shares share_sort_input(std::span<exchange::input_estimate con
   std::uint64_t rowless_bytes = 0;
   std::uint64_t most_planned  = 0;
   std::size_t planners        = 0;
+  __uint128_t observed_rows   = 0;
+  bool still_reading          = false;
   sort_input_shares shares;
   for (auto const& estimate : inputs) {
+    observed_rows += estimate.observed_rows.value_or(estimate.local.rows);
+    still_reading |= has_planner_estimate(estimate) || estimate.observed_rows.has_value();
     bytes += estimate.local.bytes;
     rows += estimate.local.rows;
     if (estimate.planner.rows > 0) {
@@ -162,6 +169,10 @@ inline sort_input_shares share_sort_input(std::span<exchange::input_estimate con
     } else {
       rowless_bytes = std::max(rowless_bytes, estimate.planner.bytes);
     }
+  }
+  auto const plan = std::max(plan_rows, most_planned);
+  if (still_reading && plan > observed_rows) {
+    shares.unobserved_plan_rows = static_cast<std::uint64_t>(plan - observed_rows);
   }
   shares.counted_rows  = rows;
   shares.counted_bytes = bytes;
@@ -221,24 +232,34 @@ inline exchange::input_size own_sort_input(exchange::input_estimate const& own,
           memory::saturating_add(own.local.rows, unread)};
 }
 
-/**
- * @brief The most rows the worker that sent @p own may hold. Its row limit is kept for these.
- *
- * A worker that had read all of its input, or that projected it from its own run, sent its
- * rows. For another, every row that no worker has counted may be its own. The estimates cover
- * all workers and say nothing of where the rows are, also when they agree, and the range
- * exchange can send a worker all of its rows back. The rows are those of the most that any
- * estimate gives.
- */
-inline std::uint64_t most_own_sort_rows(exchange::input_estimate const& own,
-                                        sort_input_shares const& shares)
+//! Row floor for this receiver. Each sender contributes the fraction of its sorted summary
+//! routed between the receiver's two exchange cuts. With no cuts yet, use 1 for every sender
+//! to bound the boundary allocation. Rows still missing from the cluster plan may all come
+//! from the unfinished sender with the largest fraction here.
+inline std::size_t receiver_sort_row_ranges(std::span<exchange::input_estimate const> inputs,
+                                            std::uint64_t unobserved_plan_rows,
+                                            std::span<double const> fractions = {})
 {
-  if (!has_planner_estimate(own)) { return own.local.rows; }
-  constexpr auto limit = static_cast<__uint128_t>(std::numeric_limits<std::uint64_t>::max());
-  auto const most      = std::max<__uint128_t>(shares.most_rows, own.planner.rows);
-  auto const uncounted = most > shares.counted_rows ? most - shares.counted_rows : __uint128_t{0};
-  return memory::saturating_add(own.local.rows,
-                                static_cast<std::uint64_t>(std::min(uncounted, limit)));
+  long double local_rows      = 0;
+  long double observed_rows   = 0;
+  double max_reading_fraction = 0;
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    auto const& input   = inputs[i];
+    auto const fraction = fractions.empty() ? 1.0 : fractions[i];
+    local_rows += static_cast<long double>(input.local.rows) * fraction;
+    observed_rows +=
+      static_cast<long double>(input.observed_rows.value_or(input.local.rows)) * fraction;
+    if (has_planner_estimate(input) || input.observed_rows) {
+      max_reading_fraction = std::max(max_reading_fraction, fraction);
+    }
+  }
+  auto const planned =
+    observed_rows + static_cast<long double>(unobserved_plan_rows) * max_reading_fraction;
+  auto const ranges = std::max(
+    std::ceil(local_rows / max_sort_rows_per_range),
+    std::min<long double>(max_estimated_sort_ranges, std::ceil(planned / max_sort_rows_per_range)));
+  return static_cast<std::size_t>(
+    std::min<long double>(ranges, std::numeric_limits<cudf::size_type>::max()));
 }
 
 /**
@@ -249,7 +270,7 @@ inline std::uint64_t most_own_sort_rows(exchange::input_estimate const& own,
  *
  * What the rows alone need is kept before all else: a range above cuDF's row limit cannot be
  * merged. A worker still reading is sized for every row no worker has counted
- * (most_own_sort_rows()), as a sort in one process is, because an estimate of all workers
+ * from the cluster plan, as a sort in one process is, because an estimate of all workers
  * cannot bound the rows of one. For its bytes, which a range may exceed, it takes its expected
  * part (own_sort_input()).
  *
@@ -265,26 +286,22 @@ inline std::uint64_t most_own_sort_rows(exchange::input_estimate const& own,
  * input would otherwise cut a few sampled keys into ranges without end. Every range costs work
  * for each batch that is cut and a place in what holds the ranges.
  *
- * @param inputs Every worker's estimate of its input.
+ * @param shares The input totals from all senders.
  * @param own This worker's estimate.
  * @param local_parts The ranges this worker's own sizing chose, for an input it measured or
- * projected itself. With a planner estimate its input is worked out from @p inputs.
+ * projected itself. With a planner estimate its input is worked out from @p shares.
  * @param target_bytes The bytes this worker wants in one range, 0 for no limit.
  * @param sample_rows The rows of the global sample.
  * @param world The workers of the sort.
- * @param plan_rows The rows the plan estimates for every worker, as this worker's own plan
- * gives them; 0 for none.
  */
-inline std::size_t size_own_sort_ranges(std::span<exchange::input_estimate const> inputs,
+inline std::size_t size_own_sort_ranges(sort_input_shares const& shares,
                                         exchange::input_estimate const& own,
                                         std::size_t local_parts,
                                         std::size_t target_bytes,
                                         std::size_t sample_rows,
-                                        std::size_t world,
-                                        std::uint64_t plan_rows = 0)
+                                        std::size_t world)
 {
   constexpr auto max_parts = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
-  auto const shares        = share_sort_input(inputs, plan_rows);
   auto const reading       = has_planner_estimate(own);
 
   // The ranges that hold an amount, 0 for none of it or for no limit on a range.
@@ -311,9 +328,13 @@ inline std::size_t size_own_sort_ranges(std::span<exchange::input_estimate const
   };
 
   // The rows: this worker's own, and an equal share of all of them.
+  auto const own_plan_rows = reading || own.observed_rows
+                               ? memory::saturating_add(own.observed_rows.value_or(own.local.rows),
+                                                        shares.unobserved_plan_rows)
+                               : own.local.rows;
   auto const needed =
     asked(std::max(by_rows(share_of(shares.counted_rows)), by_rows(own.local.rows)),
-          std::max(by_rows(share_of(shares.most_rows)), by_rows(most_own_sort_rows(own, shares))));
+          std::max(by_rows(share_of(shares.most_rows)), by_rows(own_plan_rows)));
 
   // The bytes, of the same two. A worker that measured or projected its own input chose its
   // ranges for it itself. The rows are not counted here again: they would pass the sample's
@@ -326,6 +347,18 @@ inline std::size_t size_own_sort_ranges(std::span<exchange::input_estimate const
   // This worker's part of the global sample is its equal share of it.
   auto const most_parts = std::max<std::size_t>(2, sample_rows / workers);
   return std::min(max_parts, std::max({std::size_t{1}, needed, std::min(wanted, most_parts)}));
+}
+
+inline std::size_t size_own_sort_ranges(std::span<exchange::input_estimate const> inputs,
+                                        exchange::input_estimate const& own,
+                                        std::size_t local_parts,
+                                        std::size_t target_bytes,
+                                        std::size_t sample_rows,
+                                        std::size_t world,
+                                        std::uint64_t plan_rows = 0)
+{
+  return size_own_sort_ranges(
+    share_sort_input(inputs, plan_rows), own, local_parts, target_bytes, sample_rows, world);
 }
 
 }  // namespace sirius::op

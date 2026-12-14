@@ -32,16 +32,24 @@ static_assert(std::endian::native == std::endian::little, "exchange messages are
 //   credit: u32 n | n x u32 frame
 //   end:    u64 stream | u64 batches
 //   end_with_estimate: end body | u64 local bytes, local rows, planner bytes, planner rows
+//   end_with_projection: end_with_estimate body | u64 observed rows
 //   error:  utf-8 text to the end
 //   abort:  u64 query | utf-8 text to the end
 enum class kind : std::uint8_t {
-  frame             = 1,
-  credit            = 2,
-  end               = 3,
-  error             = 4,
-  abort             = 5,
-  end_with_estimate = 6
+  frame               = 1,
+  credit              = 2,
+  end                 = 3,
+  error               = 4,
+  abort               = 5,
+  end_with_estimate   = 6,
+  end_with_projection = 7
 };
+
+kind end_kind(input_estimate const& input)
+{
+  if (input.observed_rows) { return kind::end_with_projection; }
+  return input == input_estimate{} ? kind::end : kind::end_with_estimate;
+}
 
 template <typename T>
 void put(std::string& out, T value)
@@ -96,15 +104,16 @@ std::string encode(message const& m)
                           }
                         },
                         [&](end_message const& e) {
-                          bool const sized = e.input != input_estimate{};
-                          put(out, sized ? kind::end_with_estimate : kind::end);
+                          auto const type = end_kind(e.input);
+                          put(out, type);
                           put(out, e.stream);
                           put(out, e.batches);
-                          if (sized) {
+                          if (type != kind::end) {
                             put(out, e.input.local.bytes);
                             put(out, e.input.local.rows);
                             put(out, e.input.planner.bytes);
                             put(out, e.input.planner.rows);
+                            if (e.input.observed_rows) { put(out, *e.input.observed_rows); }
                           }
                         },
                         [&](abort_message const& a) {
@@ -161,15 +170,17 @@ message decode(std::string_view in)
       return c;
     }
     case kind::end:
-    case kind::end_with_estimate: {
+    case kind::end_with_estimate:
+    case kind::end_with_projection: {
       end_message e;
       e.stream  = take<std::uint64_t>(in);
       e.batches = take<std::uint64_t>(in);
-      if (type == kind::end_with_estimate) {
+      if (type != kind::end) {
         e.input.local.bytes   = take<std::uint64_t>(in);
         e.input.local.rows    = take<std::uint64_t>(in);
         e.input.planner.bytes = take<std::uint64_t>(in);
         e.input.planner.rows  = take<std::uint64_t>(in);
+        if (type == kind::end_with_projection) { e.input.observed_rows = take<std::uint64_t>(in); }
       }
       require_end(in);
       return e;

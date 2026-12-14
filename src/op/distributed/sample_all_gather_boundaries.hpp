@@ -28,6 +28,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace cucascade {
@@ -123,7 +124,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
 
   void throw_if_failed() const override;
 
-  //! What make() will allocate, and nothing it will skip:
+  //! Upper bound on the allocations in make():
   //! - the summaries that landed off the GPU, which it copies to it. Not where the GPU tracks
   //!   reservations per stream: the copy is then charged outside the task's reservation.
   //! - the merged sample, when more than one worker sent a summary.
@@ -131,7 +132,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //!   gives a row more than once.
   //! - this worker's own boundaries, when it keeps more than one partition. With the split a
   //!   sample row can be the key of several of them and is held once: see size_own_sort_ranges()
-  //!   for the count.
+  //!   for the initial count. Until the exchange cuts exist, allow all sender rows here.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
 
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.
@@ -142,15 +143,26 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   [[nodiscard]] bool holds_gathered_samples() const;
 
  private:
-  //! The ranges this worker keeps of a sort that splits equal keys, from every worker's estimate
-  //! and the summaries @p gather holds.
-  [[nodiscard]] std::size_t own_ranges(exchange::pending_all_gather const& gather) const;
+  struct range_counts {
+    std::size_t own;
+    std::size_t max_received;
+    std::uint64_t unobserved_plan_rows;
+  };
+  [[nodiscard]] range_counts count_ranges(std::span<exchange::input_estimate const> inputs,
+                                          std::size_t sample_rows) const;
+
+  //! Fraction of each sender's summary routed between this worker's exchange cuts.
+  [[nodiscard]] std::vector<double> routed_fractions(std::span<cudf::table_view const> summaries,
+                                                     cudf::table_view exchange_keys,
+                                                     std::span<double const> exchange_fractions,
+                                                     ::cuda::stream_ref stream) const;
 
   //! What make() does with the summaries: sets the range exchange's boundaries and returns this
-  //! worker's @p num_parts ranges, from @p gathered.
+  //! worker's ranges from the key interval it receives.
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
-    std::size_t num_parts,
+    std::span<exchange::input_estimate const> inputs,
+    range_counts counts,
     telemetry::batch_telemetry_info const& telemetry,
     ::cuda::stream_ref stream);
 

@@ -668,6 +668,7 @@ void sirius_physical_sort_sample::share_sample(sample_summary const& summary,
     input.planner = estimate;
   } else {
     input.local = estimate;
+    if (!summary.upstream_finished) { input.observed_rows = summary.rows; }
   }
   // Empty senders contribute zero but still need their local target to size incoming rows.
   cross_worker_sort_boundaries::request request{.sample_keys         = {},

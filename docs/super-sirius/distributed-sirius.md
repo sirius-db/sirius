@@ -380,13 +380,15 @@ It is used three ways:
   worker but one. The plan's rows do not change what a worker's own estimate adds to its
   own input.
 
-  A worker keeps the partitions that the rows alone need before all else: a range above
-  cuDF's row limit cannot be merged. A worker that has not read its input to the end is
-  sized for every row that no worker has counted, out of the most rows that any estimate
-  gives, as a sort in one process is. An estimate of all workers cannot bound the rows of
-  one of them, also when the estimates agree, and the exchange can send a worker all of its
-  rows back. Every worker is sized for an equal share of those rows as well. Its bytes,
-  which a partition may exceed, are sized from its expected part and not from that most.
+  A receiver also sizes for the rows routed into its key interval. When the row limit can
+  require more partitions, it searches each sender's sorted summary for its two exchange
+  cuts and applies the same equal-key fractions as the exchange. This accounts for a
+  disjoint range sent entirely by a peer and for contributions from several senders.
+  A sender with a local runtime projection reports its observed row count separately.
+  The largest cluster estimate, less the rows actually read across all workers, gives a
+  single budget of unread rows. They could all belong to the unfinished sender that routes
+  the largest fraction here. A sender with no sampled keys has an unknown range.
+  The byte target continues to use the expected share and the worker's own estimate.
   What the workers read, measured or projected from their own runs asks for its partitions
   in full. What only a planner estimate promises asks for no more than
   `max_estimated_sort_ranges` partitions, by its rows and by its bytes: such an estimate

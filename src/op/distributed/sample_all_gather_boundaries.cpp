@@ -159,26 +159,31 @@ std::size_t sample_all_gather_boundaries::make_peak_bytes() const
   if (_split_equal_keys) {
     // Its boundaries' keys are rows of the sample, each held once however many boundaries share
     // it: all of the sample at most, with an index and both search positions for each row.
-    auto const parts = own_ranges(*_gather);
-    own              = parts > 1 ? memory::saturating_add(
+    auto const counts = count_ranges(_gather->input_estimates(), held.rows);
+    auto const parts  = std::max(counts.own, counts.max_received);
+    own               = parts > 1 ? memory::saturating_add(
                         held.bytes, std::min(parts - 1, held.rows) * 3 * sizeof(cudf::size_type))
-                                 : 0;
+                                  : 0;
+    if (counts.max_received > counts.own) {
+      // Lower and upper positions for at most two exchange cuts in one sender's summary.
+      own = memory::saturating_add(
+        own, std::min<std::size_t>(2, boundaries) * 2 * sizeof(cudf::size_type));
+    }
   }
   return memory::saturating_add(memory::saturating_add(copied, merged),
                                 memory::saturating_add(exchange, own));
 }
 
-std::size_t sample_all_gather_boundaries::own_ranges(
-  exchange::pending_all_gather const& gather) const
+sample_all_gather_boundaries::range_counts sample_all_gather_boundaries::count_ranges(
+  std::span<exchange::input_estimate const> inputs, std::size_t sample_rows) const
 {
-  auto const estimates = gather.input_estimates();
-  return size_own_sort_ranges(estimates,
-                              _input,
-                              _num_parts,
-                              _target_range_bytes,
-                              gather.held().rows,
-                              static_cast<std::size_t>(_service->world_size()),
-                              _plan_rows);
+  if (!_split_equal_keys) { return {_num_parts, 0, 0}; }
+  auto const shares = share_sort_input(inputs, _plan_rows);
+  auto const own    = size_own_sort_ranges(
+    shares, _input, _num_parts, _target_range_bytes, sample_rows, _service->world_size());
+  return {own,
+          receiver_sort_row_ranges(inputs, shares.unobserved_plan_rows),
+          shares.unobserved_plan_rows};
 }
 
 void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_ref stream)
@@ -287,15 +292,14 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
     throw sirius::internal_exception(
       "[sort_sample] boundaries asked for before this worker shared its sample");
   }
-  // This worker's ranges, counted before the summaries are copied to the GPU: as
-  // make_peak_bytes() counted them for this task's reservation.
-  auto const num_parts = _split_equal_keys ? own_ranges(*gather) : _num_parts;
+  auto const inputs = gather->input_estimates();
+  auto const counts = count_ranges(inputs, gather->held().rows);
   // Every worker's summary, merged in worker order: the same global sample on every worker. Only
   // this task resets _gather, so it outlives the lock.
   auto const gathered = gather->tables(*_gpu, stream.get());
   sort_boundaries made;
   try {
-    made = boundaries_from(gathered, num_parts, _telemetry, stream);
+    made = boundaries_from(gathered, inputs, counts, _telemetry, stream);
     // The boundaries may be copied straight from a gathered batch: that read ends before the
     // batch is freed.
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
@@ -316,9 +320,39 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
   return made;
 }
 
+std::vector<double> sample_all_gather_boundaries::routed_fractions(
+  std::span<cudf::table_view const> summaries,
+  cudf::table_view exchange_keys,
+  std::span<double const> exchange_fractions,
+  ::cuda::stream_ref stream) const
+{
+  auto const worker    = _service->worker();
+  auto const world     = _service->world_size();
+  auto const begin     = std::max<int>(0, static_cast<int>(worker) - 1);
+  auto const end       = std::min<int>(worker + 1, world - 1);
+  auto const keys_here = cudf::slice(exchange_keys, {begin, end}, stream).front();
+  // An unfinished sender without sampled keys has an unknown key range.
+  std::vector<double> fractions(summaries.size(), 1.0);
+  for (std::size_t sender = 0; sender < summaries.size(); ++sender) {
+    auto const& summary = summaries[sender];
+    if (summary.num_rows() == 0) { continue; }
+    auto const positions = sirius_physical_sort_sample::equal_key_runs(
+      summary, keys_here, _column_order, _null_precedence, stream, _gpu->get_default_allocator());
+    auto const position = [&](int cut) {
+      auto const& run = positions[cut - begin];
+      return run.first + exchange_fractions[cut] * (run.past - run.first);
+    };
+    auto const lower  = worker == 0 ? 0.0 : position(worker - 1);
+    auto const upper  = worker + 1 == world ? summary.num_rows() : position(worker);
+    fractions[sender] = (upper - lower) / summary.num_rows();
+  }
+  return fractions;
+}
+
 sort_boundaries sample_all_gather_boundaries::boundaries_from(
   std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
-  std::size_t num_parts,
+  std::span<exchange::input_estimate const> inputs,
+  range_counts counts,
   telemetry::batch_telemetry_info const& telemetry,
   ::cuda::stream_ref stream)
 {
@@ -330,8 +364,12 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   auto const worker           = _service->worker();
 
   std::vector<::cucascade::read_only_data_batch> parts;
+  std::vector<cudf::table_view> sender_keys;
   for (auto const& g : gathered) {
     if (g) { parts.push_back(g->to_read_only()); }
+    if (counts.max_received > counts.own) {
+      sender_keys.push_back(g ? get_cudf_table_view(parts.back()) : cudf::table_view{});
+    }
   }
   if (parts.empty()) { return {}; }
   std::vector<int> keys(column_order.size());
@@ -350,8 +388,9 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   cudf::size_type hi = total;
   // With the split, this worker's range of the global sample in rows: either end may lie inside
   // a row.
-  double first = 0;
-  auto past    = static_cast<double>(total);
+  double first   = 0;
+  auto past      = static_cast<double>(total);
+  auto num_parts = counts.own;
   if (world > 1) {
     std::shared_ptr<cudf::table const> exchange_boundaries =
       sirius_physical_sort_sample::evenly_spaced(global, 0, total, world, stream, mr);
@@ -379,6 +418,14 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
       }
       if (worker > 0) { first = cuts[worker - 1]; }
       if (worker + 1 < world) { past = cuts[worker]; }
+
+      // Small sorts already have enough ranges even if all senders route every row here.
+      if (counts.max_received > num_parts) {
+        auto const fractions =
+          routed_fractions(sender_keys, exchange_boundaries->view(), exchange_fractions, stream);
+        num_parts = std::max(
+          num_parts, receiver_sort_row_ranges(inputs, counts.unobserved_plan_rows, fractions));
+      }
     } else {
       // This worker's range of the global sample: from the first row not below its lower boundary
       // to the first not below its upper one, as the exchange routes rows.

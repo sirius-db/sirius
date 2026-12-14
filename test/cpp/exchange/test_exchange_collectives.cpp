@@ -2389,6 +2389,67 @@ TEST_CASE("a worker still reading its input keeps the ranges its own rows need",
   }
 }
 
+TEST_CASE("sort receivers size their merge ranges for the senders of their keys",
+          "[exchange][collectives]")
+{
+  // Four disjoint, equally sampled key ranges. One receiver gets all three billion
+  // rows. The other ranges each have 200 million. Only worker 0 reports the cluster plan.
+  bool const swap_senders  = GENERATE(false, true);
+  bool const project_peers = GENERATE(false, true);
+  worker_t const receiver  = GENERATE(0, 1, 3);
+  CAPTURE(swap_senders, project_peers, receiver);
+  constexpr worker_t world      = 4;
+  constexpr std::uint64_t plan  = 3'600'000'000;
+  constexpr std::uint64_t heavy = 3'000'000'000;
+  constexpr std::uint64_t small = 200'000'000;
+  constexpr int sampled         = 1024;
+  constexpr auto width          = sizeof(std::int64_t);
+  workers c(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  std::vector<std::int64_t> exchange_cuts;
+  for (worker_t r = 0; r < world; ++r) {
+    auto const range = ((swap_senders && r < 2 ? 1 - r : r) + receiver) % world;
+    auto const keys  = keys_table(range * sampled, 1, sampled);
+    auto const rows  = range == receiver ? heavy : small;
+    sirius::exchange::input_estimate input{{rows * width, rows}};
+    if (r == 0) {
+      input = {{sampled * width, sampled}, {plan * width, plan}};
+    } else if (project_peers) {
+      // Early batches project 1.2 billion local rows for each of the three peers.
+      input = {{1'200'000'000 * width, 1'200'000'000}, {}, sampled};
+    }
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      59,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [&](auto cuts, auto) { exchange_cuts = keys_of(*cuts); }));
+    hooks[r]->share({keys->view(), sampled * width, sampled * width, 1, {}, true, input, 0, plan},
+                    utils::default_stream());
+  }
+  wait_until([&] { return hooks[receiver]->ready(); });
+  auto const made = hooks[receiver]->make(utils::default_stream());
+  // The measured peer counts locate 3 billion rows. With only early observations, the
+  // unfinished sender of this range could still hold nearly the entire 3.6 billion.
+  CHECK(made.num_partitions == (project_peers ? 4 : 3));
+  REQUIRE(exchange_cuts == std::vector<std::int64_t>{sampled, 2 * sampled, 3 * sampled});
+  // Each sampled key in the heavy range represents an equal interval of the three billion actual
+  // rows. Count rows between the produced cuts, including the final merge partition.
+  std::vector<std::int64_t> cuts;
+  if (made.table) { cuts = keys_of(*made.table); }
+  auto const first_key = receiver * sampled;
+  cuts.push_back(first_key + sampled);
+  std::uint64_t previous = 0;
+  for (auto cut : cuts) {
+    REQUIRE(cut >= first_key);
+    REQUIRE(cut <= first_key + sampled);
+    auto const end = heavy * (cut - first_key) / sampled;
+    CHECK(end - previous <= std::numeric_limits<cudf::size_type>::max());
+    previous = end;
+  }
+}
+
 TEST_CASE("a planner estimate far above the input does not multiply a worker's boundaries",
           "[exchange][collectives]")
 {

@@ -855,6 +855,8 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
                                  credit_message{},
                                  end_message{7, 12},
                                  end_message{7, 12, {{9, 1ULL << 34}, {13, 17}}},
+                                 end_message{7, 12, {{9, 1ULL << 34}, {}, 0}},
+                                 end_message{7, 12, {{9, 1ULL << 34}, {}, (1ULL << 33) + 1}},
                                  error_message{"out of memory"},
                                  abort_message{3, "worker 1: out of memory"}};
   for (auto const& m : all) {
