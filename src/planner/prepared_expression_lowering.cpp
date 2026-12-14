@@ -22,7 +22,7 @@ comparison_type lower_comparison(sirius_comparison operation)
     case SIRIUS_COMPARISON_GREATER: return comparison_type::gt;
     case SIRIUS_COMPARISON_GREATER_EQUAL: return comparison_type::ge;
   }
-  throw invalid_input_exception("Unknown prepared comparison");
+  throw not_implemented_exception("Unsupported plan comparison {}", operation);
 }
 
 }  // namespace
@@ -43,8 +43,10 @@ std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& ex
           ast::comparison{lower_comparison(value.operation),
                           lower_prepared_expression(*value.left),
                           lower_prepared_expression(*value.right)});
-      } else {
+      } else if constexpr (std::is_same_v<T, int64_t> || std::is_same_v<T, bool>) {
         return std::make_unique<ast::node>(ast::constant{value, type});
+      } else {
+        throw not_implemented_exception("Unsupported plan expression");
       }
     },
     expression.value);

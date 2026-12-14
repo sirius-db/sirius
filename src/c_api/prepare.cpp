@@ -6,6 +6,7 @@
 #include "helper/type_conversions.hpp"
 #include "op/scan/parquet_metadata.hpp"
 #include "op/scan/table_scan/parquet_physical_profile.hpp"
+#include "planner/prepared_expression_lowering.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
@@ -64,11 +65,11 @@ std::unique_ptr<const prepared_node> bind_node(const sirius_plan_node& node)
     planner::validate_bound_parquet_scan(description);
     return std::make_unique<prepared_node>(prepared_node{node, std::move(description)});
   }
-  // All filter expressions representable by the current builder are supported:
-  // scoped columns, Boolean and INT64 literals, and typed comparisons.
   if (const auto* filter = std::get_if<plan::filter>(&node.value)) {
     return std::make_unique<prepared_node>(
-      prepared_node{node, prepared_filter{bind_node(*filter->input)}});
+      prepared_node{node,
+                    prepared_filter{bind_node(*filter->input),
+                                    planner::lower_prepared_expression(*filter->predicate)}});
   }
   throw prepare_failure(SIRIUS_UNSUPPORTED, "Preparation does not support this plan node");
 }

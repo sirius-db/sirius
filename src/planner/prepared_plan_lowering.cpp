@@ -1,23 +1,26 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "planner/prepared_plan_lowering.hpp"
 
-#include "c_api/plan_internal.hpp"
-#include "expression/ast/node.hpp"
+#include "expression/ast/utils.hpp"
 #include "op/sirius_physical_filter.hpp"
-#include "planner/prepared_expression_lowering.hpp"
 #include "planner/prepared_plan.hpp"
-#include "sirius/exception.hpp"
 #include "transparent/read_view_registry.hpp"
+
+#include <variant>
 
 namespace sirius::planner {
 namespace {
 
+template <class... F>
+struct overloaded : F... {
+  using F::operator()...;
+};
+
 duckdb::unique_ptr<op::sirius_physical_operator> lower_filter(
-  const prepared_node& node, duckdb::unique_ptr<op::sirius_physical_operator> input)
+  const prepared_filter& filter, duckdb::unique_ptr<op::sirius_physical_operator> input)
 {
-  const auto& filter = std::get<c_api::plan::filter>(node.plan_node.value);
-  auto result        = duckdb::make_uniq<op::sirius_physical_filter>(
-    input->types, lower_prepared_expression(*filter.predicate), input->estimated_cardinality);
+  auto result = duckdb::make_uniq<op::sirius_physical_filter>(
+    input->types, ast::clone(*filter.predicate), input->estimated_cardinality);
   result->children.push_back(std::move(input));
   return result;
 }
@@ -30,15 +33,18 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_node(
   const scan_contract_provenance& provenance,
   uint64_t& next_scan_id)
 {
-  if (const auto* scan = std::get_if<bound_parquet_scan>(&node.binding)) {
-    return make_bound_parquet_scan(
-      *scan, {read_views, next_scan_id++, provenance}, options, &runtime);
-  } else if (const auto* filter = std::get_if<prepared_filter>(&node.binding)) {
-    return lower_filter(
-      node, lower_node(*filter->input, options, runtime, read_views, provenance, next_scan_id));
-  } else {
-    throw not_implemented_exception("Execution does not support lowering this prepared plan node");
-  }
+  return std::visit(
+    overloaded{[&](const bound_parquet_scan& scan) {
+                 return make_bound_parquet_scan(
+                   scan, {read_views, next_scan_id++, provenance}, options, &runtime);
+               },
+               [&](const prepared_filter& filter) {
+                 return lower_filter(
+                   filter,
+                   lower_node(
+                     *filter.input, options, runtime, read_views, provenance, next_scan_id));
+               }},
+    node.binding);
 }
 
 }  // namespace

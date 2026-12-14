@@ -5,7 +5,6 @@
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/prepared_plan_lowering.hpp"
-#include "sirius/exception.hpp"
 #include "sirius_engine.hpp"
 
 #include <atomic>
@@ -113,12 +112,7 @@ sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
     std::unique_ptr<sirius_prepared_plan> plan(std::exchange(*prepared, nullptr));
     auto options =
       std::make_shared<const operator_params>(plan->engine->get_config().get_operator_params());
-    duckdb::unique_ptr<op::sirius_physical_operator> lowered;
-    try {
-      lowered = planner::lower_prepared_plan(*plan->root, *options, *plan->engine);
-    } catch (const not_implemented_exception& e) {
-      return fail(SIRIUS_UNSUPPORTED, e.what(), error);
-    }
+    auto lowered = planner::lower_prepared_plan(*plan->root, *options, *plan->engine);
 
     auto execution     = std::make_unique<sirius_execution>();
     execution->runtime = plan->engine;

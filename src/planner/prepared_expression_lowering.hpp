@@ -11,7 +11,8 @@ struct node;
 
 namespace sirius::planner {
 
-/// Translate an already typed and scoped public plan expression to the execution AST.
+/// Bind a typed and scoped public plan expression to the execution AST.
+/// Throws not_implemented_exception if the expression cannot be represented by the engine.
 std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& expression);
 
 }  // namespace sirius::planner

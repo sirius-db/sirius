@@ -1,4 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "c_api/plan_internal.hpp"
 #include "catch.hpp"
 #include "utils/log_test_utils.hpp"
 
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <string_view>
 #include <thread>
 
@@ -274,6 +276,68 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
   CHECK(unsupported.error().code == sirius::ErrorCode::unsupported);
   CHECK(unsupported.error().message.find("private") == std::string::npos);
   CHECK((*context)->prepare(missing, local));
+}
+
+TEST_CASE("public prepare rejects a filter expression outside the engine AST range",
+          "[public_context][isolated_context][prepare]")
+{
+  if constexpr (sizeof(size_t) <= sizeof(uint32_t)) { SKIP("requires a wider public index type"); }
+
+  sirius_context_config_builder* builder_handle = nullptr;
+  REQUIRE(sirius_context_config_builder_create(&builder_handle, nullptr) == SIRIUS_SUCCESS);
+  const std::unique_ptr<sirius_context_config_builder,
+                        decltype(&sirius_context_config_builder_release)>
+    builder(builder_handle, sirius_context_config_builder_release);
+  sirius_context_config* config_handle = nullptr;
+  REQUIRE(sirius_context_config_builder_build(builder.get(), &config_handle, nullptr) ==
+          SIRIUS_SUCCESS);
+  const std::unique_ptr<sirius_context_config, decltype(&sirius_context_config_release)> config(
+    config_handle, sirius_context_config_release);
+  sirius_context* context_handle = nullptr;
+  REQUIRE(sirius_context_create(config.get(), &context_handle, nullptr) == SIRIUS_SUCCESS);
+  const std::unique_ptr<sirius_context, decltype(&sirius_context_destroy)> context(
+    context_handle, sirius_context_destroy);
+  sirius_bindings* bindings_handle = nullptr;
+  REQUIRE(sirius_bindings_local(&bindings_handle, nullptr) == SIRIUS_SUCCESS);
+  const std::unique_ptr<sirius_bindings, decltype(&sirius_bindings_destroy)> bindings(
+    bindings_handle, sirius_bindings_destroy);
+
+  namespace plan = sirius::c_api::plan;
+  const sirius_field field{"keep", 4, SIRIUS_TYPE_BOOLEAN, 1};
+  sirius_schema* schema_handle = nullptr;
+  REQUIRE(sirius_schema_create(&field, 1, &schema_handle, nullptr) == SIRIUS_SUCCESS);
+  const plan::owner<sirius_schema> schema(schema_handle);
+  constexpr std::string_view path = "unused.parquet";
+  sirius_plan_node* scan_handle   = nullptr;
+  REQUIRE(sirius_plan_scan_parquet(path.data(), path.size(), schema.get(), &scan_handle, nullptr) ==
+          SIRIUS_SUCCESS);
+  const plan::owner<sirius_plan_node> scan(scan_handle);
+  // Construct the reference internally to exercise a size_t ordinal that the engine AST
+  // cannot represent without building a schema with billions of fields.
+  sirius_expression predicate(SIRIUS_TYPE_BOOLEAN,
+                              true,
+                              plan::acquire(scan.get()),
+                              plan::column{std::numeric_limits<size_t>::max()},
+                              1);
+  sirius_plan_node* filter_handle = nullptr;
+  REQUIRE(sirius_plan_filter(scan.get(), &predicate, &filter_handle, nullptr) == SIRIUS_SUCCESS);
+  const plan::owner<sirius_plan_node> filter(filter_handle);
+  sirius_plan* plan_handle = nullptr;
+  REQUIRE(sirius_plan_from_root(filter.get(), &plan_handle, nullptr) == SIRIUS_SUCCESS);
+  const plan::owner<sirius_plan> query(plan_handle);
+
+  sirius_prepared_plan* prepared = nullptr;
+  sirius_error* error            = nullptr;
+  const auto status =
+    sirius_context_prepare(context.get(), query.get(), bindings.get(), &prepared, &error);
+  const std::unique_ptr<sirius_prepared_plan, decltype(&sirius_prepared_plan_destroy)>
+    prepared_owner(prepared, sirius_prepared_plan_destroy);
+  const std::unique_ptr<sirius_error, decltype(&sirius_error_destroy)> diagnostic(
+    error, sirius_error_destroy);
+  CHECK(status == SIRIUS_UNSUPPORTED);
+  CHECK(prepared == nullptr);
+  CHECK(std::string_view(sirius_error_message(error)).find("column index") !=
+        std::string_view::npos);
 }
 
 TEST_CASE("public start and wait reject missing handles", "[public_context][start]")

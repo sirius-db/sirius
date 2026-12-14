@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "expression/ast/node.hpp"
 #include "planner/bound_parquet_scan.hpp"
 
 #include <memory>
@@ -14,10 +15,11 @@ struct prepared_node;
 
 struct prepared_filter {
   std::unique_ptr<const prepared_node> input;
+  std::unique_ptr<const ast::node> predicate;
 };
 
 struct prepared_node {
-  const sirius_plan_node& plan_node;
+  const sirius_plan_node& plan_node;  ///< Original node, retained by the prepared plan.
   std::variant<bound_parquet_scan, prepared_filter> binding;
 };
 
