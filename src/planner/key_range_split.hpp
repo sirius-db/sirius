@@ -90,10 +90,12 @@ struct key_range {
  * (scan_keys) a join or grouping of the plan uses.
  *
  * A table is clustered on a key when its row groups, in key order whatever its files' order, are
- * ascending on it. For each key whose largest table is clustered on it, world - 1 boundaries are
- * taken from that table's row groups, and every table of the key clustered on it too is split on
- * them. A scan of several keys is split on the key of the most rows. Sets each split scan's
- * `key_range` to its split, which holds every worker's share.
+ * ascending on it. For each key, world - 1 boundaries are taken from the row groups of the largest
+ * table clustered on it that has at least world row groups, and every table of the key clustered on
+ * it is split on them. A larger table not clustered on the key is not split: what joins it to a
+ * split table is exchanged on the boundaries, and the split table stays. A scan of several keys is
+ * split on the key of the most rows. Sets each split scan's `key_range` to its split, which holds
+ * every worker's share.
  *
  * Every worker plans the same splits: they depend only on the plan and the files' footers.
  *

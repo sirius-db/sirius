@@ -35,6 +35,7 @@
 #include "op/scan/scan_plan.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_cte.hpp"
+#include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_filter.hpp"
@@ -753,11 +754,33 @@ struct rewriter {
       }
 
       case T::DENSE_COUNT_JOIN: {
-        // DENSE_COUNT_JOIN → PARTITION → input, both sides: exchanged on the join key, a worker
-        // counts the preserved keys it holds, every match of which is on it too.
-        for (auto& side : node.children) {
-          hash_below(*side);
+        // DENSE_COUNT_JOIN → PARTITION → input, preserved then counted: exchanged on the join key,
+        // a worker counts the preserved keys it holds, every match of which is on it too. Its
+        // output is [preserved key, count].
+        auto const& join    = node.Cast<op::sirius_physical_dense_count_join>();
+        auto& preserved     = expect(*node.children[0], T::PARTITION);
+        auto& counted       = expect(*node.children[1], T::PARTITION);
+        auto const p_key    = static_cast<int>(join.preserved_key_idx());
+        auto const c_key    = static_cast<int>(join.counted_key_idx());
+        auto const p_rows   = visit(preserved.children[0]);
+        auto const c_rows   = visit(counted.children[0]);
+        bool const p_on_key = p_rows == placement::key_ranged && p_rows.key == p_key;
+        bool const c_on_key = c_rows == placement::key_ranged && c_rows.key == c_key;
+        // A key range keeps each worker's keys a range: its histogram spans that range alone.
+        if (p_on_key && c_on_key &&
+            split_boundaries.at(p_rows.split) == split_boundaries.at(c_rows.split)) {
+          return located{0, p_rows.split};
         }
+        if (p_on_key) {
+          range_exchange(counted.children[0], c_key, p_rows.split);
+          return located{0, p_rows.split};
+        }
+        if (c_on_key) {
+          range_exchange(preserved.children[0], p_key, c_rows.split);
+          return located{0, c_rows.split};
+        }
+        hash_exchange(preserved);
+        hash_exchange(counted);
         return placement::spread;
       }
 
