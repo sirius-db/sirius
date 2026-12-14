@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
+#include "utils/log_test_utils.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
@@ -386,3 +388,51 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     CHECK(sirius::Context::create(*config));
   }
 }
+
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_INFO
+TEST_CASE("local execution honors the per-query GPU cap at admission",
+          "[public_context][isolated_context][start][multi_gpu]")
+{
+  int devices = 0;
+  REQUIRE(cudaGetDeviceCount(&devices) == cudaSuccess);
+  if (devices < 2) SKIP("requires two GPUs");
+
+  const auto cap = GENERATE(0, 1);
+  CAPTURE(cap);
+  YAML::Node root;
+  root["sirius"]["topology"]["num_gpus"]                       = 2;
+  root["sirius"]["topology"]["gpus_per_query"]                 = cap;
+  root["sirius"]["operator_params"]["admission_bytes_per_gpu"] = 0;
+  auto context = sirius::Context::create(from_yaml(root));
+  REQUIRE(context);
+
+  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "integration/data/iceberg_eq_seq_number/data/data1.parquet";
+  sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
+  auto schema            = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+  REQUIRE(scan);
+  auto plan = sirius::Plan::from_root(*scan);
+  REQUIRE(plan);
+
+  sirius::test::scoped_recording_log_sink logs("info");
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  REQUIRE(prepared);
+  auto allocation = [](const auto& record) {
+    return record.message.starts_with("[gpu_alloc] query allocated ");
+  };
+  CHECK(std::ranges::none_of(logs.records(), allocation));
+  auto started = std::move(*prepared).start();
+  REQUIRE(started);
+  auto report = std::move(started->execution).wait();
+  REQUIRE(report);
+  CHECK(report->rows == 3);
+
+  const auto records = logs.records();
+  REQUIRE(std::ranges::count_if(records, allocation) == 1);
+  const auto& message = std::ranges::find_if(records, allocation)->message;
+  CHECK(message.starts_with(cap == 1 ? "[gpu_alloc] query allocated 1 GPU(s)"
+                                     : "[gpu_alloc] query allocated 2 GPU(s)"));
+}
+#endif
