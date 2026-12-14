@@ -386,11 +386,13 @@ It is used three ways:
   A sender with a local runtime projection reports its observed row count separately.
   After subtracting observed rows from the largest cluster estimate, the unread rows could
   all belong to the unfinished sender with the greatest share at a key. For bytes the
-  receiver uses each sender's measured or projected width and expected input. It expresses
+  receiver carries each sender's contribution to the plan-adjusted byte total into the
+  key interval receiving its data. A higher sender-specific projection also counts. It expresses
   both amounts in partitions at the applicable limit and cuts at equal intervals of that
   accumulated weight. Thus a dense set of keys can receive several cuts even if it occupies
   only a small fraction of the sample. The row and byte constraints can dominate at different
-  keys. When the sample or planner cap binds, the measured row requirement takes priority.
+  keys. The cuts first account for each sender's local rows and bytes. Planner estimates
+  can use the remaining capacity up to the applicable cap.
   What the workers read, measured or projected from their own runs asks for its partitions
   in full. What only a planner estimate promises asks for no more than
   `max_estimated_sort_ranges` partitions, by its rows and by its bytes: such an estimate

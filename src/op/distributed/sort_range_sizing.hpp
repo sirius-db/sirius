@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <vector>
 
 namespace sirius::op {
 
@@ -61,6 +62,9 @@ struct sort_input_shares {
   //! An equal share of every worker's input, the plan's rows counted in: what the range
   //! exchange sends each worker when all of them hold the same keys.
   exchange::input_size mean{};
+  //! Additional bytes contributed to the cluster byte estimate by each sender, in worker
+  //! order. These include the plan's row floor at the sender's observed width.
+  std::vector<__uint128_t> unread_bytes_by_sender;
   //! The rows the workers' own estimates expect beyond those the workers counted. Only the
   //! workers that had not read all of their input can still read them.
   std::uint64_t unread_rows = 0;
@@ -156,6 +160,7 @@ inline sort_input_shares share_sort_input(std::span<exchange::input_estimate con
   __uint128_t observed_rows   = 0;
   bool still_reading          = false;
   sort_input_shares shares;
+  shares.unread_bytes_by_sender.resize(inputs.size());
   for (auto const& estimate : inputs) {
     observed_rows += estimate.observed_rows.value_or(estimate.local.rows);
     still_reading |= has_planner_estimate(estimate) || estimate.observed_rows.has_value();
@@ -188,9 +193,10 @@ inline sort_input_shares share_sort_input(std::span<exchange::input_estimate con
     if (with_plan > rows) {
       // That mean or a 64-bit value, less what was counted.
       auto const unread = static_cast<std::uint64_t>(with_plan - rows);
-      for (auto const& estimate : inputs) {
-        auto const more = unread_sort_bytes(estimate, unread, shares.planned_rows);
-        bytes           = more > limit - bytes ? limit : bytes + more;
+      for (std::size_t i = 0; i < inputs.size(); ++i) {
+        auto const more = unread_sort_bytes(inputs[i], unread, shares.planned_rows);
+        shares.unread_bytes_by_sender[i] = more;
+        bytes                            = more > limit - bytes ? limit : bytes + more;
       }
       rows = with_plan;
     }

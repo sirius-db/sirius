@@ -2587,6 +2587,89 @@ TEST_CASE("receiver merge cuts pool a shared key clipped by an exchange boundary
   }
 }
 
+TEST_CASE("receiver merge cuts preserve measured and plan-adjusted sender bytes",
+          "[exchange][collectives]")
+{
+  constexpr worker_t world             = 4;
+  constexpr int sampled                = 1024;
+  constexpr std::uint64_t narrow_width = 8;
+  workers c(world);
+  std::vector<sirius::exchange::input_estimate> inputs(world);
+  std::uint64_t plan = 0, target = 0, wide_width = 0, wide_rows = 0, narrow_rows = 0;
+  int wide_keys              = sampled / 2;
+  bool wide_first            = true;
+  std::size_t expected_parts = 0;
+  SECTION("measured bytes retain their cuts when estimated rows reach the planner cap")
+  {
+    wide_first  = GENERATE(true, false);
+    plan        = std::uint64_t{1} << 44;
+    target      = 256 * MiB;
+    wide_width  = 8 * KiB;
+    wide_rows   = 1 << 20;
+    narrow_rows = sampled;
+    inputs.assign(world, {{narrow_width * narrow_rows, narrow_rows}, {}});
+    inputs[1].local   = {wide_width * wide_rows, wide_rows};
+    inputs[2].planner = {narrow_width * plan, plan};
+    expected_parts    = sirius::op::max_estimated_sort_ranges;
+  }
+  SECTION("low early scan projections share the plan at each sender's width")
+  {
+    wide_keys  = GENERATE_COPY(sampled / 2, sampled);
+    plan       = 4'000'000;
+    target     = 128 * MiB;
+    wide_width = 4 * KiB;
+    wide_rows = narrow_rows = plan / world;
+    for (worker_t r = 0; r < world; ++r) {
+      auto const width = r == 1 ? wide_width : narrow_width;
+      inputs[r]        = {{width * sampled, sampled}, {width * 4'096, 4'096}};
+    }
+    expected_parts = wide_keys == sampled ? 31 : 16;
+  }
+
+  // Receiver 0 owns keys [0, 1024). Worker 1 supplies the wide keys, and worker 2
+  // supplies any remaining keys in that interval; each source contributes a full summary.
+  auto const wide_start   = wide_first ? 0 : sampled - wide_keys;
+  auto const narrow_start = wide_first ? wide_keys : 0;
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    std::vector<std::int64_t> keys(sampled);
+    std::iota(keys.begin(), keys.end(), sampled * (1 + r));
+    if (r == 1) { std::iota(keys.begin(), keys.begin() + wide_keys, wide_start); }
+    if (r == 2) { std::iota(keys.begin(), keys.begin() + sampled - wide_keys, narrow_start); }
+    auto batch = batch_of(keys);
+    auto view  = batch->to_read_only();
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      63,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](auto, auto) {}));
+    hooks[r]->share(
+      {sirius::get_cudf_table_view(view), 8192, 8192, 1, {}, true, inputs[r], target, plan},
+      utils::default_stream());
+  }
+  wait_until([&] { return hooks[0]->ready(); });
+  auto const made = hooks[0]->make(utils::default_stream());
+  CHECK(made.num_partitions == expected_parts);
+  REQUIRE(made.table);
+  auto const keys        = keys_of(*made.table);
+  std::uint64_t previous = 0;
+  std::uint64_t largest  = 0;
+  for (std::size_t i = 0; i < made.num_partitions; ++i) {
+    double rank = sampled;
+    if (i + 1 < made.num_partitions) {
+      rank = keys[made.rows.empty() ? i : made.rows[i]] + made.equal_key_fractions[i];
+    }
+    auto const wide           = std::clamp(rank - wide_start, 0.0, static_cast<double>(wide_keys));
+    std::uint64_t const bytes = std::llround(wide * wide_rows / sampled) * wide_width +
+                                std::llround((rank - wide) * narrow_rows / sampled) * narrow_width;
+    largest  = std::max(largest, bytes - previous);
+    previous = bytes;
+  }
+  CHECK(largest <= target);
+}
+
 TEST_CASE("a planner estimate far above the input does not multiply a worker's boundaries",
           "[exchange][collectives]")
 {

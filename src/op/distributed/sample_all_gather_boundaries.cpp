@@ -114,18 +114,23 @@ struct merge_load {
 
 merge_load sender_load(exchange::input_estimate const& input,
                        sort_input_shares const& shares,
+                       std::size_t sender,
                        std::size_t target)
 {
   constexpr long double row_budget = max_sort_rows_per_range;
   bool const reading               = has_planner_estimate(input) || input.observed_rows;
-  auto const bytes                 = [&](std::uint64_t amount) -> long double {
-    return target == 0 ? 0 : static_cast<long double>(amount) / target;
-  };
+  auto const bytes = [&](long double amount) { return target == 0 ? 0.L : amount / target; };
+  // Use this sender's contribution to the cluster estimate wherever its keys go. Its own
+  // projection can be higher when the senders disagree about the cluster cardinality.
+  auto const shared_bytes =
+    input.local.bytes + static_cast<long double>(shares.unread_bytes_by_sender[sender]);
+  auto const expected_bytes =
+    std::max<long double>(shared_bytes, own_sort_input(input, shares).bytes);
   return {input.local.rows / row_budget,
           input.observed_rows.value_or(input.local.rows) / row_budget,
           reading ? shares.unobserved_plan_rows / row_budget : 0,
           bytes(input.local.bytes),
-          bytes(own_sort_input(input, shares).bytes)};
+          bytes(expected_bytes)};
 }
 
 std::size_t range_count(long double load)
@@ -172,9 +177,10 @@ std::vector<double> partition_ranks(std::vector<weighted_interval>& intervals,
     }
     total += add;
   };
+  // Reserve weight for both local measurements before the planner consumes its cap.
+  include([](auto const& load) { return load.local_bytes; }, byte_cap);
   include([](auto const& load) { return load.observed_rows + load.unread_rows; },
           max_estimated_sort_ranges);
-  include([](auto const& load) { return load.local_bytes; }, byte_cap);
   include([](auto const& load) { return load.expected_bytes; },
           std::min(byte_cap, max_estimated_sort_ranges));
   parts = std::max(parts, range_count(total));
@@ -300,28 +306,28 @@ sample_all_gather_boundaries::range_counts sample_all_gather_boundaries::count_r
   std::span<exchange::input_estimate const> inputs, std::size_t sample_rows) const
 {
   if (!_split_equal_keys) { return {_num_parts, 0, {}}; }
-  auto const shares = share_sort_input(inputs, _plan_rows);
-  auto const own    = size_own_sort_ranges(
+  auto shares    = share_sort_input(inputs, _plan_rows);
+  auto const own = size_own_sort_ranges(
     shares, _input, _num_parts, _target_range_bytes, sample_rows, _service->world_size());
   merge_load all;
   long double possible_unread = 0;
-  for (auto const& input : inputs) {
-    auto const load = sender_load(input, shares, _target_range_bytes);
+  for (std::size_t sender = 0; sender < inputs.size(); ++sender) {
+    auto const load = sender_load(inputs[sender], shares, sender, _target_range_bytes);
     all.add(load, 1);
     possible_unread += load.unread_rows;
   }
   if (std::max({all.local_rows, all.observed_rows + all.unread_rows, all.expected_bytes}) <= 1) {
-    return {own, 1, shares};
+    return {own, 1, std::move(shares)};
   }
   // Before seeing the keys, allow each sender to occupy a different part of this worker's
   // range. This bounds the pointwise loads and the caps used by partition_ranks().
   auto const byte_cap = std::max<std::size_t>(2, sample_rows / _service->world_size());
   auto upper          = all.local_rows;
-  upper += additional_load(upper, possible_unread, max_estimated_sort_ranges);
   upper += additional_load(upper, all.local_bytes, byte_cap);
+  upper += additional_load(upper, possible_unread, max_estimated_sort_ranges);
   upper += additional_load(
     upper, all.expected_bytes - all.local_bytes, std::min(byte_cap, max_estimated_sort_ranges));
-  return {own, range_count(upper), shares};
+  return {own, range_count(upper), std::move(shares)};
 }
 
 void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_ref stream)
@@ -484,7 +490,7 @@ std::vector<double> sample_all_gather_boundaries::weighted_ranks(
   }
   merge_load unknown;
   for (std::size_t sender = 0; sender < inputs.size(); ++sender) {
-    auto const load  = sender_load(inputs[sender], counts.shares, _target_range_bytes);
+    auto const load  = sender_load(inputs[sender], counts.shares, sender, _target_range_bytes);
     auto const& keys = summaries[sender];
     if (keys.num_rows() == 0) {
       unknown.add(load, 1);
@@ -521,7 +527,7 @@ std::vector<double> sample_all_gather_boundaries::weighted_ranks(
 sort_boundaries sample_all_gather_boundaries::boundaries_from(
   std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
   std::span<exchange::input_estimate const> inputs,
-  range_counts counts,
+  range_counts const& counts,
   telemetry::batch_telemetry_info const& telemetry,
   ::cuda::stream_ref stream)
 {

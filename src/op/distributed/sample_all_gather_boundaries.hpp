@@ -159,7 +159,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
     std::span<exchange::input_estimate const> inputs,
-    range_counts counts,
+    range_counts const& counts,
     telemetry::batch_telemetry_info const& telemetry,
     ::cuda::stream_ref stream);
 
