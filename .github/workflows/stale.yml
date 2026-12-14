@@ -1,12 +1,17 @@
 # Stale workflow action
 #
-# Every day this workflow reviews open issues and PRs, commenting if they are
+# Every ~6 hrs this workflow reviews open issues and PRs, commenting if they are
 # stale (90 days issues and 45 days PRs). Issues and PRs are marked with a
 # `stale` label and if 30 days passes with no further update then the issue or
-# PR is closed with a message. Users can use the `stale ignore` label for both
-# issues and PRs to skip the stale check.
+# PR is closed with a message.
 #
-# In addition to the daily scheduled cron, this workflow runs on-demand from the
+# Users can use the `stale ignore` label for both issues and PRs to skip the
+# stale check. Comments and other activity will reset the timer for the stale
+# check. The messages that are posted on the issue or PR are customized below
+# to inform users the actions they can take. This has also been documented in
+# `./CONTRIBUTING.md`.
+#
+# In addition to the ~6 hr scheduled cron, this workflow runs on-demand from the
 # Actions page via workflow_dispatch and as a dry-run in PRs modifying this
 # workflow file.
 #
@@ -23,7 +28,7 @@ on:
     paths:
       - '.github/workflows/stale.yml'
   schedule:
-    - cron: "0 0 * * *" # Run every 24 hours
+    - cron: "0 */6 * * *" # Run every ~6 hours; actions cron will not be exact
 
 jobs:
   check:
@@ -40,6 +45,7 @@ jobs:
           STALE_CLOSE_DAYS: 30
         with:
           debug-only: ${{ github.event_name == 'pull_request' }} # Dry run on PRs for testing
+          remove-stale-when-updated: true # Removes the `stale` issue when updated on the next run
 
           stale-issue-message: ':robot: This issue is stale because it has been open ${{ env.STALE_ISSUE_DAYS }} days with no activity. Authors or maintainers please comment with an update to keep this issue open and reset the timer. Maintainers can also add the `stale ignore` label to exempt this issue from stale checks if additional time is needed. If there is no further activity, this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
           close-issue-message: ':robot: This issue was closed because it has had no activity for ${{ env.STALE_CLOSE_DAYS }} days after being marked `stale`. If needed, you can reopen this issue and post a comment on why the issue should be reopened.'
