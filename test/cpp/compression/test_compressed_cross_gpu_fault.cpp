@@ -34,6 +34,7 @@
 #include "utils/cuda_status_fault.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -42,6 +43,8 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
@@ -50,6 +53,7 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -391,4 +395,99 @@ TEST_CASE("a compressed decode whose kernel launch finds the device full is an a
   std::vector<std::int64_t> expected(kNumRows);
   std::iota(expected.begin(), expected.end(), std::int64_t{1000});
   CHECK(values == expected);
+}
+
+namespace {
+
+/// A string column of three two-byte keys, dictionary-encoded with its key offsets stored as they
+/// are. Reading such a table back derives the key width from a host readback of those offsets.
+simpatico::compressed_table compress_string_keys(::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref mr)
+{
+  constexpr std::string_view keys[] = {"AB", "CD", "EF"};
+  std::string chars;
+  std::vector<std::int32_t> offsets(kNumRows + 1, 0);
+  for (std::size_t row = 0; row < kNumRows; ++row) {
+    chars += keys[row % 3];
+    offsets[row + 1] = static_cast<std::int32_t>(chars.size());
+  }
+  auto offsets_data = sirius::copy_column_data_buffer(
+    offsets.data(), offsets.size() * sizeof(std::int32_t), stream, mr);
+  auto offsets_column = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::INT32},
+    kNumRows + 1,
+    std::move(offsets_data),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
+  auto strings =
+    cudf::make_strings_column(kNumRows,
+                              std::move(offsets_column),
+                              sirius::strings_data_buffer(sirius::copy_column_data_buffer(
+                                chars.data(), chars.size(), stream, mr)),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+  auto table =
+    simpatico::compress_with_plan(cudf::table_view{std::vector<cudf::column_view>{strings->view()}},
+                                  "input -> dictionary -> keys_offsets, keys_chars, indices\n"
+                                  "dictionary.indices -> bitpack\n",
+                                  stream,
+                                  mr);
+  stream.sync();
+  return table;
+}
+
+}  // namespace
+
+TEST_CASE("a table read whose key width readback finds the device full is an allocation failure",
+          "[compression][cuda_status_fault]")
+{
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  rmm::cuda_stream stream;
+  ::cuda::stream_ref const stream_ref{stream.value()};
+  auto const mr    = rmm::mr::get_current_device_resource_ref();
+  auto const table = compress_string_keys(stream_ref, mr);
+
+  std::vector<std::uint8_t> header;
+  std::vector<simpatico::payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+  REQUIRE(
+    simpatico::build_compressed_table_header(table, header, buffers, payload_bytes, stream_ref)
+      .empty());
+  stream.synchronize();
+  simpatico::payload_fetch_fn const fetch =
+    [&](std::uint64_t offset, std::size_t size, void* destination, ::cuda::stream_ref s) {
+      for (auto const& buffer : buffers) {
+        if (buffer.offset != offset) { continue; }
+        REQUIRE(cudaMemcpyAsync(
+                  destination, buffer.device_ptr, size, cudaMemcpyDeviceToDevice, s.get()) ==
+                cudaSuccess);
+        return;
+      }
+      FAIL("no payload buffer at the requested offset");
+    };
+  auto const read = [&](std::string& error) {
+    return simpatico::read_compressed_table_from_memory(header, fetch, stream_ref, mr, &error);
+  };
+
+  // The fetches are device-to-device, so the first device-to-host copy of a read is the readback.
+  // Returned as an error message, the failure would reach a caller as a std::runtime_error.
+  {
+    std::string error;
+    fault injection{fault::copy_device_to_host, cudaErrorMemoryAllocation, 0, stream.value()};
+    CHECK_THROWS_AS(read(error), rmm::out_of_memory);
+    REQUIRE(injection.consumed());
+    CHECK(error.empty());
+  }
+  CHECK(cudaPeekAtLastError() == cudaSuccess);
+  stream.synchronize();
+  // A retried read derives the width of the two-byte keys.
+  std::string error;
+  auto const reread = read(error);
+  REQUIRE(error.empty());
+  REQUIRE(reread.num_columns() == 1);
+  auto const& nodes = reread.columns.front().plan_tree->nodes;
+  auto const dictionary =
+    std::ranges::find(nodes, std::string{"dictionary"}, &simpatico::PlanNode::op);
+  REQUIRE(dictionary != nodes.end());
+  CHECK(dictionary->dictionary_key_width_hint == 2);
 }
