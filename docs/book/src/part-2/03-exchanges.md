@@ -200,7 +200,7 @@ column. Its output is hashed on the left keys, so the aggregate above it needs n
 between the `union_all` and the counting aggregate. The nodes above it keep that distribution.
 
 The join type decides which keys the output is hashed on; see the table in
-[The Distribution property](02-workers-and-distribution.md#the-distribution-property).
+[The Distribution property](02-workers-and-scans.md#the-distribution-property).
 
 ### Mark joins need the whole build
 
@@ -391,7 +391,7 @@ and c(\|T\|) plus infinity. Partition i holds the keys k with c(i) <= k < c(i+1)
 a splitter goes to the higher partition. Keys are compared in sort order, key by key, with each
 key's direction and null placement applied. Under `desc`, "higher" means "sorts later", so the
 largest values land on worker 0. The tie rule is part of the
-[edge signature](04-stages-and-bindings.md#every-process-prepares-the-same-plan), so all senders
+[edge signature](04-ports-and-bindings.md#every-process-prepares-the-same-plan), so all senders
 cut ties the same way.
 
 Every sender must cut at the same points, so the boundaries are a global runtime value (V14). A
@@ -518,7 +518,7 @@ status. For each group it computes the total quantity, the total discounted reve
 extended price and the number of lines, ordered by flag then status.
 
 The rows of one group are scattered over `compute[4]`, so a single-phase aggregate is illegal (V6,
-[shown earlier](02-workers-and-distribution.md#a-grouped-aggregate-over-scattered-rows)). Instead,
+[shown earlier](02-workers-and-scans.md#a-grouped-aggregate-over-scattered-rows)). Instead,
 each worker aggregates its own rows into partial states, a hash exchange brings each group's
 states together, and a final aggregate finishes them. `priced` is the filtered and projected
 lineitem rows on `compute[4]`, including the computed `revenue` column.
@@ -612,7 +612,7 @@ exactly the keys plus the state columns of one partial signature (V5).
 ### Reading the plan as a program
 
 Split at its two exchanges, the plan has three stages
-([Stages fall out of the plan](04-stages-and-bindings.md#stages-fall-out-of-the-plan)). Little
+([Stages fall out of the plan](04-ports-and-bindings.md#stages-fall-out-of-the-plan)). Little
 crosses x1: a partial aggregate emits one or more state rows per group per worker, and there are
 few distinct flag and status pairs.
 
@@ -651,7 +651,7 @@ grows, a hash exchange can spread the final work across four workers. [Plan B](.
 
 Both deployments assign the same groups to each worker. With `Bindings::local()`, x1 moves
 states between GPUs of one host. With workers on two hosts, some states cross the network
-([Same plan, different machines](04-stages-and-bindings.md#same-plan-different-machines)).
+([Same plan, different machines](04-ports-and-bindings.md#same-plan-different-machines)).
 
 Merging the partial states of two workers on one host before they cross x1 is a plan rewrite with
 an explicit `Aggregate combine` step, never an engine choice

@@ -16,9 +16,9 @@
 # Part II: The explicit plan
 
 - [Everything in the plan](part-2/01-everything-in-the-plan.md)
-- [Workers and distribution](part-2/02-workers-and-distribution.md)
+- [Workers and scans](part-2/02-workers-and-scans.md)
 - [Exchanges](part-2/03-exchanges.md)
-- [Stages and bindings](part-2/04-stages-and-bindings.md)
+- [Ports and bindings](part-2/04-ports-and-bindings.md)
 - [Runtime filters](part-2/05-runtime-filters.md)
 - [Adaptive plans](part-2/06-adaptive-plans.md)
 - [Validation](part-2/07-validation.md)
@@ -32,7 +32,7 @@
 - [Partitioned join and runtime filters](part-3/04-partitioned-join-and-runtime-filters.md)
 - [Adaptive join](part-3/05-adaptive-join.md)
 - [Sort, top-N and limit](part-3/06-sort-top-n-and-limit.md)
-- [A multi-stage query](part-3/07-a-multi-stage-query.md)
+- [A three-table query](part-3/07-a-three-table-query.md)
 - [Live inputs and union (planned)]()
 
 # Part IV: Ways to use Sirius

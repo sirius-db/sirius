@@ -69,7 +69,7 @@ fn orders_schema() -> Result<Schema, PlanError> {
 `TableSource::parquet(name, files, schema)` names the table, lists its files and attaches the
 schema. A file is a `DataFile`: a URI and, optionally, the file's size in bytes. A plain string is
 a file without a size, which is enough unless the scan cuts byte ranges
-([Sized files](../part-2/02-workers-and-distribution.md#sized-files)).
+([Sized files](../part-2/02-workers-and-scans.md#sized-files)).
 
 The `orders` table is 64 Parquet files under `data/orders/`. Your application lists them:
 `order_files` is a `std::vector<DataFile>` in C++ and a `Vec<String>` in Rust.
@@ -115,7 +115,7 @@ read. To also run it at `prepare`, before anything starts, see
 ## The four leaves
 
 A leaf is a node with no relational input. Part I uses three; `exchange_source` belongs to
-[Part II](../part-2/04-stages-and-bindings.md).
+[Part II](../part-2/04-ports-and-bindings.md).
 
 | Leaf | Factory | Where the rows come from |
 |---|---|---|
@@ -408,4 +408,4 @@ let spread = projected.distribution();   // single(local[1])
 ```
 
 Larger worker sets and their distributions are in
-[Workers and distribution](../part-2/02-workers-and-distribution.md).
+[Workers and distribution](../part-2/02-workers-and-scans.md).

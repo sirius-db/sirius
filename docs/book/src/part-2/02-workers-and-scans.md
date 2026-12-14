@@ -1,4 +1,4 @@
-# Workers and distribution
+# Workers and scans
 
 On four GPUs, the fact that each worker has *some* orders is enough for a filter. To finish a
 grouped sum, it matters whether each worker has *all* the orders for its groups. A worker set
@@ -45,7 +45,7 @@ Worker sets have three properties.
 
 - **Workers are logical.** `compute#2` is a name. At prepare time, bindings map each worker to an
   `Endpoint`, a (process, GPU) pair, so the same plan runs on four GPUs in one machine or on two
-  hosts with two GPUs each. See [Stages and bindings](04-stages-and-bindings.md).
+  hosts with two GPUs each. See [Stages and bindings](04-ports-and-bindings.md).
 - **Sizes are part of the plan.** The partition count of a hash exchange, the number of range
   boundaries and the shard assignment of a scan all depend on the set size, and every worker has
   to agree on them.
@@ -77,7 +77,7 @@ rows to another set never needs to know how many siblings it has, so its plan ca
 number out.
 
 Only the hosting set of an **instance plan**, a plan built for one worker (see [Instance
-plans](04-stages-and-bindings.md#instance-plans)), may be unsized, and only while nothing in the
+plans](04-ports-and-bindings.md#instance-plans)), may be unsized, and only while nothing in the
 plan depends on its size. These sets are always sized: the sender set of every edge the plan
 receives, the target set of every edge it sends on, a set whose scans use a shard rule, and a set
 a `Decide` controls. [Validation](07-validation.md) gives the full list as V24.
@@ -118,7 +118,7 @@ For a static shard rule, the builder assigns the splits when it builds the scan.
 Two processes that build the same plan therefore agree on who reads what without talking to each
 other, and no coordinator hands out files at run time. The fingerprint covers those lists, so the
 handshake at `start` checks the agreement ([Every process prepares the same
-plan](04-stages-and-bindings.md#every-process-prepares-the-same-plan)).
+plan](04-ports-and-bindings.md#every-process-prepares-the-same-plan)).
 
 In instance form, the scan prints one worker's list. `lineitem` has 256 files, so `compute#2`
 reads 64 of them:

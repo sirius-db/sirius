@@ -57,7 +57,7 @@ can compute a shared id alone. It creates them with `ExchangeId::create(n)` and
 
 An **open plan** is one where the far side of at least one exchange or value edge is not in the
 plan (see
-[Open plans](../part-2/04-stages-and-bindings.md#open-plans-authoring-stages-and-instances-directly)).
+[Open plans](../part-2/04-ports-and-bindings.md#open-plans-authoring-stages-and-instances-directly)).
 The plan for `frag1#2` sends to `frag3[4]`, but other compute nodes build the `frag3` plans.
 
 Four builder calls make a plan open. With them the host writes the halves that `rewrite::split`
@@ -74,14 +74,14 @@ produces from a joined plan:
 The compute node builds one plan per instance.
 `Plan::create_instance(worker, terminals, value_sinks)` takes the same builder output as
 `Plan::create`, plus the worker the plan runs as, and builds an
-[instance plan](../part-2/04-stages-and-bindings.md#instance-plans), printed `instance frag1#2`.
+[instance plan](../part-2/04-ports-and-bindings.md#instance-plans), printed `instance frag1#2`.
 
 ### Sized and unsized sets
 
 Two workers that talk must agree on the edge between them, not on who else runs their stage. An
 instance plan is therefore explicit about the far side of every edge and about nothing else.
 
-A set is [sized or unsized](../part-2/02-workers-and-distribution.md#sized-and-unsized-sets):
+A set is [sized or unsized](../part-2/02-workers-and-scans.md#sized-and-unsized-sets):
 `WorkerSet::create("frag3", 4)` makes the sized `frag3[4]`, and `WorkerSet::unsized("frag1")`
 makes `frag1[?]`, whose size this plan does not state. `set.at(k)` works on both.
 
@@ -472,7 +472,7 @@ endpoint. `endpoints_of(destinations)` stands for that host lookup. A backend ad
 does not identify a GPU or distinguish a restarted process.
 
 When the instance plans start, peers compare the
-[edge signature](../part-2/04-stages-and-bindings.md#every-process-prepares-the-same-plan) of
+[edge signature](../part-2/04-ports-and-bindings.md#every-process-prepares-the-same-plan) of
 every exchange and value edge they share. They never compare the membership of a side that only
 sends: `frag1#2` names itself and its set, and the receivers' sized `frag1[4]` supplies the count.
 If `frag1#2`'s sink and `frag3#2`'s source disagree on any part of a signature, the handshake fails with
@@ -634,7 +634,7 @@ The node drains all destination readers. With bounded live outputs, they must ma
 completed input, then executes the consumer, a closed plan on `local[1]` that reads `Input "x11"`
 and `Input "x12"`.
 
-These are [host-carried edges](../part-2/04-stages-and-bindings.md#host-carried-edges), not open instance plans. No
+These are [host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges), not open instance plans. No
 `ExchangeSink` or `ExchangeSource` crosses a node, so there is no handshake and no edge signature.
 Each producer's plan still states its hash scheme and partition count, but nothing in Sirius
 checks them across plans: the frontend must give the producers of both join sides the same ones.

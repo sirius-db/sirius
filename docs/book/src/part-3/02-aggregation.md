@@ -264,7 +264,7 @@ of stream on `x2`, so `head#0` still completes after four of them.
 
 Calling `aggregate` instead of `aggregate_partial` on `compute[4]` returns `invalid_plan`, citing
 V6 (see [Workers and
-distribution](../part-2/02-workers-and-distribution.md#a-grouped-aggregate-over-scattered-rows)).
+distribution](../part-2/02-workers-and-scans.md#a-grouped-aggregate-over-scattered-rows)).
 The input is `arbitrary(compute[4])`, so a group's rows may sit on four workers, and each would
 emit its own total. `Plan::create` rejects the same shape in a plan assembled another way. The
 message reads like this:

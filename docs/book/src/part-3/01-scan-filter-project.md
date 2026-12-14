@@ -153,7 +153,7 @@ Compared with the single-worker plan, the worker sets changed and one `Exchange`
 ## Stages
 
 Cutting the plan at its one exchange gives two stages (see [Stages fall out of the
-plan](../part-2/04-stages-and-bindings.md#stages-fall-out-of-the-plan)): `S1` below `x1`, and the
+plan](../part-2/04-ports-and-bindings.md#stages-fall-out-of-the-plan)): `S1` below `x1`, and the
 output stage `S2`.
 
 ```mermaid
@@ -212,7 +212,7 @@ ExchangeSink x1 gather -> [head#0]
 
 File `i` goes to worker `i mod 4`, which gives `compute#2` this list. The list was fixed when the
 plan was built, and the fingerprint covers it (see [Putting a scan on a
-set](../part-2/02-workers-and-distribution.md#putting-a-scan-on-a-set)). The instance prints the
+set](../part-2/02-workers-and-scans.md#putting-a-scan-on-a-set)). The instance prints the
 same text on host B of the cluster and on a single machine.
 
 ## Alternatives and trade-offs
@@ -242,7 +242,7 @@ The result shape is part of the plan, so `explain()` shows it and the fingerprin
 lists the shapes.
 
 On the cluster, only a process that hosts an `Output` worker gets readers (see [Readers go where
-the Output lives](../part-2/04-stages-and-bindings.md#readers-go-where-the-output-lives)). With
+the Output lives](../part-2/04-ports-and-bindings.md#readers-go-where-the-output-lives)). With
 the gather that is host A, which hosts `head#0`. With partitioned output, each host gets readers
 for its own two compute workers.
 
@@ -282,7 +282,7 @@ it. The rewrite never adds, removes or changes an `Exchange`.
 Preparation never applies a rewrite for you: to run with the pushed predicate, prepare the pushed
 plan. On the cluster, every process applies the same rewrite before it prepares, so all get the
 same fingerprint (see [Every process prepares the same
-plan](../part-2/04-stages-and-bindings.md#every-process-prepares-the-same-plan)). `prepared.plan()`
+plan](../part-2/04-ports-and-bindings.md#every-process-prepares-the-same-plan)). `prepared.plan()`
 returns the plan you passed in, pushed predicate included:
 
 ```cpp
@@ -297,11 +297,11 @@ returns the plan you passed in, pushed predicate included:
 ### Other ways to shard the scan
 
 `files_round_robin` fits Q1 because the files are about the same size. Other
-[shard kinds](../part-2/02-workers-and-distribution.md#shard-kinds) fit other cases:
+[shard kinds](../part-2/02-workers-and-scans.md#shard-kinds) fit other cases:
 
 - **`Shards::byte_ranges(target_bytes)`** gives workers similar amounts of data when file sizes
   vary. It cuts by sizes you declare, so the source must list
-  [sized files](../part-2/02-workers-and-distribution.md#sized-files).
+  [sized files](../part-2/02-workers-and-scans.md#sized-files).
 - **`Shards::explicit_splits(...)`** lists each worker's splits by hand.
 - **`Shards::replicated()`** makes every worker read everything. For Q1 that would multiply every
   result row. It suits a small table that every worker needs, as in the

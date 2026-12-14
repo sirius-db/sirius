@@ -56,7 +56,7 @@ Preparation does four things, in order:
 
 Preparation changes no node, routing or partitioning: it never replans, falls back or rewrites.
 Bindings say *where*, never *what*
-([Bindings: where, never what](../part-2/04-stages-and-bindings.md#bindings-where-never-what)). To
+([Bindings: where, never what](../part-2/04-ports-and-bindings.md#bindings-where-never-what)). To
 apply a rewrite such as `rewrite::push_filters_into_scans`, call it on the plan before you prepare
 it; see [Plan-to-plan rewrites](../part-5/05-plan-to-plan-rewrites.md).
 
@@ -94,7 +94,7 @@ The early check covers the following cases.
 - **It covers this process's workers only.** In a plan that spans processes, each process opts in
   for itself, and peers may differ.
 - **It skips what it cannot know.** A scan whose splits are claimed at run time
-  ([`Shards::dynamic()`](../part-2/02-workers-and-distribution.md#shard-kinds)) has none to read
+  ([`Shards::dynamic()`](../part-2/02-workers-and-scans.md#shard-kinds)) has none to read
   yet, and the source of a scan kind registered by the host belongs to the host.
 - **It cannot see data.** A null in a `required` column is found only when the column is read.
 - **It does not replace the check at open.** A file can change after prepare.
@@ -462,7 +462,7 @@ The phase tells you how far you got, and in Rust it also decides the error enum
 |---|---|---|---|
 | Building relations and plans | `invalid_plan` | `PlanError` | Structure, scope, type or distribution is wrong, or the registry does not know a function. Fix the builder code. |
 | `context.check`, `prepare` | `unsupported` | `PrepareError` | The plan is valid, but this engine build (or, at `prepare`, the bound devices) cannot run it or cannot honor an explicit property. |
-| `prepare`, `start` | `binding_mismatch` | `PrepareError` from `prepare`, `ExecutionError` from `start` | Bindings are incomplete or inconsistent, or the `ExecutionId` ([Stages and bindings](../part-2/04-stages-and-bindings.md)) was already used by a worker this process hosts. |
+| `prepare`, `start` | `binding_mismatch` | `PrepareError` from `prepare`, `ExecutionError` from `start` | Bindings are incomplete or inconsistent, or the `ExecutionId` ([Stages and bindings](../part-2/04-ports-and-bindings.md)) was already used by a worker this process hosts. |
 | `start` | `transport` | `ExecutionError` | A peer did not answer before the first-contact deadline (`PrepareOptions::with_first_contact_deadline`). |
 | `prepare` with `SourceCheck::at_prepare`, readers, `wait()` | `source_mismatch` | `PrepareError` from `prepare`, `ExecutionError` from readers and `wait()` | A scanned file does not match what the plan declares for it. Rebuild the plan from the current files, or fix the files. |
 | Readers, `wait()` | `execution`, `transport`, `cancelled` | `ExecutionError` | Something failed or was cancelled while running. |

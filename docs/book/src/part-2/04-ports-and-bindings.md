@@ -1,4 +1,4 @@
-# Stages and bindings
+# Ports and bindings
 
 In the pricing-summary query, the four workers that build partial sums also receive the shuffled
 sums. Those are two stages on the same worker set. The exchanges tell us where one stage ends and
@@ -138,7 +138,7 @@ ExchangeSink x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> [head#
 ```
 
 `compute#2` reads files 2, 6, 10 and so on because `files_round_robin` deals file *i* to worker
-*i* mod 4 (see [Shard kinds](02-workers-and-distribution.md#shard-kinds)). Every line follows from
+*i* mod 4 (see [Shard kinds](02-workers-and-scans.md#shard-kinds)). Every line follows from
 the joined plan; nothing is decided at run time.
 
 To print these views without keeping the rewritten plans, pass
@@ -451,7 +451,7 @@ depends on the size (V24).
 
 A stage that only scans and sends to another set has no such dependency, so its host can declare
 the hosting set with `WorkerSet::unsized` (see
-[Sized and unsized sets](02-workers-and-distribution.md#sized-and-unsized-sets)). The header then
+[Sized and unsized sets](02-workers-and-scans.md#sized-and-unsized-sets)). The header then
 reads, for example, `worker sets: scan[?], compute[4]`. The receiver still lists its senders with a
 size, because it counts their ends of stream. A sender from an unsized set matches that sender set
 by name, and its index must fall inside the size.

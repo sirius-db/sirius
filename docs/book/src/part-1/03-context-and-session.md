@@ -124,10 +124,10 @@ place. At prepare, the bindings map each logical worker to an endpoint:
   GPU.
 - Across processes, each process sends its endpoints, as bytes, to whatever launches the job.
   Every process then builds the same bindings from the same list; see
-  [Stages and bindings](../part-2/04-stages-and-bindings.md).
+  [Stages and bindings](../part-2/04-ports-and-bindings.md).
 
 A worker is bound to one endpoint, so it runs on exactly one GPU
-([Workers and worker sets](../part-2/02-workers-and-distribution.md#workers-and-worker-sets)).
+([Workers and worker sets](../part-2/02-workers-and-scans.md#workers-and-worker-sets)).
 Moving rows between two GPUs, even in the same process, is therefore always written in the plan.
 
 ## How long a context lives

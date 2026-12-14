@@ -663,5 +663,5 @@ are spread or moved. With more workers, it leaves these questions open:
 In Sirius, every such choice is a node or an edge in the plan. Part II starts there, with [The
 questions a single-worker plan leaves
 open](../part-2/01-everything-in-the-plan.md#the-questions-a-single-worker-plan-leaves-open). [A
-multi-stage query](../part-3/07-a-multi-stage-query.md) returns to this query and shows its
+multi-stage query](../part-3/07-a-three-table-query.md) returns to this query and shows its
 distributed plan.

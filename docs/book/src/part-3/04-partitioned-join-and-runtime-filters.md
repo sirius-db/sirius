@@ -17,7 +17,7 @@ cannot tell us whether the filtered orders would fit in a broadcast.
 ## The single-worker plan
 
 On `local[1]` every non-replicated relation counts as `single`
-([The Distribution property](../part-2/02-workers-and-distribution.md#the-distribution-property)),
+([The Distribution property](../part-2/02-workers-and-scans.md#the-distribution-property)),
 so the join and the aggregate need no exchanges:
 
 ```text
@@ -358,7 +358,7 @@ before they reach the scan; [Part IV](../part-4/02-starrocks.md) shows one.
   on the orders side and no exchange on the lineitem side gives a `broadcast_build` join, as in
   [Broadcast join](03-broadcast-join.md). A filter built above the broadcast exchange is `global`
   without a merge, because its input is `replicated`;
-  [Q7](07-a-multi-stage-query.md)'s customer filter does this. The build size is usually unknown
+  [Q7](07-a-three-table-query.md)'s customer filter does this. The build size is usually unknown
   in advance; [the next chapter](05-adaptive-join.md) puts that choice into the plan.
 - **No runtime filter.** Without the build and apply nodes the plan is still correct, but `x1`
   moves every line item across the network.
@@ -367,7 +367,7 @@ before they reach the scan; [Part IV](../part-4/02-starrocks.md) shows one.
   `BloomGeometry::sized_by` sizes it from a global row count at the cost of a round trip; see
   [open question 7](../reference/open-questions.md#7-bloom-geometry-and-kinds).
 - **Waiting.** `WaitPolicy::up_to(20ms)` would hold the first lineitem batches briefly for `f2`.
-  The [multi-stage query](07-a-multi-stage-query.md) makes that trade.
+  The [multi-stage query](07-a-three-table-query.md) makes that trade.
 
 ## On one machine
 

@@ -207,10 +207,10 @@ The YAML `topology` section selects the GPUs available to this process. A distri
 
 - **Worker sets live in the plan.** A plan says that it runs on `compute[4]`, a set of four
   logical workers; see
-  [Workers and worker sets](../part-2/02-workers-and-distribution.md#workers-and-worker-sets).
+  [Workers and worker sets](../part-2/02-workers-and-scans.md#workers-and-worker-sets).
 - **Endpoints live in the bindings.** Your program or launcher binds each logical worker to an
   endpoint, a specific GPU in a specific process, at prepare time; see
-  [Bindings](../part-2/04-stages-and-bindings.md#bindings-where-never-what).
+  [Bindings](../part-2/04-ports-and-bindings.md#bindings-where-never-what).
 
 Memory limits, thread counts and batch sizes tune how the engine executes a plan. Processes with
 different memory budgets can participate in the same exchange because the plan supplies the

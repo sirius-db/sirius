@@ -228,7 +228,7 @@ Union
 - In an open stage plan the far side is not a stage of this plan, so it prints as its worker set:
   `ExchangeSource x11 <- frag1[4] senders=[frag1#0..3]`,
   `ExchangeSink x13 gather -> frag0[1] [frag0#0]` and `ValueSink f21 merge -> frag1[4]`.
-  [Stages and bindings](../part-2/04-stages-and-bindings.md#open-plans-authoring-stages-and-instances-directly)
+  [Stages and bindings](../part-2/04-ports-and-bindings.md#open-plans-authoring-stages-and-instances-directly)
   authors one.
 
 Q2 in split form (`...` abbreviates lines shown in full above):
@@ -311,7 +311,7 @@ ExchangeSink x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> [head#
 ### Authored instance plans
 
 An instance plan authored with `Plan::create_instance`
-([Instance plans](../part-2/04-stages-and-bindings.md#instance-plans)) prints like
+([Instance plans](../part-2/04-ports-and-bindings.md#instance-plans)) prints like
 `rewrite::instance` output, with the form `instance frag1#2`. Two things appear only here:
 
 - The hosting set may be unsized, `frag1[?]`, when nothing in the plan depends on its size.
@@ -381,7 +381,7 @@ The resolved form substitutes two more run-time choices:
 ### Bound plans
 
 A plan never contains endpoints (rule 4,
-[Bindings: where, never what](../part-2/04-stages-and-bindings.md#bindings-where-never-what)). When
+[Bindings: where, never what](../part-2/04-ports-and-bindings.md#bindings-where-never-what)). When
 the book shows a plan with its bindings, it lists them in a `binding:` block under the plan, one
 `worker -> endpoint` line per worker, with endpoints written `<host>/<device>`. Q7 (shipping
 priority) on two hosts with two GPUs each, from

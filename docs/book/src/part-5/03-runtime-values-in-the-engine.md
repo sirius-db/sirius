@@ -28,7 +28,7 @@ filter or decision left by the first.
 
 In Q7, each orders worker builds `f2` before its hash exchange. The workers merge those
 partial filters into `f3`, and the lineitem scans wait up to 20 ms for it. The abbreviated
-plan shows the build and probe inputs of the join. [Q7 builder and full plan](../part-3/07-a-multi-stage-query.md)
+plan shows the build and probe inputs of the join. [Q7 builder and full plan](../part-3/07-a-three-table-query.md)
 
 ```text
 Plan "q7_shipping_priority" (joined)

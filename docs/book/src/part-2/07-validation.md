@@ -396,7 +396,7 @@ endpoint; of an unsized hosting set, only the hosting worker. Every `Input` inst
 - *Why:* without a coordinator, peers check agreement and never negotiate it. Closed plans
   compare the execution id, plan fingerprint and bindings digest (which covers the binding epoch
   after a retry). Open plans compare the **edge signature** of each exchange and value edge ([Every
-  process prepares the same plan](04-stages-and-bindings.md#every-process-prepares-the-same-plan)),
+  process prepares the same plan](04-ports-and-bindings.md#every-process-prepares-the-same-plan)),
   which includes the partition assignment, plus the version identities listed in
   [Extension points](../reference/extension-points.md#versioning). Peers agree per edge: the
   membership of a side that only sends is never compared, so an instance on `frag1[?]` and the

@@ -128,10 +128,10 @@ extra exchange; the engine never does it on its own while carrying out x1.
 
 `split` cuts a joined plan at every `Exchange`, and `instance` fills in one worker's splits,
 partitions and senders
-([Split form and instance form](../part-2/04-stages-and-bindings.md#split-form-and-instance-form)).
+([Split form and instance form](../part-2/04-ports-and-bindings.md#split-form-and-instance-form)).
 A host can also author an instance plan with `Plan::create_instance`. It has the same form and
 notation as the output of `rewrite::instance`, except that its hosting set may be unsized
-([Instance plans](../part-2/04-stages-and-bindings.md#instance-plans)).
+([Instance plans](../part-2/04-ports-and-bindings.md#instance-plans)).
 
 `join_stages` goes the other way. Given separately authored stage or instance plans, it groups
 them by hosting set, matches sinks to sources by exchange id and value sinks to value sources by

@@ -19,7 +19,7 @@ Q7's `compute#0` can send to `compute#1` on the same host and to `compute#2` acr
 gather to `head#0` can use a local repository if both workers share an endpoint. This combination of
 logical bindings is proposed. The merged distributed SQL implementation derives its exchanges from
 the single-GPU operator tree. [Distributed execution](https://github.com/sirius-db/sirius/pull/2337)
-· [Q7 bindings](../part-3/07-a-multi-stage-query.md)
+· [Q7 bindings](../part-3/07-a-three-table-query.md)
 
 ## The sender half: one router per mode
 

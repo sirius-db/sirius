@@ -22,7 +22,7 @@ promises to distribute its input but gives a downstream join no guarantee about 
 The following rules apply to plans built with the proposed API.
 
 1. **Everything that moves is a node.** Every movement of rows between workers is an `Exchange`.
-   A [worker](02-workers-and-distribution.md#workers-and-worker-sets) is bound to exactly one GPU,
+   A [worker](02-workers-and-scans.md#workers-and-worker-sets) is bound to exactly one GPU,
    so that includes a move between two GPUs in one process. Every runtime value that crosses
    workers travels through a `ValueExchange`. The front-end places these nodes, by hand or through
    helpers and rewrites it calls. Sirius adds none and checks them all. The transport (same
@@ -83,7 +83,7 @@ Output "result" on head[1]
 
 The aggregate needs no second exchange: the inner join's output is already hashed on `o_orderkey`,
 one of its group keys. [The Distribution
-property](02-workers-and-distribution.md#the-distribution-property) follows the distributions up
+property](02-workers-and-scans.md#the-distribution-property) follows the distributions up
 this tree.
 
 ## Three examples that motivated the design
@@ -151,7 +151,7 @@ only binds readers to the `Output` workers the plan names.
 
 `Output` gives one `OutputReader` per worker of its set, delivered to the process hosting that
 worker ([Readers go where the Output
-lives](04-stages-and-bindings.md#readers-go-where-the-output-lives)). The exchange in front of
+lives](04-ports-and-bindings.md#readers-go-where-the-output-lives)). The exchange in front of
 `Output` sets the shape of the result.
 
 ```cpp
@@ -253,7 +253,7 @@ flowchart TB
   36](../reference/open-questions.md#36-a-distribution-helper-for-one-machine).
 - `rewrite::split` cuts the joined plan at every exchange into **stages**. Each exchange becomes an
   `ExchangeSink` at the root of the sending stage and an `ExchangeSource` in the receiving stage
-  ([Stages and bindings](04-stages-and-bindings.md)).
+  ([Stages and bindings](04-ports-and-bindings.md)).
 - `rewrite::instance` shows one worker's view, with concrete files and partitions.
   `Plan::create_instance` builds the same form directly, for a host that plans one worker at a
   time.

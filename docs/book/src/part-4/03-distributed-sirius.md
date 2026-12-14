@@ -14,7 +14,7 @@ it per machine:
 - **Every process** runs identical builder code on identical inputs (SPMD: single program,
   multiple data), so every process builds the same plan, with the same fingerprint. The plan is
   **closed**: it contains both ends of every exchange and every value edge. StarRocks instead builds
-  [open instance plans](../part-2/04-stages-and-bindings.md#open-plans-authoring-stages-and-instances-directly),
+  [open instance plans](../part-2/04-ports-and-bindings.md#open-plans-authoring-stages-and-instances-directly),
   whose far sides live in other plans.
 - **The launcher** starts the processes, gathers each one's `device_endpoints()` so that every
   process can bind every worker, and hands out one `ExecutionId`. It does not plan, schedule or
@@ -66,7 +66,7 @@ them:
 ## A worked plan: Q7 on two hosts
 
 Q7 joins customers, orders and line items, groups by order, and returns the ten orders with
-the most revenue under its date and market-segment predicates. The [worked plan](../part-3/07-a-multi-stage-query.md#the-joined-plan)
+the most revenue under its date and market-segment predicates. The [worked plan](../part-3/07-a-three-table-query.md#the-joined-plan)
 specifies every exchange. Here the same four compute workers are spread across two hosts.
 
 Four of its five stages run on `compute[4]`, across both hosts. One runs on `head[1]`:
@@ -95,7 +95,7 @@ flowchart LR
   S3 -.->|"f2 → f3 merge"| S1
 ```
 
-[The joined plan](../part-3/07-a-multi-stage-query.md#the-joined-plan) explains each choice. Three
+[The joined plan](../part-3/07-a-three-table-query.md#the-joined-plan) explains each choice. Three
 facts matter across hosts:
 
 - **Every link between hosts is a node.** Only the exchanges `x1` to `x4` and the value edge
@@ -153,7 +153,7 @@ size), the execution fails with `binding_mismatch` before any row moves (V25).
 `prepare` does not rewrite the plan. A program that wants a rewrite, such as
 `rewrite::push_filters_into_scans`, calls it before preparing, and every process must call the
 same ones.
-[Every process prepares the same plan](../part-2/04-stages-and-bindings.md#every-process-prepares-the-same-plan)
+[Every process prepares the same plan](../part-2/04-ports-and-bindings.md#every-process-prepares-the-same-plan)
 has the details, and [open question 1](../reference/open-questions.md#1-how-plans-travel) covers
 how plans might travel between processes instead.
 
@@ -215,7 +215,7 @@ flowchart TB
 
 `prepare` receives no splits, no routing, no filter topology and no stage list. Those follow from
 the plan (the shards are `files_round_robin`, so worker k reads files k, k+4, k+8 and so on).
-[Bindings say only where](../part-2/04-stages-and-bindings.md#bindings-where-never-what) each
+[Bindings say only where](../part-2/04-ports-and-bindings.md#bindings-where-never-what) each
 logical worker lives.
 
 ## Starting, reading, finishing
@@ -248,7 +248,7 @@ logical worker lives.
 ```
 
 Only the process that hosts `head#0` gets a reader, because `Output "result"` sits on `head[1]`
-([Readers go where the Output lives](../part-2/04-stages-and-bindings.md#readers-go-where-the-output-lives)).
+([Readers go where the Output lives](../part-2/04-ports-and-bindings.md#readers-go-where-the-output-lives)).
 The process on host B has an empty `outputs` list and only waits.
 
 Each process's `wait()` returns a report for the stage instances it hosted. If the launcher
@@ -276,7 +276,7 @@ and liveness and the rest of coordination are
 ## The same plan, other shapes
 
 Bindings say only where, so the same plan runs on other machines unchanged
-([Same plan, different machines](../part-2/04-stages-and-bindings.md#same-plan-different-machines)):
+([Same plan, different machines](../part-2/04-ports-and-bindings.md#same-plan-different-machines)):
 
 - **One process per GPU.** Run four processes, each admitting one GPU. The launcher returns four
   endpoints, one per process, and the bindings code is identical. Host A's two processes host

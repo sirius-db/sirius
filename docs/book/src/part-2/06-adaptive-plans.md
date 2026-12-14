@@ -230,7 +230,7 @@ Q5's join has two possible output distributions:
 
 A plan must be correct under every label, so downstream nodes see the **meet** of the alternatives,
 the strongest guarantee they all share (see
-[The Distribution property](02-workers-and-distribution.md#the-distribution-property)). Here that
+[The Distribution property](02-workers-and-scans.md#the-distribution-property)). Here that
 is `arbitrary`, and a grouped single-phase aggregate on `arbitrary` rows violates V6. Q5 uses
 `Aggregate partial`, a gather and `Aggregate final`. Another legal plan would hash on the group
 keys before a single aggregate.
@@ -516,7 +516,7 @@ how one worker does its own work is the engine's.
 | Whether a partial aggregate combines rows or passes them on | Engine | A partial may emit several state rows per group; the final combines them | [Aggregation](../part-3/02-aggregation.md#building-it) |
 | A join's build side, when the plan leaves it `auto` | Preparation | Resolved from the plan, the engine build and the bound devices, with no cost search; the explain prints `build=auto->right` | [The build side](../part-1/07-aggregates-joins-and-ordering.md#the-build-side) |
 | Join algorithm, sub-partitioning to fit memory, spilling | Engine | Local to one worker | [Adaptivity in the engine](../part-5/04-adaptivity-in-the-engine.md#where-each-decision-goes) |
-| Which GPU runs which worker | Bindings | Fixed at `prepare` | [Stages and bindings](04-stages-and-bindings.md#bindings-where-never-what) |
+| Which GPU runs which worker | Bindings | Fixed at `prepare` | [Stages and bindings](04-ports-and-bindings.md#bindings-where-never-what) |
 | How many workers a set has | Plan, fixed when it is built | Set sizes | [Question 3](../reference/open-questions.md#3-fixed-set-sizes) |
 | A join order or plan shape nobody listed in advance | Not covered yet | Re-planning | [Question 33](../reference/open-questions.md#33-re-planning-beyond-the-plans-alternatives) |
 

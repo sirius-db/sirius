@@ -89,7 +89,7 @@ kind and data inputs through `kind()` and `children()` ([Node view](api-at-a-gla
 
 In joined plans the builder assigns every id. In open plans the host chooses ids with
 `ExchangeId::create(n)` and `ValueId::create(n)`
-([Stages and bindings](../part-2/04-stages-and-bindings.md)).
+([Stages and bindings](../part-2/04-ports-and-bindings.md)).
 
 ## Distributions
 
@@ -181,7 +181,7 @@ The shard kinds:
 | Kind | Rule | Sized set (V24) |
 |---|---|---|
 | `files_round_robin` | File i to worker i mod n. A builder rule over the source's file list. | required |
-| `byte_ranges(target_bytes)` | Files laid end to end in list order and cut at every multiple of `target_bytes`; range j goes to worker j mod n, as one split per file it overlaps, and a row group belongs to the split holding its start. A builder rule over the source's file list and declared sizes: every file must be a [sized file](../part-2/02-workers-and-distribution.md#sized-files), or `Relation::scan` fails with `invalid_plan`. | required |
+| `byte_ranges(target_bytes)` | Files laid end to end in list order and cut at every multiple of `target_bytes`; range j goes to worker j mod n, as one split per file it overlaps, and a row group belongs to the split holding its start. A builder rule over the source's file list and declared sizes: every file must be a [sized file](../part-2/02-workers-and-scans.md#sized-files), or `Relation::scan` fails with `invalid_plan`. | required |
 | `replicated` | All splits on every worker. | not required |
 | `explicit_splits(per_worker)` | Each worker reads the list given for it. | required |
 | `splits(list)` | The hosting worker reads exactly these splits; covering the table across instances is the host's job. Legal only in an instance plan. | not required |

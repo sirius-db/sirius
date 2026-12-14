@@ -26,7 +26,7 @@ plan. Nothing has reached Sirius yet.
 
 ## One process, N workers
 
-A [worker](../part-2/02-workers-and-distribution.md) is bound to exactly one GPU, so a machine
+A [worker](../part-2/02-workers-and-scans.md) is bound to exactly one GPU, so a machine
 with four admitted GPUs gives the extension `compute[4]`. The extension also declares `head[1]` to
 receive the final result. `Bindings::local()` binds each set round-robin over the context's device
 endpoints.
@@ -39,7 +39,7 @@ databases are separate lifecycle changes. [Runtime ownership](https://github.com
 A small query does not have to use every GPU. The extension can build `compute[2]`, which
 `Bindings::local()` puts on the first two device endpoints. The set size is part of the plan, so
 `explain()` shows the choice. To pick specific GPUs, the extension uses `Bindings::builder()`
-(Part II, [Stages and bindings](../part-2/04-stages-and-bindings.md)).
+(Part II, [Stages and bindings](../part-2/04-ports-and-bindings.md)).
 
 On a four-GPU machine, `head#0` shares GPU 0 with `compute#0`, so its contribution to the final gather needs no inter-device transfer.
 

@@ -1,4 +1,4 @@
-# A multi-stage query
+# A three-table query
 
 The shipping-priority query joins three tables. Customers are broadcast to orders workers, then
 orders and line items are partitioned by order key. A runtime filter can remove work at each
@@ -202,7 +202,7 @@ fn q7_plan(customer: &TableSource, orders: &TableSource, lineitem: &TableSource,
 
 The comments name stages, but the code declares none. Stages and the ids `x1..x4` and `f1..f3` are
 derived
-([Stages fall out of the plan](../part-2/04-stages-and-bindings.md#stages-fall-out-of-the-plan)).
+([Stages fall out of the plan](../part-2/04-ports-and-bindings.md#stages-fall-out-of-the-plan)).
 Ids are assigned in post-order when the plan is built, here by `Plan::from_root`, so the lineitem
 exchange is `x1` although the code writes it third.
 
@@ -283,7 +283,7 @@ across stages is `f2` -> `f3`. `f1` is built and used inside S3 on the same work
 
 `rewrite::split(plan)` returns the same plan with one block per stage. Each exchange becomes a sink
 and source pair, and each cross-stage value edge a `ValueSink` and `ValueSource` pair
-([Split form and instance form](../part-2/04-stages-and-bindings.md#split-form-and-instance-form)):
+([Split form and instance form](../part-2/04-ports-and-bindings.md#split-form-and-instance-form)):
 
 ```text
 Plan "q7_shipping_priority" (split)
@@ -410,7 +410,7 @@ to `head#0` stays on one GPU, `x1` from `compute#0` to `compute#1` crosses GPUs 
 and `x1` from `compute#0` to `compute#2` crosses the network.
 
 Only host A hosts `head#0`, so that process gets the result reader ([Readers go where the
-Output lives](../part-2/04-stages-and-bindings.md#readers-go-where-the-output-lives)).
+Output lives](../part-2/04-ports-and-bindings.md#readers-go-where-the-output-lives)).
 [Sirius on its own: Distributed Sirius](../part-4/03-distributed-sirius.md) covers how the
 processes check agreement on each edge before using it.
 
@@ -428,7 +428,7 @@ On one host with four GPUs, binding is one call:
 `Bindings::local()` binds `compute#0..3` round-robin over this context's four device endpoints and
 `head#0` to the first one. The plan text, its fingerprint and the 17 stage instances are unchanged.
 All four exchanges and the `f2` -> `f3` merge now run inside one process
-([Same plan, different machines](../part-2/04-stages-and-bindings.md#same-plan-different-machines)).
+([Same plan, different machines](../part-2/04-ports-and-bindings.md#same-plan-different-machines)).
 
 ## The resolved plan and the report
 

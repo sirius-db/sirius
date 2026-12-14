@@ -117,7 +117,7 @@ Two worker sets suffice for the illustrated plan. Fragment counts, partition ass
 | The link from an `ExchangeNode` to the fragment that feeds it | The edge of one `Exchange` node |
 | One `TaskStats` per fragment | The `ExecutionReport`, one stage per fragment |
 
-Take Q7 from [A multi-stage query](../part-3/07-a-multi-stage-query.md#the-question), planned for
+Take Q7 from [A multi-stage query](../part-3/07-a-three-table-query.md#the-question), planned for
 four GPUs. Suppose the optimizer broadcasts the filtered customers and hashes both sides of the second join on order key. This gives five illustrative fragments:
 
 ```text
@@ -141,7 +141,7 @@ E  kSingle            TopNNode 10, final
 ```
 
 The adapter walks the fragments from the leaves up and produces the joined plan of
-[Q7 in Part III](../part-3/07-a-multi-stage-query.md), with three differences that are Axiom's
+[Q7 in Part III](../part-3/07-a-three-table-query.md), with three differences that are Axiom's
 choices:
 
 - The revenue projection sits above the join, so the lineitem exchange carries `l_extendedprice`
@@ -286,7 +286,7 @@ Output "to_shuffle" on local[1]
 Everything this task must agree on with other tasks is in the `Project`: its `pid` column decides
 which reduce task receives a row. Spark's shuffle moves the row, so the edge between a map task
 and a reduce task is a
-[host-carried edge](../part-2/04-stages-and-bindings.md#host-carried-edges). The reduce task is a
+[host-carried edge](../part-2/04-ports-and-bindings.md#host-carried-edges). The reduce task is a
 plan with two `Input` leaves, a `Join` in `mode=single` and a single-phase `Aggregate`, because
 every row of both inputs is on its one worker.
 
