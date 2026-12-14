@@ -23,7 +23,8 @@ independently linked static copies can each have their own process-wide state.
 ### Results and errors
 
 The proposed C++ API uses `std::expected<T, Error>`. Match on the error code. The message is
-for the reader, and an error may also identify the node, stage or worker involved.
+for the reader, and an error may also identify the node, worker or port involved. A worker is
+identified by its set and index, as in `set1#2`.
 
 Rust examples that stay in one layer return that layer's error type, for example
 `Result<Relation, PlanError>`. Code that crosses layers uses `sirius::Result<T>`.
@@ -44,11 +45,10 @@ the examples.
 
 | C++ | Rust | Rule |
 |---|---|---|
-| `X::create(...)`, `Plan::create_instance(...)` | `X::try_new(...)`, `Plan::try_new_instance(...)` | The proposed plan and context constructors use `try_new`. |
+| `X::create(...)` | `X::try_new(...)` | The proposed plan and context constructors use `try_new`: `WorkerSet::create(4)` is `WorkerSet::try_new(4)`. |
 | `ContextConfigBuilder{}` | `ContextConfigBuilder::new()?` | Creating the builder allocates, and Rust returns a failed allocation as an error. |
 | `JoinScope::create(...)` | `JoinScope::new(...)` | It cannot fail. |
 | `X::defaults()` | `X::default()` | The `Default` trait. |
-| `WorkerSet::unsized(...)` | `WorkerSet::try_new_unsized(...)` | `unsized` is a reserved word in Rust. |
 | `type()` | `data_type()` | `type` is a keyword in Rust. |
 | `and_`, `or_`, `not_`, `auto_`, `volatile_`, `union_` | `and`, `or`, `not`, `Auto`, `Volatile`, `Union` | The plain names are reserved in C++. |
 | `size()` on a list | `len()` and `is_empty()` | The Rust names for the length of a list. |
@@ -56,12 +56,12 @@ the examples.
 | `reader.next()` returns an optional batch | `BatchReader` is an `Iterator` | A `for` loop reads it. |
 | `Result<T>` with the one `Error` | `Result<T, PlanError>` and so on; `sirius::Result<T>` across layers | One error enum per layer; see [Results and errors](#results-and-errors). |
 | `ErrorCode::invalid_plan` | `PlanError::Invalid { .. }` | The variant is the code. |
-| `error.location`, `error.worker` | `error.location()`, `error.worker()` | A field in C++, a method in Rust. |
+| `error.location`, `error.worker`, `error.port` | `error.location()`, `error.worker()`, `error.port()` | A field in C++, a method in Rust. |
 | `ReadPoll` with an `Error` alternative | `Result<ReadPoll, ExecutionError>` | A failure is the `Err` of a `Result`. |
 | `WriteFailure`, `TryWriteResult` | `WriteError`, `Result<(), TryWriteError>` | A failure is the `Err` of a `Result`. |
 | A `std::vector<std::string>` of column names | `&[&str]` | Names are borrowed: `&["l_orderkey"]`. |
 | Any other `std::vector<T>` argument | Any `IntoIterator<Item = T>`; a slice where the call only reads the items (`Expression::call`, `Relation::choose`) | The snippets pass a `Vec` or an array. |
-| A default argument | The argument, written out | Rust has no default arguments. |
+| A default argument | The argument, written out | Rust has no default arguments: `Relation::exchange_source(id, schema, contract)` in C++ is `Relation::exchange_source(id, &schema, &contract, &WorkerSet::local())` in Rust. |
 | `std::move(x).start()` | `x.start()` | A consuming method takes `self`. |
 
 ## The `SIRIUS_TRY` helper
@@ -81,45 +81,54 @@ variable in the surrounding scope, so an `if` or loop around it needs braces.
 
 ## Drawing plans
 
-Plan trees show operations and their inputs. Stage diagrams show which workers exchange rows or
-values. For the full notation, see [Plan notation](reference/plan-notation.md).
+Plan trees show one plan's operations and their inputs. Diagrams show how plans connect through
+their ports. For the full notation, see [Plan notation](reference/plan-notation.md).
 
 ### Text trees
 
-A text tree starts with a [header](reference/plan-notation.md#header) that names the plan and
-its form, then lists the worker sets. The book gives each example plan a descriptive title. The
-body puts the root first and draws children below it. Here is Q1 (shipped line revenue) from
-Part III:
+A text tree starts with a [header](reference/plan-notation.md#header) that names the plan, then
+lists its worker sets and, for a plan with ports, its ports. The book gives each example plan a
+descriptive title. The body puts the root first and draws children below it. Here is Q1 (shipped
+line revenue) from Part III, in one process with four GPUs:
 
 ```text
-Plan "q1_shipped_revenue" (joined)
-worker sets: head[1], compute[4]
-Output "result" on head[1]
-└─ Exchange x1 gather -> head[1]
+Plan "q1_shipped_revenue"
+worker sets: set0[1], set1[4]
+Output "result" on set0[1]
+└─ Exchange x1 gather -> set0[1]
    └─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
       └─ Filter l_shipdate <= 1998-09-02
          └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-                          on compute[4]  shards=files_round_robin
+                          on set1[4]  shards=files_round_robin
 ```
 
-Read it from the bottom up, the way rows flow: each worker of `compute[4]` scans, filters and
-projects its share of the `lineitem` files, and `x1` gathers the rows onto the one worker of
-`head[1]`, where the output is read.
+Read it from the bottom up, the way rows flow: each worker of the four-worker set `set1[4]` scans,
+filters and projects its share of the `lineitem` files, and `x1` gathers the rows onto the one
+worker of `set0[1]`, on one of the same process's GPUs, where the output is read.
+
+Worker sets have no names. The code makes them with `WorkerSet::create(1)` and
+`WorkerSet::create(4)`, and `explain()` numbers them in the order they first appear, reading from
+the root. Prose calls them by size: the one-worker set and the four-worker set. Code variables
+are named by size or role, such as `one`, `four` or `gather_set`.
 
 These marks carry most of the meaning:
 
 | Mark | Meaning | Example |
 |---|---|---|
 | `├─`, `│`, `└─` | Tree rails, three columns per level. Join children: left, then right. | `└─ Filter ...` |
-| `name[n]` | A worker set of size n. | `compute[4]` |
-| `name[?]` | An unsized worker set, the hosting set of an instance plan. | `frag1[?]` |
-| `name#i` | One worker of a set. | `compute#2` |
-| `on <set>` | Where a leaf or an `Output` runs. Other nodes run where their input runs. | `on compute[4]` |
-| `x<k>` | An exchange id. | `Exchange x1 gather -> head[1]` |
+| `set<k>[n]` | Worker set number k of this printout, with n workers. | `set1[4]` |
+| `set<k>#i` | Worker i of a set. | `set1#2` |
+| `local[1]`, `local#0` | The default set, `WorkerSet::local()`, and its worker. | `on local[1]` |
+| `on <set>` | Where a leaf or an `Output` runs. Other nodes run where their input runs. | `on set1[4]` |
+| `x<k>` | An exchange id, inside the plan or on a port. | `Exchange x1 gather -> set0[1]` |
+| `ports:` | A header line listing the plan's ports and their directions. | `ports: x2 in, f1 in` |
+| `-> port` | A sink port: rows leave this plan on that edge. | `ExchangeSink x2 hash(o_orderkey) partitions=4 -> port` |
+| `<- n senders` | A source port and the number of workers sending on its edge. | `ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]` |
+| `partition=p/P` | The partitions a source port receives, out of P. | `partition=2/4`, `partitions=0..3/4` |
+| `senders=a..b/n`, `senders=k/n` | The sender positions of a sink port that shares its edge with other plans: a range or one position. | `senders=4..7/8`, `senders=2/4` |
 | `~> f1` | This node produces the runtime value `f1`. | `RuntimeFilterBuild ... ~> f1` |
 | `<~ f2` | This node consumes the runtime value `f2`. | `RuntimeFilterApply [l_orderkey] <~ f2` |
-| `values:` | A header block listing derived runtime values. | `f2 = ValueExchange merge f1 -> compute[4]` |
-| `S<k>` | A stage, used in split form. | `Stage S1 on compute[4]` |
+| `values:` | A header block listing derived runtime values and value ports. | `f2 = ValueExchange merge f1 -> set1[4]` |
 | `-> (...)` | A schema, shown only when it matters. | `-> (l_returnflag string, ...)` |
 | `type?` | A nullable field in a schema line. A required field has no mark. | `total_revenue sum_state<decimal(38,4)>?` |
 
@@ -127,44 +136,37 @@ Value ids carry a letter for their kind: `f` for filters, `s` for statistics, `b
 boundaries, `d` for decisions and `a` for assignments. Expressions are infix with bare literals,
 such as `l_shipdate <= 1998-09-02` or `c_mktsegment == "BUILDING"`.
 
-A tree shows a plan in one of four forms: *joined* (with `Exchange` nodes, as above), *split*
-(one block per stage), *instance* (one worker's view) and *resolved* (runtime decisions filled
-in). All four print the same IR at different levels of detail; Part II explains each.
+A tree shows a plan as built, or *resolved*, with runtime decisions filled in; only the resolved
+form labels its header, `Plan "q5_day_revenue" (resolved)`. A tree always shows one plan. Across
+processes each process has its own plan, and the trees meet at ports.
 
 ### Mermaid diagrams
 
-A Mermaid diagram draws one box per stage, labelled with its id and worker set. Solid arrows
-are data edges, labelled with the exchange. Dotted arrows are value edges, labelled with the
-values they carry. A stage is numbered after the exchange that ends it: `S1` sends into `x1`,
-`S3` into `x3`, and the output stage takes the next number, `S4`. This is the stage graph of Q4
-(urgent March revenue), where a runtime filter built from `orders` travels back to the
-`lineitem` scan:
+A Mermaid diagram draws one box per plan, labelled with its name and worker sets, inside a
+subgraph for its process. Solid arrows are port edges, labelled with the edge id and
+partitioning. Dotted arrows are value port edges, labelled with the value they carry. This is Q4
+(urgent March revenue) across two processes: process B scans `orders` and sends the urgent orders
+and a runtime filter built from them to process A, which applies the filter to its `lineitem` scan
+and joins:
 
 ```mermaid
 flowchart LR
-  subgraph S1["S1 · compute[4]"]
-    S1n["Scan lineitem → RuntimeFilterApply"]
+  subgraph B["process B"]
+    b1["q4_orders_side · set0[4]<br/>Scan orders → Filter → RuntimeFilterBuild"]
   end
-  subgraph S2["S2 · compute[4]"]
-    S2n["Scan orders → Filter → RuntimeFilterBuild"]
+  subgraph A["process A"]
+    a1["q4_lineitem_side · set0[1], set1[4]<br/>Scan lineitem → RuntimeFilterApply<br/>Join → Project → Aggregate → Output"]
   end
-  subgraph S3["S3 · compute[4]"]
-    S3n["Join → Project → Aggregate"]
-  end
-  subgraph S4["S4 · head[1]"]
-    S4n["Output result"]
-  end
-  S1 -->|"x1 hash(l_orderkey)"| S3
-  S2 -->|"x2 hash(o_orderkey)"| S3
-  S2 -.->|"f1 → f2 merge"| S1
-  S3 -->|"x3 gather"| S4
+  b1 -->|"x2 hash(o_orderkey) 4 partitions"| a1
+  b1 -.->|"f1 bloom, 4 shares merged"| a1
 ```
 
 ## Naming
 
 `Exchange` names a plan node, `Relation::exchange` the public builder method, and
-`EXCHANGE_SINK` an engine operator. A worker such as `compute#2` is a logical execution slot
-bound to one GPU. A partition is a subset of rows routed by an exchange. A shard is the part
+`EXCHANGE_SINK` an engine operator. A worker such as `set1#2` is a logical execution slot
+bound to one GPU of this process. A port is an exchange sink or source that connects a plan to
+another execution. A partition is a subset of rows routed by an exchange. A shard is the part
 of a scan assigned to a worker. [Glossary](reference/glossary.md)
 
 ## Keys are names, values are expressions
@@ -182,8 +184,8 @@ name. This example sorts line items by discounted revenue, where `scan` is a sca
 ```cpp
 SIRIUS_TRY(price, scan.column("l_extendedprice"));
 SIRIUS_TRY(discount, scan.column("l_discount"));
-SIRIUS_TRY(one, Value::decimal("1", 15, 2));
-SIRIUS_TRY(one_minus, Expression::literal(one).sub(discount));
+SIRIUS_TRY(unit, Value::decimal("1", 15, 2));
+SIRIUS_TRY(one_minus, Expression::literal(unit).sub(discount));
 SIRIUS_TRY(revenue, price.mul(one_minus));
 SIRIUS_TRY(columns, scan.pass_through({"l_orderkey", "l_linenumber"}));
 columns.push_back(revenue.named("revenue"));
@@ -194,8 +196,8 @@ SIRIUS_TRY(sorted, projected.sort({SortKey::desc("revenue")}));
 ```rust
 let price = scan.column("l_extendedprice")?;
 let discount = scan.column("l_discount")?;
-let one = Value::decimal("1", 15, 2)?;
-let one_minus = Expression::literal(one).sub(&discount)?;
+let unit = Value::decimal("1", 15, 2)?;
+let one_minus = Expression::literal(unit).sub(&discount)?;
 let revenue = price.mul(&one_minus)?;
 let mut columns = scan.pass_through(&["l_orderkey", "l_linenumber"])?;
 columns.push(revenue.named("revenue"));

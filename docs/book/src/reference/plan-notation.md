@@ -1,8 +1,8 @@
 # Plan notation
 
-A text tree shows nodes, their inputs and their parameters. A stage diagram shows which stages
-exchange rows or runtime values. Both are for reading and comparing plans. Code can inspect the
-plan through `stages()`, `inputs()`, `worker_sets()` and the [node view](api-at-a-glance.md#node-view).
+A text tree shows one plan: its nodes, their inputs, their parameters and its ports. A diagram
+shows how plans connect through their ports. Both are for reading and comparing plans. Code can
+inspect a plan through `inputs()`, `worker_sets()` and the [node view](api-at-a-glance.md#node-view).
 The printed layout can change between releases.
 
 ## Text trees
@@ -11,26 +11,35 @@ The printed layout can change between releases.
 
 Every tree starts with a header:
 
-1. `Plan "<name>" (<form>)`, where the form is `joined`, `split`, `instance compute#2` or
-   `resolved`. The name is the title set with
-   `ExplainOptions::defaults().with_title("q2_pricing_summary")`. Without a title the header is
-   `Plan (<form>)`.
-2. `worker sets: head[1], compute[4]`, in declaration order. A sized set prints its size; an
-   unsized set prints `[?]`, as in `worker sets: frag1[?], frag3[4]`. Only the hosting set of an
-   instance plan can be unsized (see [Authored instance plans](#authored-instance-plans)).
-3. Optionally `values:`, followed by one indented line per derived value (merged values, boundaries,
-   decisions and assignments):
+1. `Plan "<name>"`. The name is the title set with
+   `ExplainOptions::defaults().with_title("q2_pricing_summary")`. Without a title the line is
+   `Plan`. The plan from `report.resolved_plan()` adds its form: `Plan "<name>" (resolved)` (see
+   [Resolved form](#resolved-form)). No other form prints.
+2. `worker sets: set0[1], set1[4]`. Sets have no names. `explain()` numbers them in the order they
+   first appear, reading the tree from the root, left child first, and prints each with its size.
+   A worker prints as `set1#2`: worker 2 of `set1`. The default set, `WorkerSet::local()`, prints
+   as `local[1]`, its worker as `local#0`, and takes no number. The line always prints; a plan
+   that uses only the default set prints `worker sets: local[1]`.
+3. For a plan with ports, `ports: x2 in, f1 in`: every port by its edge id and direction, data ports
+   first, each group in id order, `in` before `out` for an id the plan both receives and sends
+   (see [Open plans](#open-plans)).
+4. Optionally `values:`, followed by one indented line per derived value (merged values, boundaries,
+   decisions and assignments) and per value port:
 
 ```text
 values:
-  f3 = ValueExchange merge f2 -> compute[4]
+  f3 = ValueExchange merge f2 -> set1[4]
   d1 = Decide threshold(s2.bytes, at_most=64MiB) -> [broadcast, partitioned]
-  b1 = ComputeBoundaries s2 -> compute[4]
-  a1 = AssignPartitions balanced(s2) -> compute[4]
+  b1 = ComputeBoundaries s2 -> set1[4]
+  a1 = AssignPartitions balanced(s2) -> set1[4]
 ```
 
 Value ids take a letter per kind: `f` for filters, `s` for statistics, `b` for boundaries, `d` for
 decisions and `a` for assignments.
+
+Set numbers belong to one printout. Two plans that both print `set0` have two different sets, and
+a set has no identity outside its plan. Errors and reports identify a worker the same way, by set
+number and index.
 
 ### Body
 
@@ -38,6 +47,8 @@ The body runs from the root down to the leaves.
 
 - **Rails.** The glyphs are `├─ `, `│  ` and `└─ `, three columns per level. A join prints its
   left child first.
+- **Several terminals.** A plan with several roots, such as several sink ports, prints one tree
+  after another, in the order the terminals were passed to `Plan::create`.
 - **Node lines.** `NodeName [positional]  key=value  key=value`, with two spaces between groups.
 - **Continuation lines.** A long line continues two columns past the node name, with the rails to
   its left.
@@ -56,9 +67,10 @@ The body runs from the root down to the leaves.
 
 | Node | Example line |
 |---|---|
-| Scan | `Scan lineitem [l_orderkey, l_shipdate]  on compute[4]  shards=files_round_robin` |
-| Scan | `Scan lineitem [...]  on compute[1000]  shards=dynamic  manifest=3f9a1c2e (1000000 splits)` |
-| Output | `Output "result" on head[1]` |
+| Scan | `Scan lineitem [l_orderkey, l_shipdate]  on set1[4]  shards=files_round_robin` |
+| Scan | `Scan lineitem [...]  on set1[1000]  shards=dynamic  manifest=3f9a1c2e (1000000 splits)` |
+| Scan | `Scan lineitem [...]  on set0[4]  shards=splits (17 splits)` |
+| Output | `Output "result" on set0[1]` |
 | Filter | `Filter l_shipdate <= 1998-09-02` |
 | Project | `Project [l_orderkey, revenue = l_extendedprice * (1 - l_discount)]` |
 | Aggregate | `Aggregate keys=[o_orderkey] measures=[revenue = sum(rev)]` (single phase) |
@@ -78,12 +90,20 @@ The body runs from the root down to the leaves.
 | Window | `Window ranking keys=[o_custkey] order=[o_totalprice desc] rankings=[price_rank = rank(), price_position = row_number()]` |
 | Window | `Window running order=[o_orderdate asc, o_orderkey asc] measures=[orders_so_far = count_star()]` (no keys: no `keys=`) |
 | Repeat | `Repeat count=copies` |
-| Exchange | `Exchange x1 hash(l_orderkey) -> compute[4]` |
-| Exchange | `Exchange x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> head[1]` |
-| Exchange | `Exchange x2 <~ d1 {broadcast: broadcast, partitioned: hash(o_orderkey)} -> compute[4]` |
-| Exchange | `Exchange x1 range([o_orderdate asc, o_totalprice desc]) <~ b1 -> compute[4]` |
-| Exchange | `Exchange x1 hash(o_custkey) partitions=16 assign=<~a1 -> compute[4]` |
-| Exchange | `Exchange x3 gather -> head[1]  durability=spooled` |
+| Exchange | `Exchange x1 hash(l_orderkey) -> set1[4]` |
+| Exchange | `Exchange x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> set0[1]` |
+| Exchange | `Exchange x2 <~ d1 {broadcast: broadcast, partitioned: hash(o_orderkey)} -> set1[4]` |
+| Exchange | `Exchange x1 range([o_orderdate asc, o_totalprice desc]) <~ b1 -> set1[4]` |
+| Exchange | `Exchange x1 hash(o_custkey) partitions=16 assign=<~a1 -> set1[4]` |
+| Exchange | `Exchange x3 gather -> set0[1]  durability=spooled` |
+| ExchangeSink | `ExchangeSink x2 hash(o_orderkey) partitions=4 -> port` |
+| ExchangeSink | `ExchangeSink x1 hash(l_returnflag, l_linestatus) partitions=4 -> port  senders=4..7/8` |
+| ExchangeSink | `ExchangeSink x3 gather -> port  durability=spooled` |
+| ExchangeSource | `ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]` |
+| ExchangeSource | `ExchangeSource x11 hash(l_orderkey) partition=2/4 <- 4 senders  on local[1]` |
+| ExchangeSource | `ExchangeSource x4 broadcast <- 4 senders  on set1[4]` |
+| ValueSink | `ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port` (in `values:`) |
+| ValueSource | `f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders` (in `values:`) |
 | RuntimeFilterBuild | `RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1` |
 | RuntimeFilterBuild | `RuntimeFilterBuild keys=[o_custkey] spec=bloom(fixed 8MiB) nulls=pass  scope=partial ~> f1` |
 | RuntimeFilterApply | `RuntimeFilterApply [l_orderkey] <~ f2  wait=never` |
@@ -91,18 +111,25 @@ The body runs from the root down to the leaves.
 
 The rules behind those lines:
 
-- `on <set>[n]` appears only on leaves and on `Output`. Every other node runs on the set of its
-  input, and an `Exchange` names its target with `-> compute[4]`. In split and instance form the
-  stage header names the set, so `Output` prints without `on`. A scan keeps `on` in split form. In
-  instance form it prints its files or splits in place of `on` and `shards=` (a `dynamic` scan
-  keeps its joined line).
+- `on <set>` appears only on leaves (`Scan`, `Input`, `Values`, `ExchangeSource`) and on `Output`.
+  Every other node runs on the set of its input, and an `Exchange` names its target with
+  `-> set1[4]`.
 - Scans print the shard kind by its factory name: `shards=files_round_robin`,
-  `shards=replicated`, `shards=dynamic`. In joined and split form the name stands for the
-  per-worker split lists, which the plan stores when the scan is built; the
-  [instance form](#instance-form) prints them. A `dynamic` scan has no lists until it runs. A scan
-  over a split manifest adds the manifest's short digest and size, as in
+  `shards=replicated`, `shards=dynamic`. The name stands for the per-worker split lists, which the
+  plan stores when the scan is built. `Shards::splits` prints its count, `shards=splits (17 splits)`.
+  A scan over a split manifest adds the manifest's short digest and size, as in
   `shards=files_round_robin  manifest=3f9a1c2e (1000000 splits)`. A source's declared file sizes
-  are not printed; the byte-range splits cut from them are, in the instance form.
+  are not printed.
+- **Per-worker splits.** `ExplainOptions::defaults().with_shards(true)` prints one continuation
+  line per worker under each scan, with that worker's files or splits, the first few and the last:
+  `set1#2: files=[2, 6, 10, ..., 254] (64 of 256)`. A scan that reads byte ranges, or one built
+  with `Shards::splits`, prints splits. A split is a file, or a file and a byte range
+  `[start, end)`:
+  `set0#1: splits=[lineitem/07.parquet[0, 256MiB), lineitem/07.parquet[256MiB, 512MiB), lineitem/19.parquet] (3 splits)`.
+  Long lists abbreviate like file lists and end with `(N splits)`. Over a split manifest a worker's
+  slice prints as indices into the manifest:
+  `set1#2: manifest=3f9a1c2e  splits=[2, 1002, 2002, ..., 999002] (1000 of 1000000)`. A `dynamic`
+  scan prints no lists, because no worker's splits are known until it runs.
 - A scan can carry three more continuation lines: `pushed=l_shipdate <= 1998-09-02`, the predicate
   pushed by `rewrite::push_filters_into_scans`;
   `fused=[RuntimeFilterApply [l_orderkey] <~ f3  wait=up_to(20ms)]`, the applies the same rewrite
@@ -110,7 +137,8 @@ The rules behind those lines:
 - A join line shows `build=right` (or `build=left`) and the derived mode:
   `mode=co_partitioned(x1, x3)`, `mode=broadcast_build`, `mode=single` or `mode=decided(d1)`. A
   residual prints after the keys as `residual=(<expr>)`. A build row count
-  (`JoinOptions::with_build_rows`) prints as `build_rows<~sN` between `build=` and `mode=`.
+  (`JoinOptions::with_build_rows`) prints as `build_rows<~sN` between `build=` and `mode=`. A
+  co-partitioned join over a source port names the port's id, as in `mode=co_partitioned(x1, x2)`.
 - A join key pair prints `==` when it is plain and `<=>` when it is null-safe.
 - Grouping sets print after the keys of a single or partial aggregate, as
   `sets=[(l_returnflag, l_linestatus), (l_returnflag), ()]`, in grouping-id order: the first set
@@ -132,12 +160,12 @@ The rules behind those lines:
   `partitions=16 assign=<~a1`, and `NullRouting::to_all` as `nulls=to_all`. Inside a decided
   exchange the parameter follows its alternative's mode:
   `{broadcast: broadcast, partitioned: hash(o_orderkey) partitions=<~d2}`.
-- `durability=spooled` ends the line, after two spaces, in every form and on both the sink and
-  the source: `Exchange x1 hash(l_orderkey) -> compute[4]  durability=spooled`,
-  `ExchangeSource x1 partition=2/4 <- senders=[compute#0..3]  durability=spooled`. On a decided
-  exchange it follows the target. Pipelined is the default and is not printed.
+- `durability=spooled` ends the line, after two spaces, on an exchange and on both ends of a port:
+  `Exchange x1 hash(l_orderkey) -> set1[4]  durability=spooled`,
+  `ExchangeSource x1 hash(l_orderkey) partition=2/4 <- 4 senders  on local[1]  durability=spooled`.
+  On a decided exchange it follows the target. Pipelined is the default and is not printed.
 - A `Choose` prints its Decision and deliveries, `Choose <~ d1, d2`, and one child per arm in label
-  order, each headed by its label: `├─ [on_head] Sort ...`. A subtree shared by the arms prints
+  order, each headed by its label: `├─ [on_one] Sort ...`. A subtree shared by the arms prints
   once, marked `#A`, in the first arm.
 - **Value edges.** A producer line ends with `~> f1`; a consumer line contains `<~ f3`.
   `RuntimeFilterBuild` lines also show `scope=partial`, `scope=partition(x2)` or `scope=global`.
@@ -147,7 +175,7 @@ The rules behind those lines:
 - **Names and sort keys.** Named expressions are `name = expr` and measures are `name = sum(x)`.
   Sort keys are `[col asc, col desc]`. A key with `nulls_first()` prints `col asc nulls_first`;
   nulls last is the default and is not printed.
-- **Literals** are bare (`1998-09-02`, `"BUILDING"`, `0.05`) and print their value, not their
+- **Literals** are bare (`1998-09-02`, `"BUILDING"`, `0.05`) and print their value without their
   type: `5` may be any integer type, and the `1` in `1 - l_discount` is a `decimal(15,2)`, printed
   without trailing zeros. Nothing is converted implicitly, so the other operand, or the function's
   signature, gives the type. A boolean prints `true` or `false`, a null prints `null` whatever its
@@ -155,19 +183,20 @@ The rules behind those lines:
   to its type and logical size in angle brackets, as in `<binary 2MiB>` for a Bloom filter's bytes
   (the binary type is still a gap; see [Plans from other systems](../part-4/05-plans-from-other-systems.md#gaps)).
 
-### Joined form
+### Plans
 
-This is Q2 (pricing summary) from [Aggregation](../part-3/02-aggregation.md). The continuation
-lines under `Aggregate partial` hold the measures, then the schema with its state types.
+This is Q2 (pricing summary) from [Aggregation](../part-3/02-aggregation.md), in one process with
+four GPUs. The continuation lines under `Aggregate partial` hold the measures, then the schema with
+its state types.
 
 ```text
-Plan "q2_pricing_summary" (joined)
-worker sets: head[1], compute[4]
-Output "result" on head[1]
-└─ Exchange x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> head[1]
+Plan "q2_pricing_summary"
+worker sets: set0[1], set1[4]
+Output "result" on set0[1]
+└─ Exchange x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> set0[1]
    └─ Sort [l_returnflag asc, l_linestatus asc]
       └─ Aggregate final keys=[l_returnflag, l_linestatus]
-         └─ Exchange x1 hash(l_returnflag, l_linestatus) -> compute[4]
+         └─ Exchange x1 hash(l_returnflag, l_linestatus) -> set1[4]
             └─ Aggregate partial keys=[l_returnflag, l_linestatus]
                │  measures=[sum_qty = sum(l_quantity), sum_revenue = sum(revenue),
                │            avg_price = avg(l_extendedprice), count_order = count_star()]
@@ -178,7 +207,7 @@ Output "result" on head[1]
                   │        revenue = l_extendedprice * (1 - l_discount)]
                   └─ Filter l_shipdate <= 1998-09-02
                      └─ Scan lineitem [l_returnflag, l_linestatus, l_quantity, l_extendedprice,
-                                       l_discount, l_shipdate]  on compute[4]  shards=files_round_robin
+                                       l_discount, l_shipdate]  on set1[4]  shards=files_round_robin
 ```
 
 Q4 (urgent March revenue) from
@@ -187,22 +216,22 @@ value edges, so its header has a `values:` block. It builds `f1` on the orders s
 into `f2`, and applies `f2` to the lineitem scan:
 
 ```text
-Plan "q4_urgent_march_revenue" (joined)
-worker sets: head[1], compute[4]
+Plan "q4_urgent_march_revenue"
+worker sets: set0[1], set1[4]
 values:
-  f2 = ValueExchange merge f1 -> compute[4]
-Output "result" on head[1]
-└─ Exchange x3 gather -> head[1]
+  f2 = ValueExchange merge f1 -> set1[4]
+Output "result" on set0[1]
+└─ Exchange x3 gather -> set0[1]
    └─ Aggregate keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
       └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
          └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
-            ├─ Exchange x1 hash(l_orderkey) -> compute[4]
+            ├─ Exchange x1 hash(l_orderkey) -> set1[4]
             │  └─ RuntimeFilterApply [l_orderkey] <~ f2  wait=never
-            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]  shards=files_round_robin
-            └─ Exchange x2 hash(o_orderkey) -> compute[4]
+            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
+            └─ Exchange x2 hash(o_orderkey) -> set1[4]
                └─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
                   └─ Filter o_orderdate >= 1995-03-01 and o_orderdate < 1995-04-01 and o_orderpriority == "1-URGENT"
-                     └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on compute[4]  shards=files_round_robin
+                     └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on set1[4]  shards=files_round_robin
 ```
 
 In this excerpt, one shared scan feeds both arms of a union:
@@ -210,161 +239,101 @@ In this excerpt, one shared scan feeds both arms of a union:
 ```text
 Union
 ├─ Filter o_orderstatus == "F"
-│  └─ Scan orders [o_orderkey, o_orderstatus]  on compute[4]  shards=files_round_robin  #A
+│  └─ Scan orders [o_orderkey, o_orderstatus]  on set1[4]  shards=files_round_robin  #A
 └─ Filter o_orderstatus == "O"
    └─ Ref #A
 ```
 
-### Split form
+### Open plans
 
-`rewrite::split` cuts the plan at every exchange. The split form prints one block per stage:
+A plan with ports lists them in a `ports:` header line and prints each port as a node
+([Ports and bindings](../part-2/04-ports-and-bindings.md#ports)). The far side of a port is in
+another plan, so a port line states its contract, never another plan's workers:
 
-- Each block is headed `Stage S<k> on <set>[n]`. Stages print in id order, the root stage last.
-- The block's root is its sink, which names the receiving stage and its workers:
-  `ExchangeSink x1 hash(l_orderkey) -> S3 [compute#0..3]`.
-- Sources print `ExchangeSource x1 <- S1 senders=[compute#0..3]`.
-- A block may open with a `values:` sub-block listing `ValueSink f2 merge -> S1` and
-  `ValueSource f3 = merge f2 <- S3 senders=[compute#0..3]`.
-- In an open stage plan the far side is not a stage of this plan, so it prints as its worker set:
-  `ExchangeSource x11 <- frag1[4] senders=[frag1#0..3]`,
-  `ExchangeSink x13 gather -> frag0[1] [frag0#0]` and `ValueSink f21 merge -> frag1[4]`.
-  [Stages and bindings](../part-2/04-ports-and-bindings.md#open-plans-authoring-stages-and-instances-directly)
-  authors one.
+- A sink port is a root: `ExchangeSink x2 hash(o_orderkey) partitions=4 -> port`. Its mode and
+  parameters print as on an `Exchange`, and `-> port` takes the place of the target. A sink that
+  shares its edge with other sending plans adds its sender positions and the total:
+  `senders=4..7/8` for a range, `senders=2/4` for a single position.
+- A source port is a leaf: `ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]`.
+  A hash source prints the partitions it receives and the partition count: `partition=2/4` for one,
+  `partitions=0..3/4` for a range, `partitions=[0, 2]/4` for a list. `<- 4 senders` is the number
+  of sending workers on the edge. A broadcast or gather source prints no partitions.
+- A value sink prints in the `values:` block as
+  `ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port`, with `senders=` as for a data sink. A
+  value source defines the value it delivers,
+  `f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders`, and applies use it as
+  `<~ f1`.
+- A value sink prints the port's id. The build that feeds it publishes its own value, usually
+  under the same id (`~> f1` into `ValueSink f1`). When the plan also holds a value source of that
+  edge, the build takes another id, as in Q7, where `~> f2` feeds `ValueSink f3` and
+  `f3 = ValueSource ...` merges the shares
+  ([A three-table query](../part-3/07-a-three-table-query.md#across-two-processes)).
 
-Q2 in split form (`...` abbreviates lines shown in full above):
-
-```text
-Plan "q2_pricing_summary" (split)
-worker sets: head[1], compute[4]
-Stage S1 on compute[4]
-ExchangeSink x1 hash(l_returnflag, l_linestatus) -> S2 [compute#0..3]
-└─ Aggregate partial keys=[l_returnflag, l_linestatus] ...
-   └─ Project ...
-      └─ Filter l_shipdate <= 1998-09-02
-         └─ Scan lineitem ...  on compute[4]  shards=files_round_robin
-Stage S2 on compute[4]
-ExchangeSink x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> S3 [head#0]
-└─ Sort [l_returnflag asc, l_linestatus asc]
-   └─ Aggregate final keys=[l_returnflag, l_linestatus]
-      └─ ExchangeSource x1 <- S1 senders=[compute#0..3]
-Stage S3 on head[1]
-Output "result"
-└─ ExchangeSource x2 <- S2 senders=[compute#0..3]
-```
-
-The first two stages of Q4 show the `values:` sub-blocks. S2 sends its filter shares to S1, which
-merges them and applies the result:
+This is Q4 across two processes. Process B scans `orders`, builds the filter and sends both:
 
 ```text
-Stage S1 on compute[4]
+Plan "q4_orders_side"
+worker sets: set0[4]
+ports: x2 out, f1 out
 values:
-  ValueSource f2 = merge f1 <- S2 senders=[compute#0..3]
-ExchangeSink x1 hash(l_orderkey) -> S3 [compute#0..3]
-└─ RuntimeFilterApply [l_orderkey] <~ f2  wait=never
-   └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]  shards=files_round_robin
-Stage S2 on compute[4]
-values:
-  ValueSink f1 merge -> S1
-ExchangeSink x2 hash(o_orderkey) -> S3 [compute#0..3]
+  ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port
+ExchangeSink x2 hash(o_orderkey) partitions=4 -> port
 └─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
    └─ Filter o_orderdate >= 1995-03-01 and o_orderdate < 1995-04-01 and o_orderpriority == "1-URGENT"
-      └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on compute[4]  shards=files_round_robin
+      └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on set0[4]  shards=files_round_robin
 ```
 
-### Instance form
-
-`rewrite::instance` (or `ExplainOptions::instance(worker)`) shows the stages one worker hosts.
-
-- Blocks are headed `Stage S<k> instance compute#2`.
-- Sinks print their concrete destinations: `-> [head#0]`, or
-  `partitions->workers {0:#0, 1:#1, 2:#2, 3:#3}` for a hash exchange.
-- Sources print the partitions this worker receives, `partition=2/4` (or
-  `partitions=[2, 6, ..., 62] (16 of 64)`), and `<- senders=[...]`.
-- Scans print their concrete files, the first few and the last:
-  `files=[2, 6, 10, ..., 254] (64 of 256)`.
-- A scan that reads byte ranges, or one built with `Shards::splits`, prints its splits instead. A
-  split is a file, or a file and a byte range `[start, end)`:
-  `splits=[lineitem/07.parquet[0, 256MiB), lineitem/07.parquet[256MiB, 512MiB), lineitem/19.parquet] (3 splits)`.
-  Long lists abbreviate like file lists and end with `(N splits)`.
-- A scan over a split manifest prints that worker's slice as indices into the manifest:
-  `manifest=3f9a1c2e  splits=[2, 1002, 2002, ..., 999002] (1000 of 1000000)`. A `dynamic` scan
-  prints the same line as in joined form, because no worker's splits are known until it runs.
-
-Q2 on `compute#2`:
+Process A scans `lineitem`, applies the merged filter, and joins with the orders it receives. The
+in-plan exchange `x1` and the source port `x2` have the same hash scheme, key types, partition
+count and partition-to-worker map on `set1[4]`, so the join is co-partitioned:
 
 ```text
-Plan "q2_pricing_summary" (instance compute#2)
-worker sets: head[1], compute[4]
-Stage S1 instance compute#2
-ExchangeSink x1 hash(l_returnflag, l_linestatus)  partitions->workers {0:#0, 1:#1, 2:#2, 3:#3}
-└─ Aggregate partial keys=[l_returnflag, l_linestatus] ...
-   └─ Project ...
-      └─ Filter l_shipdate <= 1998-09-02
-         └─ Scan lineitem ...  files=[2, 6, 10, ..., 254] (64 of 256)
-Stage S2 instance compute#2
-ExchangeSink x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> [head#0]
-└─ Sort [l_returnflag asc, l_linestatus asc]
-   └─ Aggregate final keys=[l_returnflag, l_linestatus]
-      └─ ExchangeSource x1 partition=2/4 <- senders=[compute#0..3]
-```
-
-### Authored instance plans
-
-An instance plan authored with `Plan::create_instance`
-([Instance plans](../part-2/04-ports-and-bindings.md#instance-plans)) prints like
-`rewrite::instance` output, with the form `instance frag1#2`. Two things appear only here:
-
-- The hosting set may be unsized, `frag1[?]`, when nothing in the plan depends on its size.
-- In an open instance plan, a sink names its far-side set before its destinations:
-  `ExchangeSink x11 hash(l_orderkey) -> frag3[4]  partitions->workers {0:#0, 1:#1, 2:#2, 3:#3}`.
-
-This is instance 2 of the lineitem fragment of Q4 under StarRocks, from
-[Under someone else's scheduler: StarRocks](../part-4/02-starrocks.md). It only scans and sends,
-so its hosting set is unsized, and its scan reads the splits the host assigned with
-`Shards::splits`:
-
-```text
-Plan "q4_frag1" (instance frag1#2)
-worker sets: frag1[?], frag3[4]
-Stage S11 instance frag1#2
+Plan "q4_lineitem_side"
+worker sets: set0[1], set1[4]
+ports: x2 in, f1 in
 values:
-  ValueSource f22 = merge f21 <- senders=[frag3#0..3]
-ExchangeSink x11 hash(l_orderkey) -> frag3[4]  partitions->workers {0:#0, 1:#1, 2:#2, 3:#3}
-└─ RuntimeFilterApply [l_orderkey] <~ f22  wait=up_to(30s)
-   └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]
-                    splits=[lineitem/07.parquet[0, 256MiB), lineitem/07.parquet[256MiB, 512MiB), lineitem/19.parquet] (3 splits)
+  f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
+Output "result" on set0[1]
+└─ Exchange x3 gather -> set0[1]
+   └─ Aggregate keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
+      └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
+         └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
+            ├─ Exchange x1 hash(l_orderkey) -> set1[4]
+            │  └─ RuntimeFilterApply [l_orderkey] <~ f1  wait=up_to(20ms)
+            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
+            └─ ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]
 ```
 
-The join fragment receives two hash exchanges, so its plan depends on the size of its own set and
-every set is sized. Instance 2 of it has `worker sets: frag0[1], frag1[4], frag2[4], frag3[4]` and
-reads `ExchangeSource x11 partition=2/4 <- senders=[frag1#0..3]`.
+The host chose the port ids `x2` and `f1`, so `Plan::create` numbered the in-plan exchanges `x1`
+and `x3`. Each plan numbers its own sets: `set0` is the four-worker set in B and the one-worker set
+in A.
 
 ### Resolved form
 
-`report.resolved_plan()` prints with the form `resolved`: each decided exchange is replaced by the
-alternative its Decision chose, each `Choose` by the arm it chose, and decided partition counts
-print as numbers. The `values:` block lists each decision with the label it chose, as
-`d1 = broadcast (resolved)`. The rest reads as in the joined form. Q5 (one day's revenue) from
-[Adaptive plans](../part-2/06-adaptive-plans.md), after `d1` chose `broadcast`:
+`report.resolved_plan()` prints with the header `Plan "<name>" (resolved)`: each decided exchange
+is replaced by the alternative its Decision chose, each `Choose` by the arm it chose, and decided
+partition counts print as numbers. The `values:` block lists each decision with the label it chose,
+as `d1 = broadcast (resolved)`. The rest reads as in the plan as built. Q5 (one day's revenue)
+from [Adaptive plans](../part-2/06-adaptive-plans.md), after `d1` chose `broadcast`:
 
 ```text
 Plan "q5_day_revenue" (resolved)
-worker sets: head[1], compute[4]
+worker sets: set0[1], set1[4]
 values:
-  s2 = ValueExchange merge s1 -> compute[4]
+  s2 = ValueExchange merge s1 -> set1[4]
   d1 = broadcast (resolved)
-Output "result" on head[1]
+Output "result" on set0[1]
 └─ Aggregate final keys=[o_orderkey, o_orderdate]
-   └─ Exchange x3 gather -> head[1]
+   └─ Exchange x3 gather -> set0[1]
       └─ Aggregate partial keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
          └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
             └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=broadcast_build
-               ├─ Exchange x1 forward -> compute[4]
-               │  └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]  shards=files_round_robin
-               └─ Exchange x2 broadcast -> compute[4]
+               ├─ Exchange x1 forward -> set1[4]
+               │  └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
+               └─ Exchange x2 broadcast -> set1[4]
                   └─ Observe bytes ~> s1
                      └─ Filter o_orderdate == 1995-03-15
-                        └─ Scan orders [o_orderkey, o_orderdate]  on compute[4]  shards=files_round_robin
+                        └─ Scan orders [o_orderkey, o_orderdate]  on set1[4]  shards=files_round_robin
 ```
 
 `x1` became `forward` and `x2` became `broadcast`, so the join mode is `broadcast_build`.
@@ -375,103 +344,98 @@ The resolved form substitutes two more run-time choices:
   `a1 = {0:#0, 1:#1, 2:#2, 3:#3, 4:#1, ..., 15:#3} (resolved)`, and on each exchange that uses it,
   `partitions=16 assign={0:#0, 1:#1, ..., 15:#3}`. A delivered assignment, such as
   `a2 = ValueExchange merge a1`, prints the same map.
-- A `dynamic` scan becomes `shards=explicit_splits (resolved from dynamic)`, whose instance form
-  lists the splits that worker claimed.
+- A `dynamic` scan becomes `shards=explicit_splits (resolved from dynamic)`. Under
+  `with_shards(true)` it lists the splits each worker claimed, which `report.split_claims()` also
+  returns.
 
-### Bound plans
+### Bindings
 
-A plan never contains endpoints (rule 4,
+A plan never contains GPUs (rule 4,
 [Bindings: where, never what](../part-2/04-ports-and-bindings.md#bindings-where-never-what)). When
-the book shows a plan with its bindings, it lists them in a `binding:` block under the plan, one
-`worker -> endpoint` line per worker, with endpoints written `<host>/<device>`. Q7 (shipping
-priority) on two hosts with two GPUs each, from
-[Sirius on its own: Distributed Sirius](../part-4/03-distributed-sirius.md) (`...` stands for the
-plan body):
+the book shows where a plan's workers run, it lists them in a `binding:` block under the plan, one
+`worker -> gpu<k>` line per worker, where `k` is the GPU's index in this context. Q2 on one machine
+with four GPUs, bound with `Bindings::local()` (`...` stands for the plan body):
 
 ```text
-Plan "q7_shipping_priority" (joined)
-worker sets: head[1], compute[4]
+Plan "q2_pricing_summary"
+worker sets: set0[1], set1[4]
 ...
 binding:
-  compute#0 -> hostA/gpu0
-  compute#1 -> hostA/gpu1
-  compute#2 -> hostB/gpu0
-  compute#3 -> hostB/gpu1
-  head#0    -> hostA/gpu0
+  set0#0 -> gpu0
+  set1#0 -> gpu0
+  set1#1 -> gpu1
+  set1#2 -> gpu2
+  set1#3 -> gpu3
 ```
 
-After a retry moves a worker, the block header carries the binding epoch, as in
-`binding epoch=1:`. A block without an epoch is epoch 0 (see
-[Failure, cancellation and recovery](../part-5/07-failure-cancellation-and-recovery.md#binding-epochs)).
+A binding block covers one plan in one process. Across processes, each plan has its own block.
 
 ### Engine pipelines
 
-Part V also shows the engine pipelines a stage lowers to, always labelled *illustrative* because
-pipelines belong to the engine, not to the plan. A pipeline is a bracketed list of `UPPER_CASE`
-engine operators; an edge between pipelines carries its barrier kind:
+Part V also shows the engine pipelines a plan lowers to, always labelled *illustrative* because
+pipelines belong to the engine and stay out of the plan. A pipeline is a bracketed list of
+`UPPER_CASE` engine operators; an edge between pipelines carries its barrier kind:
 
 ```text
 [GPU_SCAN, FILTER, PROJECTION, HASH_GROUP_BY] -PARTIAL-> [PARTITION]
 ```
 
-This is stage S1 of Q2 as the explicit plan lowers it. Today's engine puts a `FULL` barrier in
-front of `PARTITION` instead (see
+This is the scan side of Q2, up to its hash exchange, as the engine lowers it. Today's engine puts
+a `FULL` barrier in front of `PARTITION` instead (see
 [From plan to pipelines](../part-5/01-from-plan-to-pipelines.md)).
 
 ## Mermaid diagrams
 
-Each box groups one stage's work. Solid lines carry rows. Dotted lines carry runtime values such
-as a filter assembled from several workers' contributions.
+A diagram draws one box per plan, labelled with its name and worker sets. A box sits inside a
+subgraph for its process when the process matters. Solid arrows are port edges that carry rows,
+labelled with the edge id and partitioning. Dotted arrows are value port edges, labelled with the
+value id and what it carries. Edges inside a plan do not appear; the plan's text tree shows them.
 
-The Q4 stage graph:
+Q4 across two processes, the open plans above:
 
 ```mermaid
 flowchart LR
-  subgraph S1["S1 · compute[4]"]
-    S1n["Scan lineitem → RuntimeFilterApply"]
+  subgraph B["process B"]
+    b1["q4_orders_side · set0[4]<br/>Scan orders → Filter → RuntimeFilterBuild"]
   end
-  subgraph S2["S2 · compute[4]"]
-    S2n["Scan orders → Filter → RuntimeFilterBuild"]
+  subgraph A["process A"]
+    a1["q4_lineitem_side · set0[1], set1[4]<br/>Scan lineitem → RuntimeFilterApply → x1<br/>Join → Project → Aggregate → x3 → Output"]
   end
-  subgraph S3["S3 · compute[4]"]
-    S3n["Join → Project → Aggregate"]
-  end
-  subgraph S4["S4 · head[1]"]
-    S4n["Output result"]
-  end
-  S1 -->|"x1 hash(l_orderkey)"| S3
-  S2 -->|"x2 hash(o_orderkey)"| S3
-  S3 -->|"x3 gather"| S4
-  S2 -.->|"f1 → f2 merge"| S1
+  b1 -->|"x2 hash(o_orderkey) 4 partitions"| a1
+  b1 -.->|"f1 bloom, 4 shares merged"| a1
 ```
 
-A worker map for the cluster deployment of the running example, where `head#0` shares a GPU with
-`compute#0`:
+A worker map shows where one process's workers run. Each box is a process, and each process maps
+only its own plan's workers to its own GPUs:
 
 ```mermaid
 flowchart TB
-  subgraph A["host A"]
-    h0["head#0 · gpu0"]
-    c0["compute#0 · gpu0"]
-    c1["compute#1 · gpu1"]
+  subgraph A["process A · q4_lineitem_side"]
+    a00["set0#0 · gpu0"]
+    a10["set1#0 · gpu0"]
+    a11["set1#1 · gpu1"]
+    a12["set1#2 · gpu2"]
+    a13["set1#3 · gpu3"]
   end
-  subgraph B["host B"]
-    c2["compute#2 · gpu0"]
-    c3["compute#3 · gpu1"]
+  subgraph B["process B · q4_orders_side"]
+    b00["set0#0 · gpu0"]
+    b01["set0#1 · gpu1"]
+    b02["set0#2 · gpu2"]
+    b03["set0#3 · gpu3"]
   end
 ```
 
-A protocol timeline: two senders gather to `head#0`. The receiver is complete after one end of
+A protocol timeline: two senders gather to `set0#0`. The receiver is complete after one end of
 stream from each sender, including a sender that had no rows:
 
 ```mermaid
 sequenceDiagram
-  participant c0 as compute#0
-  participant c1 as compute#1
-  participant h0 as head#0
-  c0->>h0: x2 batch
-  c1->>h0: x2 EOS (sent zero rows)
-  c0->>h0: x2 EOS
+  participant w0 as set1#0
+  participant w1 as set1#1
+  participant h0 as set0#0
+  w0->>h0: x2 batch
+  w1->>h0: x2 EOS (sent zero rows)
+  w0->>h0: x2 EOS
   Note over h0: 2 of 2 EOS, so x2 is complete
 ```
 
@@ -480,9 +444,8 @@ sequenceDiagram
 [Conventions](../conventions.md#naming) has the naming rules for IR nodes, public types, engine
 operators and internals, workers, worker sets and queries. The notation adds three:
 
-- A range of workers is written `compute#0..3`.
+- A range of workers is written `set1#0..3`, and a range of sender positions `4..7`.
 - Registered items print as `namespace.name` (`kind=duckdb.native`); built-in ones print without a
-  namespace. Versions are never printed; they live in the fingerprint and edge signatures.
+  namespace. Versions are never printed; they live in the fingerprint and in port contracts.
 - Message keys appear in prose only, never in a tree, written in field order:
-  `(E, 0, 0, x1, compute#0, compute#2, 17)` is execution E, attempt 0, epoch 0, exchange `x1`,
-  sender `compute#0`, receiver `compute#2`, sequence 17.
+  `(E, x1, 5, 2, 17)` is execution E, edge `x1`, sender 5, partition 2, sequence 17.

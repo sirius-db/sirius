@@ -1,309 +1,110 @@
 # Ports and bindings
 
-In the pricing-summary query, the four workers that build partial sums also receive the shuffled
-sums. Those are two stages on the same worker set. The exchanges tell us where one stage ends and
-the next begins. Bindings tell us which GPUs run them.
+A plan runs in one process. Exchanges inside it move rows between that process's GPUs. Where a
+query spans processes, each process runs its own plan, and the exchanges at a plan's edge are
+**ports** to the plans of other executions. Bindings place a plan on this context's GPUs, and the
+host connects the ports. This chapter covers both.
 
-## Stages fall out of the plan
+## A plan runs in one process
 
-Take Q2 (pricing summary) from the [exchanges chapter](03-exchanges.md). Its joined form has two
-exchanges, `x1` and `x2`.
+Q2 (pricing summary) from [Exchanges](03-exchanges.md) runs on one machine with four GPUs. Its plan
+has two exchanges, and both stay inside the process:
 
 ```text
-Plan "q2_pricing_summary" (joined)
-worker sets: head[1], compute[4]
-Output "result" on head[1]
-└─ Exchange x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> head[1]
+Plan "q2_pricing_summary"
+worker sets: set0[1], set1[4]
+Output "result" on set0[1]
+└─ Exchange x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> set0[1]
    └─ Sort [l_returnflag asc, l_linestatus asc]
       └─ Aggregate final keys=[l_returnflag, l_linestatus]
-         └─ Exchange x1 hash(l_returnflag, l_linestatus) -> compute[4]
+         └─ Exchange x1 hash(l_returnflag, l_linestatus) -> set1[4]
             └─ Aggregate partial keys=[l_returnflag, l_linestatus] ...
                └─ Project ...
                   └─ Filter l_shipdate <= 1998-09-02
-                     └─ Scan lineitem ...  on compute[4]  shards=files_round_robin
+                     └─ Scan lineitem ...  on set1[4]  shards=files_round_robin
 ```
 
-Cut the tree at every `Exchange`. Each exchange becomes an `ExchangeSink` that ends the piece below
-and an `ExchangeSource` that starts the piece above. A **stage** is a connected component of the
-plan after that cut. Q2 has three, S1 to S3.
+`set1[4]` is the four-worker set and `set0[1]` the one-worker set. `explain()` numbers sets in the
+order they first appear, reading from the root. The code made them with `WorkerSet::create(4)` and
+`WorkerSet::create(1)` (see [Workers and scans](02-workers-and-scans.md)).
 
-A **stage instance** is one stage running on one worker. S1 and S2 run on `compute[4]`, so each has
-four instances; S3 runs on `head[1]` and has one. That makes nine stage instances.
-
-```mermaid
-flowchart LR
-  subgraph S1["S1 · compute[4]"]
-    S1n["Scan lineitem → Filter → Project → Aggregate partial"]
-  end
-  subgraph S2["S2 · compute[4]"]
-    S2n["Aggregate final → Sort"]
-  end
-  subgraph S3["S3 · head[1]"]
-    S3n["Output result"]
-  end
-  S1 -->|"x1 hash(l_returnflag, l_linestatus)"| S2
-  S2 -->|"x2 gather merge"| S3
-```
-
-Four properties follow from the definition:
-
-- **One set per stage.** Nothing moves between workers inside a stage, so all its nodes are on one
-  worker set (V2, see [Validation](07-validation.md)). A join whose inputs are on two sets is
-  missing an exchange.
-- **Stage ids in this tree follow the exchanges.** S1 sends on x1, S2 sends on x2, and S3
-  owns the output. A stage with several exchange sinks takes its lowest exchange number.
-  [Stage and exchange ids](../reference/node-catalog.md#ids)
-- **Value edges do not join stages.** Only data edges connect nodes into a stage, so a runtime
-  filter built in one stage and applied in another leaves them two stages. In split form its
-  `ValueExchange` becomes a `ValueSink` in the producing stage and a `ValueSource` in the consuming
-  one (see [Runtime filters](05-runtime-filters.md)).
-- **Adaptive exchanges keep the stage graph.** Every alternative of a decided exchange targets the
-  same set, so the stages are the same whichever label wins (see
-  [Stage graphs do not change](06-adaptive-plans.md#stage-graphs-do-not-change)).
-
-## Split form and instance form
-
-`rewrite::split` turns a joined plan into **split form**: one block per stage, with each exchange
-replaced by a sink and a source that both carry its id. The result is another `Plan` (rule 6) that
-you can print, fingerprint and diff.
-
-```cpp
-#include <sirius/sirius.hpp>
-using namespace sirius;
-
-Result<void> show_stages(const Plan& plan, const WorkerSet& compute) {
-  SIRIUS_TRY(split, rewrite::split(plan));
-  std::cout << split.explain();
-
-  SIRIUS_TRY(view, rewrite::instance(split, compute.at(2)));
-  std::cout << view.explain();
-  return {};
-}
-```
-```rust
-use sirius::prelude::*;
-
-fn show_stages(plan: &Plan, compute: &WorkerSet) -> Result<(), PlanError> {
-    let split = rewrite::split(plan)?;
-    println!("{}", split.explain(&ExplainOptions::default()));
-
-    let view = rewrite::instance(&split, &compute.at(2))?;
-    println!("{}", view.explain(&ExplainOptions::default()));
-    Ok(())
-}
-```
-
-The first `explain()` prints the split form:
-
-```text
-Plan "q2_pricing_summary" (split)
-worker sets: head[1], compute[4]
-Stage S1 on compute[4]
-ExchangeSink x1 hash(l_returnflag, l_linestatus) -> S2 [compute#0..3]
-└─ Aggregate partial keys=[l_returnflag, l_linestatus] ...
-   └─ Project ...
-      └─ Filter l_shipdate <= 1998-09-02
-         └─ Scan lineitem ...  on compute[4]  shards=files_round_robin
-Stage S2 on compute[4]
-ExchangeSink x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> S3 [head#0]
-└─ Sort [l_returnflag asc, l_linestatus asc]
-   └─ Aggregate final keys=[l_returnflag, l_linestatus]
-      └─ ExchangeSource x1 <- S1 senders=[compute#0..3]
-Stage S3 on head[1]
-Output "result"
-└─ ExchangeSource x2 <- S2 senders=[compute#0..3]
-```
-
-Each source lists its **senders**: every worker of the set below the exchange. `x1` expects end of
-stream from each of `compute#0..3`.
-
-`rewrite::instance` gives one worker's view. The **instance form** keeps only the stages that run
-on that worker and replaces each set-level description with that worker's facts: the files it
-reads, the partition it receives, and the worker each partition goes to.
-
-```text
-Plan "q2_pricing_summary" (instance compute#2)
-worker sets: head[1], compute[4]
-Stage S1 instance compute#2
-ExchangeSink x1 hash(l_returnflag, l_linestatus)  partitions->workers {0:#0, 1:#1, 2:#2, 3:#3}
-└─ Aggregate partial keys=[l_returnflag, l_linestatus] ...
-   └─ Project ...
-      └─ Filter l_shipdate <= 1998-09-02
-         └─ Scan lineitem ...  files=[2, 6, 10, ..., 254] (64 of 256)
-Stage S2 instance compute#2
-ExchangeSink x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> [head#0]
-└─ Sort [l_returnflag asc, l_linestatus asc]
-   └─ Aggregate final keys=[l_returnflag, l_linestatus]
-      └─ ExchangeSource x1 partition=2/4 <- senders=[compute#0..3]
-```
-
-`compute#2` reads files 2, 6, 10 and so on because `files_round_robin` deals file *i* to worker
-*i* mod 4 (see [Shard kinds](02-workers-and-scans.md#shard-kinds)). Every line follows from
-the joined plan; nothing is decided at run time.
-
-To print these views without keeping the rewritten plans, pass
-`ExplainOptions::defaults().with_form(PlanForm::split)` or `ExplainOptions::instance(worker)` to
-`explain`. `plan.stages()` lists the derived stages. The
-[plan notation reference](../reference/plan-notation.md) has the rules for each form.
-
-## Endpoints: where workers can live
-
-An **endpoint** is a place a worker can run: one GPU in one process. You never construct one. A
-`Context` creates one endpoint per GPU it admits:
-
-```cpp
-SIRIUS_TRY(context, Context::create(config));
-for (const Endpoint& endpoint : context.device_endpoints()) {
-  std::vector<std::byte> bytes = endpoint.to_bytes();
-  launcher.publish(bytes);   // your own coordination channel, not part of Sirius
-}
-```
-```rust
-let context = Context::try_new(&config)?;
-for endpoint in context.device_endpoints() {
-    let bytes = endpoint.to_bytes();
-    launcher.publish(&bytes); // your own coordination channel, not part of Sirius
-}
-```
-
-An endpoint is opaque and comparable, and it round-trips as bytes. Each process publishes its
-endpoints over a channel you already have (a launcher, a job scheduler, a shared file) and reads
-the complete list back with `Endpoint::from_bytes`.
-
-The two-host cluster of the running example has four endpoints, one per GPU: `a_gpu0`, `a_gpu1`,
-`b_gpu0` and `b_gpu1`.
+Everything the plan says happens in this process: `x1` moves partial states between its GPUs, and
+`x2` merges the sorted groups onto one of them. To run Q2 on two machines, the host writes one
+plan per process and connects them through ports, as in
+[the worked example](#worked-example-q2-across-two-processes). Distributed Sirius does the same:
+its coordinator writes one plan per process. If a host groups work into stages, the stages live
+in the host. Sirius sees plans and ports.
 
 ## Bindings: where, never what
 
-A `Bindings` value maps the plan's logical names to physical things:
+A `Bindings` value says where a plan runs in this process:
 
-- every worker of every set to one endpoint (for an unsized hosting set, only the worker the plan
-  runs as, with `BindingsBuilder::worker`);
-- every named `Input` instance to an `InputSource` (see
-  [Prepare and execute](../part-1/06-prepare-and-execute.md)).
+- it places every worker of every set on one of this context's GPUs;
+- it attaches a source to every named `Input` (see
+  [Prepare and execute](../part-1/06-prepare-and-execute.md#feeding-completed-inputs)).
 
 It can do nothing else (rule 4, see
 [The ownership rule](01-everything-in-the-plan.md#the-ownership-rule)). A binding cannot add an
-exchange, change a partition count, swap broadcast for hash, move a filter, or change which splits
-a worker reads. Deployments that need different communication need different plans.
+exchange, change a partition count, swap broadcast for hash, move a filter, change which splits a
+worker reads, or name another process. A deployment that needs different communication needs a
+different plan.
 
-In the cluster binding for Q2, a `WorkerBinding` lists one endpoint per worker, in index order:
+For a plan that reads only files, `Bindings::local()` is enough:
 
 ```cpp
-SIRIUS_TRY(compute_binding, WorkerBinding::to({a_gpu0, a_gpu1, b_gpu0, b_gpu1}));
-SIRIUS_TRY(head_binding, WorkerBinding::to({a_gpu0}));
-// shared_id_bytes: the 16 id bytes your launcher shared with every process
-SIRIUS_TRY(execution_id, ExecutionId::from_bytes(shared_id_bytes));
+SIRIUS_TRY(prepared, context.prepare(plan, Bindings::local()));
+```
+```rust
+let prepared = context.prepare(&plan, Bindings::local())?;
+```
 
+`Bindings::local()` places each set round-robin over this context's GPUs, starting at GPU 0. With
+four GPUs, `set1#0..3` run on GPUs 0 to 3, and `set0#0` shares GPU 0 with `set1#0`. They remain two
+workers, and the gather `x2` from `set1#0` to `set0#0` is a hand-off on the same device. Between two
+GPUs, rows move by a peer copy. Which GPUs a context admits is a context setting; choosing GPUs per
+plan is [open question 35](../reference/open-questions.md#35-choosing-gpus-at-admission).
+
+`context.prepare_with(plan, bindings, options)` also takes `PrepareOptions`, such as
+`with_source_check(SourceCheck::at_prepare)`. Options tune one execution and never change what it
+computes. Prepare accepts any valid plan, reports what this build or these GPUs cannot run as
+`unsupported`, and lowers the plan to engine pipelines internally.
+
+### Named inputs
+
+A plan with an `Input` needs a source for it. `Bindings::builder()` starts from the same local
+placement and binds inputs by name. A one-worker `Input` takes one source:
+
+```cpp
+// batches: the std::vector<RecordBatch> to send, each with the orders schema
+SIRIUS_TRY(source, InputSource::completed(schema, std::move(batches)));
 SIRIUS_TRY(bindings, Bindings::builder()
-                         .execution(execution_id)
-                         .workers(head, std::move(head_binding))
-                         .workers(compute, std::move(compute_binding))
+                         .input("recent_orders", std::move(source))
                          .build());
 SIRIUS_TRY(prepared, context.prepare(plan, std::move(bindings)));
 ```
 ```rust
-let compute_binding = WorkerBinding::to(vec![a_gpu0.clone(), a_gpu1, b_gpu0, b_gpu1])?;
-let head_binding = WorkerBinding::to(vec![a_gpu0])?;
-// shared_id_bytes: the 16 id bytes your launcher shared with every process
-let execution_id = ExecutionId::from_bytes(&shared_id_bytes)?;
-
+// batches: the Vec<RecordBatch> to send, each with the orders schema
+let source = InputSource::completed(&schema, batches)?;
 let bindings = Bindings::builder()
-    .execution(execution_id)
-    .workers(&head, head_binding)
-    .workers(&compute, compute_binding)
+    .input("recent_orders", source)
     .build()?;
 let prepared = context.prepare(&plan, bindings)?;
 ```
 
-`head#0` and `compute#0` share `a_gpu0`: **one endpoint can host several workers.** They remain
-two workers, and the gather `x2` still runs from `compute#0` to `head#0`, as a hand-off on the same
-device.
-
-The bindings determine the transport for each pair of endpoints: same device, a peer copy between
-GPUs, or the network. The engine chooses how the transport carries an edge. Neither changes what a
-worker receives (see [The logical edge and its physical
-shape](01-everything-in-the-plan.md#the-logical-edge-and-its-physical-shape)).
-
-The `ExecutionId` names one run. One process creates it with `ExecutionId::random()` and shares its
-bytes the way it shares endpoints, because every process must use the same id. The id is part of
-every message key, so two executions of the same plan never mix rows. It is single use per hosted
-worker: a second execution needs a fresh one (see [Every message has a
-key](../part-5/07-failure-cancellation-and-recovery.md#every-message-has-a-key)).
-
-```mermaid
-flowchart TB
-  subgraph plan["plan: head[1], compute[4]"]
-    h0["head#0"]
-    c0["compute#0"]
-    c1["compute#1"]
-    c2["compute#2"]
-    c3["compute#3"]
-  end
-  subgraph A["host A"]
-    a0["GPU 0"]
-    a1["GPU 1"]
-  end
-  subgraph B["host B"]
-    b0["GPU 0"]
-    b1["GPU 1"]
-  end
-  h0 --> a0
-  c0 --> a0
-  c1 --> a1
-  c2 --> b0
-  c3 --> b1
-```
-
-## Every process prepares the same plan
-
-The proposed closed-plan protocol runs on each participating process. The host distributes the
-execution id, endpoint list and plan inputs before the processes start.
-
-1. Build the same plan from the same ordered inputs, including file lists, and apply the same rewrites.
-2. Build the same `Bindings`: same execution id, same endpoint list in the same order.
-3. Call `prepare`, then `start`.
-
-`prepare` finds the workers this process hosts: those bound to one of its own
-`device_endpoints()`. On host A, `prepared.local_workers()` is `[compute#0, compute#1, head#0]`;
-on host B it is `[compute#2, compute#3]`. Each process runs the stage instances of its own workers
-only.
-
-At `start`, each process shakes hands with every peer it exchanges rows or values with, without
-waiting for the first batch. The handshake checks that the processes already agree.
-
-A **closed plan** contains both ends of every exchange and every value edge. For one, the handshake
-compares the execution id, the plan fingerprint and a digest of the bindings. On any difference,
-both sides fail with `binding_mismatch` (V25) before exchanging data on that edge. This is a
-peer check. An unrelated edge may have already started.
-
-Three details:
-
-- A peer that never answers fails the edge with `transport` once [the first-contact
-  deadline](../part-5/07-failure-cancellation-and-recovery.md#the-first-contact-deadline) expires
-  (set it with `PrepareOptions::with_first_contact_deadline`).
-- When a host retries a failed stage instance on a new endpoint, the bindings gain a **binding
-  epoch** and the moved instance shakes hands again. The plan and its fingerprint stay the same (see
-  [Binding epochs](../part-5/07-failure-cancellation-and-recovery.md#binding-epochs)).
-- The fingerprint covers the plan as built, with every `auto` property still `auto`. Processes may
-  resolve a worker-local `auto`, such as a join's build side, differently without breaking
-  agreement.
-
-Every exchange and value edge also has an **edge signature**: its id, the execution id, and
-everything both ends must agree on, such as mode, schema, partitioning, destinations and senders.
-The [node catalog](../reference/node-catalog.md#exchangesink-and-exchangesource-pairs) lists every
-field. For a closed plan the shared fingerprint covers the plan fields. The execution id and
-bindings are checked separately. Peers running open plans compare their edge signatures directly.
+An `Input` on a set of four workers takes one source per worker, in worker index order:
+`.inputs("events", std::move(per_worker))`, where `per_worker[i]` feeds worker `i`. Preparation
+fails with `binding_mismatch` if an `Input` is unbound, a name is not in the plan, the number of
+sources differs from the set size, or a source's schema differs from the `Input`'s.
 
 ## Readers go where the Output lives
 
-`start` returns a `StartedExecution`. Its `outputs` field holds one `OutputReader` per `Output`
-worker that this process hosts. Q2's output is on `head[1]`, and `head#0` is bound to host A, so
-host A gets one reader and host B gets none:
+`start` returns a `StartedExecution`. Its `outputs` field holds one `OutputReader` per worker of
+every `Output` in the plan, all in this process. Q2's output is on `set0[1]`, so there is one
+reader:
 
 ```cpp
 SIRIUS_TRY(started, std::move(prepared).start());
-for (OutputReader& out : started.outputs) {   // one entry on host A, empty on host B
+for (OutputReader& out : started.outputs) {   // one entry: set0#0
   while (true) {
     SIRIUS_TRY(batch, out.reader.next());
     if (!batch) break;   // clean end of stream
@@ -314,7 +115,7 @@ SIRIUS_TRY(report, std::move(started.execution).wait());
 ```
 ```rust
 let StartedExecution { execution, mut outputs } = prepared.start()?;
-for out in outputs.iter_mut() {   // one entry on host A, empty on host B
+for out in outputs.iter_mut() {   // one entry: set0#0
     for batch in &mut out.reader {
         consume(&batch?);
     }
@@ -322,168 +123,514 @@ for out in outputs.iter_mut() {   // one entry on host A, empty on host B
 let report = execution.wait()?;
 ```
 
-Host B still calls `start` and `wait`: its workers scan, aggregate and send. Its `wait()` returns
-when its own stage instances finish, and its report covers them. `ExecutionReport::combine`
-merges the per-process reports.
+With `Output "result" on set1[4]` and no gather, there are four readers: partitioned output,
+expressed in the plan. A plan whose only terminals are sink ports has no readers. Its host still
+calls `start` and `wait`. `report.workers()` gives the rows, bytes, time and outcome of each worker,
+and `report.exchanges()` covers every exchange and port. `ExecutionReport::combine` merges the
+reports of the plans of one host query.
 
-With `Output "result" on compute[4]` instead (no gather), each process gets one reader per hosted
-compute worker: partitioned output, expressed in the plan.
+## Ports
 
-## Same plan, different machines
+A plan that sends rows to another execution ends in a **sink port**, an `ExchangeSink`. A plan that
+receives rows from another execution starts at a **source port**, an `ExchangeSource`. A port is
+half of an exchange. The other half is in another plan, usually in another process. The host
+decides which ports connect.
 
-To run Q2 on one machine with four GPUs, change only the bindings:
+- `relation.exchange_sink(id, contract)` is a terminal that sends the relation's rows. Every worker
+  of the relation's set is a sender.
+- `Relation::exchange_source(id, schema, contract, set)` is a leaf that receives rows with the
+  given schema on the workers of `set`. Like a scan, it defaults to `WorkerSet::local()`.
 
-```cpp
-SIRIUS_TRY(prepared_local, context.prepare(plan, Bindings::local()));
-```
-```rust
-let prepared_local = context.prepare(&plan, Bindings::local())?;
-```
+`id` is an `ExchangeId` that the host chooses, such as `ExchangeId::create(1)`, printed `x1`. Both
+ends of an edge use the same id. One plan may hold both a sink and a source port of the same edge:
+it sends some of the edge's senders and receives some of its partitions, and its header lists the
+id twice, as `x1 in, x1 out`. `Plan::create` numbers the exchanges inside the plan with the lowest
+ids no port of the plan uses.
 
-`Bindings::local()` binds every set round-robin over this context's device endpoints. With four
-GPUs, `compute#0..3` land on GPUs 0 to 3, and `head#0` shares GPU 0 with `compute#0`, as on the
-cluster. The plan text, its fingerprint, its stages and every instance view are identical. Only
-the transports differ: `x1` now moves every partition between GPUs in one process, where on the
-cluster some crossed the network.
+A plan with ports is valid on its own. `Plan::create` checks it with the facts its contracts
+state: a join over two source ports checks that they are co-partitioned, a final aggregate over a
+source port checks that the schema holds the keys and state columns of one partial signature, and
+a mark or nested-loop join can require a broadcast source on its build side. The plan never needs
+to see its peers to be correct.
 
-## Open plans: authoring stages and instances directly
+### Port contracts
 
-A host whose own scheduler decides which stages exist and which machine runs each one can author a
-split-form stage plan directly instead of calling `rewrite::split`. A stage with an exchange or value edge whose far end is supplied by another plan is an
-**open plan**. A leaf stage can start at a scan, and the last stage can end at an output.
+Each port carries a **port contract**, the facts both ends of its edge must share. You build it
+once as a `PortContract` value. Building it checks it, so a `PortContract` you hold is always
+complete and consistent.
 
-Here is S2 of Q2 as an open plan. The host chooses the exchange ids, because there is no joined
-plan to number them. `states` is the schema that S1's partial aggregate produces. It carries the
-state types, so the final aggregate needs nothing else.
+A contract starts from a `PortMode`:
 
-```cpp
-std::vector<SortKey> order_keys{SortKey::asc("l_returnflag"), SortKey::asc("l_linestatus")};
-SIRIUS_TRY(x1_id, ExchangeId::create(1));
-SIRIUS_TRY(x2_id, ExchangeId::create(2));
-auto by_group = Exchange::hash({"l_returnflag", "l_linestatus"}, compute);
-auto to_head = Exchange::gather(head, GatherOrder::merge(order_keys));
+- `PortMode::hash(keys, partition_count, scheme)`: rows go to partition
+  `h(canon(keys)) mod partition_count` under the hash scheme, such as `HashScheme::v1()`.
+- `PortMode::broadcast()`: every receiving port gets every row.
+- `PortMode::gather(order)`: one receiving port, on a one-worker set, gets every row, in
+  `GatherOrder::any()`, `by_worker()` or `merge(keys)` order.
+- `PortMode::round_robin()`: rows are spread over the receivers in no fixed order.
 
-SIRIUS_TRY(source, Relation::exchange_source(x1_id, states, by_group, compute));
-SIRIUS_TRY(groups, source.aggregate_final());
-SIRIUS_TRY(sorted, groups.sort(order_keys));
-SIRIUS_TRY(sink, sorted.exchange_sink(x2_id, to_head));
-SIRIUS_TRY(stage_plan, Plan::create({sink}));
-```
-```rust
-let order_keys = vec![SortKey::asc("l_returnflag"), SortKey::asc("l_linestatus")];
-let x1_id = ExchangeId::try_new(1)?;
-let x2_id = ExchangeId::try_new(2)?;
-let by_group = Exchange::hash(&["l_returnflag", "l_linestatus"], &compute,
-                              Partitions::one_per_worker(), HashScheme::v1());
-let to_head = Exchange::gather(&head, GatherOrder::merge(order_keys.clone()));
+A range exchange and a decided exchange may not sit on a port: both depend on runtime values that
+would have to cross plans. A `Choose` arm may contain a port; an arm that loses sends end of stream
+on its sink ports.
 
-let source = Relation::exchange_source(x1_id, &states, &by_group, &compute)?;
-let groups = source.aggregate_final()?;
-let sorted = groups.sort(order_keys)?;
-let sink = sorted.exchange_sink(x2_id, &to_head)?;
-let stage_plan = Plan::try_new(vec![sink], vec![])?;
-```
-
-`Plan::create` validates an open plan, `explain()` prints it in split form, and `prepare` binds it.
-The plan does not contain its peers, so the handshake has no shared fingerprint to compare. It
-compares edge signatures instead and fails with `binding_mismatch` on any difference. It never
-checks the membership of a set that only sends.
-
-### Instance plans
-
-Some schedulers hand out work per instance: this machine runs instance 2 of the scan stage, with
-these scan ranges. For such a host, `Plan::create_instance` builds an **instance plan**, which
-describes one worker's work. Make the same builder calls as for a stage plan, give the scan its
-splits with `Shards::splits`, and name the worker the plan runs as.
-
-Here is S1 of Q2 as an instance plan for `compute#2`. `ranges` holds the splits the host's
-scheduler assigned to this instance, and `price_lineitem` stands for Q2's filter and projection.
-`keys` and `measures` come from [Exchanges](03-exchanges.md). `x1_id` and `by_group` are those of
-the S2 plan above, because the two plans must agree on `x1`.
+The builder then states the senders, and for a source the partitions it receives. It ends with
+`sink()` or `source()`, which return the contract or an `invalid_plan` error.
 
 ```cpp
-SIRIUS_TRY(given, Shards::splits(std::move(ranges)));
-SIRIUS_TRY(rows, Relation::scan(lineitem,
-    ScanOptions::on(compute)
-        .with_columns({"l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice",
-                       "l_discount", "l_shipdate"})
-        .with_shards(std::move(given))));
-SIRIUS_TRY(priced, price_lineitem(rows));
-SIRIUS_TRY(partial, priced.aggregate_partial(keys, measures));
-SIRIUS_TRY(sink, partial.exchange_sink(x1_id, by_group));
-SIRIUS_TRY(instance_plan, Plan::create_instance(compute.at(2), {sink}));
+std::vector<std::string> keys{"l_returnflag", "l_linestatus"};
+SIRIUS_TRY(by_group, PortMode::hash(keys, 4, HashScheme::v1()));
+
+// A sink port: this plan's four workers are senders 4 to 7 of 8.
+SIRIUS_TRY(x1_out, PortContract::builder(by_group).senders(8).first_sender(4).sink());
+
+// A source port: it receives all four partitions, from 8 senders.
+SIRIUS_TRY(x1_in, PortContract::builder(by_group)
+                      .senders(8)
+                      .receives({0, 1, 2, 3})
+                      .source());
 ```
 ```rust
-let given = Shards::splits(ranges)?;
-let rows = Relation::scan(&lineitem,
-    ScanOptions::on(&compute)
-        .with_columns(&["l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice",
-                        "l_discount", "l_shipdate"])
-        .with_shards(given))?;
-let priced = price_lineitem(&rows)?;
-let partial = priced.aggregate_partial(&keys, measures)?;
-let sink = partial.exchange_sink(x1_id, &by_group)?;
-let instance_plan = Plan::try_new_instance(&compute.at(2), vec![sink], vec![])?;
+let keys = ["l_returnflag", "l_linestatus"];
+let by_group = PortMode::hash(&keys, 4, HashScheme::v1())?;
+
+// A sink port: this plan's four workers are senders 4 to 7 of 8.
+let x1_out = PortContract::builder(&by_group).senders(8).first_sender(4).sink()?;
+
+// A source port: it receives all four partitions, from 8 senders.
+let x1_in = PortContract::builder(&by_group)
+    .senders(8)
+    .receives([0, 1, 2, 3])
+    .source()?;
 ```
 
-An instance plan prints in instance form:
+A port's full contract has these fields:
+
+| Field | Set by | Meaning |
+|---|---|---|
+| Schema | the sink's input, or the source's `schema` argument | Column names, types and nullability. A partial aggregate's state columns carry their **state types**, such as `avg_state<decimal(15,2)>`. |
+| Mode | `PortMode` | hash, broadcast, gather or round_robin, with the gather order. |
+| Keys and hash scheme | `PortMode::hash` | The key columns, their types after canonicalization, and the scheme, including its `NullRouting`. |
+| Partition count | `PortMode::hash` | How many partitions the edge has. |
+| Partitions received | `receives(...)`, hash sources only | The partitions this source port receives. A sink sends every partition. |
+| Senders | `senders(n)`, `first_sender(k)` | How many workers send on the edge in total, and, on a sink, the position of its first worker. |
+| Durability | `durability(...)` | `Durability::pipelined` (the default) or `Durability::spooled`. |
+| Versions | Sirius | The IR version, the wire version, and the identities of the hash scheme and state types. |
+
+Three rules make the fields concrete:
+
+- **Partitions map to workers in order.** A source port deals the partitions it receives to the
+  workers of its set: the i-th listed partition goes to worker `i mod |set|`. `receives({0, 1, 2, 3})`
+  on a four-worker set gives worker 2 partition 2, as an in-plan hash exchange with
+  `one_per_worker()` would. Two hash sources, or a hash source and an in-plan hash exchange, are
+  co-partitioned when their scheme, key types, partition count, and partition-to-worker map are
+  equal and they land on the same set.
+- **Senders have positions.** A sink's worker `i` is sender `first_sender + i`. A sink that is the
+  only sender on its edge can leave both out: `senders` defaults to its set size and
+  `first_sender` to 0. A source counts one end of stream from each sender position.
+- **Durability is a setting of the edge.** With `pipelined`, rows flow as they are produced. With
+  `spooled`, the receiver reads a sender's rows only after that sender finished, and the sender
+  keeps them until its execution ends. Streaming or materialized never changes the plan's shape.
+
+State types make two-phase aggregation work across plans. A partial aggregate in one plan sends its
+states, and a final aggregate in another plan finishes them, because both ends compare the same
+state types. How a state type is defined and spelled for hosts outside Sirius is
+[open](../reference/open-questions.md#39-state-types-in-port-contracts).
+
+### How ports print
+
+A plan with ports lists them in its header, then prints each port as a node:
 
 ```text
-Plan "q2_s1" (instance compute#2)
-worker sets: compute[4]
-Stage S1 instance compute#2
-ExchangeSink x1 hash(l_returnflag, l_linestatus) -> compute[4]  partitions->workers {0:#0, 1:#1, 2:#2, 3:#3}
+ports: x1 out
+ExchangeSink x1 hash(l_returnflag, l_linestatus) partitions=4 -> port  senders=4..7/8
+```
+
+```text
+ports: x1 in
+ExchangeSource x1 hash(l_returnflag, l_linestatus) partitions=0..3/4 <- 8 senders  on set1[4]
+```
+
+A source that receives one partition prints `partition=2/4`, and a sink with one sender position
+prints `senders=2/4`. A sink that is the only sender on its edge prints no `senders=`.
+`durability=spooled` ends the line on both ends.
+[Plan notation](../reference/plan-notation.md#open-plans) has every rule.
+
+## Value ports
+
+A runtime filter can cross plans too. A **value sink** sends this plan's filter shares to another
+execution, and a **value source** receives shares from other executions and merges them into one
+filter. Inside one plan, runtime filters work as in [Runtime filters](05-runtime-filters.md).
+
+A value port's contract has four fields:
+
+- the **filter kind**, from the `RuntimeFilterSpec`: Bloom, min/max, IN-list, or an `or_else`
+  chain, with its geometry. A Bloom filter that crosses plans needs `BloomGeometry::fixed`, because
+  every sender must build the same geometry before it sees a key;
+- the **key types**, in key order;
+- the **senders**: how many shares the source merges, and on a sink the first sender's position;
+- the **merge rule**, which follows from the kind: OR of the bit arrays for Bloom, union for an
+  IN-list, min of mins and max of maxes for min/max.
+
+Here is Q4 (urgent March revenue) with its orders side in another process. That plan builds the
+filter on its four workers and sends the shares:
+
+```cpp
+SIRIUS_TRY(f1, ValueId::create(1));
+SIRIUS_TRY(geometry, BloomGeometry::fixed(8 << 20));
+auto spec = RuntimeFilterSpec::bloom(geometry);
+SIRIUS_TRY(f1_out, ValuePortContract::builder(spec, {DataType::int64()}).sink());
+
+SIRIUS_TRY(built, urgent.build_runtime_filter({"o_orderkey"}, spec));
+SIRIUS_TRY(f1_sink, built.filter.value_sink(f1, f1_out));
+```
+```rust
+let f1 = ValueId::try_new(1)?;
+let geometry = BloomGeometry::fixed(8 << 20)?;
+let spec = RuntimeFilterSpec::bloom(geometry);
+let f1_out = ValuePortContract::builder(&spec, vec![DataType::int64()]).sink()?;
+
+let built = urgent.build_runtime_filter(&["o_orderkey"], spec.clone())?;
+let f1_sink = built.filter.value_sink(f1, &f1_out)?;
+```
+
+`f1_sink` is a terminal: pass it to `Plan::create` with the plan's other terminals. The plan that
+scans `lineitem` receives the four shares and applies the merged filter:
+
+```cpp
+SIRIUS_TRY(f1_in, ValuePortContract::builder(spec, {DataType::int64()}).senders(4).source());
+SIRIUS_TRY(filter, RuntimeFilter::value_source(f1, f1_in));
+SIRIUS_TRY(probe, lineitem.apply_runtime_filter(filter, {"l_orderkey"},
+                                                WaitPolicy::up_to(std::chrono::milliseconds{20})));
+```
+```rust
+let f1_in = ValuePortContract::builder(&spec, vec![DataType::int64()]).senders(4).source()?;
+let filter = RuntimeFilter::value_source(f1, &f1_in)?;
+let probe = lineitem.apply_runtime_filter(&filter, &["l_orderkey"],
+                                          WaitPolicy::up_to(Duration::from_millis(20)))?;
+```
+
+The merged filter has scope `global`, and every worker of the plan that applies it gets the same
+one. Value ports print in the `values:` block of the header:
+
+```text
+values:
+  ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port
+```
+
+```text
+values:
+  f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
+```
+
+**A filter that crosses plans is optional.** If a share is late, its sender failed, or its sender
+never made contact, the value source publishes no filter, and the apply lets every row through.
+The consumer never fails because of a filter, so value ports have no first-contact deadline, and a
+failed sender does not fail their receivers. `report.values()` records the filter as `skipped`. The
+results are the same with or without it. A contract mismatch on a value edge is still a
+`binding_mismatch`, like any other port.
+
+Other runtime values, such as statistics for a `Decide`, range boundaries or a skew assignment,
+cannot cross plans. A host that needs them across processes computes them itself and writes them
+into each plan.
+
+## Edge identity
+
+A port edge is named by two ids:
+
+- the **execution id**: an opaque `ExecutionId` from the host, made with
+  `ExecutionId::from_bytes(bytes)` from 16 bytes the host chooses, such as its own query id. Every
+  plan of one host query uses the same execution id, in every process.
+- the **edge id**: the `ExchangeId` or `ValueId` of the port, chosen by the host.
+
+Every message on a port carries both. Two executions of the same plans, with different execution
+ids, never mix rows. Inside a plan, exchanges use the same execution id and the ids `Plan::create`
+gave them.
+
+## Connecting plans
+
+To run plans that meet at ports, the host does three things for each plan:
+
+1. Prepares it in its process, with `Bindings::local()` or a builder for its inputs.
+2. Gives it the query's execution id and, for each port, the other ends of its edge: the processes
+   whose ports share the edge id.
+3. Starts it.
+
+The exact API for step 2 is open
+([open question 4](../reference/open-questions.md#4-coordination-and-failure)). A sketch:
+
+```cpp
+// execution_id: the host's id for this query; x1_peers: the host's addresses for edge x1
+auto options = PrepareOptions::defaults()
+                   .with_execution(execution_id)                            // sketch
+                   .with_port(x1, std::move(x1_peers))                      // sketch
+                   .with_first_contact_deadline(std::chrono::seconds{30});  // proposed
+SIRIUS_TRY(prepared, context.prepare_with(plan, Bindings::local(), std::move(options)));
+```
+```rust
+// execution_id: the host's id for this query; x1_peers: the host's addresses for edge x1
+let options = PrepareOptions::default()
+    .with_execution(execution_id)                          // sketch
+    .with_port(x1, x1_peers)                               // sketch
+    .with_first_contact_deadline(Duration::from_secs(30)); // proposed
+let prepared = context.prepare_with(&plan, Bindings::local(), options)?;
+```
+
+Port peers stay out of the bindings. A binding places this plan's workers on this process's
+GPUs; the peers say where its edges lead.
+
+### First contact
+
+At `start`, each port contacts the other ends of its edge. Before any row crosses, the two ends
+compare their contracts field by field. On any difference, both ends fail with
+`binding_mismatch`, located at the port:
+
+```text
+binding_mismatch: port x1 in plan "q2_final_side": this end has 4 partitions, sender 5 has 16
+```
+
+First contact also checks the edge as a whole. Each partition of a hash edge has exactly one
+receiving port. Each sender position belongs to exactly one sink port. A mismatch never hangs and
+never returns wrong rows. Other edges of the same plan may already be running when one edge fails.
+
+The proposed `PrepareOptions::with_first_contact_deadline` bounds the wait: a data port whose
+other end has not answered within the deadline after `start` fails with `transport`. The deadline
+is always finite, 60 seconds by default. It covers a peer that never started, crashed, or was
+never part of the query. Value ports have no deadline
+([Failure, cancellation and recovery](../part-5/07-failure-cancellation-and-recovery.md#the-first-contact-deadline)).
+
+### Edge lifetime
+
+After first contact, three rules hold for every data port:
+
+- **A failed sender fails its receivers.** If a plan fails, each plan that receives on one of its
+  sink ports fails too, with an error located at its source port. A receiver can never finish
+  with a sender's rows missing.
+- **Close goes upstream.** A receiver that needs no more rows, such as a satisfied `Limit`, closes
+  its source port. Its senders stop sending on that edge and still send end of stream.
+- **Ports close when the execution ends.** When a plan succeeds, fails, is cancelled or closes,
+  all its ports close. A failed receiver's senders see the close and stop sending to it.
+
+## Scheduling and admission
+
+Sirius schedules work like an async runtime. A plan's pipelines run as tasks, and many tasks of
+many plans share a process and its GPUs. A task runs when its input is ready. A task waiting on
+input, such as an empty source port, a join's build side or a required value, yields: it holds no
+GPU and no memory reservation while it waits. Rows that have arrived wait in spillable memory.
+
+So there is no explicit limit on the number of concurrent queries, and two properties follow:
+
+- **A plan waiting on an empty source never keeps its producer from running.** This holds when
+  both plans run in the same process on the same GPUs, as in the worked example below.
+- **A host may submit the consumer first.** Its source ports wait for first contact, within the
+  deadline, and its tasks yield until rows arrive.
+
+Each plan is its own execution to the scheduler. Sirius does not group the plans of a query and
+does not fuse plans.
+
+How the scheduler orders tasks and chooses what to spill across many concurrent plans is
+[open](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans).
+The motivating case is a join whose probe side arrives
+through a port before its build side: the probe batches wait, are evicted from the GPU and
+spill, and the plan runs slower than the same join in one plan.
+
+## Failure and recovery
+
+Sirius fails cleanly and leaves recovery to the host. A failure inside a plan fails its
+execution. Across ports, a failed sender fails its receivers and every port closes. The host sees
+the error from each failed plan's `wait()` and reruns what it chooses, with a new execution id.
+Sirius never reruns a plan on its own.
+
+A host that wants to recover part of a query carries the edge itself: the producer's rows leave
+through an `Output`, the host stores them, and the consumer reads them through an `Input` (see
+[Host-carried edges](#host-carried-edges)). A failed consumer then reruns without its producers.
+This is how Trino's fault-tolerant execution and Spark recover. Whether Sirius should rerun a plan
+from spooled ports is
+[open question 41](../reference/open-questions.md#41-rerunning-from-spooled-ports).
+
+The engine still retries a task whose memory reservation failed, inside one execution. That is
+part of how a plan runs and is unrelated to failure across ports.
+
+## Worked example: Q2 across two processes
+
+Q2 runs on two machines, A and B, with four GPUs each. Each process scans half of the 256
+`lineitem` files and computes partial states. Process B also finishes the query. The host writes
+three plans:
+
+- `q2_scan_side` in process A: scan 128 files, aggregate partially, and send the states on sink
+  port `x1` as senders 0 to 3.
+- `q2_scan_side` in process B: the same, over the other 128 files, as senders 4 to 7.
+- `q2_final_side` in process B: receive the states on source port `x1`, finish the aggregate, sort,
+  and gather the result onto one worker for the `Output`.
+
+```mermaid
+flowchart LR
+  subgraph A["process A"]
+    a1["q2_scan_side · set0[4]<br/>Scan → Filter → Project → Aggregate partial"]
+  end
+  subgraph B["process B"]
+    b1["q2_scan_side · set0[4]<br/>Scan → Filter → Project → Aggregate partial"]
+    b2["q2_final_side · set0[1], set1[4]<br/>Aggregate final → Sort → x2 gather → Output"]
+  end
+  a1 -->|"x1 hash(l_returnflag, l_linestatus) 4 partitions"| b2
+  b1 -->|"x1 hash(l_returnflag, l_linestatus) 4 partitions"| b2
+```
+
+### The scan side
+
+`lineitem` is this process's half of the files. `price_lineitem` stands for Q2's filter and
+projection, and `q2_measures` builds the four measures from
+[Exchanges](03-exchanges.md#two-phase-aggregation-end-to-end) on the priced rows.
+
+```cpp
+#include <sirius/sirius.hpp>
+using namespace sirius;
+
+Result<Plan> q2_scan_side(const TableSource& lineitem, std::uint32_t first_sender) {
+  SIRIUS_TRY(four, WorkerSet::create(4));
+  std::vector<std::string> keys{"l_returnflag", "l_linestatus"};
+  SIRIUS_TRY(rows, Relation::scan(lineitem,
+      ScanOptions::on(four).with_columns({"l_returnflag", "l_linestatus", "l_quantity",
+                                          "l_extendedprice", "l_discount", "l_shipdate"})));
+  SIRIUS_TRY(priced, price_lineitem(rows));
+  SIRIUS_TRY(measures, q2_measures(priced));
+  SIRIUS_TRY(partial, priced.aggregate_partial(keys, measures));
+
+  SIRIUS_TRY(x1, ExchangeId::create(1));
+  SIRIUS_TRY(by_group, PortMode::hash(keys, 4, HashScheme::v1()));
+  SIRIUS_TRY(x1_out, PortContract::builder(by_group).senders(8).first_sender(first_sender).sink());
+  SIRIUS_TRY(sink, partial.exchange_sink(x1, x1_out));
+  return Plan::create({sink});
+}
+```
+```rust
+use sirius::prelude::*;
+
+fn q2_scan_side(lineitem: &TableSource, first_sender: u32) -> Result<Plan, PlanError> {
+    let four = WorkerSet::try_new(4)?;
+    let keys = ["l_returnflag", "l_linestatus"];
+    let rows = Relation::scan(lineitem,
+        ScanOptions::on(&four).with_columns(&["l_returnflag", "l_linestatus", "l_quantity",
+                                              "l_extendedprice", "l_discount", "l_shipdate"]))?;
+    let priced = price_lineitem(&rows)?;
+    let measures = q2_measures(&priced)?;
+    let partial = priced.aggregate_partial(&keys, measures)?;
+
+    let x1 = ExchangeId::try_new(1)?;
+    let by_group = PortMode::hash(&keys, 4, HashScheme::v1())?;
+    let x1_out = PortContract::builder(&by_group).senders(8).first_sender(first_sender).sink()?;
+    let sink = partial.exchange_sink(x1, &x1_out)?;
+    Plan::try_new(vec![sink], vec![])
+}
+```
+
+Process A builds it with `first_sender` 0, and process B with 4. B's plan prints:
+
+```text
+Plan "q2_scan_side"
+worker sets: set0[4]
+ports: x1 out
+ExchangeSink x1 hash(l_returnflag, l_linestatus) partitions=4 -> port  senders=4..7/8
 └─ Aggregate partial keys=[l_returnflag, l_linestatus] ...
    └─ Project ...
       └─ Filter l_shipdate <= 1998-09-02
-         └─ Scan lineitem ...
-                          splits=[lineitem/02.parquet, lineitem/06.parquet[0, 128MiB), ..., lineitem/254.parquet] (17 splits)
+         └─ Scan lineitem ...  on set0[4]  shards=files_round_robin
 ```
 
-Two lines differ from the instance view of `compute#2` above. The scan lists the scheduler's splits
-instead of the files `files_round_robin` dealt, and the sink names its far side as a set, because
-S2 is not in this plan. The splits are in the plan and covered by its fingerprint; the bindings
-only map `compute#2` and the workers it exchanges with to endpoints.
+### The final side
 
-`compute` is sized even though the plan describes one worker. `x1` hashes into one partition per
-worker of `compute`, and every sender must agree on what "partition 2 of 4" means, so the plan
-depends on the size (V24).
+`states` is the schema of the partial aggregate: the two keys, then one state column per measure.
+The host has it because it built the scan side too, as `partial.schema()`.
 
-A stage that only scans and sends to another set has no such dependency, so its host can declare
-the hosting set with `WorkerSet::unsized` (see
-[Sized and unsized sets](02-workers-and-scans.md#sized-and-unsized-sets)). The header then
-reads, for example, `worker sets: scan[?], compute[4]`. The receiver still lists its senders with a
-size, because it counts their ends of stream. A sender from an unsized set matches that sender set
-by name, and its index must fall inside the size.
+```cpp
+Result<Plan> q2_final_side(const Schema& states) {
+  SIRIUS_TRY(one, WorkerSet::create(1));
+  SIRIUS_TRY(four, WorkerSet::create(4));
+  std::vector<std::string> keys{"l_returnflag", "l_linestatus"};
+  std::vector<SortKey> order{SortKey::asc("l_returnflag"), SortKey::asc("l_linestatus")};
 
-`rewrite::join_stages` goes the other way: it composes stage or instance plans whose ids match into
-one joined plan, so a host that works in stages can still `explain` and diff the whole query (see
-[split, instance and
-join_stages](../part-5/05-plan-to-plan-rewrites.md#split-instance-and-join_stages-the-forms)).
-[Under someone else's scheduler](../part-4/02-starrocks.md) builds a four-fragment example with one
-instance plan per fragment instance, including runtime filters that cross fragments.
+  SIRIUS_TRY(x1, ExchangeId::create(1));
+  SIRIUS_TRY(by_group, PortMode::hash(keys, 4, HashScheme::v1()));
+  SIRIUS_TRY(x1_in, PortContract::builder(by_group).senders(8).receives({0, 1, 2, 3}).source());
+
+  SIRIUS_TRY(received, Relation::exchange_source(x1, states, x1_in, four));
+  SIRIUS_TRY(totals, received.aggregate_final());
+  SIRIUS_TRY(sorted, totals.sort(order));
+  SIRIUS_TRY(gathered, sorted.exchange(Exchange::gather(one, GatherOrder::merge(order))));
+  return Plan::from_root(gathered);
+}
+```
+```rust
+fn q2_final_side(states: &Schema) -> Result<Plan, PlanError> {
+    let one = WorkerSet::try_new(1)?;
+    let four = WorkerSet::try_new(4)?;
+    let keys = ["l_returnflag", "l_linestatus"];
+    let order = vec![SortKey::asc("l_returnflag"), SortKey::asc("l_linestatus")];
+
+    let x1 = ExchangeId::try_new(1)?;
+    let by_group = PortMode::hash(&keys, 4, HashScheme::v1())?;
+    let x1_in = PortContract::builder(&by_group).senders(8).receives([0, 1, 2, 3]).source()?;
+
+    let received = Relation::exchange_source(x1, states, &x1_in, &four)?;
+    let totals = received.aggregate_final()?;
+    let sorted = totals.sort(order.clone())?;
+    let gathered = sorted.exchange(&Exchange::gather(&one, GatherOrder::merge(order)))?;
+    Plan::from_root(&gathered, "result")
+}
+```
+
+```text
+Plan "q2_final_side"
+worker sets: set0[1], set1[4]
+ports: x1 in
+Output "result" on set0[1]
+└─ Exchange x2 gather order=merge[l_returnflag asc, l_linestatus asc] -> set0[1]
+   └─ Sort [l_returnflag asc, l_linestatus asc]
+      └─ Aggregate final keys=[l_returnflag, l_linestatus]
+         └─ ExchangeSource x1 hash(l_returnflag, l_linestatus) partitions=0..3/4 <- 8 senders  on set1[4]
+               -> (l_returnflag string, l_linestatus string, sum_qty sum_state<decimal(38,2)>,
+                   sum_revenue sum_state<decimal(38,4)>, avg_price avg_state<decimal(15,2)>,
+                   count_order count_state)
+```
+
+The port takes `x1`, so `Plan::create` numbers the gather `x2`. The final aggregate needs nothing
+but its input schema, because the state types are in it. `Plan::create` checks that schema as it
+would after an in-plan exchange.
+
+### Running it
+
+The host gives all three plans the same execution id and connects `x1`: both sink ports lead to
+the source port in process B. Process B runs two plans on the same four GPUs. It may start
+`q2_final_side` first. Its tasks yield until states arrive, and the scan side runs meanwhile.
+
+At first contact, the source port compares its contract with each sink port's: the schema with its
+state types, `hash(l_returnflag, l_linestatus)` under `HashScheme::v1()`, 4 partitions, 8 senders,
+`pipelined`. The two sinks claim sender positions 0 to 3 and 4 to 7, and the source receives all
+four partitions, so the edge is complete. Worker `set1#2` of the final side receives partition 2
+from all eight senders and finishes those groups after eight ends of stream. Process B reads the
+result from its one reader. Process A's plan has no `Output`; its `wait()` returns when its
+workers have sent their states.
+
+If process A's plan fails, the final side fails at `x1`, and process B's scan side sees its port
+close. The host reruns the query with a new execution id.
 
 ## Host-carried edges
 
 A host can also move rows between two plans itself. Rows leave one plan through an `Output`, the
 host carries them, and they enter another plan through an `Input`. This is a **host-carried
-edge**. Sirius sees two closed plans and no edge between them.
+edge**. Sirius sees two plans with no port between them.
 
 The ownership rule still holds: the plan owns every fact two *workers* must agree on, and here the
-two parties are the host's own tasks. The facts they must agree on (partition function, partition
-count, row format) are the host's, and the host enforces them. What each Sirius plan produces is
-still stated: a partition id is a column, the schema is the `Output`'s, and both are in the
-fingerprint.
+two parties are the host's own tasks. The facts they must agree on, such as the partition
+function, partition count and row format, are the host's, and the host enforces them. What each
+Sirius plan produces is still stated: a partition id is a column, the schema is the `Output`'s,
+and both are in the fingerprint.
 
 Two consequences follow:
 
-- **There is no handshake.** Edge signatures, the first-contact deadline and gang admission concern
-  edges between Sirius workers. A plan with no exchange to another process never waits for a peer.
-- **Durability is the host's.** The consumer reads a producer's output only after the producer
-  finished, which is the contract of `durability=spooled`
-  ([Failure, cancellation and
-  recovery](../part-5/07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled)),
-  carried out by the host. A failed task is rerun by the host as a new execution.
+- **There is no port check.** Port contracts and the first-contact deadline concern port edges.
+  A plan without ports never waits for another plan.
+- **Durability and recovery are the host's.** The consumer reads a producer's output only after
+  the producer finished, which is what `Durability::spooled` gives a port edge, carried out by the
+  host. The host stores the rows, so it can rerun a failed consumer alone, as a new execution.
 
 The consumer binds the carried rows as a
 [completed input](../part-1/06-prepare-and-execute.md#feeding-completed-inputs). A Spark shuffle
