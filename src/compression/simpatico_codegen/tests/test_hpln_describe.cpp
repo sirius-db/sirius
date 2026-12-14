@@ -26,10 +26,12 @@
 #include <cuda/stream>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -304,6 +306,50 @@ void test_malformed_headers()
     expect(bad[offset] == 0, "malformed: located the first column's validity kind");
     bad[offset] = 3;
     expect(rejects(bad), "malformed: unknown validity kind");
+  }
+
+  // A buffer placed outside the payload region. The record of the non-empty buffer that lies
+  // last in the payload is found by its size and offset fields, two consecutive uint64 LE.
+  {
+    auto const desc                          = simpatico::describe_hpln_header(as_bytes(s1.header));
+    simpatico::hpln_buffer_range const* last = nullptr;
+    for (auto const& col : desc.columns) {
+      for (auto const& leaf : col.leaves) {
+        for (auto const& buffer : leaf.buffers) {
+          if (buffer.size != 0 &&
+              (last == nullptr || buffer.payload_offset > last->payload_offset)) {
+            last = &buffer;
+          }
+        }
+      }
+    }
+    expect(last != nullptr, "malformed: the header has a non-empty buffer");
+    expect(last->payload_offset + last->size <= desc.payload_bytes,
+           "malformed: the intact buffer lies inside the payload region");
+
+    auto const put_le = [](std::uint8_t* at, std::uint64_t value) {
+      for (std::size_t i = 0; i < 8; ++i) {
+        at[i] = static_cast<std::uint8_t>(value >> (8 * i));
+      }
+    };
+    std::array<std::uint8_t, 16> record{};
+    put_le(record.data(), last->size);
+    put_le(record.data() + 8, last->payload_offset);
+    auto const found =
+      std::search(s1.header.begin(), s1.header.end(), record.begin(), record.end());
+    expect(
+      found != s1.header.end() &&
+        std::search(found + 1, s1.header.end(), record.begin(), record.end()) == s1.header.end(),
+      "malformed: located the last buffer's size and payload offset");
+    auto const offset_at = static_cast<std::size_t>(found - s1.header.begin()) + 8;
+
+    for (std::uint64_t offset : {desc.payload_bytes - last->size + 1,
+                                 desc.payload_bytes,
+                                 std::numeric_limits<std::uint64_t>::max()}) {
+      auto bad = s1.header;
+      put_le(bad.data() + offset_at, offset);
+      expect(rejects(bad), "malformed: a buffer past the end of the payload");
+    }
   }
 
   // The error says what is wrong.

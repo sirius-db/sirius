@@ -1187,6 +1187,25 @@ std::string parse_hpln_description(std::span<const std::uint8_t> header, hpln_de
       }
     }
   }
+
+  // The writer lays the buffers out back to back from offset 0, so the payload region of a
+  // header is the sum of its buffer sizes, and every buffer lies inside it. The chunk decoders
+  // add these offsets to the payload's base without a second check. Subtraction form, as in
+  // read_compressed_table_from_memory: a corrupt offset cannot wrap.
+  auto const in_payload = [&out](std::uint64_t offset, std::uint64_t size) {
+    return size == 0 || (offset <= out.payload_bytes && size <= out.payload_bytes - offset);
+  };
+  for (auto const& col : out.columns) {
+    if (col.validity == hpln_validity::mask &&
+        !in_payload(col.validity_payload_offset, col.validity_size)) {
+      return "payload out of bounds";
+    }
+    for (auto const& leaf : col.leaves) {
+      for (auto const& buffer : leaf.buffers) {
+        if (!in_payload(buffer.payload_offset, buffer.size)) { return "payload out of bounds"; }
+      }
+    }
+  }
   return {};
 }
 
