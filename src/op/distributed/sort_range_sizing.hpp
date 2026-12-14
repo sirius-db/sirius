@@ -21,7 +21,6 @@
 #include "op/sort_range_count.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -230,36 +229,6 @@ inline exchange::input_size own_sort_input(exchange::input_estimate const& own,
   auto const unread = memory::saturating_add(unread_sort_rows(own, shares), beyond);
   return {memory::saturating_add(own.local.bytes, sort_bytes_at_width(own, unread)),
           memory::saturating_add(own.local.rows, unread)};
-}
-
-//! Row floor for this receiver. Each sender contributes the fraction of its sorted summary
-//! routed between the receiver's two exchange cuts. With no cuts yet, use 1 for every sender
-//! to bound the boundary allocation. Rows still missing from the cluster plan may all come
-//! from the unfinished sender with the largest fraction here.
-inline std::size_t receiver_sort_row_ranges(std::span<exchange::input_estimate const> inputs,
-                                            std::uint64_t unobserved_plan_rows,
-                                            std::span<double const> fractions = {})
-{
-  long double local_rows      = 0;
-  long double observed_rows   = 0;
-  double max_reading_fraction = 0;
-  for (std::size_t i = 0; i < inputs.size(); ++i) {
-    auto const& input   = inputs[i];
-    auto const fraction = fractions.empty() ? 1.0 : fractions[i];
-    local_rows += static_cast<long double>(input.local.rows) * fraction;
-    observed_rows +=
-      static_cast<long double>(input.observed_rows.value_or(input.local.rows)) * fraction;
-    if (has_planner_estimate(input) || input.observed_rows) {
-      max_reading_fraction = std::max(max_reading_fraction, fraction);
-    }
-  }
-  auto const planned =
-    observed_rows + static_cast<long double>(unobserved_plan_rows) * max_reading_fraction;
-  auto const ranges = std::max(
-    std::ceil(local_rows / max_sort_rows_per_range),
-    std::min<long double>(max_estimated_sort_ranges, std::ceil(planned / max_sort_rows_per_range)));
-  return static_cast<std::size_t>(
-    std::min<long double>(ranges, std::numeric_limits<cudf::size_type>::max()));
 }
 
 /**

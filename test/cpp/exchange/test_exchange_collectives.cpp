@@ -2450,6 +2450,143 @@ TEST_CASE("sort receivers size their merge ranges for the senders of their keys"
   }
 }
 
+TEST_CASE("receiver merge cuts follow the rows and bytes represented by sender keys",
+          "[exchange][collectives]")
+{
+  enum class budget { rows, bytes, both };
+  auto const limit               = GENERATE(budget::rows, budget::bytes, budget::both);
+  bool const duplicate_heavy_key = GENERATE(false, true);
+  CAPTURE(limit, duplicate_heavy_key);
+  constexpr worker_t world    = 4;
+  constexpr int sampled       = 1024;
+  constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+  workers c(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  // Receiver 0 gets the low keys from peers. Each heavy sampled key stands for ten
+  // million rows in the row-limit case, or 900,000 eight-byte rows in the byte case.
+  auto const heavy_keys = limit == budget::bytes ? sampled : 256;
+  auto const heavy_rows = limit == budget::bytes ? 900'000ULL : 10'000'000ULL;
+  auto const light_rows = limit == budget::bytes ? 1ULL : 100'000ULL;
+  // With both limits, the dense low keys drive the row count and the wide high keys drive bytes.
+  constexpr auto heavy_width = 8;
+  auto const light_width     = limit == budget::both ? 512 : 8;
+  auto const target = limit == budget::both ? 16 * GiB : (limit == budget::bytes ? GiB : 0);
+  for (worker_t r = 0; r < world; ++r) {
+    std::vector<std::int64_t> keys;
+    for (int i = 0; i < sampled; ++i) {
+      if (r == 1 && i < heavy_keys) {
+        keys.push_back(duplicate_heavy_key ? 0 : i);
+      } else if (r == 2 && i < sampled - heavy_keys) {
+        keys.push_back(heavy_keys + i);
+      } else {
+        keys.push_back(sampled * (1 + r) + i);
+      }
+    }
+    auto table      = batch_of(keys);
+    auto view       = table->to_read_only();
+    auto const rows = sampled * (r == 1 ? heavy_rows : light_rows);
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      61,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](auto, auto) {}));
+    hooks[r]->share({sirius::get_cudf_table_view(view),
+                     8192,
+                     8192,
+                     1,
+                     {},
+                     true,
+                     {{(r == 1 ? heavy_width : light_width) * rows, rows}},
+                     target},
+                    utils::default_stream());
+  }
+  wait_until([&] { return hooks[0]->ready(); });
+  auto const made = hooks[0]->make(utils::default_stream());
+  CHECK(made.num_partitions == (limit == budget::rows ? 3 : (limit == budget::bytes ? 7 : 5)));
+  REQUIRE(made.table);
+  auto const keys = keys_of(*made.table);
+  std::vector<std::uint64_t> ends;
+  for (std::size_t i = 0; i < made.equal_key_fractions.size(); ++i) {
+    auto const key = keys[made.rows.empty() ? i : made.rows[i]];
+    REQUIRE(key >= 0);
+    REQUIRE(key < sampled);
+    auto const below = std::min<std::int64_t>(key, heavy_keys) * heavy_rows +
+                       std::max<std::int64_t>(0, key - heavy_keys) * light_rows;
+    auto const equal =
+      key < heavy_keys ? heavy_rows * (duplicate_heavy_key ? heavy_keys : 1) : light_rows;
+    ends.push_back(below + std::llround(made.equal_key_fractions[i] * equal));
+  }
+  ends.push_back(heavy_keys * heavy_rows + (sampled - heavy_keys) * light_rows);
+  std::uint64_t start = 0;
+  for (auto end : ends) {
+    auto const rows = end - start;
+    CHECK(rows > 0);
+    CHECK(rows <= std::numeric_limits<cudf::size_type>::max());
+    auto const dense = std::min(end, static_cast<std::uint64_t>(heavy_keys * heavy_rows)) -
+                       std::min(start, static_cast<std::uint64_t>(heavy_keys * heavy_rows));
+    if (target) { CHECK(dense * heavy_width + (rows - dense) * light_width <= target); }
+    if (limit == budget::rows || (limit == budget::bytes && duplicate_heavy_key)) {
+      CHECK(rows >= ends.back() / made.num_partitions);
+      CHECK(rows <= (ends.back() + made.num_partitions - 1) / made.num_partitions);
+    }
+    start = end;
+  }
+}
+
+TEST_CASE("receiver merge cuts pool a shared key clipped by an exchange boundary",
+          "[exchange][collectives]")
+{
+  constexpr worker_t world = 3;
+  constexpr int sampled    = 1024;
+  workers c(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  std::vector<double> exchange_fractions;
+  for (worker_t r = 0; r < world; ++r) {
+    // Worker 0 sends 1024 copies of key 0 representing 12 million rows apiece.
+    // Worker 1 sends 256 more, then 768 distinct keys, all at 100,000 rows apiece.
+    std::vector<std::int64_t> keys(sampled, 0);
+    if (r == 1) { std::iota(keys.begin() + 256, keys.end(), 1); }
+    if (r == 2) { std::iota(keys.begin(), keys.end(), sampled); }
+    auto table      = batch_of(keys);
+    auto view       = table->to_read_only();
+    auto const rows = sampled * (r == 0 ? 12'000'000ULL : 100'000ULL);
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      62,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [&](auto, auto fractions) { exchange_fractions = std::move(fractions); }));
+    hooks[r]->share(
+      {sirius::get_cudf_table_view(view), 8192, 8192, 1, {}, true, {{8 * rows, rows}}, 0},
+      utils::default_stream());
+  }
+  wait_until([&] { return hooks[1]->ready(); });
+  auto const made = hooks[1]->make(utils::default_stream());
+  REQUIRE(exchange_fractions.size() == world - 1);
+  REQUIRE(exchange_fractions.front() == 0.8);
+  constexpr auto equal_rows = (1024 * 12'000'000ULL + 256 * 100'000ULL) / 5;
+  constexpr auto total      = equal_rows + 768 * 100'000ULL;
+  REQUIRE(made.table);
+  auto const keys     = keys_of(*made.table);
+  std::uint64_t start = 0;
+  for (std::size_t i = 0; i < made.num_partitions; ++i) {
+    std::uint64_t end = total;
+    if (i < made.num_partitions - 1) {
+      auto const key      = keys[made.rows.empty() ? i : made.rows[i]];
+      auto const fraction = made.equal_key_fractions[i];
+      end                 = key == 0 ? std::llround(equal_rows * fraction)
+                                     : equal_rows + std::llround((key - 1 + fraction) * 100'000);
+    }
+    CHECK(end - start >= total / made.num_partitions);
+    CHECK(end - start <= (total + made.num_partitions - 1) / made.num_partitions);
+    CHECK(end - start <= std::numeric_limits<cudf::size_type>::max());
+    start = end;
+  }
+}
+
 TEST_CASE("a planner estimate far above the input does not multiply a worker's boundaries",
           "[exchange][collectives]")
 {

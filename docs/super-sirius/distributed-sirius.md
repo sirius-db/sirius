@@ -346,13 +346,10 @@ It is used three ways:
   that fraction of a batch's rows equal to an exchange boundary to the lower worker
   (`set_exchange_boundaries()`), so each worker's range of the global sample is its equal share of
   it, and may start or end inside the rows of one key, or inside one sample row. Every cut is
-  placed by its rank in the sample, not at the sample row its boundary was picked from: an
-  exchange boundary at i / workers of the sample, a worker's own boundaries evenly between the two
-  ends of its range. When the sample has fewer rows than there are workers, several boundaries
-  are one row, and their ranks still give every worker an equal share; a worker whose range
-  starts inside a row counts only its part of that row. A key the sample holds once is cut before
-  its first row, with no fraction, when each part of the range has `fine_rows_per_range` sample
-  rows: a batch is then not searched a second time for the rows equal to it.
+  placed within its key's run in the sample. The exchange puts boundary i at i / workers
+  of the sample. Several exchange boundaries can fall within one key, and the receiver
+  counts only the fraction of that key routed to it. For a finely sampled exchange, a
+  boundary on a singleton key can snap to the beginning of that key's run.
   An equal share of the sample is an equal share of the rows when the workers read about the same
   amount. A summary is not sized by what its worker read: it has 1024 rows once the worker's
   sample reached `sort_sample_bytes`, or 32 for each range the worker asked for if that is more.
@@ -380,15 +377,20 @@ It is used three ways:
   worker but one. The plan's rows do not change what a worker's own estimate adds to its
   own input.
 
-  A receiver also sizes for the rows routed into its key interval. When the row limit can
-  require more partitions, it searches each sender's sorted summary for its two exchange
-  cuts and applies the same equal-key fractions as the exchange. This accounts for a
-  disjoint range sent entirely by a peer and for contributions from several senders.
+  A receiver sizes and places its merge cuts using the sender summaries whenever the cluster
+  could exceed the row limit or its byte target. Within its key interval, it finds each
+  key's occurrences on every sender. Each occurrence represents an equal share of that
+  sender's rows and bytes. The receiver pools the contributions for equal keys and counts
+  the fraction it receives at each end of the interval.
+
   A sender with a local runtime projection reports its observed row count separately.
-  The largest cluster estimate, less the rows actually read across all workers, gives a
-  single budget of unread rows. They could all belong to the unfinished sender that routes
-  the largest fraction here. A sender with no sampled keys has an unknown range.
-  The byte target continues to use the expected share and the worker's own estimate.
+  After subtracting observed rows from the largest cluster estimate, the unread rows could
+  all belong to the unfinished sender with the greatest share at a key. For bytes the
+  receiver uses each sender's measured or projected width and expected input. It expresses
+  both amounts in partitions at the applicable limit and cuts at equal intervals of that
+  accumulated weight. Thus a dense set of keys can receive several cuts even if it occupies
+  only a small fraction of the sample. The row and byte constraints can dominate at different
+  keys. When the sample or planner cap binds, the measured row requirement takes priority.
   What the workers read, measured or projected from their own runs asks for its partitions
   in full. What only a planner estimate promises asks for no more than
   `max_estimated_sort_ranges` partitions, by its rows and by its bytes: such an estimate

@@ -57,15 +57,10 @@ namespace sirius::op {
  * When the request asks to split equal keys, every boundary comes with the fraction of the rows
  * equal to it that precede it, so a key with many rows is cut across the workers and across each
  * worker's partitions. A worker's range of the global sample is then its equal share of it, which
- * may start or end inside the rows of one key, and inside one sample row. Every cut is placed by
- * its rank in the global sample: an exchange boundary at i / workers of it, a worker's own
- * boundaries evenly between the two ends of its range. So a sample with fewer rows than workers,
- * whose boundaries are then one row several times over, still gives every worker an equal share,
- * and a worker whose range starts inside a row counts only its part of that row. A key the sample
- * holds once gets no fraction when the range has fine_rows_per_range sample rows for each part.
- * An equal share of the sample is an equal share of the rows only when the workers read about the
- * same amount: a summary is not sized by what its worker read, so a sample row of a worker that
- * read more stands for more of the input.
+ * may start or end inside the rows of one key, and inside one sample row. The exchange places its
+ * boundaries by sample rank. Inside that interval, merge cuts account for the rows and bytes each
+ * sender's summary keys represent. Equal keys share a pooled weight, including any fraction sent to
+ * this receiver.
  *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the
@@ -81,11 +76,9 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   static constexpr std::size_t distributed_summary_rows = 1024;
   //! Sample rows each of a worker's partitions gets from the global sample.
   static constexpr std::size_t summary_rows_per_partition = 32;
-  //! A range whose parts each hold at least this many rows of the global sample is cut before a
-  //! key the sample holds once, with no fraction: the rows equal to such a key are a small part of
-  //! a range, and a cut with no fraction needs no second search of each batch. Half of
-  //! summary_rows_per_partition, since a worker that keeps more partitions than the others gets
-  //! fewer rows for each.
+  //! Minimum sample rows per part to snap a cut before a singleton key and avoid a second
+  //! search of each batch. Weighted merge cuts also require uniform density and enough
+  //! headroom for the extra sample row.
   static constexpr std::size_t fine_rows_per_range = summary_rows_per_partition / 2;
   //! Receives the range exchange's boundaries and, for each, the fraction of the rows equal to it
   //! that go to the lower worker; no fractions when every such row goes to the higher one.
@@ -146,16 +139,20 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   struct range_counts {
     std::size_t own;
     std::size_t max_received;
-    std::uint64_t unobserved_plan_rows;
+    sort_input_shares shares;
   };
   [[nodiscard]] range_counts count_ranges(std::span<exchange::input_estimate const> inputs,
                                           std::size_t sample_rows) const;
 
-  //! Fraction of each sender's summary routed between this worker's exchange cuts.
-  [[nodiscard]] std::vector<double> routed_fractions(std::span<cudf::table_view const> summaries,
-                                                     cudf::table_view exchange_keys,
-                                                     std::span<double const> exchange_fractions,
-                                                     ::cuda::stream_ref stream) const;
+  //! Internal cut ranks in the receiver's interval, weighted by represented rows and bytes.
+  [[nodiscard]] std::vector<double> weighted_ranks(std::span<cudf::table_view const> summaries,
+                                                   cudf::table_view global,
+                                                   std::span<exchange::input_estimate const> inputs,
+                                                   range_counts const& counts,
+                                                   double first,
+                                                   double past,
+                                                   ::cuda::stream_ref stream,
+                                                   bool& can_snap) const;
 
   //! What make() does with the summaries: sets the range exchange's boundaries and returns this
   //! worker's ranges from the key interval it receives.
