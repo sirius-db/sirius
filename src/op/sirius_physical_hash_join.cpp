@@ -33,6 +33,7 @@
 #include "cudf/unary.hpp"
 #include "cudf/utilities/memory_resource.hpp"
 #include "cudf/utilities/span.hpp"
+#include "cudf/utilities/traits.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "expression/ast/node.hpp"
@@ -228,6 +229,19 @@ static std::size_t kept_table_bytes(cudf::size_type rows)
   constexpr std::size_t bookkeeping = 1024;
   return static_cast<std::size_t>(rows) * config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW +
          bookkeeping;
+}
+
+// GPU bytes a copy of @p rows rows of @p keys takes, counting its fixed-width columns only. What a
+// string or nested column takes depends on the rows copied, so it is left out.
+static std::size_t fixed_width_copy_bytes(cudf::table_view const& keys, cudf::size_type rows)
+{
+  std::size_t bytes = 0;
+  for (auto const& column : keys) {
+    if (!cudf::is_fixed_width(column.type())) { continue; }
+    bytes += static_cast<std::size_t>(rows) * cudf::size_of(column.type());
+    if (column.nullable()) { bytes += cudf::bitmask_allocation_size_bytes(rows); }
+  }
+  return bytes;
 }
 
 // Whether the join can take the memory a slot keeps out of the tasks that allocate and free it:
@@ -2564,11 +2578,16 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         }
         // The slot keeps the table after this task ends: lease its memory, so it is not charged to
         // this task. A correlated MARK also keeps a filter over the rows with a NULL IN key, when
-        // there are any, and a copy of their group keys, which is not sized here.
+        // there are any, and a copy of their group keys. The copy's fixed-width columns are sized
+        // here, so a space without room for them refuses the lease before anything is built.
         auto kept_bytes = kept_table_bytes(build_keys.num_rows());
         if (mark_is_correlated()) {
           auto const null_in_keys = correlated_mark_in_key(build_keys).null_count();
-          if (null_in_keys > 0) { kept_bytes += kept_table_bytes(null_in_keys); }
+          if (null_in_keys > 0) {
+            kept_bytes +=
+              kept_table_bytes(null_in_keys) +
+              fixed_width_copy_bytes(correlated_mark_group_keys(build_keys), null_in_keys);
+          }
         }
         build_kept_state(build_space, kept_bytes, stream, [&] {
           // Build into locals and publish them after the sync, so a throw (an OOM retry) leaves no
