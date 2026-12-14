@@ -129,6 +129,101 @@ class AblationTests(unittest.TestCase):
             self.assertEqual(gpu["usage_limit_fraction"], 0.85)
             self.assertNotIn("usage_limit_bytes", gpu)
 
+    def test_all_q9_continuation_skips_exactly_the_nine_prior_attempts(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            study.main(
+                [
+                    "--source-dir",
+                    "/none",
+                    "--input",
+                    "s3://unused/prefix",
+                    "--references",
+                    "/none",
+                    "--output",
+                    "/none",
+                    "--cache-off-all-from",
+                    "/original",
+                    "--continue-after-all-q9-from",
+                    "/stopped-all",
+                    "--dry-run",
+                ]
+            )
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["execution_mode"], "all_cache_off_after_q9")
+        self.assertEqual(plan["requested_measurements"], 57)
+        selected = plan["queries_by_case"]
+        self.assertEqual(
+            selected["gpu-all/no-proactive-no-compression"], list(range(10, 23))
+        )
+        for case in study.cases()[7:9]:
+            self.assertEqual(selected[case["name"]], list(range(1, 23)))
+        with self.assertRaises(ValueError):
+            study.query_selection(study.cases()[:3], True)
+
+    def test_terminal_query_oom_requires_engine_error_and_protocol_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp)
+            (w / "source-config.yaml").write_text("sirius: {}")
+            telemetry = dict(enable_quent=True, output_directory=str(w / "quent"))
+            effective = dict(sirius=dict(telemetry=telemetry))
+            (w / "effective-config.yaml").write_text(yaml.safe_dump(effective))
+            (w / "benchmark/test").mkdir(parents=True)
+            (w / "benchmark/test/config.yml").write_text(yaml.safe_dump(effective))
+            events = [
+                dict(event="duckdb_cache_policy", enable_external_file_cache=False),
+                dict(event="query_begin", query=9, gpu=True),
+            ]
+
+            def save_events():
+                (w / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+
+            save_events()
+            record = dict(
+                directory=str(w),
+                exit_code=1,
+                timed_out=False,
+                query_timeout_s=1800,
+                selected=[9],
+                last_event=dict(event="query_error", phase="measurement", query=9),
+                kernel_tls=dict(correct=True),
+                source_config_sha256=study.sha(w / "source-config.yaml"),
+                environment=dict(SIRIUS_PRE_SQL="SET enable_duckdb_fallback = false;"),
+            )
+            fatal = "Underlying GPU error: GPU pipeline task exceeded maximum retry limit (100): OOM at operator GPU_SCAN"
+            (w / "stdout.log").write_text(fatal)
+            self.assertTrue(study.query_oom_evidence(record, w))
+            record["timed_out"] = True
+            self.assertFalse(study.query_oom_evidence(record, w))
+            record["timed_out"] = False
+            events[0]["enable_external_file_cache"] = True
+            save_events()
+            self.assertFalse(study.query_oom_evidence(record, w))
+            events[0]["enable_external_file_cache"] = False
+            save_events()
+            (w / "stdout.log").write_text("transient OOM retry 1/100")
+            self.assertFalse(study.query_oom_evidence(record, w))
+            (w / "stdout.log").write_text(fatal)
+            record["last_event"]["phase"] = "setup"
+            self.assertFalse(study.query_oom_evidence(record, w))
+
+    def test_engine_oom_has_no_completed_or_timeout_bound_total(self):
+        rows = [
+            dict(query=q, status="success", runtime_s=1.0)
+            for q in range(1, 23)
+            if q != 9
+        ]
+        rows.append(dict(query=9, status="failed", runtime_s=None, query_oom=True))
+        total = study.totals(rows, "failed", query_timeout_s=1800)
+        self.assertEqual(total["reported_sum_s"], "OOM")
+        self.assertEqual(total["oom_queries"], [9])
+        self.assertEqual(total["timeout_queries"], [])
+        self.assertEqual(total["available_sum_s"], 21.0)
+        self.assertIsNone(total["sum_s"])
+        self.assertIsNone(total["requested_lower_bound_s"])
+        rows[-1]["query_oom"] = False
+        self.assertIsNone(study.totals(rows, "failed")["reported_sum_s"])
+
     def test_proactive_pair_selects_only_the_two_32gib_cases(self):
         planned, selected = study.scope(False, proactive_pair=True)
         self.assertEqual(planned, study.cases()[1:3])

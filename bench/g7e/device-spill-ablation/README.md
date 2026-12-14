@@ -195,3 +195,16 @@ means the original baseline budget, rather than changing the usage fraction
 to 1.0. Each case runs Q1–Q22 once with fresh engines and cleared caches,
 external file cache OFF, a 1,800-second timed-query limit and continuation
 after query timeouts. The earlier 32/64 GiB measurements stay unchanged.
+
+If the initial all-budget run stops on the observed Q9 engine retry-exhaustion
+OOM, retain that output unchanged and use `--cache-off-all-from` together with
+`--continue-after-all-q9-from /path/to/failed-all-output` and a new output and
+fresh owned spill directory. This verifies the prior source, inputs, configs,
+Q1–Q8 validations and Q9's terminal engine error. It runs only Q10–Q22 of the
+first condition and Q1–Q22 of each proactive condition: **57 new attempts**.
+The initial nine attempts stay in their original archive and are combined only
+when reporting, so no query is measured twice. The continuation records any
+verified terminal engine retry-exhaustion OOM as `OOM` and continues; it still
+stops on setup, cache/config/kTLS, answer-validation or other unknown failures.
+An OOM has a null successful runtime and no full-suite sum or timeout bound;
+validated-query subtotals are reported separately. It is never called `>1800`.

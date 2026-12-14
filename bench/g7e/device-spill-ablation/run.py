@@ -131,6 +131,72 @@ def clear_scratch(claim):
     return result
 
 
+def query_oom_evidence(record, worker=None):
+    """Recognize a terminal engine retry-exhaustion OOM, never setup/answer errors."""
+    event = record.get("last_event") or {}
+    if (
+        record.get("exit_code") != 1
+        or record.get("timed_out")
+        or record.get("query_timeout_s") != 1800
+        or event.get("event") != "query_error"
+        or event.get("phase") != "measurement"
+        or record.get("selected") != [event.get("query")]
+        or not record.get("kernel_tls", {}).get("correct")
+    ):
+        return False
+    worker = Path(worker or record["directory"])
+    import yaml
+
+    try:
+        original = yaml.safe_load((worker / "source-config.yaml").read_text())
+        effective = yaml.safe_load((worker / "effective-config.yaml").read_text())
+        telemetry = effective["sirius"].pop("telemetry")
+        captures = list(worker.glob("benchmark/*/config.yml"))
+        if len(captures) != 1:
+            return False
+        captured = yaml.safe_load(captures[0].read_text())
+        if (
+            captured["sirius"].pop("telemetry") != telemetry
+            or captured != original
+            or effective != original
+        ):
+            return False
+        if telemetry != dict(
+            enable_quent=True, output_directory=str(Path(record["directory"]) / "quent")
+        ):
+            return False
+        journal = [
+            json.loads(x) for x in (worker / "events.jsonl").read_text().splitlines()
+        ]
+        policies = [x for x in journal if x.get("event") == "duckdb_cache_policy"]
+        begins = [x for x in journal if x.get("event") == "query_begin"]
+        stdout = (worker / "stdout.log").read_text(errors="replace")
+        return bool(
+            len(policies) == len(begins) == 1
+            and policies[0].get("enable_external_file_cache") is False
+            and begins[0].get("gpu") is True
+            and begins[0].get("query") == event.get("query")
+            and not any(x.get("event") == "query_end" for x in journal)
+            and sha(worker / "source-config.yaml") == record.get("source_config_sha256")
+            and "SET enable_duckdb_fallback = false"
+            in record.get("environment", {}).get("SIRIUS_PRE_SQL", "")
+            and "Underlying GPU error: GPU pipeline task exceeded maximum retry limit (100)"
+            in stdout
+            and "OOM at operator" in stdout
+        )
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return False
+
+
+def query_selection(planned, after_all_q9=False):
+    if after_all_q9 and planned != cases()[6:9]:
+        raise ValueError("Q10 continuation requires exactly the all-budget trio")
+    return {
+        c["name"]: list(range(10, 23)) if after_all_q9 and i == 0 else QUERIES
+        for i, c in enumerate(planned)
+    }
+
+
 def totals(records, state, selected=QUERIES, query_timeout_s=600):
     successful = [row for row in records if row["status"] == "success"]
     available = math.fsum(row["runtime_s"] for row in successful)
@@ -138,6 +204,12 @@ def totals(records, state, selected=QUERIES, query_timeout_s=600):
         row["status"] != "success" for row in records
     )
     timeouts = [r for r in records if query_timed_out(r)]
+    ooms = [r for r in records if r.get("query_oom")]
+    oom_complete = (
+        len(records) == len(selected)
+        and bool(ooms)
+        and len(successful) + len(timeouts) + len(ooms) == len(selected)
+    )
     bounded = len(records) == len(selected) and len(successful) + len(timeouts) == len(
         selected
     )
@@ -154,11 +226,16 @@ def totals(records, state, selected=QUERIES, query_timeout_s=600):
         cpu_validated=complete,
         query_timeout_s=query_timeout_s,
         timeout_queries=[r["query"] for r in timeouts],
+        oom_queries=[r["query"] for r in ooms],
         requested_lower_bound_s=lower_bound,
         reported_sum_s=(
-            f">{lower_bound:.6f}"
-            if lower_bound is not None
-            else f"{available:.6f}" if complete else None
+            "OOM"
+            if oom_complete
+            else (
+                f">{lower_bound:.6f}"
+                if lower_bound is not None
+                else f"{available:.6f}" if complete else None
+            )
         ),
     )
 
@@ -207,6 +284,72 @@ def verify_previous(previous, identity, fixed, references, objects, manifest):
     )
 
 
+def verify_all_q9_failure(previous, identity, fixed, references, objects, manifest):
+    """Resume only the observed all-budget Q9 engine OOM, without rerunning Q1–Q9."""
+    proof = json.loads((previous / "provenance.json").read_text())
+    summary = json.loads((previous / "summary.json").read_text())
+    by_name = lambda hashes: {Path(p).name: h for p, h in hashes.items()}
+    if (
+        proof["source_commit"] != PIN
+        or proof["ec2"] != identity
+        or proof["execution_mode"] != "all_cache_off_trio"
+        or proof["query_timeout_s"] != 1800
+        or proof["enable_external_file_cache"] is not False
+        or by_name(proof["fixed_sha256"]) != by_name(fixed)
+        or proof["reference_sha256"] != references
+        or json.loads((previous / "input-inventory.json").read_text()) != objects
+        or (previous / "dataset-manifest.json").read_bytes() != manifest
+    ):
+        raise ValueError(
+            "Failed all-budget run has different source, controls or inputs"
+        )
+    if len(summary["cases"]) != 3 or any(
+        c["status"] not in ("not_started", "skipped_after_failure")
+        for c in summary["cases"][1:]
+    ):
+        raise ValueError("Expected only Q1–Q9 of the first all-budget case")
+    hashes = {}
+    for case in cases()[6:9]:
+        folder = previous / case["name"]
+        if (folder / "config.yaml").read_text() != config_text(case):
+            raise ValueError("Continuation config differs from original all-budget run")
+        files = sorted(folder.glob("q??-result.json"))
+        expected = list(range(1, 10)) if case == cases()[6] else []
+        if [json.loads(f.read_text())["query"] for f in files] != expected:
+            raise ValueError("Unexpected prior query selection")
+        for f in files:
+            row = json.loads(f.read_text())
+            record = row["worker_record"]
+            if record["source_config_sha256"] != sha(folder / "config.yaml"):
+                raise ValueError("Prior worker config fingerprint differs")
+            if row["query"] < 9:
+                if not (
+                    row["status"] == "success"
+                    and row["answer"]["correct"]
+                    and row["gpu"]["correct"]
+                    and row["config_and_quent"]
+                    and row["enable_external_file_cache"] is False
+                ):
+                    raise ValueError("Prior successful query lacks validation")
+            elif not (
+                row["status"] == "failed"
+                and row["runtime_s"] is None
+                and query_oom_evidence(record)
+            ):
+                raise ValueError(
+                    "Q9 did not fail with the expected terminal engine OOM"
+                )
+            hashes[str(f.relative_to(previous))] = sha(f)
+    return dict(
+        output=str(previous),
+        provenance_sha256=sha(previous / "provenance.json"),
+        result_sha256=hashes,
+        completed_queries=list(range(1, 9)),
+        engine_oom_queries=[9],
+        skipped_queries=list(range(1, 10)),
+    )
+
+
 def run_matrix(planned, execute, publish, continue_after_failure=False):
     """Gate later cases unless an explicit experiment permits completed failures."""
     successful = True
@@ -244,6 +387,9 @@ def main(argv=None):
     parser.add_argument("--references", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--continue-after-all-q9-from", type=Path, metavar="FAILED_ALL_OUTPUT"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--continue-q10-q22-from", type=Path, metavar="PREVIOUS_OUTPUT")
     mode.add_argument("--proactive-32gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
@@ -251,6 +397,9 @@ def main(argv=None):
     mode.add_argument("--cache-off-64gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
     mode.add_argument("--cache-off-all-from", type=Path, metavar="PREVIOUS_OUTPUT")
     args = parser.parse_args(argv)
+    after_all_q9 = args.continue_after_all_q9_from is not None
+    if after_all_q9 and args.cache_off_all_from is None:
+        parser.error("--continue-after-all-q9-from requires --cache-off-all-from")
     continuation = args.continue_q10_q22_from is not None
     proactive_pair = args.proactive_32gib_from is not None
     cache_off_trio = bool(
@@ -283,6 +432,13 @@ def main(argv=None):
             else "q10_q22_continuation" if continuation else "gated_matrix"
         )
     )
+    if after_all_q9:
+        execution_mode = "all_cache_off_after_q9"
+    selection = (
+        query_selection(planned, True)
+        if after_all_q9
+        else {c["name"]: selected for c in planned}
+    )
     gated_matrix = not (continuation or tolerate_timeouts)
     if args.dry_run:
         print(
@@ -292,6 +448,8 @@ def main(argv=None):
                     scale_factor=10000,
                     iterations=1,
                     queries=selected,
+                    queries_by_case=selection,
+                    requested_measurements=sum(map(len, selection.values())),
                     execution_mode=execution_mode,
                     query_timeout_s=query_timeout_s,
                     enable_external_file_cache=False,
@@ -364,6 +522,16 @@ def main(argv=None):
             objects,
             manifest_bytes,
         )
+    all_q9_proof = None
+    if after_all_q9:
+        all_q9_proof = verify_all_q9_failure(
+            args.continue_after_all_q9_from.resolve(strict=True),
+            identity,
+            fixed,
+            reference_hashes,
+            objects,
+            manifest_bytes,
+        )
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     (output / "dataset-manifest.json").write_bytes(manifest_bytes)
@@ -377,6 +545,9 @@ def main(argv=None):
             queries=selected,
             execution_mode=execution_mode,
             previous=previous,
+            continuation_from=all_q9_proof,
+            queries_by_case=selection,
+            requested_measurements=sum(map(len, selection.values())),
             continue_after_query_failure=continuation,
             continue_after_query_timeout=tolerate_timeouts,
             cases=planned,
@@ -394,6 +565,9 @@ def main(argv=None):
             query_timeout_s=query_timeout_s,
             enable_external_file_cache=False,
             previous=previous,
+            continuation_from=all_q9_proof,
+            queries_by_case=selection,
+            requested_measurements=sum(map(len, selection.values())),
             ec2=identity,
             dataset=dataset,
             fixed_sha256=fixed,
@@ -448,7 +622,10 @@ def main(argv=None):
             dict(
                 **case,
                 **totals(
-                    rows[case["name"]], states[case["name"]], selected, query_timeout_s
+                    rows[case["name"]],
+                    states[case["name"]],
+                    selection[case["name"]],
+                    query_timeout_s,
                 ),
             )
             for case in planned
@@ -459,12 +636,14 @@ def main(argv=None):
                 cases=summary,
                 execution_mode=execution_mode,
                 queries=selected,
+                queries_by_case=selection,
+                requested_measurements=sum(map(len, selection.values())),
                 gate_passed=gated_matrix and summary[0]["status"] == "complete",
                 matrix_complete=gated_matrix
                 and not campaign_errors
                 and all(c["status"] == "complete" for c in summary),
                 attempted_all_requested_queries=all(
-                    len(r) == len(selected) for r in rows.values()
+                    len(rows[c["name"]]) == len(selection[c["name"]]) for c in planned
                 ),
                 errors=campaign_errors,
                 complete=not campaign_errors
@@ -524,7 +703,7 @@ def main(argv=None):
         runner.storage_for(config)
         states[case["name"]] = "running"
         publish()
-        for q in selected:
+        for q in selection[case["name"]]:
             row = dict(
                 query=q,
                 status="failed",
@@ -656,12 +835,27 @@ def main(argv=None):
                 except (OSError, subprocess.TimeoutExpired) as error:
                     row["kernel_diagnostic_error"] = str(error)
             row["worker_record"] = record
+            row["query_oom"] = bool(
+                after_all_q9
+                and row["status"] != "success"
+                and record
+                and record.get("source_config_sha256") == config_hash
+                and query_oom_evidence(record)
+            )
             if scratch:
                 row["scratch_cleanup"] = clear_scratch(scratch)
             row["reported_runtime_s"] = (
-                f">{query_timeout_s}"
-                if query_timed_out(row)
-                else f"{row['runtime_s']:.6f}" if row["status"] == "success" else None
+                "OOM"
+                if row["query_oom"]
+                else (
+                    f">{query_timeout_s}"
+                    if query_timed_out(row)
+                    else (
+                        f"{row['runtime_s']:.6f}"
+                        if row["status"] == "success"
+                        else None
+                    )
+                )
             )
             rows[case["name"]].append(row)
             save(case_output / f"q{q:02}-result.json", row)
@@ -680,7 +874,7 @@ def main(argv=None):
             )
             if row["status"] != "success" and not continuation:
                 if tolerate_timeouts:
-                    if query_timed_out(row):
+                    if query_timed_out(row) or row["query_oom"]:
                         continue
                     raise ValueError(f"Q{q} non-timeout failure: {row['error']}")
                 return False
