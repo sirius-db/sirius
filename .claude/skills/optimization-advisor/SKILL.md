@@ -40,6 +40,17 @@ followed by query numbers; `bash test/performance/nsys_hotspots.sh --help` shows
 writes a markdown report to stdout; redirect it to a file to keep it. Most report sections start
 with a one-line note on what it answers.
 
+The script reads only NVTX domain 0, but most Sirius ranges are in the named `sirius` domain (see
+[NVTX domains](../profile-analyzer/references/interpretation.md#nvtx-domains-and-attribution)).
+Operators in the `sirius` domain are missing from the hotspot tables, the Priority Matrix and
+kernel attribution. Before ranking targets, use the `sirius` rows of "NVTX Operations by Domain"
+in `nsys_analyze.sh`'s report (`report.md` from `nsys_report.sh`) for the same capture. Those rows
+mix pipeline tasks, `Pipeline <N>: <NAME>` wrappers and nested operator ranges, so rank one kind
+consistently, such as the wrappers, rather than adding rows that cover the same work. The section
+keeps 15 labels per domain; when it shows too few wrappers, query `NVTX_EVENTS` for that
+`domainId` and `eventType = 59` directly, taking the label from `text` or `StringIds.value` via
+`textId`.
+
 ## STEP 3: Validate an Optimization
 
 After implementing a change, measure it with a non-profiled `performance_test.py` run matching the
@@ -64,13 +75,14 @@ grep `src/` for the NVTX string; known misses:
 - `build_filter` → `src/op/dynamic_filter/sirius_physical_build_filter.cpp`
 - `dynamic_filter` → `src/op/scan/sirius_physical_dynamic_filter.cpp`
 
-Rows named `Pipeline <N>: <NAME> (id=<K>)` are the per-operator wrapper ranges from
-`run_one_operator` in `src/pipeline/gpu_pipeline_task.cpp`; the script maps them to `unknown`. Use
-the operator's inner `sirius_physical_*` range, where it has one, to find the code.
+Ranges named `Pipeline <N>: <NAME> (id=<K>)` are the per-operator wrapper ranges from
+`run_one_operator` in `src/pipeline/gpu_pipeline_task.cpp`, in the `sirius` domain. `<NAME>` is the
+operator; use its inner `sirius_physical_*` range, where it has one, to find the code.
 
 A scan hotspot points at different code depending on the data source: parquet scans run through
-`src/op/scan/parquet_gpu_ingestible.cpp`, `.duckdb` tables through
-`src/op/scan/duckdb_native_gpu_ingestible.cpp` (see `sirius_gpu_scan_operator` in
+`src/op/scan/parquet_scan_core.cpp` (`decode_metadata_to_table`, `post_filter_and_project`),
+`.duckdb` tables through `src/op/scan/duckdb_native_gpu_ingestible.cpp` and its decoder
+`src/op/scan/duckdb_native_decoder.cpp` (see `sirius_gpu_scan_operator` in
 [docs/super-sirius/operators.md](../../../docs/super-sirius/operators.md#sirius_gpu_scan_operator--gpu_scan)).
 
 ### Execution Model
@@ -112,7 +124,8 @@ On top of that, prioritize:
 
 ## Output Format
 
-- Start with the Cross-Query Optimization Priority Matrix when several queries were analyzed.
+- Start with the Cross-Query Optimization Priority Matrix when several queries were analyzed,
+  noting the operators it misses in the `sirius` domain (STEP 2).
 - Focus on the top 3-5 targets; for each, say what makes it slow, what to investigate, and link the
   source file.
 - Across queries, highlight operators that consistently dominate.

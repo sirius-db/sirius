@@ -108,10 +108,16 @@ regression or improvement.
 
 ## Reading the Report
 
-All per-query metrics are scoped to the query execution window: first Sirius operator start to
-last operator end. Init (CUDA context creation, `cudaHostAlloc`, cuFile init) and cleanup
-(`cudaFreeHost`, pool destruction) are excluded and shown separately. The section list is in
-`report.md` itself.
+Report scope varies by section. The query window is the span of domain-0 NVTX ranges (see the
+domain caveat below). Execution Time Breakdown splits the trace into init, window and cleanup.
+CUDA Runtime API Hotspots and Host Memory Allocation are limited to the window; the cudaMalloc
+counts and Init/Cleanup Overhead classify calls as before, during or after it. Kernel, memcpy,
+memset, sync and stream sections, and `summary.json`'s `gpu`/`memory` totals other than
+`cuda_malloc_during_query`, cover the whole capture, so init transfers and kernels count as query
+work; GPU utilization divides that whole-capture kernel time by domain-0 spans. Kernel attribution
+uses domain-0 operator ranges. Without domain-0 ranges there is no window: phase attribution is
+unavailable, although `cuda_malloc_during_query` reads 0 and the phase table labels every call
+`during_query`. The section list is in `report.md` itself.
 
 For thresholds and meaning of occupancy limiters, bandwidth, utilization percentages, host and
 device allocation, register spill, NVTX domains and operator attribution, read
@@ -125,7 +131,8 @@ points at I/O/JIT overhead, a small gap at compute. Use non-profiled timings for
 
 1. **Where query time goes**: operator time vs query span. Large gaps are sync waits, memcpy or
    CPU orchestration.
-2. **GPU utilization**: low `kernel_pct_of_query` means the GPU is starved.
+2. **GPU utilization**: compare `kernel_pct_of_query` between runs of the same setup; it is skewed
+   (see the interpretation reference).
 3. **Occupancy hotspots**: low-occupancy kernels that consume significant GPU time.
 4. **Memory transfers**: pageable transfers are orders of magnitude slower than pinned.
 5. **Host allocation**: `cudaHostAlloc` during the query window.

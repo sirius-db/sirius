@@ -162,10 +162,15 @@ The harness's `--data-source` and `--pin` are distinct from the legacy
 
 To confirm a `gpu` or `host` pinned run hit the cache, check the per-query Sirius log for an
 `[sirius_scan_manager] assigned pinned entry '<name>' to operator '<id>'` line for each scan
-operator, matched by operator ID; a scan operator without one read from disk. A `cannot serve
-operator` line only means the next pinned entry is tried, and an entry missing a requested column
-is skipped without a log line. `--pin parquet` serves resident column-chunk bytes through the
-ordinary scan path and logs no assignment line; see the README's `--pin parquet` section.
+operator, matched by operator ID within the same iteration. The file can hold several iterations
+and IDs restart per plan; each iteration starts at the `QueryBegin: ... SQL:` line carrying the
+benchmark query's SQL, not at control statements such as `CALL pin_table` or at
+`QueryBegin: transparent_execution`. A scan operator without one in that iteration got no decoded
+pin and took the ordinary scan path.
+A `cannot serve operator` line only means the next pinned entry is tried, and an entry missing a
+requested column is skipped without a log line. `--pin parquet` serves resident column-chunk bytes
+through the ordinary scan path and logs no assignment line; see the README's `--pin parquet`
+section.
 
 `--profile cold` evicts dataset files with `posix_fadvise(DONTNEED)`, a hint the filesystem may
 ignore; pinned data stays resident and S3 input is not evicted. Report these limits with cold

@@ -30,12 +30,10 @@ Read this when interpreting the `report.md` / `summary.json` produced by `nsys_a
 
 ## GPU utilization
 
-- `kernel_pct_of_query`: kernel time / query execution span (excludes init/cleanup). 40-60% is
-  typical; the rest is CPU orchestration, sync waits and memcpy. Below 30% suggests the GPU is
-  starved (CPU-, sync- or I/O-bound).
-- `kernel_pct_of_ops`: kernel time / Sirius operator time. Above 100% means kernels overlap CPU
-  operator orchestration (normal with async execution). Low values suggest CPU-side bottlenecks
-  inside operators.
+- `kernel_pct_of_query`: whole-capture kernel time / query window span. Init kernels, overlapping
+  kernels and an incomplete domain-0 window skew it, so compare it between runs of the same setup
+  rather than against fixed thresholds, including the multi-query report's starvation labels.
+- `kernel_pct_of_ops`: whole-capture kernel time / domain-0 operator time, with the same skew.
 - Stream `busy_pct`: low busy% across many streams means fine-grained parallelism; high busy% on
   few streams means load imbalance.
 
