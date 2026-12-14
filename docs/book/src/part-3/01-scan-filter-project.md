@@ -13,7 +13,7 @@ order key, its line number and its revenue, defined as `l_extendedprice * (1 - l
 Start with one worker, `local[1]`, reading every lineitem file.
 
 ```text
-Plan "q1_shipped_revenue" (joined)
+Plan "q1_shipped_revenue"
 worker sets: local[1]
 Output "result" on local[1]
 └─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
@@ -73,13 +73,13 @@ fn revenue_of(rel: &Relation) -> Result<Expression, PlanError> {
 The literal `1` is a `decimal(15,2)`, the type of `l_discount`, because Sirius never converts an
 operand ([No implicit conversion](../part-1/04-schemas-and-expressions.md#no-implicit-conversion)).
 
-The scan is the first distribution decision: it runs on `compute[4]`, and
+The scan is the first distribution decision: it runs on the four-worker set, and
 `Shards::files_round_robin()` says which worker reads which file.
 
 ```cpp
 Result<Plan> q1(const Example& ex) {
   SIRIUS_TRY(scan, Relation::scan(ex.lineitem,
-      ScanOptions::on(ex.compute)
+      ScanOptions::on(ex.four)
           .with_columns({"l_orderkey", "l_linenumber", "l_extendedprice",
                          "l_discount", "l_shipdate"})
           .with_shards(Shards::files_round_robin())));
@@ -88,7 +88,7 @@ Result<Plan> q1(const Example& ex) {
 ```rust
 fn q1(ex: &Example) -> Result<Plan, PlanError> {
     let scan = Relation::scan(&ex.lineitem,
-        ScanOptions::on(&ex.compute)
+        ScanOptions::on(&ex.four)
             .with_columns(&["l_orderkey", "l_linenumber", "l_extendedprice",
                             "l_discount", "l_shipdate"])
             .with_shards(Shards::files_round_robin()))?;
@@ -96,7 +96,7 @@ fn q1(ex: &Example) -> Result<Plan, PlanError> {
 ```
 
 The filter and the projection are the same as on one worker. Their rows sit on four workers, so
-the second distribution decision is a gather exchange to `head#0`.
+the second distribution decision is a gather exchange to the one-worker set.
 
 ```cpp
   SIRIUS_TRY(shipped, shipped_by_cutoff(scan));
@@ -106,7 +106,7 @@ the second distribution decision is a gather exchange to `head#0`.
   columns.push_back(revenue.named("revenue"));
   SIRIUS_TRY(projected, filtered.project(std::move(columns)));
 
-  SIRIUS_TRY(gathered, projected.exchange(Exchange::gather(ex.head)));
+  SIRIUS_TRY(gathered, projected.exchange(Exchange::gather(ex.one)));
   return Plan::from_root(gathered);
 }
 ```
@@ -118,133 +118,97 @@ the second distribution decision is a gather exchange to `head#0`.
     columns.push(revenue.named("revenue"));
     let projected = filtered.project(columns)?;
 
-    let gathered = projected.exchange(&Exchange::gather(&ex.head, GatherOrder::any()))?;
+    let gathered = projected.exchange(&Exchange::gather(&ex.one, GatherOrder::any()))?;
     Plan::from_root(&gathered, "result")
 }
 ```
 
 `Plan::from_root` adds `Output "result"` on the root's worker set, which after the gather is
-`head[1]`. In C++ the gather order defaults to `GatherOrder::any()`; Rust spells it out.
+the one-worker set. In C++ the gather order defaults to `GatherOrder::any()`; Rust spells it out.
 
-## The joined plan
+## The four-worker plan
 
 ```text
-Plan "q1_shipped_revenue" (joined)
-worker sets: head[1], compute[4]
-Output "result" on head[1]
-└─ Exchange x1 gather -> head[1]
+Plan "q1_shipped_revenue"
+worker sets: set0[1], set1[4]
+Output "result" on set0[1]
+└─ Exchange x1 gather -> set0[1]
    └─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
       └─ Filter l_shipdate <= 1998-09-02
          └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-                          on compute[4]  shards=files_round_robin
+                          on set1[4]  shards=files_round_robin
 ```
 
-The distribution, from the scan up:
+`set0[1]` is the one-worker set and `set1[4]` the four-worker set, numbered in the order they first
+appear from the root. The distribution, from the scan up:
 
-- The `Scan` produces `arbitrary(compute[4])`: each row is on exactly one compute worker, with no
+- The `Scan` produces `arbitrary(set1[4])`: each row is on exactly one of the four workers, with no
   promise about which.
 - `Filter` and `Project` stream and keep that distribution. They run where their input is, so
   they need no `on` annotation.
-- `Exchange x1 gather -> head[1]` moves every row to `head#0`. Its output is `single(head[1])`.
-- `Output "result" on head[1]` delivers one reader, to the process that hosts `head#0`.
+- `Exchange x1 gather -> set0[1]` moves every row to `set0#0`. Its output is `single(set0[1])`.
+- `Output "result" on set0[1]` delivers one reader to your program.
 
 Compared with the single-worker plan, the worker sets changed and one `Exchange` was added.
 
-## Stages
-
-Cutting the plan at its one exchange gives two stages (see [Stages fall out of the
-plan](../part-2/04-ports-and-bindings.md#stages-fall-out-of-the-plan)): `S1` below `x1`, and the
-output stage `S2`.
-
-```mermaid
-flowchart LR
-  subgraph S1["S1 · compute[4]"]
-    S1n["Scan lineitem → Filter → Project"]
-  end
-  subgraph S2["S2 · head[1]"]
-    S2n["Output result"]
-  end
-  S1 -->|"x1 gather"| S2
-```
-
-In the split form, `x1` becomes an `ExchangeSink` at the root of `S1` and an `ExchangeSource` in
-`S2`:
-
-```text
-Plan "q1_shipped_revenue" (split)
-worker sets: head[1], compute[4]
-Stage S1 on compute[4]
-ExchangeSink x1 gather -> S2 [head#0]
-└─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
-   └─ Filter l_shipdate <= 1998-09-02
-      └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-                       on compute[4]  shards=files_round_robin
-Stage S2 on head[1]
-Output "result"
-└─ ExchangeSource x1 <- S1 senders=[compute#0..3]
-```
-
-The source lists its senders, so `head#0` is done receiving after four end-of-stream messages, one
-per compute worker. A worker that filtered out every row still sends one (see [The exchange
+`set0#0` is done receiving on `x1` after four end-of-stream messages, one per worker of `set1[4]`.
+A worker that filtered out every row still sends one (see [The exchange
 protocol](../part-2/03-exchanges.md#the-exchange-protocol)).
 
-## One worker's view
+### Which worker reads which file
 
-The instance form shows what one worker does, with concrete files and destinations.
+File `i` goes to worker `i mod 4`, so `set1#2` reads files 2, 6, 10 and so on up to 254. The lists
+are fixed when the plan is built, and the fingerprint covers them (see [Putting a scan on a
+set](../part-2/02-workers-and-scans.md#putting-a-scan-on-a-set)). `with_shards(true)` prints them:
 
 ```cpp
-  std::cout << plan.explain(ExplainOptions::instance(ex.compute.at(2)));
+  std::cout << plan.explain(ExplainOptions::defaults().with_shards(true));
 ```
 ```rust
-    println!("{}", plan.explain(&ExplainOptions::instance(ex.compute.at(2))));
+    println!("{}", plan.explain(&ExplainOptions::default().with_shards(true)));
 ```
 
 ```text
-Plan "q1_shipped_revenue" (instance compute#2)
-worker sets: head[1], compute[4]
-Stage S1 instance compute#2
-ExchangeSink x1 gather -> [head#0]
-└─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
-   └─ Filter l_shipdate <= 1998-09-02
-      └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-                       files=[2, 6, 10, ..., 254] (64 of 256)
+         └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
+                          on set1[4]  shards=files_round_robin
+                          set1#0: files=[0, 4, 8, ..., 252] (64 of 256)
+                          set1#1: files=[1, 5, 9, ..., 253] (64 of 256)
+                          set1#2: files=[2, 6, 10, ..., 254] (64 of 256)
+                          set1#3: files=[3, 7, 11, ..., 255] (64 of 256)
 ```
-
-File `i` goes to worker `i mod 4`, which gives `compute#2` this list. The list was fixed when the
-plan was built, and the fingerprint covers it (see [Putting a scan on a
-set](../part-2/02-workers-and-scans.md#putting-a-scan-on-a-set)). The instance prints the
-same text on host B of the cluster and on a single machine.
 
 ## Alternatives and trade-offs
 
 ### Partitioned output: four readers instead of one
 
 A gather suits one consumer that wants the whole result. To write each worker's rows to its own
-file, or to feed four consumers in parallel, skip the gather and put the `Output` on `compute[4]`:
+file, or to feed four consumers in parallel, skip the gather and put the `Output` on the four-worker
+set. It is the only set left, so it prints as `set0[4]`:
 
 ```text
-Plan "q1_shipped_revenue" (joined)
-worker sets: compute[4]
-Output "result" on compute[4]
+Plan "q1_shipped_revenue"
+worker sets: set0[4]
+Output "result" on set0[4]
 └─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
    └─ Filter l_shipdate <= 1998-09-02
       └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-                       on compute[4]  shards=files_round_robin
+                       on set0[4]  shards=files_round_robin
 ```
 
 Call `Plan::from_root(projected)` before adding the gather. With local bindings, `start()`
-returns four readers, each tagged with its worker. A program writing four output files can drain
-the streams concurrently, writing each batch to the file for that worker. Once all streams end,
-`wait()` reports whether the execution succeeded. [End of stream is not success](../part-1/06-prepare-and-execute.md#end-of-stream-is-not-success)
+returns four readers, each tagged with its worker, `set0#0` to `set0#3`. A program writing four
+output files can drain the streams concurrently, writing each batch to the file for that worker.
+Once all streams end, `wait()` reports whether the execution succeeded.
+[End of stream is not success](../part-1/06-prepare-and-execute.md#end-of-stream-is-not-success)
 
 The result shape is part of the plan, so `explain()` shows it and the fingerprint covers it.
 [Routing moves into the plan](../part-2/01-everything-in-the-plan.md#routing-moves-into-the-plan)
 lists the shapes.
 
-On the cluster, only a process that hosts an `Output` worker gets readers (see [Readers go where
-the Output lives](../part-2/04-ports-and-bindings.md#readers-go-where-the-output-lives)). With
-the gather that is host A, which hosts `head#0`. With partitioned output, each host gets readers
-for its own two compute workers.
+All readers are in the process that runs the plan (see [Readers go where the Output
+lives](../part-2/04-ports-and-bindings.md#readers-go-where-the-output-lives)). Across processes,
+only a plan with an `Output` gives readers. To read each process's rows where they were produced,
+give each process's plan its own `Output`; the plans then need no ports at all.
 
 ### Pushing the filter into the scan
 
@@ -266,12 +230,12 @@ and returns a new plan:
 The scan gains a `pushed=` line. Nothing else changes:
 
 ```text
-Output "result" on head[1]
-└─ Exchange x1 gather -> head[1]
+Output "result" on set0[1]
+└─ Exchange x1 gather -> set0[1]
    └─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
       └─ Filter l_shipdate <= 1998-09-02
          └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
-                          on compute[4]  shards=files_round_robin
+                          on set1[4]  shards=files_round_robin
                           pushed=l_shipdate <= 1998-09-02
 ```
 
@@ -280,10 +244,8 @@ match, but need not drop every non-matching row, so the plan is exact only with 
 it. The rewrite never adds, removes or changes an `Exchange`.
 
 Preparation never applies a rewrite for you: to run with the pushed predicate, prepare the pushed
-plan. On the cluster, every process applies the same rewrite before it prepares, so all get the
-same fingerprint (see [Every process prepares the same
-plan](../part-2/04-ports-and-bindings.md#every-process-prepares-the-same-plan)). `prepared.plan()`
-returns the plan you passed in, pushed predicate included:
+plan. A host that runs a query as plans in several processes applies the rewrite to each plan it
+wants pushed. `prepared.plan()` returns the plan you passed in, pushed predicate included:
 
 ```cpp
   SIRIUS_TRY(prepared, context.prepare(pushed, Bindings::local()));
@@ -307,8 +269,9 @@ returns the plan you passed in, pushed predicate included:
   result row. It suits a small table that every worker needs, as in the
   [broadcast join](03-broadcast-join.md) chapter.
 
-A host that plans its own scan ranges, one instance at a time, passes them with `Shards::splits`
-(see [Under someone else's scheduler](../part-4/02-starrocks.md)).
+A host that plans its own scan ranges passes them with `Shards::splits`. The plan reads exactly
+those splits, dealt round-robin over its workers (see [Under someone else's
+scheduler](../part-4/02-starrocks.md)).
 
 ### Ordered arrival
 
@@ -317,10 +280,9 @@ senders as they arrive. [Gather](../part-2/03-exchanges.md#gather) covers
 `GatherOrder::by_worker()` and `GatherOrder::merge(keys)`, and the [sort
 chapter](06-sort-top-n-and-limit.md) uses both.
 
-## On one machine with four GPUs
+## Running it
 
-The same plan runs on the four-GPU machine from [Two
-deployments](00-running-example.md#two-deployments). Only the bindings change:
+Prepare the plan with `Bindings::local()` on the machine with four GPUs:
 
 ```cpp
   SIRIUS_TRY(plan, q1(ex));
@@ -333,25 +295,124 @@ deployments](00-running-example.md#two-deployments). Only the bindings change:
     let result = prepared.collect()?;
 ```
 
-Only `x1`'s transport differs from the cluster. From `compute#0` to `head#0` the bytes stay on
-GPU 0, which the two workers share. From `compute#1..3` they are copied between GPUs in one
-process. On the cluster, `compute#2` and `compute#3` send over the network instead. The transport
-for each pair of endpoints comes from the bindings and never changes the result.
+`Bindings::local()` puts `set1#k` on GPU `k` and `set0#0` on GPU 0 (see [One process, or
+two](00-running-example.md#one-process-or-two)). From `set1#0` to `set0#0` the bytes stay on GPU 0,
+which the two workers share. From `set1#1..3` they are copied between GPUs in the process. The
+copies never change the result.
+
+## Across two processes
+
+On two machines with two GPUs each, the host writes three plans
+([One process, or two](00-running-example.md#one-process-or-two)):
+
+- `q1_scan_side` in process A: scan files 0 to 127 on two workers, filter, project, and send the
+  rows on the gather sink port `x1` as senders 0 and 1.
+- `q1_scan_side` in process B: the same over files 128 to 255, as senders 2 and 3.
+- `q1_result_side` in process A: receive the rows on the gather source port `x1` and hold the
+  `Output`.
+
+`q1_rows(lineitem, set)` stands for Q1's scan, filter and projection from [Building
+it](#building-it), on the given set. The scan side ends in a sink port. Its contract says gather,
+four senders in all, and this plan's first sender position:
+
+```cpp
+Result<Plan> q1_scan_side(const HalfExample& half, std::uint32_t first_sender) {
+  SIRIUS_TRY(projected, q1_rows(half.lineitem, half.two));
+
+  SIRIUS_TRY(x1, ExchangeId::create(1));
+  auto to_one = PortMode::gather(GatherOrder::any());
+  SIRIUS_TRY(x1_out, PortContract::builder(to_one).senders(4).first_sender(first_sender).sink());
+  SIRIUS_TRY(sink, projected.exchange_sink(x1, x1_out));
+  return Plan::create({sink});
+}
+```
+```rust
+fn q1_scan_side(half: &HalfExample, first_sender: u32) -> Result<Plan, PlanError> {
+    let projected = q1_rows(&half.lineitem, &half.two)?;
+
+    let x1 = ExchangeId::try_new(1)?;
+    let to_one = PortMode::gather(GatherOrder::any());
+    let x1_out = PortContract::builder(&to_one).senders(4).first_sender(first_sender).sink()?;
+    let sink = projected.exchange_sink(x1, &x1_out)?;
+    Plan::try_new(vec![sink], vec![])
+}
+```
+
+Process A builds it with `first_sender` 0, and process B with 2. B's plan prints:
+
+```text
+Plan "q1_scan_side"
+worker sets: set0[2]
+ports: x1 out
+ExchangeSink x1 gather -> port  senders=2..3/4
+└─ Project [l_orderkey, l_linenumber, revenue = l_extendedprice * (1 - l_discount)]
+   └─ Filter l_shipdate <= 1998-09-02
+      └─ Scan lineitem [l_orderkey, l_linenumber, l_extendedprice, l_discount, l_shipdate]
+                       on set0[2]  shards=files_round_robin
+```
+
+The result side starts at a source port with the same mode and sender count. `rows` is the schema
+of the projected rows; the host has it from building the scan side, as `projected.schema()`.
+
+```cpp
+Result<Plan> q1_result_side(const HalfExample& half, const Schema& rows) {
+  SIRIUS_TRY(x1, ExchangeId::create(1));
+  auto to_one = PortMode::gather(GatherOrder::any());
+  SIRIUS_TRY(x1_in, PortContract::builder(to_one).senders(4).source());
+  SIRIUS_TRY(received, Relation::exchange_source(x1, rows, x1_in, half.one));
+  return Plan::from_root(received);
+}
+```
+```rust
+fn q1_result_side(half: &HalfExample, rows: &Schema) -> Result<Plan, PlanError> {
+    let x1 = ExchangeId::try_new(1)?;
+    let to_one = PortMode::gather(GatherOrder::any());
+    let x1_in = PortContract::builder(&to_one).senders(4).source()?;
+    let received = Relation::exchange_source(x1, rows, &x1_in, &half.one)?;
+    Plan::from_root(&received, "result")
+}
+```
+
+```text
+Plan "q1_result_side"
+worker sets: set0[1]
+ports: x1 in
+Output "result" on set0[1]
+└─ ExchangeSource x1 gather <- 4 senders  on set0[1]
+```
+
+The host gives all three plans the same execution id and connects `x1`: both sink ports lead to
+the source port in process A. Process A runs two plans on its two GPUs. The host may submit
+`q1_result_side` first: its source port waits for first contact, and its task yields until rows
+arrive.
+
+At first contact, the source port compares its contract with each sink port's: the schema, gather
+mode, four senders, `pipelined`. The two sinks claim sender positions 0 and 1, and 2 and 3, so the
+edge is complete. Had process B's projection kept `l_shipdate`, the schemas would differ, and both
+ends would fail with `binding_mismatch` before any row crossed.
+
+`set0#0` of the result side is done after four ends of stream, one per sender, and process A reads
+the result from its one reader. The scan sides have no `Output`; their `wait()` returns once their
+workers have sent their rows.
+
+If process B's plan fails, the result side fails at `x1`, and process A's scan side sees its port
+close. The host decides whether to rerun the query, with a new execution id
+([Failure and recovery](../part-2/04-ports-and-bindings.md#failure-and-recovery)).
 
 ## What the engine does
 
-On each worker, stage `S1` runs as one chain of streaming engine operators. A `GPU_SCAN` source
-decodes each split into GPU columns. The Parquet path already skips row groups by footer
-statistics and can apply a row filter during decode, keeping the full predicate as a residual.
-`FILTER` and `PROJECTION` stream batch by batch, and `PROJECTION` passes `l_orderkey` and
-`l_linenumber` through without copying.
+On each worker of the four-worker set, the part below `x1` runs as one chain of streaming engine
+operators. A `GPU_SCAN` source decodes each split into GPU columns. The Parquet path already skips
+row groups by footer statistics and can apply a row filter during decode, keeping the full
+predicate as a residual. `FILTER` and `PROJECTION` stream batch by batch, and `PROJECTION` passes
+`l_orderkey` and `l_linenumber` through without copying.
 
 Within a process, the scan manager coalesces row groups and schedules work across GPUs.
 Across ranks, upstream's distributed planner assigns byte ranges for eligible local files and
 assigns remote files by rank. Q1 instead fixes a per-worker file list when it builds the scan.
 [Upstream scan splitting](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#the-plan-rewrite)
 
-`x1` lowers by endpoint pair: a hand-off on the same device, a copy between GPUs in one process,
-and the exchange sink and source operators across processes. `Output` lowers to the result sink
-that feeds your `BatchReader`. See [From plan to pipelines](../part-5/01-from-plan-to-pipelines.md)
-and [Exchanges in the engine](../part-5/02-exchanges-in-the-engine.md).
+`x1` lowers to a hand-off on the same GPU or a copy between GPUs. A port to another process lowers
+to the exchange sink and source operators. `Output` lowers to the result sink that feeds your
+`BatchReader`. See [From plan to pipelines](../part-5/01-from-plan-to-pipelines.md) and
+[Exchanges in the engine](../part-5/02-exchanges-in-the-engine.md).
