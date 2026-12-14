@@ -19,6 +19,7 @@
 #include "cudf/hugeint_carrier.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/key_preparation.hpp"
 
@@ -30,6 +31,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -289,6 +291,18 @@ partitioned_table partition_rows(const cucascade::read_only_data_batch& input,
   return result;
 }
 
+/// The characters in the STRING columns of @p view, read from their offsets on @p stream.
+std::size_t string_chars(cudf::table_view const& view, ::cuda::stream_ref stream)
+{
+  std::size_t chars = 0;
+  for (auto const& column : view) {
+    if (column.type().id() == cudf::type_id::STRING) {
+      chars += static_cast<std::size_t>(cudf::strings_column_view(column).chars_size(stream));
+    }
+  }
+  return chars;
+}
+
 /// The column types of @p view that decide whether tables can be concatenated: a dictionary
 /// carrier counts as the STRING it stands for, since concatenate_carriers() reconciles the two.
 std::vector<cudf::data_type> concatenation_schema(cudf::table_view const& view)
@@ -343,7 +357,8 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
-  uint32_t seed)
+  uint32_t seed,
+  std::size_t max_string_chars)
 {
   if (inputs.empty()) { throw std::runtime_error("`hash_partition()` needs an input batch"); }
   auto const mr = memory_space.get_default_allocator();
@@ -361,6 +376,14 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
   }
 
   constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+  // The sizes the inputs were grouped by can be estimates (a projection's view reports an average
+  // for each STRING column), so the characters are checked here. The reordered copies know their
+  // size: when that is under the limit no output can pass it, and no offset is read.
+  std::size_t copied_bytes = 0;
+  for (auto const& input : partitioned) {
+    copied_bytes = memory::saturating_add(copied_bytes, input.table->alloc_size());
+  }
+  bool const measure_chars = copied_bytes > max_string_chars;
   std::vector<partitioned_batch> output_batches;
   output_batches.reserve(num_partitions);
   for (int partition = 0; partition < num_partitions; ++partition) {
@@ -371,6 +394,7 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
       std::vector<cudf::data_type> schema;
       std::vector<cudf::table_view> rows;
       std::size_t num_rows = 0;
+      std::size_t chars    = 0;
     };
     std::vector<pending_output> pending;
     bool emitted = false;
@@ -384,6 +408,7 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
          make_data_batch(std::move(table), memory_space, stream, telemetry_info)});
       output.rows.clear();
       output.num_rows = 0;
+      output.chars    = 0;
       emitted         = true;
     };
     for (auto const& input : partitioned) {
@@ -392,21 +417,28 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
       auto schema = concatenation_schema(view);
       auto match  = std::ranges::find(pending, schema, &pending_output::schema);
       if (match == pending.end()) {
-        pending.push_back({std::move(schema), {}, 0});
+        pending.push_back({std::move(schema), {}, 0, 0});
         match = std::prev(pending.end());
       }
-      auto const view_rows = static_cast<std::size_t>(view.num_rows());
-      // A destination with more rows than one cuDF column holds gets them in several batches.
-      if (!match->rows.empty() && view_rows > row_limit - match->num_rows) { emit(*match); }
+      auto const view_rows  = static_cast<std::size_t>(view.num_rows());
+      auto const view_chars = measure_chars ? string_chars(view, stream) : std::size_t{0};
+      // A destination with more rows than one cuDF column holds, or more characters than a strings
+      // column addresses with 32-bit offsets, gets them in several batches.
+      if (!match->rows.empty() &&
+          (view_rows > row_limit - match->num_rows ||
+           view_chars > max_string_chars - std::min(match->chars, max_string_chars))) {
+        emit(*match);
+      }
       match->rows.push_back(view);
       match->num_rows += view_rows;
+      match->chars += view_chars;
     }
     for (auto& output : pending) {
       if (!output.rows.empty()) { emit(output); }
     }
     // A destination no input has rows for still gets its (empty) batch, as with one input.
     if (!emitted) {
-      pending_output empty{{}, {partitioned.front().partitions[partition]}, 0};
+      pending_output empty{{}, {partitioned.front().partitions[partition]}, 0, 0};
       emit(empty);
     }
   }

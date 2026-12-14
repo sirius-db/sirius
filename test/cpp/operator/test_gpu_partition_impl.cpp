@@ -24,10 +24,14 @@
 #include "utils/data_utils.hpp"
 #include "utils/utils.hpp"
 
+#include <cudf/strings/strings_column_view.hpp>
+
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <map>
+#include <string>
 
 using namespace sirius;
 using namespace cucascade;
@@ -382,6 +386,77 @@ TEST_CASE("Hash partition of several batches gives a partition without rows an e
   }
   CHECK(rows == 14);
   CHECK(empty >= 14);
+}
+
+TEST_CASE("Hash partition of several batches starts another batch at the strings limit",
+          "[operator][hash_partition]")
+{
+  auto* mem_space                     = get_shared_mem_space();
+  auto const stream                   = cudf::get_default_stream();
+  constexpr int rows_per_batch        = 40;
+  constexpr std::size_t string_length = 100;
+  constexpr std::size_t batch_chars   = rows_per_batch * string_length;
+  // Three batches of [key = 0, text]: every row belongs to one partition.
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  for (char const letter : {'a', 'b', 'c'}) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<int64_t>>(std::vector<int64_t>(rows_per_batch, 0)));
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<sirius::test::operator_utils::string_tag>>(
+        std::vector<std::string>(rows_per_batch, std::string(string_length, letter))));
+    inputs.push_back(sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                             *mem_space,
+                                             stream,
+                                             sirius::telemetry::batch_telemetry_info{}));
+  }
+  // The characters of each output that has rows, in output order.
+  auto const output_chars = [&](std::size_t max_string_chars) {
+    std::vector<cucascade::read_only_data_batch> locked;
+    for (auto const& input : inputs) {
+      locked.push_back(input->to_read_only());
+    }
+    auto const outputs = gpu_partition_impl::hash_partition(
+      locked, {0}, {}, 2, stream, *mem_space, {}, cudf::DEFAULT_HASH_SEED, max_string_chars);
+    std::vector<std::size_t> chars;
+    std::size_t rows = 0;
+    std::map<char, std::size_t> letters;
+    std::size_t rows_partition = outputs.size();
+    for (auto const& output : outputs) {
+      auto const view = sirius::get_cudf_table_view(*output.batch);
+      if (view.num_rows() == 0) { continue; }
+      // All rows are in one partition.
+      if (rows_partition == outputs.size()) { rows_partition = output.partition; }
+      CHECK(output.partition == rows_partition);
+      rows += static_cast<std::size_t>(view.num_rows());
+      auto const text = cudf::strings_column_view(view.column(1));
+      std::vector<char> host(static_cast<std::size_t>(text.chars_size(stream)));
+      REQUIRE(
+        cudaMemcpy(host.data(), text.chars_begin(stream), host.size(), cudaMemcpyDeviceToHost) ==
+        cudaSuccess);
+      chars.push_back(host.size());
+      for (char const letter : host) {
+        ++letters[letter];
+      }
+    }
+    // Every row leaves once, whatever the batches.
+    CHECK(rows == 3 * rows_per_batch);
+    CHECK(letters ==
+          std::map<char, std::size_t>{{'a', batch_chars}, {'b', batch_chars}, {'c', batch_chars}});
+    // The other partition still gets its empty batch.
+    CHECK(outputs.size() == chars.size() + 1);
+    return chars;
+  };
+
+  using chars = std::vector<std::size_t>;
+  // Far from the default limit: the three batches' rows leave as one batch.
+  CHECK(output_chars(std::numeric_limits<cudf::size_type>::max()) == chars{3 * batch_chars});
+  // Room for two batches' characters: the third starts another batch.
+  CHECK(output_chars(2 * batch_chars) == chars{2 * batch_chars, batch_chars});
+  CHECK(output_chars(3 * batch_chars - 1) == chars{2 * batch_chars, batch_chars});
+  CHECK(output_chars(batch_chars) == chars{batch_chars, batch_chars, batch_chars});
+  // One input's rows are never cut: a batch over the limit alone leaves whole, as with one input.
+  CHECK(output_chars(batch_chars - 1) == chars{batch_chars, batch_chars, batch_chars});
 }
 
 TEST_CASE("Hash partition of a batch with no rows", "[operator][hash_partition]")

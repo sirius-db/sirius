@@ -501,9 +501,10 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   // n times as many smaller ones: an exchange cuts every batch of its producer into one piece per
   // worker before they arrive here. The inputs of one task are instead taken up to
   // concat_batch_bytes, and their rows of one partition leave as one batch.
-  // The cap keeps the characters of a group's STRING columns under the size where cuDF moves a
-  // strings column to 64-bit offsets. It does not bound a dictionary carrier that
-  // concatenate_carriers() decodes: its strings can be larger than the group.
+  // The cap aims to keep the characters of a group's STRING columns under the size where cuDF
+  // moves a strings column to 64-bit offsets. A batch's size can be an estimate (a projection's
+  // view), so hash_partition() checks the characters again. Neither bounds a dictionary carrier
+  // that concatenate_carriers() decodes: its strings can be larger than the group.
   auto const group_bytes =
     std::min<uint64_t>(operator_options().concat_batch_bytes,
                        static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()));
