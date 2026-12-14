@@ -107,7 +107,9 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
  * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
  * the footer of every bound Parquet file and compares it with the plan's schema. A required field
  * must be REQUIRED in the file.
- * Execution checks each file again when it opens it.
+ * Execution checks each file again when it opens it. Successful preparation establishes support
+ * for the plan's node kinds, bound sources and expressions. Start builds and dispatches the
+ * operators using those bindings. Admission and file-open failures are reported by wait.
  *
  * All arguments except out_error are required; context, plan, bindings and options are
  * borrowed for the call. out_prepared is cleared before work and must not hold an unreleased

@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "c_api/error_internal.hpp"
+#include "c_api/execution_internal.hpp"
 #include "c_api/prepare_internal.hpp"
 #include "data/data_batch_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
@@ -26,13 +27,17 @@ struct execution_counts {
 class discard_sink final : public op::sirius_physical_operator {
  public:
   discard_sink(duckdb::unique_ptr<op::sirius_physical_operator> input,
-               std::shared_ptr<execution_counts> counts)
+               std::shared_ptr<execution_counts> counts,
+               batch_observer observe)
     : sirius_physical_operator(
         op::SiriusPhysicalOperatorType::DISCARD_SINK, input->types, input->estimated_cardinality),
-      counts_(std::move(counts))
+      counts_(std::move(counts)),
+      observe_(std::move(observe))
   {
     children.push_back(std::move(input));
   }
+
+  void set_stop_token(std::stop_token stop) noexcept { stop_ = std::move(stop); }
 
   bool is_sink() const override { return true; }
   OrderPreservationType output_order_preservation() const override
@@ -54,12 +59,13 @@ class discard_sink final : public op::sirius_physical_operator {
     return input.forward_with_read_only_locks(input.get_position());
   }
 
-  void sink(const op::operator_data& data, ::cuda::stream_ref) override
+  void sink(const op::operator_data& data, ::cuda::stream_ref stream) override
   {
     const auto& input = dynamic_cast<const op::pipelineable_operator_data&>(data);
     uint64_t rows     = 0;
     for (const auto& batch : input.get_read_only_batches()) {
       rows += get_cudf_table_view(batch).num_rows();
+      if (observe_) observe_(batch, stream, stop_);
     }
     counts_->rows.fetch_add(rows, std::memory_order_relaxed);
     counts_->batches.fetch_add(input.get_data_batches().size(), std::memory_order_relaxed);
@@ -69,6 +75,8 @@ class discard_sink final : public op::sirius_physical_operator {
 
  private:
   std::shared_ptr<execution_counts> counts_;
+  batch_observer observe_;
+  std::stop_token stop_;
 };
 
 sirius_status execution_status(transparent::late_failure_cause cause)
@@ -95,10 +103,11 @@ struct sirius_execution {
   std::jthread worker;
 };
 
-sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
-                                         sirius_execution** out_execution,
-                                         sirius_batch_reader** out_reader,
-                                         sirius_error** error) noexcept
+sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prepared,
+                                                     sirius_execution** out_execution,
+                                                     sirius_batch_reader** out_reader,
+                                                     sirius_error** error,
+                                                     batch_observer observe) noexcept
 {
   using namespace sirius;
   using namespace sirius::c_api;
@@ -117,7 +126,8 @@ sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
     auto execution     = std::make_unique<sirius_execution>();
     execution->runtime = plan->engine;
     execution->counts  = std::make_shared<execution_counts>();
-    auto graph         = duckdb::make_uniq<discard_sink>(std::move(lowered), execution->counts);
+    auto graph =
+      duckdb::make_uniq<discard_sink>(std::move(lowered), execution->counts, std::move(observe));
     sirius_engine::execution_inputs inputs{.operator_options = std::move(options),
                                            .fuse_merges      = false};
     execution->worker =
@@ -130,6 +140,7 @@ sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
           std::exception_ptr execution_error;
           try {
             sirius_engine engine(window, std::move(inputs));
+            graph->set_stop_token(stop);
             engine.initialize(std::move(graph));
             engine.execute();
           } catch (...) {
@@ -145,6 +156,14 @@ sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
     *out_execution = execution.release();
     return sirius_status{SIRIUS_SUCCESS};
   });
+}
+
+sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
+                                         sirius_execution** out_execution,
+                                         sirius_batch_reader** out_reader,
+                                         sirius_error** error) noexcept
+{
+  return sirius::c_api::start_observing_batches(prepared, out_execution, out_reader, error, {});
 }
 
 sirius_status sirius_execution_wait(sirius_execution** execution,
