@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import os
 import queue
+import random
 import shutil
 import subprocess
 import sys
@@ -71,6 +72,8 @@ TIMEOUT_MIN = {
     "late_mat": 20,
 }
 SUMMARY_PREFIXES = ("All tests passed", "test cases:", "No tests ran")
+# Catch2's exit status of a process that ran no test, under every reporter.
+NO_TESTS_RAN = 2
 REPORT_NAME = "unittest.trs"
 FAILED_TEST_PREFIX = ":test-result: FAIL "
 SHARDS_PER_GPU = 6
@@ -124,6 +127,15 @@ class Launcher:
 
 
 _launcher = Launcher()
+
+
+def option_value(options: list[str], name: str) -> str | None:
+    """The value that follows the last `name` in a list of Catch2 options."""
+    value = None
+    for option, following in zip(options, options[1:]):
+        if option == name:
+            value = following
+    return value
 
 
 def visible_gpus() -> list[str]:
@@ -279,6 +291,17 @@ def main() -> int:
         *(["--order", "decl"] if "--order" not in args.catch2_args else []),
         *(["--durations", "yes"] if "--durations" not in args.catch2_args else []),
     ]
+    # Catch2 cuts the shards out of the shuffled list, so the processes of a step must
+    # shuffle with one seed. They start at different times: "time" is not one seed.
+    catch2_args = list(args.catch2_args)
+    seed = option_value(catch2_args, "--rng-seed")
+    if option_value(catch2_args, "--order") == "rand" and not (seed or "").isdigit():
+        while "--rng-seed" in catch2_args[:-1]:
+            at = catch2_args.index("--rng-seed")
+            del catch2_args[at : at + 2]
+        seed = str(random.SystemRandom().randrange(1, 2**32))
+        print(f"Random order: --rng-seed {seed} for every process", flush=True)
+        defaults += ["--rng-seed", seed]
     results: list[Result] = []
     for step in steps:
         if step == "multi_gpu" and len(gpus) < 2:
@@ -293,7 +316,7 @@ def main() -> int:
             else binary
         )
         cmd = ["timeout", f"{TIMEOUT_MIN[step]}m", str(step_binary)]
-        cmd += [*defaults, *args.catch2_args, STEP_SPECS[step]]
+        cmd += [*defaults, *catch2_args, STEP_SPECS[step]]
         match step:
             case "shards":
                 count = args.shards or SHARDS_PER_GPU * len(gpus)
@@ -301,9 +324,7 @@ def main() -> int:
                     Job(
                         label=f"shard-{i}",
                         cmd=cmd
-                        # A filter can match fewer cases than there are shards.
-                        + ["--shard-count", str(count), "--shard-index", str(i)]
-                        + ["--allow-running-no-tests"],
+                        + ["--shard-count", str(count), "--shard-index", str(i)],
                         env={
                             "SIRIUS_TEST_SINGLE_GPU": "1",
                             "SIRIUS_TEST_INTEGRATION_CONFIG": str(SHARD_CONFIG),
@@ -386,13 +407,20 @@ def main() -> int:
                 _launcher.cancel()
                 print("Interrupted", file=sys.stderr)
                 return 130
+        if step == "shards":
+            # A filter can match fewer cases than there are shards, so an empty shard
+            # passes unless every shard is empty.
+            empty = [r.status == NO_TESTS_RAN for r in step_results]
+            step_results = [
+                r._replace(status=0, summary="No tests ran") if e else r
+                for r, e in zip(step_results, empty)
+            ]
+            if all(empty):
+                print(
+                    "No shard ran a test: the filter matches no test case", flush=True
+                )
+                step_results.append(Result("shards", 1, 0.0, "No tests ran"))
         results += step_results
-        if step == "shards" and all(
-            r.summary.startswith("No tests ran") for r in step_results
-        ):
-            print("No shard ran a test: the filter matches no test case", flush=True)
-            results.append(Result("shards", 1, 0.0, "No tests ran"))
-            break
         if any(r.status != 0 for r in step_results):
             print(f"Stopping after the failed {step} step", flush=True)
             break

@@ -314,7 +314,17 @@ jobs:
             --failure-summary "$GITHUB_STEP_SUMMARY" -- --abort --reporter console
 
       - name: Run GPU SQL tests
-        run: python3 scripts/run_sql_tests.py
+        run: |
+          python3 scripts/run_sql_tests.py
+          # A selection that runs nothing, or less than it names, must fail a runner.
+          if python3 scripts/run_sql_tests.py -- test/sql/gpu/cte.test,test/sql/gpu/no_such_file.test; then
+            echo "::error::run_sql_tests.py passed with a selector that matches no file"
+            exit 1
+          fi
+          if python3 scripts/run_unit_tests.py --require-gpus 2 --steps shards -- '[no_such_tag]'; then
+            echo "::error::run_unit_tests.py passed with a filter that matches no test case"
+            exit 1
+          fi
 
       - name: Run Rust bindings tests
         run: |
