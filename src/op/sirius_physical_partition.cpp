@@ -547,12 +547,29 @@ std::size_t sirius_physical_partition::no_history_peak_memory_estimate(
   auto const padding    = memory::saturating_mul(
     memory::saturating_mul(memory::saturating_add(partitions, 1), types.size()),
     std::size_t{2} * rmm::CUDA_ALLOCATION_ALIGNMENT);
+  // cuDF 26.10 keeps two row-index arrays, two per-block partition histograms, and a
+  // global histogram alive while allocating the reordered table. Allow a third row-index
+  // array for nullable/wide-column gathering (or the fallback scatter path). Use the full
+  // partition count, including empty partitions, when sizing hashing workspace.
+  auto const num_partitions    = resolved->placement->num_partitions();
+  auto const rows_per_block    = num_partitions <= 1024 ? std::size_t{4096} : std::size_t{256};
+  auto const blocks            = rows / rows_per_block + (rows % rows_per_block != 0);
+  auto const histogram_entries = memory::saturating_add(
+    memory::saturating_mul(memory::saturating_mul(blocks, num_partitions), std::size_t{2}),
+    memory::saturating_add(num_partitions, std::size_t{1}));
+  auto const workspace = memory::saturating_mul(
+    memory::saturating_add(memory::saturating_mul(rows, std::size_t{3}), histogram_entries),
+    sizeof(cudf::size_type));
+  auto const hashing_peak =
+    memory::saturating_add(memory::saturating_add(stats.bytes, workspace), padding);
   // Additional allocations only: the remaining reordered columns and completed outputs
   // total roughly N, with at most one column's source and destination overlapping. Input
-  // materialization is charged separately by the executor. Like the old 2N estimate, this
-  // is a cold-start heuristic; execution history and OOM retry floors still handle scratch.
-  return std::min(fallback,
-                  memory::saturating_add(memory::saturating_add(stats.bytes, largest), padding));
+  // materialization is charged separately by the executor. Other cuDF scratch is still
+  // heuristic; execution history and OOM retry floors continue to apply. Do not cap hashing
+  // at 2N: row-index workspace can exceed the payload for narrow schemas.
+  auto const cloning_peak = std::min(
+    fallback, memory::saturating_add(memory::saturating_add(stats.bytes, largest), padding));
+  return std::max(hashing_peak, cloning_peak);
 }
 
 }  // namespace op

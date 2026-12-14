@@ -632,11 +632,15 @@ Complex join keys are materialized into columns before this description is const
   `L` is its largest column, instead of `3N`. Hashing workspace, casts, dictionary decoding,
   output representation changes, and allocation overhead can raise the overall peak.
 - **Cold reservation estimate:** for fixed-width columns with a known hash layout, no actual
-  key casts, no alternate carriers, and no order-preservation request, reserve approximately
-  `N + L` additional bytes. Infer row count and the largest column from input bytes and physical
-  column widths, allowing for a validity mask and per-partition buffer alignment; cap at the old
-  `2N` estimate. Variable-width columns, representation changes, unresolved layouts, and the
-  order-preserving path retain the `2N` fallback. Forwarding layouts need no partition workspace.
+  key casts, no alternate carriers, and no order-preservation request, reserve the larger of
+  the cloning peak (approximately `N + L`, capped at `2N`) and the hashing peak (the reordered
+  table plus cuDF's row-index arrays and partition histograms). Allow a third row-index array
+  for nullable/wide-column gathering or fallback scatter. Infer row count and the largest column
+  from input bytes and physical column widths, allowing for a validity mask and buffer alignment.
+  Hashing workspace uses the full partition count and is not capped at `2N`, since row indices
+  can exceed the payload for narrow schemas. Variable-width columns, representation changes,
+  unresolved layouts, and the order-preserving path retain the `2N` fallback. Forwarding layouts
+  need no partition workspace.
   Resident input is already accounted for; the executor adds input materialization separately
   when needed. This is a cold-start payload heuristic, not an upper bound on cuDF scratch;
   measured execution history and allocation-failure retry floors still apply.
