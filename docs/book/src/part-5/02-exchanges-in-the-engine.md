@@ -31,7 +31,7 @@ In-process routing uses `partition_spec`. The proposed exchange modes map to the
 | `hash` | `partition_mode::hash`, with the key casts that `HashScheme::v1` canonicalization requires |
 | `broadcast` | `partition_mode::broadcast`: output 0 keeps the original batch, the others get copies |
 | `gather` | `partition_mode::single` to the one receiver |
-| `forward` | Worker *i* keeps its batches; they go to its own downstream pipeline. Device-local routing suffices only if it identifies that same logical worker. |
+| `forward` | Worker *i* sends its batches to its own downstream pipeline. Device-local routing suffices only if it identifies that same logical worker. |
 | `range` | `SORT_PARTITION`, reading its splitters from a `Boundaries` value. Inside a plan only. |
 | `round_robin` | An even split over the receivers. On a port, `EXCHANGE_SINK` spreads batches over the receiving ports the same way. |
 | `decided_by` | A router whose mode is set when the Decision arrives ([Adaptivity in the engine](04-adaptivity-in-the-engine.md)). No current mechanism. Inside a plan only. |
@@ -95,6 +95,9 @@ normal queued-send limit is 1 GiB. Batches waiting for an ordered gather or for 
 can occupy GPU memory outside the spillable repositories. [Distributed transport
 limits](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#limits)
 
+Sirius ports stream rows. A host that needs materialized edges stores `Output` batches and feeds
+them back through `Input` ([Host-carried recovery](07-failure-cancellation-and-recovery.md#recovering-part-of-a-query-host-carried-edges)).
+
 The proposal gives each logical stream credits and spillable queues. A batch waiting for network
 credit stays in a send repository. A batch waiting for a routing decision belongs earlier, in the
 router's input repository, because its destination is still unknown. A source port's receive
@@ -107,11 +110,18 @@ waits](08-running-at-scale.md#credits-and-deadlock-freedom)
 
 In the proposal, a stream is identified by the execution id, the edge id, the sender and the
 partition. The execution id is the host's, shared by every plan of the query. Inside a plan the
-edge id is the exchange's id; on a port it is the port's edge id, chosen by the host. The sender
-is the sender's position on the edge. Each sender closes its stream with an end-of-stream message,
-including a sender with no rows for that destination. A receiver can send a close upstream as soon
-as it needs no more rows. A failure inside a plan fails its execution; across ports, a failed
-sender fails its receivers. [Exchange protocol](../part-2/03-exchanges.md#the-exchange-protocol) ·
+edge id is the exchange's id. On a port it is the host-chosen id, qualified by data or value edge
+kind. The sender is the sender's position on the edge. Each sender closes its stream with an
+end-of-stream message, including a sender with no rows for that destination. A receiver can send a close upstream as soon
+as it needs no more rows. A failure inside a plan fails its execution. Across data ports, an
+explicitly reported sender failure fails receivers with `execution`, including the sender diagnostic. A lost
+or unreachable peer produces `transport`, and a contract or ownership mismatch produces
+`binding_mismatch`. A failed receiver closes upstream. Its sender continues serving other outputs,
+or ends `closed` when every receiver has closed. After contact, peer loss must eventually be
+detected and every affected send, receive and `wait()` must unblock. The transport chooses the
+detection mechanism. On filter-only edges, failure skips the filter. Missing optional shares never
+delay completion, and a late complete filter remains usable while consumers are active.
+[Exchange protocol](../part-2/03-exchanges.md#the-exchange-protocol) ·
 [Edge lifetime](../part-2/04-ports-and-bindings.md#edge-lifetime) · [Message
 keys](07-failure-cancellation-and-recovery.md#every-message-has-a-key)
 
@@ -130,7 +140,7 @@ sequenceDiagram
   Note over R: 2 of 2 senders done, stream complete
 ```
 
-The receiver counts one end of stream per sender. Inside a plan the senders are the workers of the
+For each partition the receiver counts one end of stream per sender. Inside a plan the senders are the workers of the
 exchange's input set. On a source port they are the sender positions in the port's contract, which
 may belong to several plans in several processes.
 
@@ -149,20 +159,32 @@ The proposal checks each plan on its own and each port edge at first contact.
 
 - **At prepare**, each plan is checked alone. A port's contract gives `Plan::create` and `prepare`
   every fact they need, such as co-partitioning between a source port and an in-plan exchange.
-- **At first contact**, after `start`, each port contacts the other ends of its edge. Before any
-  row crosses, both ends compare their contracts field by field: the schema with its state types,
-  the mode and keys, the hash scheme, the partition count, the partitions received, the senders
-  and their positions, the durability, and the IR and wire versions. First contact also checks the
-  edge as a whole: each partition has exactly one receiving port, and each sender position belongs
-  to exactly one sink port.
+- **At first contact**, after `start`, participants compare the shared `ExchangeSpec`: schema
+  including state types, mode and its keys and partition count where applicable, hash scheme,
+  sender count, and IR and wire versions. The `SinkContract` claims sender positions and the
+  `SourceContract` claims received hash partitions. These claims are complementary. Across the
+  whole edge, sender positions and hash partitions must each have exactly one owner, with exact
+  coverage checked before any row crosses.
 
-Any difference fails both ends with `binding_mismatch`, located at the port. A mismatch never hangs
-and never returns wrong rows. Value ports compare their own contracts the same way. In the
-engine, the comparison is a handshake between `EXCHANGE_SINK` and `EXCHANGE_SOURCE` on each
-stream, before its first batch.
+At connection, the host supplies the ordered list of distinct receiver ports. At first
+contact, participants check that their lists agree. Each receiver has a stable position
+for routing and stream identity. A broadcast
+`ExchangeSpec` contains no receiver count. Receiver membership supplies its destinations.
+
+Within each context, ownership is unique per execution id and typed port edge. Paired input and
+output ports may share an edge in one plan, including loopback, because sending and receiving
+claims occupy separate roles. Global ownership and coverage are checked at first contact across
+all participating contexts.
+
+Any shared-spec disagreement, duplicate claim or invalid coverage fails the edge with
+`binding_mismatch`, located at the port. An unreachable participant fails with `transport` within
+the [first-contact deadline](07-failure-cancellation-and-recovery.md#the-first-contact-deadline).
+Every affected waiter unblocks. Value ports compare their `ValuePortSpec` on contact.
+A mismatch fails both ends with `binding_mismatch` before a share crosses. Missing optional
+shares never hold up execution completion.
 
 Sirius has no query-wide start barrier. The host decides which ports connect, and each edge is
-checked when it first carries anything. Other edges of the same plan may already be running when
+checked at first contact, even for an empty stream. Other edges of the same plan may already be running when
 one edge fails. [First contact](../part-2/04-ports-and-bindings.md#first-contact)
 
 ## The logical edge and its physical shape
@@ -173,15 +195,14 @@ rule](../part-2/01-everything-in-the-plan.md#the-ownership-rule) splits as follo
 | The plan owns the logical edge | The engine owns the physical shape |
 |---|---|
 | Mode, keys, hash scheme and partition count | Transport, chunking and compression |
-| Null routing and durability | Flow control, credits and connection pooling; where a spool lives |
-| Target set and ordered destinations; on a port, the partitions received and the senders | Direct delivery, a peer copy, or staging through host memory between the process's GPUs; a tree or ring broadcast over NVLink |
+| Null routing | Flow control, credits and connection pooling |
+| Target set and ordered destinations. On a port, received hash partitions and sender positions | Direct delivery, a peer copy, staging through host memory between the process's GPUs, or a tree or ring broadcast over NVLink |
 | For a value edge: kind, merge rule and wait policy | Tree, ring or root-GPU reduction of a value merge among the process's GPUs |
 
 Every entry on the right leaves each receiver with the same rows, so none appears in the plan text.
 A broadcast relayed through one GPU of the process still leaves every worker with every row. A
-forwarded message keeps its original logical ids, so the receiver still counts end of stream per
-sender: from the exchange's input set inside a plan, and from the senders in the port's contract on
-a port.
+forwarded message keeps its original logical ids, so the receiver can count a separate
+end marker for each sender and destination stream.
 
 Shapes that span processes, such as a relay broadcast through one GPU per host or a two-level
 shuffle across hosts, involve several plans. The host writes them as plans and port edges.

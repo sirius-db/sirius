@@ -335,29 +335,11 @@ Result<Plan> q7_joins(const HalfExample& half, std::uint32_t first_sender) {
   // Port contracts: four senders on every edge, two of them in this plan.
   SIRIUS_TRY(line_keys, PortMode::hash({"l_orderkey"}, 4, HashScheme::v1()));
   SIRIUS_TRY(order_keys, PortMode::hash({"o_orderkey"}, 4, HashScheme::v1()));
-  auto send = [&](const PortMode& mode) {
-    return PortContract::builder(mode).senders(4).first_sender(first_sender).sink();
-  };
-  auto receive = [&](const PortMode& mode) {
-    return PortContract::builder(mode)
-        .senders(4)
-        .receives({first_sender, first_sender + 1})
-        .source();
-  };
-  SIRIUS_TRY(x1_out, send(line_keys));
-  SIRIUS_TRY(x1_in, receive(line_keys));
-  SIRIUS_TRY(x2_out, send(PortMode::broadcast()));
-  SIRIUS_TRY(x2_in, PortContract::builder(PortMode::broadcast()).senders(4).source());
-  SIRIUS_TRY(x3_out, send(order_keys));
-  SIRIUS_TRY(x3_in, receive(order_keys));
-  SIRIUS_TRY(x4_out, send(PortMode::gather(GatherOrder::any())));
   SIRIUS_TRY(bloom_8m, BloomGeometry::fixed(8 << 20));
   auto bloom = RuntimeFilterSpec::bloom(bloom_8m);
-  SIRIUS_TRY(f3_out, ValuePortContract::builder(bloom, {DataType::int64()})
-                         .senders(4)
-                         .first_sender(first_sender)
-                         .sink());
-  SIRIUS_TRY(f3_in, ValuePortContract::builder(bloom, {DataType::int64()}).senders(4).source());
+  SIRIUS_TRY(f3_spec, ValuePortSpec::create(bloom, {DataType::int64()}, 4));
+  SIRIUS_TRY(f3_out, f3_spec.sink(first_sender));
+  auto f3_in = f3_spec.source();
   SIRIUS_TRY(x1, ExchangeId::create(1));
   SIRIUS_TRY(x2, ExchangeId::create(2));
   SIRIUS_TRY(x3, ExchangeId::create(3));
@@ -367,8 +349,11 @@ Result<Plan> q7_joins(const HalfExample& half, std::uint32_t first_sender) {
   // BUILDING customers to every worker of both plans (x2); filter f1
   SIRIUS_TRY(cust, Relation::scan(half.customer, on_two({"c_custkey", "c_mktsegment"})));
   SIRIUS_TRY(cust_p, building_customers(cust));
+  SIRIUS_TRY(x2_spec, ExchangeSpec::create(cust_p.schema(), PortMode::broadcast(), 4));
+  SIRIUS_TRY(x2_out, x2_spec.sink(first_sender));
   SIRIUS_TRY(cust_sink, cust_p.exchange_sink(x2, x2_out));
-  SIRIUS_TRY(cust_all, Relation::exchange_source(x2, cust_p.schema(), x2_in, half.two));
+  SIRIUS_TRY(x2_in, x2_spec.source({}));
+  SIRIUS_TRY(cust_all, Relation::exchange_source(x2, x2_in, half.two));
   SIRIUS_TRY(bloom_1m, BloomGeometry::fixed(1 << 20));
   SIRIUS_TRY(f1_build, cust_all.build_runtime_filter({"c_custkey"}, RuntimeFilterSpec::bloom(bloom_1m)));
 
@@ -384,6 +369,8 @@ Result<Plan> q7_joins(const HalfExample& half, std::uint32_t first_sender) {
   SIRIUS_TRY(ord_p, cust_orders.project(std::move(ord_cols)));
   SIRIUS_TRY(f2_build, ord_p.build_runtime_filter({"o_orderkey"}, bloom));
   SIRIUS_TRY(f3_sink, f2_build.filter.value_sink(f3, f3_out));
+  SIRIUS_TRY(x3_spec, ExchangeSpec::create(f2_build.relation.schema(), order_keys, 4));
+  SIRIUS_TRY(x3_out, x3_spec.sink(first_sender));
   SIRIUS_TRY(ord_sink, f2_build.relation.exchange_sink(x3, x3_out));
 
   // late line items, pruned by f3, merged from all four shares, hashed by order key (x1)
@@ -394,11 +381,15 @@ Result<Plan> q7_joins(const HalfExample& half, std::uint32_t first_sender) {
   SIRIUS_TRY(li_pruned, li_f.apply_runtime_filter(f3_merged, {"l_orderkey"},
                                                   WaitPolicy::up_to(std::chrono::milliseconds{20})));
   SIRIUS_TRY(li_p, with_revenue(li_pruned));
+  SIRIUS_TRY(x1_spec, ExchangeSpec::create(li_p.schema(), line_keys, 4));
+  SIRIUS_TRY(x1_out, x1_spec.sink(first_sender));
   SIRIUS_TRY(li_sink, li_p.exchange_sink(x1, x1_out));
 
   // this plan's partitions of x1 and x3: join, aggregate, local top 10 to q7_top (x4)
-  SIRIUS_TRY(li_part, Relation::exchange_source(x1, li_p.schema(), x1_in, half.two));
-  SIRIUS_TRY(ord_part, Relation::exchange_source(x3, ord_p.schema(), x3_in, half.two));
+  SIRIUS_TRY(x1_in, x1_spec.source({first_sender, first_sender + 1}));
+  SIRIUS_TRY(li_part, Relation::exchange_source(x1, x1_in, half.two));
+  SIRIUS_TRY(x3_in, x3_spec.source({first_sender, first_sender + 1}));
+  SIRIUS_TRY(ord_part, Relation::exchange_source(x3, x3_in, half.two));
   SIRIUS_TRY(by_order, JoinOn::keys({{"l_orderkey", "o_orderkey"}}));
   SIRIUS_TRY(joined, li_part.join(ord_part, JoinType::inner, std::move(by_order),
                                   JoinOptions::defaults()));
@@ -407,6 +398,8 @@ Result<Plan> q7_joins(const HalfExample& half, std::uint32_t first_sender) {
   SIRIUS_TRY(per_order, joined.aggregate({"l_orderkey", "o_orderdate", "o_shippriority"}, {revenue}));
   const std::vector<SortKey> best = {SortKey::desc("revenue"), SortKey::asc("o_orderdate")};
   SIRIUS_TRY(local_top, per_order.top_n(10, best));
+  SIRIUS_TRY(x4_spec, ExchangeSpec::create(local_top.schema(), PortMode::gather(GatherOrder::any()), 4));
+  SIRIUS_TRY(x4_out, x4_spec.sink(first_sender));
   SIRIUS_TRY(top_sink, local_top.exchange_sink(x4, x4_out));
 
   return Plan::create({li_sink, cust_sink, ord_sink, top_sink}, {f3_sink});
@@ -421,29 +414,11 @@ fn q7_joins(half: &HalfExample, first_sender: u32) -> Result<Plan, PlanError> {
     // Port contracts: four senders on every edge, two of them in this plan.
     let line_keys = PortMode::hash(&["l_orderkey"], 4, HashScheme::v1())?;
     let order_keys = PortMode::hash(&["o_orderkey"], 4, HashScheme::v1())?;
-    let send = |mode: &PortMode| {
-        PortContract::builder(mode).senders(4).first_sender(first_sender).sink()
-    };
-    let receive = |mode: &PortMode| {
-        PortContract::builder(mode)
-            .senders(4)
-            .receives([first_sender, first_sender + 1])
-            .source()
-    };
-    let x1_out = send(&line_keys)?;
-    let x1_in = receive(&line_keys)?;
-    let x2_out = send(&PortMode::broadcast())?;
-    let x2_in = PortContract::builder(&PortMode::broadcast()).senders(4).source()?;
-    let x3_out = send(&order_keys)?;
-    let x3_in = receive(&order_keys)?;
-    let x4_out = send(&PortMode::gather(GatherOrder::any()))?;
     let bloom_8m = BloomGeometry::fixed(8 << 20)?;
     let bloom = RuntimeFilterSpec::bloom(bloom_8m);
-    let f3_out = ValuePortContract::builder(&bloom, vec![DataType::int64()])
-        .senders(4)
-        .first_sender(first_sender)
-        .sink()?;
-    let f3_in = ValuePortContract::builder(&bloom, vec![DataType::int64()]).senders(4).source()?;
+    let f3_spec = ValuePortSpec::try_new(&bloom, vec![DataType::int64()], 4)?;
+    let f3_out = f3_spec.sink(first_sender)?;
+    let f3_in = f3_spec.source();
     let x1 = ExchangeId::try_new(1)?;
     let x2 = ExchangeId::try_new(2)?;
     let x3 = ExchangeId::try_new(3)?;
@@ -453,8 +428,11 @@ fn q7_joins(half: &HalfExample, first_sender: u32) -> Result<Plan, PlanError> {
     // BUILDING customers to every worker of both plans (x2); filter f1
     let cust = Relation::scan(&half.customer, on_two(&["c_custkey", "c_mktsegment"]))?;
     let cust_p = building_customers(&cust)?;
+    let x2_spec = ExchangeSpec::try_new(&cust_p.schema(), &PortMode::broadcast(), 4)?;
+    let x2_out = x2_spec.sink(first_sender)?;
     let cust_sink = cust_p.exchange_sink(x2, &x2_out)?;
-    let cust_all = Relation::exchange_source(x2, &cust_p.schema(), &x2_in, &half.two)?;
+    let x2_in = x2_spec.source([])?;
+    let cust_all = Relation::exchange_source(x2, &x2_in, &half.two)?;
     let bloom_1m = BloomGeometry::fixed(1 << 20)?;
     let f1_build = cust_all.build_runtime_filter(&["c_custkey"], RuntimeFilterSpec::bloom(bloom_1m))?;
 
@@ -470,6 +448,8 @@ fn q7_joins(half: &HalfExample, first_sender: u32) -> Result<Plan, PlanError> {
     let ord_p = cust_orders.project(ord_cols)?;
     let f2_build = ord_p.build_runtime_filter(&["o_orderkey"], bloom.clone())?;
     let f3_sink = f2_build.filter.value_sink(f3, &f3_out)?;
+    let x3_spec = ExchangeSpec::try_new(&f2_build.relation.schema(), &order_keys, 4)?;
+    let x3_out = x3_spec.sink(first_sender)?;
     let ord_sink = f2_build.relation.exchange_sink(x3, &x3_out)?;
 
     // late line items, pruned by f3, merged from all four shares, hashed by order key (x1)
@@ -480,11 +460,15 @@ fn q7_joins(half: &HalfExample, first_sender: u32) -> Result<Plan, PlanError> {
     let li_pruned = li_f.apply_runtime_filter(&f3_merged, &["l_orderkey"],
                                               WaitPolicy::up_to(Duration::from_millis(20)))?;
     let li_p = with_revenue(&li_pruned)?;
+    let x1_spec = ExchangeSpec::try_new(&li_p.schema(), &line_keys, 4)?;
+    let x1_out = x1_spec.sink(first_sender)?;
     let li_sink = li_p.exchange_sink(x1, &x1_out)?;
 
     // this plan's partitions of x1 and x3: join, aggregate, local top 10 to q7_top (x4)
-    let li_part = Relation::exchange_source(x1, &li_p.schema(), &x1_in, &half.two)?;
-    let ord_part = Relation::exchange_source(x3, &ord_p.schema(), &x3_in, &half.two)?;
+    let x1_in = x1_spec.source([first_sender, first_sender + 1])?;
+    let li_part = Relation::exchange_source(x1, &x1_in, &half.two)?;
+    let x3_in = x3_spec.source([first_sender, first_sender + 1])?;
+    let ord_part = Relation::exchange_source(x3, &x3_in, &half.two)?;
     let by_order = JoinOn::keys(&[("l_orderkey", "o_orderkey")])?;
     let joined = li_part.join(&ord_part, JoinType::Inner, by_order, JoinOptions::default())?;
     let rev_col = joined.column("rev")?;
@@ -492,6 +476,8 @@ fn q7_joins(half: &HalfExample, first_sender: u32) -> Result<Plan, PlanError> {
     let per_order = joined.aggregate(&["l_orderkey", "o_orderdate", "o_shippriority"], vec![revenue])?;
     let best = vec![SortKey::desc("revenue"), SortKey::asc("o_orderdate")];
     let local_top = per_order.top_n(10, best)?;
+    let x4_spec = ExchangeSpec::try_new(&local_top.schema(), &PortMode::gather(GatherOrder::any()), 4)?;
+    let x4_out = x4_spec.sink(first_sender)?;
     let top_sink = local_top.exchange_sink(x4, &x4_out)?;
 
     Plan::try_new(vec![li_sink, cust_sink, ord_sink, top_sink], vec![f3_sink])
@@ -516,7 +502,7 @@ Plan "q7_joins"
 worker sets: set0[2]
 ports: x1 in, x1 out, x2 in, x2 out, x3 in, x3 out, x4 out, f3 in, f3 out
 values:
-  ValueSink f3 spec=bloom(fixed 8MiB) keys=[int64] -> port  senders=2..3/4
+  ValueSink f3 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port  senders=2..3/4
   f3 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
 ExchangeSink x1 hash(l_orderkey) partitions=4 -> port  senders=2..3/4
 └─ Project [l_orderkey, rev = l_extendedprice * (1 - l_discount)]
@@ -560,8 +546,9 @@ it from building that plan, as `local_top.schema()`.
 ```cpp
 Result<Plan> q7_top(const HalfExample& half, const Schema& candidates) {
   SIRIUS_TRY(x4, ExchangeId::create(4));
-  SIRIUS_TRY(x4_in, PortContract::builder(PortMode::gather(GatherOrder::any())).senders(4).source());
-  SIRIUS_TRY(received, Relation::exchange_source(x4, candidates, x4_in, half.one));
+  SIRIUS_TRY(x4_spec, ExchangeSpec::create(candidates, PortMode::gather(GatherOrder::any()), 4));
+  SIRIUS_TRY(x4_in, x4_spec.source({}));
+  SIRIUS_TRY(received, Relation::exchange_source(x4, x4_in, half.one));
   const std::vector<SortKey> best = {SortKey::desc("revenue"), SortKey::asc("o_orderdate")};
   SIRIUS_TRY(top, received.top_n(10, best));
   return Plan::from_root(top);
@@ -570,8 +557,9 @@ Result<Plan> q7_top(const HalfExample& half, const Schema& candidates) {
 ```rust
 fn q7_top(half: &HalfExample, candidates: &Schema) -> Result<Plan, PlanError> {
     let x4 = ExchangeId::try_new(4)?;
-    let x4_in = PortContract::builder(&PortMode::gather(GatherOrder::any())).senders(4).source()?;
-    let received = Relation::exchange_source(x4, candidates, &x4_in, &half.one)?;
+    let x4_spec = ExchangeSpec::try_new(candidates, &PortMode::gather(GatherOrder::any()), 4)?;
+    let x4_in = x4_spec.source([])?;
+    let received = Relation::exchange_source(x4, &x4_in, &half.one)?;
     let best = vec![SortKey::desc("revenue"), SortKey::asc("o_orderdate")];
     let top = received.top_n(10, best)?;
     Plan::from_root(&top, "result")
@@ -596,14 +584,14 @@ execution id and connects every port by its edge id
 
 - `x1` and `x3`: both sinks lead to both sources. Partitions 0 and 1 go to A's source port and
   partitions 2 and 3 to B's.
-- `x2`: both sinks lead to both sources, and every worker of both plans receives every BUILDING
-  customer.
+- `x2`: the host lists A's source first and B's second. Both sinks send to both sources,
+  including their own. Each source delivers every BUILDING customer to both its workers.
 - `x4`: both sinks lead to the source port of `q7_top`.
 - `f3`: both value sinks lead to both value sources.
 
-At first contact each source compares its contract with each sink's. On `x1` that is the schema
-of `l_orderkey` and `rev`, `hash(l_orderkey)` under `HashScheme::v1()`, 4 partitions, 4 senders
-and `pipelined`. The two sinks claim sender positions `0..1` and `2..3`, and the two sources
+At first contact each source compares its spec with each sink's. On `x1` that is the schema
+of `l_orderkey` and `rev`, `hash(l_orderkey)` under `HashScheme::v1()`, 4 partitions and 4 senders.
+The two sinks claim sender positions `0..1` and `2..3`, and the two sources
 receive partitions `0..1` and `2..3`, so the edge is complete. Had process B's plan been built
 with 8 partitions, both ends would fail before any row crossed:
 
@@ -611,15 +599,15 @@ with 8 partitions, both ends would fail before any row crossed:
 binding_mismatch: port x1 in plan "q7_joins": this end has 4 partitions, sender 2 has 8
 ```
 
-In process A, the scheduler runs the tasks of `q7_joins` and `q7_top` side by side. A join
-waiting on its source ports yields and holds no GPU and no memory reservation while it waits, so
-the scans that feed it keep running
+In process A, the scheduler runs `q7_joins` and `q7_top` side by side. A waiting join yields
+its reservation. While the orders build is incomplete, the scheduler must also limit speculative
+lineitem batches so the orders scan and spill tasks can make progress
 ([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). The
 host may start `q7_top` first; its source port waits for the join sides.
 
-The value port is optional. Each lineitem scan waits up to 20 ms for the merged `f3`. If a share
-is late, or its sender failed, the value source publishes no filter, the scans run unfiltered, and
-the answer is the same. A failed data edge is different: if process B's plan fails, A's
+The value port is optional. Each lineitem scan waits up to 20 ms for the merged `f3`. A later
+complete merge can prune subsequent batches. If a share becomes unavailable, the source skips
+the filter. The result is the same. The data ports remain required. For example, if process B's plan fails, A's
 `q7_joins` fails at its source ports `x1`, `x2` and `x3`, `q7_top` fails at `x4`, and every port
 of the query closes. The host decides whether to rerun the query, with a new execution id
 ([Failure and recovery](../part-2/04-ports-and-bindings.md#failure-and-recovery)).

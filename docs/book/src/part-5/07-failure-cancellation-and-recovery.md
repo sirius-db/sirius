@@ -5,10 +5,9 @@ peer, subsequent distributed queries can fail until all ranks restart. [Current 
 handling](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#limits)
 · [Lost-peer recovery](https://github.com/sirius-db/sirius/issues/2373)
 
-The proposal keeps Sirius simple. A failure ends the executions it touches, cleanly: every worker
-stops, every port closes, and every `wait()` returns an error that names where the failure began.
-Nothing hangs and no reader sees a partial answer as a complete one. What to rerun is the host's
-choice. A host that wants to recover part of a query carries the edges it wants to recover itself.
+Each failed execution stops its workers, closes its ports and reports the cause from `wait()`.
+Receivers that still need its rows fail too. Upstream senders can continue serving other
+receivers. The host chooses what to rerun and stores any intermediate results it wants to reuse.
 
 ## How an execution ends
 
@@ -17,7 +16,7 @@ An execution has one outcome, and so does each of its workers.
 | Outcome | A worker | An execution | `wait()` returns |
 |---|---|---|---|
 | `succeeded` | Produced its full output, sent end of stream on every exchange and sink port it feeds, and ended every value edge it produces. | Every output was read to its end, and every sink port sent end of stream. | The report |
-| `closed` | Stopped early because every receiver of its output closed, or never ran because it belongs only to arms of a `Choose` that were not chosen. It still sent end of stream and ended every value edge it produces. | The host closed every output before its end, by dropping its `BatchReader`, or every receiving port of its sink ports closed. | The report |
+| `closed` | Stopped early because every receiver of its output closed, or never ran because it belongs only to arms of a `Choose` that were not chosen. It still sent end of stream and ended every value edge it produces. | All output readers and downstream receivers closed early. A producer with other active outputs keeps serving them. | The report |
 | `failed` | Hit an error of its own. | Some worker failed, or a source port lost a sender that did not succeed. | The originating error, such as `execution`, `source_mismatch`, `transport`, `binding_mismatch` or `runtime_unavailable` |
 | `cancelled` | Stopped because the execution was cancelled, or because a failure elsewhere in the execution reached it. | `request_cancel()` was called, or the `Execution` was dropped. | A `cancelled` error |
 
@@ -25,11 +24,14 @@ An execution has one outcome, and so does each of its workers.
 several plans has one execution per plan. The host combines their reports with
 `ExecutionReport::combine` and decides what their outcomes mean for the query.
 
+An empty data receiver list at connection fails with `binding_mismatch`. If a valid connection
+loses its last consumer to an early close, a producer with no other outputs ends `closed`.
+
 The proposal defines the cases where all readers drain or all close early. The outcome for a mixture
 of drained and early-closed readers still needs a rule.
 
 In Q6c (any 100 orders), the final `Limit 100` on `set0#0` closes `x1` as soon as it has its rows. A
-worker of the four-worker set that was still scanning ends `closed`; one whose local `Limit` had
+worker of the four-worker set that was still scanning ends `closed`. One whose local `Limit` had
 already produced its 100 rows ends `succeeded` (see
 [How the plan stops work](../part-3/06-sort-top-n-and-limit.md#how-the-plan-stops-work)). A worker
 that belongs only to an arm that a
@@ -44,14 +46,14 @@ Workers stopped by that failure end `cancelled`. If two plans fail independently
 returns its own error, and the two may differ. The proposal still needs to say what a combined
 report returns in that case. [Coordination and failure](../reference/open-questions.md#4-coordination-and-failure)
 
-## Close is not end of stream
+## Close and end of stream
 
 **Close** goes upstream, from a receiver to its senders: "I need nothing more from you." **End of
 stream** goes downstream, from a sender to each receiver: "you have everything I will ever send
 you."
 
 A closed sender drops whatever it has not sent and still sends end of stream, because a receiver
-is complete only after one end of stream from every sender (see
+needs an end marker for each stream from every sender (see
 [Exchanges](../part-2/03-exchanges.md#the-exchange-protocol)). A receiver that closed one input may
 still be waiting on others. The same holds on a port edge: a source port that closes, such as one
 under a satisfied `Limit`, tells every sender position on its edge, and each sending plan still
@@ -62,7 +64,7 @@ therefore settle each value it promised.
 
 | Value | What happens on early close |
 |---|---|
-| Filter | An incomplete build ends `skipped`. Its missing keys could otherwise cause the probe to discard matches. A missing share disables the merged filter. A value sink port sends no share, and the value source publishes no filter. |
+| Filter | An incomplete build ends `skipped`. Its missing keys could otherwise cause the probe to discard matches. A failed or missing share skips the merged filter. A value sink port sends no share, and consumers continue unfiltered without waiting for optional shares to complete. |
 | Statistics | `Observe` publishes the prefix it saw, marked `truncated`. The merge retains that flag if any producer closed early. |
 | Boundaries, Decision, Assignment | A consumer that still needs one of these values must receive a valid result or fail. |
 
@@ -79,20 +81,23 @@ Across plans, a plan has no list of peers, only its ports, so failure travels al
 edges:
 
 - **Downstream, a failed sender fails its receivers.** Each plan that receives on a source port of
-  that edge fails too, with an error located at its source port. A receiver can never finish with
-  a sender's rows missing.
+  that edge fails too, with an error located at its source port. An explicitly reported sender
+  failure gives `execution` with the sender diagnostic in the message. A lost or unreachable peer is
+  `transport`. A contract or ownership mismatch is `binding_mismatch`. A receiver completes only
+  after every sender has ended its stream.
 - **Upstream, a failed receiver closes its senders.** When a plan fails, its ports close. A sending
-  plan sees the close on its sink port and stops sending on that edge. If every receiver of its
-  output closed, it ends `closed`.
+  plan sees the close on its sink port and stops sending to that receiver. It continues serving
+  its other outputs, or ends `closed` when every receiver of its output has closed.
 
-A value port edge is the exception. A failed sender of a filter share does not fail the receiver;
-the value source publishes no filter and the apply lets every row through
+On a filter-only edge, a failed sender skips the filter and consumers continue unfiltered. Missing
+optional shares must never delay execution completion. A complete filter that arrives late remains
+usable while its consumers are active
 ([Value ports](../part-2/04-ports-and-bindings.md#value-ports)).
 
 Cancellation uses the same path. `request_cancel()` cancels one execution, and its ports close. A
 sender that was cancelled before its end of stream fails its receivers like any other sender that
 did not succeed. A host usually cancels every plan of its query itself, as the StarRocks frontend
-does; a cancel that arrives twice does no harm. Plans of one query that share no edge never hear of
+does. A cancel that arrives twice does no harm. Plans of one query that share no edge never hear of
 each other's failure, so the host handles those.
 
 Here is a failure in Q4 (urgent March revenue) across two processes, from
@@ -116,7 +121,8 @@ flowchart LR
 ```
 
 `q4_orders_side` fails, and its own `wait()` returns the original error. `q4_lineitem_side` fails at
-its source port `x2`, and its error keeps the original one:
+its source port `x2`. Its message includes the sender's diagnostic. To inspect the structured
+error, the host uses the sender's `wait()` result.
 
 ```text
 execution: port x2 in plan "q4_lineitem_side": sender 2 failed:
@@ -124,9 +130,11 @@ out of memory after 100 reservation retries in RuntimeFilterBuild keys=[o_orderk
 ```
 
 If the join in process A fails instead, A's ports close. B's sink port `x2` sees the close, and B
-stops sending and ends `closed`. The host learns of the failure from A's `wait()`.
+stops sending to A. B continues serving its other outputs, or ends `closed` if all receivers have
+closed. The host learns of the failure from A's `wait()`.
 
-A filter that fails degrades to absent and does not fail the execution. A required value that
+A failure confined to an optional filter disables pruning. A fatal device error or a failure
+of the underlying data stream still fails the execution. A required value that
 fails or is skipped fails it with `execution` (see
 [Optional and required values](../reference/node-catalog.md#optional-and-required-values)).
 
@@ -141,8 +149,9 @@ waiting for a timeout.
 
 ### The first-contact deadline
 
-At `start`, each port contacts the other ends of its edge and compares contracts
-([First contact](../part-2/04-ports-and-bindings.md#first-contact)). The other end may never
+At `start`, data ports compare their shared `ExchangeSpec` and check complementary sender and
+receiver claims across the whole edge
+([Agreement](02-exchanges-in-the-engine.md#agreement-before-the-first-byte)). The other end may never
 answer: its plan was never started, its process crashed before `start`, or the host connected the
 edge to more senders than it runs. A receiver would then wait forever for an end of stream.
 
@@ -162,20 +171,21 @@ let options = PrepareOptions::default()
 let prepared = context.prepare_with(&plan, Bindings::local(), options)?;
 ```
 
-The deadline is always finite; `PrepareOptions::defaults()` sets 60 seconds. It covers first
-contact only. Whether a peer that answered is still alive later is the transport's business, and
-whether that needs heartbeats is
-[open question 4](../reference/open-questions.md#4-coordination-and-failure). Value ports have no
-deadline: a filter that never arrives is skipped.
+The deadline is always finite. `PrepareOptions::defaults()` sets 60 seconds. After contact, the
+transport must eventually detect peer loss and unblock every affected send, receive and `wait()`
+with `transport`. The detection mechanism remains
+[open question 4](../reference/open-questions.md#4-coordination-and-failure). Filter-only value
+ports have no deadline. A filter that never arrives is skipped, and missing optional shares never
+delay completion. A late complete filter can still be applied while consumers are active.
 
 The typical case is a host whose plans disagree on a count. Suppose a host writes a source port
 `x11` whose contract expects six senders, then starts only five sending plans of one worker each.
-Every contract that does exist matches, so first contact finds no difference, and sender position 5
-never answers:
+The responding peers agree on the shared spec, but sender position 5 never answers. The edge
+cannot finish its coverage check:
 
 ```text
 transport: first-contact deadline (30s) expired on port x11 in plan "q7_join_side", partition 2:
-heard from 5 of 6 senders; sender 5 never answered
+heard from 5 of 6 senders. Sender 5 never answered
 ```
 
 ### When the device itself fails
@@ -194,7 +204,7 @@ admission](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05
 When a sending plan's engine becomes unavailable, its receivers in other processes fail at their
 source ports, with an error that names the port and the sender position. Their own engines stay
 healthy. A host that reruns the query must account for the lost process and anything it held,
-including spooled output.
+including host-stored output.
 
 ## Every message has a key
 
@@ -208,9 +218,9 @@ the stream:
 | Field | Set by | What it is for |
 |---|---|---|
 | execution id | The host: an opaque `ExecutionId`, shared by every plan of one host query | Keeps two executions apart, even of the same plans. |
-| edge id | The host for a port (`x2`, `f1`); `Plan::create` for an edge inside one plan | Which exchange or value edge. |
-| sender | The sender position: on a port, from the port contract; inside a plan, the sending worker's index | Which sending worker. A receiver counts one end of stream per position. |
-| partition | The partition the message is for; on a broadcast or gather edge, the receiver's position | Which receiving stream. |
+| edge id | The host for a port (`x2`, `f1`), qualified by data or value edge kind. `Plan::create` assigns in-plan edges. | Which typed exchange or value edge. |
+| sender | The sender position from a port contract or the sending worker's index inside a plan | Which sending worker. Each position ends each destination stream separately. |
+| partition | The partition the message is for. For broadcast, round-robin or gather, use the target worker index within a plan or the receiving port's position in the host's ordered list across ports. | Which receiving stream. |
 | sequence | The sender, counting from 0 per stream | Makes duplicates and gaps detectable. |
 
 On Q4's port `x2`, the batch that `set0#0` of the orders side sends for partition 2 might be keyed
@@ -220,95 +230,20 @@ already has that sequence number and drops the copy.
 
 Edges inside a plan never leave its process. The engine routes them within the plan's own
 execution, so two plans of one query that both number an in-plan exchange `x1` never mix rows. Port
-edge ids are the host's, and the host keeps them distinct within a query.
+edge ids are the host's, and the host keeps them distinct within each edge kind of a query.
 
-Within one context, each sender position and each received partition of a port edge can be bound
-once per execution id. One process may hold both ends of an edge, as process B does for Q2's `x1`
-in [Ports and bindings](../part-2/04-ports-and-bindings.md#running-it). A plan prepared with a port
-that claims a position or partition already bound under the same execution id fails, because a
-delayed message could otherwise reach the wrong plan:
+Within one context, each sender position and each received hash partition has a unique owner per
+execution id and typed port edge. A sink owns sender positions, and a source owns received hash
+partitions. A plan may contain paired input and output ports for the same edge, including a
+loopback connection. These complementary claims coexist. Duplicate claims in the same direction
+fail with `binding_mismatch`:
 
 ```text
 binding_mismatch: port x2 of execution 3f9c0a1e...: sender positions 0..3 are already bound in
-this context; a rerun needs a new ExecutionId
+this context. A rerun needs a new ExecutionId
 ```
 
 A rerun of a query, or of any of its plans, is a new execution and takes a new `ExecutionId`.
-
-## Durability: pipelined or spooled
-
-Every port contract has a **durability**, and so does every exchange inside a plan:
-
-- **`Durability::pipelined`**, the default. Rows flow to receivers as they are produced. A
-  receiver may be consuming a sender's batches while the sender is still running.
-- **`Durability::spooled`**. A receiver consumes a sender's output **only after that sender
-  finished**, like a shuffle file. The sender **keeps its output until its execution ends**.
-
-Durability is part of the port contract, so both ends of a port edge must agree; first contact
-compares it with the other fields. It is a setting of the edge, and it never changes the plan's
-shape: streaming and materialized edges connect the same plans.
-
-Spooling gives a host an edge that behaves like a materialized one: a consumer never sees part of a
-sender's output while the sender still runs. A host that wants its edges materialized, such as one
-used to running a fragment's producers to the end first, asks for it in the contract and keeps the
-same plans.
-
-Where the spool lives is the engine's business. It is an ordinary send repository that is not
-emptied when its batches are sent, so it spills to host memory and disk like every other
-repository (see [Memory](06-memory.md)). Today nothing in the engine retains an exchange's output
-after it is consumed.
-
-For example, Q4's join plan in process A could read the orders through a spooled source port. Its
-contract and the sink port's in process B both state `Durability::spooled()`:
-
-```cpp
-SIRIUS_TRY(by_order, PortMode::hash({"o_orderkey"}, 4, HashScheme::v1()));
-SIRIUS_TRY(x2_in, PortContract::builder(by_order)
-                      .senders(4)
-                      .receives({0, 1, 2, 3})
-                      .durability(Durability::spooled())
-                      .source());
-```
-```rust
-let by_order = PortMode::hash(&["o_orderkey"], 4, HashScheme::v1())?;
-let x2_in = PortContract::builder(&by_order)
-    .senders(4)
-    .receives([0, 1, 2, 3])
-    .durability(Durability::spooled())
-    .source()?;
-```
-
-```text
-Plan "q4_lineitem_side"
-worker sets: set0[1], set1[4]
-ports: x2 in, f1 in
-values:
-  f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
-Output "result" on set0[1]
-└─ Exchange x3 gather -> set0[1]
-   └─ Aggregate keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
-      └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
-         └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
-            ├─ Exchange x1 hash(l_orderkey) -> set1[4]
-            │  └─ RuntimeFilterApply [l_orderkey] <~ f1  wait=up_to(20ms)
-            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
-            └─ ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]  durability=spooled
-```
-
-In process B the sink port prints
-`ExchangeSink x2 hash(o_orderkey) partitions=4 -> port  durability=spooled`. On an in-plan exchange,
-use `with_durability(Durability::spooled())`; on a decided exchange the setting applies to all
-alternatives. [Full Q4 plan](../part-3/04-partitioned-join-and-runtime-filters.md)
-
-A receiver can consume output from a sender that finished while another sender is still running.
-The costs are storage and the wait for each sender to finish.
-
-The cost varies by edge. Here the join builds on `x2`, and a build waits for all of its input in
-any case, so spooling `x2` costs little time. Spooling the probe side `x1` would keep the join from
-probing any sender's rows while that sender's scan still runs.
-
-Value edges have no durability property. Values are small and bounded, so the engine keeps every
-value share until the execution ends.
 
 ## Recovery belongs to the host
 
@@ -322,8 +257,8 @@ before the task has produced anything, and no receiver notices it.
 ### Rerunning a query
 
 The simplest recovery reruns every plan of the query. The host prepares the same plans again, gives
-them a new execution id, connects their ports and starts them. Nothing from the failed run is
-reused, so the rerun needs no rule about what its receivers already consumed.
+them a new execution id, connects their ports and starts them. The new id isolates the rerun from delayed messages.
+The host must account for any [side effects](#side-effects-decide-what-may-rerun) of the first run.
 
 Moving work to another process is the same step: the host starts the plan there, in that
 process's context, and connects its ports again. Bindings stay local to each process.
@@ -349,8 +284,9 @@ in-plan exchange, as it hashes `lineitem`. With the orders inside the join plan,
 its runtime filter itself, as Q4 does in one process. If the join runs out of memory, the
 host reruns only the join plan, perhaps on another GPU or with a larger memory quota.
 
-Whether Sirius should also rerun a plan from its spooled ports is
-[open question 41](../reference/open-questions.md#41-rerunning-from-spooled-ports).
+Sirius ports stream rows. Materialization and replay storage belong to the host through
+`Output` and `Input`. Spooled ports remain
+[open question 41](../reference/open-questions.md#41-spooled-ports).
 
 ### Who decides
 
@@ -369,11 +305,11 @@ rerun repeats:
 |---|---|---|
 | Read-only relational nodes and Parquet scans | `none` | Yes, if its inputs still hold the same rows. A list of filenames alone cannot guarantee that. |
 | A registered scan kind that holds a lease, keyed by the `ExecutionId`, on host state such as a snapshot | `idempotent`, while the lease holds | Yes, if the lease is still valid |
-| `Input` | `effectful`: a channel is read once | Only with a new source; a host-carried edge supplies the stored rows again |
+| `Input` | `effectful`: a channel is read once | Only with a new source. A host-carried edge supplies the stored rows again. |
 | `Output`, once its first batch has reached the host | `effectful` | Only if the host can discard the rows it already read |
 
 A rerun need not be deterministic. If a rerun of Q4's lineitem scan gets the merged filter earlier
-than the failed run did, it prunes more rows; the results are the same, because the filter is
+than the failed run did, it prunes more rows. The results are the same, because the filter is
 optional.
 
 The current DuckDB extension supports Parquet export through `COPY TO`. A write in the proposed

@@ -478,11 +478,11 @@ The phase tells you how far you got, and in Rust it also decides the error enum
 |---|---|---|---|
 | Building relations and plans | `invalid_plan` | `PlanError` | Structure, scope, type or distribution is wrong, or the registry does not know a function. Fix the builder code. |
 | `prepare`, `prepare_with` | `unsupported` | `PrepareError` | The plan is valid, but this engine build or the bound GPUs cannot run it or cannot honor an explicit property. |
-| `prepare`, `prepare_with` | `binding_mismatch` | `PrepareError` | Bindings are incomplete or inconsistent: an unbound or unknown `Input`, a wrong number of sources, or a source with the wrong schema. |
-| First contact on a port | `binding_mismatch` | `ExecutionError` from readers and `wait()` | The two ends of a port edge differ in their contract, such as the schema or the partition count ([First contact](../part-2/04-ports-and-bindings.md#first-contact)). No row has crossed the edge. |
+| `prepare`, `prepare_with` | `binding_mismatch` | `PrepareError` | An input binding is incomplete or inconsistent, or a sender position or hash partition is already claimed locally for this run and edge. |
+| First contact on a port | `binding_mismatch` | `ExecutionError` from readers and `wait()` | Participants disagree on the shared spec or receiver list, or the claims overlap or leave gaps ([First contact](../part-2/04-ports-and-bindings.md#first-contact)). No row has crossed the edge. |
 | First contact on a port | `transport` | `ExecutionError` from readers and `wait()` | The other end of a port made no contact before the first-contact deadline (the proposed `with_first_contact_deadline`). |
 | `prepare_with` with `SourceCheck::at_prepare`, readers, `wait()` | `source_mismatch` | `PrepareError` from `prepare_with`, `ExecutionError` from readers and `wait()` | A scanned file does not match what the plan declares for it. Rebuild the plan from the current files, or fix the files. |
-| Readers, `wait()` | `execution`, `transport`, `cancelled` | `ExecutionError` | Something failed or was cancelled while running, in this plan or in a plan that sends to one of its source ports. |
+| Readers, `wait()` | `execution`, `transport`, `cancelled` | `ExecutionError` | A data sender that reports failure gives `execution` at the receiver with the sender diagnostic in the message. Losing the peer gives `transport`. Cancelling this execution gives `cancelled`. |
 | Operation requiring a healthy engine | `runtime_unavailable` | `ContextError`, `PrepareError` or `ExecutionError`, by the call | The engine is down for this process. Restart the process to use the GPU again. |
 
 When one worker fails, its diagnostic names the worker by set and index, as `set1#2`, and the plan

@@ -321,7 +321,8 @@ Result<Plan> q1_scan_side(const HalfExample& half, std::uint32_t first_sender) {
 
   SIRIUS_TRY(x1, ExchangeId::create(1));
   auto to_one = PortMode::gather(GatherOrder::any());
-  SIRIUS_TRY(x1_out, PortContract::builder(to_one).senders(4).first_sender(first_sender).sink());
+  SIRIUS_TRY(x1_spec, ExchangeSpec::create(projected.schema(), to_one, 4));
+  SIRIUS_TRY(x1_out, x1_spec.sink(first_sender));
   SIRIUS_TRY(sink, projected.exchange_sink(x1, x1_out));
   return Plan::create({sink});
 }
@@ -332,7 +333,8 @@ fn q1_scan_side(half: &HalfExample, first_sender: u32) -> Result<Plan, PlanError
 
     let x1 = ExchangeId::try_new(1)?;
     let to_one = PortMode::gather(GatherOrder::any());
-    let x1_out = PortContract::builder(&to_one).senders(4).first_sender(first_sender).sink()?;
+    let x1_spec = ExchangeSpec::try_new(&projected.schema(), &to_one, 4)?;
+    let x1_out = x1_spec.sink(first_sender)?;
     let sink = projected.exchange_sink(x1, &x1_out)?;
     Plan::try_new(vec![sink], vec![])
 }
@@ -358,8 +360,9 @@ of the projected rows; the host has it from building the scan side, as `projecte
 Result<Plan> q1_result_side(const HalfExample& half, const Schema& rows) {
   SIRIUS_TRY(x1, ExchangeId::create(1));
   auto to_one = PortMode::gather(GatherOrder::any());
-  SIRIUS_TRY(x1_in, PortContract::builder(to_one).senders(4).source());
-  SIRIUS_TRY(received, Relation::exchange_source(x1, rows, x1_in, half.one));
+  SIRIUS_TRY(x1_spec, ExchangeSpec::create(rows, to_one, 4));
+  SIRIUS_TRY(x1_in, x1_spec.source({}));
+  SIRIUS_TRY(received, Relation::exchange_source(x1, x1_in, half.one));
   return Plan::from_root(received);
 }
 ```
@@ -367,8 +370,9 @@ Result<Plan> q1_result_side(const HalfExample& half, const Schema& rows) {
 fn q1_result_side(half: &HalfExample, rows: &Schema) -> Result<Plan, PlanError> {
     let x1 = ExchangeId::try_new(1)?;
     let to_one = PortMode::gather(GatherOrder::any());
-    let x1_in = PortContract::builder(&to_one).senders(4).source()?;
-    let received = Relation::exchange_source(x1, rows, &x1_in, &half.one)?;
+    let x1_spec = ExchangeSpec::try_new(rows, &to_one, 4)?;
+    let x1_in = x1_spec.source([])?;
+    let received = Relation::exchange_source(x1, &x1_in, &half.one)?;
     Plan::from_root(&received, "result")
 }
 ```
@@ -386,8 +390,8 @@ the source port in process A. Process A runs two plans on its two GPUs. The host
 `q1_result_side` first: its source port waits for first contact, and its task yields until rows
 arrive.
 
-At first contact, the source port compares its contract with each sink port's: the schema, gather
-mode, four senders, `pipelined`. The two sinks claim sender positions 0 and 1, and 2 and 3, so the
+At first contact, the source port compares its spec with each sink port's: the schema, gather
+mode and four senders. The two sinks claim sender positions 0 and 1, and 2 and 3, so the
 edge is complete. Had process B's projection kept `l_shipdate`, the schemas would differ, and both
 ends would fail with `binding_mismatch` before any row crossed.
 

@@ -171,9 +171,8 @@ Sirius leaves recovery to the host. A failed sender fails its receivers, ports c
 host reruns what it chooses. A host that wants Ballista's recovery point carries the edge itself:
 the producer's rows leave through an `Output`, the host stores them, and the consumer reads them
 through an `Input`, so a failed consumer reruns alone
-([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)). A spooled port keeps
-a sender's rows until its execution ends; whether Sirius should rerun a consumer from those spools
-is [open question 41](../reference/open-questions.md#41-rerunning-from-spooled-ports).
+([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)). Sirius ports stream rows. Retaining them
+inside Sirius is [open question 41](../reference/open-questions.md#41-spooled-ports).
 
 ### datafusion-distributed
 
@@ -241,11 +240,7 @@ and hands them to tasks as the query runs. Its
 for broadcast joins; for partitioned joins the coordinator collects and distributes the filters. It can also use filters during split enumeration. Execution is pipelined by default. With
 [fault-tolerant execution](https://trino.io/docs/current/admin/fault-tolerant-execution.html)
 enabled, the retry policy `QUERY` retries a whole query and `TASK` retries individual tasks, which
-requires an exchange manager that spools intermediate data. Sirius is also pipelined by default
-and spooled by choice, and chooses per exchange and per port where Trino chooses for a whole query
-([Durability](../part-5/07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled)).
-Recovery in the style of `TASK` retries is the host's: it carries the edges it wants to recover
-from through its own exchange storage, as Trino's exchange manager does
+requires an exchange manager that spools intermediate data. Sirius leaves this storage to the host
 ([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)).
 
 **Snowflake.** The paper
@@ -328,8 +323,8 @@ shares, and the filter stays optional: a missing share leaves the consumer unfil
 
 Across processes every Sirius plan is open: its exchange sinks and sources are ports. A port
 contract states the schema with its state types, the partitioning, the partitions a source
-receives and the senders. Each plan is valid on its own, and Sirius checks both ends of a
-connected edge and fails on any difference, before any row crosses. A rule that needs the whole
+receives and the senders. Each plan is valid on its own. Before rows cross, Sirius checks that
+the shared specs agree and that the claims cover the edge. A rule that needs the whole
 query, such as whether a received filter removes rows an outer join in another plan should keep,
 is the host's.
 [Open-plan composition](../reference/open-questions.md#9-open-plan-composition)

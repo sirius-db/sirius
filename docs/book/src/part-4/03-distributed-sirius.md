@@ -140,17 +140,15 @@ Result<Plan> q7_plan_for(std::uint32_t p, const TableSource& customer,
   SIRIUS_TRY(by_o, PortMode::hash({"o_orderkey"}, 4, HashScheme::v1()));
   PortMode to_all = PortMode::broadcast();
   PortMode to_a = PortMode::gather(GatherOrder::any());
-  auto sending = [&](const PortMode& mode) {
-    return PortContract::builder(mode).senders(4).first_sender(first).sink();
-  };
 
   // x2: BUILDING customers to all four workers, so f1 is global in each plan
   SIRIUS_TRY(cust, Relation::scan(customer, on_two({"c_custkey", "c_mktsegment"})));
   SIRIUS_TRY(building, building_customers(cust));             // Filter, Project [c_custkey]
-  SIRIUS_TRY(x2_out, sending(to_all));
+  SIRIUS_TRY(x2_spec, ExchangeSpec::create(building.schema(), to_all, 4));
+  SIRIUS_TRY(x2_out, x2_spec.sink(first));
   SIRIUS_TRY(x2_sink, building.exchange_sink(x2, x2_out));
-  SIRIUS_TRY(x2_in, PortContract::builder(to_all).senders(4).source());
-  SIRIUS_TRY(all_cust, Relation::exchange_source(x2, building.schema(), x2_in, two));
+  SIRIUS_TRY(x2_in, x2_spec.source({}));
+  SIRIUS_TRY(all_cust, Relation::exchange_source(x2, x2_in, two));
   SIRIUS_TRY(bloom_1m, BloomGeometry::fixed(1 << 20));
   SIRIUS_TRY(f1, all_cust.build_runtime_filter({"c_custkey"}, RuntimeFilterSpec::bloom(bloom_1m)));
 
@@ -161,16 +159,15 @@ Result<Plan> q7_plan_for(std::uint32_t p, const TableSource& customer,
   SIRIUS_TRY(bloom_8m, BloomGeometry::fixed(8 << 20));
   auto spec = RuntimeFilterSpec::bloom(bloom_8m);
   SIRIUS_TRY(f2, cust_orders.build_runtime_filter({"o_orderkey"}, spec));
-  SIRIUS_TRY(f3_out, ValuePortContract::builder(spec, {DataType::int64()})
-                         .senders(4)
-                         .first_sender(first)
-                         .sink());
+  SIRIUS_TRY(f3_spec, ValuePortSpec::create(spec, {DataType::int64()}, 4));
+  SIRIUS_TRY(f3_out, f3_spec.sink(first));
   SIRIUS_TRY(f3_sink, f2.filter.value_sink(f3, f3_out));
-  SIRIUS_TRY(x3_out, sending(by_o));
+  SIRIUS_TRY(x3_spec, ExchangeSpec::create(f2.relation.schema(), by_o, 4));
+  SIRIUS_TRY(x3_out, x3_spec.sink(first));
   SIRIUS_TRY(x3_sink, f2.relation.exchange_sink(x3, x3_out));
 
   // x1: shipped line items, pruned by the four shares merged
-  SIRIUS_TRY(f3_in, ValuePortContract::builder(spec, {DataType::int64()}).senders(4).source());
+  auto f3_in = f3_spec.source();
   SIRIUS_TRY(merged, RuntimeFilter::value_source(f3, f3_in));
   SIRIUS_TRY(li, Relation::scan(lineitem, on_two(
       {"l_orderkey", "l_extendedprice", "l_discount", "l_shipdate"})));
@@ -178,23 +175,25 @@ Result<Plan> q7_plan_for(std::uint32_t p, const TableSource& customer,
   SIRIUS_TRY(pruned, shipped.apply_runtime_filter(merged, {"l_orderkey"},
                                                   WaitPolicy::up_to(std::chrono::milliseconds{20})));
   SIRIUS_TRY(li_rev, with_revenue(pruned));                   // Project [l_orderkey, rev]
-  SIRIUS_TRY(x1_out, sending(by_l));
+  SIRIUS_TRY(x1_spec, ExchangeSpec::create(li_rev.schema(), by_l, 4));
+  SIRIUS_TRY(x1_out, x1_spec.sink(first));
   SIRIUS_TRY(x1_sink, li_rev.exchange_sink(x1, x1_out));
 
   // The join over this plan's partitions of x1 and x3, and its top 10 sent on x4
-  SIRIUS_TRY(x1_in, PortContract::builder(by_l).senders(4).receives(mine).source());
-  SIRIUS_TRY(x3_in, PortContract::builder(by_o).senders(4).receives(mine).source());
-  SIRIUS_TRY(li_part, Relation::exchange_source(x1, li_rev.schema(), x1_in, two));
-  SIRIUS_TRY(ord_part, Relation::exchange_source(x3, f2.relation.schema(), x3_in, two));
+  SIRIUS_TRY(x1_in, x1_spec.source(mine));
+  SIRIUS_TRY(li_part, Relation::exchange_source(x1, x1_in, two));
+  SIRIUS_TRY(x3_in, x3_spec.source(mine));
+  SIRIUS_TRY(ord_part, Relation::exchange_source(x3, x3_in, two));
   SIRIUS_TRY(local_top, top_orders(li_part, ord_part));       // Join, Aggregate, TopN 10
-  SIRIUS_TRY(x4_out, sending(to_a));
+  SIRIUS_TRY(x4_spec, ExchangeSpec::create(local_top.schema(), to_a, 4));
+  SIRIUS_TRY(x4_out, x4_spec.sink(first));
   SIRIUS_TRY(x4_sink, local_top.exchange_sink(x4, x4_out));
 
   std::vector<Relation> terminals{x1_sink, x2_sink, x3_sink, x4_sink};
   if (p == 0) {   // host A also keeps the global top 10
     SIRIUS_TRY(one, WorkerSet::create(1));
-    SIRIUS_TRY(x4_in, PortContract::builder(to_a).senders(4).source());
-    SIRIUS_TRY(candidates, Relation::exchange_source(x4, local_top.schema(), x4_in, one));
+    SIRIUS_TRY(x4_in, x4_spec.source({}));
+    SIRIUS_TRY(candidates, Relation::exchange_source(x4, x4_in, one));
     SIRIUS_TRY(top, candidates.top_n(10, best));
     SIRIUS_TRY(result, top.output("result"));
     terminals.insert(terminals.begin(), result);
@@ -226,16 +225,15 @@ fn q7_plan_for(p: u32, customer: &TableSource, orders: &TableSource,
     let by_o = PortMode::hash(&["o_orderkey"], 4, HashScheme::v1())?;
     let to_all = PortMode::broadcast();
     let to_a = PortMode::gather(GatherOrder::any());
-    let sending = |mode: &PortMode| {
-        PortContract::builder(mode).senders(4).first_sender(first).sink()
-    };
 
     // x2: BUILDING customers to all four workers, so f1 is global in each plan
     let cust = Relation::scan(customer, on_two(&["c_custkey", "c_mktsegment"]))?;
     let building = building_customers(&cust)?;           // Filter, Project [c_custkey]
-    let x2_sink = building.exchange_sink(x2, &sending(&to_all)?)?;
-    let x2_in = PortContract::builder(&to_all).senders(4).source()?;
-    let all_cust = Relation::exchange_source(x2, &building.schema(), &x2_in, &two)?;
+    let x2_spec = ExchangeSpec::try_new(&building.schema(), &to_all, 4)?;
+    let x2_out = x2_spec.sink(first)?;
+    let x2_sink = building.exchange_sink(x2, &x2_out)?;
+    let x2_in = x2_spec.source([])?;
+    let all_cust = Relation::exchange_source(x2, &x2_in, &two)?;
     let bloom_1m = BloomGeometry::fixed(1 << 20)?;
     let f1 = all_cust.build_runtime_filter(&["c_custkey"], RuntimeFilterSpec::bloom(bloom_1m))?;
 
@@ -246,15 +244,15 @@ fn q7_plan_for(p: u32, customer: &TableSource, orders: &TableSource,
     let bloom_8m = BloomGeometry::fixed(8 << 20)?;
     let spec = RuntimeFilterSpec::bloom(bloom_8m);
     let f2 = cust_orders.build_runtime_filter(&["o_orderkey"], spec.clone())?;
-    let f3_out = ValuePortContract::builder(&spec, vec![DataType::int64()])
-        .senders(4)
-        .first_sender(first)
-        .sink()?;
+    let f3_spec = ValuePortSpec::try_new(&spec, vec![DataType::int64()], 4)?;
+    let f3_out = f3_spec.sink(first)?;
     let f3_sink = f2.filter.value_sink(f3, &f3_out)?;
-    let x3_sink = f2.relation.exchange_sink(x3, &sending(&by_o)?)?;
+    let x3_spec = ExchangeSpec::try_new(&f2.relation.schema(), &by_o, 4)?;
+    let x3_out = x3_spec.sink(first)?;
+    let x3_sink = f2.relation.exchange_sink(x3, &x3_out)?;
 
     // x1: shipped line items, pruned by the four shares merged
-    let f3_in = ValuePortContract::builder(&spec, vec![DataType::int64()]).senders(4).source()?;
+    let f3_in = f3_spec.source();
     let merged = RuntimeFilter::value_source(f3, &f3_in)?;
     let li = Relation::scan(lineitem,
         on_two(&["l_orderkey", "l_extendedprice", "l_discount", "l_shipdate"]))?;
@@ -262,21 +260,25 @@ fn q7_plan_for(p: u32, customer: &TableSource, orders: &TableSource,
     let pruned = shipped.apply_runtime_filter(&merged, &["l_orderkey"],
                                               WaitPolicy::up_to(Duration::from_millis(20)))?;
     let li_rev = with_revenue(&pruned)?;                 // Project [l_orderkey, rev]
-    let x1_sink = li_rev.exchange_sink(x1, &sending(&by_l)?)?;
+    let x1_spec = ExchangeSpec::try_new(&li_rev.schema(), &by_l, 4)?;
+    let x1_out = x1_spec.sink(first)?;
+    let x1_sink = li_rev.exchange_sink(x1, &x1_out)?;
 
     // The join over this plan's partitions of x1 and x3, and its top 10 sent on x4
-    let x1_in = PortContract::builder(&by_l).senders(4).receives(mine).source()?;
-    let x3_in = PortContract::builder(&by_o).senders(4).receives(mine).source()?;
-    let li_part = Relation::exchange_source(x1, &li_rev.schema(), &x1_in, &two)?;
-    let ord_part = Relation::exchange_source(x3, &f2.relation.schema(), &x3_in, &two)?;
+    let x1_in = x1_spec.source(mine)?;
+    let li_part = Relation::exchange_source(x1, &x1_in, &two)?;
+    let x3_in = x3_spec.source(mine)?;
+    let ord_part = Relation::exchange_source(x3, &x3_in, &two)?;
     let local_top = top_orders(&li_part, &ord_part)?;    // Join, Aggregate, TopN 10
-    let x4_sink = local_top.exchange_sink(x4, &sending(&to_a)?)?;
+    let x4_spec = ExchangeSpec::try_new(&local_top.schema(), &to_a, 4)?;
+    let x4_out = x4_spec.sink(first)?;
+    let x4_sink = local_top.exchange_sink(x4, &x4_out)?;
 
     let mut terminals = vec![x1_sink, x2_sink, x3_sink, x4_sink];
     if p == 0 {   // host A also keeps the global top 10
         let one = WorkerSet::try_new(1)?;
-        let x4_in = PortContract::builder(&to_a).senders(4).source()?;
-        let candidates = Relation::exchange_source(x4, &local_top.schema(), &x4_in, &one)?;
+        let x4_in = x4_spec.source([])?;
+        let candidates = Relation::exchange_source(x4, &x4_in, &one)?;
         let top = candidates.top_n(10, best)?;
         terminals.insert(0, top.output("result")?);
     }
@@ -294,7 +296,7 @@ Plan "q7_host_a"
 worker sets: set0[1], set1[2]
 ports: x1 in, x1 out, x2 in, x2 out, x3 in, x3 out, x4 in, x4 out, f3 in, f3 out
 values:
-  ValueSink f3 spec=bloom(fixed 8MiB) keys=[int64] -> port  senders=0..1/4
+  ValueSink f3 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port  senders=0..1/4
   f3 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
 Output "result" on set0[1]
 └─ TopN 10 [revenue desc, o_orderdate asc]
@@ -413,7 +415,7 @@ flowchart TB
 shards are `files_round_robin` over this process's files, and each port's contract states its
 partitions and senders. The bindings never name the other process
 ([Bindings: where, never what](../part-2/04-ports-and-bindings.md#bindings-where-never-what)), and
-the port peers say only where each edge leads.
+the host supplies the full ordered list of receiving ports for each edge, including local ones.
 
 At `start`, each port contacts the other ends of its edge and compares contracts. If one process
 built a different plan, say an older binary with a different partition count on `x1`, both ends
@@ -470,21 +472,19 @@ Sirius fails cleanly and leaves recovery to the coordinator
   an error located there, and every port of both plans closes. One failure ends both plans.
 - **A missing peer fails at the deadline.** If plan B never starts, plan A's data ports fail with
   `transport` once the first-contact deadline passes.
-- **A filter never fails a plan.** If a share of `f3` is late, the value source publishes no
-  filter, and the lineitem scans continue unfiltered
+- **A missing filter share disables pruning.** A complete `f3` can still prune later batches.
+  The scans finish even if a share never arrives
   ([Fail-stop, along the edges](../part-5/07-failure-cancellation-and-recovery.md#fail-stop-along-the-edges)).
 
-Each process sees the error from its `wait()`. The coordinator reruns the query under a new
-execution id. If host A has already delivered rows to the application, the coordinator must account
+When a data sender fails, both processes see errors from `wait()`. The coordinator can rerun
+the query under a new execution id. If host A has already delivered rows to the application, the coordinator must account
 for them before rerunning. A coordinator that wants to rerun part of a query without its producers
 carries those edges itself: the producer's rows leave through an `Output`, the coordinator stores
 them, and the consumer reads them through an `Input`
 ([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)). The coordinator
 decides on every rerun
-([open question 28](../reference/open-questions.md#28-retry-api-and-who-decides)). Whether Sirius
-should rerun a plan from spooled ports is
-[open question 41](../reference/open-questions.md#41-rerunning-from-spooled-ports). Liveness and
-the rest of coordination are [open question 4](../reference/open-questions.md#4-coordination-and-failure).
+([open question 28](../reference/open-questions.md#28-retry-api-and-who-decides)). The transport must eventually report a lost peer and wake waiting tasks.
+How it detects peer loss is part of [open question 4](../reference/open-questions.md#4-coordination-and-failure).
 
 ## Other shapes
 

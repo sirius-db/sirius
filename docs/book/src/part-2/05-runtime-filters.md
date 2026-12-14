@@ -20,8 +20,8 @@ A **data edge** carries batches with a schema, followed by an end of stream from
 | `Assignment` | `AssignPartitions` | mapping partitions to workers ([Running at scale](../part-5/08-running-at-scale.md#skew-more-partitions-than-workers)) | required |
 
 A **filter is optional**. It drops only rows whose key is *definitely absent* from the build (no
-false negatives), so the result is correct without it: if the filter is missing, late, skipped or
-failed, every row passes.
+false negatives). Rows pass through until a complete filter arrives. A late filter can prune
+later batches. If the filter is skipped or fails, the scan continues unfiltered.
 
 The other four kinds are **required**: a range exchange cannot route a row without its boundaries.
 A consumer waits for a required value, and if the value fails, the execution fails with
@@ -306,13 +306,14 @@ For a filter that never leaves one worker (`global` from a replicated input, or
 ## Waiting, or not
 
 A filter races the rows it filters: in Q4, the lineitem scan starts before `f2` is built on every
-worker and merged. `WaitPolicy` says what the apply does:
+worker and merged. `WaitPolicy` controls only the initial wait:
 
 - `WaitPolicy::never()` (the default) takes a snapshot of the filter at each checkpoint. Rows that
-  arrive before the filter pass unfiltered; later rows are filtered. The scan never stalls.
+  arrive before the filter pass unfiltered. Later rows are filtered. The scan never stalls.
 - `WaitPolicy::up_to(limit)` holds the apply's input for up to `limit`, then continues with
   whatever state the filter has. If the filter has not arrived, rows pass unfiltered and nothing
-  fails.
+  fails. A complete filter that arrives later can still prune rows at subsequent checkpoints
+  while consumers are active.
 
 ```cpp
 SIRIUS_TRY(probe_waiting, lineitem.apply_runtime_filter(f2, {"l_orderkey"},
@@ -334,8 +335,8 @@ Each worker that produces a value finishes exactly once, in one of four states. 
 - **published**: the filter is ready and applies from then on.
 - **skipped**: the producer chose not to publish. For example, the build exceeded what the spec can
   represent, or its worker stopped early because its output was closed, so it saw only part of its
-  input ([Close is not end of
-  stream](../part-5/07-failure-cancellation-and-recovery.md#close-is-not-end-of-stream)). The
+  input ([Close and end of
+  stream](../part-5/07-failure-cancellation-and-recovery.md#close-and-end-of-stream)). The
   filter behaves as absent.
 - **failed**: the build went wrong. If only the optional filter fails, the engine skips it. A
   failure to read rows the join requires still fails the query.
@@ -363,9 +364,9 @@ Plan "q4_orders_side"
 worker sets: set0[4]
 ports: x2 out, f1 out
 values:
-  ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port
+  ValueSink f1 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port
 ExchangeSink x2 hash(o_orderkey) partitions=4 -> port
-└─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
+└─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f2
    └─ Filter o_orderdate >= 1995-03-01 and o_orderdate < 1995-04-01 and o_orderpriority == "1-URGENT"
       └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on set0[4]  shards=files_round_robin
 ```
@@ -390,15 +391,18 @@ Output "result" on set0[1]
             └─ ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]
 ```
 
-Both ends build the same `ValuePortContract`: the filter kind with its geometry, the key types, and
-on the source the number of senders. The merge rule follows from the kind. In process B, `urgent`
-is the filtered orders on the four-worker set:
+Both ends derive direction-specific contracts from a shared `ValuePortSpec`: the filter kind with
+its geometry, the key types and the total sender count. `edge.sink(0)` creates a
+`ValueSinkContract` for a sender range starting at position 0. `edge.source()` creates a
+`ValueSourceContract` for all senders. The merge rule follows from the kind. In process B,
+`urgent` is the filtered orders on the four-worker set:
 
 ```cpp
 SIRIUS_TRY(f1, ValueId::create(1));
 SIRIUS_TRY(geometry, BloomGeometry::fixed(8 << 20));
 auto spec = RuntimeFilterSpec::bloom(geometry);
-SIRIUS_TRY(f1_out, ValuePortContract::builder(spec, {DataType::int64()}).sink());
+SIRIUS_TRY(edge, ValuePortSpec::create(spec, {DataType::int64()}, 4));
+SIRIUS_TRY(f1_out, edge.sink(0));
 SIRIUS_TRY(built, urgent.build_runtime_filter({"o_orderkey"}, spec));
 SIRIUS_TRY(f1_sink, built.filter.value_sink(f1, f1_out));   // a terminal of q4_orders_side
 ```
@@ -406,21 +410,24 @@ SIRIUS_TRY(f1_sink, built.filter.value_sink(f1, f1_out));   // a terminal of q4_
 let f1 = ValueId::try_new(1)?;
 let geometry = BloomGeometry::fixed(8 << 20)?;
 let spec = RuntimeFilterSpec::bloom(geometry);
-let f1_out = ValuePortContract::builder(&spec, vec![DataType::int64()]).sink()?;
+let edge = ValuePortSpec::try_new(&spec, vec![DataType::int64()], 4)?;
+let f1_out = edge.sink(0)?;
 let built = urgent.build_runtime_filter(&["o_orderkey"], spec.clone())?;
 let f1_sink = built.filter.value_sink(f1, &f1_out)?; // a terminal of q4_orders_side
 ```
 
-In process A:
+In process A, using the same edge spec:
 
 ```cpp
-SIRIUS_TRY(f1_in, ValuePortContract::builder(spec, {DataType::int64()}).senders(4).source());
+SIRIUS_TRY(edge, ValuePortSpec::create(spec, {DataType::int64()}, 4));
+auto f1_in = edge.source();
 SIRIUS_TRY(filter, RuntimeFilter::value_source(f1, f1_in));
 SIRIUS_TRY(probe, lineitem.apply_runtime_filter(filter, {"l_orderkey"},
                                                 WaitPolicy::up_to(std::chrono::milliseconds{20})));
 ```
 ```rust
-let f1_in = ValuePortContract::builder(&spec, vec![DataType::int64()]).senders(4).source()?;
+let edge = ValuePortSpec::try_new(&spec, vec![DataType::int64()], 4)?;
+let f1_in = edge.source();
 let filter = RuntimeFilter::value_source(f1, &f1_in)?;
 let probe = lineitem.apply_runtime_filter(&filter, &["l_orderkey"],
                                           WaitPolicy::up_to(Duration::from_millis(20)))?;
@@ -444,12 +451,16 @@ The rules of this chapter carry over, split between the two plans:
   geometry, key type or sender count fails both ends with `binding_mismatch`, before any share
   crosses.
 
-**A filter that crosses plans stays optional.** If a share is late, its sender failed, or its
-sender never made contact, the value source publishes no filter, and the apply lets every row
-through. `WaitPolicy` bounds how long the apply holds its input, as inside a plan. The consumer
-never fails because of a filter: value ports have no first-contact deadline, and a failed sender
-does not fail the plan that applies its filter. `report.values()` records the filter as `skipped`,
-and the result is the same.
+**A filter that crosses plans stays optional.** The source publishes a merged filter only after
+all sender positions supply complete shares. A known unavailable share skips the filter. If a
+share is missing, execution continues and the source skips when its last consumer finishes.
+Missing shares never hold execution open. A late complete set of shares remains usable while
+consumers are active. `WaitPolicy` controls only the apply's initial wait, and value ports have no
+first-contact deadline. `report.values()` records a skipped filter.
+
+Contract disagreement on contact still fails both ends with `binding_mismatch`. Fatal worker or
+data failures fail the execution through their own error paths. Optional filter completion does
+not suppress those failures.
 
 Only filters cross plans. Statistics, boundaries, decisions and assignments stay inside the plan
 that makes them. A host that needs one of them across processes computes it itself and writes it
@@ -478,5 +489,7 @@ In distributed mode, the publisher can all-gather compatible Bloom filters acros
 the shares. If a rank cannot supply a usable share, the key's filter is skipped. In the proposal,
 the merge between one process's GPUs is a `ValueExchange` in the plan, and the merge across ranks
 goes through value ports: each rank's plan sends its shares through a value sink and merges the
-shares of every rank through a value source. A missing share skips the filter there too.
+shares of every rank through a value source. The source publishes only a complete merge. It skips
+on a known unavailable share or when its last consumer finishes, so missing shares never hold
+execution open.
 [Upstream cross-rank filter protocol](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#dynamic-filters-across-ranks)

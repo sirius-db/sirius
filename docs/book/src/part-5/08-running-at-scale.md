@@ -52,7 +52,7 @@ Several transport choices reduce the cost per stream:
 - It pools streams per process pair and reuses connections across executions: 7,750 connections if
   each carries both directions.
 - One message on a pooled connection may carry many end-of-stream markers for its process pair,
-  under their original logical ids, so the receiver still counts one per sender.
+  under their original logical ids, so the receiver still counts one per sender and partition.
 
 These are [physical shapes](02-exchanges-in-the-engine.md#the-logical-edge-and-its-physical-shape);
 neither changes what a receiver ends up with.
@@ -98,8 +98,11 @@ assignment.
 
 At first contact, each connected edge compares the port contracts at its ends
 ([First contact](../part-2/04-ports-and-bindings.md#first-contact)). Batching those records per
-process pair saves round trips. Success on one edge proves agreement only for that edge. No
-process compares whole plans: two plans that meet at ports agree when their contracts agree.
+process pair saves round trips. The host supplies the full ordered receiver membership when it
+connects the edge, so routing and credit bookkeeping use the same receiver positions at every end.
+All ports stream. A host that needs materialization collects an `Output`, stores the rows and feeds
+a later plan through an `Input`, owning retention and replay. Success on one edge proves agreement
+only for that edge. No process compares whole plans.
 
 ### Plan size and build cost
 
@@ -311,7 +314,7 @@ when the host writes the plan: the i-th partition it receives goes to worker `i 
 A host that wants to balance partitions across processes computes the map itself, from its own
 statistics or an earlier run, and writes each source port's partitions into its contract. With 16
 partitions over four processes of one GPU each, the process that receives the heavy partition 0
-can be given `receives({0})` and the others five partitions each, as in the `balanced` column
+can be given `edge.source({0})` and the others five partitions each, as in the `balanced` column
 above. Both inputs
 of a join must use the same map, so the host writes the same partition lists into both source
 ports of each plan, and the join's co-partitioning check sees equal partition-to-worker maps.
@@ -395,35 +398,31 @@ sequenceDiagram
 
 Neither query can make progress, and neither slot is released until a deadline aborts one.
 
-The proposed scheduler has no slots. It runs work like an async runtime: each plan's pipelines run
-as tasks, and many tasks of many plans share a process and its GPUs. A task runs when its input is
-ready. A task waiting on input, such as an empty source port, a join's build side or a required
-value, yields and holds no GPU and no memory reservation while it waits
-([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). There is
-no explicit limit on the number of concurrent queries, so the cycle above cannot form: X and Y both
-start on both processes, and each runs whatever tasks have input.
+The proposed scheduler runs work like an async runtime. Many tasks of many plans share a process
+and its GPUs. A task runs when its inputs and resource reservation are ready. A task waiting on an
+empty source port, a join's build side or a required value yields its GPU and memory reservation.
+Arrived batches and operator state still occupy memory, and idle batches can spill
+([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)).
 
-Two properties follow, and a host can rely on them:
+The goal is to run without cross-plan fusion, query grouping or a query-count limit. Each plan is
+its own execution. Removing query admission slots removes the slot cycle above. Progress also
+requires the following scheduler and transport behavior:
 
-- **A plan waiting on an empty source never keeps its producer from running**, in the same process
-  or in another.
-- **A host may submit the consumer first.** Its source ports wait for first contact, within the
-  deadline, and its tasks yield until rows arrive.
+- A waiting consumer leaves its producer able to run, in the same process or another. A host may
+  submit the consumer first, and its source ports wait for first contact within the deadline.
+- Work that unblocks other work gets priority, including join builds and required-value producers.
+  Speculative probe production stays bounded while its build is pending, with limits that let the
+  build and its dependencies finish and return credits.
+- Ready plans receive fair access to execution and memory under pressure. Spill and reload work,
+  control messages and transport retain the resources they need to make progress.
+- Exhausted memory, spill capacity or quotas cause the affected execution to fail cleanly with
+  `execution`. Error reporting and cancellation remain runnable, and failed executions release
+  their resources.
 
-Each plan is its own execution to the scheduler. Sirius does not group the plans of a query, does
-not admit them as a unit, and does not fuse them.
-
-Memory still bounds what can run at once. A waiting task holds no reservation, but rows that
-arrived for it wait in spillable repositories. When every tier is full, the execution that cannot
-get memory fails with `execution` and the scheduler keeps no plan waiting forever
-([Backpressure](../reference/open-questions.md#5-backpressure)).
-
-How the scheduler orders tasks, and which plan's waiting data it spills first, when many plans run
-concurrently is
+The scheduling and eviction policies remain
 [open](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans).
-The motivating case is a join whose probe
-side arrives through a port before its build side: the probe batches wait, are evicted from the GPU
-and spill, and the plan runs slower than the same join written as one plan.
+These obligations still need implementation and measurement. Early probe batches can cause extra
+spill traffic, and a join split across plans may perform differently from the same join in one plan.
 
 ### Quotas and priority
 
@@ -448,25 +447,26 @@ let prepared = context.prepare_with(&plan, Bindings::local(), options)?;
 
 A memory quota caps this execution's reservations on each of its workers' GPUs. A spill quota caps
 what it may move to host memory and disk on this process. When an execution hits a quota, its tasks
-reschedule and spill as they do under memory pressure; if that does not help, the execution fails
+reschedule and spill as they do under memory pressure. If that does not help, the execution fails
 with `execution`.
 
 Quotas and priority apply to this process's plan. Priority orders its tasks against the tasks of
-other plans in the same process; its exact effect is part of the open scheduling question. The
-plans of one query may use different quotas and priorities in different processes. None of these
-options is part of a port contract.
+other plans in the same process. Its exact effect is part of the open scheduling question, subject
+to the progress and fairness requirements above. The plans of one query may use different quotas
+and priorities in different processes. None of these options is part of a port contract.
 
 ## Credits and deadlock freedom
 
 Between processes, transports use receiver credits: a receiver grants a sender room for a bounded
 amount of data, and the sender moves no more than it was granted. Spilling is the buffer behind the
-credits ([Memory](06-memory.md#no-backpressure-inside-a-process-by-design)). Both are physical
-shape, and neither appears in the plan.
+credits ([Memory](06-memory.md#queues-backpressure-and-progress)). Buffering and credit policy are
+physical choices internal to the engine.
 
 Credits are granted per logical stream: one edge, one sender, one partition. On a pooled
-connection, one stream's missing credit must never hold up another's bytes. Otherwise a receiver
-that is not yet reading one edge could stall a second edge on the same connection, and the two
-would wait for each other through the wire.
+connection, one stream's missing credit must never hold up another's bytes. A receiver waiting to
+read one edge could otherwise stall a second edge on the same connection and close a dependency
+cycle. Control messages, credit returns, errors and cancellation must remain serviceable when data
+credits run out.
 
 Credits also add waits. Once buffers are bounded, a sender can wait for its receiver, *against* the
 direction of the data. That can close a cycle that the plan's data and value edges do not show.
@@ -478,37 +478,43 @@ flowchart LR
   R["x2 router on set1#2"] -->|"required value"| D["d1 = Decide(s2)"]
   D --> M["s2 = merge of s1 from all four workers"]
   M --> O["Observe on set1#2: publishes s1 at end of input"]
-  O -->|"only if the router's queue is bounded"| R
+  O -->|"if credits wait for routing"| R
 ```
 
-If the router's input queue on `set1#2` were bounded, `Observe` would wait for room, `s1` would
-never be published, and every worker would wait forever.
+If the router's input queue on `set1#2` withheld room until routing began, `Observe` would wait,
+`s1` would never be published, and every worker would wait forever.
 
-So the engine distinguishes two kinds of queues, derived from the plan:
+Queue policy must account for the consumer's dependencies:
 
-- A **streaming queue** is drained by a consumer that waits for nothing else. Credits may bound it.
-- A **barrier queue** is one whose consumer may wait for something else first. It accepts
-  everything it is sent and spills. Its receiver still grants credits, but only to pace the
-  transfer; it never withholds them while it can spill.
+- A **streaming queue** has a consumer ready to drain it. Credits may bound its backlog.
+- A **barrier queue** has a consumer waiting on another dependency. It must admit and spill the
+  data needed for that dependency to complete, within available capacity. Transfer credits pace
+  movement into spillable storage and must return without waiting for the blocked consumer.
 
-The barrier queues are the router of an exchange that needs a required value, the build input of a
-join, the probe input of a join while its build is incomplete, and each per-sender queue of an
-ordered gather. A by-worker gather waits for earlier workers. A merge gather may need the next key,
-or end of stream, from each sender before emitting the smallest head row. A source port counts as
-the exchange it stands for: a probe-side source port is a barrier queue while its join's build is
-incomplete.
+Barrier queues include the router of an exchange that needs a required value, a join's build
+input, its probe input while the build is incomplete, and each per-sender queue of an ordered
+gather. A by-worker gather waits for earlier workers. A merge gather may need the next key or end
+of stream from each sender. A source port inherits the dependencies of its consuming operators.
 
-V1 checks for cycles among the declared dependencies of one plan, including the required value,
-build-before-probe and per-stream credit waits. A cycle that runs through ports crosses plans, and
-no single plan can see it. The host must not write plans whose ports form one. The scheduling
-properties above cover the common case: a consumer waiting on a port never keeps its producer from
-running.
+These queues need distinct production policies. In Q5, `Observe` must reach end of input to
+release the router, so its output needs spillable capacity throughout. Independent probe producers
+can be throttled while a join build is pending, provided the throttle leaves the build, its
+producers and their credit returns able to run. A fixed queue cap is safe only when the added wait
+cannot close a dependency cycle. Finite spill capacity bounds how much data any queue can retain.
+Capacity exhaustion must fail the execution cleanly.
 
-Acyclic dependencies alone cannot guarantee progress. For the Q5 example to finish, an
-`Observe` task must be scheduled, its output must be able to spill, and the control message
-carrying its statistic must still travel when data credits run out. Exhausted storage must lead
-to a reported error while the control path can still run. These are obligations of the scheduler
-and transport that a plan validator cannot test. [Backpressure discussion](../reference/open-questions.md#5-backpressure)
+V1 checks the dependencies declared inside one plan. Runtime credit waits must also be accounted
+for when choosing queue limits. V1 includes local delivery when one plan holds
+both ends of a data edge. The host must rule out cycles that span plans. Supplying receiver membership at connection does not
+supply those cross-plan dependencies to the validator.
+
+Acyclic dependencies alone cannot guarantee progress. In Q5, `Observe` must be scheduled, its
+output must be able to spill, and its statistic must travel when data credits run out. Scheduling
+must give ready plans and spill work fair access under memory pressure while prioritizing work
+that releases dependencies. Transport and control must retain enough resources to return credits,
+report exhausted capacity and cancel work. These are implementation obligations beyond plan
+validation. Their scheduling policies and performance remain open.
+[Backpressure discussion](../reference/open-questions.md#5-backpressure)
 
 ## Observability at scale
 

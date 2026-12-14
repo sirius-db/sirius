@@ -302,8 +302,9 @@ Result<Plan> q3_customers(const HalfExample& half, const Schema& nation_rows,
   SIRIUS_TRY(probe, customers.filter(building));
 
   SIRIUS_TRY(x1, ExchangeId::create(1));
-  SIRIUS_TRY(x1_in, PortContract::builder(PortMode::broadcast()).senders(1).source());
-  SIRIUS_TRY(build, Relation::exchange_source(x1, nation_rows, x1_in, half.two));
+  SIRIUS_TRY(x1_spec, ExchangeSpec::create(nation_rows, PortMode::broadcast(), 1));
+  SIRIUS_TRY(x1_in, x1_spec.source({}));
+  SIRIUS_TRY(build, Relation::exchange_source(x1, x1_in, half.two));
 
   SIRIUS_TRY(on, JoinOn::keys({{"c_nationkey", "n_nationkey"}}));
   SIRIUS_TRY(joined, probe.join(build, JoinType::inner, std::move(on), JoinOptions::defaults()));
@@ -313,10 +314,8 @@ Result<Plan> q3_customers(const HalfExample& half, const Schema& nation_rows,
       {"n_name"}, {Measure::count_star("customers"), sum_balance}));
 
   SIRIUS_TRY(x2, ExchangeId::create(2));
-  SIRIUS_TRY(x2_out, PortContract::builder(PortMode::gather(GatherOrder::any()))
-                         .senders(4)
-                         .first_sender(first_sender)
-                         .sink());
+  SIRIUS_TRY(x2_spec, ExchangeSpec::create(partial.schema(), PortMode::gather(GatherOrder::any()), 4));
+  SIRIUS_TRY(x2_out, x2_spec.sink(first_sender));
   SIRIUS_TRY(sink, partial.exchange_sink(x2, x2_out));
   return Plan::create({sink});
 }
@@ -333,8 +332,9 @@ fn q3_customers(half: &HalfExample, nation_rows: &Schema,
     let probe = customers.filter(&building)?;
 
     let x1 = ExchangeId::try_new(1)?;
-    let x1_in = PortContract::builder(&PortMode::broadcast()).senders(1).source()?;
-    let build = Relation::exchange_source(x1, nation_rows, &x1_in, &half.two)?;
+    let x1_spec = ExchangeSpec::try_new(nation_rows, &PortMode::broadcast(), 1)?;
+    let x1_in = x1_spec.source([])?;
+    let build = Relation::exchange_source(x1, &x1_in, &half.two)?;
 
     let on = JoinOn::keys(&[("c_nationkey", "n_nationkey")])?;
     let joined = probe.join(&build, JoinType::Inner, on, JoinOptions::default())?;
@@ -344,10 +344,8 @@ fn q3_customers(half: &HalfExample, nation_rows: &Schema,
         &["n_name"], vec![Measure::count_star("customers"), sum_balance])?;
 
     let x2 = ExchangeId::try_new(2)?;
-    let x2_out = PortContract::builder(&PortMode::gather(GatherOrder::any()))
-        .senders(4)
-        .first_sender(first_sender)
-        .sink()?;
+    let x2_spec = ExchangeSpec::try_new(&partial.schema(), &PortMode::gather(GatherOrder::any()), 4)?;
+    let x2_out = x2_spec.sink(first_sender)?;
     let sink = partial.exchange_sink(x2, &x2_out)?;
     Plan::try_new(vec![sink], vec![])
 }
@@ -381,12 +379,14 @@ Result<Plan> q3_nations_and_totals(const HalfExample& half, const Schema& states
   SIRIUS_TRY(nations, Relation::scan(half.nation,
       ScanOptions::on(half.one).with_columns({"n_nationkey", "n_name"})));
   SIRIUS_TRY(x1, ExchangeId::create(1));
-  SIRIUS_TRY(x1_out, PortContract::builder(PortMode::broadcast()).sink());
+  SIRIUS_TRY(x1_spec, ExchangeSpec::create(nations.schema(), PortMode::broadcast(), 1));
+  SIRIUS_TRY(x1_out, x1_spec.sink(0));
   SIRIUS_TRY(to_customers, nations.exchange_sink(x1, x1_out));
 
   SIRIUS_TRY(x2, ExchangeId::create(2));
-  SIRIUS_TRY(x2_in, PortContract::builder(PortMode::gather(GatherOrder::any())).senders(4).source());
-  SIRIUS_TRY(received, Relation::exchange_source(x2, states, x2_in, half.one));
+  SIRIUS_TRY(x2_spec, ExchangeSpec::create(states, PortMode::gather(GatherOrder::any()), 4));
+  SIRIUS_TRY(x2_in, x2_spec.source({}));
+  SIRIUS_TRY(received, Relation::exchange_source(x2, x2_in, half.one));
   SIRIUS_TRY(totals, received.aggregate_final());
   SIRIUS_TRY(result, totals.output("result"));
   return Plan::create({result, to_customers});
@@ -397,12 +397,14 @@ fn q3_nations_and_totals(half: &HalfExample, states: &Schema) -> Result<Plan, Pl
     let nations = Relation::scan(&half.nation,
         ScanOptions::on(&half.one).with_columns(&["n_nationkey", "n_name"]))?;
     let x1 = ExchangeId::try_new(1)?;
-    let x1_out = PortContract::builder(&PortMode::broadcast()).sink()?;
+    let x1_spec = ExchangeSpec::try_new(&nations.schema(), &PortMode::broadcast(), 1)?;
+    let x1_out = x1_spec.sink(0)?;
     let to_customers = nations.exchange_sink(x1, &x1_out)?;
 
     let x2 = ExchangeId::try_new(2)?;
-    let x2_in = PortContract::builder(&PortMode::gather(GatherOrder::any())).senders(4).source()?;
-    let received = Relation::exchange_source(x2, states, &x2_in, &half.one)?;
+    let x2_spec = ExchangeSpec::try_new(states, &PortMode::gather(GatherOrder::any()), 4)?;
+    let x2_in = x2_spec.source([])?;
+    let received = Relation::exchange_source(x2, &x2_in, &half.one)?;
     let totals = received.aggregate_final()?;
     let result = totals.output("result")?;
     Plan::try_new(vec![result, to_customers], vec![])
@@ -426,7 +428,7 @@ aggregate waits only on `x2`.
 
 The host gives all three plans the same execution id and connects the ports: `x1` leads from the
 nation sink to the source ports of both customer plans, and `x2` from both customer plans to the
-source port in `q3_nations_and_totals`. At first contact each pair of ends compares its contract.
+source port in `q3_nations_and_totals`. At first contact the participants compare their specs and receiver lists.
 On `x1` that is the nation schema, broadcast mode and one sender. On `x2` it is the schema with its
 state types, gather mode and four senders. Each of the four customer workers receives all 25
 nations, so two copies go to process B.

@@ -201,7 +201,7 @@ to ask. A prepared plan you do not start releases what it bound when you drop it
 |---|---|---|
 | `Plan::create` / `Plan::from_root` | Is this a well-formed plan? Do scopes, types and distributions line up? Do its port contracts fit the nodes around them? | `invalid_plan` |
 | `Context::prepare` / `prepare_with` | Can this engine build and the bound GPUs run it? Do the bindings fit the plan? With `SourceCheck::at_prepare`: do the bound files match the schema? | `unsupported`, `binding_mismatch`, `source_mismatch` |
-| First contact on a port, after `start` | Do both ends of the edge agree on the port contract: schema, partitioning, senders and state types? | `binding_mismatch`, before any row crosses |
+| First contact on a port, after `start` | Do the shared specs and receiver lists agree? Do the claims cover the edge exactly? | `binding_mismatch`, before any row crosses |
 
 A plan without ports never reaches the third check.
 [Validation](../part-2/07-validation.md#three-gates) lists every check in all three places.
@@ -243,10 +243,9 @@ The `Filter` line is unchanged and the `Scan` gains a pruning hint;
 Across processes, each process may rewrite its own plan. Only the port contracts of connected
 edges must still match.
 
-The engine runs the tasks of many prepared plans at once, like an async runtime, with no limit on
-the number of concurrent queries. A task waiting on input yields and holds nothing, so a plan
-waiting on an empty source never keeps its producer from running, and a host may start the
-consumer first; see
+The proposed scheduler runs tasks from many plans on shared GPUs. A host may start a
+consumer first. While its input is empty, the task yields its reservation. The scheduler
+must also leave enough memory for the producer to run. See
 [Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission).
 
 A `Session` may arrive later as a *planning environment*, with a catalog and settings, for

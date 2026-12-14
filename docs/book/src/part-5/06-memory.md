@@ -85,15 +85,16 @@ room to materialize it again. The design calls for cancellation checks during lo
 executor](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/downgrade/downgrade_executor.cpp)
 
 The memory spaces belong to the process, so the downgrade executor works across every plan that
-runs there. The scheduler runs the tasks of many plans like an async runtime
-([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). A task
-waiting on input yields and holds no reservation, but the batches it will read still wait in a
-repository, and they can be chosen for eviction like any other idle batch. Which plan's idle
-batches go first, and in what order the tasks of concurrent plans get GPU memory, is
+runs there. The proposed async scheduler releases a waiting task's reservation while its batches
+remain eligible for eviction. It must prioritize work that releases dependencies and give ready
+plans fair access to memory, including the spill and reload work needed to run them. Bounding
+speculative probe production while a join build is pending must leave the build able to finish
+([Several plans, one process](01-from-plan-to-pipelines.md#several-plans-one-process)).
+
+Scheduling and eviction policies remain
 [open](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans).
-A join whose probe side arrives through a port before its
-build side shows why it matters: the probe batches wait, are evicted and spill, and the plan runs
-slower than the same join inside one plan.
+Spilling early probe batches can add traffic. The design still needs measurements of throughput,
+latency and fairness across concurrent plans.
 
 ## Every place data waits is a repository
 
@@ -107,14 +108,12 @@ executor looks in every repository. That covers every place an explicit plan mak
 | A required value has not arrived | The consumer's input repository; for a decided or range exchange, the router's input repository | Q5's lineitem rows waiting for `d1`; Q6b's rows waiting for `b1` |
 | A receiver consumes more slowly than a sender produces | That receiver's own send and receive repositories | Any hash exchange with skew |
 | A live input produces faster than the plan consumes | The input channel's repository | A live `Input` channel, which comes later |
-| A spooled edge holds a sender's output until the sender finished | The sender's send repository, which is not emptied when its batches are sent | Q4's port `x2` with `durability=spooled`, in the orders plan's send repositories |
 
 The second row is the one an explicit plan adds. Rows queue in the router's input repository
-because no destination is known until the value arrives; see
+because no destination is known until the value arrives. See
 [The lineitem side waits](04-adaptivity-in-the-engine.md#where-the-lineitem-rows-wait).
-The spool in the last row is an ordinary repository that stays full and moves down to host memory
-and disk like any other
-([Durability](07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled)).
+All ports stream. A host that needs a materialization boundary collects an `Output`, stores the
+rows and supplies them to a later plan through an `Input`. The host owns their retention and replay.
 
 The path of one exchange's bytes, illustrative:
 
@@ -130,7 +129,7 @@ flowchart LR
   H -.->|"downgrade"| D["DISK tier"]
 ```
 
-## No backpressure inside a process, by design
+## Queues, backpressure and progress
 
 Current in-process streaming channels can queue idle batches in spillable repositories.
 A slow consumer can therefore create host or disk traffic. Device reservations, lower-tier capacity
@@ -145,15 +144,19 @@ limits](https://github.com/sirius-db/sirius/issues/2376) · [Repository
 backpressure](https://github.com/sirius-db/sirius/issues/1276) · [Public API
 scope](https://github.com/sirius-db/sirius/issues/2461)
 
-V1 checks waits the plan describes. Progress also depends on the transport returning credits,
-control messages getting through, and the spill path running or reporting that storage is full.
+The proposed scheduler bounds speculative production where dependencies permit it. A queue whose
+consumer waits on another dependency needs spill capacity and scheduling that let the dependency's
+producer finish. Withholding credits must never prevent the work needed to drain that queue.
+The design must preserve fair progress for ready work across plans, spill and reload, control and
+transport under memory pressure. Exhausted capacity must produce an execution error while error
+reporting and cancellation can still run. Dependency checks alone cannot provide these guarantees.
 [Credits and deadlock freedom](08-running-at-scale.md#credits-and-deadlock-freedom)
 
 ### Transport buffers
 
 The credits stand for real memory. A network transport needs registered memory for its send and
 receive buffers, so that the network card can read and write it directly. In the design the engine
-carves that memory out of the budget it manages; the current NIXL transport allocates its rings
+carves that memory out of the budget it manages. The current NIXL transport allocates its rings
 outside that budget. Either way it does not spill, because a registered buffer must stay where the
 transport registered it.
 

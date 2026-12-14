@@ -347,8 +347,8 @@ To spread Q4 over two processes, the host writes one plan per process and connec
 
 The source port and `x1` share the hash scheme, key type, partition count and partition-to-worker
 map, so the join stays co-partitioned. B's four shares merge in A's value source into one
-`global` filter. A filter that crosses plans is optional: if a share is late or its sender failed,
-the scan runs unfiltered and the answer is the same
+`global` filter. Until the merge is complete, the scan passes rows through. A late merge
+can prune subsequent batches. If a share is lost, the scan finishes unfiltered
 ([Value ports](../part-2/04-ports-and-bindings.md#value-ports)).
 
 ## What the engine does

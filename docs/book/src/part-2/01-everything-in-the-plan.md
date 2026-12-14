@@ -18,7 +18,7 @@ shape](#the-logical-edge-and-its-physical-shape) lists both.
 A plan runs in one process. When a query spans processes, each process runs its own plan, and the
 facts two plans must agree on travel in the contracts of their
 [ports](#ports-to-other-executions): the schema, the partitioning and the senders. When the host
-connects two ports, Sirius compares both ends and fails with an error on any difference.
+connects ports, Sirius checks the shared facts and the ownership of senders and partitions.
 
 For a hash exchange the plan fixes which worker owns a key. The engine chooses the route the bytes
 take. The plan may deliberately leave row placement open. A round-robin exchange, for instance,
@@ -116,8 +116,8 @@ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
 candidates, including Bloom false positives. [Runtime filters](05-runtime-filters.md)
 
 When the orders side runs in another process, the filter shares cross through a value port. A
-filter that crosses plans is optional: if it is late or its sender fails, the scan runs
-unfiltered and the results are the same ([Value ports](04-ports-and-bindings.md#value-ports)).
+scan can use a late filter on later batches. If a share is lost, the scan finishes
+unfiltered with the same result ([Value ports](04-ports-and-bindings.md#value-ports)).
 
 ### A broadcast exchange
 
@@ -203,8 +203,8 @@ a port are workers of other plans, and the port contract states how many there a
 
 | The plan owns the logical edge | The engine owns its physical shape |
 |---|---|
-| Mode, keys, hash scheme, partition count, null routing and durability | Transport (a hand-off on the same device or a peer copy), chunking and compression |
-| Target set, sender set and ordered destinations | Flow control and credits; where a spool lives |
+| Mode, keys, hash scheme, partition count, and null routing | Transport (a hand-off on the same device or a peer copy), chunking and compression |
+| Target set, sender set and ordered destinations | Flow control, credits and spill placement |
 | For a value edge: kind, merge rule and wait policy | Direct delivery or forwarding through an intermediate worker, and the shape of a merge or a shuffle |
 | For a port: its contract, and the edge id the host gives it | How the port reaches the other ends the host connected |
 
@@ -287,9 +287,10 @@ and those plans meet at **ports**. An `ExchangeSink` at the root of a plan sends
 execution. An `ExchangeSource` at a leaf receives them. The host decides which ports connect: it
 gives every plan of the query the same execution id and names each edge by its edge id.
 
-Each port carries a **port contract**, built once as a `PortContract`: the schema, with the state
-types of any partial aggregate states; the mode, keys and hash scheme; the partition count and the
-partitions a source receives; the senders; the durability; and the versions. Here is the orders
+Each data port carries a **port contract**. Its `ExchangeSpec` fixes the schema (including
+aggregate state types), mode, keys, hash scheme, partition count, sender count and versions.
+A `SinkContract` adds the first sender position. A `SourceContract` specifies the partitions
+a hash source receives. Here is the orders
 side of Q4 as its own plan in another process. It sends the urgent orders on sink port `x2` and the
 filter shares on value port `f1`:
 
@@ -298,9 +299,9 @@ Plan "q4_orders_side"
 worker sets: set0[4]
 ports: x2 out, f1 out
 values:
-  ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port
+  ValueSink f1 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port
 ExchangeSink x2 hash(o_orderkey) partitions=4 -> port
-└─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
+└─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f2
    └─ Filter o_orderdate >= 1995-03-01 and o_orderdate < 1995-04-01 and o_orderpriority == "1-URGENT"
       └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on set0[4]  shards=files_round_robin
 ```
@@ -312,7 +313,7 @@ Three facts follow:
   co-partitioned. A mark or nested-loop join can require a broadcast source on its build side.
   The plan never needs to see its peers to be correct.
 - **Both ends are compared.** When a port first contacts the other ends of its edge, Sirius
-  compares the two contracts field by field. On any difference both ends fail with
+  compares the shared specs and checks that the claims cover the edge. A mismatch fails both ends with
   `binding_mismatch`, before any row crosses. A mismatch never hangs and never returns wrong rows.
 - **Failure stays clean.** A failed sender fails the plans that receive on its data ports, and
   every port closes when its execution ends. The host sees each failure from `wait()` and reruns

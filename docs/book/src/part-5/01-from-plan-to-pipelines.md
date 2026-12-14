@@ -116,7 +116,8 @@ partition count, which partitions this source receives, and how many ends of str
    is such a sink. This saves a task launch and a trip through a repository.
 5. **Scheduling.** Schedule ready build pipelines early so that optional filters can reach scans
    while there is still work to prune. A required value gates its consumers. An optional filter
-   follows the wait policy on its apply node. A task waiting on input yields and holds nothing
+   follows the wait policy on its apply node. A task waiting on input yields its GPU and memory
+   reservation. Arrived batches remain in spillable repositories
    ([Several plans, one process](#several-plans-one-process)).
 6. **Values.** A typed channel carries a filter, statistic or decision. A consumer waiting for a
    required value yields its task-creator slot. When the value arrives, the channel schedules
@@ -124,7 +125,8 @@ partition count, which partitions this source receives, and how many ends of str
    [Value delivery](03-runtime-values-in-the-engine.md)
 7. **Queues.** Data crossing a pipeline boundary waits in a repository. Exchange queues must
    distinguish the destination streams, even when several logical workers share a device.
-   Idle batches can spill.
+   Idle batches can spill. Production limits must preserve dependency progress
+   ([Credits and deadlock freedom](08-running-at-scale.md#credits-and-deadlock-freedom)).
 8. **Tasks.** A task runs a pipeline on an input. If a partition has a resident hash table, its
    probe tasks must run on the GPU that holds it.
 
@@ -204,23 +206,24 @@ A process can run many plans at once: plans of different queries, or several pla
 query, such as Q2's scan side and final side in the same process. Each plan lowers to its own
 pipeline graph and runs as its own execution. Sirius does not fuse plans.
 
-The scheduler runs the tasks of all these plans like an async runtime. A task runs when its input
-is ready. A task waiting on input, such as an empty source port, a join's build side or a required
-value, yields: it holds no GPU and no memory reservation while it waits, and rows that have arrived
-wait in spillable repositories. This is the `WAITING_FOR_INPUT_DATA` pattern above, applied across
-plans. Two properties follow
-([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)):
+The proposed scheduler runs the tasks of all these plans like an async runtime. A task runs when
+its inputs and resource reservation are ready. A task waiting on input, such as an empty source
+port, a join's build side or a required value, yields its GPU and memory reservation. Arrived rows
+and operator state still occupy memory, and idle batches can spill. The design requires that a
+waiting consumer leave its producer able to run, including when the host starts the consumer first
+([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)).
 
-- A plan waiting on an empty source port never keeps its producer from running, even when the
-  producer is another plan on the same GPUs.
-- A host may start the consumer first. Its `EXCHANGE_SOURCE` tasks yield until rows arrive.
+The goal is to run concurrent plans without cross-plan fusion, query grouping or a query-count
+limit. Progress requires priority for work that unblocks other work, such as join builds and
+required-value producers. Speculative probe production must be bounded while a build is pending,
+with limits that leave build and dependency-producing work able to run and return credits.
+Scheduling must remain fair across ready plans under memory pressure, including spill and reload
+work, control messages and transport. Resource exhaustion must fail the affected execution cleanly.
 
-So the engine needs no explicit limit on the number of concurrent queries. How the scheduler
-orders the tasks of many concurrent plans, and which batches it spills first, is
+The scheduling and eviction policies remain
 [open](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans).
-The motivating case is a join whose probe side arrives
-through a port before its build side: the probe batches wait, are evicted from the GPU and spill,
-and the plan runs slower than the same join inside one plan.
+Performance of a join split across ports relative to the same join inside one plan still needs
+measurement. Early probe batches can cause extra buffering and spill traffic.
 
 ## What lowering never does
 

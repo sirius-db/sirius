@@ -352,9 +352,9 @@ A Spark executor runs several tasks at once, and each may want the same GPU.
 
 - **One `Context` per executor process**, shared by every task in it. Each task prepares its own
   plan ([open question 15](../reference/open-questions.md#15-one-context-per-process)).
-- **One scheduler for every task.** Sirius runs the pipelines of every task's plan as tasks of one
-  scheduler, like an async runtime, and sets no limit on the number of concurrent executions. A
-  task waiting for input yields and holds no GPU. Under memory pressure, buffered rows spill
+- **One scheduler for every task.** The proposed scheduler runs ready tasks across plans.
+  Each task yields while waiting for input. The scheduler must preserve enough resources
+  for spill, communication and the producers that unblock those tasks
   ([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). How
   the scheduler orders tasks and chooses what to spill across many executions is
   [open question 38](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans).
@@ -402,5 +402,5 @@ A translator can report these cases before submitting a task.
 | Bucketed tables read without a shuffle | The converter returns `unsupported` unless asked to insert a hash exchange | [Open question 13](../reference/open-questions.md#13-hints-and-certified-properties) |
 | Splits streamed into running tasks | The caller drains every split source before building the plan | [Open question 30](../reference/open-questions.md#30-host-fed-split-channels) |
 | Live inputs | Shuffle reads and host iterators bind as completed inputs | Open questions [20](../reference/open-questions.md#20-live-inputs) and [21](../reference/open-questions.md#21-input-buffer-limits) |
-| Many executions per GPU | One scheduler runs them all, with no limit on their number. How it orders tasks and chooses what to spill across executions is open. | Open questions [15](../reference/open-questions.md#15-one-context-per-process) and [38](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans) |
+| Many executions per GPU | One scheduler shares resources among tasks without a fixed query count. How it orders tasks and chooses what to spill across executions is open. | Open questions [15](../reference/open-questions.md#15-one-context-per-process) and [38](../reference/open-questions.md#38-scheduling-and-spilling-across-concurrent-plans) |
 | Scope and home of the converters | `sirius::velox` and `sirius::substrait`, libraries outside the core Sirius API | [Open question 32](../reference/open-questions.md#32-a-velox-plan-adapter) |

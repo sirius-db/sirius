@@ -24,12 +24,13 @@ process. Which settings become per-query options, such as the `PrepareOptions` y
 `prepare_with`, is part of
 [open question 15](../reference/open-questions.md#15-one-context-per-process).
 
-No setting limits the number of concurrent queries. The engine schedules the tasks of many plans
-like an async runtime: a task waiting on input yields and holds no GPU or memory reservation, so a
-plan waiting on an empty source never keeps its producer from running
-([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). The
-thread pools and memory limits bound how much runs at once. Today's engine admits a fixed number
-of queries at once, set by `max_concurrent_queries`; the proposed scheduler has no such setting.
+Today's engine limits concurrent queries with `max_concurrent_queries`. The proposed scheduler's
+goal is to run plans as async tasks without cross-plan fusion, query grouping or a query-count
+limit. Waiting tasks yield their GPU and memory reservations. Thread pools and memory budgets bound
+active work. Progress also requires dependency-aware scheduling, fair access under memory pressure
+and production limits that avoid credit deadlocks. These policies remain open
+([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission),
+[Credits and deadlock freedom](../part-5/08-running-at-scale.md#credits-and-deadlock-freedom)).
 
 ## Start from defaults
 

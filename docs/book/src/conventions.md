@@ -61,7 +61,7 @@ the examples.
 | `WriteFailure`, `TryWriteResult` | `WriteError`, `Result<(), TryWriteError>` | A failure is the `Err` of a `Result`. |
 | A `std::vector<std::string>` of column names | `&[&str]` | Names are borrowed: `&["l_orderkey"]`. |
 | Any other `std::vector<T>` argument | Any `IntoIterator<Item = T>`; a slice where the call only reads the items (`Expression::call`, `Relation::choose`) | The snippets pass a `Vec` or an array. |
-| A default argument | The argument, written out | Rust has no default arguments: `Relation::exchange_source(id, schema, contract)` in C++ is `Relation::exchange_source(id, &schema, &contract, &WorkerSet::local())` in Rust. |
+| A default argument | The argument, written out | Rust has no default arguments: `Relation::exchange_source(id, contract)` in C++ is `Relation::exchange_source(id, &contract, &WorkerSet::local())` in Rust. |
 | `std::move(x).start()` | `x.start()` | A consuming method takes `self`. |
 
 ## The `SIRIUS_TRY` helper
@@ -142,8 +142,9 @@ processes each process has its own plan, and the trees meet at ports.
 
 ### Mermaid diagrams
 
-A Mermaid diagram draws one box per plan, labelled with its name and worker sets, inside a
-subgraph for its process. Solid arrows are port edges, labelled with the edge id and
+A Mermaid diagram normally draws one box per plan, labelled with its name and worker sets,
+inside a subgraph for its process. The StarRocks diagram groups plans by fragment and gives
+each fragment's plan count. Solid arrows are port edges, labelled with the edge id and
 partitioning. Dotted arrows are value port edges, labelled with the value they carry. This is Q4
 (urgent March revenue) across two processes: process B scans `orders` and sends the urgent orders
 and a runtime filter built from them to process A, which applies the filter to its `lineitem` scan

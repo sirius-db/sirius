@@ -78,22 +78,21 @@ tables and worker sets.
 
 **V1. The wait-for graph is acyclic.**
 
-- *Why:* a cycle means some node waits for its own output. The builder alone cannot make one,
-  because every handle exists before its consumer. V1 still guards every plan that reaches
-  `Plan::create`, including the output of a rewrite.
-- *Example:* `invalid_plan: V1: cycle through value f2 and exchange x1: RuntimeFilterApply <~ f2
-  feeds Exchange x1, whose rows reach the RuntimeFilterBuild that produces f1.`
-- *Waits:* the **wait-for graph** holds the data and value edges, the ordered waits, and a credit
-  wait from each producer into each streaming queue it feeds, because with bounded buffers a
-  sender can also wait for its receiver. V1 rules out cycles among the waits visible in this plan.
+- *Why:* a cycle means some node waits for its own output. Even when each builder call uses
+  only existing handles, pairing a source and sink can introduce a cycle. `Plan::create`
+  checks every plan, including the output of a rewrite.
+- *Example:* `invalid_plan: V1: ExchangeSink x1 depends on its own ExchangeSource x1.`
+- *Waits:* include required data and value dependencies, ordered waits and credit waits.
+  Optional filters have bounded waits and add no required dependency. V1 checks the waits
+  visible in this plan.
   Progress also depends on the runtime scheduling runnable work, making buffer space and
   propagating close or failure
   ([Credits and deadlock freedom](../part-5/08-running-at-scale.md#credits-and-deadlock-freedom)).
-- *Across ports:* the scheduler covers waits on a source port. A plan waiting on an empty source
-  yields and never keeps its producer from running
-  ([Scheduling and admission](04-ports-and-bindings.md#scheduling-and-admission)). A cycle through
-  ports, where each of two plans waits for rows from the other before it sends, spans plans that no
-  single plan sees. The host must not connect one.
+- *Across ports:* V1 includes the local path from a sink to a source of the same data edge.
+  For example, a sink that needs rows from its own source before it can send anything would
+  wait forever. Q7 sends and receives on the same edge, but the sending scan can run
+  independently. The host checks for cycles that span plans, where no single plan sees all
+  the dependencies.
 
 **V2. Nodes between two exchanges share one set.**
 
@@ -104,9 +103,12 @@ tables and worker sets.
 - *Example:* `invalid_plan: V2: Join inner keys=[l_orderkey == o_orderkey] reads set1[4] on the
   left and set2[4] on the right; insert an exchange so both inputs are on one set.`
 
-**V3. Output names are unique. Inputs are unique by name. Exchange and value ids are unique.**
+**V3. Input and output names are unique within their kind. Each edge has a unique typed id.**
 
-- *Why:* readers, input bindings and wire messages are addressed by these names and ids.
+- *Why:* an id names the edge. A plan may hold one sink and one source on it, as Q7 does
+  for `x1` and `f3`. Each direction occurs at most once per edge in the plan. An internal
+  exchange cannot reuse a port id. A value sink names the value it sends separately, so a
+  local build can feed a sink whose edge also has a source in this plan.
 - *Example:* `invalid_plan: V3: two Output nodes are named "result".`
 
 ### Scope and types (`Plan::create`, usually caught by the builder)
@@ -336,15 +338,13 @@ only inside it.**
 - *Example:* `invalid_plan: V26: Choose <~ d1 has an arm with Aggregate final on set1[4], but d1
   is global only on set0[1]; deliver it to set1[4] with merge_to and pass the delivery to choose.`
 
-Three construction checks have no number. `Plan::create` rejects each with `invalid_plan`:
+Two construction checks have no number. `Plan::create` rejects each with `invalid_plan`:
 
 - **A shared node whose subtree contains an `Input`, a `volatile` node or an `effectful` node**,
   unless its consumers all sit in different arms of one `Choose`, so only the chosen arm reads it
   at run time. *Why:* the engine may recompute a shared node for each consumer instead of
   buffering it, and for such a subtree the two give different results
   ([Extension points](../reference/extension-points.md#shared-subplans)).
-- **An alternative of a decided exchange that sets its own durability.** *Why:* durability is set
-  once, on the result of `decided_by`.
 - **A join whose build side is `auto` while its mode is `broadcast_build` or `decided`.** *Why:*
   there the build side follows from the exchanges in the plan, so it is not local to one worker
   ([The build side](../part-1/07-aggregates-joins-and-ordering.md#the-build-side)).
@@ -401,33 +401,33 @@ bound.**
 
 **V24. Each port's contract fits the plan around it.**
 
-- *Why:* a contract is checked for consistency when it is built, so a `PortContract` you hold is
-  complete. The plan must also agree with it, or the plan would promise its peers something it does
-  not do. These checks need no peer:
-  - a sink port's hash keys are columns of its input, with the contract's key types;
+- *Why:* `ExchangeSpec` checks the schema and routing together. The constructor for each
+  direction checks its claim. The following rules can all be checked locally:
+  - a `SinkContract` requires the relation to have the schema in the spec, including state types.
+    A `SourceContract` supplies that schema to the receiving relation.
   - a sink port's sender positions fit its edge: `first_sender` plus the size of its set is at
     most `senders`;
   - a hash source port receives at least one partition, each at most once, and no partition beyond
     the partition count;
   - a gather source port sits on a one-worker set;
-  - a source port's schema matches the schema in its contract, and partial aggregate state
-    carries its state types;
   - a value source's key types match the keys of every apply that reads it, and a Bloom filter
     on a value port has a fixed geometry.
 - *Example:* `invalid_plan: V24: ExchangeSink x1 is senders 6..9 of 8; its set has 4 workers,
   so first_sender is at most 4.`
 
-**V25. The two ends of a connected port edge compare their contracts at first contact, before any
-rows cross.**
+**V25. At first contact the shared specs agree and the claims cover the data edge exactly.**
 
-- *Why:* each plan is valid against its own contracts, so the edge is correct when the contracts
-  agree. Both ends compare the schema with its state types, the mode and keys, the hash scheme, the
-  partition count, the partitions each end sends or receives, the senders, the durability, and the
-  versions listed in [Extension points](../reference/extension-points.md#versioning). First contact
-  also checks the edge as a whole: each partition of a hash edge has exactly one receiving port, and
-  each sender position belongs to exactly one sink port. Any difference fails both ends with
-  `binding_mismatch`. A mismatch never hangs and never returns wrong rows. A value port edge
-  compares its filter kind, geometry, key types and senders the same way.
+- *Why:* before rows cross, participants compare the schema (including state types), routing,
+  sender count and [versions](../reference/extension-points.md#versioning). They must agree on
+  the host's nonempty ordered list of distinct data receivers, including local ones. Broadcast sends to every
+  listed port. Gather requires exactly one. Each sender position belongs to one sink and each
+  hash partition to one source. A context can reject duplicate claims for the same execution
+  and edge during preparation. First contact checks the whole edge.
+- A disagreement gives `binding_mismatch`. A declared data peer that never responds gives
+  `transport` at the first-contact deadline. Value ports compare their filter kind, geometry,
+  key types, merge rule and sender count on contact. Each sender position on a value edge also
+  has one owner across all contexts. A duplicate claim fails with `binding_mismatch`. Only a
+  complete set of uniquely owned shares can prune rows. A missing share only disables pruning.
 - *Example:* `binding_mismatch: V25: port x11 in plan "q7_join_side": this end has 4 partitions,
   sender 2 has 16.`
 

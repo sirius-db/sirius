@@ -8,7 +8,7 @@ decision as the design changes.
 |---|---|
 | Plans and ports | [1](#1-how-plans-travel), [9](#9-open-plan-composition), [12](#12-decision-determinism-and-replay), [18](#18-hash-scheme-stability), [25](#25-open-registries-and-versioning), [32](#32-a-velox-plan-adapter), [37](#37-remote-source-settings-and-credentials), [39](#39-state-types-in-port-contracts) |
 | Topology and processes | [2](#2-worker-granularity), [3](#3-fixed-set-sizes), [15](#15-one-context-per-process), [23](#23-size-hints-for-unsized-sets) (withdrawn), [34](#34-scans-over-gpu-resident-data), [35](#35-choosing-gpus-at-admission), [36](#36-a-distribution-helper-for-one-machine) |
-| Lifecycle and flow | [4](#4-coordination-and-failure), [5](#5-backpressure), [20](#20-live-inputs), [21](#21-input-buffer-limits), [22](#22-dynamic-split-assignment), [28](#28-retry-api-and-who-decides), [30](#30-host-fed-split-channels), [38](#38-scheduling-and-spilling-across-concurrent-plans), [41](#41-rerunning-from-spooled-ports) |
+| Lifecycle and flow | [4](#4-coordination-and-failure), [5](#5-backpressure), [20](#20-live-inputs), [21](#21-input-buffer-limits), [22](#22-dynamic-split-assignment), [28](#28-retry-api-and-who-decides), [30](#30-host-fed-split-channels), [38](#38-scheduling-and-spilling-across-concurrent-plans), [41](#41-spooled-ports) |
 | Runtime values and adaptivity | [6](#6-filter-waits), [7](#7-bloom-geometry-and-kinds), [11](#11-choose-limits-and-richer-policies), [26](#26-skew-aware-exchanges), [33](#33-re-planning-beyond-the-plans-alternatives), [40](#40-values-across-plans-beyond-filters) |
 | Semantics and coverage | [8](#8-nested-types-on-the-wire), [10](#10-shared-subplans-and-multicast), [13](#13-hints-and-certified-properties), [14](#14-host-registered-scan-kinds), [16](#16-expression-semantics), [17](#17-join-coverage), [19](#19-the-implicit-boundary), [29](#29-windows-over-a-global-order-prefix-value-mode), [31](#31-dialect-semantics) |
 | Growing the IR | [24](#24-iteration-and-epochs), [27](#27-requirements-as-data-and-equivalence-properties) |
@@ -80,22 +80,23 @@ parametric size would move part of validation to `prepare`.
 ## 4. Coordination and failure
 
 **Partly answered.** A port edge is named by the host's execution id and its edge id. At `start`
-each port contacts the other ends of its edge, and both ends compare their contracts before any
-row crosses. A proposed first-contact deadline bounds the wait for a peer that never answers. A
+each data edge checks the shared spec, the ordered receiver list and coverage of the sender
+positions and hash partitions before any row crosses. A proposed first-contact deadline bounds the wait for a peer that never answers. A
 failed sender fails its receivers, and every port closes when its execution ends. Sirius never
 reruns a plan; the host does
 ([Ports and bindings](../part-2/04-ports-and-bindings.md#connecting-plans)). Four points remain
 open.
 
 - **Connecting ports.** How the host gives a plan its execution id and, for each port, the other
-  ends of its edge. A sketch puts both in `PrepareOptions` (`with_execution`, `with_port`); a
+  ends of its edge, including the complete ordered receiver list. A sketch puts both in `PrepareOptions` (`with_execution`, `with_port`); a
   separate connect call between `prepare` and `start`, or the transport configuration, would also
   work. Port peers stay outside the bindings, which place workers on this process's GPUs only. A
   compute node could also fetch and cache its peers' addresses, or let a host callback resolve an
   opaque peer id to a transport agent. [Resolver proposal](https://github.com/sirius-db/sirius/issues/1807)
-- **Peer loss.** The first-contact deadline detects a peer that never joined. How should a port
-  detect a peer that joined and then disappeared? A fatal GPU error can leave that process
-  unusable for further queries, while its peers may still have healthy engines.
+- **Peer loss.** The first-contact deadline covers a missing peer. After contact the transport
+  must eventually detect peer loss, report `transport` and wake affected waiters. How should it
+  distinguish a lost peer from slow execution? An explicit failure from a data sender already
+  gives `execution` at the receiver, with the sender diagnostic in the message.
 - **Failure reporting.** A single failure has an origin. If independent workers fail
   concurrently, is there a query-wide choice of error? What can the host learn about effects
   already visible outside the query? [Side effects](extension-points.md#side-effect-classes)
@@ -122,14 +123,11 @@ cycle is rejected when it is built. Optional values never add a wait-for edge, b
 never waits and `wait=up_to(t)` gives up after `t`. When every memory tier is full, the execution
 fails with an `execution` error instead of hanging.
 
-**Answered for waits between plans.** The plan cannot see waits between executions, so the
-scheduler covers them. It runs tasks like an async runtime: a task waiting on input yields and
-holds no GPU and no memory reservation, and rows that arrived wait in spillable memory. So a plan
-waiting on an empty source port never keeps its producer from running, and a host may start the
-consumer first. There is no explicit limit on the number of concurrent queries, so no producer
-waits for an admission slot that its consumer holds
-([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). Which
-tasks run first, and what spills, when many plans share a process is question 38.
+**Across plans.** The host must avoid cycles in dependencies across ports. A host may submit
+a consumer first. Waiting tasks yield their reservations, but buffered rows still occupy
+storage. How can the scheduler limit speculative producers while keeping their dependencies
+runnable? See [scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)
+and [question 38](#38-scheduling-and-spilling-across-concurrent-plans).
 
 ## 6. Filter waits
 
@@ -139,8 +137,8 @@ timer in the engine's task creator, which does not exist today, so bounded waits
 (see [Runtime values in the engine](../part-5/03-runtime-values-in-the-engine.md)). What should the
 default be, and should there be a cap?
 
-A filter built in another plan arrives through a value port and stays optional: a late, missing or
-failed share leaves the consumer unfiltered
+A filter built in another plan arrives through a value port and stays optional: a complete merge
+can prune later batches, while a missing share never delays completion
 ([Value ports](../part-2/04-ports-and-bindings.md#value-ports)). A bounded wait applies to it as to
 any filter. **Leaning:** the default stays `never`, and a context-wide cap bounds every `up_to`.
 
@@ -536,8 +534,8 @@ fault-tolerant execution and Spark recover.
 
 The [side-effect class](extension-points.md#side-effect-classes) of a plan tells the host what a
 rerun repeats; an `Output` that has delivered rows is `effectful`. The engine's retry of a task
-whose memory reservation failed is part of running one plan and is unrelated. Whether Sirius
-should also rerun a consumer from spooled ports is question 41.
+whose memory reservation failed is part of running one plan and is unrelated. [Question 41](#41-spooled-ports)
+asks whether a host needs Sirius to retain output.
 
 ## 29. Windows over a global order (prefix value mode)
 
@@ -654,7 +652,7 @@ Diagnostics would have to connect the two plans.
 The book favors keeping runtime choices within one plan for now. A host can already *express*
 a boundary as an `Output` followed by a completed `Input` in another plan, though it then owns
 the intermediate data. Retained worker-side results would also be useful for caching.
-[Spool durability](../part-5/07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled) ·
+[Spooled ports](#41-spooled-ports) ·
 [Certified source properties](#13-hints-and-certified-properties)
 
 ## 34. Scans over GPU-resident data
@@ -742,12 +740,11 @@ registry.
 
 ## 38. Scheduling and spilling across concurrent plans
 
-Sirius does not fuse plans. Each plan is its own execution, and the scheduler runs the tasks of
-many plans in one process like an async runtime: a task waiting on input yields and holds no GPU
-and no memory reservation, and there is no explicit limit on the number of concurrent queries
-([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). That
-makes waits between plans safe. It does not yet make them fast. How should the scheduler choose
-which ready task runs next, and which buffered rows to spill, when many plans share a process?
+Each plan runs independently. The proposed scheduler shares resources across runnable tasks
+without fusing plans or setting a query-count limit. Waiting tasks yield. Buffered rows,
+resident hash tables and transport buffers still compete for memory. How should the scheduler
+order tasks, limit speculative work and select spill victims?
+[Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)
 
 The motivating case is a join whose two sides come from different plans. When a host runs one
 plan per fragment, the probe side of a join can arrive through a port before its build side is
@@ -761,17 +758,18 @@ per fragment, run on today's engine:
 | Q9 | 25.5 s | 219 to 348 s | 2.4 to 2.8 TB |
 | Q5 | 16.7 s | 97 to 132 s | not reported |
 
-Sirius answers this in the scheduler, so that plans that meet at ports run well without being
-fused.
+These measurements establish a baseline for the current engine. They leave the performance of
+independent plans under a different scheduler open.
 
-Inside one plan the engine knows a join's build comes first and schedules for it. Across plans the
-scheduler sees only tasks and their inputs. Possible signals include a task's position in its plan
-(a join build before its probe), which tasks unblock a waiting consumer, how long a batch has
-waited, and the host's priority. Spill choices could prefer rows whose consumer cannot run yet,
-such as probe batches waiting for a build.
+Prioritize work that unblocks consumers, including the producer feeding a join build. Limit
+speculative probe production where pausing it is safe. If a producer also feeds the build,
+blocking it could stall the join. Keep spill and control traffic moving and give other ready
+tasks a fair turn.
 
-The question is open. Whatever the answer, it stays inside the scheduler: it changes no plan and
-no port contract.
+To evaluate a policy, repeat Q5 and Q9 with independent plans. Compare elapsed time, bytes
+spilled and time to finish the build. Also start the consumer first, run several queries
+together and exhaust storage. Check that useful work continues or the affected execution
+fails cleanly, and measure how long unrelated ready tasks wait.
 
 ## 39. State types in port contracts
 
@@ -820,19 +818,14 @@ A required value port would need what a data port has, a first-contact deadline 
 sender fails its receivers", plus a rule for a decision that every receiving plan must apply
 identically. **Leaning:** keep them the host's job until a host needs them across processes.
 
-## 41. Rerunning from spooled ports
+## 41. Spooled ports
 
-A spooled port edge keeps each sender's rows until its execution ends, and a receiver reads a
-sender's rows only after that sender finished
-([Port contracts](../part-2/04-ports-and-bindings.md#port-contracts)). That is enough for a
-consumer plan to read its inputs again. Should Sirius offer to rerun a failed consumer plan from
-its senders' spools, without rerunning the senders?
+Sirius streams rows across ports. A host that needs a materialized boundary stores a producer's
+`Output` and binds the stored rows as an `Input`. It can rerun a consumer with a fresh execution
+id ([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)).
 
-It would need rules that Sirius avoids today: sender executions that outlive their own success
-until the consumer is done, a failure domain for the spool (can a rerun read it after the sender's
-process is lost?), and a way for a rerun to identify itself to the spools it reads. Under the
-current rules, a failed receiver closes its source ports, its senders stop, and the host reruns
-what it chooses ([Retry](#28-retry-api-and-who-decides)).
+Would any integration need Sirius itself to retain an exchange after the producer finishes?
+A proposal would need to specify who owns the retained rows, how receivers acknowledge delivery,
+when storage can be released and what survives a lost process.
 
-**Leaning:** no Sirius-side rerun for now. A host that wants partial recovery carries the edge
-itself ([Host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges)).
+**Leaning:** leave materialization and recovery with the host until an integration needs more.

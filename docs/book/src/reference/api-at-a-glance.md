@@ -30,8 +30,7 @@ every type on this page, the five error enums and the `rewrite` module; `sirius:
 `sirius::Result` are written with their path. This page adds:
 
 - **Immutable values:** `ContextConfig`, `DataType`, `Field`, `Schema`, `DataFile`, `TableSource`,
-  `Expression`, `Relation`, `WorkerSet`, `SplitManifest`, `Exchange`, `PortMode`, `PortContract`,
-  `ValuePortContract`, `RuntimeFilter`, `Statistics`, `Boundaries`, `Decision`, `Assignment`,
+  `Expression`, `Relation`, `WorkerSet`, `SplitManifest`, `Exchange`, `PortMode`, `ExchangeSpec`, `SinkContract`, `SourceContract`, `ValuePortSpec`, `ValueSinkContract`, `ValueSourceContract`, `RuntimeFilter`, `Statistics`, `Boundaries`, `Decision`, `Assignment`,
   `Registry`, `Plan`, `Bindings`, `PrepareOptions`, `ExecutionReport`, `RecordBatch`.
 - **Move-only capabilities:** `Context`, `PreparedPlan`, `Execution`, `BatchReader`, `InputWriter`,
   `InputSource`.
@@ -61,8 +60,8 @@ every type on this page, the five error enums and the `rewrite` module; `sirius:
 | Every public type | `Debug` |
 | Every type except the move-only capabilities and the types that hold one (`Bindings`, `BindingsBuilder`, `StartedExecution`, `OutputReader`, `InputChannel`, `WriteError`, `TryWriteError`) | `Clone` |
 | `WorkerSet` | `PartialEq`, `Eq`, `Hash` by identity: two handles are equal when they come from the same `create` call, so two sets of size 4 are different sets |
-| `WorkerId`, `EdgeId`, `Split`, `DataFile`, `Field`, `DataType`, `Schema`, `PlanLocation`, `ExecutionId`, `ExchangeId`, `ValueId`, `ValueScope`, `PortMode`, `PortContract`, `ValuePortContract`, `Fingerprint`, `ManifestDigest`, enums without fields | `PartialEq`, `Eq`, `Hash` |
-| `WorkerId`, `EdgeId`, `ExchangeId`, `ValueId`, `ValueScope`, `Fingerprint`, `ManifestDigest`, `Durability`, `ProducerCount`, enums without fields | `Copy` |
+| `WorkerId`, `EdgeId`, `Split`, `DataFile`, `Field`, `DataType`, `Schema`, `PlanLocation`, `ExecutionId`, `ExchangeId`, `ValueId`, `ValueScope`, `PortMode`, `ExchangeSpec`, `SinkContract`, `SourceContract`, `ValuePortSpec`, `ValueSinkContract`, `ValueSourceContract`, `Fingerprint`, `ManifestDigest`, enums without fields | `PartialEq`, `Eq`, `Hash` |
+| `WorkerId`, `EdgeId`, `ExchangeId`, `ValueId`, `ValueScope`, `Fingerprint`, `ManifestDigest`, `ProducerCount`, enums without fields | `Copy` |
 | `ScanOptions`, `JoinOptions`, `ExplainOptions`, `PrepareOptions` | `Default`, where C++ has `defaults()` |
 | `WorkerId`, `DataType`, `ExchangeId`, `ValueId` | `Display`, as in [Plan notation](plan-notation.md): `set1#2`, `decimal(15,2)`, `x1`, `f1` |
 | `BatchReader` | `Iterator<Item = Result<RecordBatch, ExecutionError>>` |
@@ -95,8 +94,8 @@ enum of its layer, and `sirius::Error` wraps all five
 | `std::optional<WorkerId> worker` | `fn worker(&self) -> Option<WorkerId>`, and the `worker` field of the variant | The worker that failed. In Rust on `ExecutionError` and `sirius::Error`. |
 | `std::optional<EdgeId> port` | `fn port(&self) -> Option<EdgeId>`, and the `port` field of the variant | The port involved, by edge id. In Rust on `ExecutionError` and `sirius::Error`. |
 | `struct PlanLocation { NodeId node; }` | `struct PlanLocation { node: NodeId }` | |
-| `struct WorkerId { std::uint32_t set; std::uint32_t index; }` | `struct WorkerId { set: u32, index: u32 }` | A worker by its set number, as `explain()` numbers the plan's sets, and its index in the set. Printed `set1#2`. |
-| `using EdgeId = std::variant<ExchangeId, ValueId>;` | `#[non_exhaustive] enum EdgeId { Exchange(ExchangeId), Value(ValueId) }` | The edge id of a data port or a value port. |
+| `struct WorkerId { std::uint32_t set; std::uint32_t index; }` | `struct WorkerId { set: u32, index: u32 }` | A plan-local worker, printed `set1#2`. Combined reports keep each worker with its originating plan report. |
+| `using EdgeId = std::variant<ExchangeId, ValueId>;` | `#[non_exhaustive] enum EdgeId { Exchange(ExchangeId), Value(ValueId) }` | Identifies an edge within a run. `x1` and `f1` are distinct. A source and sink may share an edge. |
 
 | C++ code | Rust variant | Meaning |
 |---|---|---|
@@ -109,9 +108,9 @@ enum of its layer, and `sirius::Error` wraps all five
 | `context_initialization` | `ContextError::Initialization` | `Context::create` failed: hardware resolution or engine initialization. Also returned while an engine is alive in this process, including one kept alive only by prepared plans, executions or batches, one still shutting down, and an unavailable engine that a handle still holds ([How long a context lives](../part-1/03-context-and-session.md#how-long-a-context-lives)). |
 | `invalid_plan` | `PlanError::Invalid` | Construction or validation failed: structure, scope, type, distribution, or a name the registry does not know. |
 | `unsupported` | `PrepareError::Unsupported` | C code `SIRIUS_UNSUPPORTED` (8). A valid plan this engine build or the bound GPUs cannot run, including an explicit property the engine cannot honor. Returned by `prepare`. Never replanned and never run elsewhere. |
-| `binding_mismatch` | `PrepareError::BindingMismatch` from `prepare` and the bindings builder; `ExecutionError::BindingMismatch` from `start` on | C code `SIRIUS_BINDING_MISMATCH` (9). The bindings do not fit the plan: an unbound or unknown `Input`, a number of sources that differs from the set size, or a source whose schema differs (V23). From `start` on: the two ends of a port edge disagree on its contract, or the edge is incomplete or claimed twice, reported at first contact on that edge before any row crosses (V25). |
+| `binding_mismatch` | `PrepareError::BindingMismatch` from `prepare` and the bindings builder; `ExecutionError::BindingMismatch` from `start` on | C code `SIRIUS_BINDING_MISMATCH` (9). The bindings do not fit the plan: a duplicate local claim on a port, an unbound or unknown `Input`, a number of sources that differs from the set size, or a source whose schema differs (V23). From `start` on: the shared specs or receiver lists differ, or endpoint claims overlap or leave gaps, reported at first contact on that edge before any row crosses (V25). |
 | `transport` | `ExecutionError::Transport` | The other end of a port is unreachable or lost, the protocol does not match, or a first-contact deadline expired. |
-| `execution` | `ExecutionError::Failed` | This query failed and the engine is fine: I/O, a recoverable device error, out of memory after retry, a quota that retries and spilling cannot meet, a failed required value, a sum that overflows its result type, a null or negative count in a `Repeat`, a decision, boundaries or assignment digest that differs between sender and receiver, a sender on a source port that failed (located at that port). |
+| `execution` | `ExecutionError::Failed` | This query failed and the engine is fine: I/O, a recoverable device error, out of memory after retry, a quota that retries and spilling cannot meet, a failed required value, a sum that overflows its result type, a null or negative count in a `Repeat`, a decision, boundaries or assignment digest that differs between sender and receiver, a sender that reported failure on a data port (with the sender diagnostic in the message). |
 | `source_mismatch` | `PrepareError::SourceMismatch` from `prepare`; `ExecutionError::SourceMismatch` from readers and `wait` | C code `SIRIUS_SOURCE_MISMATCH` (10). A scanned file does not match the plan: a scanned column is absent or has another type, a field declared required is not REQUIRED in the file's Parquet footer, or the file's size differs from its declared size. Returned by the execution when a worker opens the file, and by `prepare` under `SourceCheck::at_prepare`, which checks every file the plan binds and where an unreadable file also counts. Carries the scan as its location. A file that is missing or unreadable at run time is `execution`. See [The source check](../part-1/05-relations-and-plans.md#the-source-check). |
 | `cancelled` | `ExecutionError::Cancelled` | The execution was cancelled. |
 | `runtime_unavailable` | `RuntimeUnavailable`, in `ContextError`, `PrepareError` and `ExecutionError`, by the call that returns it | Proposed C code `SIRIUS_RUNTIME_UNAVAILABLE`. The engine is down for this process after a fatal device error or GPU work whose completion could not be confirmed. Returned by the execution that hit the fault and by subsequent operations requiring a healthy runtime. `Context::create` returns it only after the engine was abandoned. Permanent until the process restarts; nothing is replayed on the CPU. See [How long a context lives](../part-1/03-context-and-session.md#how-long-a-context-lives). |
@@ -290,7 +289,7 @@ These rows are a sketch: the API beyond `prepare_with` is
 | `static Result<ExecutionId> ExecutionId::from_bytes(std::span<const std::byte> bytes)` | `ExecutionId::from_bytes(bytes: &[u8]) -> Result<Self, PrepareError>` | 16 bytes the host chooses, such as its own query id. Opaque to Sirius. Every plan of one host query uses the same id, in every process. |
 | `std::array<std::byte, 16> to_bytes() const` | `fn to_bytes(&self) -> [u8; 16]` | |
 | `PrepareOptions with_execution(ExecutionId id) const` | `fn with_execution(self, id: ExecutionId) -> Self` | Sketch. The execution id every port of this plan carries. |
-| `PrepareOptions with_port(EdgeId edge, PortPeers peers) const` | `fn with_port(self, edge: impl Into<EdgeId>, peers: PortPeers) -> Self` | Sketch. Where the other ends of one edge are, in the host's terms. Port peers stay out of the bindings. |
+| `PrepareOptions with_port(EdgeId edge, PortPeers peers) const` | `fn with_port(self, edge: impl Into<EdgeId>, peers: PortPeers) -> Self` | Sketch. The host supplies sender assignments, distinct ordered receivers and each local source's position in the list. |
 | `PrepareOptions with_first_contact_deadline(std::chrono::milliseconds limit) const` | `fn with_first_contact_deadline(self, limit: Duration) -> Self` | Proposed. After `start`, the other end of every data port must answer within `limit`, or the port fails with `transport`. Always finite; default 60 s. Value ports have none. See [First contact](../part-2/04-ports-and-bindings.md#first-contact). |
 
 ## Types, schemas and values
@@ -455,7 +454,7 @@ Unless the row says otherwise, every method in these tables returns `Result<Rela
 | `static scan(const TableSource& source, ScanOptions options)` | `Relation::scan(source: &TableSource, options: ScanOptions)` | `Scan` |
 | `static input(std::string name, const Schema& schema, const WorkerSet& on = WorkerSet::local())` | `Relation::input(name: &str, schema: &Schema, on: &WorkerSet)` | `Input` |
 | `static values(const Schema& schema, std::vector<RecordBatch> batches, const WorkerSet& on)` | `Relation::values(schema: &Schema, batches: impl IntoIterator<Item = RecordBatch>, on: &WorkerSet)` | `Values` |
-| `static exchange_source(ExchangeId id, const Schema& schema, const PortContract& contract, const WorkerSet& on = WorkerSet::local())` | `Relation::exchange_source(id: ExchangeId, schema: &Schema, contract: &PortContract, on: &WorkerSet)` | `ExchangeSource`, a source port. `contract` comes from `source()`. |
+| `static exchange_source(ExchangeId id, const SourceContract& contract, const WorkerSet& on = WorkerSet::local())` | `Relation::exchange_source(id: ExchangeId, contract: &SourceContract, on: &WorkerSet)` | `ExchangeSource`, a source port. The spec supplies the schema. |
 
 ### Facts
 
@@ -500,7 +499,7 @@ Unless the row says otherwise, every method in these tables returns `Result<Rela
 | C++ | Rust | Node |
 |---|---|---|
 | `exchange(const Exchange& exchange) const` | `fn exchange(&self, exchange: &Exchange)` | `Exchange` |
-| `exchange_sink(ExchangeId id, const PortContract& contract) const` | `fn exchange_sink(&self, id: ExchangeId, contract: &PortContract)` | `ExchangeSink`, a sink port (terminal). `contract` comes from `sink()`. Every worker of the relation's set is a sender. |
+| `exchange_sink(ExchangeId id, const SinkContract& contract) const` | `fn exchange_sink(&self, id: ExchangeId, contract: &SinkContract)` | `ExchangeSink`, a sink port (terminal). Every worker of the relation's set is a sender. |
 | `output(std::string name) const` | `fn output(&self, name: &str)` | `Output` (terminal) |
 | `Result<FilterBuild> build_runtime_filter(std::vector<std::string> keys, RuntimeFilterSpec spec) const` | `fn build_runtime_filter(&self, keys: &[&str], spec: RuntimeFilterSpec) -> Result<FilterBuild, PlanError>` | `RuntimeFilterBuild` |
 | `apply_runtime_filter(const RuntimeFilter& filter, std::vector<std::string> keys, WaitPolicy wait = WaitPolicy::never()) const` | `fn apply_runtime_filter(&self, filter: &RuntimeFilter, keys: &[&str], wait: WaitPolicy)` | `RuntimeFilterApply` |
@@ -544,13 +543,11 @@ Unless the row says otherwise, every method in these tables returns `Result<Rela
 | `static HashScheme HashScheme::v1()` | `HashScheme::v1() -> Self` | Fixed function, seed and key canonicalization. |
 | `HashScheme with_nulls(NullRouting routing) &&` | `fn with_nulls(self, r: NullRouting) -> Self` | |
 | `enum class NullRouting { hashed, to_all }` | `#[non_exhaustive] enum NullRouting { Hashed, ToAll }` | Default `hashed`. Only the build input of a `mark` join may read a `to_all` exchange (V28). |
-| `static Durability Durability::pipelined()`, `spooled()` | `Durability::pipelined() -> Durability`, `Durability::spooled() -> Durability` | `pipelined` is the default. `Copy` in Rust. See [Exchange](node-catalog.md#exchange). |
-| `Exchange with_durability(Durability d) &&` | `fn with_durability(self, d: Durability) -> Self` | On any exchange description. On a decided exchange, set once on the result of `decided_by`; an alternative that sets its own is `invalid_plan`. |
 
 ## Ports
 
-A port is an exchange sink or source toward another execution. Its contract is built once, as a
-`PortContract`, and building it checks it. See
+Data ports share an `ExchangeSpec`. Its `sink` and `source` methods return distinct contract
+types. Value ports follow the same pattern with `ValuePortSpec`. See
 [Port contracts](node-catalog.md#port-contracts) and
 [Ports and bindings](../part-2/04-ports-and-bindings.md#ports).
 
@@ -560,14 +557,12 @@ A port is an exchange sink or source toward another execution. Its contract is b
 | `static PortMode broadcast()` | `PortMode::broadcast() -> PortMode` | Every receiving port gets every row. |
 | `static PortMode gather(GatherOrder order = GatherOrder::any())` | `PortMode::gather(order: GatherOrder) -> PortMode` | One receiving port, on a one-worker set, gets every row. |
 | `static PortMode round_robin()` | `PortMode::round_robin() -> PortMode` | Rows spread over the receivers in no fixed order. |
-| `static PortContractBuilder PortContract::builder(const PortMode& mode)` | `PortContract::builder(mode: &PortMode) -> PortContractBuilder` | No range or decided mode: those stay inside a plan. |
-| `PortContractBuilder senders(std::uint32_t count) &&` | `fn senders(self, count: u32) -> Self` | Sender positions on the edge. A sink that is the only sender may leave it out: it defaults to the sink's set size. |
-| `PortContractBuilder first_sender(std::uint32_t position) &&` | `fn first_sender(self, position: u32) -> Self` | On a sink: its worker i is sender `position + i`. Default 0. |
-| `PortContractBuilder receives(std::vector<std::uint32_t> partitions) &&` | `fn receives(self, partitions: impl IntoIterator<Item = u32>) -> Self` | On a hash source: the partitions it receives, dealt to its workers in this order. |
-| `PortContractBuilder durability(Durability d) &&` | `fn durability(self, d: Durability) -> Self` | Default `Durability::pipelined()`. |
-| `Result<PortContract> sink() &&`, `Result<PortContract> source() &&` | `fn sink(self) -> Result<PortContract, PlanError>`, `fn source(self) -> Result<PortContract, PlanError>` | A complete contract, or `invalid_plan`. The schema joins the contract when the port is built. |
-| `static ValuePortContractBuilder ValuePortContract::builder(RuntimeFilterSpec spec, std::vector<DataType> key_types)` | `ValuePortContract::builder(spec: &RuntimeFilterSpec, key_types: impl IntoIterator<Item = DataType>) -> ValuePortContractBuilder` | A value port's contract: the filter kind and geometry, the key types and, from the kind, the merge rule. A Bloom spec needs `BloomGeometry::fixed`. |
-| `senders(std::uint32_t count) &&`, `first_sender(std::uint32_t position) &&`, `Result<ValuePortContract> sink() &&`, `source() &&` | `fn senders(self, count: u32) -> Self`, `fn first_sender(self, position: u32) -> Self`, `fn sink(self) -> Result<ValuePortContract, PlanError>`, `fn source(self)` | On `ValuePortContractBuilder`, as for data ports. |
+| `static Result<ExchangeSpec> ExchangeSpec::create(const Schema& schema, const PortMode& mode, std::uint32_t senders)` | `ExchangeSpec::try_new(schema: &Schema, mode: &PortMode, senders: u32) -> Result<Self, PlanError>` | Checks the mode against the schema, including state types. The total sender count must be positive. |
+| `Result<SinkContract> sink(std::uint32_t first_sender) const` | `fn sink(&self, first_sender: u32) -> Result<SinkContract, PlanError>` | The first position must be in range. Attaching the sink checks the whole worker set fits. |
+| `Result<SourceContract> source(std::vector<std::uint32_t> partitions) const` | `fn source(&self, partitions: impl IntoIterator<Item = u32>) -> Result<SourceContract, PlanError>` | Hash requires a nonempty ordered list of distinct partitions in range. Pass an empty list for other modes. |
+| `static Result<ValuePortSpec> ValuePortSpec::create(const RuntimeFilterSpec& spec, std::vector<DataType> key_types, std::uint32_t senders)` | `ValuePortSpec::try_new(spec: &RuntimeFilterSpec, key_types: impl IntoIterator<Item = DataType>, senders: u32) -> Result<Self, PlanError>` | The filter kind defines the merge rule. Bloom geometry must be fixed. The sender count must be positive. |
+| `Result<ValueSinkContract> sink(std::uint32_t first_sender) const` | `fn sink(&self, first_sender: u32) -> Result<ValueSinkContract, PlanError>` | As for a data sink, one position per sending worker. |
+| `ValueSourceContract source() const` | `fn source(&self) -> ValueSourceContract` | Merge one share per sender. |
 
 ## Runtime values
 
@@ -586,8 +581,8 @@ A port is an exchange sink or source toward another execution. Its contract is b
 | `WaitPolicy::up_to(std::chrono::milliseconds limit)` | `WaitPolicy::up_to(limit: Duration) -> Self` | A bounded wait on an optional filter: after `limit`, rows pass unfiltered. Never fails the execution. |
 | `ValueId id() const`, `ValueScope scope() const`, `const WorkerSet& workers() const` | `fn id(&self) -> ValueId`, `fn scope(&self) -> ValueScope`, `fn workers(&self) -> &WorkerSet` | On `RuntimeFilter`. |
 | `Result<RuntimeFilter> merge_to(const WorkerSet& to) const` | `fn merge_to(&self, to: &WorkerSet) -> Result<RuntimeFilter, PlanError>` | Inserts a `ValueExchange`: every receiver ends up with the merge of every share. |
-| `Result<ValueSink> value_sink(ValueId id, const ValuePortContract& contract) const` | `fn value_sink(&self, id: ValueId, contract: &ValuePortContract) -> Result<ValueSink, PlanError>` | A value sink port: every worker of the filter's set sends its share. A terminal for `Plan::create`. |
-| `static Result<RuntimeFilter> value_source(ValueId id, const ValuePortContract& contract)` | `RuntimeFilter::value_source(id: ValueId, contract: &ValuePortContract) -> Result<RuntimeFilter, PlanError>` | A value source port: merges one share per sender into a `global` filter. Optional: a late, missing or failed share leaves its applies unfiltered. |
+| `Result<ValueSink> value_sink(ValueId id, const ValueSinkContract& contract) const` | `fn value_sink(&self, id: ValueId, contract: &ValueSinkContract) -> Result<ValueSink, PlanError>` | A value sink port: every worker of the filter's set sends its share. A terminal for `Plan::create`. |
+| `static Result<RuntimeFilter> value_source(ValueId id, const ValueSourceContract& contract)` | `RuntimeFilter::value_source(id: ValueId, contract: &ValueSourceContract) -> Result<RuntimeFilter, PlanError>` | A value source port: merges one share per sender into a `global` filter. Only a complete filter prunes rows. A late merge can prune subsequent batches. Missing shares never delay completion. |
 | `StatisticsSpec::rows()`, `bytes()` | `StatisticsSpec::rows()`, `bytes()` | `bytes()` counts logical bytes; see `Metric` below. |
 | `static Result<StatisticsSpec> key_sample(std::vector<SortKey> keys, std::uint32_t rows_per_worker)` | `StatisticsSpec::key_sample(keys: impl IntoIterator<Item = SortKey>, rows_per_worker: u32) -> Result<Self, PlanError>` | Each worker's share also carries the number of rows it saw. |
 | `static Result<StatisticsSpec> partition_bytes(std::vector<std::string> keys, std::uint32_t partitions, HashScheme scheme = HashScheme::v1())` | `StatisticsSpec::partition_bytes(keys: &[&str], partitions: u32, scheme: HashScheme) -> Result<Self, PlanError>` | Logical bytes per partition, hashed as the exchange will hash. Merges by element-wise sum. |
@@ -675,7 +670,7 @@ builder, so the result is validated like any other plan.
 | `inputs(std::string name, std::vector<InputSource> per_worker) &&` | `fn inputs(self, name: &str, per_worker: impl IntoIterator<Item = InputSource>) -> Self` | Binds a multi-worker `Input`: `per_worker[i]` feeds worker i. |
 | `Result<Bindings> build() &&` | `fn build(self) -> Result<Bindings, PrepareError>` | `binding_mismatch` if an `Input` is unbound, a name is not in the plan, the number of sources differs from the set size, or a schema differs (V23). |
 | `Plan PreparedPlan::plan() const` | `fn plan(&self) -> Plan` | The plan as prepared, with every `auto` property resolved. Shares ownership of the plan. |
-| `Result<StartedExecution> start() &&` | `fn start(self) -> Result<StartedExecution, ExecutionError>` | Consumes the prepared plan and starts its tasks. Each port contacts the other ends of its edge, and a port carries rows once both ends agree on its contract (V25). The first-contact deadline bounds the wait for a missing peer. |
+| `Result<StartedExecution> start() &&` | `fn start(self) -> Result<StartedExecution, ExecutionError>` | Consumes the prepared plan and starts its tasks. Each port contacts the other ends of its edge, and a port carries rows once the spec, receiver list and claims pass V25. The first-contact deadline bounds the wait for a missing peer. |
 | `Result<Collected> collect() &&` | `fn collect(self) -> Result<Collected, ExecutionError>` | Drains this plan's output readers and waits. Identifying individual outputs in the flat batch list is [open](open-questions.md#4-coordination-and-failure). |
 | `struct StartedExecution { Execution execution; std::vector<OutputReader> outputs; }` | `struct StartedExecution { execution: Execution, outputs: Vec<OutputReader> }` | `outputs` is empty for a plan whose only terminals are sink ports. |
 | `struct OutputReader { std::string output; std::uint32_t worker; BatchReader reader; }` | `struct OutputReader { output: String, worker: u32, reader: BatchReader }` | One per worker of each `Output`, all in this process; `worker` is the index in the `Output`'s set. Result routing is an `Exchange` before `Output`; preparation only binds readers ([Where did output routing go?](../part-1/06-prepare-and-execute.md#where-did-output-routing-go)). Dropping a reader before its end closes that output; if every output is closed, the execution ends `closed`. |

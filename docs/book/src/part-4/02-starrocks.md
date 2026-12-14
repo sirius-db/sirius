@@ -29,8 +29,12 @@ contract on each port.
 
 ## Mapping the frontend's vocabulary
 
-For this join the frontend supplies the following information. [Open plans](#open-plans) defines
-the terms in the right column.
+This example assumes the frontend numbers senders from zero on each edge, lists hash
+destinations in partition order and gives each receiver the total sender count for that
+edge. The integration still needs to [verify these assumptions](https://github.com/sirius-db/sirius/issues/3033)
+against frontend requests, including retries. The host must map the actual ids and
+destinations to the positions used below. [Open plans](#open-plans) defines the terms in
+the right column.
 
 | The frontend says | Plan IR |
 |---|---|
@@ -41,13 +45,13 @@ the terms in the right column.
 | Data stream sink, unpartitioned, to one destination | `PortMode::gather(GatherOrder::any())` |
 | Data stream sink, unpartitioned, to several destinations | `PortMode::broadcast()`: every receiving port gets every row |
 | Data stream sink, random | `PortMode::round_robin()` |
-| The sink's `destinations` | The partition count. Destination i is the plan whose source port receives partition i, `receives({i})`. |
-| An exchange node's `per_exch_num_senders` | The contract's sender count, `senders(4)`. A sending instance's sender id is its position, `first_sender(k)`. |
+| The sink's `destinations` | The ordered receivers at connection. For hash, destination i claims partition i with `edge.source({i})`. |
+| An exchange node's `per_exch_num_senders` | The total sender count in the spec. Instance k claims its position with `edge.sink(k)`. |
 | Merging exchange node, with sort info, offset and limit | `PortMode::gather(GatherOrder::merge(order))`, then `limit(n, offset)` |
 | Runtime filter 21 | `ValueId` 21: `f21`, from a value sink to a value source |
 | Scan ranges for this instance | `Shards::splits(ranges)`, stored in the plan |
 | Instance placement on compute nodes | The frontend's. It connects each port to the ports that share its edge id. Bindings place only this plan's worker on this node's GPU. |
-| Query id | The `ExecutionId`, shared by every plan of the query. With an edge id it names one edge. |
+| Query execution attempt | One `ExecutionId` shared by all plans in this attempt. If the frontend reuses a query id on retry, the host must supply a fresh execution id. |
 | Result sink | `Output "result"` in the one `frag0` plan |
 
 The host chooses the ids, because the other end of an edge lives in another plan and neither plan
@@ -63,7 +67,7 @@ on `x11`, and the plans that receive them are built by other compute nodes.
 Four builder calls make a plan open:
 
 - `relation.exchange_sink(id, contract)`: a terminal that sends the relation's rows on edge `id`.
-- `Relation::exchange_source(id, schema, contract)`: a leaf that receives rows with `schema` on
+- `Relation::exchange_source(id, contract)`: a leaf that receives rows with the specified schema on
   edge `id`. It ends after an end of stream from every sender the contract counts.
 - `filter.value_sink(id, contract)`: a terminal that sends this plan's runtime filter share on
   value edge `id`.
@@ -75,13 +79,10 @@ runs on `local[1]`, the default set: one worker on this node's one GPU.
 
 ### Port contracts
 
-Two plans that talk must agree on the edge between them. Each port states that agreement as a
-[port contract](../part-2/04-ports-and-bindings.md#port-contracts), built once as a `PortContract`
-or a `ValuePortContract`. The contract says nothing about the other plans' workers.
-
-For a data port it states the schema, the mode and keys, the hash scheme and partition count, the
-partitions a source receives, the sender count, and on a sink its sender position. For Q4 below,
-that gives:
+The frontend supplies the ordered receivers at connection. Each data edge has a shared
+`ExchangeSpec`. A `SinkContract` claims sender positions and a `SourceContract` lists the
+partitions a hash source receives. Filter edges use a `ValuePortSpec` with separate sink
+and source contracts. See [Port contracts](../part-2/04-ports-and-bindings.md#port-contracts).
 
 | Plan of instance k | Ports | What its contracts state |
 |---|---|---|
@@ -91,7 +92,7 @@ that gives:
 | `frag0` | `x13` in | A gather from 4 senders. |
 
 With six lineitem instances instead of four, a `frag1` plan would change only in the splits it
-reads and in its contract, which would say `senders(6)`. The `frag3` plans would count six senders
+reads and in its spec, which would count six senders. The `frag3` plans would count six senders
 on `x11`. If the frontend then started only five of the six, every contract would still match,
 and the `frag3` plans would wait for the sixth sender's first contact. The proposed
 [first-contact deadline](../part-2/04-ports-and-bindings.md#first-contact) turns that into a
@@ -148,15 +149,15 @@ RuntimeFilterSpec share_spec = std::move(in_list).or_else(RuntimeFilterSpec::min
 
 SIRIUS_TRY(by_l, PortMode::hash({"l_orderkey"}, 4, HashScheme::v1()));
 SIRIUS_TRY(by_o, PortMode::hash({"o_orderkey"}, 4, HashScheme::v1()));
-SIRIUS_TRY(x11_in, PortContract::builder(by_l).senders(4).receives({k}).source());
-SIRIUS_TRY(x12_in, PortContract::builder(by_o).senders(4).receives({k}).source());
-SIRIUS_TRY(probe, Relation::exchange_source(x11, probe_schema, x11_in));      // on local[1]
-SIRIUS_TRY(build_in, Relation::exchange_source(x12, build_schema, x12_in));
+SIRIUS_TRY(x11_spec, ExchangeSpec::create(probe_schema, by_l, 4));
+SIRIUS_TRY(x11_in, x11_spec.source({k}));
+SIRIUS_TRY(x12_spec, ExchangeSpec::create(build_schema, by_o, 4));
+SIRIUS_TRY(x12_in, x12_spec.source({k}));
+SIRIUS_TRY(probe, Relation::exchange_source(x11, x11_in));      // on local[1]
+SIRIUS_TRY(build_in, Relation::exchange_source(x12, x12_in));
 SIRIUS_TRY(built, build_in.build_runtime_filter({"o_orderkey"}, share_spec));  // partition(x12)
-SIRIUS_TRY(f21_out, ValuePortContract::builder(share_spec, {DataType::int64()})
-                        .senders(4)
-                        .first_sender(k)
-                        .sink());
+SIRIUS_TRY(f21_spec, ValuePortSpec::create(share_spec, {DataType::int64()}, 4));
+SIRIUS_TRY(f21_out, f21_spec.sink(k));
 SIRIUS_TRY(shares, built.filter.value_sink(f21, f21_out));                     // share k of 4
 ```
 ```rust
@@ -173,16 +174,16 @@ let share_spec = RuntimeFilterSpec::in_list(1 << 24)?.or_else(RuntimeFilterSpec:
 
 let by_l = PortMode::hash(&["l_orderkey"], 4, HashScheme::v1())?;
 let by_o = PortMode::hash(&["o_orderkey"], 4, HashScheme::v1())?;
-let x11_in = PortContract::builder(&by_l).senders(4).receives([k]).source()?;
-let x12_in = PortContract::builder(&by_o).senders(4).receives([k]).source()?;
+let x11_spec = ExchangeSpec::try_new(&probe_schema, &by_l, 4)?;
+let x11_in = x11_spec.source([k])?;
+let x12_spec = ExchangeSpec::try_new(&build_schema, &by_o, 4)?;
+let x12_in = x12_spec.source([k])?;
 let local = WorkerSet::local();
-let probe = Relation::exchange_source(x11, &probe_schema, &x11_in, &local)?;
-let build_in = Relation::exchange_source(x12, &build_schema, &x12_in, &local)?;
+let probe = Relation::exchange_source(x11, &x11_in, &local)?;
+let build_in = Relation::exchange_source(x12, &x12_in, &local)?;
 let built = build_in.build_runtime_filter(&["o_orderkey"], share_spec.clone())?; // partition(x12)
-let f21_out = ValuePortContract::builder(&share_spec, vec![DataType::int64()])
-    .senders(4)
-    .first_sender(k)
-    .sink()?;
+let f21_spec = ValuePortSpec::try_new(&share_spec, vec![DataType::int64()], 4)?;
+let f21_out = f21_spec.sink(k)?;
 let shares = built.filter.value_sink(f21, &f21_out)?;                         // share k of 4
 ```
 
@@ -208,7 +209,8 @@ SIRIUS_TRY(revenue, Measure::sum("revenue", rev_column));
 SIRIUS_TRY(per_order, projected.aggregate({"o_orderkey", "o_orderdate"}, {revenue}));
 
 PortMode to_frag0 = PortMode::gather(GatherOrder::any());
-SIRIUS_TRY(x13_out, PortContract::builder(to_frag0).senders(4).first_sender(k).sink());
+SIRIUS_TRY(x13_spec, ExchangeSpec::create(per_order.schema(), to_frag0, 4));
+SIRIUS_TRY(x13_out, x13_spec.sink(k));
 SIRIUS_TRY(sink, per_order.exchange_sink(x13, x13_out));
 SIRIUS_TRY(frag3_plan, Plan::create({sink}, {shares}));
 ```
@@ -228,7 +230,8 @@ let revenue = Measure::sum("revenue", &rev_column)?;
 let per_order = projected.aggregate(&["o_orderkey", "o_orderdate"], vec![revenue])?;
 
 let to_frag0 = PortMode::gather(GatherOrder::any());
-let x13_out = PortContract::builder(&to_frag0).senders(4).first_sender(k).sink()?;
+let x13_spec = ExchangeSpec::try_new(&per_order.schema(), &to_frag0, 4)?;
+let x13_out = x13_spec.sink(k)?;
 let sink = per_order.exchange_sink(x13, &x13_out)?;
 let frag3_plan = Plan::try_new(vec![sink], vec![shares])?;
 ```
@@ -241,14 +244,14 @@ Plan "q4_frag3"
 worker sets: local[1]
 ports: x11 in, x12 in, x13 out, f21 out
 values:
-  ValueSink f21 spec=in_list(1<<24) or_else min_max keys=[int64] -> port  senders=2/4
+  ValueSink f21 <- f1 spec=in_list(1<<24) or_else min_max keys=[int64] -> port  senders=2/4
 ExchangeSink x13 gather -> port  senders=2/4
 └─ Aggregate keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
    └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
       └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x11, x12)
          ├─ ExchangeSource x11 hash(l_orderkey) partition=2/4 <- 4 senders  on local[1]
          └─ RuntimeFilterBuild keys=[o_orderkey] spec=in_list(1<<24) or_else min_max
-            │                  scope=partition(x12) ~> f21
+            │                  scope=partition(x12) ~> f1
             └─ ExchangeSource x12 hash(o_orderkey) partition=2/4 <- 4 senders  on local[1]
 ```
 
@@ -277,10 +280,9 @@ travel, directly or reduced through a tree (see
 The spec is part of the value port contract, so every `frag1` plan gets the same filter (see
 [Filter specs](../part-2/05-runtime-filters.md#filter-specs-and-geometry-agreement)).
 `in_list(1 << 24)` merges by union. If the union would hold more than 2^24 keys, or any share
-overflows, the filter degrades along `or_else` to `min_max` on every receiver. A filter that crosses
-plans is optional: if a share is late, its sender failed, or its sender never made contact, the
-value source publishes no filter and every row passes. A `frag1` plan never fails because of
-`f21`.
+overflows, the filter degrades along `or_else` to `min_max` on every receiver. A scan can use a late, complete
+filter on later batches. If a share becomes unavailable, the source skips the filter. A
+missing share never holds a `frag1` plan open.
 
 ### frag1: the probe scan
 
@@ -289,7 +291,8 @@ A `frag1` plan receives the merged filter, applies it to its scan, and hash-send
 their contracts when they connect.
 
 ```cpp
-SIRIUS_TRY(f21_in, ValuePortContract::builder(share_spec, {DataType::int64()}).senders(4).source());
+SIRIUS_TRY(f21_spec, ValuePortSpec::create(share_spec, {DataType::int64()}, 4));
+auto f21_in = f21_spec.source();
 SIRIUS_TRY(merged, RuntimeFilter::value_source(f21, f21_in));
 std::vector<Split> ranges = splits_for(scan_ranges);        // host code: this instance's ranges
 SIRIUS_TRY(lineitem_shards, Shards::splits(std::move(ranges)));
@@ -299,12 +302,14 @@ ScanOptions scan_options = ScanOptions::defaults()          // on local[1]
 SIRIUS_TRY(scan, Relation::scan(lineitem, std::move(scan_options)));
 SIRIUS_TRY(pruned, scan.apply_runtime_filter(merged, {"l_orderkey"},
                                             WaitPolicy::up_to(std::chrono::seconds(30))));
-SIRIUS_TRY(x11_out, PortContract::builder(by_l).senders(4).first_sender(k).sink());
+SIRIUS_TRY(x11_spec, ExchangeSpec::create(pruned.schema(), by_l, 4));
+SIRIUS_TRY(x11_out, x11_spec.sink(k));
 SIRIUS_TRY(frag1_sink, pruned.exchange_sink(x11, x11_out));
 SIRIUS_TRY(frag1_plan, Plan::create({frag1_sink}));
 ```
 ```rust
-let f21_in = ValuePortContract::builder(&share_spec, vec![DataType::int64()]).senders(4).source()?;
+let f21_spec = ValuePortSpec::try_new(&share_spec, vec![DataType::int64()], 4)?;
+let f21_in = f21_spec.source();
 let merged = RuntimeFilter::value_source(f21, &f21_in)?;
 let ranges = splits_for(&scan_ranges);                  // host code: this instance's ranges
 let scan_options = ScanOptions::default()               // on local[1]
@@ -313,7 +318,8 @@ let scan_options = ScanOptions::default()               // on local[1]
 let scan = Relation::scan(&lineitem, scan_options)?;
 let pruned = scan.apply_runtime_filter(&merged, &["l_orderkey"],
                                        WaitPolicy::up_to(Duration::from_secs(30)))?;
-let x11_out = PortContract::builder(&by_l).senders(4).first_sender(k).sink()?;
+let x11_spec = ExchangeSpec::try_new(&pruned.schema(), &by_l, 4)?;
+let x11_out = x11_spec.sink(k)?;
 let frag1_sink = pruned.exchange_sink(x11, &x11_out)?;
 let frag1_plan = Plan::try_new(vec![frag1_sink], vec![])?;
 ```
@@ -355,7 +361,8 @@ ScanOptions orders_options = ScanOptions::defaults()
 SIRIUS_TRY(orders_scan, Relation::scan(orders, std::move(orders_options)));
 // Build Q4's March date and priority predicate against this orders_scan.
 SIRIUS_TRY(urgent_orders, orders_scan.filter(predicate));
-SIRIUS_TRY(x12_out, PortContract::builder(by_o).senders(4).first_sender(k).sink());
+SIRIUS_TRY(x12_spec, ExchangeSpec::create(urgent_orders.schema(), by_o, 4));
+SIRIUS_TRY(x12_out, x12_spec.sink(k));
 SIRIUS_TRY(frag2_sink, urgent_orders.exchange_sink(x12, x12_out));
 SIRIUS_TRY(frag2_plan, Plan::create({frag2_sink}));
 ```
@@ -366,7 +373,8 @@ let orders_options = ScanOptions::default()
 let orders_scan = Relation::scan(&orders, orders_options)?;
 // Build Q4's March date and priority predicate against this orders_scan.
 let urgent_orders = orders_scan.filter(&predicate)?;
-let x12_out = PortContract::builder(&by_o).senders(4).first_sender(k).sink()?;
+let x12_spec = ExchangeSpec::try_new(&urgent_orders.schema(), &by_o, 4)?;
+let x12_out = x12_spec.sink(k)?;
 let frag2_sink = urgent_orders.exchange_sink(x12, &x12_out)?;
 let frag2_plan = Plan::try_new(vec![frag2_sink], vec![])?;
 ```
@@ -375,15 +383,17 @@ The one `frag0` plan receives the gather from the four `frag3` plans.
 
 ```cpp
 PortMode to_frag0 = PortMode::gather(GatherOrder::any());
-SIRIUS_TRY(x13_in, PortContract::builder(to_frag0).senders(4).source());
-SIRIUS_TRY(gathered, Relation::exchange_source(x13, result_schema, x13_in));
+SIRIUS_TRY(x13_spec, ExchangeSpec::create(result_schema, to_frag0, 4));
+SIRIUS_TRY(x13_in, x13_spec.source({}));
+SIRIUS_TRY(gathered, Relation::exchange_source(x13, x13_in));
 SIRIUS_TRY(result, gathered.output("result"));
 SIRIUS_TRY(frag0_plan, Plan::create({result}));
 ```
 ```rust
 let to_frag0 = PortMode::gather(GatherOrder::any());
-let x13_in = PortContract::builder(&to_frag0).senders(4).source()?;
-let gathered = Relation::exchange_source(x13, &result_schema, &x13_in, &WorkerSet::local())?;
+let x13_spec = ExchangeSpec::try_new(&result_schema, &to_frag0, 4)?;
+let x13_in = x13_spec.source([])?;
+let gathered = Relation::exchange_source(x13, &x13_in, &WorkerSet::local())?;
 let result = gathered.output("result")?;
 let frag0_plan = Plan::try_new(vec![result], vec![])?;
 ```
@@ -427,46 +437,43 @@ edge id ([Connecting plans](../part-2/04-ports-and-bindings.md#connecting-plans)
 for that is open. A sketch for the `frag1` plan of instance k:
 
 ```cpp
-// Host code: the frontend's query id, and the peers of this plan's edges.
-SIRIUS_TRY(query, ExecutionId::from_bytes(frontend_query_id));
+// Host code: attempt_id is shared by all nodes and fresh on each retry.
+SIRIUS_TRY(query, ExecutionId::from_bytes(attempt_id));
 auto options = PrepareOptions::defaults()
                    .with_execution(query)                                   // sketch
-                   .with_port(x11, peers_of(destinations))                  // sketch
-                   .with_port(f21, peers_of(filter_senders))                // sketch
+                   .with_port(x11, peers_of(x11))                  // sketch
+                   .with_port(f21, peers_of(f21))                // sketch
                    .with_first_contact_deadline(std::chrono::seconds{30});  // proposed
 SIRIUS_TRY(prepared, context.prepare_with(frag1_plan, Bindings::local(), std::move(options)));
 ```
 ```rust
-// Host code: the frontend's query id, and the peers of this plan's edges.
-let query = ExecutionId::from_bytes(&frontend_query_id)?;
+// Host code: attempt_id is shared by all nodes and fresh on each retry.
+let query = ExecutionId::from_bytes(&attempt_id)?;
 let options = PrepareOptions::default()
     .with_execution(query)                                 // sketch
-    .with_port(x11, peers_of(&destinations))               // sketch
-    .with_port(f21, peers_of(&filter_senders))             // sketch
+    .with_port(x11, peers_of(&x11))               // sketch
+    .with_port(f21, peers_of(&f21))             // sketch
     .with_first_contact_deadline(Duration::from_secs(30)); // proposed
 let prepared = context.prepare_with(&frag1_plan, Bindings::local(), options)?;
 ```
 
-`peers_of` stands for the host's lookup from the frontend's destinations and filter senders to the
-Sirius processes that run them. A backend address alone does not identify a GPU or distinguish a
+For each edge, `peers_of` looks up the senders and complete ordered list of receiving ports
+in the frontend's placement. A backend address alone does not identify a GPU or distinguish a
 restarted process, so the lookup must name live processes. Port peers stay out of the bindings: a
 binding places this plan's worker, and the peers say where its edges lead.
 
 ### Scheduling
 
 Every plan of the query, on every node, shares one execution id. A node may prepare and start its
-plans in any order. Sirius schedules their pipelines as tasks, like an async runtime, and sets no limit on
-the number of concurrent queries. A task waiting on an empty source port, such as `frag3`'s join
-waiting on `x11`, yields and holds no GPU and no memory reservation. So instance k of `frag3`
-never keeps instance k of `frag1`, on the same node, from running, and a node may start the
-consumer first
-([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)). Each
-plan is its own execution: Sirius does not group or fuse a node's plans.
+plans in any order. The proposed scheduler runs the plans independently. A `frag3` join
+waiting on `x11` must yield so `frag1` can run on the same GPU. Its probe scan must also
+leave enough resources for the `frag2` build input to make progress
+([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)).
 
 ### First contact
 
 When the plans start, each port contacts the ports that share its edge id. Before any row
-crosses, the two ends compare their contracts field by field. On any difference, both ends fail
+crosses, participants compare their specs and ordered receiver lists. On a mismatch they fail
 with `binding_mismatch`, located at the port. Other plans of the query may already be running.
 
 ```text
@@ -479,7 +486,7 @@ filter built by a join in `frag3` may safely prune the scan in `frag1`. The fron
 both the join and the scan, must preserve that relationship
 ([open question 9](../reference/open-questions.md#9-open-plan-composition)).
 
-After first contact, a failed sender fails its receivers, and every port closes when its plan's
+After first contact, a failed data sender fails its receivers, and every port closes when its plan's
 execution ends. If one `frag2` plan fails, the four `frag3` plans fail at `x12`, `frag0` fails at
 `x13`, and the `frag1` plans see their ports close. Their filter source publishes no filter, which
 never fails them on its own. The frontend sees the errors and reruns what it chooses, under a new
@@ -586,8 +593,6 @@ can be omitted for this inner join. Where the frontend splits an aggregate acros
 consumer's `Input` carries state types, which the API cannot declare yet
 ([open question 31](../reference/open-questions.md#31-dialect-semantics)).
 
-The next step uses the open plans of this chapter, with `.durability(Durability::spooled)` in the
-contracts of `x11`, `x12` and `x13`. Each receiver reads a sender's rows only after that sender
-finished, as with the host-carried edges, but Sirius carries the rows and compares both contracts.
-The last step is the default, `Durability::pipelined`, where rows flow as they are produced. The
-13 plans keep their shape in both steps; only the durability field of each port contract changes.
+The next step uses the 13 open plans of this chapter. Sirius checks each data edge at first
+contact and streams rows on `x11`, `x12` and `x13` as their producers run. A filter on `f21`
+can now reach the probe scan while it still has work to do.

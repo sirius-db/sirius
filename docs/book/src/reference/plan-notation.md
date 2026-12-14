@@ -95,14 +95,14 @@ The body runs from the root down to the leaves.
 | Exchange | `Exchange x2 <~ d1 {broadcast: broadcast, partitioned: hash(o_orderkey)} -> set1[4]` |
 | Exchange | `Exchange x1 range([o_orderdate asc, o_totalprice desc]) <~ b1 -> set1[4]` |
 | Exchange | `Exchange x1 hash(o_custkey) partitions=16 assign=<~a1 -> set1[4]` |
-| Exchange | `Exchange x3 gather -> set0[1]  durability=spooled` |
+| Exchange | `Exchange x3 gather -> set0[1]` |
 | ExchangeSink | `ExchangeSink x2 hash(o_orderkey) partitions=4 -> port` |
 | ExchangeSink | `ExchangeSink x1 hash(l_returnflag, l_linestatus) partitions=4 -> port  senders=4..7/8` |
-| ExchangeSink | `ExchangeSink x3 gather -> port  durability=spooled` |
+| ExchangeSink | `ExchangeSink x3 gather -> port` |
 | ExchangeSource | `ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]` |
 | ExchangeSource | `ExchangeSource x11 hash(l_orderkey) partition=2/4 <- 4 senders  on local[1]` |
 | ExchangeSource | `ExchangeSource x4 broadcast <- 4 senders  on set1[4]` |
-| ValueSink | `ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port` (in `values:`) |
+| ValueSink | `ValueSink f1 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port` (in `values:`) |
 | ValueSource | `f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders` (in `values:`) |
 | RuntimeFilterBuild | `RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1` |
 | RuntimeFilterBuild | `RuntimeFilterBuild keys=[o_custkey] spec=bloom(fixed 8MiB) nulls=pass  scope=partial ~> f1` |
@@ -160,10 +160,6 @@ The rules behind those lines:
   `partitions=16 assign=<~a1`, and `NullRouting::to_all` as `nulls=to_all`. Inside a decided
   exchange the parameter follows its alternative's mode:
   `{broadcast: broadcast, partitioned: hash(o_orderkey) partitions=<~d2}`.
-- `durability=spooled` ends the line, after two spaces, on an exchange and on both ends of a port:
-  `Exchange x1 hash(l_orderkey) -> set1[4]  durability=spooled`,
-  `ExchangeSource x1 hash(l_orderkey) partition=2/4 <- 4 senders  on local[1]  durability=spooled`.
-  On a decided exchange it follows the target. Pipelined is the default and is not printed.
 - A `Choose` prints its Decision and deliveries, `Choose <~ d1, d2`, and one child per arm in label
   order, each headed by its label: `├─ [on_one] Sort ...`. A subtree shared by the arms prints
   once, marked `#A`, in the first arm.
@@ -247,8 +243,7 @@ Union
 ### Open plans
 
 A plan with ports lists them in a `ports:` header line and prints each port as a node
-([Ports and bindings](../part-2/04-ports-and-bindings.md#ports)). The far side of a port is in
-another plan, so a port line states its contract, never another plan's workers:
+([Ports and bindings](../part-2/04-ports-and-bindings.md#ports)). A port line describes its own end of the edge:
 
 - A sink port is a root: `ExchangeSink x2 hash(o_orderkey) partitions=4 -> port`. Its mode and
   parameters print as on an `Exchange`, and `-> port` takes the place of the target. A sink that
@@ -259,13 +254,13 @@ another plan, so a port line states its contract, never another plan's workers:
   `partitions=0..3/4` for a range, `partitions=[0, 2]/4` for a list. `<- 4 senders` is the number
   of sending workers on the edge. A broadcast or gather source prints no partitions.
 - A value sink prints in the `values:` block as
-  `ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port`, with `senders=` as for a data sink. A
+  `ValueSink f1 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port`, with `senders=` as for a data sink. A
   value source defines the value it delivers,
   `f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders`, and applies use it as
   `<~ f1`.
-- A value sink prints the port's id. The build that feeds it publishes its own value, usually
-  under the same id (`~> f1` into `ValueSink f1`). When the plan also holds a value source of that
-  edge, the build takes another id, as in Q7, where `~> f2` feeds `ValueSink f3` and
+- `ValueSink f3 <- f2` prints the edge id first and the local value it sends second.
+  `Plan::create` skips port ids when it numbers local builds. In Q4, reserving `f1` for
+  the port makes the first build `f2`. In Q7 the build publishes `~> f2` and
   `f3 = ValueSource ...` merges the shares
   ([A three-table query](../part-3/07-a-three-table-query.md#across-two-processes)).
 
@@ -276,9 +271,9 @@ Plan "q4_orders_side"
 worker sets: set0[4]
 ports: x2 out, f1 out
 values:
-  ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port
+  ValueSink f1 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port
 ExchangeSink x2 hash(o_orderkey) partitions=4 -> port
-└─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
+└─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f2
    └─ Filter o_orderdate >= 1995-03-01 and o_orderdate < 1995-04-01 and o_orderpriority == "1-URGENT"
       └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on set0[4]  shards=files_round_robin
 ```
@@ -386,7 +381,8 @@ a `FULL` barrier in front of `PARTITION` instead (see
 
 ## Mermaid diagrams
 
-A diagram draws one box per plan, labelled with its name and worker sets. A box sits inside a
+Most diagrams draw one box per plan, labelled with its name and worker sets. The StarRocks
+example groups plans by fragment and labels each box with its plan count. A box sits inside a
 subgraph for its process when the process matters. Solid arrows are port edges that carry rows,
 labelled with the edge id and partitioning. Dotted arrows are value port edges, labelled with the
 value id and what it carries. Edges inside a plan do not appear; the plan's text tree shows them.

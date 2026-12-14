@@ -305,8 +305,8 @@ let options = PrepareOptions::default()
 let prepared = context.prepare_with(&plan, Bindings::local(), options)?;
 ```
 
-At first contact the two ends of each edge compare their port contracts: the schema, the mode and
-partitioning, the senders and the durability. On any difference both ends fail with
+At first contact the participants compare the schema, mode, partitioning, sender count and
+ordered receiver list. They check the sender and partition claims together. A mismatch gives
 `binding_mismatch` before a row crosses. A hash port's contract fixes the hash scheme and the
 partition count, so both ends agree on which keys go where.
 

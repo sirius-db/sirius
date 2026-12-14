@@ -222,16 +222,14 @@ Inline constant rows.
 
 ### ExchangeSource
 
-A **source port**: the receiving end of an edge whose senders are in other executions, usually in
-other processes. The host decides which sink ports it connects to
+A **source port**: the receiving end of an edge whose senders may include workers in this plan. The host decides which sink ports it connects to
 ([Ports](../part-2/04-ports-and-bindings.md#ports)).
 
-- **Parameters:** edge id (an `ExchangeId` the host chose), schema, a source
-  [`PortContract`](#port-contracts), set W (default `WorkerSet::local()`).
+- **Parameters:** edge id (an `ExchangeId` the host chose), a
+  [`SourceContract`](#port-contracts), set W (default `WorkerSet::local()`).
 - **Semantics:** a leaf that receives rows with the given schema on the workers of W. A hash source
   deals the partitions it receives to W in order: the i-th listed partition goes to worker
-  `i mod |W|`. A worker's stream ends after an end of stream from every sender position the
-  contract counts. A failed sender fails the source port, so a receiver never finishes with a
+  `i mod |W|`. Each partition needs end of stream from every sender position. A failed sender fails the source port, so a receiver never finishes with a
   sender's rows missing.
 - **Distribution:** by the contract's mode. `hash`: `hashed(keys, sig)`, with the signature of
   [Signatures at a source port](#distributions). `broadcast`: `replicated(W)`; every worker of W
@@ -260,16 +258,15 @@ A named result stream.
 
 ### ExchangeSink
 
-A **sink port**: the sending end of an edge whose receivers are in other executions. It is matched
+A **sink port**: the sending end of an edge that can reach local and remote receivers. It is matched
 to the source ports of its edge by the execution id and the edge id.
 
-- **Parameters:** edge id (an `ExchangeId` the host chose), a sink
-  [`PortContract`](#port-contracts).
+- **Parameters:** edge id (an `ExchangeId` the host chose), a
+  [`SinkContract`](#port-contracts).
 - **Semantics:** a terminal. Every worker of its input's set is a sender: worker i is sender
   position `first_sender + i` of the contract. Each sender routes its rows by the contract's mode
-  and sends end of stream to every receiving port, even after zero rows. A `gather` sink with
-  `GatherOrder::merge(keys)` needs sorted input (V14). With `Durability::spooled`, each sender
-  keeps its rows until its execution ends.
+  and ends each destination stream, even after zero rows. A `gather` sink with
+  `GatherOrder::merge(keys)` needs sorted input (V14).
 - **Distribution:** requires none beyond V14 and V24.
 - **Side effects:** `none`.
 - **Prints as:** `ExchangeSink x2 hash(o_orderkey) partitions=4 -> port`; a sink that shares its
@@ -282,21 +279,19 @@ to the source ports of its edge by the execution id and the edge id.
 ([Value ports](../part-2/04-ports-and-bindings.md#value-ports)). A filter is the only value that
 crosses plans.
 
-- **Parameters:** value id (a `ValueId` the host chose) and a `ValuePortContract`: the filter kind
-  with its geometry, the key types, the senders and, on a sink, the first sender's position. The
-  merge rule follows from the kind.
+- **Parameters:** value id (a `ValueId` the host chose) and a `ValueSinkContract` or `ValueSourceContract`.
+  Both derive from a `ValuePortSpec` with the filter kind, geometry, key types and sender count.
+  The kind fixes the merge rule. A sink adds the first sender position.
 - **ValueSink:** a value terminal, built with `RuntimeFilter::value_sink`. Every worker of the
   filter's set sends its share. A Bloom filter that crosses plans needs `BloomGeometry::fixed`,
   because every sender must build the same geometry before it sees a key (V13).
 - **ValueSource:** a value leaf, built with `RuntimeFilter::value_source`. It merges one share from
   every sender position under the merge rule of the kind (see [ValueExchange](#valueexchange)) and
   publishes one filter of scope `global` to every worker that applies it.
-- **Optional:** a value port carries an optional value. If a share is late, its sender failed, or
-  its sender never made contact, the source publishes no filter and its applies let every row
-  through. `report.values()` records the filter as `skipped`. Value ports have no first-contact
-  deadline, and a failed value sender does not fail its receivers. A contract mismatch on a value
-  edge is still `binding_mismatch`.
-- **Prints as** lines of the `values:` block: `ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port`
+- **Optional:** apply only a complete filter, even after the initial wait expires. If a share
+  becomes unavailable or the last consumer finishes before publication, record `skipped`.
+  Missing shares never delay completion. A spec mismatch on contact is `binding_mismatch`.
+- **Prints as** lines of the `values:` block: `ValueSink f1 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port`
   and `f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders`.
 
 ## Relational nodes
@@ -601,14 +596,8 @@ checked when `relation.exchange(...)` runs and must be plain columns of the inpu
 [`AssignPartitions`](#assignpartitions) value and sends each partition to the worker the
 assignment names. The assignment is part of the partitioning signature.
 
-Every exchange has a **durability**. Under `Durability::pipelined()`, the default, rows flow as
-they are produced. Under `Durability::spooled()`, a sender keeps its output until the execution
-ends, and a receiver reads a sender's output only after that sender finished. Set it with
-`with_durability` on any exchange description; on a decided exchange it is set once, on the result
-of `decided_by`, and applies to every alternative. Durability is part of the logical edge, so it is
-in the fingerprint, and on a port it is a field of the port contract. Where the spool lives is the
-engine's choice
-([Failure, cancellation and recovery](../part-5/07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled)).
+Exchanges stream rows as they are produced. The engine can buffer and spill them.
+Hosts that need retained results use [host-carried edges](../part-2/04-ports-and-bindings.md#host-carried-edges).
 
 An exchange fixes what each receiver ends up with; how the rows get there is the engine's choice.
 Decided and assigned exchanges, and hash exchanges with decided partitions, are digest-checked. See
@@ -618,41 +607,33 @@ A `range` or `decided_by` exchange, and a hash exchange with decided or assigned
 inside one plan: each depends on a runtime value that cannot cross plans, so no port mode
 expresses it.
 
-- **Prints as:** `Exchange x1 hash(l_orderkey) -> set1[4]`; a spooled exchange ends its line
-  with `durability=spooled`, in every form. Decided, assigned and other forms are in
+- **Prints as:** `Exchange x1 hash(l_orderkey) -> set1[4]`. Decided, assigned and other forms are in
   [Plan notation](plan-notation.md#node-lines-by-kind).
 
 ### Port contracts
 
 Each [`ExchangeSink`](#exchangesink) and [`ExchangeSource`](#exchangesource) carries a
-**port contract**: the facts both ends of its edge must share. It is built once as a `PortContract`
-value, `PortContract::builder(mode)` ending in `sink()` or `source()`, and building it checks it,
-so a contract you hold is always complete
+**port contract**. An `ExchangeSpec` contains the following shared fields
 ([Port contracts](../part-2/04-ports-and-bindings.md#port-contracts)).
 
 | Field | Meaning |
 |---|---|
-| Schema | The sink's input schema, or the source's `schema` argument: names, types, nullability, and for partial aggregate state the [state types](#aggregate-state-types). |
+| Schema | Names, types, nullability and any [aggregate state types](#aggregate-state-types). |
 | Mode | `hash`, `broadcast`, `gather` with its order, or `round_robin`, from `PortMode`. |
 | Keys and hash scheme | For `hash`: the key columns, their types after canonicalization, and the scheme with its `NullRouting`. |
 | Partition count | For `hash`: how many partitions the edge has. |
-| Partitions received | For a hash source: the partitions this port receives, in the order it deals them to its workers. A sink sends every partition. |
-| Senders | The number of sender positions on the edge, and on a sink the position of its first worker. |
-| Durability | `pipelined` or `spooled`. |
+| Senders | Total number of sender positions on this edge. |
 | Versions | The IR version, the wire version, and the identities of everything on the edge: the types of the schema (extension and state types included) and the hash scheme ([Versioning](extension-points.md#versioning)). |
 
-A value port's contract, a `ValuePortContract`, has the filter kind with its geometry, the key
-types, the senders, and the merge rule of the kind.
+A `SinkContract` adds the position of its first sender. The sink's input schema must match
+the spec. A `SourceContract` supplies that schema to the source and, for hash, lists the
+partitions in the order the source deals them to its workers.
 
-At first contact on an edge, after `start`, both ends compare their contracts field by field
-before any row crosses. They also check the edge as a whole: each partition of a hash edge has
-exactly one receiving port, and each sender position belongs to exactly one sink port. Any
-difference fails the plans at both ends with `binding_mismatch`, located at the port (V25). A
-mismatch never hangs and never delivers rows.
-
-The contract describes the edge: how many sender positions it has and which of them this plan's
-workers take. Which plans hold the other positions, and on which sets they run, is the host's
-business.
+The host supplies an ordered list of all distinct receiving ports at connection. Before rows cross, Sirius
+checks that the specs and receiver lists agree and the claims cover the edge (V25). Each
+sender position and each hash partition has exactly one owner. A plan may own both kinds of
+claim on the same edge. Broadcast reaches every listed port. A mismatch fails the edge with
+`binding_mismatch`. [Value ports](#valuesink-and-valuesource) check their own specs on contact.
 
 ## Aggregate state types
 
@@ -830,9 +811,8 @@ Every value has a `ValueScope`:
 The exchanges, ports and value edges of a plan imply a protocol between workers. It needs no
 configuration.
 
-- **EOS.** Every sender sends end of stream to every receiver of every exchange and every port
-  edge, even after zero rows. End of stream carries its sequence number, so a receiver can tell a
-  complete stream from one with a gap. A receiver is complete after EOS from every sender and
+- **EOS.** Each sender sends EOS on every data stream, including empty streams. End of stream carries its sequence number, so a receiver can tell a
+  complete stream from one with a gap. A receiver is complete after EOS on every stream and
   delivery of each stream through its final sequence number. Duplicates are idempotent. A gather
   has one receiver, its target worker.
 - **Close.** A satisfied `Limit` over unsorted input closes its input. Across an exchange, close
@@ -841,7 +821,7 @@ configuration.
   receiver has closed stops early and ends `closed`, which is not a failure. It still ends every
   value edge it produces: a filter ends `skipped`, an `Observe` publishes with a `truncated` flag,
   and a required value is published or the execution fails
-  ([Close is not end of stream](../part-5/07-failure-cancellation-and-recovery.md#close-is-not-end-of-stream)).
+  ([Close and end of stream](../part-5/07-failure-cancellation-and-recovery.md#close-and-end-of-stream)).
 - **Failure inside a plan.** Any failure on any worker fails the whole execution. Failure travels
   along the plan's edges in both directions, downstream to receivers and upstream to senders. The
   worker where the error happened ends `failed`; every worker stopped by the failure ends
@@ -869,33 +849,24 @@ configuration.
   `binding_mismatch`. Agreement on one edge says nothing about another edge of the same plan. The
   proposed `PrepareOptions::with_first_contact_deadline` bounds the wait on a data port: a port
   whose other end has not answered in time fails with `transport`. Value ports have no deadline.
-- **Scheduling.** The scheduler runs the tasks of many plans in one process like an async runtime.
-  A task waiting on input yields and holds no GPU and no memory reservation. So a plan waiting on
-  an empty source port never keeps its producer from running, and a host may start the consumer
-  first. There is no explicit limit on the number of concurrent queries
+- **Scheduling.** The host may start the consumer first. The scheduler must prioritize work
+  that unblocks consumers, bound speculative production, and keep spill and communication
+  running under pressure. A waiting task yields its GPU and memory reservation
   ([Scheduling and admission](../part-2/04-ports-and-bindings.md#scheduling-and-admission)).
-- **Durability.** On a `spooled` exchange or port edge, a receiver reads a sender's rows only
-  after that sender finished, and the sender keeps them until its execution ends
-  ([Durability](../part-5/07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled)).
-  Whether Sirius may rerun a consumer from spooled ports is
-  [open question 41](open-questions.md#41-rerunning-from-spooled-ports).
 - **Digests.** Every batch and end of stream on a decided exchange, on a hash exchange with
   decided partitions, or on any exchange inside an arm of a `Choose`, carries a digest of the label
   its sender used. Every delivered `Boundaries` or `Assignment` value carries a digest of its
   contents, and so does every batch on an assigned exchange. A receiver that sees a digest other
   than its own fails the execution with `execution`. Digests never cross ports, because no runtime
   decision does.
-- **Credits.** Transports grant credits per logical stream (one edge, one sender, one receiver),
-  inside a plan and on port edges. Only streaming queues are bounded by credits. A
-  **barrier queue**, whose consumer may wait for something else first, accepts everything it is
-  sent and spills: the router of an exchange that needs a required value, a join's build, a join's
-  probe while its build is incomplete, and each per-sender queue of a gather that reads its senders
-  in a fixed order, `merge` or `by_worker`
+- **Credits.** A transport may bound the backlog of a streaming queue per logical stream.
+  A barrier queue must keep accepting and spilling data needed to unblock its consumer, or
+  report capacity exhaustion. Independent producers may be throttled where safe
   ([Running at scale](../part-5/08-running-at-scale.md#credits-and-deadlock-freedom)).
 - **Physical shape.** The engine chooses how each edge is carried out: a hand-off on the same
   device or a peer copy between GPUs, chunking, compression, flow control and credits, direct
-  delivery or forwarding through an intermediate worker, a relay or multicast broadcast, where a
-  spool lives, how dynamic split claims are served, and the reduction shape of a value merge (all
+  delivery or forwarding through an intermediate worker, a relay or multicast broadcast,
+  how dynamic split claims are served, and the reduction shape of a value merge (all
   to all, a tree or a ring). A port's transport between processes is the engine's choice too. None
   of these changes what a receiver ends up with. Where the plan says `arbitrary`, the engine also
   chooses batch boundaries, which rows a `round_robin` sends where, and which n rows a per-worker
@@ -915,9 +886,9 @@ example error for each.
 
 | # | Invariant | Why |
 |---|---|---|
-| V1 | The wait-for graph is acyclic: the data and value edges, the ordered waits (a required value before rows, a join's build before its probe, every sender before a merge step), and the credit waits into streaming queues. | Rules out cycles among the waits represented in the plan. Waits across ports belong to the scheduler, which never lets a waiting plan keep its producer from running. |
+| V1 | The wait-for graph is acyclic: the required data and value dependencies (including local delivery), the ordered waits (a required value before rows, a join's build before its probe, every sender before a merge step), and the credit waits into streaming queues. | Rules out cycles among the waits represented in the plan. The host must avoid cycles across plans. The scheduler must allow producers to progress. |
 | V2 | Every node runs on one worker set: a leaf names its set, and every other node runs on its input's. The inputs of a join or a union are on one set. Only an exchange moves rows to another set. | Every node needs a place to run, and rows move between workers only through a node that says so. |
-| V3 | Output names are unique. Inputs are unique by name. Exchange and value ids, port ids included, are unique. | Readers, input bindings and wire messages address them by name or id. |
+| V3 | Output names are unique. Inputs are unique by name. A typed id names one edge. A plan may hold one sink and one source on it. | Readers, input bindings and wire messages address them by name or id. |
 | V4 | Expressions reference only their input scope. Operands of arithmetic and comparisons have the same type. Predicates are boolean. Both keys of a join pair have the same type, and `Union` inputs have identical types. No cast is inserted. | Nothing is converted implicitly, and keys of one type hash and compare alike on every worker. |
 | V5 | A combine or final input is exactly the keys plus the state columns of one partial signature. Over a source port, its schema is the input. | The final phase reads its measures from the schema alone. |
 | V6 | Grouped single or final input is `single`, or `hashed` on a subset of the group keys. For a single-phase aggregate with grouping sets the group keys are those in every set; for a final they include the grouping id. | Every group must be complete on one worker. |
@@ -940,11 +911,10 @@ example error for each.
 | V26 | A `Choose` has one arm per label of its Decision, all with the same schema. Its handles are the Decision and one-sender deliveries of it, global together on every set that runs a node of any arm. The Decision's inputs come from outside every arm, and a value made inside an arm is consumed only inside it. | Every worker that might run an arm knows the label without asking, and an arm that is not chosen never publishes a value. |
 | V24 | Every port's contract fits the plan around it. A sink port's hash keys are columns of its input, with the contract's key types, and its sender positions fit the edge: `first_sender` plus the size of its set is at most `senders`. A source port's schema matches its contract, and partial aggregate state carries its state types. A hash source receives at least one partition, each at most once and none beyond the partition count. A gather source sits on a one-worker set. A value source's key types match the keys of every apply that reads it, and a Bloom filter on a value port has `fixed` geometry. | A port's contract is everything the far side relies on, so it must be true of this plan. |
 
-`Plan::create` also makes three checks without a number: it rejects a shared node whose subtree
+`Plan::create` also makes two checks without a number: it rejects a shared node whose subtree
 contains an `Input`, a `volatile` node or an `effectful` node, unless its consumers all sit in
-different arms of one `Choose` ([Shared subplans](extension-points.md#shared-subplans)); a decided
-exchange whose alternative sets its own durability; and a [join](#join) whose build side is `auto`
-while its mode is `broadcast_build` or `decided`. All three fail with `invalid_plan`. Before that,
+different arms of one `Choose` ([Shared subplans](extension-points.md#shared-subplans)). It also rejects a [join](#join) whose build side is `auto`
+while its mode is `broadcast_build` or `decided`. Both fail with `invalid_plan`. Before that,
 each builder call resolves the function, state type, policy, hash scheme, scan kind or value kind it
 names in its [registry](extension-points.md#closed-and-open-lists); an unknown name fails with
 `invalid_plan` too.
@@ -974,4 +944,4 @@ and fails with `source_mismatch` ([Scan](#scan)).
 
 | # | Invariant | Why |
 |---|---|---|
-| V25 | Both ends of every connected port edge agree on its contract, field by field, and the edge is complete: each partition of a hash edge has exactly one receiving port, and each sender position belongs to exactly one sink port. A value port edge compares its filter kind, geometry, key types and senders the same way. Checked on each edge before any row crosses (see [Port contracts](#port-contracts)). | A difference would hang the receivers or route rows wrongly. |
+| V25 | Data ports agree on the shared spec and the ordered receiver list. Their claims cover the edge exactly: each partition of a hash edge has exactly one receiving port, and each sender position belongs to exactly one sink port. Value ports check the filter spec and unique ownership of sender positions. Missing shares disable pruning. Checked on each edge before any row crosses (see [Port contracts](#port-contracts)). | A difference would hang the receivers or route rows wrongly. |

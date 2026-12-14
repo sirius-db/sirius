@@ -39,10 +39,9 @@ plan uses ([Fingerprints](../part-1/05-relations-and-plans.md#fingerprints)). Th
 chapter come from plans with a one-worker set and a four-worker set, which print as `set0[1]` and
 `set1[4]`; the code calls them `one` and `four`.
 
-At the edge of a plan, an exchange becomes a **port**: an `ExchangeSink` sends rows to another
-execution, and an `ExchangeSource` receives them. Each port is half an exchange, and its other half
-is in another plan. [Ports and bindings](04-ports-and-bindings.md#ports) covers them; this chapter
-notes where a mode or rule meets a port.
+A **port** is one end of an exchange. An `ExchangeSink` sends rows to the `ExchangeSource`
+ports the host connects to it. A sink can deliver to sources in other plans and to a source
+in its own plan. See [Ports and bindings](04-ports-and-bindings.md#ports).
 
 ## Exchange modes
 
@@ -493,17 +492,18 @@ arm may contain a port, and an arm that loses sends end of stream on its sink po
 Every exchange follows one protocol, and none of it is configurable. A port follows the same
 protocol across processes.
 
-- **End of stream.** Every sender sends end of stream (EOS) to every receiver of every exchange,
-  even when it produced zero rows.
-- **Completion.** A receiver's input is complete after \|S\| distinct EOS messages, one from each
-  sender. A duplicate EOS is harmless. Workers that a gather does not target have no receiving
-  side. A source port counts one EOS from each sender position of its edge.
+- **End of stream.** Each sender ends every logical data stream with an EOS marker, even
+  after zero rows. On a hash edge each destination partition has its own stream per sender.
+- **Completion.** A receiver needs EOS and every batch through the final sequence number
+  on each stream it receives. Duplicate markers are harmless. For example, with two senders
+  and two partitions, a source needs four distinct markers. A marker for an empty partition
+  cannot complete a different partition whose last batch is delayed.
 - **Close.** A streaming `Limit` that has enough rows closes its input. Across an exchange, close
   goes upstream to every sender. A sender then drops further batches for that receiver and still
   sends EOS. If that stream was the last live consumer of the sender's work, the sender can stop
   early with outcome `closed`. A source port that closes tells the senders in other executions the
   same way
-  ([Close is not end of stream](../part-5/07-failure-cancellation-and-recovery.md#close-is-not-end-of-stream)).
+  ([Close and end of stream](../part-5/07-failure-cancellation-and-recovery.md#close-and-end-of-stream)).
 - **Failure.** In the default fail-stop mode, a failure propagates over the plan's edges, and
   through its sink ports to the plans that receive on them: a failed sender fails its receivers.
   Value ports are exempt, because a filter that crosses plans is optional. Readers may already
@@ -515,9 +515,8 @@ protocol across processes.
   and scheduling work
   ([Credits and deadlock freedom](../part-5/08-running-at-scale.md#credits-and-deadlock-freedom),
   [open question 5](../reference/open-questions.md#5-backpressure)).
-- **Waiting yields.** A task waiting on input yields and holds no GPU and no memory reservation. A
-  plan waiting on an empty source port therefore never keeps its producer from running, even on
-  the same GPUs, and a host may start the consumer first
+- **Waiting yields.** The host may start the consumer first. While it waits for input, a task
+  yields its GPU and memory reservation. The scheduler must leave room for its producer to run
   ([Scheduling and admission](04-ports-and-bindings.md#scheduling-and-admission)).
 
 Every message carries a key: the execution id, the exchange id, the sender, the partition and a
@@ -529,12 +528,10 @@ executions never mix rows ([Edge identity](04-ports-and-bindings.md#edge-identit
 whose other end makes no contact within the proposed first-contact deadline fails, and every port
 closes when its execution ends ([First contact](04-ports-and-bindings.md#first-contact)).
 
-The plan owns the logical edge, including its durability. With `pipelined`, the default, rows flow
-as they are produced. With `spooled`, the receiver reads a sender's rows only after that sender
-finished
-([Durability](../part-5/07-failure-cancellation-and-recovery.md#durability-pipelined-or-spooled)).
-On a port the durability is a field of the contract. Streaming or materialized is a setting of the
-edge and never changes the plan's shape. How the edge is carried is the engine's; see the table in
+Rows stream as they are produced. A host that needs to materialize an intermediate result
+can store an `Output` and bind it as an `Input` to the next plan
+([Host-carried edges](04-ports-and-bindings.md#host-carried-edges)). The engine handles
+buffering and spilling as described in
 [The logical edge and its physical shape](01-everything-in-the-plan.md#the-logical-edge-and-its-physical-shape).
 
 ```mermaid

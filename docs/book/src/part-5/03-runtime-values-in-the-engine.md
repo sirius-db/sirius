@@ -114,23 +114,33 @@ shares of both plans, and the lineitem side's apply reads `<~ f3`, as in the one
 
 ```text
 values:
-  ValueSink f3 spec=bloom(fixed 8MiB) keys=[int64] -> port  senders=2..3/4
+  ValueSink f3 <- f2 spec=bloom(fixed 8MiB) keys=[int64] -> port  senders=2..3/4
   f3 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
 ```
 
+The ports use a `ValueSinkContract` and a `ValueSourceContract` derived from the same
+`ValuePortSpec`, which fixes the filter spec, key types and total sender count.
 The engine lowers them to the pieces above:
 
 - **The value sink** sends each worker's published share once, over the port transport, keyed by
   the execution id, the value id and the worker's sender position. A share that ends `skipped`,
-  `failed` or `cancelled` sends that completion state in its place.
-- **The value source** merges shares as they arrive, with the merge rule from its contract: OR of
-  the bit arrays for Bloom. The contract fixes the geometry (`BloomGeometry::fixed`), so the OR is
-  valid without any row count. When every sender position has published, the source publishes the
+  `failed` or `cancelled` sends that completion state in its place. Delivery is best effort.
+  Drop pending sends to a closed receiver. At producer completion, drop any remaining sends. A missing receiver
+  cannot hold the producer's `wait()` open.
+- **The value source** merges complete shares as they arrive, with the merge rule from its contract:
+  OR of the bit arrays for Bloom. The contract fixes the geometry (`BloomGeometry::fixed`), so the
+  OR is valid without any row count. The source checks ownership against the host's sender
+  assignments for every declared sink across contexts before publication. It rejects conflicting
+  claims with `binding_mismatch` and counts retransmissions only once. Once every sender
+  position has published, the source publishes the
   merged filter on its local channel, and the applies read it as they read a `ValueExchange` result.
-- **A missing share skips the filter.** If any sender's share is skipped, failed, or never
-  arrives, the source publishes nothing and ends `skipped`. The applies let every row through.
-  A value port has no first-contact deadline and never fails its consumer, so a late filter costs
-  pruning and nothing else.
+- **Optional completion.** While the merge is incomplete, skip the filter if a share becomes
+  unavailable or the last consumer finishes. Missing shares never hold execution open. A late complete set of shares can still
+  publish a usable filter while consumers are active. Until then, applies let rows through after
+  their initial wait. Value ports have no first-contact deadline.
+
+Contract disagreement on contact fails both ends with `binding_mismatch`, before any share crosses.
+Fatal worker or data failures fail the execution through separate error paths.
 
 The other value kinds stay inside one plan. Statistics, Boundaries, a Decision or an Assignment
 never cross a port. A host that needs one across processes computes it itself and writes it into
@@ -149,8 +159,9 @@ fused apply to the scan's consumer and an unfused one to `DYNAMIC_FILTER`.
 
 With `wait=never`, the consumer takes a snapshot at each checkpoint, as today. With
 `wait=up_to(20ms)`, the scan's first task answers `WAITING_FOR_INPUT_DATA` until `f3` reaches a
-terminal state or 20 milliseconds pass, then proceeds with the snapshot it has. A bounded wait
-never fails the execution: if the filter never arrives, the scan runs unfiltered. The apply works
+terminal state or 20 milliseconds pass, then proceeds with the snapshot it has. Wait expiry
+lets the scan run unfiltered if the filter has not arrived. `WaitPolicy` controls only this initial
+wait. A late complete filter can prune subsequent batches while consumers are active. The apply works
 the same whether its filter comes from a `ValueExchange` or a value source.
 
 When no value arrives, a timer in the task creator must re-nominate the scan by firing the same
@@ -241,5 +252,5 @@ Every value node leaves a record in `ExecutionReport::values()`
 ([How a filter ends](../part-2/05-runtime-filters.md#how-a-filter-ends)). For Q7, a filter's
 pruned rows per worker and its arrival time relative to its consumers show whether
 `wait=up_to(20ms)` paid off. A value source records whether the merged filter was published or
-`skipped`, and which sender positions were missing. Decisions also appear in `decisions()`; see
+`skipped`, and which sender positions were missing. Decisions also appear in `decisions()`. See
 [Adaptivity in the engine](04-adaptivity-in-the-engine.md).
