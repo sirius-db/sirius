@@ -192,7 +192,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "Parquet prepare checks every bound file and raw field repetition",
                  "[prepare][scan][parquet][profile][integration]")
 {
-  auto folder = corpus() / "schema_variants" / "prepare-nullability";
+  auto folder = std::filesystem::absolute(corpus()) / "schema_variants" / "prepare-nullability";
   sirius::planner::bound_parquet_scan scan{
     {{(folder / "b.parquet").string(), {}}, {(folder / "a.parquet").string(), {}}},
     {{"id", sirius::logical_type::make(sirius::type_id::BIGINT), false}},
