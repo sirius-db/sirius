@@ -146,7 +146,7 @@ MemoryBarrierType sirius_physical_exchange_sink::input_barrier_for(
   sirius_physical_operator const& producer) const
 {
   if (producer.type == SiriusPhysicalOperatorType::HASH_GROUP_BY) {
-    return MemoryBarrierType::PARTIAL;
+    return MemoryBarrierType::PIPELINE;
   }
   return sirius_physical_operator::input_barrier_for(producer);
 }
