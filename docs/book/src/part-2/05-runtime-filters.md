@@ -27,8 +27,12 @@ The other four kinds are **required**: a range exchange cannot route a row witho
 A consumer waits for a required value, and if the value fails, the execution fails with
 `execution`. The [next chapter](06-adaptive-plans.md) uses statistics and decisions.
 
+Value edges run inside a plan, between the workers of one process. A filter can also cross to
+another plan, through a value port ([Filters across plans](#filters-across-plans)). The other four
+kinds stay inside the plan that makes them.
+
 In the text notation, a producer line ends with `~> f1` and a consumer line contains `<~ f2`. In
-Mermaid, value edges are dotted. `explain()` shows every runtime value.
+Mermaid, value port edges between plans are dotted. `explain()` shows every runtime value.
 
 ## Building and applying a filter
 
@@ -37,8 +41,8 @@ plan](01-everything-in-the-plan.md#the-questions-a-single-worker-plan-leaves-ope
 qualify, so most `lineitem` rows find no partner in the join. A runtime filter on the order key
 drops them early.
 
-Build a filter from a relation and a list of key columns. Keys are column names, not expressions,
-so project a computed key first. `build_runtime_filter` returns the relation, which passes every
+Build a filter from a relation and a list of key columns. Keys are column names, so project a
+computed key first. `build_runtime_filter` returns the relation, which passes every
 row through unchanged, and the filter handle.
 
 ```cpp
@@ -46,7 +50,7 @@ row through unchanged, and the filter handle.
 using namespace sirius;
 
 Result<Relation> urgent_join(const Relation& lineitem, const Relation& urgent,
-                             const WorkerSet& compute) {
+                             const WorkerSet& four) {
   SIRIUS_TRY(geometry, BloomGeometry::fixed(8 << 20));
   SIRIUS_TRY(built, urgent.build_runtime_filter({"o_orderkey"},
                                                 RuntimeFilterSpec::bloom(geometry)));
@@ -57,7 +61,7 @@ Result<Relation> urgent_join(const Relation& lineitem, const Relation& urgent,
 use sirius::prelude::*;
 use std::time::Duration;
 
-fn urgent_join(lineitem: &Relation, urgent: &Relation, compute: &WorkerSet)
+fn urgent_join(lineitem: &Relation, urgent: &Relation, four: &WorkerSet)
     -> Result<Relation, PlanError> {
     let geometry = BloomGeometry::fixed(8 << 20)?;
     let built = urgent.build_runtime_filter(&["o_orderkey"],
@@ -66,7 +70,7 @@ fn urgent_join(lineitem: &Relation, urgent: &Relation, compute: &WorkerSet)
     let partial = built.filter.scope() == ValueScope::Partial; // true
 ```
 
-Continue from `built.relation`, not from `urgent`. The `RuntimeFilterBuild` node sits on the data
+Continue from `built.relation`. The `RuntimeFilterBuild` node sits on the data
 path and publishes its filter once it has seen its complete input on its worker. Continuing from
 `urgent` is legal, but `urgent` is then a
 [shared node](../reference/extension-points.md#shared-subplans) with two consumers, the build and
@@ -76,78 +80,59 @@ The filter's scope is `partial` (see the next section). Merge it, apply it to th
 and join:
 
 ```cpp
-  SIRIUS_TRY(f2, built.filter.merge_to(compute));
+  SIRIUS_TRY(f2, built.filter.merge_to(four));
   SIRIUS_TRY(probe, lineitem.apply_runtime_filter(f2, {"l_orderkey"}, WaitPolicy::never()));
-  SIRIUS_TRY(left, probe.exchange(Exchange::hash({"l_orderkey"}, compute)));
-  SIRIUS_TRY(right, built.relation.exchange(Exchange::hash({"o_orderkey"}, compute)));
+  SIRIUS_TRY(left, probe.exchange(Exchange::hash({"l_orderkey"}, four)));
+  SIRIUS_TRY(right, built.relation.exchange(Exchange::hash({"o_orderkey"}, four)));
   SIRIUS_TRY(on, JoinOn::keys({{"l_orderkey", "o_orderkey"}}));
   return left.join(right, JoinType::inner, std::move(on), JoinOptions::defaults());
 }
 ```
 ```rust
-    let f2 = built.filter.merge_to(compute)?;
+    let f2 = built.filter.merge_to(four)?;
     let probe = lineitem.apply_runtime_filter(&f2, &["l_orderkey"], WaitPolicy::never())?;
-    let left = probe.exchange(&Exchange::hash(&["l_orderkey"], compute,
+    let left = probe.exchange(&Exchange::hash(&["l_orderkey"], four,
                                               Partitions::one_per_worker(), HashScheme::v1()))?;
-    let right = built.relation.exchange(&Exchange::hash(&["o_orderkey"], compute,
+    let right = built.relation.exchange(&Exchange::hash(&["o_orderkey"], four,
                                                         Partitions::one_per_worker(), HashScheme::v1()))?;
     let on = JoinOn::keys(&[("l_orderkey", "o_orderkey")])?;
     left.join(&right, JoinType::Inner, on, JoinOptions::default())
 }
 ```
 
-Add the projection, the aggregate and the gather to `head[1]` (Part III builds them step by step),
-and `explain()` prints the canonical Q4 plan:
+Add the projection, the aggregate and the gather to a one-worker set (Part III builds them step by
+step), and `explain()` prints the canonical Q4 plan:
 
 ```text
-Plan "q4_urgent_march_revenue" (joined)
-worker sets: head[1], compute[4]
+Plan "q4_urgent_march_revenue"
+worker sets: set0[1], set1[4]
 values:
-  f2 = ValueExchange merge f1 -> compute[4]
-Output "result" on head[1]
-└─ Exchange x3 gather -> head[1]
+  f2 = ValueExchange merge f1 -> set1[4]
+Output "result" on set0[1]
+└─ Exchange x3 gather -> set0[1]
    └─ Aggregate keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
       └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
          └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
-            ├─ Exchange x1 hash(l_orderkey) -> compute[4]
+            ├─ Exchange x1 hash(l_orderkey) -> set1[4]
             │  └─ RuntimeFilterApply [l_orderkey] <~ f2  wait=never
-            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]  shards=files_round_robin
-            └─ Exchange x2 hash(o_orderkey) -> compute[4]
+            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
+            └─ Exchange x2 hash(o_orderkey) -> set1[4]
                └─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
                   └─ Filter o_orderdate >= 1995-03-01 and o_orderdate < 1995-04-01 and o_orderpriority == "1-URGENT"
-                     └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on compute[4]  shards=files_round_robin
+                     └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on set1[4]  shards=files_round_robin
 ```
 
-`RuntimeFilterBuild ~> f1` produces one partial filter per compute worker. The `values:` block says
-`f2` is their merge, delivered to every compute worker. `RuntimeFilterApply <~ f2` sits *below*
-`x1`, so rows the Bloom filter rules out after it arrives can skip the shuffle. In the stage graph, the filter
-travels from the orders stage to the lineitem stage:
-
-```mermaid
-flowchart LR
-  subgraph S1["S1 · compute[4]"]
-    S1n["Scan lineitem → RuntimeFilterApply"]
-  end
-  subgraph S2["S2 · compute[4]"]
-    S2n["Scan orders → Filter → RuntimeFilterBuild"]
-  end
-  subgraph S3["S3 · compute[4]"]
-    S3n["Join → Project → Aggregate"]
-  end
-  subgraph S4["S4 · head[1]"]
-    S4n["Output result"]
-  end
-  S1 -->|"x1 hash(l_orderkey)"| S3
-  S2 -->|"x2 hash(o_orderkey)"| S3
-  S2 -.->|"f1 → f2 merge"| S1
-  S3 -->|"x3 gather"| S4
-```
+`RuntimeFilterBuild ~> f1` produces one partial filter on each worker of `set1[4]`. The `values:`
+block says `f2` is their merge, delivered to every worker of `set1[4]`. `RuntimeFilterApply <~ f2`
+sits *below* `x1`, so rows the Bloom filter rules out after it arrives can skip the shuffle. Inside
+the plan, the filter travels from the orders side to the lineitem scan: the orders rows go to the
+join through `x2`, and their keys reach the scan through `f2`.
 
 ## Scope: which rows does a filter know about?
 
-A filter may rule out a probe key only if it covers every build row that could match that key. Every filter therefore carries a
-**scope**: the slice of the key space it covers. The builder derives the scope from the
-distribution of the relation you build on. You never set it.
+A filter may rule out a probe key only if it covers every build row that could match that key.
+Every filter therefore carries a **scope**: the slice of the key space it covers. The builder
+derives the scope from the distribution of the relation you build on. You never set it.
 
 | Scope | Built on | Knows | Safe to apply |
 |---|---|---|---|
@@ -156,9 +141,9 @@ distribution of the relation you build on. You never set it.
 | `partial` | anything else, typically `arbitrary` rows | only the keys this worker happened to see | nowhere, until merged |
 
 In Q4 the filter is built on the orders scan, before `x2`. Those rows are `arbitrary`: an order
-sits on whichever worker read its file, so each worker's filter is `partial`. If `compute#1`
+sits on whichever worker read its file, so each worker's filter is `partial`. If `set1#1`
 applied its partial filter to its lineitem rows, it would drop rows whose matching order is on
-`compute#3`. V16 forbids applying a `partial` filter. Merge it first.
+`set1#3`. V16 forbids applying a `partial` filter. Merge it first.
 
 ### Merging to global
 
@@ -167,13 +152,13 @@ gets the merge of every sender's share, combined with the merge rule of the filt
 result knows every build key, so it is `global`. Like a data exchange, a value edge between sets
 or workers is a node in the plan (rule 1, and V12 in [Validation](07-validation.md)).
 
-Bitwise OR of equal-sized Bloom filters gives the same result in any order (V13). The engine chooses how to combine the
-shares ([The logical edge and its physical
+Bitwise OR of equal-sized Bloom filters gives the same result in any order (V13). The engine
+chooses how to combine the shares ([The logical edge and its physical
 shape](01-everything-in-the-plan.md#the-logical-edge-and-its-physical-shape)).
 
 `merge_to` works from any scope. Merging `partition(xK)` filters gives a global filter, since the
 partitions together hold the whole build. Merging a filter that is already global, such as one
-built on `head[1]`, delivers that one value to every worker of the target set.
+built on a one-worker set, delivers that one value to every worker of the target set.
 
 A merged filter is `published` only if every partial was. If any worker skips its part, the merged
 filter is skipped and the probe side runs unfiltered.
@@ -184,43 +169,43 @@ A filter is also safe without a value exchange if you build it *after* the hash 
 build side and apply it *after* the matching hash exchange on the probe side:
 
 ```cpp
-SIRIUS_TRY(right_hashed, urgent.exchange(Exchange::hash({"o_orderkey"}, compute)));
+SIRIUS_TRY(right_hashed, urgent.exchange(Exchange::hash({"o_orderkey"}, four)));
 SIRIUS_TRY(built_after, right_hashed.build_runtime_filter({"o_orderkey"},
                                                           RuntimeFilterSpec::bloom(geometry)));
 // built_after.filter.scope(): partition(x2)
-SIRIUS_TRY(left_hashed, lineitem.exchange(Exchange::hash({"l_orderkey"}, compute)));
+SIRIUS_TRY(left_hashed, lineitem.exchange(Exchange::hash({"l_orderkey"}, four)));
 SIRIUS_TRY(probe_after, left_hashed.apply_runtime_filter(built_after.filter, {"l_orderkey"}));
 ```
 ```rust
-let right_hashed = urgent.exchange(&Exchange::hash(&["o_orderkey"], compute,
+let right_hashed = urgent.exchange(&Exchange::hash(&["o_orderkey"], four,
                                                    Partitions::one_per_worker(), HashScheme::v1()))?;
 let built_after = right_hashed.build_runtime_filter(&["o_orderkey"],
                                                     RuntimeFilterSpec::bloom(geometry))?;
 // built_after.filter.scope(): ValueScope::Partition(x2)
-let left_hashed = lineitem.exchange(&Exchange::hash(&["l_orderkey"], compute,
+let left_hashed = lineitem.exchange(&Exchange::hash(&["l_orderkey"], four,
                                                     Partitions::one_per_worker(), HashScheme::v1()))?;
 let probe_after = left_hashed.apply_runtime_filter(&built_after.filter, &["l_orderkey"],
                                                    WaitPolicy::never())?;
 ```
 
 `x1` and `x2` are co-partitioned (same hash scheme, key types, partition count and set). After
-`x2`, `compute#2` holds every urgent March order whose key hashes to partition 2. After `x1`, it
-holds every lineitem row whose key hashes to partition 2. The filter built on `compute#2`
-therefore knows every key a lineitem row on `compute#2` could match. It is complete *for that
+`x2`, `set1#2` holds every urgent March order whose key hashes to partition 2. After `x1`, it
+holds every lineitem row whose key hashes to partition 2. The filter built on `set1#2` therefore
+knows every key a lineitem row on `set1#2` could match. It is complete *for that
 worker* and needs no merge:
 
 ```text
 Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
 ├─ RuntimeFilterApply [l_orderkey] <~ f1  wait=never
-│  └─ Exchange x1 hash(l_orderkey) -> compute[4]
-│     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]  shards=files_round_robin
+│  └─ Exchange x1 hash(l_orderkey) -> set1[4]
+│     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
 └─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partition(x2) ~> f1
-   └─ Exchange x2 hash(o_orderkey) -> compute[4]
+   └─ Exchange x2 hash(o_orderkey) -> set1[4]
       └─ Filter ...
 ```
 
 The lineitem rows have already crossed `x1` when the filter sees them, so a partition-scope filter
-saves join work, not transfer.
+saves join work only.
 
 V17: a `partition(xK)` filter is applied only on the same set and the same worker, to a relation
 hashed with `xK`'s signature on the corresponding columns. *Below* `x1` the rows are not yet hashed
@@ -228,9 +213,9 @@ like `x2`, so the validator rejects an apply there:
 
 ```text
 invalid_plan: V17: runtime filter f1 has scope partition(x2), so it can only be applied on the
-  same worker to rows hashed like x2; RuntimeFilterApply [l_orderkey] reads arbitrary(compute[4])
-  rows from Scan lineitem. Apply it above Exchange x1, or merge it with merge_to(compute).
-  at: RuntimeFilterApply [l_orderkey] (stage S1)
+  same worker to rows hashed like x2; RuntimeFilterApply [l_orderkey] reads arbitrary(set1[4])
+  rows from Scan lineitem. Apply it above Exchange x1, or merge it to set1[4] with merge_to.
+  at: RuntimeFilterApply [l_orderkey]
 ```
 
 ## Where a filter may be applied
@@ -238,9 +223,9 @@ invalid_plan: V17: runtime filter f1 has scope partition(x2), so it can only be 
 Scope (V16, V17) says whether the filter knows all the relevant keys. V18 says whether dropping a
 non-matching row is harmless. A filter is applied only on the probe-side lineage of the join whose
 build feeds it. On the way from the apply to the join, the rows may pass only key-preserving nodes
-(`Filter`, a `Project` that passes the filtered keys through unchanged, or an `Exchange` of any mode), and the join
-type must discard non-matching probe rows. A filter with a key from a null-safe pair of that join
-has `NullKeys::pass`.
+(`Filter`, a `Project` that passes the filtered keys through unchanged, or an `Exchange` of any
+mode), and the join type must discard non-matching probe rows. A filter with a key from a
+null-safe pair of that join has `NullKeys::pass`.
 
 An inner join discards unmatched probe rows. A left outer join that probes its left input keeps
 those rows, padded with nulls. Applying the same filter would delete them. Likewise, pushing a
@@ -264,7 +249,7 @@ let keeps_nulls = RuntimeFilterSpec::bloom(geometry).with_null_keys(NullKeys::Pa
 
 The build then prints `spec=bloom(fixed 8MiB) nulls=pass`. Passing a row is always safe, so `pass`
 is legal on any filter. The null rule is part of the spec, so every apply of the filter follows
-it, in whichever stage it sits.
+it, wherever it sits in the plan.
 
 ## Filter specs and geometry agreement
 
@@ -292,26 +277,28 @@ The plan states the geometry in one of two ways:
 
 ```cpp
 SIRIUS_TRY(observed, urgent.observe(StatisticsSpec::rows()));
-SIRIUS_TRY(rows, observed.statistics.merge_to(compute));
+SIRIUS_TRY(rows, observed.statistics.merge_to(four));
 SIRIUS_TRY(sized, BloomGeometry::sized_by(rows, 16, 64 << 20));
 SIRIUS_TRY(built_sized, observed.relation.build_runtime_filter({"o_orderkey"},
                                                                RuntimeFilterSpec::bloom(sized)));
 ```
 ```rust
 let observed = urgent.observe(StatisticsSpec::rows())?;
-let rows = observed.statistics.merge_to(compute)?;
+let rows = observed.statistics.merge_to(four)?;
 let sized = BloomGeometry::sized_by(&rows, 16, 64 << 20)?;
 let built_sized = observed.relation.build_runtime_filter(&["o_orderkey"],
                                                          RuntimeFilterSpec::bloom(sized))?;
 ```
 
-`sized_by` costs one extra round of value exchange before any filter can publish. Which to prefer
-is [open question 7](../reference/open-questions.md#7-bloom-geometry-and-kinds).
+`sized_by` costs one extra round of value exchange before any filter can publish. It works only
+inside one plan, because the row count it reads is a statistic. Which to prefer is
+[open question 7](../reference/open-questions.md#7-bloom-geometry-and-kinds).
 
 Kinds follow the same rule. For a filter merged across workers, the plan fixes the kind chain, so
 all workers agree before they build. `in_list(1 << 16).or_else(min_max())` degrades
 deterministically: the merged filter uses min-max if a local list or their union exceeds the cap.
-The fallback must cover all keys already seen, including those a different worker stored in its list.
+The fallback must cover all keys already seen, including those a different worker stored in its
+list.
 
 For a filter that never leaves one worker (`global` from a replicated input, or
 `partition`-scoped), the engine may choose among the kinds the spec allows, per worker.
@@ -346,12 +333,12 @@ Each worker that produces a value finishes exactly once, in one of four states. 
 
 - **published**: the filter is ready and applies from then on.
 - **skipped**: the producer chose not to publish. For example, the build exceeded what the spec can
-  represent, or its stage stopped early because its output was closed, so it saw only part of its
+  represent, or its worker stopped early because its output was closed, so it saw only part of its
   input ([Close is not end of
   stream](../part-5/07-failure-cancellation-and-recovery.md#close-is-not-end-of-stream)). The
   filter behaves as absent.
-- **failed**: the build went wrong. If only the optional filter fails, the engine skips it. A failure to read rows required
-  by the join still fails the query.
+- **failed**: the build went wrong. If only the optional filter fails, the engine skips it. A
+  failure to read rows the join requires still fails the query.
 - **cancelled**: the execution was cancelled.
 
 An empty build has no matching key. An empty filter can reject every non-null probe key.
@@ -361,39 +348,112 @@ After the run, `report.values()` lists one `ValueReport` per runtime value: its 
 used, its size in bytes, the rows it pruned on each worker, and when it arrived. Use it to check
 whether a filter saved work and whether a `WaitPolicy::up_to` paid off.
 
-## Values across stage boundaries
+## Filters across plans
 
-In split form, a `ValueExchange` becomes two halves, like a data exchange: a `ValueSink` in the
-stage that produces the value and a `ValueSource` in each stage that consumes it. Both print at the
-top of their stage blocks:
+A plan runs in one process. When Q4's orders side runs in another process, its filter reaches the
+lineitem scan through a **value port** ([Ports and bindings](04-ports-and-bindings.md#value-ports)).
+The plan that builds the filter sends each worker's share through a **value sink**. The plan that
+applies it receives the shares through a **value source**, which merges them into one filter.
+
+Process B scans `orders`, builds the filter and sends it on `f1`, next to the urgent orders on the
+data port `x2`:
 
 ```text
-Plan "q4_urgent_march_revenue" (split)
-worker sets: head[1], compute[4]
-Stage S1 on compute[4]
+Plan "q4_orders_side"
+worker sets: set0[4]
+ports: x2 out, f1 out
 values:
-  ValueSource f2 = merge f1 <- S2 senders=[compute#0..3]
-ExchangeSink x1 hash(l_orderkey) -> S3 [compute#0..3]
-└─ RuntimeFilterApply [l_orderkey] <~ f2  wait=never
-   └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on compute[4]  shards=files_round_robin
-Stage S2 on compute[4]
-values:
-  ValueSink f1 merge -> S1
-ExchangeSink x2 hash(o_orderkey) -> S3 [compute#0..3]
+  ValueSink f1 spec=bloom(fixed 8MiB) keys=[int64] -> port
+ExchangeSink x2 hash(o_orderkey) partitions=4 -> port
 └─ RuntimeFilterBuild keys=[o_orderkey] spec=bloom(fixed 8MiB)  scope=partial ~> f1
-   └─ Filter ...
-      └─ Scan orders ...
-...
+   └─ Filter o_orderdate >= 1995-03-01 and o_orderdate < 1995-04-01 and o_orderpriority == "1-URGENT"
+      └─ Scan orders [o_orderkey, o_orderdate, o_orderpriority]  on set0[4]  shards=files_round_robin
 ```
 
-A host that authors open instance plans uses the halves directly. `RuntimeFilter::value_sink` sends
-a filter to another worker set. `RuntimeFilter::value_source` declares the merged filter a stage
-expects to receive, with its spec, key types and senders
-([Under someone else's scheduler](../part-4/02-starrocks.md)).
+Process A receives the four shares on `f1`, applies the merged filter to its `lineitem` scan and
+joins with the orders it receives on `x2`:
 
-The target set of a value sink and the sender set of a value source are always sized: every
-receiver gets exactly one share from each sender, merged. The handshake compares the edge
-signature of every value edge, as it does for every exchange.
+```text
+Plan "q4_lineitem_side"
+worker sets: set0[1], set1[4]
+ports: x2 in, f1 in
+values:
+  f1 = ValueSource spec=bloom(fixed 8MiB) keys=[int64] merge <- 4 senders
+Output "result" on set0[1]
+└─ Exchange x3 gather -> set0[1]
+   └─ Aggregate keys=[o_orderkey, o_orderdate] measures=[revenue = sum(rev)]
+      └─ Project [o_orderkey, o_orderdate, rev = l_extendedprice * (1 - l_discount)]
+         └─ Join inner keys=[l_orderkey == o_orderkey] build=right  mode=co_partitioned(x1, x2)
+            ├─ Exchange x1 hash(l_orderkey) -> set1[4]
+            │  └─ RuntimeFilterApply [l_orderkey] <~ f1  wait=up_to(20ms)
+            │     └─ Scan lineitem [l_orderkey, l_extendedprice, l_discount]  on set1[4]  shards=files_round_robin
+            └─ ExchangeSource x2 hash(o_orderkey) partitions=0..3/4 <- 4 senders  on set1[4]
+```
+
+Both ends build the same `ValuePortContract`: the filter kind with its geometry, the key types, and
+on the source the number of senders. The merge rule follows from the kind. In process B, `urgent`
+is the filtered orders on the four-worker set:
+
+```cpp
+SIRIUS_TRY(f1, ValueId::create(1));
+SIRIUS_TRY(geometry, BloomGeometry::fixed(8 << 20));
+auto spec = RuntimeFilterSpec::bloom(geometry);
+SIRIUS_TRY(f1_out, ValuePortContract::builder(spec, {DataType::int64()}).sink());
+SIRIUS_TRY(built, urgent.build_runtime_filter({"o_orderkey"}, spec));
+SIRIUS_TRY(f1_sink, built.filter.value_sink(f1, f1_out));   // a terminal of q4_orders_side
+```
+```rust
+let f1 = ValueId::try_new(1)?;
+let geometry = BloomGeometry::fixed(8 << 20)?;
+let spec = RuntimeFilterSpec::bloom(geometry);
+let f1_out = ValuePortContract::builder(&spec, vec![DataType::int64()]).sink()?;
+let built = urgent.build_runtime_filter(&["o_orderkey"], spec.clone())?;
+let f1_sink = built.filter.value_sink(f1, &f1_out)?; // a terminal of q4_orders_side
+```
+
+In process A:
+
+```cpp
+SIRIUS_TRY(f1_in, ValuePortContract::builder(spec, {DataType::int64()}).senders(4).source());
+SIRIUS_TRY(filter, RuntimeFilter::value_source(f1, f1_in));
+SIRIUS_TRY(probe, lineitem.apply_runtime_filter(filter, {"l_orderkey"},
+                                                WaitPolicy::up_to(std::chrono::milliseconds{20})));
+```
+```rust
+let f1_in = ValuePortContract::builder(&spec, vec![DataType::int64()]).senders(4).source()?;
+let filter = RuntimeFilter::value_source(f1, &f1_in)?;
+let probe = lineitem.apply_runtime_filter(&filter, &["l_orderkey"],
+                                          WaitPolicy::up_to(Duration::from_millis(20)))?;
+```
+
+The rules of this chapter carry over, split between the two plans:
+
+- **Scope.** Each share is `partial`. The value source merges one share from every sender, so the
+  filter it delivers is `global`, and every worker of process A's plan gets the same one.
+- **Geometry and kinds.** The spec is in the contract, so every sender builds the same geometry and
+  kind chain before it sees a key. A Bloom filter that crosses plans uses `BloomGeometry::fixed`:
+  `sized_by` would need a global row count, and statistics do not cross plans.
+- **Where it applies (V18).** Each plan checks its own half. Process B's plan checks that the build
+  sits on the lineage of a sink port, with only key-preserving nodes between them, as it does
+  below `x2`. Process A's plan checks that the apply sits on the probe-side lineage of a join that
+  discards unmatched probe rows, with the null rule its key pair needs. The host pairs the halves:
+  the filter it connects to `f1` must come from the rows it connects to `x2`. Whether the contract
+  should name that data edge, so that first contact can check the pairing, is
+  [open](../reference/open-questions.md#9-open-plan-composition).
+- **Agreement.** At first contact the two ends compare their contracts. A different kind,
+  geometry, key type or sender count fails both ends with `binding_mismatch`, before any share
+  crosses.
+
+**A filter that crosses plans stays optional.** If a share is late, its sender failed, or its
+sender never made contact, the value source publishes no filter, and the apply lets every row
+through. `WaitPolicy` bounds how long the apply holds its input, as inside a plan. The consumer
+never fails because of a filter: value ports have no first-contact deadline, and a failed sender
+does not fail the plan that applies its filter. `report.values()` records the filter as `skipped`,
+and the result is the same.
+
+Only filters cross plans. Statistics, boundaries, decisions and assignments stay inside the plan
+that makes them. A host that needs one of them across processes computes it itself and writes it
+into each plan.
 
 ## Runtime filters today
 
@@ -415,6 +475,8 @@ bound is a refinable value, which the Plan IR lists as
 
 A local planner pass connects the join to eligible probe scans through a shared filter object.
 In distributed mode, the publisher can all-gather compatible Bloom filters across ranks and OR
-the shares. If a rank cannot supply a usable share, the key's filter
-is skipped. The proposed `ValueExchange` makes this dependency visible in the plan.
+the shares. If a rank cannot supply a usable share, the key's filter is skipped. In the proposal,
+the merge between one process's GPUs is a `ValueExchange` in the plan, and the merge across ranks
+goes through value ports: each rank's plan sends its shares through a value sink and merges the
+shares of every rank through a value source. A missing share skips the filter there too.
 [Upstream cross-rank filter protocol](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#dynamic-filters-across-ranks)
