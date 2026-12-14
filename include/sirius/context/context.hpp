@@ -108,10 +108,9 @@ class Context {
   /**
    * @brief Check that the engine can run a plan and bind its resources.
    * @param plan The plan to prepare. The prepared plan retains it.
-   * @param bindings Where the plan's workers run.
+   * @param bindings How the runtime places workers when execution starts.
    * @return A prepared plan, or an Error with code:
-   *         - ErrorCode::unsupported if the plan has a node or source the engine cannot run,
-   *           or the context has no GPU;
+   *         - ErrorCode::unsupported if the plan has a node or source the engine cannot run;
    *         - ErrorCode::binding_mismatch if a resource cannot be bound;
    *         - ErrorCode::allocation_failure if memory runs out;
    *         - ErrorCode::internal_error if the engine has failed and can no longer run
@@ -136,7 +135,7 @@ class Context {
   /**
    * @brief Prepare a plan with explicit options.
    * @param plan The plan to prepare. The prepared plan retains it.
-   * @param bindings Where the plan's workers run.
+   * @param bindings How the runtime places workers when execution starts.
    * @param options How to check the plan's sources.
    * @return A prepared plan, or an Error as for prepare(). With SourceCheck::at_prepare, a
    *         bound file that cannot be read or does not match the plan's schema returns

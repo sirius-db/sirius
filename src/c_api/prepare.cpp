@@ -146,16 +146,6 @@ void verify_sources(const prepared_node& node,
   verify_sources(*std::get<prepared_filter>(node.binding).input, manager, source_check);
 }
 
-int bind_device(const duckdb::SiriusContext& engine)
-{
-  for (const auto& space : engine.get_config().get_memory_space_configs()) {
-    if (const auto* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
-      return gpu->device_id;
-    }
-  }
-  throw prepare_failure(SIRIUS_UNSUPPORTED, "The context has no configured GPU");
-}
-
 }  // namespace
 }  // namespace sirius::c_api
 
@@ -163,7 +153,6 @@ struct sirius_prepared_plan {
   std::shared_ptr<duckdb::SiriusContext> engine;
   sirius::c_api::plan::owner<sirius_plan> plan;
   std::unique_ptr<const sirius::c_api::prepared_node> root;
-  int device_id;
 };
 
 sirius_status sirius_bindings_local(sirius_bindings** out, sirius_error** error) noexcept
@@ -224,13 +213,11 @@ sirius_status sirius_context_prepare_with(const sirius_context* context,
       if (engine->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE) {
         engine->throw_runtime_unavailable();
       }
-      const auto device = bind_device(*engine);
-      auto root         = bind_node(*plan->root);
+      auto root = bind_node(*plan->root);
       if (options->source_check != SIRIUS_SOURCE_CHECK_AT_OPEN) {
         verify_sources(*root, engine->get_scan_manager(), options->source_check);
       }
-      *out = new sirius_prepared_plan{
-        engine, sirius::c_api::plan::acquire(plan), std::move(root), device};
+      *out = new sirius_prepared_plan{engine, sirius::c_api::plan::acquire(plan), std::move(root)};
       return sirius_status{SIRIUS_SUCCESS};
     } catch (const prepare_failure& failure) {
       return fail(failure.status, failure.what(), error);
