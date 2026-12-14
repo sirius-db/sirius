@@ -110,3 +110,19 @@ Q9 and Q18 remain incomplete and are reported as **>600 s** each, giving a
 **22-query total lower bound of >2,269.917350 s**. An exact completed-suite
 total is unavailable, and the other eight configurations remain unrun. Both
 attempt snapshots remain separate.
+
+To explicitly run the two proactive **32 GiB** cases after this failed gate,
+use `--proactive-32gib-from /path/to/original-ablation-output` with a fresh
+`--output`. This mode selects only proactive/raw followed by
+proactive/compressed, Q1–Q22 once per case. It verifies the original engine,
+instance, baseline, dataset and reference fingerprints. Only `monitor_period`
+changes to `10ms` for proactive/raw; proactive/compressed additionally enables
+spill compression. Each timed execution has its own fresh engine, cleared
+caches and Quent directory. A timed-out query is reported as `>600`, and the
+next query (and then the second case) still runs. An answer, kTLS, configuration,
+setup or other non-timeout failure stops this mode for investigation. Completed
+suite sums remain exact; suites with only completed queries and query timeouts
+report a lower bound: the successful-query subtotal plus 600 seconds per
+timeout, prefixed with `>`. Unfinished queries retain null measured runtimes.
+No 64 GiB or full-baseline-budget case is selected. The regular gated matrix
+and Q10–Q22 continuation retain their existing behavior.

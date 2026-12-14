@@ -83,12 +83,29 @@ def config_text(case):
     return text
 
 
+def query_timed_out(row):
+    record = row.get("worker_record") or {}
+    event = record.get("last_event") or {}
+    return bool(
+        row["status"] != "success"
+        and row["runtime_s"] is None
+        and record.get("timed_out")
+        and event.get("event") == "query_begin"
+        and event.get("phase") == "measurement"
+    )
+
+
 def totals(records, state, selected=QUERIES):
     successful = [row for row in records if row["status"] == "success"]
     available = math.fsum(row["runtime_s"] for row in successful)
     complete = len(successful) == len(selected) and not any(
         row["status"] != "success" for row in records
     )
+    timeouts = [r for r in records if query_timed_out(r)]
+    bounded = len(records) == len(selected) and len(successful) + len(timeouts) == len(
+        selected
+    )
+    lower_bound = available + 600 * len(timeouts) if bounded and timeouts else None
     return dict(
         status="complete" if complete else state,
         successful_queries=len(successful),
@@ -97,11 +114,20 @@ def totals(records, state, selected=QUERIES):
         sum_s=available if complete and selected == QUERIES else None,
         requested_sum_s=available if complete else None,
         cpu_validated=complete,
+        timeout_queries=[r["query"] for r in timeouts],
+        requested_lower_bound_s=lower_bound,
+        reported_sum_s=(
+            f">{lower_bound:.6f}"
+            if lower_bound is not None
+            else f"{available:.6f}" if complete else None
+        ),
     )
 
 
-def scope(continuation):
+def scope(continuation, proactive_pair=False):
     """A requested continuation cannot advance the feasibility gate or matrix."""
+    if proactive_pair:
+        return cases()[1:3], QUERIES
     return (cases()[:1], list(range(10, 23))) if continuation else (cases(), QUERIES)
 
 
@@ -138,14 +164,18 @@ def verify_previous(previous, identity, fixed, references, objects, manifest):
     )
 
 
-def run_matrix(planned, execute, publish):
-    """Never start a later case until the gate and each preceding case pass."""
+def run_matrix(planned, execute, publish, continue_after_failure=False):
+    """Gate later cases unless an explicit experiment permits completed failures."""
+    successful = True
     for index, case in enumerate(planned):
         if not execute(case):
             publish(index, "failed")
-            return False
-        publish(index, "complete")
-    return True
+            successful = False
+            if not continue_after_failure:
+                return False
+        else:
+            publish(index, "complete")
+    return successful
 
 
 def dependencies():
@@ -171,11 +201,20 @@ def main(argv=None):
     parser.add_argument("--references", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--continue-q10-q22-from", type=Path, metavar="PREVIOUS_OUTPUT")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--continue-q10-q22-from", type=Path, metavar="PREVIOUS_OUTPUT")
+    mode.add_argument("--proactive-32gib-from", type=Path, metavar="PREVIOUS_OUTPUT")
     args = parser.parse_args(argv)
     continuation = args.continue_q10_q22_from is not None
-    planned, selected = scope(continuation)
-    execution_mode = "q10_q22_continuation" if continuation else "gated_matrix"
+    proactive_pair = args.proactive_32gib_from is not None
+    previous_output = args.continue_q10_q22_from or args.proactive_32gib_from
+    planned, selected = scope(continuation, proactive_pair)
+    execution_mode = (
+        "32gib_proactive_pair"
+        if proactive_pair
+        else "q10_q22_continuation" if continuation else "gated_matrix"
+    )
+    gated_matrix = not (continuation or proactive_pair)
     if args.dry_run:
         print(
             json.dumps(
@@ -185,9 +224,7 @@ def main(argv=None):
                     iterations=1,
                     queries=selected,
                     execution_mode=execution_mode,
-                    previous_output=(
-                        str(args.continue_q10_q22_from) if continuation else None
-                    ),
+                    previous_output=(str(previous_output) if previous_output else None),
                     gate=planned[0],
                     cases=planned,
                     configs={c["name"]: config_text(c) for c in planned},
@@ -247,9 +284,9 @@ def main(argv=None):
             reference_hashes[str(ref / name)] = sha(ref / name)
 
     previous = None
-    if continuation:
+    if previous_output:
         previous = verify_previous(
-            args.continue_q10_q22_from.resolve(strict=True),
+            previous_output.resolve(strict=True),
             identity,
             fixed,
             reference_hashes,
@@ -270,6 +307,7 @@ def main(argv=None):
             execution_mode=execution_mode,
             previous=previous,
             continue_after_query_failure=continuation,
+            continue_after_query_timeout=proactive_pair,
             cases=planned,
             query_timeout_s=600,
             setup_timeout_s=1800,
@@ -325,8 +363,8 @@ def main(argv=None):
                 cases=summary,
                 execution_mode=execution_mode,
                 queries=selected,
-                gate_passed=not continuation and summary[0]["status"] == "complete",
-                matrix_complete=not continuation
+                gate_passed=gated_matrix and summary[0]["status"] == "complete",
+                matrix_complete=gated_matrix
                 and not campaign_errors
                 and all(c["status"] == "complete" for c in summary),
                 attempted_all_requested_queries=all(
@@ -350,6 +388,7 @@ def main(argv=None):
                     "query",
                     "status",
                     "runtime_s",
+                    "reported_runtime_s",
                     "gpu_monitor_requests",
                     "host_monitor_requests",
                     "error",
@@ -371,6 +410,8 @@ def main(argv=None):
                 "sum_s",
                 "requested_sum_s",
                 "available_sum_s",
+                "requested_lower_bound_s",
+                "reported_sum_s",
             ]
             writer = csv.DictWriter(
                 stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n"
@@ -504,6 +545,11 @@ def main(argv=None):
                 except (OSError, subprocess.TimeoutExpired) as error:
                     row["kernel_diagnostic_error"] = str(error)
             row["worker_record"] = record
+            row["reported_runtime_s"] = (
+                ">600"
+                if query_timed_out(row)
+                else f"{row['runtime_s']:.6f}" if row["status"] == "success" else None
+            )
             rows[case["name"]].append(row)
             save(case_output / f"q{q:02}-result.json", row)
             publish()
@@ -520,13 +566,19 @@ def main(argv=None):
                 flush=True,
             )
             if row["status"] != "success" and not continuation:
+                if proactive_pair:
+                    if query_timed_out(row):
+                        continue
+                    raise ValueError(f"Q{q} non-timeout failure: {row['error']}")
                 return False
         return all(row["status"] == "success" for row in rows[case["name"]])
 
     publish()
     complete = False
     try:
-        complete = run_matrix(planned, execute, publish)
+        complete = run_matrix(
+            planned, execute, publish, continue_after_failure=proactive_pair
+        )
         after, after_manifest, _ = guide.inventory(client, args.input)
         if after != objects or after_manifest != manifest_bytes:
             raise ValueError("Dataset changed during the ablation")

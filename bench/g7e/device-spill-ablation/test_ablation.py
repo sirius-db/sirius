@@ -16,6 +16,48 @@ SPEC.loader.exec_module(study)
 
 
 class AblationTests(unittest.TestCase):
+    def test_proactive_pair_selects_only_the_two_32gib_cases(self):
+        planned, selected = study.scope(False, proactive_pair=True)
+        self.assertEqual(planned, study.cases()[1:3])
+        self.assertEqual(selected, list(range(1, 23)))
+        self.assertEqual([c["spill_compression"] for c in planned], [False, True])
+        started = []
+        self.assertFalse(
+            study.run_matrix(
+                planned,
+                lambda c: started.append(c["name"]) or False,
+                lambda *_: None,
+                continue_after_failure=True,
+            )
+        )
+        self.assertEqual(started, [c["name"] for c in planned])
+
+    def test_query_timeout_total_is_a_bound_and_never_a_completed_time(self):
+        timeout = dict(
+            query=9,
+            status="failed",
+            runtime_s=None,
+            worker_record=dict(
+                timed_out=True,
+                last_event=dict(event="query_begin", phase="measurement"),
+            ),
+        )
+        rows = [
+            dict(query=q, status="success", runtime_s=1.0)
+            for q in range(1, 23)
+            if q != 9
+        ] + [timeout]
+        result = study.totals(rows, "failed")
+        self.assertEqual(result["timeout_queries"], [9])
+        self.assertEqual(result["requested_lower_bound_s"], 621.0)
+        self.assertEqual(result["reported_sum_s"], ">621.000000")
+        self.assertIsNone(result["sum_s"])
+        self.assertFalse(result["cpu_validated"])
+        for event in ["worker_start", "query_end", "worker_complete"]:
+            timeout["worker_record"]["last_event"]["event"] = event
+            self.assertFalse(study.query_timed_out(timeout))
+            self.assertIsNone(study.totals(rows, "failed")["requested_lower_bound_s"])
+
     def test_continuation_cannot_run_other_queries_or_cases(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
