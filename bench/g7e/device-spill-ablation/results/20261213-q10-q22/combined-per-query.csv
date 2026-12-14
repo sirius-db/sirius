@@ -1,23 +1,23 @@
-query,status,runtime_s,attempt,error
-1,success,54.357237,original,
-2,success,9.118669,original,
-3,success,56.938685,original,
-4,success,30.916981,original,
-5,success,65.620545,original,
-6,success,41.541562,original,
-7,success,79.010527,original,
-8,success,86.543123,original,
-9,failed,,original,Worker exit -15; timeout=True
-10,success,61.830464,continuation,
-11,success,13.329274,continuation,
-12,success,45.132374,continuation,
-13,success,84.901344,continuation,
-14,success,63.978734,continuation,
-15,success,59.103417,continuation,
-16,success,10.115066,continuation,
-17,success,49.347545,continuation,
-18,failed,,continuation,Worker exit -15; timeout=True
-19,success,70.271757,continuation,
-20,success,66.211659,continuation,
-21,success,105.129058,continuation,
-22,success,16.519329,continuation,
+query,status,runtime_s,attempt,error,reported_runtime_s
+1,success,54.357237,original,,54.357237
+2,success,9.118669,original,,9.118669
+3,success,56.938685,original,,56.938685
+4,success,30.916981,original,,30.916981
+5,success,65.620545,original,,65.620545
+6,success,41.541562,original,,41.541562
+7,success,79.010527,original,,79.010527
+8,success,86.543123,original,,86.543123
+9,failed,,original,Worker exit -15; timeout=True,>600
+10,success,61.830464,continuation,,61.830464
+11,success,13.329274,continuation,,13.329274
+12,success,45.132374,continuation,,45.132374
+13,success,84.901344,continuation,,84.901344
+14,success,63.978734,continuation,,63.978734
+15,success,59.103417,continuation,,59.103417
+16,success,10.115066,continuation,,10.115066
+17,success,49.347545,continuation,,49.347545
+18,failed,,continuation,Worker exit -15; timeout=True,>600
+19,success,70.271757,continuation,,70.271757
+20,success,66.211659,continuation,,66.211659
+21,success,105.129058,continuation,,105.129058
+22,success,16.519329,continuation,,16.519329

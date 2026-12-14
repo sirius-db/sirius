@@ -5,14 +5,22 @@
       9,
       18
     ],
+    "full_suite_lower_bound_s": 2269.91735,
+    "full_suite_reported_total_s": ">2269.917350",
     "full_suite_sum_s": null,
     "gate_passed": false,
     "original_partial_sum_s": 424.047329,
+    "query_timeout_s": 600,
     "remaining_configurations_run": false,
     "requested_queries": 22,
     "scale_factor": 10000,
     "successful_queries": 20,
-    "successful_query_partial_sum_s": 1069.91735
+    "successful_query_partial_sum_s": 1069.91735,
+    "timeout_queries": [
+      9,
+      18
+    ],
+    "timeout_reporting": ">600; incomplete queries remain without measured runtimes"
   },
   "dataset": {
     "bucket": "sae-dataproc-aws-dev-sirius-scratch-eu-west-2",

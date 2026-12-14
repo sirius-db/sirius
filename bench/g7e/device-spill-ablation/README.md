@@ -106,5 +106,7 @@ The [Q10–Q22 continuation](results/20261213-q10-q22/RESULTS.md) completed
 12 of its 13 queries, with a **645.870021 s successful-query subtotal**.
 Q18 timed out at 600 seconds. Combined with the first attempt, 20 of 22
 queries validated, totaling **1,069.917350 s** across successful queries;
-Q9 and Q18 remain incomplete. No full-suite total is available and the other
-eight configurations remain unrun. Both attempt snapshots remain separate.
+Q9 and Q18 remain incomplete and are reported as **>600 s** each, giving a
+**22-query total lower bound of >2,269.917350 s**. An exact completed-suite
+total is unavailable, and the other eight configurations remain unrun. Both
+attempt snapshots remain separate.

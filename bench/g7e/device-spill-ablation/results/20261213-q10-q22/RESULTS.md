@@ -12,7 +12,7 @@ The requested continuation attempts Q10–Q22 once each, retaining the original 
 | Q6 | 41.541562 | Validated |
 | Q7 | 79.010527 | Validated |
 | Q8 | 86.543123 | Validated |
-| Q9 | — | Worker exit -15; timeout=True |
+| Q9 | >600 | Timeout |
 | Q10 | 61.830464 | Validated |
 | Q11 | 13.329274 | Validated |
 | Q12 | 45.132374 | Validated |
@@ -21,14 +21,15 @@ The requested continuation attempts Q10–Q22 once each, retaining the original 
 | Q15 | 59.103417 | Validated |
 | Q16 | 10.115066 | Validated |
 | Q17 | 49.347545 | Validated |
-| Q18 | — | Worker exit -15; timeout=True |
+| Q18 | >600 | Timeout |
 | Q19 | 70.271757 | Validated |
 | Q20 | 66.211659 | Validated |
 | Q21 | 105.129058 | Validated |
 | Q22 | 16.519329 | Validated |
 | **Successful-query partial sum** | **1069.917350** | **20/22 validated** |
+| **All 22 queries: total lower bound** | **>2269.917350** | **Two timeouts reported as >600 s each** |
 
-Q10–Q22 successful-query subtotal: **645.870021 s**. Original Q1–Q8 subtotal: **424.047329 s**. There is no full 22-query total because Q9 remains incomplete. Failed-query elapsed time is not added to successful query timings.
+Q10–Q22 successful-query subtotal: **645.870021 s**. Original Q1–Q8 subtotal: **424.047329 s**. Q9 and Q18 are reported as **>600 s** each, giving an **all-query total lower bound of >2,269.917350 s (>37 min 49.917 s)**. This is the 1,069.917350 s completed-query sum plus more than 1,200 s for the two timeouts. An exact completed-suite total remains unavailable; timeout limits are not treated as completed measurements.
 
 The original [first attempt](../20261213/RESULTS.md) remains unchanged. This continuation is a separate attempt. The feasibility gate stays closed and all other eight configurations remain unrun. Each query uses a fresh engine, cleared Linux caches, no warmup, direct same-region London S3 input, kTLS, verified local NVMe spill storage, independent CPU answer validation, immutable YAML and Quent capture. The engine is clean main `26b5caba3e2c96290fdc63d4cf40ac42572eaab8`. The original 600-second query / 1800-second setup limits remain.
 
