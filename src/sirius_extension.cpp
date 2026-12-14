@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "codegen/jit/nvrtc_compiler.hpp"
 #include "compression/plan_utils.hpp"
 #include "compression/spill_compression.hpp"
 #include "config.hpp"
@@ -1779,6 +1780,10 @@ static unique_ptr<FunctionData> ExecutionStatsBind(ClientContext& context,
     return_types.emplace_back(LogicalType::UBIGINT);
     names.emplace_back(column.name);
   }
+  // Process-wide, not a counter of the context: what compile_failure_listener of the C++ tests
+  // reads, so that a SQL test can tell a kernel that NVRTC rejected from a statement that fails.
+  return_types.emplace_back(LogicalType::UBIGINT);
+  names.emplace_back("failed_compiles");
   return nullptr;
 }
 
@@ -1798,6 +1803,8 @@ static void ExecutionStatsFunction(ClientContext& context,
   for (auto const& column : execution_stats_columns) {
     output.data[column_index++].Append(Value::UBIGINT(stats.*column.counter));
   }
+  output.data[column_index++].Append(
+    Value::UBIGINT(::codegen::jit::compile_stats().failed_compiles));
   output.CheckCardinality(1);
   state.finished = true;
 }
