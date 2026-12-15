@@ -20,6 +20,7 @@
 
 #include "op/sirius_physical_hash_join.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "transparent/sirius_optimizer_extension.hpp"
 
 #include <catch.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
@@ -39,7 +40,8 @@ namespace {
 
 /// Plans @p sql with the Sirius plan generator on @p con 's context, without running it.
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(duckdb::Connection& con,
-                                                                     std::string const& sql)
+                                                                     std::string const& sql,
+                                                                     bool copy_plan = false)
 {
   auto& context = *con.context;
   con.Query("BEGIN TRANSACTION");
@@ -56,6 +58,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_plan(duckdb::Con
       duckdb::Optimizer optimizer(*planner.binder, context);
       plan = optimizer.Optimize(std::move(plan));
     }
+    if (copy_plan) { plan = sirius::transparent::copy_logical_plan(*plan, context); }
     plan->ResolveOperatorTypes();
     duckdb::ColumnBindingResolver resolver;
     resolver.VisitOperator(*plan);
@@ -82,9 +85,9 @@ void collect_hash_joins(sirius::op::sirius_physical_operator* root,
 }
 
 /// Number of RIGHT_SEMI / RIGHT_ANTI hash joins in the plan of @p sql that build on the kept side.
-int kept_build_joins(duckdb::Connection& con, std::string const& sql)
+int kept_build_joins(duckdb::Connection& con, std::string const& sql, bool copy_plan = false)
 {
-  auto plan = sirius_plan(con, sql);
+  auto plan = sirius_plan(con, sql, copy_plan);
   REQUIRE(plan);
   std::vector<sirius::op::sirius_physical_hash_join*> joins;
   collect_hash_joins(plan.get(), joins);
@@ -200,9 +203,12 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
   compare_gpu_vs_cpu(query(supplied));
   // One file: its bounds are the ones DuckDB's reader holds, not column_statistics.
   REQUIRE(kept_build_joins(*con, query("", "kept0.parquet")) == 1);
+  // Transparent execution plans a copy whose bind no longer has an open reader.
+  REQUIRE(kept_build_joins(*con, query("", "kept0.parquet"), true) == 1);
   // Without the footers only the supplied statistics give the range's share.
   run_ok("SET parquet_footer_statistics=false");
   REQUIRE(kept_build_joins(*con, query("")) == 0);
+  REQUIRE(kept_build_joins(*con, query("", "kept0.parquet"), true) == 0);
   REQUIRE(kept_build_joins(*con, query(supplied)) == 1);
 }
 

@@ -30,6 +30,7 @@
 #include <vector>
 
 namespace duckdb {
+class BaseStatistics;
 class LogicalGet;
 class Value;
 }  // namespace duckdb
@@ -106,6 +107,17 @@ struct footer_read_limits {
 /// through its file list.
 [[nodiscard]] std::optional<std::size_t> parquet_scan_row_count(
   std::string_view function_name, duckdb::FunctionData const* bind_data);
+
+/// Exact endpoints, including unsigned 64-bit values. A copied single-file bind has no
+/// open reader, so its scan needs both endpoints to intersect a constant range.
+struct integer_bounds {
+  __int128 low;
+  __int128 high;
+};
+
+[[nodiscard]] std::optional<integer_bounds> bounds_of(duckdb::BaseStatistics const& statistics);
+[[nodiscard]] std::optional<integer_bounds> parquet_scan_bounds(duckdb::LogicalGet const& get,
+                                                                std::size_t column);
 
 /// \brief How many values lie from the smallest to the largest that column \p column holds across
 /// all files of \p get (max - min + 1), or nullopt when the footers give it no integer range.
