@@ -34,13 +34,17 @@ struct partition_input_stats {
   /// Exact metadata rows and decoded bytes, available only for unprojected measurements.
   std::optional<uint64_t> measured_rows  = 0;
   std::optional<uint64_t> resident_bytes = 0;
+  /// Whether the producer was finished before this measurement began.
+  bool complete = false;
 };
 
 /// One plan-bound decision, shared by its input routers. No semantic consumer roles live here.
 /// The physical plan owns the routers and the consumer captured by choose_layouts.
 class partition_exchange {
  public:
-  using choose_layouts = std::function<std::vector<partition_layout>(
+  /// A policy can request one new measurement after all producers finish by returning
+  /// nullopt before it installs any consumer state or layouts.
+  using choose_layouts = std::function<std::optional<std::vector<partition_layout>>(
     std::vector<partition_input_stats> const&, bool /* completed empty sizing input */)>;
 
   /// Bind before conversion. Every router is configured before the first layout is published.
@@ -64,6 +68,7 @@ class partition_exchange {
 
  private:
   std::optional<task_creation_hint> prepare_impl(bool resolve);
+  std::optional<task_creation_hint> prepare_locked(bool resolve);
   partition_exchange(std::vector<sirius_physical_partition*> inputs,
                      std::size_t sizing_input,
                      bool requires_all_inputs,

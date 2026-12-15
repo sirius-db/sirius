@@ -77,6 +77,11 @@ std::optional<task_creation_hint> partition_exchange::hint() { return prepare_im
 std::optional<task_creation_hint> partition_exchange::prepare_impl(bool resolve)
 {
   std::lock_guard guard(_mutex);
+  return prepare_locked(resolve);
+}
+
+std::optional<task_creation_hint> partition_exchange::prepare_locked(bool resolve)
+{
   if (_resolved) { return std::nullopt; }
   if (_requires_all_inputs) {
     for (auto* input : _inputs) {
@@ -104,9 +109,18 @@ std::optional<task_creation_hint> partition_exchange::prepare_impl(bool resolve)
   if (!resolve && !empty) { return task_creation_hint{TaskCreationHint::READY, &driver}; }
   std::vector<partition_input_stats> stats;
   for (auto* input : _inputs) {
+    auto const complete = input->input_complete();
     stats.push_back(input->input_statistics(_inputs.size() == 1));
+    stats.back().complete = complete;
   }
-  auto layouts = _choose(stats, empty);
+  auto choice = _choose(stats, empty);
+  if (!choice) {
+    if (_requires_all_inputs) { throw std::logic_error("partition policy deferred twice"); }
+    _requires_all_inputs = true;
+    // A producer may have finished during measurement. Recheck it under the same lock.
+    return prepare_locked(resolve);
+  }
+  auto& layouts = *choice;
   if (layouts.size() != _inputs.size()) {
     throw std::logic_error("partition policy must resolve every bound input");
   }
