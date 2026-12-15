@@ -2602,6 +2602,31 @@ std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_bound_scan(
   }
 }
 
+std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_declared_location(
+  cucascade::io::object_store_config const* route, std::string_view local_path)
+{
+  if (route) {
+    auto built = make_route_ioctx(*route);
+    if (!built) {
+      throw std::runtime_error("[sirius_scan_manager] no REST backend serves a route");
+    }
+    return built;
+  }
+  // As for a scan bound to its routes: without a route only a local file is served.
+  if (!local_path.starts_with('/')) {
+    throw std::logic_error("[sirius_scan_manager] a declared location has no route");
+  }
+  auto const file_path = normalize_path(std::string(local_path));
+  auto const type      = _ioctx_registry.lookup_path(file_path);
+  // No backend claims a file that does not exist: the open reports that.
+  if (!type) { return nullptr; }
+  if (*type != cucascade::io::io_context_type::uring &&
+      *type != cucascade::io::io_context_type::cufile) {
+    throw std::logic_error("[sirius_scan_manager] a declared local file has no local backend");
+  }
+  return ioctx_for_type(*type, file_path);
+}
+
 std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::make_route_ioctx(
   cucascade::io::object_store_config const& config)
 {

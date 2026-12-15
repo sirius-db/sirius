@@ -300,6 +300,16 @@ pub const LAKE_KNOWN_REASONS: &[(u16, &str, LakeClass)] = &[
     (52, "lake_arrow_import", LakeClass::Failed),
     (53, "lake_arrow_drain", LakeClass::Failed),
     (54, "lake_runtime_unavailable", LakeClass::Failed),
+    (55, "lake_position_budget", LakeClass::Unsupported),
+    (56, "lake_reservation_denied", LakeClass::Failed),
+    (57, "lake_position_file_format", LakeClass::Failed),
+    (58, "lake_position_file_corrupt", LakeClass::Failed),
+    (59, "lake_position_file_schema", LakeClass::Failed),
+    (60, "lake_position_null_path", LakeClass::Failed),
+    (61, "lake_position_null_pos", LakeClass::Failed),
+    (62, "lake_position_negative", LakeClass::Failed),
+    (63, "lake_position_bounds", LakeClass::Failed),
+    (64, "lake_preparation_shape", LakeClass::Unsupported),
 ];
 
 const LAKE_ARROW_IMPORT: LakeReason = LakeReason(52);

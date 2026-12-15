@@ -1184,8 +1184,8 @@ TEST_CASE("the FFI reason inventory needs no first-use allocation",
   auto attempts = arm.stop();
   CHECK(attempts == 0);
   CHECK_FALSE(arm.fired());
-  CHECK(rows.size() == 54);
-  CHECK(ffi::lake_reason_catalog().size() == 54);
+  CHECK(rows.size() == 64);
+  CHECK(ffi::lake_reason_catalog().size() == 64);
 }
 
 TEST_CASE("a failed scan remains unbuildable when recording its failure also fails",

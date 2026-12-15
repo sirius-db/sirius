@@ -1046,6 +1046,11 @@ class sirius_scan_manager {
   [[nodiscard]] std::optional<cucascade::io::io_context_type> planning_io_backend(
     std::string_view path) const;
 
+  /// A sidecar uses its declared REST route or the local backend for its absolute path.
+  /// Returns null for an unclaimed local file and throws for an unavailable REST backend.
+  std::shared_ptr<cucascade::io::ioctx> ioctx_for_declared_location(
+    cucascade::io::object_store_config const* route, std::string_view local_path);
+
  private:
   /**
    * @brief Everything the scan manager holds on behalf of ONE query.

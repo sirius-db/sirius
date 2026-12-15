@@ -43,8 +43,8 @@ range, overlapping ranges and a range that ends beyond the declared size are ref
 
 `lake::lake_capabilities` says what a build reads, and `lake::validate` checks a request against
 one. Its defaults serve whole and ranged `parquet_files` only. `lake::engine_capabilities()` is
-what this engine reads: both profiles, and no position deletes until their reader exists.
-Equality deletes and deletion vectors are always refused.
+what this engine reads: both profiles, and position deletes, also for a file that is read by
+ranges. Equality deletes and deletion vectors are always refused.
 
 ## Three kinds of limit
 
@@ -131,7 +131,8 @@ catalog or secret is asked.
 VARCHAR. The grammar admits six more, and `lake::validate` passes them; `declare_scans` refuses
 a request of this profile that declares one of them as `lake_column_type`, in validation,
 whether or not a statement would read the column, and opens nothing. A file that lists a
-position delete is refused in validation as `lake_position_deletes`.
+position delete is read only by a build that prepares its deletes, which a Fragment does; from
+any other caller `declare_scans` refuses the request in validation as `lake_position_deletes`.
 
 **At open.** Every declared column is proved against the file's footer before anything of the
 file is read, also a column the statement does not read and also in a file without row groups
@@ -153,10 +154,111 @@ FLOAT field are refused.
 **Reading.** The columns a statement reads are selected by id through an immutable mapping that
 is compiled for each file from its footer (`field_id_mapping`), so the files of one scan may
 store their fields in different orders and under different names. The scan is read by the
-Iceberg source: each file has a visibility of its own, which is complete and empty because the
-request declares the file without deletes. Ranges, COUNT and pinned tables are as for
-`parquet_files`: a row group belongs to the range its start falls in, rows are counted after
-they are decoded, and a pinned table of the same files does not serve the scan.
+Iceberg source: each file has a visibility of its own: complete and empty for a file that lists
+no delete, and the positions its build prepared for a file that lists one. Ranges, COUNT and
+pinned tables are as for `parquet_files`: a row group belongs to the range its start falls in,
+rows are counted after they are decoded, and a pinned table of the same files does not serve the
+scan.
+
+### Position deletes
+
+A data file of the profile `iceberg` may list position delete files, its sidecars. A sidecar is
+a Parquet file containing a path (field id 2147483546) and a position (2147483545). Either
+field can be optional in the schema, but neither may contain a NULL. A matching row removes
+one row of a data file: the row at that position, counted from
+the start of the whole file.
+
+**Which rows apply.** A row applies to a data file when two things hold: the file lists the
+sidecar, and the row's path equals the file's delete key byte for byte. The key is what the
+declaration gives for the file, or its location when it gives none, so a file may be read from
+one place and named by another. Every other row is ignored and is no error, however close its
+path is: the same base name, a suffix, a doubled slash, another scheme for the same object. A
+position that several rows name is removed once. A file's visibility is found by the path the
+scan reads the file by. So a request that lists a delete and two of whose files are read by one
+path — one object under two spellings, such as a pathname and its `file://` form — is refused
+when it is declared, in validation, as `lake_duplicate_file`, and nothing is opened.
+
+**Preparation.** The deletes of a build are prepared in a step of their own,
+`lake::prepare_positions`, which `Fragment::prepare` runs after the build and before the run. It
+holds no lock of the connection and no transaction. It reads each distinct sidecar of the build
+once, through the route the declaration bound for it, never through a secret or a file system of
+the connection:
+
+- it opens the sidecar and checks its declared size and version, as for a data file;
+- it checks both magic values and the footer length. The two top-level fields must be a
+  string and a signed 64-bit integer. Their names must be nonempty and unambiguous. Every
+  top-level field needs a positive id, and no positive id may occur twice, even in a nested
+  field. The reader skips the values of any other field, including a deleted-row payload;
+- when every sidecar of the build is verified, it checks what the footers show against the
+  bounds below; nothing is decoded before that;
+- it decodes just the two columns, one row group at a time, into reserved host buffers.
+  The GPU compares the paths with the listed keys and keeps the matching positions.
+
+The GPU sorts and deduplicates each file's positions before copying them to charged host
+blocks. The last stop check follows assembly of all the sets. Publication waits for every
+outstanding use, a successful wait on the preparation stream and return of its reservation.
+Then all files receive their visibility together, including empty sets for files without
+deletes. A failed final wait fails preparation with `lake_internal` even if a cleanup wait
+succeeds. Cleanup never replaces an earlier cause. If completion cannot be established, the
+stream and transfer storage stay reserved rather than being reused. Neither failure nor a
+stop observed before the drain publishes any sets.
+
+**Bounds.** `lake::position_limits` holds them; the defaults are provisional. What the verified
+footers show to be over a bound is refused as `lake_position_budget`, unsupported, before
+anything is decoded. The row limit (`decode_rows`) applies across distinct sidecars.
+Sidecars use the ordinary open (HEAD on the REST backend), without a speculative suffix read.
+The reader checks `footer_bytes` and obtains space for the whole footer before requesting its
+body. It reads directly into the backing of the reservation. The parser keeps views into
+those bytes rather than building a second copy of the metadata.
+
+`host_work_bytes` limits the reader's live backing across the build, including block rounding:
+
+- the directory of sidecars and all their footer bytes;
+- one reusable buffer for field ids, then for the largest row group. It holds encoded and
+  decompressed pages, codec workspace, dictionary offsets, path slices, offsets and positions.
+  The two columns share the page and codec storage;
+- the expanded path bytes for one group. The reader obtains these only after it knows the
+  actual length and the stream allocator has accepted a device buffer of that size.
+
+Each buffer has its own host reservation. A single block comes from the pool. A larger
+buffer needs one address range for the parser or decoder, so the ledger takes the entire
+rounded size from the pool's pinned upstream allocator, not a second set of pool blocks.
+The reservation stays charged until the buffer is freed. Idle pool blocks remain pinned.
+
+The limit applies to reader buffers, not process memory. Declaration limits cover the input
+descriptors and edges. The engine manages the I/O contexts and open handles. The retained
+positions have a separate reservation and outlive the temporary buffers.
+
+The device admission check (`device_work_bytes`) includes 16 MiB, the largest row
+group — its encoded bytes, twice its uncompressed page bytes and 320 bytes a row — and, for
+the positions that stay on the device, 8 bytes for each row a file lists and 24 for each
+row the largest file lists. A footer does not say which rows will apply, so what a file retains
+is charged when it is known: a count or a size beyond `retained_positions_per_target`,
+`retained_bytes_per_target` or the two totals is refused at that charge as
+`lake_reservation_denied`, failed. The same reason is given when the host does not reserve what
+the positions may take, when the device does not reserve the decode work, and when the decode
+allocates beyond its reservation.
+
+**Outcomes.** All in phase preparation, and all failed except the budget and a stop:
+
+- `lake_position_file_format`: the bytes are not Parquet, by the magic at either end;
+- `lake_position_file_corrupt`: malformed footer or page, including a failed page checksum;
+- `lake_physical_encoding`: an unsupported encoding, compression codec or encrypted sidecar;
+- `lake_position_file_schema`: the path or the position field is missing or has another id or
+  type, a top-level field has no field id, one id names two fields, or another top-level field
+  has the name of one of the two;
+- `lake_position_null_path`, `lake_position_null_pos`, `lake_position_negative`: a row without
+  a path, without a position, or with a negative one — in any row of the sidecar;
+- `lake_object_size`, `lake_object_version`, `lake_object_changed`, `lake_credentials`,
+  `lake_io`: the sidecar is not the declared object, or the store or the transport failed;
+- `lake_position_budget` (unsupported) and `lake_reservation_denied`, as above;
+- `lake_cancelled` (cancelled): the caller stopped the preparation.
+
+**At the run.** A position is checked against the whole data file when its footer is read,
+whichever row groups the scan reads and also when it reads none: a position beyond the file's
+rows fails the statement as `lake_position_bounds`, in execution. A scan that reads a file by
+ranges removes the rows of its own row groups only; the ranges of several requests that cover a
+file give together what a whole read gives.
 
 ## Object stores
 
@@ -362,8 +464,13 @@ committed stays exportable. A failed export is `lake_export` and is not the frag
 cause. On a fragment that declared a scan, the Rust wrapper reports its own failures to import
 or to drain the Arrow stream as `lake_arrow_import` and `lake_arrow_drain`.
 
-`prepare` is the call for what declared scans need before they run. Nothing of this version
-needs it: a built fragment runs without it, and the call starts nothing.
+`prepare` is the call for what declared scans need before they run. A fragment none of whose
+scans lists a position delete needs none: it runs without the call, and the call starts nothing.
+A fragment that lists one is prepared before it runs, as the section on position deletes says:
+`run` before a successful `prepare` is `lake_call_order` in execution and opens nothing, a
+second `prepare` starts nothing more, and after a `prepare` that failed or was stopped every
+later `prepare`, `run`, `relay_from` — as source and as receiver — and export fails with the
+cause of that preparation.
 
 `lake_reason_catalog` lists every reason the library was compiled with, and
 `sirius_lake_abi_version_v1` returns the version of this interface, 1. A loader can look that
@@ -556,10 +663,9 @@ the plan, which reads a declared scan by its reserved name.
 
 **Not served yet.** A fragment is admitted as the one, complete instance of its attempt, or as
 one of the two instances of a gather, which the next section describes; any other plan of
-several fragments is refused as a whole. Only Parquet is read. The engine reads both profiles; a
-declared scan of the profile `iceberg` whose file lists a position delete is translated, and the
-engine refuses it until position deletes have their reader. Equality deletes, deletion vectors,
-partition values and row lineage are refused here.
+several fragments is refused as a whole. Only Parquet is read. The engine reads both profiles,
+and position deletes. Equality deletes, deletion vectors, partition values and row lineage are
+refused here.
 
 ## Running two fragments of a query on the StarRocks compute node
 

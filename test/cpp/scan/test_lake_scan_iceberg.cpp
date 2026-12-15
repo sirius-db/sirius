@@ -460,11 +460,9 @@ TEST_CASE_METHOD(fixture,
     ice({f}, cols, {{lake::delete_kind::position, scratch.file("sidecar"), 64, std::nullopt}});
   validation([&] { lake::validate(*r, {}, {.iceberg = true, .position_deletes = false}); },
              R::lake_position_deletes);
-  if (!lake::engine_capabilities().position_deletes) {
-    auto n = obs->open_attempts.load();
-    validation([&] { (void)install(r, 8); }, R::lake_position_deletes);
-    CHECK(obs->open_attempts.load() == n);
-  }
+  auto n = obs->open_attempts.load();
+  validation([&] { (void)install(r, 8); }, R::lake_position_deletes);
+  CHECK(obs->open_attempts.load() == n);
 }
 
 TEST_CASE_METHOD(fixture,

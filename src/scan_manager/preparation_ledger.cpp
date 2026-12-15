@@ -23,6 +23,8 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <functional>
 #include <limits>
 #include <map>
 
@@ -68,6 +70,19 @@ class host_backing final : public reservation_backing {
             std::shared_ptr<
               cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation>(
               std::move(blocks))};
+  }
+  backing_allocation allocate_workspace(uint64_t bytes) override
+  {
+    if (bytes != reservation_->size()) throw std::bad_alloc();
+    if (bytes <= resource_->get_block_size()) return allocate(bytes);
+
+    auto const release = [pool = resource_, bytes](void* ptr) noexcept {
+      pool->get_upstream_resource().deallocate_sync(ptr, bytes, alignof(std::max_align_t));
+    };
+    auto upstream = resource_->get_upstream_resource();
+    auto* data = static_cast<std::byte*>(upstream.allocate_sync(bytes, alignof(std::max_align_t)));
+    if (!data) throw std::bad_alloc();
+    return {data, std::shared_ptr<void>(data, release)};
   }
   backing_blocks allocate_blocks(uint64_t bytes) override
   {
@@ -386,35 +401,35 @@ charging_allocator preparation_ledger::allocator(w_permit const& permit)
 }
 charged_block charging_allocator::allocate(uint64_t bytes)
 {
-  return allocate_impl<charged_block>(bytes, false);
+  return allocate_impl<charged_block, &reservation_backing::allocate>(bytes, false);
+}
+charged_block charging_allocator::allocate_workspace(uint64_t grant_bytes)
+{
+  return allocate_impl<charged_block, &reservation_backing::allocate_workspace>(grant_bytes, false);
 }
 charged_block charging_allocator::allocate_retained(uint64_t bytes)
 {
-  return allocate_impl<charged_block>(bytes, true);
+  return allocate_impl<charged_block, &reservation_backing::allocate>(bytes, true);
 }
 charged_blocks charging_allocator::allocate_blocks(uint64_t bytes)
 {
-  return allocate_impl<charged_blocks>(bytes, false);
+  return allocate_impl<charged_blocks, &reservation_backing::allocate_blocks>(bytes, false);
 }
 charged_blocks charging_allocator::allocate_retained_blocks(uint64_t bytes)
 {
-  return allocate_impl<charged_blocks>(bytes, true);
+  return allocate_impl<charged_blocks, &reservation_backing::allocate_blocks>(bytes, true);
 }
-std::shared_ptr<void> charging_allocator::acquire(reservation_backing& backing,
-                                                  uint64_t bytes,
+std::shared_ptr<void> charging_allocator::acquire(backing_allocation allocation,
                                                   charged_block& block)
 {
-  auto allocation = backing.allocate(bytes);
   if (!allocation.owner || !allocation.data) throw std::bad_alloc();
   block.data_ = allocation.data;
   return std::move(allocation.owner);
 }
-std::shared_ptr<void> charging_allocator::acquire(reservation_backing& backing,
-                                                  uint64_t bytes,
-                                                  charged_blocks& block)
+std::shared_ptr<void> charging_allocator::acquire(backing_blocks allocation, charged_blocks& block)
 {
-  auto allocation = backing.allocate_blocks(bytes);
-  auto const size = allocation.block_size;
+  auto const bytes = block.size();
+  auto const size  = allocation.block_size;
   if (!allocation.owner || !size || allocation.blocks.size() < bytes / size + (bytes % size != 0) ||
       std::find(allocation.blocks.begin(), allocation.blocks.end(), nullptr) !=
         allocation.blocks.end())
@@ -423,7 +438,7 @@ std::shared_ptr<void> charging_allocator::acquire(reservation_backing& backing,
   block.block_size_ = size;
   return std::move(allocation.owner);
 }
-template <typename Block>
+template <typename Block, auto Allocate>
 Block charging_allocator::allocate_impl(uint64_t bytes, bool retained)
 {
   auto permit = state_.lock();
@@ -457,7 +472,8 @@ Block charging_allocator::allocate_impl(uint64_t bytes, bool retained)
   }
   try {
     Block block;
-    auto backing    = acquire(*ledger->grant->handle, bytes, block);
+    block.size_     = bytes;
+    auto backing    = acquire(std::invoke(Allocate, *ledger->grant->handle, bytes), block);
     auto owner      = std::make_shared<allocation_owner>();
     owner->ledger   = ledger;
     owner->permit   = retained ? nullptr : permit;
@@ -465,7 +481,6 @@ Block charging_allocator::allocate_impl(uint64_t bytes, bool retained)
     owner->charge   = charge;
     owner->retained = retained;
     owner->backing  = std::move(backing);
-    block.size_     = bytes;
     block.retained_ = retained;
     block.owner_    = std::move(owner);
     return block;

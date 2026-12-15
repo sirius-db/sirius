@@ -45,11 +45,13 @@
 #include "object_store_scope/scope.hpp"
 #include "object_store_scope/settings.hpp"
 #include "object_store_scope/validation.hpp"
-#include "op/scan/lake/lake_scan_catalog.hpp"  // sirius::op::scan::lake::declare_scans
-#include "parquet_extension.hpp"               // duckdb::ParquetExtension
-#include "planner/lake_scan_occurrences.hpp"   // sirius::planner::collect_lake_occurrences
-#include "planner/lake_scan_source.hpp"        // sirius::planner::register_lake_scan_function
-#include "planner/substrait_scan_ranges.hpp"   // sirius::planner::scan_byte_ranges_state
+#include "op/scan/lake/lake_position_deletes.hpp"  // sirius::op::scan::lake::prepare_positions
+#include "op/scan/lake/lake_scan_catalog.hpp"      // sirius::op::scan::lake::declare_scans
+#include "op/scan/lake/lake_store_route.hpp"       // sirius::op::scan::lake::bind_routes
+#include "parquet_extension.hpp"                   // duckdb::ParquetExtension
+#include "planner/lake_scan_occurrences.hpp"       // sirius::planner::collect_lake_occurrences
+#include "planner/lake_scan_source.hpp"            // sirius::planner::register_lake_scan_function
+#include "planner/substrait_scan_ranges.hpp"       // sirius::planner::scan_byte_ranges_state
 #include "planner/unsupported_optimizers.hpp"
 #include "sirius/detail/ffi_binding.hpp"
 #include "sirius/ffi.hpp"
@@ -1160,6 +1162,14 @@ struct Fragment::Impl {
   std::optional<std::size_t> fail_declaring_allocation;
   std::optional<std::uint64_t> substitute_source;
 
+  // All scans of a build share one publication if any of them lists a position delete.
+  std::shared_ptr<lake::position_visibility> lake_positions;
+  std::map<std::uint64_t, std::int64_t> lake_declared_ids;
+  std::mutex prepare_mutex;
+  lake::preparation_options position_options;
+  lake::preparation_fence position_fence;
+  std::optional<lake::lake_limits> declaration_limits;
+
   [[nodiscard]] bool declares_scans() const noexcept { return !lake_scans.empty(); }
 
   // A call that reports through `status`: clear on entry and on success; a lake outcome fills
@@ -1321,6 +1331,7 @@ struct Fragment::Impl {
   // declared under the next free id of the connection.
   void declare_lake_scans(duckdb::ClientContext& client,
                           const std::shared_ptr<const ObjectStoreSet>& stores,
+                          const std::shared_ptr<lake::position_visibility>& positions,
                           lake_generation& owned) const
   {
     if (lake_scans.empty()) { return; }
@@ -1342,10 +1353,21 @@ struct Fragment::Impl {
       ++place;
     }
     lake::declare_options options;
-    options.observer = lake_observer;
-    options.stores   = stores ? stores->stores() : nullptr;
-    owned.declared   = lake::declare_scan_generation(client, batch, lake::lake_limits{}, options);
+    options.observer   = lake_observer;
+    options.stores     = stores ? stores->stores() : nullptr;
+    options.visibility = positions;
+    owned.declared     = lake::declare_scan_generation(
+      client, batch, declaration_limits.value_or(lake::lake_limits{}), options);
   }
+
+  [[nodiscard]] bool lists_deletes() const noexcept
+  {
+    return std::any_of(lake_scans.begin(), lake_scans.end(), [](auto const& scan) {
+      return scan.second.request && !scan.second.request->delete_files().empty();
+    });
+  }
+
+  void prepare_positions();
 
   // (c) A view for each declared scan, under the reserved name the plan reads it by. An object
   // of the connection that has such a name is never replaced: it fails the build.
@@ -1603,6 +1625,11 @@ void Fragment::Impl::build(const std::string& substrait_plan)
   // rollback removes. What the generation held is let go after the lock, with `owned`.
   lake_generation owned;
   std::vector<std::string> views;
+  std::shared_ptr<lake::position_visibility> positions;
+  if (lists_deletes()) {
+    positions = std::make_shared<lake::position_visibility>();
+    positions->observe(position_options.observer);
+  }
   // Type-name parsing, CREATE VIEW, and Substrait lowering all need an active transaction. A
   // failure rolls back the views, so a half-declared fragment leaves nothing behind.
   in_transaction(
@@ -1625,7 +1652,7 @@ void Fragment::Impl::build(const std::string& substrait_plan)
         // The raw plan first, then the declarations, then the views the plan binds.
         auto inputs = sirius::planner::inspect_scan_plan_inputs(substrait_plan);
         check_lake_reads(inputs.named_tables);
-        declare_lake_scans(client, stores, owned);
+        declare_lake_scans(client, stores, positions, owned);
         create_lake_views(client, owned, views);
         create_stream_views();
         // The scans are lowered outside a statement: they report into the fragment's own report.
@@ -1658,11 +1685,13 @@ void Fragment::Impl::build(const std::string& substrait_plan)
     commit_policy{.lake  = declares_scans(),
                   .phase = lake::phase::validation,
                   .fail  = &ctx.fail_next_build_commit});
-  object_store = std::move(captured);
-  fragment     = std::move(built);
-  lake_stores  = std::move(stores);
-  lake_report  = std::move(report);
-  lake_sources = std::move(sources);
+  object_store      = std::move(captured);
+  fragment          = std::move(built);
+  lake_stores       = std::move(stores);
+  lake_report       = std::move(report);
+  lake_sources      = std::move(sources);
+  lake_positions    = std::move(positions);
+  lake_declared_ids = std::move(owned.ids);
 }
 
 std::size_t Fragment::relay_from(Fragment& source,
@@ -1761,6 +1790,12 @@ void Fragment::Impl::run(bool& entered)
 {
   entered = false;
   rethrow_terminal();
+  // An early run must not enter the transaction or consume the fragment.
+  if (lake_positions && !lake_positions->installed()) {
+    refuse_lake(lake::reason::lake_call_order,
+                lake::phase::execution,
+                "run() was called before prepare() on a fragment that lists a position delete");
+  }
   // Runs the fragment, inside the transaction and so under the connection's lock, which every
   // run of the Context holds. Whether this call entered a run is known there and nowhere else:
   // a call that waited for the lock may find that another has run the fragment since, and has
@@ -1838,8 +1873,77 @@ void Fragment::prepare(LakeStatus& status)
                   "prepare() was called before build()");
     }
     impl_->rethrow_terminal();
-    // No scan of this build has anything to prepare.
+    if (!impl_->lake_positions) { return; }
+    impl_->prepare_positions();
   });
+}
+
+void Fragment::Impl::prepare_positions()
+{
+  // Serialize preparation without holding the connection lock or a transaction.
+  std::unique_lock lock(prepare_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    if (auto const& observer = position_options.observer) {
+      observer->waiters.fetch_add(1, std::memory_order_relaxed);
+    }
+    lock.lock();
+  }
+  // Waiters replay the first result instead of reading the sidecars again.
+  rethrow_terminal();
+  if (lake_positions->installed()) { return; }
+  try {
+    std::vector<lake::prepared_scan> scans;
+    std::vector<lake::request const*> requests;
+    scans.reserve(lake_scans.size());
+    requests.reserve(lake_scans.size());
+    for (auto const& [id, scan] : lake_scans) {
+      scans.push_back({lake_declared_ids.at(id), scan.request, lake_observer});
+      requests.push_back(scan.request.get());
+    }
+    auto const routes = lake::bind_routes(requests, lake_stores ? lake_stores->stores() : nullptr);
+    auto& engine      = *ctx.context;
+    auto& manager     = engine.get_scan_manager();
+    auto& memory      = engine.get_memory_manager();
+    lake::preparation_environment environment;
+    std::map<cucascade::io::object_store_config const*, std::shared_ptr<cucascade::io::ioctx>>
+      by_route;
+    environment.io_context = [&manager, &by_route](cucascade::io::object_store_config const* route,
+                                                   std::string_view path) {
+      if (!route) { return manager.ioctx_for_declared_location(nullptr, path); }
+      auto& context = by_route[route];
+      if (!context) { context = manager.ioctx_for_declared_location(route, path); }
+      return context;
+    };
+    // Retained sets can outlive this provider and still need the engine's host pool.
+    sirius::scan_manager::host_reservation_provider provider(
+      memory, std::make_shared<duckdb::shared_ptr<duckdb::SiriusContext>>(ctx.context));
+    environment.provider = &provider;
+    auto const hosts     = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    auto const devices   = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    if (hosts.empty() || devices.empty()) {
+      refuse_lake(lake::reason::lake_runtime_unavailable,
+                  lake::phase::preparation,
+                  "the engine has no memory space to prepare position deletes in");
+    }
+    environment.host_space = hosts.front()->get_id();
+    environment.device_space =
+      memory.get_memory_space(cucascade::memory::Tier::GPU, devices.front()->get_device_id());
+    lake::prepare_positions(
+      scans, routes, position_options, position_fence, environment, *lake_positions);
+  } catch (lake::lake_scan_error const& e) {
+    end_with({e.reason(), e.phase()});
+    throw;
+  } catch (std::bad_alloc const&) {
+    end_with({lake::reason::lake_allocation, lake::phase::preparation});
+    refuse_lake(lake::reason::lake_allocation,
+                lake::phase::preparation,
+                "the preparation of the position deletes could not allocate");
+  } catch (...) {
+    end_with({lake::reason::lake_internal, lake::phase::preparation});
+    refuse_lake(lake::reason::lake_internal,
+                lake::phase::preparation,
+                "the preparation of the position deletes failed");
+  }
 }
 
 void Fragment::result_to_arrow(std::uintptr_t out_stream_addr)
@@ -2366,6 +2470,45 @@ void set_context_lake_observer(Context& context, std::shared_ptr<lake::scan_obse
 std::uint64_t declared_bytes_copied(const Fragment& fragment)
 {
   return testing_access::of(fragment).declared_bytes;
+}
+
+void set_lake_position_limits(Fragment& fragment, lake::position_limits const& limits)
+{
+  testing_access::of(fragment).position_options.limits = limits;
+}
+
+void set_lake_limits(Fragment& fragment, lake::lake_limits const& limits)
+{
+  testing_access::of(fragment).declaration_limits = limits;
+}
+
+void set_lake_preparation_observer(Fragment& fragment,
+                                   std::shared_ptr<lake::preparation_observer> observer)
+{
+  auto& impl = testing_access::of(fragment);
+  if (impl.lake_positions) { impl.lake_positions->observe(observer); }
+  impl.position_options.observer = std::move(observer);
+}
+
+void set_lake_stop_token(Fragment& fragment, std::stop_token stop)
+{
+  testing_access::of(fragment).position_options.stop = std::move(stop);
+}
+
+void set_lake_reservation_provider(
+  Fragment& fragment, std::shared_ptr<sirius::scan_manager::reservation_provider> provider)
+{
+  testing_access::of(fragment).position_options.provider = std::move(provider);
+}
+
+void fail_lake_sidecar_read_at(Fragment& fragment, std::uint64_t chunk_index)
+{
+  testing_access::of(fragment).position_options.fail_read_at = chunk_index;
+}
+
+std::shared_ptr<void> hold_lake_last_use(Fragment& fragment)
+{
+  return testing_access::of(fragment).position_fence.hold();
 }
 
 void set_capture_pause_hook(std::function<void()> hook)

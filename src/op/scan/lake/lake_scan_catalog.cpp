@@ -16,6 +16,7 @@
 
 #include "op/scan/lake/lake_scan_catalog.hpp"
 
+#include "op/scan/lake/lake_position_deletes.hpp"
 #include "op/scan/lake/lake_scan_validation.hpp"
 
 #include <duckdb/common/error_data.hpp>
@@ -209,7 +210,9 @@ outcome statement_report::result() const noexcept
 lake_capabilities engine_capabilities() noexcept
 {
   lake_capabilities serves;
-  serves.iceberg = true;
+  serves.iceberg                 = true;
+  serves.position_deletes        = true;
+  serves.ranged_position_deletes = true;
   return serves;
 }
 
@@ -276,9 +279,21 @@ declared_generation declare(duckdb::ClientContext& context,
   for (auto const* request : requests) {
     validate(*request, limits, serves);
     check_execution(*request);
+    if (!options.visibility && !request->delete_files().empty())
+      refuse(reason::lake_position_deletes,
+             "a listed position delete needs the preparation of a build");
   }
   validate_statement(requests, limits);
   auto routes = bind_routes(requests, options.stores, options.capabilities, options.observer.get());
+  // Visibility is keyed by the read path, not the spelling in the declaration.
+  for (auto const* request : requests) {
+    if (request->delete_files().empty()) continue;
+    std::unordered_set<std::string> paths;
+    for (auto const& file : request->files())
+      if (!paths.insert(read_path_of(*routes, file.location)).second)
+        refuse(reason::lake_duplicate_file,
+               "two files of a scan that lists a delete are read by one path");
+  }
 
   declared_generation made;
   made.catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
@@ -297,8 +312,12 @@ declared_generation declare(duckdb::ClientContext& context,
   }
   made.generation = catalog.next_generation;
   for (auto const& scan : scans) {
-    made.declarations.push_back(std::make_shared<bound_declaration const>(bound_declaration{
-      {made.generation, scan.scan_id, scan.value}, options.observer, routes, options.stop}));
+    made.declarations.push_back(std::make_shared<bound_declaration const>(
+      bound_declaration{{made.generation, scan.scan_id, scan.value},
+                        options.observer,
+                        routes,
+                        options.stop,
+                        options.visibility}));
   }
   std::size_t installed = 0;
   try {

@@ -17,6 +17,9 @@
 #include "io/path_utils.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/iceberg_dv_preparation.hpp"
+#include "op/scan/lake/lake_position_deletes.hpp"
+#include "op/scan/lake/lake_scan_catalog.hpp"
+#include "op/scan/lake/lake_scan_outcome.hpp"
 #include "op/scan/positional_visibility.hpp"
 #include "op/scan/puffin_reader.hpp"
 #include "op/scan/shared_materializer.hpp"
@@ -68,6 +71,16 @@ iceberg_gpu_ingestible::iceberg_gpu_ingestible(std::unique_ptr<iceberg_ingestibl
         "iceberg table '{}' combines hive partition columns with positional deletes, which the "
         "GPU scan path cannot order correctly",
         _table_path);
+    return;
+  }
+  if (bind.declared && bind.declared->declaration && bind.declared->declaration->visibility) {
+    // The sets of a declared scan whose build lists a delete do not exist yet: the build's
+    // preparation installs them, after this source is made and before it hands out work.
+    if (bind.delete_sets || bind.delete_data)
+      throw sirius::internal_exception(
+        "[iceberg_gpu_ingestible] prepared and eager delete inputs were supplied");
+    _prepared      = bind.declared->declaration->visibility;
+    _prepared_scan = bind.declared->declaration->entry.scan_id;
     return;
   }
   if (bind.delete_sets && bind.delete_data) {
@@ -407,6 +420,31 @@ gpu_ingestible::metadata_scan_task_t iceberg_gpu_ingestible::next_split_provider
   if (_deferred) throw std::logic_error("deferred DV work requires an owning claim");
   auto work = _core.next_split_provider(std::move(resolve));
   if (!work) return {};
+  if (_prepared) {
+    return [this, work = std::move(work), plan = &_core.plan()](
+             scan_manager::preparation_stop_token stop) {
+      if (stop.stop_requested())
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+      auto const sets = delete_sets();
+      auto metadata   = work(stop);
+      auto& file      = dynamic_cast<parquet_file_scan_info&>(*metadata);
+      auto const& set = sets->at(file.file_path);
+      // Positions are file-absolute: they are checked against the whole file as its footer
+      // says it is, whichever of its row groups this scan reads.
+      try {
+        set->validate_file_bounds(file.file_metadata ? file.file_metadata->num_rows : -1);
+      } catch (std::invalid_argument const&) {
+        auto const& bind = static_cast<iceberg_ingestible_table_info const&>(table_info());
+        if (bind.declared && bind.declared->report)
+          bind.declared->report->note(lake::reason::lake_position_bounds, lake::phase::execution);
+        throw lake::lake_scan_error(lake::reason::lake_position_bounds,
+                                    lake::phase::execution,
+                                    "a position delete is outside its data file");
+      }
+      attach_delete_set(file, set, *plan);
+      return metadata;
+    };
+  }
   return [work = std::move(work), sets = _delete_sets, plan = &_core.plan()](
            scan_manager::preparation_stop_token stop) {
     if (stop.stop_requested())
@@ -416,6 +454,23 @@ gpu_ingestible::metadata_scan_task_t iceberg_gpu_ingestible::next_split_provider
     attach_delete_set(file, sets->at(file.file_path), *plan);
     return metadata;
   };
+}
+
+std::shared_ptr<iceberg_delete_sets const> iceberg_gpu_ingestible::delete_sets()
+{
+  if (!_prepared) return _delete_sets;
+  std::lock_guard lock(_prepared_mutex);
+  if (!_delete_sets) {
+    auto sets = _prepared->sets_of(_prepared_scan);
+    if (!sets)
+      throw lake::lake_scan_error(
+        lake::reason::lake_call_order,
+        lake::phase::execution,
+        "a declared scan was read before the position deletes of its build were prepared");
+    _delete_sets = std::move(sets);
+    _prepared->note_first_claim();
+  }
+  return _delete_sets;
 }
 
 gpu_ingestible::metadata_claim iceberg_gpu_ingestible::try_claim_split(io::ioctx_resolver resolve)
@@ -636,8 +691,9 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
     if (_deferred) {
       if (_attempt) expected = _attempt->result(slice.file_index, slice.file_path);
     } else {
-      auto entry = _delete_sets->find(slice.file_path);
-      if (entry != _delete_sets->end()) expected = entry->second;
+      auto const current = delete_sets();
+      auto entry         = current->find(slice.file_path);
+      if (entry != current->end()) expected = entry->second;
     }
     if (!set || set != expected) {
       throw sirius::internal_exception(

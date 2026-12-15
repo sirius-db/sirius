@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 
 namespace duckdb {
@@ -14,7 +15,14 @@ class Connection;
 
 namespace sirius::op::scan::lake {
 struct scan_observer;
+struct lake_limits;
+struct position_limits;
+struct preparation_observer;
 }  // namespace sirius::op::scan::lake
+
+namespace sirius::scan_manager {
+struct reservation_provider;
+}  // namespace sirius::scan_manager
 
 namespace sirius::ffi {
 class Context;
@@ -76,5 +84,20 @@ void set_context_lake_observer(Context& context,
 
 /// The bytes the declaring calls of `fragment` copied into buffers of their own.
 [[nodiscard]] std::uint64_t declared_bytes_copied(const Fragment& fragment);
+
+/// Position limits apply at prepare(), declaration limits at build().
+void set_lake_position_limits(Fragment& fragment, op::scan::lake::position_limits const& limits);
+void set_lake_limits(Fragment& fragment, op::scan::lake::lake_limits const& limits);
+void set_lake_preparation_observer(Fragment& fragment,
+                                   std::shared_ptr<op::scan::lake::preparation_observer> observer);
+/// Cancels preparation only, up to the final stop check.
+void set_lake_stop_token(Fragment& fragment, std::stop_token stop);
+/// Overrides retained positions only. The reader still uses the engine's host space.
+void set_lake_reservation_provider(Fragment& fragment,
+                                   std::shared_ptr<scan_manager::reservation_provider> provider);
+/// Row groups are numbered from zero across sidecars in first-declaration order.
+void fail_lake_sidecar_read_at(Fragment& fragment, std::uint64_t chunk_index);
+/// Holds the last-use fence, delaying both publication and failure cleanup.
+[[nodiscard]] std::shared_ptr<void> hold_lake_last_use(Fragment& fragment);
 
 }  // namespace sirius::ffi::testing

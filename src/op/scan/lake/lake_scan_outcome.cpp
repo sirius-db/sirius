@@ -88,6 +88,16 @@ constexpr std::array catalog{
   SIRIUS_LAKE_REASON(lake_arrow_import, failed),
   SIRIUS_LAKE_REASON(lake_arrow_drain, failed),
   SIRIUS_LAKE_REASON(lake_runtime_unavailable, failed),
+  SIRIUS_LAKE_REASON(lake_position_budget, unsupported),
+  SIRIUS_LAKE_REASON(lake_reservation_denied, failed),
+  SIRIUS_LAKE_REASON(lake_position_file_format, failed),
+  SIRIUS_LAKE_REASON(lake_position_file_corrupt, failed),
+  SIRIUS_LAKE_REASON(lake_position_file_schema, failed),
+  SIRIUS_LAKE_REASON(lake_position_null_path, failed),
+  SIRIUS_LAKE_REASON(lake_position_null_pos, failed),
+  SIRIUS_LAKE_REASON(lake_position_negative, failed),
+  SIRIUS_LAKE_REASON(lake_position_bounds, failed),
+  SIRIUS_LAKE_REASON(lake_preparation_shape, unsupported),
 };
 #undef SIRIUS_LAKE_REASON
 // The catalog lists every reason, and reason_count is its last number.

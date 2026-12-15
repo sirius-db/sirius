@@ -444,6 +444,8 @@ set(TEST_SOURCES
     test/cpp/scan/test_gpu_decode_strings.cpp
     test/cpp/scan/test_host_keep_mask.cpp
     test/cpp/scan/test_key_range_pruning.cpp
+    test/cpp/scan/test_lake_position_deletes.cpp
+    test/cpp/scan/test_lake_position_deletes_observed.cpp
     test/cpp/scan/test_lake_scan_iceberg.cpp
     test/cpp/scan/test_lake_scan_request.cpp
     test/cpp/scan/test_lake_scan_source.cpp

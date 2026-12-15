@@ -100,6 +100,7 @@ set(SIRIUS_LINK_LIBRARIES
     simpatico
     PkgConfig::LIBURING
     OpenSSL::Crypto
+    ZLIB::ZLIB
     absl::any_invocable
     ${SIRIUS_PLAN_BUILDER_LIBRARIES}
     # NVML: the NIXL fabric checks peer access between GPUs other processes own.

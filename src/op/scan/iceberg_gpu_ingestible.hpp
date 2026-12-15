@@ -20,7 +20,9 @@
 #include <op/scan/iceberg_metadata_reader.hpp>
 #include <op/scan/parquet_gpu_ingestible.hpp>
 
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -29,6 +31,9 @@
 namespace sirius::op::scan {
 class iceberg_dv_preparation;
 class iceberg_dv_attempt;
+namespace lake {
+class position_visibility;
+}
 
 /**
  * @brief Parquet bind data plus the table's materialized Iceberg delete data.
@@ -149,7 +154,12 @@ class iceberg_gpu_ingestible : public gpu_ingestible {
   /// The delete-map key for a path the scan reads; the path itself when they already agree.
   [[nodiscard]] std::string const& delete_key_for(std::string const& scan_path) const;
 
+  [[nodiscard]] std::shared_ptr<iceberg_delete_sets const> delete_sets();
+
   std::shared_ptr<iceberg_delete_sets const> _delete_sets;
+  std::shared_ptr<lake::position_visibility const> _prepared;
+  std::int64_t _prepared_scan = -1;
+  std::mutex _prepared_mutex;
   /// Owner of the equality-delete groups; null when the table has no equality deletes.
   std::shared_ptr<const IcebergDeleteData> _equality_data;
   /// Per equality-delete group: decoded-batch positions of its key columns, in key order.

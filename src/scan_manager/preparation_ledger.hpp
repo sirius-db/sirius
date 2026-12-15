@@ -85,6 +85,10 @@ class reservation_backing {
     auto allocation = allocate(bytes);
     return {{allocation.data}, bytes, std::move(allocation.owner)};
   }
+  virtual backing_allocation allocate_workspace(uint64_t grant_bytes)
+  {
+    return allocate(grant_bytes);
+  }
 };
 struct reservation_grant {
   uint64_t bytes;
@@ -220,6 +224,7 @@ class w_permit {
 class charging_allocator {
  public:
   charged_block allocate(uint64_t bytes);
+  charged_block allocate_workspace(uint64_t grant_bytes);
   charged_block allocate_retained(uint64_t bytes);
   // Same charge as the forms above, without requiring the backing's blocks to be adjacent.
   charged_blocks allocate_blocks(uint64_t bytes);
@@ -228,11 +233,11 @@ class charging_allocator {
  private:
   friend class preparation_ledger;
   explicit charging_allocator(std::weak_ptr<permit_state> state) : state_(std::move(state)) {}
-  template <typename Block>
+  template <typename Block, auto Allocate>
   Block allocate_impl(uint64_t, bool retained);
   // Take the memory for one result form; returns its physical owner.
-  static std::shared_ptr<void> acquire(reservation_backing&, uint64_t bytes, charged_block&);
-  static std::shared_ptr<void> acquire(reservation_backing&, uint64_t bytes, charged_blocks&);
+  static std::shared_ptr<void> acquire(backing_allocation, charged_block&);
+  static std::shared_ptr<void> acquire(backing_blocks, charged_blocks&);
   std::weak_ptr<permit_state> state_;
 };
 class preparation_ledger {

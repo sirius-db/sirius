@@ -40,6 +40,8 @@ class ClientContext;
 
 namespace sirius::op::scan::lake {
 
+class position_visibility;
+
 struct declared_scan {
   std::int64_t scan_id = -1;  ///< 0 to INT64_MAX: what the marker's BIGINT argument can name.
   std::shared_ptr<lake::request const> value;
@@ -102,6 +104,9 @@ struct declare_options {
   std::stop_token stop;
   /// For tests: the routes to treat as available.
   route_capabilities capabilities;
+  /// Where the scans of this batch find the visibility of their files once the build's
+  /// position deletes are prepared. Null for a batch that lists no delete.
+  std::shared_ptr<position_visibility const> visibility;
 };
 
 /// A declaration with its observer, as one bind took them. A statement holds it from its bind
@@ -111,6 +116,7 @@ struct bound_declaration {
   std::shared_ptr<scan_observer> observer;    ///< May be null.
   std::shared_ptr<route_table const> routes;  ///< Of every location of the declaration's batch.
   std::stop_token stop;
+  std::shared_ptr<position_visibility const> visibility;  ///< May be null.
 };
 
 /// The cause a failing statement reports for the declared scans it reads: the first one noted.

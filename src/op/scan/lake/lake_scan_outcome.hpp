@@ -91,6 +91,16 @@ enum class reason : std::uint16_t {
   lake_arrow_import,
   lake_arrow_drain,
   lake_runtime_unavailable,
+  lake_position_budget,
+  lake_reservation_denied,
+  lake_position_file_format,
+  lake_position_file_corrupt,
+  lake_position_file_schema,
+  lake_position_null_path,
+  lake_position_null_pos,
+  lake_position_negative,
+  lake_position_bounds,
+  lake_preparation_shape,
 };
 
 [[nodiscard]] outcome_class class_of(reason) noexcept;
@@ -100,7 +110,7 @@ enum class reason : std::uint16_t {
 [[nodiscard]] std::span<reason const> all_reasons() noexcept;
 /// How many reasons there are: they are numbered from 1 without a gap.
 inline constexpr std::size_t reason_count =
-  static_cast<std::size_t>(reason::lake_runtime_unavailable);
+  static_cast<std::size_t>(reason::lake_preparation_shape);
 
 struct outcome {
   outcome_class cls;

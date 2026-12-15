@@ -50,6 +50,7 @@
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/iceberg_gpu_ingestible.hpp"
+#include "op/scan/lake/lake_position_deletes.hpp"
 #include "op/scan/lake/lake_store_route.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
@@ -2312,20 +2313,16 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
     // of its store under an id that no configuration of the connection has.
     auto const& route = routes->binding_for(file.location);
     std::string endpoint;
-    if (route.local) {
-      info->resolved_file_paths.push_back(sirius::op::scan::lake::local_path_of(file.location));
-    } else {
+    auto path = sirius::op::scan::lake::read_path_of(*routes, file.location);
+    if (!route.local) {
       auto const& config = routes->stores()->io_config_of(route.store_index);
       endpoint           = config->endpoint;
-      // The binding matched the scheme in any case; the backend names it in lower case.
-      auto path = file.location;
-      path.replace(0, 5, "s3://");
       info->s3_configs.insert_or_assign(
         path,
         // The id is unused: a route's context is kept by its entry's configuration object.
         sirius::io::scoped_object_store_configs::snapshot{0, config});
-      info->resolved_file_paths.push_back(std::move(path));
     }
+    info->resolved_file_paths.push_back(std::move(path));
     declared->file_bytes.push_back(file.size);
     declared->strong_tags.push_back(file.version ? file.version->value : std::string{});
     declared->locations.push_back(file.location);
@@ -2389,18 +2386,19 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
                                   std::move(wanted),
                                   field_mapping_scope::top_level_scalars));
     };
-    for (auto const& file : request.files()) {
-      if (file.visibility != lake::visibility::proved_empty)
-        throw duckdb::InternalException(
-          "sirius_lake_scan reached its lowering with a file whose deletes this build does not "
-          "read");
-    }
     // Delete sets already use scan paths. Suffix matching could conflate distinct files.
     iceberg_info->table_path        = std::string(k_lake_scan_function);
     iceberg_info->exact_delete_keys = true;
-    auto& sets                      = iceberg_info->delete_sets.emplace();
-    for (auto const& path : info->resolved_file_paths)
-      sets.emplace(path, std::make_shared<iceberg_delete_set const>(path));
+    if (!bind->declaration->visibility) {
+      for (auto const& file : request.files()) {
+        if (file.visibility != lake::visibility::proved_empty)
+          throw duckdb::InternalException(
+            "sirius_lake_scan reached its lowering with a listed delete and no preparation");
+      }
+      auto& sets = iceberg_info->delete_sets.emplace();
+      for (auto const& path : info->resolved_file_paths)
+        sets.emplace(path, std::make_shared<iceberg_delete_set const>(path));
+    }
     leaf =
       make_gpu_scan_leaf(std::move(iceberg_info), scan, op_params, mode, sirius_ctx.get(), context);
   } else {

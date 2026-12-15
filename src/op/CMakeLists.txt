@@ -57,6 +57,9 @@ target_sources(
           scan/table_scan/bound_read_view.cpp
           scan/table_scan/field_mapper.cpp
           scan/table_scan/parquet_physical_profile.cpp
+          scan/lake/lake_position_deletes.cpp
+          scan/lake/lake_position_reader.cpp
+          scan/lake/lake_position_pages.cpp
           scan/lake/lake_scan_catalog.cpp
           scan/lake/lake_scan_outcome.cpp
           scan/lake/lake_scan_request.cpp
@@ -120,5 +123,13 @@ target_sources(
           partition/crc32_partition_hash.cu
           replicate/gpu_replicate_impl.cu
           scan/equality_delete_mask.cu)
+
+set_source_files_properties(
+  "${CMAKE_CURRENT_SOURCE_DIR}/scan/lake/lake_position_pages.cpp"
+  TARGET_DIRECTORY sirius_objects
+  PROPERTIES
+    INCLUDE_DIRECTORIES
+    "${SIRIUS_DUCKDB_SOURCE_DIR}/third_party;${SIRIUS_DUCKDB_SOURCE_DIR}/third_party/brotli/include"
+    COMPILE_DEFINITIONS ZSTD_STATIC_LINKING_ONLY)
 
 add_subdirectory(scan/arrow)
