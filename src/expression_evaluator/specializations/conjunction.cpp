@@ -60,6 +60,22 @@ cudf::binary_operator conjunction_op_to_binary(sirius::ast::conjunction::kind op
   }
 }
 
+// Consecutive ANDs belong to one scan filter set. Stop at OR so its operands keep their order.
+void collect_scan_filters(sirius::ast::conjunction const& filters,
+                          std::vector<sirius::ast::node const*>& waiting)
+{
+  for (auto const& filter : filters.children) {
+    if (filter->holds<sirius::ast::conjunction>()) {
+      auto const& nested = filter->get<sirius::ast::conjunction>();
+      if (nested.op == sirius::ast::conjunction::kind::op_and && !nested.children.empty()) {
+        collect_scan_filters(nested, waiting);
+        continue;
+      }
+    }
+    waiting.push_back(filter.get());
+  }
+}
+
 }  // namespace
 
 evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& alt,
@@ -211,9 +227,7 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_filter_set_selectiv
   // every filter still waiting raises, DuckDB raises in every order too.
   std::vector<sirius::ast::node const*> waiting;
   waiting.reserve(alt.children.size());
-  for (auto const& filter : alt.children) {
-    waiting.push_back(filter.get());
-  }
+  collect_scan_filters(alt, waiting);
   // The rows every filter that ran kept, a null-free BOOL8 column over all input rows; empty
   // while that is every row.
   std::unique_ptr<cudf::column> kept;

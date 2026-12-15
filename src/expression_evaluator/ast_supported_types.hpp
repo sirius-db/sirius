@@ -43,15 +43,25 @@ inline constexpr std::array<duckdb::LogicalTypeId, 3> supported_ast_cast_types{
 inline constexpr std::array<sirius::type_id, 3> supported_ast_cast_types_native{
   {sirius::type_id::UBIGINT, sirius::type_id::BIGINT, sirius::type_id::DOUBLE}};
 
-/// Whether a semantic CAST of @p source to @p target lowers to one cuDF AST op. The AST's integer
-/// casts wrap, and DECIMAL-to-integer casts also require rounding. Fixed-point sources therefore
-/// lower only to DOUBLE; integer targets go through the checked materialized conversion.
+/// Only casts whose SQL semantics match one cuDF AST operation may be fused. Integer targets
+/// require materialization unless every source value fits: the AST truncates floating inputs
+/// and wraps out-of-range values, bypassing rounding and CAST/TRY_CAST range checks.
 [[nodiscard]] inline bool ast_supports_cast(logical_type const& source, logical_type const& target)
 {
-  auto const supported = std::find(supported_ast_cast_types_native.begin(),
-                                   supported_ast_cast_types_native.end(),
-                                   target.id()) != supported_ast_cast_types_native.end();
-  return supported && (!source.has_fixed_point_carrier() || target.id() == type_id::DOUBLE);
+  if (target.id() == type_id::DOUBLE) { return true; }
+  if (target.id() != type_id::BIGINT && target.id() != type_id::UBIGINT) { return false; }
+  switch (source.id()) {
+    case type_id::BOOLEAN:
+    case type_id::UTINYINT:
+    case type_id::USMALLINT:
+    case type_id::UINTEGER: return true;
+    case type_id::TINYINT:
+    case type_id::SMALLINT:
+    case type_id::INTEGER:
+    case type_id::BIGINT: return target.id() == type_id::BIGINT;
+    case type_id::UBIGINT: return target.id() == type_id::UBIGINT;
+    default: return false;
+  }
 }
 
 /// Whether @p call's result or any argument is DECIMAL or HUGEINT. cuDF AST does not enforce
@@ -86,6 +96,17 @@ inline constexpr std::array<sirius::type_id, 3> supported_ast_cast_types_native{
          std::ranges::any_of(call.arguments(), [](auto const& arg) {
            return is_promoted_integer_type(arg->return_type());
          });
+}
+
+/// Integer +, - and * require overflow checks. Neither a fused evaluator AST nor a
+/// standalone reader/join AST can perform them. HUGEINT uses the fixed-point guard above.
+[[nodiscard]] inline bool needs_checked_arithmetic(ast::function_call const& call)
+{
+  auto const op = call.function();
+  if (op != function_id::add && op != function_id::sub && op != function_id::mul) { return false; }
+  auto const id = call.return_type().id();
+  return is_promoted_integer_type(call.return_type()) || id == type_id::INTEGER ||
+         id == type_id::UINTEGER || id == type_id::BIGINT || id == type_id::UBIGINT;
 }
 
 /// Whether // or % needs row checks before cuDF can execute it. A nonzero constant other than
@@ -126,7 +147,8 @@ inline constexpr std::array<function_id, 6> supported_ast_functions{function_id:
 [[nodiscard]] inline bool ast_supports_function(ast::function_call const& call)
 {
   return !call.date_operation().has_value() && !has_fixed_point_operand(call) &&
-         !has_promoted_integer_operand(call) && !division_requires_check(call) &&
+         !has_promoted_integer_operand(call) && !needs_checked_arithmetic(call) &&
+         !division_requires_check(call) &&
          std::find(supported_ast_functions.begin(),
                    supported_ast_functions.end(),
                    call.function()) != supported_ast_functions.end();

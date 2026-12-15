@@ -242,3 +242,78 @@ TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
     CHECK(collect_rows(*gpu_result) == skipped_case.rows);
   }
 }
+
+TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
+                 "narrow integer arithmetic - sibling wide expressions retain SQL semantics",
+                 "[integration][gpu_execution][narrow_integer_arithmetic]")
+{
+  auto const strategy = GENERATE("materialize", "ast_interpret", "ast_jit");
+  CAPTURE(strategy);
+  run_ok("CREATE TABLE sibling_t(d DOUBLE, i INTEGER, k TINYINT);");
+  run_ok("INSERT INTO sibling_t VALUES (7.75, 0, 8), (0.75, 65536, 8);");
+  run_ok("CHECKPOINT;");
+  run_ok("COPY sibling_t TO " + dir.file_literal("siblings.parquet") + " (FORMAT PARQUET);");
+  use_strategy(strategy);
+  for (auto const& source :
+       {std::string("sibling_t"), "read_parquet(" + dir.file_literal("siblings.parquet") + ")"}) {
+    CAPTURE(source);
+    for (auto const* target : {"BIGINT", "UBIGINT"}) {
+      expect_result_matches_cpu(
+        "SELECT d FROM " + source + " WHERE d::" + target + " % 8 = 0 AND k % 8 = 0",
+        sirius::test::execution_path::gpu);
+    }
+    run_ok("SET enable_duckdb_fallback = true;");
+    expect_error_matches_cpu("SELECT i FROM " + source + " WHERE i*i = 0 AND k % 8 = 0",
+                             sirius::test::execution_path::cpu_replay);
+    run_ok("SET enable_duckdb_fallback = false;");
+    auto const result = con->Query("SELECT i FROM " + source + " WHERE i*i = 0 AND k % 8 = 0");
+    REQUIRE(result->HasError());
+    CHECK(result->GetError().find("Overflow in multiplication of INT32") != std::string::npos);
+  }
+}
+
+TEST_CASE_METHOD(NarrowIntegerArithmeticFixture,
+                 "wide integer arithmetic cannot wrap beside a narrow scan filter",
+                 "[integration][gpu_execution][narrow_integer_arithmetic][wide_arithmetic]")
+{
+  auto const strategy = GENERATE("materialize", "ast_interpret", "ast_jit");
+  CAPTURE(strategy);
+  run_ok(
+    "CREATE TABLE wide_ops(b BIGINT, m BIGINT, u UINTEGER, v UINTEGER, "
+    "ub UBIGINT, w UBIGINT, k TINYINT);");
+  run_ok(
+    "INSERT INTO wide_ops VALUES (0,0,0,0,0,0,8), (4294967296,0,65536,0,4294967296,0,8), "
+    "(9223372036854775807,2,4294967295,0,18446744073709551615,0,8), "
+    "(-9223372036854775808,1,0,2,0,2,8);");
+  run_ok("CHECKPOINT;");
+  run_ok("COPY wide_ops TO " + dir.file_literal("wide_ops.parquet") + " (FORMAT PARQUET);");
+  use_strategy(strategy);
+  struct overflow_case {
+    char const* predicate;
+    char const* error;
+  };
+  for (auto const& source :
+       {std::string("wide_ops"), "read_parquet(" + dir.file_literal("wide_ops.parquet") + ")"}) {
+    for (auto const& [predicate, error] :
+         {overflow_case{"b*b = 0", "multiplication of INT64"},
+          overflow_case{"u*u = 0", "multiplication of UINT32"},
+          overflow_case{"ub*ub = 0", "multiplication of UINT64"},
+          overflow_case{"b+b = -2", "addition of INT64"},
+          overflow_case{"u+u = 4294967294", "addition of UINT32"},
+          overflow_case{"ub+ub = 18446744073709551614", "addition of UINT64"},
+          overflow_case{"b-m = 9223372036854775807", "subtraction of INT64"},
+          overflow_case{"u-v = 4294967294", "subtraction of UINT32"},
+          overflow_case{"ub-w = 18446744073709551614", "subtraction of UINT64"},
+          // A wrapped sum of -2 would make the multiplication succeed and match -4.
+          overflow_case{"(b+b)*m = -4", "addition of INT64"}}) {
+      CAPTURE(source, predicate);
+      auto const query = "SELECT k FROM " + source + " WHERE " + predicate + " AND k % 8 = 0";
+      run_ok("SET enable_duckdb_fallback = false;");
+      auto const result = con->Query(query);
+      REQUIRE(result->HasError());
+      CHECK(result->GetError().find(std::string("Overflow in ") + error) != std::string::npos);
+      run_ok("SET enable_duckdb_fallback = true;");
+      expect_error_matches_cpu(query, sirius::test::execution_path::cpu_replay);
+    }
+  }
+}

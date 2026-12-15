@@ -582,9 +582,9 @@ TEST_CASE("narrow integer arithmetic - a cast into a 32- or 64-bit integer check
   }
   SECTION("BIGINT and UBIGINT")
   {
-    // The cuDF AST casts into these two types itself, and wraps. Only the materialized
-    // conversion checks them.
-    auto const strategy               = expression_evaluator_strategy::MATERIALIZE;
+    auto const strategy               = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                   expression_evaluator_strategy::AST_INTERPRET,
+                                   expression_evaluator_strategy::AST_JIT);
     constexpr uint64_t int64_greatest = std::numeric_limits<int64_t>::max();
     CHECK(try_cast_fits<uint64_t>(std::vector<int64_t>{-1, 0, std::numeric_limits<int64_t>::max()},
                                   strategy) == valids{false, true, true});
@@ -664,6 +664,30 @@ TEMPLATE_TEST_CASE(
     CHECK_THROWS_WITH(select(*both(kept_is(0), value_or_square(values.back()))), overflow);
     CHECK_THROWS_WITH(select(*both(value_or_square(values.back()), kept_is(0))), overflow);
   }
+  SECTION("a nested AND joins the scan filters but keeps written order inside OR or FILTER")
+  {
+    // The outer comparison passes both rows. Only the nested #1 = 1 excludes the overflow.
+    auto const nested = [&] { return both(value_or_square(values.back()), kept_is(1)); };
+    auto const all    = [] {
+      return make_cmp(
+        comparison_type::ge, make_ref_typed(1, sql_type<TestType>()), literal(TestType{0}));
+    };
+    auto const predicate = both(all(), nested());
+    CHECK(select(*predicate) == std::vector<TestType>{values.back()});
+
+    sirius::expression_evaluator filter(*predicate,
+                                        cudf::get_current_device_resource_ref(),
+                                        cudf::get_default_stream(),
+                                        sirius::expression_query_policy{strategy});
+    filter.enable_short_circuit();
+    CHECK_THROWS_WITH(filter.select(input), overflow);
+
+    std::vector<std::unique_ptr<ast_node>> operands;
+    operands.push_back(nested());
+    operands.push_back(kept_is(0));
+    auto disjunction = make_conj(sirius::ast::conjunction::kind::op_or, std::move(operands));
+    CHECK_THROWS_WITH(select(*both(all(), std::move(disjunction))), overflow);
+  }
 }
 
 TEMPLATE_TEST_CASE("narrow integer arithmetic - the standalone translator declines it",
@@ -685,4 +709,132 @@ TEMPLATE_TEST_CASE("narrow integer arithmetic - the standalone translator declin
   sirius::gpu_expression_translator translator(cudf::get_default_stream(),
                                                cudf::get_current_device_resource_ref());
   CHECK_FALSE(translator.translate_expression(*expr).has_value());
+}
+
+TEST_CASE("INTEGER arithmetic - widened results are checked before narrowing",
+          "[expression_evaluator][narrow_integer_arithmetic]")
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  auto const function = GENERATE(function_id::add, function_id::sub, function_id::mul);
+  CAPTURE(strategy, function);
+  auto const limit = limit_case_for<int32_t>(function);
+  auto const expr  = arithmetic<int32_t>(function, reference<int32_t>(), literal(limit.operand));
+  auto const valid = evaluate(*expr, table_of(limit.in_range)->view(), strategy);
+  std::vector<int32_t> expected;
+  for (auto value : limit.in_range) {
+    expected.push_back(apply(function, value, limit.operand));
+  }
+  CHECK(copy_column_to_host<int32_t>(valid->view().column(0)) == expected);
+  CHECK_THROWS_AS(
+    evaluate(*expr, table_of(std::vector<int32_t>{limit.overflowing})->view(), strategy),
+    sirius::invalid_input_exception);
+  auto const nullable = table_with_null_row(std::vector<int32_t>{limit.overflowing, 0}, 0);
+  auto const result   = evaluate(*expr, nullable->view(), strategy);
+  CHECK(copy_valids_to_host(result->view().column(0)) == std::vector<bool>{false, true});
+  sirius::gpu_expression_translator translator(cudf::get_default_stream(),
+                                               cudf::get_current_device_resource_ref());
+  CHECK_FALSE(translator.translate_expression(*expr).has_value());
+}
+
+TEST_CASE("INTEGER arithmetic - a column square cannot silently wrap to zero",
+          "[expression_evaluator][narrow_integer_arithmetic]")
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  auto const value    = GENERATE(int32_t{65536}, int32_t{-65536});
+  auto const input    = table_of(std::vector<int32_t>{0, value});
+  auto const expr =
+    make_cmp(comparison_type::equal,
+             arithmetic<int32_t>(function_id::mul, reference<int32_t>(), reference<int32_t>()),
+             literal(int32_t{0}));
+  CHECK_THROWS_WITH(evaluate(*expr, input->view(), strategy),
+                    "Overflow in multiplication of INT32");
+}
+
+TEMPLATE_TEST_CASE("integer casts - floating inputs round before entering an enclosing AST",
+                   "[expression_evaluator][narrow_integer_arithmetic]",
+                   int64_t,
+                   uint64_t)
+{
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  auto const try_cast = GENERATE(false, true);
+  // A comparison forces AST mode on its child cast under both cuDF AST strategies.
+  auto const expr   = make_cmp(comparison_type::equal,
+                             make_cast(reference<double>(), sql_type<TestType>(), try_cast),
+                             literal(TestType{8}));
+  auto const input  = table_of(std::vector<double>{7.75, 0.75, 8.5, 7.5});
+  auto const result = evaluate(*expr, input->view(), strategy);
+  CHECK(copy_bool_column_to_host(result->view().column(0)) == std::vector<uint8_t>{1, 0, 1, 1});
+  sirius::gpu_expression_translator translator(cudf::get_default_stream(),
+                                               cudf::get_current_device_resource_ref());
+  CHECK_FALSE(translator.translate_expression(*expr).has_value());
+  auto const invalid = table_of(std::vector<double>{
+    std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN(), 1e30});
+  auto const cast    = make_cast(reference<double>(), sql_type<TestType>(), try_cast);
+  if (try_cast) {
+    auto const nulls = evaluate(*cast, invalid->view(), strategy);
+    CHECK(copy_valids_to_host(nulls->view().column(0)) == std::vector<bool>{false, false, false});
+  } else {
+    CHECK_THROWS_AS(evaluate(*cast, invalid->view(), strategy), sirius::invalid_input_exception);
+  }
+}
+
+TEMPLATE_TEST_CASE("wide integer arithmetic checks valid pairs without wrapping",
+                   "[expression_evaluator][narrow_integer_arithmetic][wide_arithmetic]",
+                   int64_t,
+                   uint32_t,
+                   uint64_t)
+{
+  using T             = TestType;
+  auto const strategy = GENERATE(expression_evaluator_strategy::MATERIALIZE,
+                                 expression_evaluator_strategy::AST_INTERPRET,
+                                 expression_evaluator_strategy::AST_JIT);
+  CAPTURE(strategy);
+  constexpr auto high = std::numeric_limits<T>::max();
+  constexpr auto low  = std::numeric_limits<T>::min();
+  auto const square   = arithmetic<T>(function_id::mul, reference<T>(), reference<T>());
+  sirius::gpu_expression_translator translator(cudf::get_default_stream(),
+                                               cudf::get_current_device_resource_ref());
+  for (auto const op : {function_id::add, function_id::sub}) {
+    CAPTURE(op);
+    auto const edge = limit_case_for<T>(op);
+    auto const expr = arithmetic<T>(op, reference<T>(), literal(edge.operand));
+    CHECK_FALSE(translator.translate_expression(*expr).has_value());
+    auto const values = std::vector<T>{edge.in_range.front(), edge.overflowing};
+    CHECK_THROWS_AS(evaluate(*expr, table_of(values)->view(), strategy),
+                    sirius::invalid_input_exception);
+    auto const valid = evaluate(*expr, table_with_null_row(values, 1)->view(), strategy);
+    CHECK(copy_valids_to_host(valid->view().column(0)) == std::vector<bool>{true, false});
+    CHECK(copy_column_to_host<T>(valid->view().column(0))[0] ==
+          (op == function_id::add ? high : low));
+  }
+  CHECK_FALSE(translator.translate_expression(*square).has_value());
+  // The square is one past the unsigned maximum, so even a UINT64 intermediate can wrap.
+  constexpr T root = T{1} << (sizeof(T) * 4);
+  auto const input = table_of(std::vector<T>{0, root});
+  CHECK_THROWS_AS(evaluate(*square, input->view(), strategy), sirius::invalid_input_exception);
+  auto const nullable = table_with_null_row(std::vector<T>{root, 3}, 0);
+  auto const valid    = evaluate(*square, nullable->view(), strategy);
+  CHECK(copy_valids_to_host(valid->view().column(0)) == std::vector<bool>{false, true});
+  CHECK(copy_column_to_host<T>(valid->view().column(0))[1] == T{9});
+
+  auto const limits = table_of(std::vector<T>{low, high});
+  for (bool scalar_left : {false, true}) {
+    auto const times = [&](T scalar) {
+      auto expr = scalar_left ? arithmetic<T>(function_id::mul, literal(scalar), reference<T>())
+                              : arithmetic<T>(function_id::mul, reference<T>(), literal(scalar));
+      return evaluate(*expr, limits->view(), strategy);
+    };
+    CHECK(copy_column_to_host<T>(times(T{1})->view().column(0)) == std::vector<T>{low, high});
+    CHECK(copy_column_to_host<T>(times(T{0})->view().column(0)) == std::vector<T>{0, 0});
+    CHECK_THROWS_AS(times(T{2}), sirius::invalid_input_exception);
+    if constexpr (std::is_signed_v<T>) {
+      CHECK_THROWS_AS(times(T{-1}), sirius::invalid_input_exception);
+    }
+  }
 }

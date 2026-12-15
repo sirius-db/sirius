@@ -760,8 +760,8 @@ struct poison_scope_test {
 
   /**
    * Requires that evaluating @p expressions over @p input raises nothing and gives the values of
-   * `MATERIALIZE`, which wraps a guarded operation on the rows its guard excludes and discards the
-   * result. test_gpu_execution_sql_errors.cpp compares such expressions with DuckDB.
+   * `MATERIALIZE`, which retries guarded operations on selected rows if they raise.
+   * test_gpu_execution_sql_errors.cpp compares such expressions with DuckDB.
    */
   void require_no_raise(auto const& expressions, cudf::table_view const& input) const
   {
@@ -1161,16 +1161,16 @@ struct filter_set_test : poison_scope_test {
    * Requires that the Filter Set @p predicate raises nothing over @p input and selects the rows
    * that `MATERIALIZE` selects.
    *
-   * `MATERIALIZE` wraps an overflowing sum but raises for a zero divisor. Every Filter Set here
-   * that divides does so in its first filter, on rows a later filter excludes, so the oracle
-   * short-circuits the filters in reverse order, which selects the same rows.
+   * In these inputs every clean row has b = 7 and every poisoned row is excluded by the
+   * predicate and has b = INT32_MAX. Guard the oracle with b < 100 so checked operations
+   * only run on clean rows, regardless of filter order.
    */
   void require_selects(ast_node const& predicate, cudf::table_view const& input) const
   {
     std::array<cudf::size_type, 2> const output{1, 3};
-    auto const reversed = sirius::ast::clone(predicate);
-    std::ranges::reverse(reversed->get<sirius::ast::conjunction>().children);
-    exp_executor oracle(*reversed, mr, stream, materialize_policy);
+    auto const guarded = conjunction_of(
+      sirius::ast::conjunction::kind::op_and, b_is_small(), sirius::ast::clone(predicate));
+    exp_executor oracle(*guarded, mr, stream, materialize_policy);
     oracle.enable_short_circuit();
     std::unique_ptr<cudf::column> expected_survivors;
     auto const expected_projection =
