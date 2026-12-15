@@ -294,11 +294,14 @@ target_compile_definitions(
 # sirius_distributed_unittest — the tests a change to distributed execution is
 # checked with, as a binary of their own: a header edit then compiles about 60
 # test objects and not all of sirius_unittest. A test file joins when one of its
-# cases carries one of the tags below; the first five files are what they share.
+# cases carries one of the tags below or it provides shared test coverage.
 # -----------------------------------------------------------------------------
 set(_distributed_test_sources
-    test/cpp/unittest.cpp test/cpp/utils/pipeline_conversion_test_utils.cpp
-    test/cpp/utils/s3_backend.cpp test/cpp/utils/sirius_test_env.cpp
+    test/cpp/config/test_public_execution_internal.cpp
+    test/cpp/unittest.cpp
+    test/cpp/utils/pipeline_conversion_test_utils.cpp
+    test/cpp/utils/s3_backend.cpp
+    test/cpp/utils/sirius_test_env.cpp
     test/cpp/utils/utils.cpp)
 foreach(_source IN LISTS TEST_SOURCES)
   file(

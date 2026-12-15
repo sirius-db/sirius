@@ -1414,6 +1414,9 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
     throw;
   } catch (std::logic_error const&) {
     throw;
+  } catch (cucascade::io::descriptor_mismatch_error const&) {
+    // The outer task handler records descriptor mismatches and preserves their I/O category.
+    throw;
   } catch (cucascade::io::object_changed_error const&) {
     // Preserve the typed identity failure for the outer task handler.
     throw;
@@ -1429,6 +1432,11 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
         "table's data-file footers (" +
           std::string(error.what()) +
           "), so the files could not be proven to carry the table's current schema");
+    }
+    if (_info->validate_declared_schema) {
+      throw transparent::classified_execution_error(
+        transparent::late_failure_cause::physical_input,
+        "Parquet scan '" + file_path + "': " + error.what());
     }
     throw;
   }
