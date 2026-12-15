@@ -690,6 +690,12 @@ impl From<native::Plan> for Plan {
 }
 
 impl Plan {
+    /// Borrow the owning handle used by the public execution bindings.
+    #[doc(hidden)]
+    pub fn as_native(&self) -> &native::Plan {
+        &self.0
+    }
+
     /// Transfer this owning native reference to the caller. The caller must release it
     /// with `sirius_plan_release` exactly once.
     #[doc(hidden)]
