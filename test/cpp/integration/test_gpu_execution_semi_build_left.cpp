@@ -207,6 +207,15 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
   REQUIRE(kept_build_joins(*con, query("", "kept0.parquet")) == 1);
   // Transparent execution plans a copy whose bind no longer has an open reader.
   REQUIRE(kept_build_joins(*con, query("", "kept0.parquet"), true) == 1);
+  // Supplying facts for k leaves id's endpoints with the reader and its cached copy.
+  auto const partial =
+    query(", column_statistics := MAP {'k': MAP {'null_count': '0'}}", "kept0.parquet");
+  REQUIRE(kept_build_joins(*con, partial) == 1);
+  REQUIRE(kept_build_joins(*con, partial, true) == 1);
+  // Facts supplied for id itself still take precedence, even without min and max.
+  auto const no_bounds =
+    query(", column_statistics := MAP {'id': MAP {'null_count': '0'}}", "kept0.parquet");
+  REQUIRE(kept_build_joins(*con, no_bounds, true) == 0);
   // Without the footers only the supplied statistics give the range's share.
   run_ok("SET parquet_footer_statistics=false");
   REQUIRE(kept_build_joins(*con, query("")) == 0);

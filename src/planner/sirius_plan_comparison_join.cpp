@@ -541,7 +541,9 @@ static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext
     if (statistics) {
       if (statistics->GetType() != type) { return std::nullopt; }
       bounds = transparent::bounds_of(*statistics);
-    } else if (bind->file_options.column_statistics.IsNull()) {
+    } else {
+      // The callback checks supplied statistics per column. Facts about a different
+      // column do not replace this one's endpoints.
       bounds = transparent::parquet_scan_bounds(get, column);
     }
     if (!bounds) { return std::nullopt; }
