@@ -30,12 +30,14 @@ sirius_physical_window_index::sirius_physical_window_index(
   std::size_t estimated_cardinality,
   window_key_spec key_spec,
   std::vector<std::optional<cudf::data_type>> restore_key_types,
-  std::shared_ptr<window_range_index> range_index)
+  std::shared_ptr<window_range_index> range_index,
+  std::optional<framed_window_plan> carry_plan)
   : sirius_physical_operator(TYPE, std::move(types), estimated_cardinality),
     _key_spec(std::move(key_spec)),
     _key_columns(_key_spec.columns()),
     _restore_key_types(std::move(restore_key_types)),
-    _range_index(std::move(range_index))
+    _range_index(std::move(range_index)),
+    _carry_plan(std::move(carry_plan))
 {
   if (!_range_index) {
     throw std::invalid_argument("[sirius_physical_window_index] range index must not be null");
@@ -87,11 +89,16 @@ std::unique_ptr<operator_data> sirius_physical_window_index::execute(
   auto [first_key, last_key] =
     extract_endpoint_keys(table, _key_columns, 0, rows, stream, mr, _restore_key_types);
 
-  _range_index->record({position,
-                        rows,
-                        batch.get_data()->get_size_in_bytes(),
-                        std::move(first_key),
-                        std::move(last_key)});
+  window_range_descriptor descriptor{position,
+                                     rows,
+                                     batch.get_data()->get_size_in_bytes(),
+                                     std::move(first_key),
+                                     std::move(last_key)};
+  if (_carry_plan) {
+    descriptor.boundary_states =
+      summarize_window_boundaries(*_carry_plan, descriptor, table, stream, mr);
+  }
+  _range_index->record(std::move(descriptor));
 
   return std::make_unique<pipelineable_operator_data>(input.get_data_batches(), position);
 }

@@ -1005,3 +1005,36 @@ TEST_CASE(
     }
   }
 }
+
+TEST_CASE("Window carries reset at partition boundaries", "[window_index][window_carry]")
+{
+  auto const i32 = cudf::data_type{cudf::type_id::INT32};
+  auto const i64 = cudf::data_type{cudf::type_id::INT64};
+  auto const key = [i32](int value) {
+    return window_key_tuple{{i32, static_cast<__int128_t>(value)}};
+  };
+  auto const count = [i64](int value) {
+    return window_carry_state{{i64, static_cast<__int128_t>(value)}};
+  };
+
+  framed_window_plan plan;
+  plan.requests.push_back({0, window_aggregate_plan::aggregation::count_all, i64});
+  std::vector<window_range_descriptor> const ranges{
+    {0, 2, 0, key(1), key(1), {count(2), count(2)}},
+    {2, 3, 0, key(1), key(1), {count(3), count(3)}},
+    {5, 7, 0, key(1), key(2), {count(4), count(3)}},
+    {6, 2, 0, key(2), key(2), {count(2), count(2)}},
+    {9, 1, 0, key(3), key(3), {count(1), count(1)}},
+  };
+  auto const carries = scan_window_group_carries(window_key_spec{{0}, {}}, plan, ranges);
+  REQUIRE(carries[0].preceding.empty());
+  REQUIRE(carries[0].following == count(7));
+  REQUIRE(carries[1].preceding == count(2));
+  REQUIRE(carries[1].following == count(4));
+  REQUIRE(carries[2].preceding == count(5));
+  REQUIRE(carries[2].following == count(2));
+  REQUIRE(carries[3].preceding == count(3));
+  REQUIRE(carries[3].following.empty());
+  REQUIRE(carries[4].preceding.empty());
+  REQUIRE(carries[4].following.empty());
+}

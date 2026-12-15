@@ -6,6 +6,7 @@ target_sources(
           aggregate/gpu_aggregate_impl.cpp
           window/aggregate_plan.cpp
           window/aggregate_types.cpp
+          window/carry.cpp
           window/cumulative.cpp
           window/float_extremum.cpp
           window/framed.cpp

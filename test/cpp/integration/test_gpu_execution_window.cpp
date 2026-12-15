@@ -515,6 +515,22 @@ TEST_CASE_METHOD(WindowFixture,
     "UNBOUNDED FOLLOWING) FROM w");
 }
 
+TEST_CASE_METHOD(WindowFixture,
+                 "current-row windows use sorted range carries",
+                 "[integration][gpu_execution][window_sql][window_carry]")
+{
+  run_ok("SET max_sort_partition_bytes=1024");
+  run_ok("SET sort_sample_bytes=1024");
+  compare_window(
+    "SELECT id,avg(v) OVER (PARTITION BY p ORDER BY id ROWS UNBOUNDED PRECEDING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),"
+    "count(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),"
+    "max(s) OVER (PARTITION BY p ORDER BY id ROWS UNBOUNDED PRECEDING),"
+    "min(f) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
+    " FROM w",
+    {1});
+}
+
 TEST_CASE_METHOD(
   WindowFixture,
   "framed SQL windows span sort ranges across straddled groups, peers and unpartitioned inputs",

@@ -2151,7 +2151,7 @@ void insert_gpu_pipeline_operators_recursive(
                                 : op_params.scan_task_batch_size);
       break;
     case sirius::op::SiriusPhysicalOperatorType::WINDOW: {
-      auto const& window = slot->Cast<sirius::op::sirius_physical_window>();
+      auto& window = slot->Cast<sirius::op::sirius_physical_window>();
       std::vector<duckdb::idx_t> keys(window.partition_columns().begin(),
                                       window.partition_columns().end());
       if (window.input_exchange() == sirius::op::window_exchange::sorted) {
@@ -2164,8 +2164,10 @@ void insert_gpu_pipeline_operators_recursive(
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::no));
       } else if (window.input_exchange() == sirius::op::window_exchange::sorted_full_key) {
-        auto range_index  = std::make_shared<sirius::op::window_range_index>();
-        auto indexed_sort = sirius::planner::build_window_sort_exchange(
+        auto range_index   = std::make_shared<sirius::op::window_range_index>();
+        auto const& plan   = *window.framed_plan();
+        bool const carries = sirius::op::can_use_window_carries(plan);
+        auto indexed_sort  = sirius::planner::build_window_sort_exchange(
           std::move(slot->children[0]),
           keys,
           window.order(),
@@ -2173,7 +2175,13 @@ void insert_gpu_pipeline_operators_recursive(
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::yes),
           range_index,
-          window.restore_key_types());
+          window.restore_key_types(),
+          carries ? std::optional{plan} : std::nullopt);
+        if (carries) {
+          window.set_carry_index(std::move(range_index));
+          slot->children[0] = std::move(indexed_sort);
+          break;
+        }
         auto slicer = duckdb::make_uniq<sirius::op::sirius_physical_window_ghost_slice>(
           window.prepared_types(),
           slot->estimated_cardinality,

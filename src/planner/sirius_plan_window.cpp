@@ -886,7 +886,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   std::size_t estimated_cardinality,
   sort_exchange_options options,
   std::shared_ptr<op::window_range_index> range_index,
-  std::vector<std::optional<cudf::data_type>> restore_keys)
+  std::vector<std::optional<cudf::data_type>> restore_keys,
+  std::optional<op::framed_window_plan> carry_plan)
 {
   if (!child) { throw std::invalid_argument("Window exchange requires a prepared child"); }
   if (options.split_equal_keys == op::split_equal_keys::no && partition_slots.empty()) {
@@ -948,7 +949,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
     estimated_cardinality,
     op::window_key_spec{std::move(group_cols), order},
     std::move(restore_keys),
-    std::move(range_index));
+    std::move(range_index),
+    std::move(carry_plan));
   index_op->children.push_back(std::move(merge));
   return index_op;
 }

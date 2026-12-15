@@ -17,6 +17,7 @@
 #include "op/window/framed.hpp"
 
 #include "helper/timestamp_semantics.hpp"
+#include "op/window/carry.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
@@ -602,7 +603,9 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
                                                            cudf::size_type cursor_offset,
                                                            cudf::size_type cursor_rows,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           rmm::device_async_resource_ref mr,
+                                                           window_range_descriptor const* range,
+                                                           window_group_carries const* carries)
 {
   check_input(plan, active_sorted_input);
   auto const num_rows = active_sorted_input.num_rows();
@@ -637,6 +640,8 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
       col = std::make_unique<cudf::column>(view, stream, mr);
     }
   }
+
+  if (carries) { apply_window_group_carries(plan, *range, *carries, results, stream, mr); }
 
   // 3. Make each output from the request results.
   return std::make_unique<cudf::table>(
