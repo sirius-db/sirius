@@ -23,6 +23,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_parquet_sink.hpp"
 #include "op/sirius_physical_streaming_source.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
 
@@ -155,6 +156,12 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
   } catch (duckdb::SiriusRuntimeUnavailableException&) {
     // The caller routes this typed error to the transaction-preserving fallback.
     throw;
+  } catch (query_interrupted const&) {
+    if (auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state"))
+      runtime->get_query_lifecycle_registry().report_failure(std::current_exception(), query_id);
+    duckdb::ErrorData error(duckdb::InterruptException{});
+    sirius_process_error(error, query);
+    return duckdb::make_uniq<duckdb::QueryResult>(std::move(error));
   } catch (std::exception& e) {
     if (auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state"))
       runtime->get_query_lifecycle_registry().report_failure(std::current_exception(), query_id);

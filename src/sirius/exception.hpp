@@ -36,6 +36,12 @@ class exception : public std::runtime_error {
   }
 };
 
+/// Reports cancellation observed by the engine. Frontends translate it to their interrupt type.
+class query_interrupted : public exception {
+ public:
+  query_interrupted() : exception("Query interrupted") {}
+};
+
 class internal_exception : public exception {
  public:
   using exception::exception;

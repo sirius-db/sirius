@@ -27,6 +27,7 @@
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/puffin_reader.hpp"
 #include "scan_manager/preparation_test_support.hpp"
+#include "sirius/exception.hpp"
 #include "yyjson.hpp"
 
 #include <rmm/cuda_device.hpp>
@@ -6542,6 +6543,57 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     CHECK(after.late_replays[cause] == before.late_replays[cause]);
   counters->iceberg_dv_phase_for_testing = {};
   counters->parquet_phase_for_testing    = {};
+  expect_iceberg_rows(sql,
+                      gpu_route::gpu,
+                      {{"apple", "1"},
+                       {"cherry", "3"},
+                       {"elderberry", "5"},
+                       {"apple", "1"},
+                       {"cherry", "3"},
+                       {"elderberry", "5"},
+                       {"apple", "1"},
+                       {"cherry", "3"},
+                       {"elderberry", "5"}});
+}
+
+TEST_CASE_METHOD(
+  GPUExecutionIcebergFixture,
+  "Core scan cancellation returns a DuckDB interrupt without replay and permits reuse",
+  "[integration][scan_preparation][iceberg][core_interrupt]")
+{
+  auto fallback      = GENERATE(false, true);
+  auto explicit_call = GENERATE(false, true);
+  sirius::test::scoped_setting fallback_setting(*con, "enable_duckdb_fallback", fallback);
+  auto state    = sirius::test::get_registered_sirius_context(*con);
+  auto counters = state->physical_counters();
+  preparation_test_state preparation(counters, true);
+  auto reset = reset_after_test(counters->parquet_phase_for_testing);
+  std::atomic<unsigned> observed{0};
+  counters->parquet_phase_for_testing = [&](auto const&, bool footer) {
+    if (footer) {
+      ++observed;
+      throw sirius::query_interrupted{};
+    }
+  };
+  auto sql    = "SELECT fruit, count FROM " + pinned_scan(inventory_fixture("dv_three"));
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  auto result = con->Query(explicit_call ? "CALL gpu_execution('" +
+                                             duckdb::StringUtil::Replace(sql, "'", "''") + "')"
+                                         : sql);
+  REQUIRE(observed > 0);
+  REQUIRE(preparation.routes.size() == 1);
+  CHECK(preparation.routes.front().second);
+  REQUIRE(result);
+  REQUIRE(result->HasError());
+  CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
+  CHECK(state->get_scan_manager().num_active_queries() == 0);
+  auto after = sirius::test::get_transparent_execution_stats(*con);
+  if (!explicit_call) CHECK(after.executions == before.executions + 1);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  CHECK(after.fallbacks == before.fallbacks);
+  for (size_t cause = 0; cause < before.late_replays.size(); ++cause)
+    CHECK(after.late_replays[cause] == before.late_replays[cause]);
+  counters->parquet_phase_for_testing = {};
   expect_iceberg_rows(sql,
                       gpu_route::gpu,
                       {{"apple", "1"},

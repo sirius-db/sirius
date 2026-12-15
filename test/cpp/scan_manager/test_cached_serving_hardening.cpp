@@ -40,6 +40,7 @@
 #include "api/simpatico_codegen.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "scan/fused_scan_filter_test_utils.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
 #include <cudf/column/column.hpp>
@@ -2741,8 +2742,8 @@ TEST_CASE("Cached workers reject a returned batch when connection interruption i
   load_balancing_scan_batch_coalescer::drain_cached_provider(
     provider, connector, stop.get_token(), false, 0, 0, nullptr, false, false, nullptr, 0, gate);
   REQUIRE(failure);
-  CHECK_THROWS_AS(std::rethrow_exception(failure), duckdb::InterruptException);
-  CHECK_THROWS_AS(connector.get_next_split(), duckdb::InterruptException);
+  CHECK_THROWS_AS(std::rethrow_exception(failure), sirius::query_interrupted);
+  CHECK_THROWS_AS(connector.get_next_split(), sirius::query_interrupted);
   CHECK(connector.peek_resident_batches().empty());
   CHECK(provider.scripted.served == (point == cancel_at::before_read ? 0 : 1));
   CHECK(gate->closed);
