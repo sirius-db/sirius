@@ -5,11 +5,14 @@
 #include "c_api/prepare_internal.hpp"
 #include "catch.hpp"
 #include "data/data_batch_utils.hpp"
+#include "pipeline/completion_handler.hpp"
 #include "sirius_context.hpp"
 #include "utils/scoped_temp_directory.hpp"
 
 #include <cuda_runtime_api.h>
 
+#include <core_functions_extension.hpp>
+#include <parquet_extension.hpp>
 #include <sirius-c/arrow.h>
 #include <sirius-c/context/config_builder.h>
 
@@ -17,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -30,6 +34,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" int sirius_test_read_arrow_batch(sirius_batch_reader* reader);
+
 namespace {
 
 template <auto Destroy, class T>
@@ -41,10 +47,15 @@ auto own(T* handle)
 const auto parquet_fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
                              "integration/data/iceberg_eq_seq_number/data/data1.parquet";
 
-auto make_c_context()
+auto make_c_context(std::string_view config_path = {})
 {
   sirius_context_config_builder* builder = nullptr;
-  REQUIRE(sirius_context_config_builder_create(&builder, nullptr) == SIRIUS_SUCCESS);
+  if (config_path.empty()) {
+    REQUIRE(sirius_context_config_builder_create(&builder, nullptr) == SIRIUS_SUCCESS);
+  } else {
+    REQUIRE(sirius_context_config_builder_from_yaml(
+              config_path.data(), config_path.size(), &builder, nullptr) == SIRIUS_SUCCESS);
+  }
   auto owned_builder            = own<sirius_context_config_builder_release>(builder);
   sirius_context_config* config = nullptr;
   REQUIRE(sirius_context_config_builder_build(builder, &config, nullptr) == SIRIUS_SUCCESS);
@@ -91,9 +102,11 @@ auto make_local_bindings()
   return own<sirius_bindings_destroy>(bindings);
 }
 
-auto prepare_c_scan(const sirius_context& context, bool filter_rows = false)
+auto prepare_c_scan(const sirius_context& context,
+                    bool filter_rows                  = false,
+                    const std::filesystem::path& path = parquet_fixture)
 {
-  auto plan                      = make_c_scan_plan(parquet_fixture.native(), filter_rows);
+  auto plan                      = make_c_scan_plan(path.native(), filter_rows);
   auto bindings                  = make_local_bindings();
   sirius_prepared_plan* prepared = nullptr;
   REQUIRE(sirius_context_prepare(&context, plan.get(), bindings.get(), &prepared, nullptr) ==
@@ -213,6 +226,10 @@ TEST_CASE("public execution can be destroyed while queued for admission",
   }
   permit.reset();
   destroyed.get();
+  ArrowArray batch{};
+  CHECK(sirius_batch_reader_next(reader, &batch, nullptr) == SIRIUS_CANCELLED);
+  CHECK(batch.release == nullptr);
+  if (batch.release) batch.release(&batch);
   CHECK(while_permit_held == std::future_status::ready);
   CHECK(runtime.admission_counts().active_queries == 0);
 }
@@ -351,7 +368,7 @@ TEST_CASE("public execution reports a malformed Parquet footer as a source misma
   sirius_batch_reader* reader = nullptr;
   const auto status           = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
   owned_prepared.reset(slot);
-  auto execution = own<sirius_execution_destroy>(started);
+  auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<sirius_batch_reader_destroy>(reader);
   REQUIRE(status == SIRIUS_SUCCESS);
 
@@ -370,15 +387,23 @@ TEST_CASE("public execution reports a malformed Parquet footer as a source misma
 TEST_CASE("public host output reports allocation failure to the reader and execution",
           "[public_context][isolated_context][start]")
 {
-  auto context  = make_c_context();
-  auto prepared = prepare_c_scan(*context);
-  auto observe  = [](const auto&, ::cuda::stream_ref, std::stop_token) { throw std::bad_alloc{}; };
+  auto context           = make_c_context();
+  auto prepared          = prepare_c_scan(*context);
+  const auto fail_buffer = GENERATE(false, true);
+  std::atomic<bool> allocator_called{false};
+  auto observe = [fail_buffer](const auto&, ::cuda::stream_ref, std::stop_token) {
+    if (!fail_buffer) throw std::bad_alloc{};
+  };
+  auto allocate = [&](std::size_t bytes) -> void* {
+    allocator_called.store(true);
+    return fail_buffer ? nullptr : std::malloc(bytes);
+  };
 
   auto* slot                  = prepared.release();
   sirius_execution* started   = nullptr;
   sirius_batch_reader* reader = nullptr;
   const auto status =
-    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
+    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe, allocate);
   prepared.reset(slot);
   auto execution    = own<sirius_execution_destroy>(started);
   auto owned_reader = own<sirius_batch_reader_destroy>(reader);
@@ -390,6 +415,7 @@ TEST_CASE("public host output reports allocation failure to the reader and execu
   auto owned_reader_error    = own<sirius_error_destroy>(reader_error);
   if (batch.release) batch.release(&batch);
   CHECK(read_status == SIRIUS_ALLOCATION_FAILURE);
+  CHECK(allocator_called.load() == fail_buffer);
 
   started = execution.release();
   sirius_execution_report report{1, 1};
@@ -405,4 +431,175 @@ TEST_CASE("public host output reports allocation failure to the reader and execu
   REQUIRE(wait_error != nullptr);
   CHECK(std::string_view(sirius_error_message(reader_error)) ==
         std::string_view(sirius_error_message(wait_error)));
+}
+
+TEST_CASE("public start can count without a result reader",
+          "[public_context][isolated_context][start]")
+{
+  auto context  = make_c_context();
+  auto prepared = prepare_c_scan(*context);
+  std::atomic<bool> allocator_called{false};
+  auto allocate = [&](std::size_t) -> void* {
+    allocator_called.store(true);
+    return nullptr;
+  };
+  auto* slot                = prepared.release();
+  sirius_execution* started = nullptr;
+  const auto status =
+    sirius::c_api::start_observing_batches(&slot, &started, nullptr, nullptr, {}, allocate);
+  prepared.reset(slot);
+  auto execution = own<sirius_execution_destroy>(started);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  started = execution.release();
+  sirius_execution_report report{};
+  const auto result = sirius_execution_wait(&started, &report, nullptr);
+  execution.reset(started);
+  CHECK(result == SIRIUS_SUCCESS);
+  CHECK(report.rows == 3);
+  CHECK(report.batches > 0);
+  CHECK_FALSE(allocator_called.load());
+}
+
+TEST_CASE("public reader preserves a source failure during cancellation",
+          "[public_context][isolated_context][start]")
+{
+  using namespace std::chrono_literals;
+  auto context  = make_c_context();
+  auto prepared = prepare_c_scan(*context);
+  std::promise<void> entered;
+  auto in_sink = entered.get_future();
+  std::once_flag first_batch;
+  auto observe = [&](const auto&, ::cuda::stream_ref, std::stop_token stop) {
+    std::call_once(first_batch, [&] {
+      entered.set_value();
+      std::mutex mutex;
+      std::unique_lock lock(mutex);
+      std::condition_variable_any changed;
+      changed.wait_for(lock, stop, 10s, [] { return false; });
+    });
+  };
+
+  auto* slot                  = prepared.release();
+  sirius_execution* started   = nullptr;
+  sirius_batch_reader* reader = nullptr;
+  const auto status =
+    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
+  prepared.reset(slot);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  REQUIRE(in_sink.wait_for(10s) == std::future_status::ready);
+  // This is the fresh context's first admission. The parked sink holds cleanup
+  // until destroying the execution requests stop.
+  auto completion = context->engine->window_completion(sirius::make_query_id(1));
+  REQUIRE(completion);
+  using namespace sirius::transparent;
+  completion->report_error(std::make_exception_ptr(
+    classified_execution_error(late_failure_cause::physical_input, "test source mismatch")));
+  execution.reset();
+
+  ArrowArray batch{};
+  CHECK(sirius_batch_reader_next(reader, &batch, nullptr) == SIRIUS_SOURCE_MISMATCH);
+  CHECK(batch.release == nullptr);
+  if (batch.release) batch.release(&batch);
+}
+
+TEST_CASE("public host reader drains multiple batches and discards them after failure",
+          "[public_context][isolated_context][start]")
+{
+  const auto fail_second = GENERATE(false, true);
+  int devices            = 0;
+  REQUIRE(cudaGetDeviceCount(&devices) == cudaSuccess);
+  const int gpu_count = fail_second ? 1 : std::min(2, devices);
+  sirius::test::scoped_temp_directory temporary;
+  const auto path     = std::filesystem::path(temporary.directory) / "multi.parquet";
+  const auto settings = std::filesystem::path(temporary.directory) / "scan.yaml";
+  {
+    duckdb::DuckDB db(nullptr);
+    db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+    db.LoadStaticExtension<duckdb::ParquetExtension>();
+    duckdb::Connection connection(db);
+    sirius::test::query(connection,
+                        "COPY (SELECT i AS count FROM range(8192) r(i)) TO '" + path.native() +
+                          "' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 2048)");
+    std::ofstream file(settings);
+    file << "sirius:\n"
+            "  topology: {num_gpus: "
+         << gpu_count
+         << "}\n"
+            "  executor: {pipeline: {num_threads: 1}}\n"
+            "  operator_params: {scan_task_batch_size: 1024}\n";
+    file.close();
+    REQUIRE(file.good());
+  }
+
+  auto context  = make_c_context(settings.native());
+  auto prepared = prepare_c_scan(*context, false, path);
+  std::atomic<int> allocations{0};
+  auto allocate = [&](std::size_t bytes) -> void* {
+    const auto number = allocations.fetch_add(1);
+    return fail_second && number > 0 ? nullptr : std::malloc(bytes);
+  };
+
+  auto* slot                  = prepared.release();
+  sirius_execution* started   = nullptr;
+  sirius_batch_reader* reader = nullptr;
+  const auto status =
+    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, {}, allocate);
+  prepared.reset(slot);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
+  REQUIRE(status == SIRIUS_SUCCESS);
+
+  ArrowArray batch{};
+  if (fail_second) {
+    CHECK(sirius_batch_reader_next(reader, &batch, nullptr) == SIRIUS_ALLOCATION_FAILURE);
+    CHECK(batch.release == nullptr);
+    if (batch.release) batch.release(&batch);
+    CHECK(allocations.load() > 1);
+    return;
+  }
+
+  std::vector<int64_t> values;
+  size_t batches = 0;
+  while (true) {
+    REQUIRE(sirius_batch_reader_next(reader, &batch, nullptr) == SIRIUS_SUCCESS);
+    if (!batch.release) break;
+    std::unique_ptr<ArrowArray, void (*)(ArrowArray*)> owned_batch(&batch, batch.release);
+    REQUIRE(batch.n_children == 1);
+    const auto& field = *batch.children[0];
+    const auto* data  = static_cast<const int64_t*>(field.buffers[1]) + field.offset;
+    values.insert(values.end(), data, data + field.length);
+    ++batches;
+  }
+  CHECK(batches > 1);
+  CHECK(sirius_batch_reader_next(reader, &batch, nullptr) == SIRIUS_SUCCESS);
+  CHECK(batch.release == nullptr);
+  std::ranges::sort(values);
+  REQUIRE(values.size() == 8192);
+  for (size_t i = 0; i < values.size(); ++i)
+    CHECK(values[i] == static_cast<int64_t>(i));
+
+  started = execution.release();
+  sirius_execution_report report{};
+  const auto outcome = sirius_execution_wait(&started, &report, nullptr);
+  execution.reset(started);
+  REQUIRE(outcome == SIRIUS_SUCCESS);
+  CHECK(report.rows == values.size());
+  CHECK(report.batches == batches);
+}
+
+TEST_CASE("the C99 SDK can read an Arrow batch", "[public_context][isolated_context][start]")
+{
+  auto context                = make_c_context();
+  auto prepared               = prepare_c_scan(*context);
+  auto* slot                  = prepared.release();
+  sirius_execution* started   = nullptr;
+  sirius_batch_reader* reader = nullptr;
+  const auto status           = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
+  prepared.reset(slot);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_test_read_arrow_batch(reader));
 }

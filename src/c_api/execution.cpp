@@ -1,4 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#include "c_api/engine_type.hpp"
 #include "c_api/error_internal.hpp"
 #include "c_api/execution_internal.hpp"
 #include "c_api/prepare_internal.hpp"
@@ -9,9 +10,7 @@
 #include "sirius/exception.hpp"
 #include "sirius_engine.hpp"
 
-#include <cudf/interop.hpp>
-
-#include <duckdb/common/arrow/arrow.hpp>
+#include <duckdb/common/exception.hpp>
 
 #include <atomic>
 #include <condition_variable>
@@ -23,21 +22,11 @@
 #include <utility>
 #include <vector>
 
-// Arrow C Device Data ABI used internally by cuDF's host export. The public API
-// exposes only the CPU ArrowArray.
-struct ArrowDeviceArray {
-  ArrowArray array;
-  int64_t device_id;
-  ArrowDeviceType device_type;
-  void* sync_event;
-  int64_t reserved[3];
-};
-
 namespace sirius::c_api {
 namespace {
 
 struct materialized_result {
-  using batches_type = std::list<cudf::unique_device_array_t>;
+  using batches_type = std::list<owned_arrow_array>;
 
   std::mutex mutex;
   std::condition_variable ready;
@@ -55,7 +44,7 @@ struct materialized_result {
     return accepting;
   }
 
-  void append(cudf::unique_device_array_t batch)
+  void append(owned_arrow_array batch)
   {
     std::lock_guard lock(mutex);
     if (accepting) batches.push_back(std::move(batch));
@@ -83,35 +72,27 @@ struct materialized_result {
   }
 };
 
-struct exported_batch {
-  // Keep the host allocator and its runtime alive until the consumer releases the buffers.
-  std::shared_ptr<duckdb::SiriusContext> runtime;
-  cudf::unique_device_array_t data;
-};
-
 struct exported_schema {
-  explicit exported_schema(const sirius_schema& schema)
-    : schema(plan::acquire(&schema)), fields(schema.fields.size())
+  explicit exported_schema(const sirius_schema& schema) : fields(schema.fields.size())
   {
     children.reserve(fields.size());
     for (std::size_t i = 0; i < fields.size(); ++i) {
-      const auto& field  = schema.fields[i];
-      const char* format = nullptr;
-      switch (field.type) {
-        case SIRIUS_TYPE_INT64: format = "l"; break;
-        case SIRIUS_TYPE_BOOLEAN: format = "b"; break;
-        default: throw not_implemented_exception("Unsupported Arrow output field type");
-      }
-      fields[i]         = {};
-      fields[i].format  = format;
+      const auto& field = schema.fields[i];
+      fields[i].format  = arrow_format(field.type);
       fields[i].name    = field.name.c_str();
       fields[i].flags   = field.nullable ? ARROW_FLAG_NULLABLE : 0;
-      fields[i].release = [](ArrowSchema* child) { child->release = nullptr; };
-      children.push_back(&fields[i]);
+    }
+    // Moving a child out transfers its schema reference to the consumer.
+    for (auto& field : fields) {
+      field.private_data = plan::acquire(&schema).release();
+      field.release      = [](ArrowSchema* child) {
+        plan::owner<sirius_schema> schema(static_cast<sirius_schema*>(child->private_data));
+        *child = {};
+      };
+      children.push_back(&field);
     }
   }
 
-  plan::owner<sirius_schema> schema;
   std::vector<ArrowSchema> fields;
   std::vector<ArrowSchema*> children;
 };
@@ -120,12 +101,14 @@ class host_arrow_sink final : public op::sirius_physical_operator {
  public:
   host_arrow_sink(duckdb::unique_ptr<op::sirius_physical_operator> input,
                   std::shared_ptr<materialized_result> result,
-                  batch_observer observe)
+                  batch_observer observe,
+                  host_buffer_allocator allocate)
     : sirius_physical_operator(op::SiriusPhysicalOperatorType::HOST_ARROW_SINK,
                                input->types,
                                input->estimated_cardinality),
       result_(std::move(result)),
-      observe_(std::move(observe))
+      observe_(std::move(observe)),
+      allocate_(std::move(allocate))
   {
     children.push_back(std::move(input));
   }
@@ -156,27 +139,29 @@ class host_arrow_sink final : public op::sirius_physical_operator {
   {
     const auto& input = dynamic_cast<const op::pipelineable_operator_data&>(data);
     uint64_t rows     = 0;
+    uint64_t batches  = 0;
     for (const auto& batch : input.get_read_only_batches()) {
       const auto* data = batch.get_data();
       if (!data) throw internal_exception("Host Arrow output batch has no data representation");
       const auto& gpu  = data->cast<cucascade::gpu_table_representation>();
       const auto table = gpu.get_table_view();
-      rows += table.num_rows();
       if (observe_) observe_(batch, stream, stop_);
-      if (table.num_rows() != 0 && result_->wants_batches()) {
+      if (table.num_rows() == 0) continue;
+      rows += table.num_rows();
+      ++batches;
+      if (result_->wants_batches()) {
         gpu.wait_for_writer(stream);
-        auto host = cudf::to_arrow_host(table, stream);
-        stream.sync();
-        result_->append(std::move(host));
+        result_->append(export_host_arrow(table, stream, allocate_));
       }
     }
     result_->rows.fetch_add(rows, std::memory_order_relaxed);
-    result_->batch_count.fetch_add(input.get_data_batches().size(), std::memory_order_relaxed);
+    result_->batch_count.fetch_add(batches, std::memory_order_relaxed);
   }
 
  private:
   std::shared_ptr<materialized_result> result_;
   batch_observer observe_;
+  host_buffer_allocator allocate_;
   std::stop_token stop_;
 };
 
@@ -189,13 +174,20 @@ sirius_status execution_status(transparent::late_failure_cause cause)
     case object_changed: return SIRIUS_SOURCE_MISMATCH;
     case oom_exhausted:
     case allocation_failure: return SIRIUS_ALLOCATION_FAILURE;
+    case cancelled: return SIRIUS_CANCELLED;
     default: return SIRIUS_INTERNAL_ERROR;
   }
 }
 
 sirius_status result_status(const materialized_result& result, sirius_error** error)
 {
-  if (result.exception) std::rethrow_exception(result.exception);
+  if (result.exception) {
+    try {
+      std::rethrow_exception(result.exception);
+    } catch (const duckdb::InterruptException& e) {
+      return fail(SIRIUS_CANCELLED, e.what(), error);
+    }
+  }
   if (result.failure) {
     return fail(execution_status(result.failure->cause), result.failure->detail, error);
   }
@@ -224,31 +216,34 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
                                                      sirius_execution** out_execution,
                                                      sirius_batch_reader** out_reader,
                                                      sirius_error** error,
-                                                     batch_observer observe) noexcept
+                                                     batch_observer observe,
+                                                     host_buffer_allocator allocate) noexcept
 {
   using namespace sirius;
   using namespace sirius::c_api;
   if (out_execution) *out_execution = nullptr;
   if (out_reader) *out_reader = nullptr;
   return invoke(error, [&] {
-    if (!prepared || !*prepared || !out_execution || !out_reader) {
+    if (!prepared || !*prepared || !out_execution) {
       return fail(
-        SIRIUS_INVALID_ARGUMENT, "A prepared plan and both output slots are required", error);
+        SIRIUS_INVALID_ARGUMENT, "A prepared plan and an execution output are required", error);
     }
     std::unique_ptr<sirius_prepared_plan> plan(std::exchange(*prepared, nullptr));
     auto options =
       std::make_shared<const operator_params>(plan->engine->get_config().get_operator_params());
     auto lowered = planner::lower_prepared_plan(*plan->root, *options, *plan->engine);
 
-    auto execution     = std::make_unique<sirius_execution>();
-    execution->runtime = plan->engine;
-    execution->result  = std::make_shared<materialized_result>();
-    auto reader        = std::make_unique<sirius_batch_reader>(
-      plan->engine,
-      execution->result,
-      sirius::c_api::plan::acquire(plan->plan->root->schema.get()));
-    auto graph =
-      duckdb::make_uniq<host_arrow_sink>(std::move(lowered), execution->result, std::move(observe));
+    auto execution               = std::make_unique<sirius_execution>();
+    execution->runtime           = plan->engine;
+    execution->result            = std::make_shared<materialized_result>();
+    execution->result->accepting = out_reader != nullptr;
+    std::unique_ptr<sirius_batch_reader> reader;
+    if (out_reader) {
+      reader = std::make_unique<sirius_batch_reader>(
+        plan->engine, execution->result, plan::acquire(plan->plan->root->schema.get()));
+    }
+    auto graph = duckdb::make_uniq<host_arrow_sink>(
+      std::move(lowered), execution->result, std::move(observe), std::move(allocate));
     sirius_engine::execution_inputs inputs{.operator_options = std::move(options),
                                            .fuse_merges      = false};
     execution->worker =
@@ -275,7 +270,7 @@ sirius_status sirius::c_api::start_observing_batches(sirius_prepared_plan** prep
         }
         state->result->finish();
       });
-    *out_reader    = reader.release();
+    if (out_reader) *out_reader = reader.release();
     *out_execution = execution.release();
     return sirius_status{SIRIUS_SUCCESS};
   });
@@ -354,16 +349,10 @@ sirius_status sirius_batch_reader_next(sirius_batch_reader* reader,
     result.ready.wait(lock, [&] { return result.retired; });
     const auto status = result_status(result, error);
     if (status != SIRIUS_SUCCESS || result.batches.empty()) return status;
-    auto owned =
-      std::make_unique<exported_batch>(reader->runtime, std::move(result.batches.front()));
+    auto& batch    = result.batches.front();
+    *out           = *batch;
+    batch->release = nullptr;
     result.batches.pop_front();
-    *out         = owned->data->array;
-    out->release = [](ArrowArray* value) {
-      auto* owned = static_cast<exported_batch*>(value->private_data);
-      *value      = {};
-      delete owned;
-    };
-    out->private_data = owned.release();
     return sirius_status{SIRIUS_SUCCESS};
   });
 }

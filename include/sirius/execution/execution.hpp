@@ -18,6 +18,7 @@
 namespace sirius {
 
 /// Counts of rows and batches that reached the end of a successful execution.
+/// Counts of rows and nonempty result batches from a successful execution.
 struct ExecutionReport {
   std::uint64_t rows;
   std::uint64_t batches;
@@ -56,7 +57,7 @@ class Execution {
 };
 
 /// An owned host Arrow batch. Its buffers can outlive the reader and execution handles.
-/// The batch retains the engine until the ArrowArray is released.
+/// Its host buffers remain valid after the engine shuts down.
 class RecordBatch {
  public:
   RecordBatch(RecordBatch&& other) noexcept : array_(other.release()) {}
@@ -104,7 +105,8 @@ class BatchReader {
     return {};
   }
 
-  /// Wait for retirement and return the next batch, or an empty optional at end of output.
+  /// Return the next batch, or an empty optional at end of output. In this version,
+  /// results are materialized and reads wait for retirement.
   [[nodiscard]] std::expected<std::optional<RecordBatch>, Error> next() noexcept
   {
     ArrowArray array{};

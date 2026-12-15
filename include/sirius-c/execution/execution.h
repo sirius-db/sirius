@@ -31,13 +31,15 @@ SIRIUS_EXPORT sirius_status sirius_batch_reader_get_schema(const sirius_batch_re
                                                            sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
 
-/** Read one materialized batch, blocking until the execution retires.
+/** Read one batch. This version buffers the full result and blocks until retirement.
+ * Later versions may return batches while execution is running.
  *
  * On success, a NULL out_array->release marks end of output. Otherwise, the caller owns
- * the batch and releases it through out_array->release. A batch retains the engine until
- * its release callback runs and can outlive the reader and execution handles. Subsequent
- * reads after end of output return end of output. A query
- * failure is returned on every read, with the same status as sirius_execution_wait().
+ * the batch and releases it through out_array->release. Its host buffers can outlive
+ * the reader, execution, and engine. Subsequent reads after end of output return end of
+ * output. With materialized delivery, a failed query returns no batches and each read
+ * reports the same terminal status as sirius_execution_wait(), including SIRIUS_CANCELLED
+ * when cancellation is the terminal cause.
  * out_array must be writable and must not hold an unreleased batch.
  */
 SIRIUS_EXPORT sirius_status sirius_batch_reader_next(sirius_batch_reader* reader,
@@ -50,7 +52,9 @@ SIRIUS_EXPORT sirius_status sirius_batch_reader_next(sirius_batch_reader* reader
  */
 SIRIUS_EXPORT void sirius_batch_reader_destroy(sirius_batch_reader* reader) SIRIUS_C_NOEXCEPT;
 
-/** Counts of batches and rows that reached the end of a successful execution. */
+/** Counts of rows and nonempty batches produced by a successful execution.
+ * Counts are available even when the caller skips or drops the host reader.
+ */
 typedef struct sirius_execution_report {
   uint64_t rows;
   uint64_t batches;

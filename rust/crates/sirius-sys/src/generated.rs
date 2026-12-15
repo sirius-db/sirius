@@ -26,6 +26,8 @@ pub const SIRIUS_UNSUPPORTED: _bindgen_ty_1 = 8;
 pub const SIRIUS_BINDING_MISMATCH: _bindgen_ty_1 = 9;
 /// A bound source is unreadable or mismatches the plan.
 pub const SIRIUS_SOURCE_MISMATCH: _bindgen_ty_1 = 10;
+/// Execution was cancelled.
+pub const SIRIUS_CANCELLED: _bindgen_ty_1 = 11;
 pub type _bindgen_ty_1 = ::core::ffi::c_uint;
 /// Fixed-width primitive type identifier. Unknown identifiers are rejected by construction.
 pub type sirius_data_type = u32;
