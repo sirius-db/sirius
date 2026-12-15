@@ -41,7 +41,8 @@ struct io_totals {
   // disk tier), "source" what the batch occupied in the tier it left. For the host tier "stored"
   // is the data size of the representation: the host pool holds more, as it rounds every batch
   // up to whole blocks. "micros" is the wall time of the conversions, with an attempt at
-  // compression that was given up.
+  // compression that was given up. Every batch is counted, where the downgrade executor's
+  // request lines count a queued task once per target tier, however many of its batches moved.
   std::uint64_t to_host_batches{0};
   std::uint64_t to_host_source_bytes{0};
   std::uint64_t to_host_stored_bytes{0};
