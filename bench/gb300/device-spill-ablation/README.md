@@ -73,3 +73,22 @@ Set `SWEEP_OUTPUT` to choose a persistent output directory. The script accepts
 `--queries 1` for a small check, but the full experiment runs Q1–Q22 once per
 condition. Each query uses a fresh process. As in the original sweep, no
 `--profile` override is passed to the harness.
+
+## Latest-main 64, 128, and 256 GB cache-off repeat
+
+[`run_sf10k_64_128_256_main.sh`](run_sf10k_64_128_256_main.sh) extends the
+latest-main 32 GB repeat to 64, 128, and 256 decimal GB, in that order. At
+each budget it runs the same three conditions in order: no proactive spilling
+and no compression; proactive spilling without compression; then proactive
+spilling with compression. It uses the same built Sirius checkout, 384 GiB
+host cap, GB300 cold settings, unpinned SF10k Parquet input, fresh process per
+query, Q1–Q22, external file cache off, and Quent tracing. It records the
+code, submodules, extension hash, CPU governor, and each condition’s logs.
+
+```bash
+RUNTIME_ROOT=/path/to/built/sirius PIXI_BIN=/path/to/pixi \
+  bash bench/gb300/device-spill-ablation/run_sf10k_64_128_256_main.sh
+```
+
+Set `SWEEP_OUTPUT` to a persistent output directory. A repeated invocation
+skips completed queries; pass `--retry-failed` to rerun failed ones. Results and exact per-query CSV will be saved in this PR after the run.
