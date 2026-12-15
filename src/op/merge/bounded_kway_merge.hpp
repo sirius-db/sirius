@@ -74,6 +74,14 @@ inline constexpr std::size_t kMaxKwayMergeInputs = 4096;
  * rely on a non-zero count; a column without a null mask has no nulls. The output columns carry
  * exact null counts.
  *
+ * Temporary device memory, from the current device resource and besides the 8-byte gather map
+ * per output row: the co-ranks of every tile boundary, 4·k bytes per tile of 2,048 or 4,096
+ * output rows, kept until the gather, and twice that again as scratch while the general co-rank
+ * kernel runs (the one-warp kernel, at k <= 32 with a specialised key, needs none). That is
+ * 12·k bytes per tile: under one byte per output row up to k = 170, and 24 bytes per row at
+ * k = kMaxKwayMergeInputs with 2,048-row tiles. A caller that merges at a fan-in in the thousands
+ * must count it in its budget.
+ *
  * Host syncs: the call waits on the stream twice (for the target, then for one read-back of the
  * consumed counts together with the null counts and the STRING sizes of the output) and a third
  * time when the windows have a STRING column, plus one per STRING column whose output passes the
