@@ -95,6 +95,8 @@ struct control_session {
   uint64_t calls = 0;
   /// The running call's alone.
   std::shared_ptr<duckdb::Connection> connection;
+  /// The session's Quack connection id, which `quack_cancel` takes. Empty until it is connected.
+  std::string quack_id;
 };
 
 /// One worker process and the gateway's sessions on it.
@@ -277,13 +279,16 @@ class gateway_state {
   /// @param why Receives why there is no answer: no such worker, no connection, or no answer in
   ///        time.
   /// @param session Which of the worker's second sessions.
+  /// @param waits_out_silence Whether the call also waits, within @p patience, for an earlier
+  ///        call that got no answer. Otherwise it gives up at once behind such a call.
   /// @return The result, which may hold the worker's error; null if there is no answer.
   std::unique_ptr<duckdb::QueryResult> control_call(
     uint32_t index,
     std::string const& sql,
     std::chrono::milliseconds patience,
     std::string& why,
-    std::shared_ptr<control_session> worker::* session = &worker::control);
+    std::shared_ptr<control_session> worker::* session = &worker::control,
+    bool waits_out_silence                             = false);
   /// One round of health calls: runs @p sql on every worker's second session, and keeps each
   /// answer for status(): whether the worker answered, and the `query` column if the answer has
   /// one.

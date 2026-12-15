@@ -5,10 +5,12 @@
 #include "duckdb/main/statement_iterator.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/attach_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
@@ -17,7 +19,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 namespace sirius_gateway {
 
@@ -36,6 +42,35 @@ bool kept(duckdb::CatalogType type)
   }
 }
 
+/// Runs @p statement in the copy, and interrupts it after two seconds: a definition takes no
+/// time, and a value that takes longer (a variable set from a query, an enum made from one) is
+/// the workers' to compute. Every client's bind waits for the copy meanwhile.
+/// @return Whether it failed.
+bool fails_in(duckdb::Connection& session, duckdb::unique_ptr<duckdb::SQLStatement> statement)
+{
+  std::mutex mutex;
+  std::condition_variable ended;
+  bool done = false;
+  std::thread watch{[&] {
+    std::unique_lock lock{mutex};
+    if (!ended.wait_for(lock, std::chrono::seconds{2}, [&] { return done; })) {
+      session.Interrupt();
+    }
+  }};
+  bool failed = true;
+  try {
+    failed = session.Query(std::move(statement))->HasError();
+  } catch (std::exception&) {
+  }
+  {
+    std::lock_guard lock{mutex};
+    done = true;
+  }
+  ended.notify_one();
+  watch.join();
+  return failed;
+}
+
 }  // namespace
 
 void shadow_catalog::start_over(std::string const& worker_init)
@@ -52,6 +87,8 @@ void shadow_catalog::start_over(std::string const& worker_init)
   init_    = worker_init;
   started_ = true;
   tables_.clear();
+  databases_.clear();
+  lacks_ = false;
   // The workers' sessions run it before the log's statements.
   if (!worker_init.empty()) { apply(worker_init); }
 }
@@ -177,6 +214,20 @@ void shadow_catalog::apply(std::string const& sql)
         reset = duckdb::make_uniq<duckdb::ResetVariableStatement>(set.name, set.scope);
         break;
       }
+      // What these bring to the workers the copy does not have: it loads no extension and
+      // attaches no database. An extension can add an overload to a function the copy has,
+      // which no name in a statement tells; a database is named.
+      case duckdb::StatementType::LOAD_STATEMENT: lacks_ = true; continue;
+      case duckdb::StatementType::ATTACH_STATEMENT: {
+        auto const alias =
+          statement->Cast<duckdb::AttachStatement>().info->name.GetIdentifierName();
+        if (alias.empty()) {
+          lacks_ = true;  // named after its file
+        } else {
+          databases_.insert(duckdb::StringUtil::Lower(alias));
+        }
+        continue;
+      }
       default: continue;
     }
     // A definition or a value that names a table of the log is the workers' to make: here the
@@ -190,18 +241,19 @@ void shadow_catalog::apply(std::string const& sql)
       } else if (statement->Cast<duckdb::SetStatement>().set_type == duckdb::SetType::SET) {
         text = statement->Cast<duckdb::SetVariableStatement>().value->ToString();
       }
-      failed = names_a_table(text).has_value();
+      failed = names_one_of(tables_, text).has_value();
     } catch (std::exception&) {  // a statement that cannot be written back
     }
-    failed = failed || session_->Query(std::move(statement))->HasError();
+    failed = failed || fails_in(*session_, std::move(statement));
     if (failed && reset) { session_->Query(std::move(reset)); }
     if (failed && replaced != duckdb::CatalogType::INVALID) { drop(replaced, std::move(name)); }
   }
 }
 
-std::optional<std::string> shadow_catalog::names_a_table(std::string const& sql) const
+std::optional<std::string> shadow_catalog::names_one_of(std::set<std::string> const& names,
+                                                        std::string const& sql) const
 {
-  if (tables_.empty()) { return std::nullopt; }
+  if (names.empty()) { return std::nullopt; }
   auto const tokens = duckdb::Parser::Tokenize(sql);
   for (duckdb::idx_t i = 0; i < tokens.size(); ++i) {
     // A name can be a keyword that is not reserved, such as `data` or `year`.
@@ -216,7 +268,7 @@ std::optional<std::string> shadow_catalog::names_a_table(std::string const& sql)
       name = name.substr(1, name.size() - 2);
     }
     name = duckdb::StringUtil::Lower(name);
-    if (tables_.count(name) != 0) { return name; }
+    if (names.count(name) != 0) { return name; }
   }
   return std::nullopt;
 }
@@ -228,9 +280,13 @@ bind_result shadow_catalog::bind(std::string const& sql)
     if (!started_) {
       throw duckdb::IOException("the gateway's copy of the catalog is starting over");
     }
-    if (auto const table = names_a_table(sql)) {
+    if (auto const table = names_one_of(tables_, sql)) {
       throw duckdb::CatalogException("the gateway keeps no tables, and %s is one on the workers",
                                      *table);
+    }
+    if (auto const database = names_one_of(databases_, sql)) {
+      throw duckdb::CatalogException(
+        "the gateway attaches no database, and %s is one on the workers", *database);
     }
     auto statements = session_->ExtractStatements(sql);
     if (statements.size() != 1) {
@@ -253,9 +309,11 @@ bind_result shadow_catalog::bind(std::string const& sql)
     });
   } catch (std::exception& e) {
     out.bound.reset();
-    out.error   = duckdb::ErrorData(e);
+    out.error = duckdb::ErrorData(e);
+    // An overload that the copy lacks fails the bind here as a mistake in the statement would,
+    // so then only the workers can tell.
     out.refuses = out.error->Type() == duckdb::ExceptionType::PARSER ||
-                  out.error->Type() == duckdb::ExceptionType::BINDER;
+                  (out.error->Type() == duckdb::ExceptionType::BINDER && !lacks_);
   }
   return out;
 }

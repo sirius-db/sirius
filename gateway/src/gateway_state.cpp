@@ -1518,7 +1518,10 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
   for (uint32_t i = 0; i < workers_.size(); ++i) {
     calls.push_back(std::async(std::launch::async, [this, i, &sql, patience, &q] {
       std::string why;
-      auto const answer = control_call(i, sql, patience, why);
+      // A health call that got no answer has the session until it returns: the worker may only
+      // have been slow for that call, so this one waits its own time for it.
+      auto const answer =
+        control_call(i, sql, patience, why, &worker::control, /*waits_out_silence=*/true);
       if (!answer || answer->HasError()) { return answer ? answer->GetError() : why; }
       return not_stored(*answer, q.number, q.description.size());
     }));
@@ -1800,7 +1803,8 @@ std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(
   std::string const& sql,
   std::chrono::milliseconds patience,
   std::string& why,
-  std::shared_ptr<control_session> worker::* which)
+  std::shared_ptr<control_session> worker::* which,
+  bool waits_out_silence)
 {
   std::shared_ptr<control_session> session;
   std::string attach;
@@ -1835,7 +1839,7 @@ std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(
   {
     std::unique_lock lock{session->mutex};
     session->returned.wait_until(
-      lock, deadline, [&] { return !session->calling || session->silent; });
+      lock, deadline, [&] { return !session->calling || (session->silent && !waits_out_silence); });
     if (session->calling) {
       why = session->silent ? "no answer to an earlier call, which has not returned" : in_time;
       return nullptr;
@@ -1869,6 +1873,13 @@ std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(
             admin.Query("DETACH DATABASE IF EXISTS " + session->catalog);
           } else {
             session->connection = std::move(connection);
+            auto id             = admin.Query("SELECT quack_connection_id(" +
+                                  KeywordHelper::WriteQuoted(session->catalog) + ")");
+            if (!id->HasError()) {
+              auto const row = id->Fetch();
+              std::lock_guard lock{session->mutex};
+              if (row && row->size() > 0) { session->quack_id = row->GetValue(0, 0).ToString(); }
+            }
           }
         }
         if (session->connection) { left.result = session->connection->Query(sql); }
@@ -2051,6 +2062,30 @@ std::shared_ptr<worker_result> gateway_state::read_catalog(ClientContext& contex
                           : std::chrono::milliseconds{10s};
   std::string why;
   auto read = control_call(0, sql, patience, why, &worker::reads);
+  // A read that gave no answer still runs on worker 0, where neither the statement's timeout
+  // nor its client's cancel reaches that session: it is cancelled here. The statement runs
+  // again through the turn.
+  if (!read) {
+    std::shared_ptr<control_session> session;
+    {
+      std::lock_guard lock{state_mutex_};
+      if (!workers_.empty()) { session = workers_[0].reads; }
+    }
+    std::string id;
+    if (session) {
+      std::lock_guard lock{session->mutex};
+      if (session->calling) { id = session->quack_id; }
+    }
+    if (!id.empty()) {
+      // A cancel to a worker that does not answer blocks, so it has a thread of its own.
+      answer_by(steady_clock::now() + 2s, [&db = db_, catalog = session->catalog, id] {
+        Connection admin{db};
+        admin.Query("FROM quack_cancel(" + KeywordHelper::WriteQuoted(catalog) + ", " +
+                    KeywordHelper::WriteQuoted(id) + ")");
+        return call_answer{};
+      });
+    }
+  }
   if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
   // An error is left to the turn's way, which reports it as the workers give it.
   if (!read || read->HasError()) { return nullptr; }

@@ -162,7 +162,9 @@ the workers' hosts. Of the `SET` statements it applies only `SET VARIABLE` and t
 bind reads: `schema` (which `USE` sets), `search_path`, `default_collation`, `default_order`,
 `default_null_order`, `null_order`, `integer_division`, `lambda_syntax`, `max_expression_depth`,
 `old_implicit_casting`, `order_by_non_integer_literal` and `pivot_limit`. A `SET` that fails on
-the copy resets that name there. It parses each entry with its own session's settings, one
+the copy resets that name there. A statement that runs for more than 2 s on the copy (a variable
+set from a long query, an enum made from one) is interrupted and counts as failed: every
+client's bind waits for the copy meanwhile. It parses each entry with its own session's settings, one
 statement after the other, as the workers do, so a setting that acts at parse time
 (`integer_division`) gives a view or a macro the workers' meaning. A plain `EXPLAIN` is not
 applied. A log entry that fails to parse with an error that is not the statement's (no memory)
@@ -181,7 +183,14 @@ makes the copy start over. So:
   and a statement with such a name in it is not bound either: on the workers that table can
   stand in front of a view of its name (a temporary table, or one in a schema earlier in the
   search path). For the same reason the copy drops its view of such a name, and does not make a
-  view, a macro or a variable whose statement holds one.
+  view, a macro or a variable whose statement holds one. The copy attaches no database either:
+  it remembers the names that the log's `ATTACH` statements give, and a statement with such a
+  name in it is not bound.
+- After a `LOAD` in the log or in `sirius_gateway_worker_init` (or an `ATTACH` that gives its
+  database no name), a statement that does not bind is no longer refused, only one that does
+  not parse: an extension can add an overload to a function the copy has, so the copy cannot
+  tell such a statement from one with a mistake. It is not bound, and its errors are the
+  workers'.
 - Before the gateway first starts its workers it binds nothing: it learns their init statement
   (`sirius_gateway_worker_init`) and a saved DDL log only then. The first statement after a
   launch with registered workers runs as without a coordinator, and starts them.
@@ -249,7 +258,9 @@ worker's second session, every 100 ms while the worker still runs it
 K or runs distributed query K, and fails that query on every worker. A statement holds the
 number its session has when it starts. A number is held once: a `SET` or a describe leaves it to
 the next statement, and after a statement that held it has ended, no later one holds it. So a
-cancel that comes late stops nothing. The planner checks for the cancel between its steps:
+cancel that comes late stops nothing. A `SET` holds the number until it ends, so a
+`SET VARIABLE` that runs a query is cancelled as a read is; a `SET` that was cancelled does not
+leave the number to the next statement. The planner checks for the cancel between its steps:
 before it lowers each scan, before it distributes or describes the plan, and once the plan is
 made. A cancel during planning therefore takes effect when the current step ends. On workers
 without Sirius the gateway sends `quack_cancel`, which has no number.
@@ -289,7 +300,9 @@ describe, so the describe is cancelled by number, as a run is.
 
 **What a worker does with a description.** Each run gives the description to every worker with
 the query's number: `CALL sirius_worker_use_plan(K, description)` on the second sessions, before
-the gateway sends the number and the read. The worker refuses bytes that are not a description,
+the gateway sends the number and the read. If a health call on that session has had no answer
+yet, the call waits for it within its own time (10 s, or what is left of the statement
+timeout): the worker may only have been slow for that one call. The worker refuses bytes that are not a description,
 and keeps a description for K. When it then plans query K, it builds what the description says:
 it decides nothing. Before it runs, it compares the description that it built with every other
 worker's, as workers that plan alone do (the description check in
@@ -554,7 +567,9 @@ when they are used, so a change applies from the next statement.
   that worker lists, and nothing compares those lists.
 - **Catalog reads on the second session:** that session is not the one statements run on. It has
   neither their temporary objects nor the settings and variables a client set, so `duckdb_settings()`
-  shows a worker's defaults there.
+  shows a worker's defaults there. A catalog read that gives no answer in 10 s (or the statement
+  timeout, if that is shorter) is cancelled there with `quack_cancel`, and the statement runs
+  again through its turn.
 - **A read that is passed on holds the turn** until the client has read it or stopped, or the
   statement timeout ends it. The monitor ends it after its round of health calls, so a worker
   that newly gives no answer delays that end by about 2 s (4 s for a registered worker). On the

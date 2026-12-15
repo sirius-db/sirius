@@ -1255,8 +1255,9 @@ SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''plan by '' || (
 # A worker that stops answering on its second session, and is still there, is lost once it has
 # given no health answer for sirius_gateway_health_timeout, also while reads keep arriving. Such
 # a read is not sent, so it is no sign that the workers were busy: it does not start the count
-# again. Here worker 1 is stopped; the first read waits for its timeout, the second fails at
-# once, and the round of health calls after them finds 5 s of silence against a timeout of 4 s.
+# again. Here worker 1 is stopped; the first read waits for its timeout, the second waits its
+# own time for the session (a worker may only have been slow for one call) and fails, and the
+# round of health calls after them finds more than 4 s of silence, the timeout.
 statement ok
 SET GLOBAL sirius_gateway_health_timeout = 4;
 

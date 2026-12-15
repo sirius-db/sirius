@@ -258,6 +258,65 @@ SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT n FROM t
 ----
 done	NULL
 
+statement ok
+FROM sirius_gateway_run('USE main');
+
+# The copy attaches no database. A statement that names one that the workers attached is theirs
+# to bind: here a view in it, which the copy cannot make.
+statement ok
+FROM sirius_gateway_run('ATTACH '':memory:'' AS side');
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW side.main.one_row AS SELECT 1 AS a');
+
+query I
+FROM sirius_gateway_run('SELECT a FROM side.main.one_row');
+----
+1
+
+query TI
+SELECT phase, unbound LIKE '%attaches no database, and side is one%' FROM sirius_gateway_queries() WHERE sql = 'SELECT a FROM side.main.one_row';
+----
+done	true
+
+# A statement that names no such database is still refused for its own mistake.
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM v');
+----
+no_such_column
+
+query T
+SELECT failure FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM v';
+----
+refused
+
+# A value that takes the copy longer than two seconds is the workers' to compute: every client's
+# bind waits for the copy meanwhile. The copy then does not know the variable, as one set from a
+# table: it plans this column as an INTEGER, and the workers return a DOUBLE.
+statement ok
+FROM sirius_gateway_run('SET VARIABLE slow = (SELECT sum(sin(i)) FROM range(3000000000) r(i))');
+
+statement error
+FROM sirius_gateway_run('SELECT getvariable(''slow'') + 1 AS s FROM v');
+----
+worker 0 returned column 1 as s DOUBLE where the gateway planned s INTEGER
+
+# An extension that the workers loaded can add an overload to a function that the copy has, and
+# no name in a statement tells: after a LOAD the copy refuses no statement that does not bind,
+# so the error is the workers'.
+statement ok
+FROM sirius_gateway_run('LOAD json');
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column, 2 FROM v');
+----
+no_such_column
+
+query T
+SELECT failure FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column, 2 FROM v';
+----
+statement_error
+
 query I
 SELECT state FROM sirius_gateway_stop();
 ----

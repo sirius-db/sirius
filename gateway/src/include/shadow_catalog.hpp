@@ -50,8 +50,9 @@ class shadow_catalog {
   void start_over(std::string const& worker_init);
   /// Runs the statements of @p sql that define, change or drop something the copy keeps.
   void apply(std::string const& sql);
-  /// The first identifier of @p sql that is the name of a table the log created, if any.
-  std::optional<std::string> names_a_table(std::string const& sql) const;
+  /// The first identifier of @p sql that is one of @p names, if any.
+  std::optional<std::string> names_one_of(std::set<std::string> const& names,
+                                          std::string const& sql) const;
 
   std::unique_ptr<duckdb::DuckDB> db_;
   std::unique_ptr<duckdb::Connection> session_;
@@ -62,6 +63,12 @@ class shadow_catalog {
   /// dropped table keeps its name here: a statement that names it is then only not bound.
   std::set<std::string> tables_;
   bool started_ = false;
+  /// The names, in lower case, of the databases that the applied statements attached. A
+  /// statement that names one is the workers' to bind.
+  std::set<std::string> databases_;
+  /// Whether an applied statement loaded an extension, or attached a database without a name:
+  /// a bind error may then be for what the copy lacks, so it refuses no statement.
+  bool lacks_ = false;
 };
 
 }  // namespace sirius_gateway

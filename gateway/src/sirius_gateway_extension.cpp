@@ -457,7 +457,8 @@ unique_ptr<FunctionData> queries_bind(ClientContext& context,
        Value::UINTEGER(q.attempts),
        q.why == sirius_gateway::failure::none ? Value(LogicalType::VARCHAR)
                                               : Value(sirius_gateway::to_string(q.why)),
-       q.unbound.empty() ? Value(LogicalType::VARCHAR) : Value(q.unbound),
+       q.unbound.empty() || sirius_gateway::holds_credentials(q.sql) ? Value(LogicalType::VARCHAR)
+                                                                     : Value(q.unbound),
        Value::BOOLEAN(q.shared_plan),
        Value(sirius_gateway::holds_credentials(q.sql)
                ? "-- not shown: this statement carries credentials"
