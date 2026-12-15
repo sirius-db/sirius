@@ -206,17 +206,21 @@ struct selection {
 };
 
 // Selects the rows of @p input that pass @p predicate, as a FILTER operator does, or as a scan
-// does when @p short_circuit is false.
+// does with its Filter Set when @p filter_set is true.
 selection filter_rows(ast_node const& predicate,
                       date_table const& input,
                       expression_evaluator_strategy strategy,
-                      bool short_circuit = true)
+                      bool filter_set = false)
 {
-  sirius::expression_evaluator evaluator(predicate,
-                                         cudf::get_current_device_resource_ref(),
-                                         cudf::get_default_stream(),
-                                         sirius::expression_query_policy{strategy});
-  if (short_circuit) { evaluator.enable_short_circuit(); }
+  auto const make_evaluator = [&](auto expression) {
+    return sirius::expression_evaluator(expression,
+                                        cudf::get_current_device_resource_ref(),
+                                        cudf::get_default_stream(),
+                                        sirius::expression_query_policy{strategy});
+  };
+  auto evaluator = filter_set ? make_evaluator(sirius::filter_set_predicate{&predicate})
+                              : make_evaluator(&predicate);
+  if (!filter_set) { evaluator.enable_short_circuit(); }
   auto const table = evaluator.select(input.view());
   return {host_rows<int32_t>(table->view().column(1)),
           evaluator.selective_evaluation_count_for_testing()};
@@ -761,12 +765,52 @@ TEST_CASE("a filter's AND and OR evaluate each operand only on the rows still un
       filter_rows(*both(n_is(comparison_type::gt, 0), d_plus_n_after_d()), input, strategy),
       date_out_of_range);
   }
-  SECTION("a scan evaluates every operand on every row")
+  SECTION("a scan's filter skips the rows its other filters exclude, in either written order")
   {
-    REQUIRE_THROWS_WITH(filter_rows(*both(n_is(comparison_type::lt, 100), d_plus_n_after_d()),
+    for (bool const overflowing_first : {false, true}) {
+      CAPTURE(overflowing_first);
+      auto const predicate = overflowing_first
+                               ? both(d_plus_n_after_d(), n_is(comparison_type::lt, 100))
+                               : both(n_is(comparison_type::lt, 100), d_plus_n_after_d());
+      auto const result    = filter_rows(*predicate, input, strategy, /*filter_set=*/true);
+      CHECK(result.n == rows<int32_t>{1});
+      CHECK(result.selective_evaluations == 1);
+    }
+  }
+  SECTION("a scan's filter still raises for a row its other filters keep")
+  {
+    for (bool const overflowing_first : {false, true}) {
+      CAPTURE(overflowing_first);
+      auto const predicate = overflowing_first
+                               ? both(d_plus_n_after_d(), n_is(comparison_type::gt, 0))
+                               : both(n_is(comparison_type::gt, 0), d_plus_n_after_d());
+      REQUIRE_THROWS_WITH(filter_rows(*predicate, input, strategy, /*filter_set=*/true),
+                          date_out_of_range);
+    }
+  }
+  SECTION("a scan's OR is one filter, which keeps the written order")
+  {
+    auto const result = filter_rows(*either(n_is(comparison_type::ge, 100), d_plus_n_after_d()),
                                     input,
                                     strategy,
-                                    /*short_circuit=*/false),
+                                    /*filter_set=*/true);
+    CHECK(result.n == rows<int32_t>{int_max, 1});
+    CHECK(result.selective_evaluations == 1);
+  }
+  SECTION("an OR among a scan's filters")
+  {
+    auto predicate    = both(n_is(comparison_type::gt, -100),
+                          either(n_is(comparison_type::ge, 100), d_plus_n_after_d()));
+    auto const result = filter_rows(*predicate, input, strategy, /*filter_set=*/true);
+    CHECK(result.n == rows<int32_t>{int_max, 1});
+    CHECK(result.selective_evaluations == 2);
+  }
+  SECTION("a scan's OR still raises for a row its earlier operands do not pass")
+  {
+    REQUIRE_THROWS_WITH(filter_rows(*either(n_is(comparison_type::lt, 0), d_plus_n_after_d()),
+                                    input,
+                                    strategy,
+                                    /*filter_set=*/true),
                         date_out_of_range);
   }
   SECTION("an AND in a value evaluates every operand on every row")
