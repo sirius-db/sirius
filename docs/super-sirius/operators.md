@@ -697,20 +697,13 @@ Without a cross-worker hook, boundary computation is one task that takes one bat
 - `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
 - The boundary task's peak is set by the key rows of the whole input, not by its one batch. Its input therefore excludes the task from the pipeline's memory history (`operator_data::exclude_from_memory_history()`): `no_history_peak_memory_estimate()` sizes the task (twice its batch plus twice the kept key rows, which are on the GPU copied and merged), and the task's peak is not recorded, so the later one-batch tasks are not sized by it.
 - `execute()` copies the kept key rows to its GPU, merges them, computes boundaries, and moves to `DONE`. Range sizing uses measured input when upstream is finished, otherwise the runtime byte estimate when available, then the planner estimate. It also caps expected rows per range at half cuDF's column limit. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED`, the key rows stay, and the rescheduled task retries with the same input, preventing a duplicate boundary task.
-<<<<<<< HEAD
-- On a single worker with equal-key splitting enabled (`split_equal_keys::yes`, passed by `ORDER BY` and default full-key framed windows; explicit partition-key framed cuts pass `no`), each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The policy is a required constructor argument (`split_equal_keys`), with no default. Repeated boundary keys are retained whenever fractions are present, because their fractions can identify different cuts within the same key. Distributed boundary hooks carry no fractions.
-=======
-- For an `ORDER BY`, each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The policy is a required constructor argument (`split_equal_keys`), with no default: the `ORDER BY` planner passes `yes` and the framed-window input passes `no`. Repeated boundary keys are retained whenever fractions are present, because their fractions can identify different cuts within the same key. A cross-worker hook is asked for the same split (`request::split_equal_keys`): `sample_all_gather_boundaries` returns fractions for this worker's `SORT_PARTITION` boundaries, taken from the part of the global sample inside its range, and gives the range exchange's boundaries their own fractions, so a key with many rows is also cut between workers.
->>>>>>> upstream/main
+- With equal-key splitting enabled (`split_equal_keys::yes`, passed by `ORDER BY` and default full-key framed windows; explicit partition-key framed cuts pass `no`), each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The policy is a required constructor argument (`split_equal_keys`), with no default. Repeated boundary keys are retained whenever fractions are present, because their fractions can identify different cuts within the same key. A cross-worker hook is asked for the same split (`request::split_equal_keys`): `sample_all_gather_boundaries` returns fractions for this worker's `SORT_PARTITION` boundaries, taken from the part of the global sample inside its range, and gives the range exchange's boundaries their own fractions, so a key with many rows is also cut between workers.
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
 - Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.
 
 `set_boundary_key_count(n)` restricts the boundaries to the first `n` sort keys; by default all keys are used. A prefix shorter than the sort key requires `split_equal_keys::no` and is rejected otherwise. With a prefix, the boundary table holds only those columns.
 
-<<<<<<< HEAD
-With splitting disabled (prefix or not, such as a framed `WINDOW` opted into partition-key cuts) the boundaries carry no fractions: rows equal on the boundary keys always land in the same range, and duplicate boundary rows are removed, so `get_num_partitions()` is the number of distinct boundaries plus one (the duplicates stay if removing them hits an error the task would retry on, or if there was no local sample). The first range can be empty, when the first boundary is the smallest boundary key value. With splitting enabled neither holds: equal keys may be split and repeated boundaries stay. `repeated_boundaries` is counted before any removal in both cases.
-=======
-With splitting disabled (prefix or not) the boundaries carry no fractions: rows equal on the boundary keys always land in the same range, and duplicate boundary rows are removed, so `get_num_partitions()` is the number of distinct boundaries plus one (the duplicates stay if removing them hits an error the task would retry on). The first range can be empty, when the first boundary is the smallest boundary key value. With splitting enabled neither holds: equal keys may be split and repeated boundaries stay. `repeated_boundaries` is counted before any removal in both cases. A framed `WINDOW` disables splitting and cuts ranges on its partition keys.
+With splitting disabled (prefix or not, such as a framed `WINDOW` opted into partition-key cuts) the boundaries carry no fractions: rows equal on the boundary keys always land in the same range, and duplicate boundary rows are removed, so `get_num_partitions()` is the number of distinct boundaries plus one (the duplicates stay if removing them hits an error the task would retry on). The first range can be empty, when the first boundary is the smallest boundary key value. With splitting enabled neither holds: equal keys may be split and repeated boundaries stay. `repeated_boundaries` is counted before any removal in both cases.
 
 With a cross-worker hook (a distributed sort) the boundary work is two tasks, so that no GPU worker thread waits for another worker: `NOT_DONE → SHARING → SHARED → SCHEDULED → DONE`.
 - The first task (`SHARING`) merges the kept key rows and gives the hook this worker's sample (`share()`). It ends in `SHARED` without waiting for the other workers.
@@ -724,7 +717,6 @@ With a cross-worker hook (a distributed sort) the boundary work is two tasks, so
   - this worker's own boundaries, when it keeps more than one partition. A worker with no input keeps one.
 - A summary that the second task copied back from host memory is freed on the converter's stream, not on the task's. If the task fails, `make()` waits for the task's stream before it lets the copy go, and rethrows the failure unchanged.
 - A sharing that failed (a peer's error, the time limit) fails the query when the task creator asks for the second task: `get_next_task_input_data()` throws the hook's error (`throw_if_failed()`), so no task is made and the error waits for no GPU memory.
->>>>>>> upstream/main
 
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`
@@ -752,13 +744,9 @@ Merges pre-sorted partitions using `gpu_merge_impl::merge_order_by()` (multi-way
 
 - Custom `get_next_task_input_data()`: drains all batches from the next nonempty range partition per call after the SORT_PARTITION producer finishes. Empty ranges are skipped.
 - Tracks `_current_partition_index` under a mutex and uses the range index as the merged output batch position.
-<<<<<<< HEAD
-- Publishes each range as one positioned batch. When directly under `WINDOW_INDEX`, `MERGE_SORT::is_sink()` is false so both operators fuse into one pipeline.
-=======
   In a distributed plan the position travels with the batch through the gather to worker 0
   (see "Order through the final gather" in [distributed-sirius.md](distributed-sirius.md)).
-- Publishes each range as exactly one batch. A framed `WINDOW` above it evaluates one batch per task and depends on this.
->>>>>>> upstream/main
+- Publishes each range as exactly one positioned batch, which framed window stages above it rely on. When directly under `WINDOW_INDEX`, `MERGE_SORT::is_sink()` is false so both operators fuse into one pipeline.
 
 The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp` for both a query `ORDER BY` and the input of a framed window (`build_window_sort_exchange` appends `WINDOW_INDEX` above `MERGE_SORT` for full-key framed windows). Its `sort_exchange_options` requires an explicit `split_equal_keys` policy: query `ORDER BY` and full-key framed windows pass `yes`, while partition-prefix cuts pass `no`.
 
