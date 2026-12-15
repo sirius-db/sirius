@@ -29,9 +29,8 @@
 // A GEMM whose epilogue keeps only the pairs under a per-row bound, run by cuVS's sparse epsilon
 // neighborhood. A ranked search that writes every score and then selects from them moves
 // m x n x 12 bytes for m x k answers; with a bound that already sits near each row's k-th
-// distance, almost every score is rejected and one bit per pair is all the GEMM writes. The pairs
-// that pass are held once more, as cuVS's result, before they are appended; a slice with more of
-// them than the candidate buffer holds is only counted.
+// distance, almost every score is rejected and one bit per pair is all the GEMM writes. cuVS
+// appends the pairs that pass straight into the candidate buffer, and counts the ones past its end.
 namespace sirius::vss {
 
 /// (probe row, corpus id, squared distance) triples appended by the bound-filtered search.
@@ -42,9 +41,12 @@ struct bound_candidates {
   rmm::device_uvector<int64_t> ids;
   rmm::device_uvector<float> distances;
   /// Pairs that passed, including any that did not fit: count > capacity() means the buffer
-  /// overflowed and the triples past capacity() were dropped. A slice that alone has more pairs
-  /// than capacity() appends none of them: it fills the free slots with pairs at +inf instead.
+  /// overflowed and the triples past capacity() were dropped.
   rmm::device_uvector<unsigned long long> count;
+  /// Scratch of the search: where cuVS writes each pair's probe-row position before the pair is
+  /// finished into a triple, and the count as it stood when the slice being searched began.
+  rmm::device_uvector<int64_t> pair_rows;
+  rmm::device_uvector<unsigned long long> mark;
 
   int64_t capacity() const { return static_cast<int64_t>(rows.size()); }
 };

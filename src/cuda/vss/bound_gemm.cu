@@ -18,8 +18,8 @@
 
 #include <cudf/utilities/error.hpp>
 
-#include <raft/core/device_coo_matrix.hpp>
 #include <raft/core/device_mdarray.hpp>
+#include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -50,8 +50,9 @@ unsigned filter_grid(int64_t n)
     std::clamp<int64_t>((n + kFilterThreads - 1) / kFilterThreads, 1, 65535));
 }
 
-/// The probe rows a slice searches, gathered into q [m x dim], and each one's radius: its bound
-/// plus the slack. A negative row is searched with no radius, so nothing passes for it.
+/// The probe rows a slice searches, gathered into q [m x dim] with their norms, and each one's
+/// radius: its bound plus the slack. A negative row is searched with no radius, so nothing passes
+/// for it.
 template <class T, class N>
 __global__ void gather_probe_kernel(T const* __restrict__ probe,
                                     N const* __restrict__ probe_sq,
@@ -61,6 +62,7 @@ __global__ void gather_probe_kernel(T const* __restrict__ probe,
                                     float const* __restrict__ bound,
                                     float16_slack slack,
                                     T* __restrict__ q,
+                                    N* __restrict__ q_sq,
                                     float* __restrict__ radius)
 {
   int64_t const stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -77,21 +79,20 @@ __global__ void gather_probe_kernel(T const* __restrict__ probe,
                 slack.b * (qn + slack.x_max) * (qn + slack.x_max) + slack.c * (qn + slack.x_max);
       }
       radius[i] = limit;
+      q_sq[i]   = row >= 0 ? probe_sq[row] : N{};
     }
   }
 }
 
-/// Append the pairs cuVS kept as (probe row, corpus id, distance), the distance formed again from
-/// the rows and their norms: exact for int8, the FP32 sum of the half products for FP16. Pair e
-/// goes to slot *count + e, in cuVS's order (by probe row, then corpus row), so a search appends
-/// the same triples in the same order every time; add_count_kernel then moves the count on.
+/// Turn the pairs cuVS appended since `mark` -- (position among the slice's probe rows, corpus row
+/// of the slice), in pair_rows and out_ids -- into (probe row, corpus id, distance) triples. The
+/// distance is formed again from the rows and their norms: exact for int8, the FP32 sum of the
+/// half products for FP16.
 template <class T, class N>
-__global__ void append_pairs_kernel(int64_t const* __restrict__ pair_rows,
-                                    int64_t const* __restrict__ pair_cols,
-                                    int64_t n_pairs,
+__global__ void finish_pairs_kernel(int64_t const* __restrict__ pair_rows,
                                     T const* __restrict__ q,
+                                    N const* __restrict__ q_sq,
                                     T const* __restrict__ x,
-                                    N const* __restrict__ probe_sq,
                                     N const* __restrict__ x_sq,
                                     int64_t const* __restrict__ rows,
                                     int64_t id_base,
@@ -100,65 +101,41 @@ __global__ void append_pairs_kernel(int64_t const* __restrict__ pair_rows,
                                     int32_t* __restrict__ out_rows,
                                     int64_t* __restrict__ out_ids,
                                     float* __restrict__ out_d,
+                                    unsigned long long const* mark,
                                     unsigned long long const* count,
                                     unsigned long long capacity)
 {
-  int64_t const stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; e < n_pairs;
-       e += stride) {
-    auto const p = *count + static_cast<unsigned long long>(e);
-    if (p >= capacity) { continue; }
-    int64_t const i = pair_rows[e], xj = pair_cols[e], row = rows[i];
+  auto const end    = min(*count, capacity);
+  auto const stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+  for (auto p = *mark + static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+       p < end;
+       p += stride) {
+    int64_t const i = pair_rows[p], xj = out_ids[p];
     float dist = 0.f;
     if constexpr (sizeof(T) == 1) {
       int32_t dot = 0;
       for (int c = 0; c < dim; ++c) {
         dot += static_cast<int32_t>(q[i * dim + c]) * static_cast<int32_t>(x[xj * dim + c]);
       }
-      dist = static_cast<float>(probe_sq[row] + x_sq[xj] - 2 * dot);
+      dist = static_cast<float>(q_sq[i] + x_sq[xj] - 2 * dot);
     } else {
       float dot = 0.f;
       for (int c = 0; c < dim; ++c) {
         dot += __half2float(q[i * dim + c]) * __half2float(x[xj * dim + c]);
       }
-      dist = probe_sq[row] + x_sq[xj] - 2.f * dot;
+      dist = q_sq[i] + x_sq[xj] - 2.f * dot;
     }
-    out_rows[p] = static_cast<int32_t>(row);
+    out_rows[p] = static_cast<int32_t>(rows[i]);
     out_ids[p]  = id_map != nullptr ? id_map[xj] : id_base + xj;
     out_d[p]    = dist;
   }
 }
 
-__global__ void add_count_kernel(unsigned long long* count, unsigned long long n) { *count += n; }
-
-/// Every free slot becomes (a probe row of the slice, a corpus id of the slice, +inf): what a
-/// slice too large to be held leaves, for the readers that walk the buffer before they check
-/// its count.
-__global__ void fill_free_slots_kernel(int64_t const* __restrict__ rows,
-                                       int64_t id_base,
-                                       int64_t const* __restrict__ id_map,
-                                       int32_t* __restrict__ out_rows,
-                                       int64_t* __restrict__ out_ids,
-                                       float* __restrict__ out_d,
-                                       unsigned long long const* count,
-                                       unsigned long long capacity)
-{
-  auto const row    = static_cast<int32_t>(max(rows[0], int64_t{0}));
-  auto const id     = id_map != nullptr ? id_map[0] : id_base;
-  auto const stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
-  for (auto p = *count + static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-       p < capacity;
-       p += stride) {
-    out_rows[p] = row;
-    out_ids[p]  = id;
-    out_d[p]    = INFINITY;
-  }
-}
-
 /// The bounded search of one slice, as cuVS's sparse epsilon neighborhood with one radius per
-/// probe row: gather the slice's probe rows, let cuVS find the pairs within each row's radius,
-/// and append them with their distances. cuVS takes no allocator: its scratch, and the gathered
-/// rows, come from the ambient resource. @p res is on @p stream.
+/// probe row: gather the slice's probe rows, let cuVS append the pairs within each row's radius
+/// to the candidate buffer, and finish them into triples. Nothing waits for the GPU, and the
+/// pairs land in the same slots in the same order every time. cuVS takes no allocator: its
+/// scratch, and the gathered rows, come from the ambient resource. @p res is on @p stream.
 template <class T, class N>
 void bound_filter_slice(raft::device_resources const& res,
                         T const* x,
@@ -177,6 +154,7 @@ void bound_filter_slice(raft::device_resources const& res,
                         ::cuda::stream_ref stream)
 {
   auto q      = raft::make_device_matrix<T, int64_t>(res, m, dim);
+  auto q_sq   = raft::make_device_vector<N, int64_t>(res, m);
   auto radius = raft::make_device_vector<float, int64_t>(res, m);
   gather_probe_kernel<<<filter_grid(m * dim), kFilterThreads, 0, stream.get()>>>(
     probe,
@@ -187,44 +165,37 @@ void bound_filter_slice(raft::device_resources const& res,
     bound,
     slack,
     q.data_handle(),
+    q_sq.data_handle(),
     radius.data_handle());
   CUDF_CUDA_TRY(cudaGetLastError());
 
-  // A slice with more pairs than the whole buffer holds overflows it whatever is appended, so cuVS
-  // only counts them, and the buffer's free slots are filled with pairs at +inf.
-  auto adj           = raft::make_device_coo_matrix<bool, int64_t, int64_t, int64_t>(res, m, n);
-  auto const n_pairs = cuvs::neighbors::epsilon_neighborhood::compute(
+  // cuVS appends (position among the probe rows, corpus row) from the buffer's count on, into
+  // pair_rows and ids; the count as it stood is kept in mark for finish_pairs_kernel.
+  CUDF_CUDA_TRY(cudaMemcpyAsync(out.mark.data(),
+                                out.count.data(),
+                                sizeof(unsigned long long),
+                                cudaMemcpyDeviceToDevice,
+                                stream.get()));
+  auto const capacity = out.capacity();
+  cuvs::neighbors::epsilon_neighborhood::compute(
     res,
     raft::make_const_mdspan(q.view()),
     raft::make_device_matrix_view<const T, int64_t>(x, n, dim),
-    adj,
+    raft::make_device_vector_view<int64_t, int64_t>(out.pair_rows.data(), capacity),
+    raft::make_device_vector_view<int64_t, int64_t>(out.ids.data(), capacity),
+    raft::make_device_scalar_view<int64_t>(reinterpret_cast<int64_t*>(out.count.data())),
     raft::make_const_mdspan(radius.view()),
-    cuvs::distance::DistanceType::L2Expanded,
-    out.capacity());
-  if (n_pairs == 0) { return; }
-  if (n_pairs > out.capacity()) {
-    fill_free_slots_kernel<<<filter_grid(out.capacity()), kFilterThreads, 0, stream.get()>>>(
-      rows,
-      id_base,
-      id_map,
-      out.rows.data(),
-      out.ids.data(),
-      out.distances.data(),
-      out.count.data(),
-      static_cast<unsigned long long>(out.capacity()));
-    add_count_kernel<<<1, 1, 0, stream.get()>>>(out.count.data(),
-                                                static_cast<unsigned long long>(n_pairs));
-    CUDF_CUDA_TRY(cudaGetLastError());
-    return;
-  }
-  auto structure = adj.structure_view();
-  append_pairs_kernel<<<filter_grid(n_pairs), kFilterThreads, 0, stream.get()>>>(
-    structure.get_rows().data(),
-    structure.get_cols().data(),
-    n_pairs,
+    raft::make_const_mdspan(q_sq.view()),
+    raft::make_device_vector_view<const N, int64_t>(x_sq, n));
+
+  // The pairs are not counted on the host, so the finishing pass is sized from the slice.
+  auto const blocks =
+    static_cast<unsigned>(std::clamp<int64_t>(m * n / (1024 * kFilterThreads), 32, 4096));
+  finish_pairs_kernel<<<blocks, kFilterThreads, 0, stream.get()>>>(
+    static_cast<int64_t const*>(out.pair_rows.data()),
     static_cast<T const*>(q.data_handle()),
+    static_cast<N const*>(q_sq.data_handle()),
     x,
-    probe_sq,
     x_sq,
     rows,
     id_base,
@@ -233,10 +204,9 @@ void bound_filter_slice(raft::device_resources const& res,
     out.rows.data(),
     out.ids.data(),
     out.distances.data(),
+    out.mark.data(),
     out.count.data(),
-    static_cast<unsigned long long>(out.capacity()));
-  add_count_kernel<<<1, 1, 0, stream.get()>>>(out.count.data(),
-                                              static_cast<unsigned long long>(n_pairs));
+    static_cast<unsigned long long>(capacity));
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
@@ -529,7 +499,9 @@ bound_candidates::bound_candidates(int64_t capacity,
   : rows(static_cast<std::size_t>(capacity), stream, mr),
     ids(static_cast<std::size_t>(capacity), stream, mr),
     distances(static_cast<std::size_t>(capacity), stream, mr),
-    count(1, stream, mr)
+    count(1, stream, mr),
+    pair_rows(static_cast<std::size_t>(capacity), stream, mr),
+    mark(1, stream, mr)
 {
   CUDF_CUDA_TRY(cudaMemsetAsync(count.data(), 0, sizeof(unsigned long long), stream.get()));
 }

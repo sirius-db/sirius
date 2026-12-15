@@ -281,8 +281,7 @@ TEST_CASE("the bounded half search returns the pairs under each row's bound", "[
   check_single(17, 129, 960, true, false, 9);
 }
 
-TEST_CASE("a bounded search too large for its buffer counts its pairs and leaves safe slots",
-          "[vss]")
+TEST_CASE("a bounded search too large for its buffer counts its pairs and keeps what fits", "[vss]")
 {
   // Every pair passes an infinite bound: 40 x 300 of them, into a buffer of 64 with 5 slots held.
   int64_t const m = 40, n = 300, d = 32, id_base = 1000;
@@ -324,7 +323,8 @@ TEST_CASE("a bounded search too large for its buffer counts its pairs and leaves
     REQUIRE(got_rows[i] < m);
     REQUIRE(got_ids[i] >= id_base);
     REQUIRE(got_ids[i] < id_base + n);
-    REQUIRE(std::isinf(got_d[i]));
+    REQUIRE(got_d[i] >= 0.f);
+    REQUIRE(std::isfinite(got_d[i]));
   }
 }
 
