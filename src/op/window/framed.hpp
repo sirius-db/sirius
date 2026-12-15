@@ -230,7 +230,8 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   window_range_descriptor const* range = nullptr,
-  window_group_carries const* carries  = nullptr);
+  window_group_carries const* carries  = nullptr,
+  cudf::table_view primary_input       = {});
 
 /**
  * @brief Plan and evaluate framed window aggregates over @p sorted_input in one call.

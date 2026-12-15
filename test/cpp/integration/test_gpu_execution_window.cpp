@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_window.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
+#include "op/sirius_physical_window_index.hpp"
 #include "op/window/range_index.hpp"
 #include "sirius_engine.hpp"
 
@@ -529,6 +530,11 @@ TEST_CASE_METHOD(WindowFixture,
     "min(f) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
     " FROM w",
     {1});
+  compare_window(
+    "SELECT id,count(*) OVER (ORDER BY q NULLS FIRST),"
+    "max(s) OVER (ORDER BY q NULLS FIRST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),"
+    "sum(v) OVER (ORDER BY q NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+    " FROM w");
 }
 
 TEST_CASE_METHOD(
@@ -580,6 +586,7 @@ TEST_CASE_METHOD(
       [&](sirius::sirius_engine& engine) {
         sirius::op::sirius_physical_window const* found              = nullptr;
         sirius::op::sirius_physical_window_ghost_slice const* slicer = nullptr;
+        sirius::op::sirius_physical_window_index const* index        = nullptr;
         for (auto const& pipe : engine.new_scheduled) {
           for (auto const& op_ref : pipe->get_operators()) {
             if (op_ref.get().type == sirius::op::SiriusPhysicalOperatorType::WINDOW) {
@@ -587,14 +594,16 @@ TEST_CASE_METHOD(
             } else if (op_ref.get().type ==
                        sirius::op::SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE) {
               slicer = &op_ref.get().Cast<sirius::op::sirius_physical_window_ghost_slice>();
+            } else if (op_ref.get().type == sirius::op::SiriusPhysicalOperatorType::WINDOW_INDEX) {
+              index = &op_ref.get().Cast<sirius::op::sirius_physical_window_index>();
             }
           }
         }
         REQUIRE(found != nullptr);
-        REQUIRE(slicer != nullptr);
+        REQUIRE(slicer == nullptr);
+        REQUIRE(index != nullptr);
         engine.execute();
-        REQUIRE(slicer->range_index() != nullptr);
-        auto const descs = slicer->range_index()->descriptors();
+        auto const descs = index->range_index()->descriptors();
         REQUIRE(descs.size() > 1);
         sirius::op::window_key_spec const spec{found->partition_columns(), found->order()};
         bool group_straddled = false;

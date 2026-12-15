@@ -605,7 +605,8 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
                                                            ::cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr,
                                                            window_range_descriptor const* range,
-                                                           window_group_carries const* carries)
+                                                           window_group_carries const* carries,
+                                                           cudf::table_view primary_input)
 {
   check_input(plan, active_sorted_input);
   auto const num_rows = active_sorted_input.num_rows();
@@ -620,28 +621,34 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
     return std::make_unique<cudf::table>(std::move(empty));
   }
 
-  // 1. Prepare the value columns.
-  auto values = detail::prepare_window_values(plan, active_sorted_input, stream, mr);
-
-  // 2. Run the requests, frame by frame.
   std::vector<std::unique_ptr<cudf::column>> results(plan.requests.size());
-  frame_runner runner(plan, active_sorted_input, values, results, stream, mr);
-  for (auto const& frame : plan.frames) {
-    runner.run(frame);
-  }
-  values = {};
-
-  // Compact raw request results to the cursor slice before computing final outputs.
-  if (cursor_offset != 0 || cursor_rows != num_rows) {
-    for (auto& col : results) {
-      if (!col) { continue; }
-      auto const view =
-        cudf::slice(col->view(), {cursor_offset, cursor_offset + cursor_rows}, stream).front();
-      col = std::make_unique<cudf::column>(view, stream, mr);
+  auto const evaluate_frames = [&](cudf::table_view input, bool use_carry) {
+    auto values = detail::prepare_window_values(plan, input, stream, mr);
+    frame_runner runner(plan, input, values, results, stream, mr);
+    for (auto const& frame : plan.frames) {
+      if (use_carry != (carries && can_use_window_carry(frame))) { continue; }
+      runner.run(frame);
+      if (use_carry || (cursor_offset == 0 && cursor_rows == num_rows)) { continue; }
+      for (auto const request : frame.requests) {
+        auto& col = results[request];
+        if (!col) { continue; }
+        auto const view =
+          cudf::slice(col->view(), {cursor_offset, cursor_offset + cursor_rows}, stream).front();
+        col = std::make_unique<cudf::column>(view, stream, mr);
+      }
     }
-  }
+  };
 
-  if (carries) { apply_window_group_carries(plan, *range, *carries, results, stream, mr); }
+  if (!carries || std::any_of(plan.frames.begin(), plan.frames.end(), [](auto const& frame) {
+        return !can_use_window_carry(frame);
+      })) {
+    evaluate_frames(active_sorted_input, false);
+  }
+  if (carries) {
+    if (primary_input.num_columns() == 0) { primary_input = active_sorted_input; }
+    evaluate_frames(primary_input, true);
+    apply_window_group_carries(plan, *range, *carries, results, stream, mr);
+  }
 
   // 3. Make each output from the request results.
   return std::make_unique<cudf::table>(

@@ -34,15 +34,21 @@ struct window_boundary_states {
   window_carry_state last_group;
   cudf::size_type first_group_end  = 0;
   cudf::size_type last_group_begin = 0;
+  window_carry_state first_peer;
+  window_carry_state last_peer;
+  cudf::size_type first_peer_end  = 0;
+  cudf::size_type last_peer_begin = 0;
 };
 
 struct window_group_carries {
   window_carry_state preceding;
   window_carry_state following;
+  window_carry_state preceding_peer;
+  window_carry_state following_peer;
 };
 
-/// Whether the whole stage can evaluate using only local rows and boundary summaries.
-bool can_use_window_carries(framed_window_plan const& plan);
+/// Whether the frame can evaluate using only local rows and boundary summaries.
+bool can_use_window_carry(framed_window_plan::frame const& frame);
 
 window_boundary_states summarize_window_boundaries(framed_window_plan const& plan,
                                                    window_range_descriptor const& range,

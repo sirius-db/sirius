@@ -447,7 +447,7 @@ op::window_frame translate_frame(duckdb::BoundWindowExpression const& expression
   };
   auto start = bound(expression.WindowStart(), expression.StartExpr().get(), true);
   auto end   = bound(expression.WindowEnd(), expression.EndExpr().get(), false);
-  // Both bounds unbounded covers the partition and is routed before translation.
+  // Both unbounded bounds have no frame unit. Either unit covers the partition.
   return {unit.value_or(op::frame_unit::rows), std::move(start), std::move(end)};
 }
 
@@ -493,35 +493,35 @@ struct classified_aggregate {
  * @brief Return the aggregate, running aggregate or framed aggregate to run for @p expression, or
  * decline it.
  *
- * Aggregates whose frame covers the whole partition, with or without a window `ORDER BY`, are
- * evaluated without sorting: the order cannot change the result of these functions. Aggregates
- * that `runs_cumulatively` accepts are running aggregates, sorted within each hash bucket. Any
- * other frame needs a window `ORDER BY` (and a `PARTITION BY` when @p allow_full_key_cuts is
- * false), and is translated by `translate_frame`. A framed `SUM` or `AVG` over a `DECIMAL` wider
- * than 18 digits is declined.
+ * Ordered frames can use the full-key exchange with carries. Whole-partition and running
+ * aggregates retain their hash evaluators when full-key cuts are disabled or a wide decimal
+ * sum needs checked accumulation. Other frames require ORDER BY and a supported frame bound.
  */
 classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expression,
                                      bool allow_full_key_cuts)
 {
-  auto const function = build_aggregate_function(expression);
-  if (covers_whole_partition(expression)) { return {function, window_kind::whole_partition}; }
+  auto const function   = build_aggregate_function(expression);
+  bool wide_decimal_sum = false;
+  if (function == aggregate_id::sum || function == aggregate_id::avg) {
+    auto const& argument = expression.GetChildren()[0]->GetReturnType();
+    wide_decimal_sum =
+      argument.id() == duckdb::LogicalTypeId::DECIMAL &&
+      duckdb::DecimalType::GetWidth(argument) > sirius::logical_type::decimal_max_precision_int64;
+  }
+  bool const use_sorted_carries =
+    allow_full_key_cuts && !expression.OrderBy().empty() && !wide_decimal_sum;
+  if (covers_whole_partition(expression) && !use_sorted_carries) {
+    return {function, window_kind::whole_partition};
+  }
   if (expression.OrderBy().empty()) { decline("frame does not cover the whole partition"); }
-  if (runs_cumulatively(function, expression)) { return {function, window_kind::cumulative}; }
+  if (!use_sorted_carries && runs_cumulatively(function, expression)) {
+    return {function, window_kind::cumulative};
+  }
   if (!allow_full_key_cuts && expression.Partitions().empty()) {
     decline("framed window without PARTITION BY");
   }
-  // The framed evaluator sums a frame in a 128 bit accumulator with no overflow detection, and
-  // checks only the result against DECIMAL(38). A frame of three or more DECIMAL128 values can
-  // wrap to a value that passes that check, so such a SUM or AVG is declined. Narrower arguments
-  // are widened to DECIMAL128 and cannot reach its bound.
-  if (function == aggregate_id::sum || function == aggregate_id::avg) {
-    auto const& argument = expression.GetChildren()[0]->GetReturnType();
-    if (argument.id() == duckdb::LogicalTypeId::DECIMAL &&
-        duckdb::DecimalType::GetWidth(argument) >
-          sirius::logical_type::decimal_max_precision_int64) {
-      decline("framed SUM or AVG over a DECIMAL wider than 18 digits");
-    }
-  }
+  // The local rolling accumulator cannot detect overflow of a wide decimal sum.
+  if (wide_decimal_sum) { decline("framed SUM or AVG over a DECIMAL wider than 18 digits"); }
   return {framed_function{function, translate_frame(expression)}, window_kind::framed};
 }
 

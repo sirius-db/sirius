@@ -2164,10 +2164,11 @@ void insert_gpu_pipeline_operators_recursive(
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::no));
       } else if (window.input_exchange() == sirius::op::window_exchange::sorted_full_key) {
-        auto range_index   = std::make_shared<sirius::op::window_range_index>();
-        auto const& plan   = *window.framed_plan();
-        bool const carries = sirius::op::can_use_window_carries(plan);
-        auto indexed_sort  = sirius::planner::build_window_sort_exchange(
+        auto range_index = std::make_shared<sirius::op::window_range_index>();
+        auto const& plan = *window.framed_plan();
+        bool const carries =
+          std::any_of(plan.frames.begin(), plan.frames.end(), sirius::op::can_use_window_carry);
+        auto indexed_sort = sirius::planner::build_window_sort_exchange(
           std::move(slot->children[0]),
           keys,
           window.order(),
@@ -2177,15 +2178,19 @@ void insert_gpu_pipeline_operators_recursive(
           range_index,
           window.restore_key_types(),
           carries ? std::optional{plan} : std::nullopt);
+        auto ghost_plan = plan;
         if (carries) {
-          window.set_carry_index(std::move(range_index));
-          slot->children[0] = std::move(indexed_sort);
-          break;
+          std::erase_if(ghost_plan.frames, sirius::op::can_use_window_carry);
+          window.set_carry_index(range_index, ghost_plan.frames.empty());
+          if (ghost_plan.frames.empty()) {
+            slot->children[0] = std::move(indexed_sort);
+            break;
+          }
         }
         auto slicer = duckdb::make_uniq<sirius::op::sirius_physical_window_ghost_slice>(
           window.prepared_types(),
           slot->estimated_cardinality,
-          *window.framed_plan(),
+          std::move(ghost_plan),
           std::move(range_index));
         slicer->children.push_back(std::move(indexed_sort));
         slot->children[0] = std::move(slicer);

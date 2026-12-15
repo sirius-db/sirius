@@ -182,7 +182,7 @@ class sirius_physical_window : public sirius_physical_operator {
   /// Framed evaluation plan when in framed mode, or nullptr otherwise.
   [[nodiscard]] framed_window_plan const* framed_plan() const noexcept;
 
-  void set_carry_index(std::shared_ptr<window_range_index> index);
+  void set_carry_index(std::shared_ptr<window_range_index> index, bool carry_only);
 
   /// Logical target types for full-key columns that must be widened when indexed (e.g. a RANGE
   /// offset's order key), aligned with `(partition_columns ++ order.columns)`.
@@ -214,6 +214,7 @@ class sirius_physical_window : public sirius_physical_operator {
     std::size_t next_partition = 0;
     std::shared_ptr<window_range_index> carry_index{};
     std::optional<std::vector<window_group_carries>> carries{};
+    bool carry_only = false;
   };
 
   /// Cold-start estimate of the memory a task needs for a bucket.

@@ -115,16 +115,14 @@ window_carry_state reduce_fragment(framed_window_plan const& plan,
 
 }  // namespace
 
-bool can_use_window_carries(framed_window_plan const& plan)
+bool can_use_window_carry(framed_window_plan::frame const& frame)
 {
-  return std::all_of(plan.frames.begin(), plan.frames.end(), [](auto const& frame) {
-    auto const& definition     = frame.definition;
-    auto const start_unbounded = std::holds_alternative<frame_unbounded>(definition.start);
-    auto const end_unbounded   = std::holds_alternative<frame_unbounded>(definition.end);
-    return definition.unit == frame_unit::rows &&
-           ((start_unbounded && std::holds_alternative<frame_current_row>(definition.end)) ||
-            (end_unbounded && std::holds_alternative<frame_current_row>(definition.start)));
-  });
+  auto const& definition     = frame.definition;
+  auto const start_unbounded = std::holds_alternative<frame_unbounded>(definition.start);
+  auto const end_unbounded   = std::holds_alternative<frame_unbounded>(definition.end);
+  return (start_unbounded && end_unbounded) ||
+         (start_unbounded && std::holds_alternative<frame_current_row>(definition.end)) ||
+         (end_unbounded && std::holds_alternative<frame_current_row>(definition.start));
 }
 
 window_boundary_states summarize_window_boundaries(framed_window_plan const& plan,
@@ -165,6 +163,25 @@ window_boundary_states summarize_window_boundaries(framed_window_plan const& pla
       reduce_fragment(plan, values, result.last_group_begin, range.rows, stream, mr);
   }
   result.first_group = reduce_fragment(plan, values, 0, result.first_group_end, stream, mr);
+  auto const has_peer_frames =
+    std::any_of(plan.frames.begin(), plan.frames.end(), [](auto const& f) {
+      return f.definition.unit == frame_unit::range;
+    });
+  if (has_peer_frames) {
+    auto const resolve_peer = [&](window_key_tuple const& key) {
+      window_slice_request::kind_t const request =
+        window_slice_request::key_range{partition_key(key, keys.group_count()), key, key};
+      return resolve_batch_slices_on_device(range, std::span{&request, 1}, plan, active, stream, mr)
+        .at(0);
+    };
+    result.first_peer_end = resolve_peer(range.first_key).second;
+    if (result.first_peer_end != range.rows) {
+      result.last_peer_begin = resolve_peer(range.last_key).first;
+      result.last_peer =
+        reduce_fragment(plan, values, result.last_peer_begin, range.rows, stream, mr);
+    }
+    result.first_peer = reduce_fragment(plan, values, 0, result.first_peer_end, stream, mr);
+  }
   return result;
 }
 
@@ -184,25 +201,38 @@ std::vector<window_group_carries> scan_window_group_carries(
   for (bool reverse : {false, true}) {
     window_key_tuple const* previous = nullptr;
     window_carry_state running;
+    window_carry_state running_peer;
     for (std::size_t i = 0; i < ranges.size(); ++i) {
       auto const slot   = reverse ? ranges.size() - 1 - i : i;
       auto const& range = ranges[slot];
       auto const& entry = reverse ? range.last_key : range.first_key;
       auto const& exit  = reverse ? range.first_key : range.last_key;
-      auto const& local = reverse || range.boundary_states.last_group.empty()
-                            ? range.boundary_states.first_group
-                            : range.boundary_states.last_group;
+      auto const& state = range.boundary_states;
+      auto const& local =
+        reverse || state.last_group.empty() ? state.first_group : state.last_group;
       if (local.size() != plan.requests.size()) {
         throw std::logic_error("Window range is missing its boundary aggregate states");
       }
+      auto& result = results[slot];
       if (previous && same_window_group(keys, *previous, entry)) {
-        auto& carry = reverse ? results[slot].following : results[slot].preceding;
-        carry       = running;
+        (reverse ? result.following : result.preceding) = running;
       } else {
         running.clear();
       }
       if (!same_window_group(keys, entry, exit)) { running.clear(); }
       extend(running, local, plan);
+
+      if (!state.first_peer.empty()) {
+        auto const& local_peer =
+          reverse || state.last_peer.empty() ? state.first_peer : state.last_peer;
+        if (previous && compare_window_keys(keys, *previous, entry) == 0) {
+          (reverse ? result.following_peer : result.preceding_peer) = running_peer;
+        } else {
+          running_peer.clear();
+        }
+        if (compare_window_keys(keys, entry, exit) != 0) { running_peer.clear(); }
+        extend(running_peer, local_peer, plan);
+      }
       previous = &exit;
     }
   }
@@ -216,12 +246,11 @@ void apply_window_group_carries(framed_window_plan const& plan,
                                 ::cuda::stream_ref stream,
                                 rmm::device_async_resource_ref mr)
 {
-  for (auto const& frame : plan.frames) {
-    bool const prefix = std::holds_alternative<frame_unbounded>(frame.definition.start);
-    auto const& carry = prefix ? carries.preceding : carries.following;
-    if (carry.empty()) { continue; }
-    auto const lo = prefix ? 0 : range.boundary_states.last_group_begin;
-    auto const hi = prefix ? range.boundary_states.first_group_end : range.rows;
+  auto const apply = [&](framed_window_plan::frame const& frame,
+                         window_carry_state const& carry,
+                         cudf::size_type lo,
+                         cudf::size_type hi) {
+    if (carry.empty()) { return; }
     for (auto const r : frame.requests) {
       auto const& state = carry.at(r);
       if (state.is_null()) { continue; }
@@ -268,6 +297,21 @@ void apply_window_group_carries(framed_window_plan const& plan,
         auto parts = cudf::slice(result->view(), {0, lo, hi, range.rows}, stream);
         parts.insert(parts.begin() + 1, combined->view());
         result = cudf::concatenate(parts, stream, mr);
+      }
+    }
+  };
+  auto const& boundaries = range.boundary_states;
+  for (auto const& frame : plan.frames) {
+    if (!can_use_window_carry(frame)) { continue; }
+    bool const prefix = std::holds_alternative<frame_unbounded>(frame.definition.start);
+    bool const suffix = std::holds_alternative<frame_unbounded>(frame.definition.end);
+    if (prefix) { apply(frame, carries.preceding, 0, boundaries.first_group_end); }
+    if (suffix) { apply(frame, carries.following, boundaries.last_group_begin, range.rows); }
+    if (frame.definition.unit == frame_unit::range && prefix != suffix) {
+      if (prefix) {
+        apply(frame, carries.following_peer, boundaries.last_peer_begin, range.rows);
+      } else {
+        apply(frame, carries.preceding_peer, 0, boundaries.first_peer_end);
       }
     }
   }
