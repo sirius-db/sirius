@@ -34,8 +34,9 @@ SIRIUS_EXPORT sirius_status sirius_batch_reader_get_schema(const sirius_batch_re
 /** Read one materialized batch, blocking until the execution retires.
  *
  * On success, a NULL out_array->release marks end of output. Otherwise, the caller owns
- * the batch and releases it through out_array->release. A batch can outlive the reader and
- * execution handles. Subsequent reads after end of output return end of output. A query
+ * the batch and releases it through out_array->release. A batch retains the engine until
+ * its release callback runs and can outlive the reader and execution handles. Subsequent
+ * reads after end of output return end of output. A query
  * failure is returned on every read, with the same status as sirius_execution_wait().
  * out_array must be writable and must not hold an unreleased batch.
  */
@@ -44,7 +45,8 @@ SIRIUS_EXPORT sirius_status sirius_batch_reader_next(sirius_batch_reader* reader
                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 
 /** Release the reader, discarding unread batches and stopping further materialization.
- * The execution continues and can still be waited on. A NULL handle is allowed.
+ * The execution continues and can still be waited on. A reader retains the engine
+ * until it is destroyed, including after end of output. A NULL handle is allowed.
  */
 SIRIUS_EXPORT void sirius_batch_reader_destroy(sirius_batch_reader* reader) SIRIUS_C_NOEXCEPT;
 

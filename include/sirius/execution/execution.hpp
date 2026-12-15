@@ -56,6 +56,7 @@ class Execution {
 };
 
 /// An owned host Arrow batch. Its buffers can outlive the reader and execution handles.
+/// The batch retains the engine until the ArrowArray is released.
 class RecordBatch {
  public:
   RecordBatch(RecordBatch&& other) noexcept : array_(other.release()) {}
@@ -85,6 +86,7 @@ class RecordBatch {
 };
 
 /// One materialized host result. Move-only. Use from one thread at a time.
+/// A reader retains the engine until destroyed, including after end of output.
 class BatchReader {
  public:
   BatchReader(BatchReader&&) noexcept            = default;
