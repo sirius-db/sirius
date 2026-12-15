@@ -59,6 +59,7 @@ struct nixl_exchange_options {
   /// TCP lanes per worker (at most max_tcp_lanes); 0 shares 16 among the workers on this host.
   std::uint32_t tcp_lanes = 0;
   transport::options transport_options;
+  bool use_shared_memory = true;
 };
 
 /**

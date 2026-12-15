@@ -73,9 +73,7 @@ sirius:
       quack_port: 9500          # worker i: 9500 + i
       exchange_port: 27000      # worker i: 27000 + i
     exchange:                   # the gateway gives every worker these
-      # host_staging: auto      # auto: NVLink where the fabric reaches (mnnvl), else TCP lanes
-      #                         # to workers on other hosts. Leave it unset with ucx.rails: true,
-      #                         # which makes it never (RDMA from the GPU)
+      # host_staging: auto      # NVLink fabric, then direct RDMA or TCP lanes by UCX profile
       tcp_lanes: 0              # 0: 16 shared by the workers of a host
       mnnvl: auto               # auto | require | off: NVLink between nodes (fabric memory)
       # For NVLink between nodes: larger rings (2.25 GiB of GPU memory per worker at 8 workers,
@@ -84,7 +82,7 @@ sirius:
       # send_frames: 32
       # recv_frames_per_peer: 16  # over TCP lanes, one frame in flight per lane
     # ucx:                      # default: tcp on the interface that holds the worker's address
-    #   rails: true             # every transport on the GPU rail NICs
+    #   rails: true             # RC and local transports on the GPU rail NICs
 ```
 
 Each key sets an environment variable that the scripts read. A variable you export wins over
@@ -106,15 +104,16 @@ number or list, stops the scripts before they apply any of it. `gateway.min_work
 | `node.networks` | `SIRIUS_NODE_NETWORKS` | the gateway's subnet | Each worker listens on this node's first address in these CIDRs, and UCX uses that address's interface unless `ucx.net_devices` names others or `ucx.rails` takes the rail NICs |
 | `node.quack_port` | `SIRIUS_NODE_QUACK_PORT` | 9500 | First worker's Quack port |
 | `node.exchange_port` | `SIRIUS_NODE_EXCHANGE_PORT` | 27000 | First worker's exchange port |
-| `exchange.host_staging` | `SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING` | `auto`; `never` with `ucx.rails: true` | `sirius_gateway_exchange_host_staging`, which the gateway sets as `sirius_exchange_host_staging` on every worker. `auto` reaches workers on other hosts over the NVLink fabric where it reaches, else over TCP lanes. With RDMA between hosts on other devices than the rails, set `never` |
+| `exchange.host_staging` | `SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING` | `auto` | `sirius_gateway_exchange_host_staging`, which the gateway sets as `sirius_exchange_host_staging` on every worker. `auto` uses the NVLink fabric where it reaches, then direct RDMA or TCP lanes according to the cluster's `ucx.tls` profile. Same-host staging uses GPU topology |
+| `exchange.shared_memory` | `SIRIUS_GATEWAY_EXCHANGE_SHARED_MEMORY` | `true` | Allow pinned shared-memory mirrors for same-host staged writes. Set to `false` to send staged writes over NIXL lanes |
 | `exchange.tcp_lanes` | `SIRIUS_GATEWAY_EXCHANGE_TCP_LANES` | 0 | `sirius_gateway_exchange_tcp_lanes`: TCP lanes per worker, at most 64. 0 shares 16 among the workers of a host, at least 2 each |
 | `exchange.mnnvl` | `SIRIUS_GATEWAY_EXCHANGE_MNNVL` | `auto` | `sirius_gateway_exchange_mnnvl`, which the gateway sets as `sirius_exchange_mnnvl` on every worker: workers on other nodes of the NVLink domain exchange over NVLink |
 | `exchange.frame_bytes` | `SIRIUS_GATEWAY_EXCHANGE_FRAME_BYTES` | 8388608 | `sirius_gateway_exchange_frame_bytes`: the exchange's frame size |
 | `exchange.send_frames` | `SIRIUS_GATEWAY_EXCHANGE_SEND_FRAMES` | 16 | `sirius_gateway_exchange_send_frames`: send frames shared by a worker's peers |
 | `exchange.recv_frames_per_peer` | `SIRIUS_GATEWAY_EXCHANGE_RECV_FRAMES_PER_PEER` | 8 | `sirius_gateway_exchange_recv_frames_per_peer`: receive frames each peer may fill; over TCP lanes, one frame in flight per lane |
-| `ucx.tls` | `UCX_TLS` | `cuda_copy,cuda_ipc,tcp,self`; `all` with `ucx.rails: true` | UCX transports; the default is `scripts/launcher_env.sh`'s |
+| `ucx.tls` | `UCX_TLS` | `cuda_copy,cuda_ipc,tcp,self`; `rc,sm,self,cuda_copy,cuda_ipc` with `ucx.rails: true` | UCX transports; the default is `scripts/launcher_env.sh`'s |
 | `ucx.net_devices` | `UCX_NET_DEVICES` | the interface of the worker's address; the rail NICs with `ucx.rails: true` | UCX devices, for example `mlx5_0:1`. Never list bond0 with rail NICs: UCX then hangs reaching a peer's bond0 address from a rail NIC |
-| `ucx.rails` | `SIRIUS_UCX_RAILS` | `false` | `true` puts UCX on the host's GPU rail NICs: `ucx.tls` then defaults to `all` and `ucx.net_devices` to the active RDMA ports in no bond at the highest link speed (on GB200 nodes `mlx5_0:1,mlx5_1:1,mlx5_4:1,mlx5_5:1`). Notifications over RC on them let the exchange over NVLink reach full speed. A launcher that starts workers fails on a host without such NICs; a gateway that starts none only takes `exchange.host_staging: never` from it |
+| `ucx.rails` | `SIRIUS_UCX_RAILS` | `false` | `true` puts UCX on the host's GPU rail NICs: `ucx.tls` then defaults to `rc,sm,self,cuda_copy,cuda_ipc` and `ucx.net_devices` to the active RDMA ports in no bond at the highest link speed (on GB200 nodes `mlx5_0:1,mlx5_1:1,mlx5_4:1,mlx5_5:1`). Notifications over RC on them let the exchange over NVLink reach full speed. A launcher that starts workers fails on a host without such NICs |
 
 A gateway on an address other than loopback serves TLS. It writes the subnet of its address to
 `gateway.conf`, and nodes without `node.networks` pick their address in that subnet.

@@ -295,9 +295,11 @@ struct operator_params {
   std::vector<std::string> exchange_peers;
   /// This process's position among exchange_peers.
   uint32_t exchange_worker = 0;
-  /// Distributed execution: "auto", "always", "never" or "remote" host-stage the exchange's writes
+  /// Distributed execution: "auto", "always" or "never" host-stage the exchange's writes
   /// to peers (sirius::exchange::host_staging).
   exchange::host_staging exchange_host_staging = exchange::host_staging::automatic;
+  /// Allow pinned shared-memory mirrors for host-staged writes between workers on one host.
+  bool exchange_shared_memory = true;
   /// Distributed execution: "auto", "require" or "off" put the exchange's rings in fabric memory,
   /// so that GPUs on other nodes of the NVLink domain write them over NVLink.
   exchange::mnnvl_mode exchange_mnnvl = exchange::mnnvl_mode::automatic;

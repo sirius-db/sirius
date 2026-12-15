@@ -82,11 +82,9 @@ address in its `priority_networks`, by default the gateway's subnet from `gatewa
 `UCX_NET_DEVICES` defaults to that address's interface. `scripts/launcher_env.sh` defaults
 `UCX_TLS` to `cuda_copy,cuda_ipc,tcp,self`: left to itself, UCX picks InfiniBand ports that GB200
 hosts cannot connect through. `SIRIUS_UCX_RAILS=1` takes the host's GPU rail NICs with
-`UCX_TLS=all` instead, which the exchange over the NVLink fabric needs for its notifications at
-full speed. `scripts/sirius_gateway.sh` then starts the gateway with
-`sirius_gateway_exchange_host_staging = 'never'`, unless `SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING`
-is set: workers on other hosts then get GPU memory written directly over RDMA, about twice as fast
-as lanes when every worker sends to every other.
+`UCX_TLS=rc,sm,self,cuda_copy,cuda_ipc` by default. With `auto` staging, that profile
+enables direct NIXL writes to other hosts outside the NVLink fabric. Same-host staging
+uses GPU topology. Use one UCX transport profile across all workers.
 
 ## How a statement runs
 
@@ -267,7 +265,8 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_duckdb_binary` | | DuckDB that runs each spawned worker |
 | `sirius_gateway_sirius_extension` | | Sirius extension the workers load; empty runs CPU workers, for tests |
 | `sirius_gateway_worker_init` | | SQL each worker's session runs after the exchange settings. It must not change them: a worker whose exchange settings differ from the ones it connected with fails every distributed query |
-| `sirius_gateway_exchange_host_staging` | `auto` | `sirius_exchange_host_staging` for every worker: `auto` (the NVLink fabric where it reaches, else TCP lanes to workers on other hosts), `always`, `never` (the fabric, else NIXL to every peer) or `remote` |
+| `sirius_gateway_exchange_host_staging` | `auto` | `sirius_exchange_host_staging` for every worker: `auto` (the NVLink fabric where it reaches, else direct NIXL or TCP lanes based on `UCX_TLS`), `always` (stage every peer), or `never` (the fabric, else NIXL to every peer) |
+| `sirius_gateway_exchange_shared_memory` | true | `sirius_exchange_shared_memory` for every worker. Set to false to send same-host staged writes over NIXL lanes |
 | `sirius_gateway_exchange_tcp_lanes` | 0 | `sirius_exchange_tcp_lanes` for every worker, at most 64; 0 shares 16 lanes among the workers of a host |
 | `sirius_gateway_exchange_mnnvl` | `auto` | `sirius_exchange_mnnvl` for every worker: `auto`, `require` or `off` put the rings in fabric memory, for NVLink between nodes |
 | `sirius_gateway_exchange_frame_bytes` | 8388608 | `sirius_exchange_frame_bytes` for every worker |

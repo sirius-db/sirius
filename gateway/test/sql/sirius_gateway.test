@@ -23,10 +23,15 @@ SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway';
 statement error
 SET GLOBAL sirius_gateway_exchange_host_staging = 'sometimes';
 ----
-must be auto, always, never or remote
+must be auto, always or never
+
+statement error
+SET GLOBAL sirius_gateway_exchange_host_staging = 'remote';
+----
+must be auto, always or never
 
 statement ok
-SET GLOBAL sirius_gateway_exchange_host_staging = 'remote';
+SET GLOBAL sirius_gateway_exchange_host_staging = 'always';
 
 statement ok
 RESET GLOBAL sirius_gateway_exchange_host_staging;
@@ -67,15 +72,16 @@ SET GLOBAL sirius_gateway_exchange_tcp_lanes = 64;
 statement ok
 RESET GLOBAL sirius_gateway_exchange_tcp_lanes;
 
-query IIIIII
+query IIIIIII
 SELECT current_setting('sirius_gateway_exchange_host_staging'),
+       current_setting('sirius_gateway_exchange_shared_memory'),
        current_setting('sirius_gateway_exchange_tcp_lanes'),
        current_setting('sirius_gateway_exchange_mnnvl'),
        current_setting('sirius_gateway_exchange_frame_bytes'),
        current_setting('sirius_gateway_exchange_send_frames'),
        current_setting('sirius_gateway_exchange_recv_frames_per_peer');
 ----
-auto	0	auto	8388608	16	8
+auto	1	0	auto	8388608	16	8
 
 # What a Sirius worker's session is given: the exchange settings as they are set here, before the
 # peers and the worker, which connects; then sirius_gateway_worker_init. Several hosts force nothing.
@@ -95,6 +101,9 @@ statement ok
 SET GLOBAL sirius_gateway_exchange_host_staging = 'never';
 
 statement ok
+SET GLOBAL sirius_gateway_exchange_shared_memory = false;
+
+statement ok
 SET GLOBAL sirius_gateway_exchange_send_frames = 32;
 
 statement ok
@@ -108,14 +117,15 @@ FROM sirius_gateway_test_worker_setup('10.0.0.1:27000,10.0.0.2:27001', 1);
 ----
 1	SET enable_duckdb_fallback = false
 2	SET sirius_exchange_host_staging = 'never'
-3	SET sirius_exchange_tcp_lanes = 4
-4	SET sirius_exchange_mnnvl = 'off'
-5	SET sirius_exchange_frame_bytes = 1048576
-6	SET sirius_exchange_send_frames = 32
-7	SET sirius_exchange_recv_frames_per_peer = 4
-8	SET sirius_exchange_peers = '10.0.0.1:27000,10.0.0.2:27001'
-9	SET sirius_exchange_worker = 1
-10	SET threads = 2
+3	SET sirius_exchange_shared_memory = false
+4	SET sirius_exchange_tcp_lanes = 4
+5	SET sirius_exchange_mnnvl = 'off'
+6	SET sirius_exchange_frame_bytes = 1048576
+7	SET sirius_exchange_send_frames = 32
+8	SET sirius_exchange_recv_frames_per_peer = 4
+9	SET sirius_exchange_peers = '10.0.0.1:27000,10.0.0.2:27001'
+10	SET sirius_exchange_worker = 1
+11	SET threads = 2
 
 statement ok
 RESET GLOBAL sirius_gateway_worker_init;
@@ -128,6 +138,9 @@ RESET GLOBAL sirius_gateway_exchange_send_frames;
 
 statement ok
 RESET GLOBAL sirius_gateway_exchange_host_staging;
+
+statement ok
+RESET GLOBAL sirius_gateway_exchange_shared_memory;
 
 statement ok
 RESET GLOBAL sirius_gateway_exchange_frame_bytes;
@@ -298,6 +311,11 @@ set on every worker by the gateway
 
 statement error con2
 SET sirius_exchange_host_staging = 'always';
+----
+set on every worker by the gateway
+
+statement error con2
+SET sirius_exchange_shared_memory = false;
 ----
 set on every worker by the gateway
 
@@ -572,14 +590,6 @@ statement error
 FROM sirius_gateway_start(2, quack_base_port := 19500);
 ----
 sirius_gateway_exchange_host_staging = always stages every peer
-
-statement ok
-SET GLOBAL sirius_gateway_exchange_host_staging = 'remote';
-
-statement error
-FROM sirius_gateway_start(2, quack_base_port := 19500);
-----
-sirius_gateway_exchange_host_staging = remote stages every peer
 
 statement ok
 RESET GLOBAL sirius_gateway_exchange_host_staging;
