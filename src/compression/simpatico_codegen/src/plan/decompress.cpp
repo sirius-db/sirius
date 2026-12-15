@@ -1716,7 +1716,7 @@ mask_source_status decode_request(mask_decode_request const& request, decode_fra
     return mask_source_status::ACCEPTED;
   }
   auto const& source = std::get<membership_source>(request.source);
-  auto const keys    = walk.run();
+  auto keys          = walk.run();
   if (keys->size() != destination.num_rows) {
     throw std::invalid_argument("decode: membership key row count mismatch");
   }
@@ -1747,6 +1747,7 @@ mask_source_status decode_request(mask_decode_request const& request, decode_fra
                                key_view.offset(),
                                key_children};
   auto const flags = source.probe(key_view, source.prior_mask_words, frame.stream(), frame.mr());
+  if (source.decoded_keys != nullptr) { *source.decoded_keys = std::move(keys); }
   if (!flags) {
     auto const bytes = static_cast<std::size_t>(
                          sirius::codegen::selection_mask::AllocWordsFor(destination.num_rows)) *

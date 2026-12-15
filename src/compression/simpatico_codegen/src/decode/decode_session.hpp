@@ -90,11 +90,16 @@ struct column_decode_request {
  * excludes skip the lookup; it must be written by work ordered before the request on its stream,
  * and must stay valid until the probe's work on that stream completes. The destination receives
  * only the probe's result, so the caller ANDs it with the prior.
+ *
+ * When `decoded_keys` is set, it receives the decoded key column once the probe is queued: the
+ * walk's null-free values, owned by the request's stream, which the caller must not read before
+ * the session completes and must free on that stream.
  */
 struct membership_source {
   decltype(sirius::codegen::membership_filter_directive::probe) probe;
   cudf::data_type stored_type;
-  std::uint32_t const* prior_mask_words = nullptr;
+  std::uint32_t const* prior_mask_words       = nullptr;
+  std::unique_ptr<cudf::column>* decoded_keys = nullptr;
 };
 
 /**

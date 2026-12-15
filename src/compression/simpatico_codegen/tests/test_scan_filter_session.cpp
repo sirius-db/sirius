@@ -412,12 +412,10 @@ void membership_cascade(simpatico::stream_pool& pool,
     sc::scan_filter_result result;
     auto output =
       simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
-    expect(result.applied && result.survivor_count == 30,
-           "concurrent declined probe is an AND identity");
-    expect(trace.priors.size() == 2 && std::all_of(trace.priors.begin(),
-                                                   trace.priors.end(),
-                                                   [](auto const& prior) { return prior.empty(); }),
-           "concurrent probes receive no prior");
+    expect(result.applied && result.survivor_count == 30, "a declined probe is an AND identity");
+    expect(trace.priors.size() == 2 && trace.priors[0].empty(), "the first probe has no prior");
+    expect_rows(
+      trace.priors[1], [](int row) { return row < 30; }, "the first probe primes the prior");
     verify_values(output->view(), first_rows(30), stream);
   }
 
@@ -432,7 +430,7 @@ void membership_cascade(simpatico::stream_pool& pool,
     auto output =
       simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
     expect(!result.applied && result.status == sc::scan_filter_status::refused,
-           "all-declined concurrent probes refuse the selection");
+           "all-declined probes refuse the selection");
     verify_values(output->view(), first_rows(row_count), stream);
   }
 }
@@ -951,32 +949,52 @@ void nullable_membership(simpatico::stream_pool& pool,
                                                resource);
       return cudf::replace_nulls(less->view(), *policy, lane, resource);
     };
-    for (bool const cascade : {false, true}) {
-      sc::scan_filter_request request;
-      request.routes = {sc::decode_route::bitpack_mask, sc::decode_route::bitpack_mask};
-      if (cascade) request.filters.push_back({0, {0, 99}});
-      request.membership_filters.push_back({1, probe});
-      sc::scan_filter_result result;
-      auto output =
-        simpatico::decompress_scan_filter(compressed, selected, request, result, pool, stream, mr);
-      std::vector<std::int32_t> rows;
-      std::vector<bool> rows_valid;
-      for (int i = 0; i < row_count; ++i) {
-        bool const keep = (!cascade || i < 100) && (valid[i] ? i < 150 : keep_nulls);
-        if (keep) {
-          rows.push_back(i);
-          rows_valid.push_back(valid[i]);
+    // A `full` key column is the one wave 1 already decoded: an applied decode gathers it, and a
+    // declined one hands it to the plain decode, which must still restore its nulls.
+    for (auto const key_route : {sc::decode_route::bitpack_mask, sc::decode_route::full}) {
+      for (bool const cascade : {false, true}) {
+        for (bool const declined : {false, true}) {
+          sc::scan_filter_request request;
+          request.routes                     = {sc::decode_route::bitpack_mask, key_route};
+          request.fused_scan.max_selectivity = declined ? 1e-9 : 1.0;
+          request.fused_scan.full_route_max_selectivity = declined ? 1e-9 : 1.0;
+          if (cascade) request.filters.push_back({0, {0, 99}});
+          request.membership_filters.push_back({1, probe});
+          sc::scan_filter_result result;
+          auto output = simpatico::decompress_scan_filter(
+            compressed, selected, request, result, pool, stream, mr);
+          expect(seen_nulls == (row_count + 15) / 16, "probe sees the keys' nulls");
+          auto const out_keys = read<std::int32_t>(output->view().column(1), stream);
+          if (declined) {
+            expect(!result.applied && result.status == sc::scan_filter_status::declined_unselective,
+                   "nullable membership declines");
+            std::vector<std::int32_t> all(row_count);
+            std::iota(all.begin(), all.end(), 0);
+            expect(read<std::int32_t>(output->view().column(0), stream) == all,
+                   "declined nullable membership rows");
+            expect_validity(output->view().column(1), valid, "declined key validity");
+            for (int i = 0; i < row_count; ++i)
+              if (valid[i]) expect(out_keys[i] == keys[i], "declined key values");
+            continue;
+          }
+          std::vector<std::int32_t> rows;
+          std::vector<bool> rows_valid;
+          for (int i = 0; i < row_count; ++i) {
+            bool const keep = (!cascade || i < 100) && (valid[i] ? i < 150 : keep_nulls);
+            if (keep) {
+              rows.push_back(i);
+              rows_valid.push_back(valid[i]);
+            }
+          }
+          expect(result.applied && result.survivor_count == static_cast<std::int64_t>(rows.size()),
+                 "nullable membership survivors");
+          expect(read<std::int32_t>(output->view().column(0), stream) == rows,
+                 "nullable membership rows");
+          expect_validity(output->view().column(1), rows_valid, "nullable membership key validity");
+          for (std::size_t i = 0; i < rows.size(); ++i)
+            if (rows_valid[i]) expect(out_keys[i] == rows[i], "nullable membership key values");
         }
       }
-      expect(seen_nulls == (row_count + 15) / 16, "probe sees the keys' nulls");
-      expect(result.applied && result.survivor_count == static_cast<std::int64_t>(rows.size()),
-             "nullable membership survivors");
-      expect(read<std::int32_t>(output->view().column(0), stream) == rows,
-             "nullable membership rows");
-      expect_validity(output->view().column(1), rows_valid, "nullable membership key validity");
-      auto const out_keys = read<std::int32_t>(output->view().column(1), stream);
-      for (std::size_t i = 0; i < rows.size(); ++i)
-        if (rows_valid[i]) expect(out_keys[i] == rows[i], "nullable membership key values");
     }
   }
 }
