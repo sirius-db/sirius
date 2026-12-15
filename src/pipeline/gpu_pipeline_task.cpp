@@ -817,11 +817,12 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     // A copy from another GPU ran out of pinned HOST staging, not of this task's GPU memory: a
     // larger GPU reservation would not help, and the attempt's peak says nothing about the
     // input's GPU needs. Retry once other copies have returned their staging, leaving the retry
-    // floor and the memory history as they are.
+    // floor and the memory history as they are. The exception's type tells the executor not to
+    // ask the input to shrink either.
     SIRIUS_LOG_WARN("Pipeline {}: HOST staging exhausted preparing batches for processing: {}",
                     pipeline->get_pipeline_id(),
                     oom.what());
-    throw oom_reschedule_exception(
+    throw host_staging_reschedule_exception(
       std::move(local_state._input_data),
       local_state._start_operator_index,
       std::string("HOST staging exhausted while preparing batches for processing: ") + oom.what());

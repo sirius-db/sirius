@@ -511,11 +511,14 @@ void gpu_pipeline_executor::process_task(
               // shrink_for_retry(): the input can only spill or drop batches it no longer pins.
               pipelineable_data->remove_read_only_lock();
             }
-            // On OOM, let the input shrink its own working set; a retry that shrank keeps the
-            // reservation floor it had before this OOM instead of the raised one. The retry
-            // count still increments, so the retry cap bounds a run of shrinks.
-            bool const shrank = dynamic_cast<oom_reschedule_exception*>(&ex) != nullptr &&
-                                intermediate_data && intermediate_data->shrink_for_retry();
+            // On a GPU OOM, let the input shrink its own working set; a retry that shrank keeps
+            // the reservation floor it had before this OOM instead of the raised one. The retry
+            // count still increments, so the retry cap bounds a run of shrinks. Exhausted HOST
+            // staging is no shortage of the task's GPU memory, so the input is not asked.
+            bool const gpu_oom = dynamic_cast<oom_reschedule_exception*>(&ex) != nullptr &&
+                                 dynamic_cast<host_staging_reschedule_exception*>(&ex) == nullptr;
+            bool const shrank =
+              gpu_oom && intermediate_data && intermediate_data->shrink_for_retry();
             if (shrank) {
               SIRIUS_LOG_WARN(
                 "GPU Pipeline Executor: input of task {} (original task {}) shrank for retry {}; "

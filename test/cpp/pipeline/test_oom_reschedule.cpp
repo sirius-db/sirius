@@ -647,7 +647,7 @@ namespace {
 
 constexpr std::size_t kMiB = 1024ULL * 1024;
 
-enum class attempt_action { oom, launch_failure, complete };
+enum class attempt_action { oom, host_staging, launch_failure, complete };
 
 struct retry_probe {
   std::vector<attempt_action> script;                      ///< One action per attempt
@@ -759,6 +759,11 @@ class scripted_retry_task : public oom_test_task_base {
         if (_probe->prepare_space != nullptr) { read_lock_input(local, stream); }
         throw sirius::pipeline::oom_reschedule_exception(
           std::move(local._input_data), 0, "scripted OOM");
+      case attempt_action::host_staging:
+        // As gpu_pipeline_task does when preparing its input runs out of pinned HOST staging: the
+        // floor is left as it is.
+        throw sirius::pipeline::host_staging_reschedule_exception(
+          std::move(local._input_data), 0, "scripted HOST staging exhaustion");
       case attempt_action::launch_failure:
         throw sirius::pipeline::cuda_launch_reschedule_exception(
           std::move(local._input_data),
@@ -928,6 +933,40 @@ TEST_CASE("GPU pipeline executor does not shrink the input on a non-OOM reschedu
   CHECK(probe->observed_floors() == std::vector<std::size_t>{0, 0, 0});
   CHECK(probe->shrink_calls.load() == 0);
   CHECK(probe->window.load() == 8);
+}
+
+TEST_CASE("GPU pipeline executor does not shrink the input when HOST staging ran out",
+          "[gpu_pipeline_executor][oom][shrink_for_retry]")
+{
+  oom_test_fixture f;
+  if (!f.setup(1, "staging-noshrink")) { SKIP("No GPU available"); }
+
+  // A GPU OOM first, so that the hook is called once and the floor has a value to keep.
+  auto probe    = std::make_shared<retry_probe>();
+  probe->script = {attempt_action::oom, attempt_action::host_staging, attempt_action::host_staging};
+  probe->window = 8;
+
+  SECTION("an input that can shrink keeps its working set")
+  {
+    probe->shrinks_allowed = std::numeric_limits<std::size_t>::max();
+    REQUIRE(run_scripted_task(f, probe, std::make_unique<shrinking_operator_data>(probe)));
+    REQUIRE_FALSE(f.completion->has_error());
+
+    CHECK(probe->shrink_calls.load() == 1);
+    CHECK(probe->window.load() == 4);
+    CHECK(probe->observed_floors() == std::vector<std::size_t>{0, 0, 0, 0});
+  }
+  SECTION("the floor a GPU OOM raised is kept")
+  {
+    REQUIRE(run_scripted_task(f, probe, std::make_unique<shrinking_operator_data>(probe)));
+    REQUIRE_FALSE(f.completion->has_error());
+
+    CHECK(probe->shrink_calls.load() == 1);
+    CHECK(probe->window.load() == 8);
+    CHECK(probe->observed_floors() ==
+          std::vector<std::size_t>{
+            0, 2 * kReservationSize, 2 * kReservationSize, 2 * kReservationSize});
+  }
 }
 
 TEST_CASE("GPU pipeline executor retry cap bounds an input that always shrinks",

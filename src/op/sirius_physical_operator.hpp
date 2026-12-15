@@ -274,12 +274,14 @@ class operator_data {
    */
   [[nodiscard]] std::optional<int> get_preferred_device_id() const { return _preferred_device_id; }
 
-  /// Lets a task input shrink its own working set before an OOM retry. Called by the GPU
-  /// pipeline executor's reschedule path on the input object that will be retried. Returns true
-  /// if it shrank; the retry then keeps the reservation floor it had before this OOM instead of
-  /// raising it. A pipelineable input's read-only locks from prepare_for_processing() are
-  /// released before the call, so an override may lock, spill or drop its batches; other holders
-  /// of a batch may still have it locked. Default: false (the input never shrinks).
+  /// Lets a task input shrink its own working set before the retry of a task that ran out of GPU
+  /// memory. Called by the GPU pipeline executor's reschedule path on the input object that will
+  /// be retried; not called when the task ran out of pinned HOST staging while it prepared its
+  /// input, which a smaller GPU working set does not help. Returns true if it shrank; the retry
+  /// then keeps the reservation floor it had before this OOM instead of raising it. A
+  /// pipelineable input's read-only locks from prepare_for_processing() are released before the
+  /// call, so an override may lock, spill or drop its batches; other holders of a batch may still
+  /// have it locked. Default: false (the input never shrinks).
   virtual bool shrink_for_retry() { return false; }
 
  private:

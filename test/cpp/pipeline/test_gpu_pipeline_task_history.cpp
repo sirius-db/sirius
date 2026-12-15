@@ -1629,6 +1629,9 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
     FAIL("prepare OOM must reschedule the task");
   } catch (sirius::pipeline::oom_reschedule_exception& ex) {
     CHECK(ex.get_resume_operator_index() == 0);
+    // The type tells the executor whether the task's GPU memory was short.
+    CHECK((dynamic_cast<sirius::pipeline::host_staging_reschedule_exception*>(&ex) != nullptr) ==
+          host_staging);
     CHECK(ex.release_intermediate_data().get() == installed);
   }
   if (host_staging) {
