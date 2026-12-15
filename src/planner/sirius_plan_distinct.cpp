@@ -301,8 +301,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> sirius_physical_plan_ge
                                                                  std::move(first_arguments),
                                                                  child_types[index],
                                                                  /*distinct=*/false,
-                                                                 modifiers,
-                                                                 /*filtered=*/false}));
+                                                                 modifiers}));
   }
 
   auto group_by = duckdb::make_uniq_base<sirius::op::sirius_physical_operator,

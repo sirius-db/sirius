@@ -43,8 +43,7 @@ struct node;
  * key arguments and their modifiers: `arguments()` is the aggregate's own arguments, then one key
  * per entry of `order()`, then the FILTER mask when `filtered()`.
  *
- * No default state: the only way to construct an `aggregate` is via the
- * six-argument constructor, which throws sirius::internal_exception unless the ORDER BY keys and
+ * No default state: the constructor throws sirius::internal_exception unless the ORDER BY keys and
  * the FILTER mask leave at least one own argument. Move-only (the arguments vector holds
  * `unique_ptr<node>`); private fields with const accessors prevent
  * post-construction mutation. Moved-from instances are left in the standard
@@ -59,7 +58,7 @@ class aggregate {
             sirius::logical_type return_type,
             bool distinct,
             std::vector<order_modifier> order,
-            bool filtered)
+            bool filtered = false)
     : function_(id),
       arguments_(std::move(arguments)),
       return_type_(std::move(return_type)),

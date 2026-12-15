@@ -158,8 +158,7 @@ TEST_CASE("ast_aggregate - direct node construction reads back fields", "[ast_ag
                                      std::move(args),
                                      sirius::logical_type::make(sirius::type_id::BIGINT),
                                      /*distinct=*/true,
-                                     /*order=*/{},
-                                     /*filtered=*/false});
+                                     /*order=*/{}});
 
   REQUIRE(agg_node->holds<aggregate>());
   auto const& agg = agg_node->get<aggregate>();
@@ -183,14 +182,13 @@ TEST_CASE("ast_aggregate - ORDER BY keys are trailing arguments", "[ast_aggregat
   std::vector<order_modifier> const order{{sort_direction::descending, null_placement::first},
                                           {sort_direction::ascending, null_placement::last}};
 
-  aggregate const agg{aggregate_id::first, make_arguments(3), integer, false, order, false};
+  aggregate const agg{aggregate_id::first, make_arguments(3), integer, false, order};
   REQUIRE(agg.arguments().size() == 3);
   REQUIRE(agg.order() == order);
 
   // Two keys need a value argument ahead of them.
-  REQUIRE_THROWS_AS(
-    (aggregate{aggregate_id::first, make_arguments(2), integer, false, order, false}),
-    sirius::internal_exception);
+  REQUIRE_THROWS_AS((aggregate{aggregate_id::first, make_arguments(2), integer, false, order}),
+                    sirius::internal_exception);
 }
 
 TEST_CASE("ast_aggregate - a FILTER mask is the last argument", "[ast_aggregate][row_selector]")

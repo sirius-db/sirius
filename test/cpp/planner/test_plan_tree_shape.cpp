@@ -4063,8 +4063,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_grouped_aggregate> make_wrap_grou
                            std::move(sum_arguments),
                            sirius::logical_type::make(sirius::type_id::BIGINT),
                            /*distinct=*/false,
-                           /*order=*/{},
-                           /*filtered=*/false}));
+                           /*order=*/{}}));
   auto aggregate =
     duckdb::make_uniq<sirius::op::sirius_physical_grouped_aggregate>(std::move(output_types),
                                                                      std::move(expressions),

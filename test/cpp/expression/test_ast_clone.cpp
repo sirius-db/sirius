@@ -76,8 +76,7 @@ TEST_CASE("ast_clone - cloning an aggregate deep-clones its reference child", "[
                                               std::move(args),
                                               sirius::logical_type::make(sirius::type_id::BIGINT),
                                               /*distinct=*/true,
-                                              /*order=*/{},
-                                              /*filtered=*/false});
+                                              /*order=*/{}});
 
   auto cloned = clone(*src);
 
@@ -106,7 +105,7 @@ TEST_CASE("ast_clone - cloning an aggregate keeps its ORDER BY", "[ast_clone][di
   std::vector<sirius::ast::order_modifier> const order{
     {sirius::ast::sort_direction::descending, sirius::ast::null_placement::first}};
   auto const src = std::make_unique<node>(
-    aggregate{sirius::aggregate_id::first, std::move(args), type, false, order, false});
+    aggregate{sirius::aggregate_id::first, std::move(args), type, false, order});
 
   auto const cloned = clone(*src);
 
@@ -205,7 +204,7 @@ TEST_CASE("native reference traversal covers every child shape without changing 
   roots.emplace_back(function_call{sirius::function_id::add, std::move(args), type});
   args.clear();
   args.push_back(make_ref(17));
-  roots.emplace_back(aggregate{sirius::aggregate_id::sum, std::move(args), type, false, {}, false});
+  roots.emplace_back(aggregate{sirius::aggregate_id::sum, std::move(args), type, false, {}});
 
   std::vector<uint32_t> indices;
   for (auto const& root : roots) {
