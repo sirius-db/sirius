@@ -194,11 +194,16 @@ duckdb::unique_ptr<duckdb::NodeStatistics> generate_cardinality(
   return duckdb::make_uniq<duckdb::NodeStatistics>(rows, rows);
 }
 
-/// Never runs under Sirius: the plan generator replaces this scan with a GENERATOR source.
+/// Never runs under Sirius: the plan generator replaces this scan with a GENERATOR source. DuckDB
+/// calls it when it runs the statement itself: gpu_execution is off, the statement is of a kind
+/// Sirius does not take, or Sirius declined the query.
 void generate_function(duckdb::ClientContext&, duckdb::TableFunctionInput&, duckdb::DataChunk&)
 {
   throw duckdb::InvalidInputException(
-    "sirius_generate requires Sirius GPU execution (SET gpu_execution = true)");
+    "sirius_generate has no CPU implementation, and DuckDB is running this statement. Sirius "
+    "generates the rows on the GPU when it runs the whole statement itself: a SELECT, a COPY "
+    "(FORMAT sirius_discard) or a COPY to per-thread Parquet files, with gpu_execution = true. If "
+    "Sirius declined such a statement, its log gives the reason");
 }
 
 }  // namespace

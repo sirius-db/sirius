@@ -176,8 +176,9 @@ TEST_CASE("sirius_generate cannot be executed by plain DuckDB", "[generate_bind]
   generate_fixture fixture;
   auto result = fixture.con.Query(generate_sql(kTwoColumns));
   REQUIRE(result->HasError());
-  CHECK(result->GetError().find("sirius_generate requires Sirius GPU execution") !=
-        std::string::npos);
+  // The message says which statements can read the function, not only to turn GPU execution on.
+  CHECK(result->GetError().find("sirius_generate has no CPU implementation") != std::string::npos);
+  CHECK(result->GetError().find("COPY (FORMAT sirius_discard)") != std::string::npos);
 }
 
 TEST_CASE("sirius_generate rejects invalid column specs naming the column", "[generate_bind]")

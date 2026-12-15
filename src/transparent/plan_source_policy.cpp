@@ -61,7 +61,9 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
   if (entry) {
     result.source             = entry->byte_source;
     result.permits_cpu_replay = entry->permits_cpu_replay;
-    if (result.source == byte_source_class::stream)
+    if (entry->kind == op::scan::source_kind::generator)
+      result.reason = "generator source has no CPU body";
+    else if (result.source == byte_source_class::stream)
       result.reason = "stream source has no CPU body";
     else if (result.source == byte_source_class::sirius_owned_s3)
       result.reason = "S3 CPU fallback is not supported";

@@ -17,6 +17,7 @@
 #include "exec/stream_plan_bindings.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/sink.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "planner/connector_registry.hpp"
 #include "sirius_context.hpp"
@@ -460,13 +461,15 @@ TEST_CASE("Source policy forbids verified stream and Sirius S3 sources",
   auto con = sirius::test::g_shared_env->make_connection();
   REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
   REQUIRE_FALSE(con.Query("BEGIN")->HasError());
-  for (std::string name : {"sirius_stream_source", "sirius_read_parquet"}) {
+  for (std::string name : {"sirius_stream_source", "sirius_read_parquet", "sirius_generate"}) {
     auto& entry = duckdb::Catalog::GetSystemCatalog(*con.context)
                     .GetEntry<duckdb::TableFunctionCatalogEntry>(
                       *con.context, DEFAULT_SCHEMA, duckdb::Identifier(name));
     duckdb::unique_ptr<duckdb::FunctionData> bind;
     if (name == "sirius_stream_source") {
       bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(42);
+    } else if (name == "sirius_generate") {
+      bind = duckdb::make_uniq<sirius::op::scan::generator::GenerateFunctionData>();
     } else {
       bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/data.parquet", 1);
     }
@@ -481,6 +484,10 @@ TEST_CASE("Source policy forbids verified stream and Sirius S3 sources",
     if (name == "sirius_stream_source") {
       REQUIRE(policy.scans.at(0).source == byte_source_class::stream);
       REQUIRE(policy.reason().find("stream source has no CPU body") != std::string::npos);
+    } else if (name == "sirius_generate") {
+      // The generator shares the stream byte class, but its veto names it.
+      REQUIRE(policy.scans.at(0).source == byte_source_class::stream);
+      REQUIRE(policy.reason() == "sirius_generate: generator source has no CPU body");
     } else {
       REQUIRE(policy.scans.at(0).source == byte_source_class::sirius_owned_s3);
     }
