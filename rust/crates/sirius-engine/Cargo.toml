@@ -10,4 +10,4 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-telemetry-bridge = { path = "../telemetry/bridge" }
+telemetry-bridge = { path = "../telemetry/bridge", features = ["nvtx"] }

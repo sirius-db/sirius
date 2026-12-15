@@ -10,3 +10,8 @@ set(EXTENSION_SOURCES
 
 build_static_extension(sirius_gateway ${EXTENSION_SOURCES})
 build_loadable_extension(sirius_gateway " " ${EXTENSION_SOURCES})
+
+include(${CMAKE_CURRENT_LIST_DIR}/telemetry.cmake)
+foreach(target sirius_gateway_extension sirius_gateway_loadable_extension)
+  target_link_libraries(${target} sirius_gateway)
+endforeach()

@@ -3076,6 +3076,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sirius-gateway"
+version = "0.1.0"
+dependencies = [
+ "telemetry-bridge",
+]
+
+[[package]]
 name = "sirius-plan-builder"
 version = "0.1.0"
 dependencies = [
