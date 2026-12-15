@@ -22,6 +22,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
@@ -90,6 +91,13 @@ void validate(std::span<const cudf::table_view> windows,
         throw std::invalid_argument("bounded_kway_merge: window " + std::to_string(i) +
                                     " differs in the type of column " + std::to_string(c));
       }
+    }
+  }
+  for (cudf::size_type c = 0; c < first.num_columns(); ++c) {
+    const auto type = first.column(c).type();
+    if (!cudf::is_fixed_width(type) && type.id() != cudf::type_id::STRING) {
+      throw std::invalid_argument("bounded_kway_merge: column " + std::to_string(c) +
+                                  " is neither fixed-width nor STRING");
     }
   }
 }

@@ -60,7 +60,7 @@ inline constexpr std::size_t kMaxKwayMergeInputs = 4096;
  * r_safe = min over windows with truncated[i] != 0 of (rank of window i's last row in the
  * combined order) + 1 (∞ if none is truncated). A window is "truncated" when its source run has
  * unread rows beyond it. All windows share one schema; every column (key or payload) must be
- * fixed-width or STRING, other types throw std::invalid_argument.
+ * fixed-width or STRING, other types throw std::invalid_argument before any kernel runs.
  * Never materializes k·max_rows rows.
  *
  * A truncated window with no rows makes the target 0: the call emits nothing and consumes nothing,

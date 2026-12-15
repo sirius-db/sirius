@@ -850,6 +850,16 @@ TEST_CASE("bounded_kway_merge edge cases", "[bounded_kway_merge]")
     many.pop_back();
     flags.assign(many.size(), 0);
     REQUIRE(call(many, input.keys, flags, 10).output->num_rows() == 10);
+
+    // A payload column that is neither fixed-width nor STRING throws even when the target is 0
+    // and the gather, which checks its own schema, would not run.
+    const auto nested = cudf::make_structs_column(0, {}, 0, merge_utils::no_null_mask());
+    std::vector<cudf::column_view> columns(empty.windows.front().begin(),
+                                           empty.windows.front().end());
+    columns.push_back(nested->view());
+    const std::vector<cudf::table_view> with_nested(2, cudf::table_view{columns});
+    REQUIRE_THROWS_AS(call(with_nested, empty.keys, {0, 0}, 10), std::invalid_argument);
+    REQUIRE_THROWS_AS(call(with_nested, empty.keys, {1, 0}, 10), std::invalid_argument);
   }
 }
 
