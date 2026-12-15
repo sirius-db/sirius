@@ -325,7 +325,11 @@ jobs:
             echo "::error::run_sql_tests.py passed with a selector that matches no file"
             exit 1
           fi
-          if python3 scripts/run_unit_tests.py --require-gpus 2 --steps shards -- '[no_such_tag]'; then
+          # In a log folder of its own: the logs of the suite above are uploaded below. With
+          # --failure-summary and no console reporter, which is the case that returned 0.
+          if python3 scripts/run_unit_tests.py --require-gpus 2 --steps shards \
+              --log-dir "$RUNNER_TEMP/empty-selection-logs" \
+              --failure-summary "$RUNNER_TEMP/empty-selection-summary.md" -- '[no_such_tag]'; then
             echo "::error::run_unit_tests.py passed with a filter that matches no test case"
             exit 1
           fi
