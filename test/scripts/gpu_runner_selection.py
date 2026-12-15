@@ -45,7 +45,14 @@ class RunnerSelection(unittest.TestCase):
         self.assertEqual(done.returncode, status, output)
         if "junit" in args:
             self.assertEqual(ET.fromstring(done.stdout).tag, "testsuites")
+        if "xml" in args:
+            self.assertEqual(ET.fromstring(done.stdout).tag, "Catch")
         return output
+
+    def test_successful_machine_reports_exclude_progress(self):
+        for reporter in ("junit", "xml"):
+            with self.subTest(reporter=reporter):
+                self.run_runner("sql", "--", "-r", reporter, CTE, status=0)
 
     def test_empty_shards_with_only_the_automake_reporter(self):
         keep = self.logs / "shard-0/keep"

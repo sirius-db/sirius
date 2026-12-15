@@ -19,6 +19,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <string>
 
 namespace {
@@ -26,7 +27,21 @@ namespace {
 // Catch only fails unmatched selectors with --warn NoTests, and never fails malformed
 // filters. Both events reach listeners regardless of the reporter or its destination.
 struct SelectionListener : Catch::TestEventListenerBase {
-  using TestEventListenerBase::TestEventListenerBase;
+  explicit SelectionListener(Catch::ReporterConfig const& config) : TestEventListenerBase(config)
+  {
+    // Catch has saved the original stdout buffer for its reporter. DuckDB writes progress
+    // directly to cout, which otherwise inserts progress lines inside XML opening tags.
+    auto const* options = dynamic_cast<Catch::Config const*>(m_config.get());
+    if (std::getenv("SIRIUS_SQL_TEST_REPORT") && options && options->getFilename().empty() &&
+        (options->getReporterName() == "junit" || options->getReporterName() == "xml")) {
+      original_stdout = std::cout.rdbuf(std::cerr.rdbuf());
+    }
+  }
+
+  ~SelectionListener() override
+  {
+    if (original_stdout) { std::cout.rdbuf(original_stdout); }
+  }
 
   void noMatchingTestCases(std::string const& spec) override
   {
@@ -47,6 +62,7 @@ struct SelectionListener : Catch::TestEventListenerBase {
   }
 
   std::string errors;
+  std::streambuf* original_stdout = nullptr;
 };
 
 CATCH_REGISTER_LISTENER(SelectionListener)

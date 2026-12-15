@@ -50,13 +50,15 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
             cwd=REPO_ROOT,
             env={**env, "SIRIUS_SQL_TEST_REPORT": str(report)},
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
         )
         if proc is None:
             return 130
-        text = proc.communicate()[0].decode(errors="replace")
-        sys.stdout.write(text)
+        stdout, stderr = proc.communicate()
+        sys.stdout.write(stdout.decode(errors="replace"))
         sys.stdout.flush()
+        sys.stderr.write(stderr.decode(errors="replace"))
+        sys.stderr.flush()
         if proc.returncode:
             return proc.returncode
         if not report.is_file():
@@ -72,7 +74,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
     # DuckDB prints the skip list itself, including skips inside a file.
     ran = int(count) if count.isdecimal() else 0
     if (
-        "Skipped tests for the following reasons" in text
+        b"Skipped tests for the following reasons" in stderr
         or ran == 0
         or (expected is not None and ran != expected)
     ):
