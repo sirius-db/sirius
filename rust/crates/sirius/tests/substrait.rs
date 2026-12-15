@@ -15,3 +15,13 @@ fn imported_scan_owns_its_plan() -> Result<(), PlanError> {
     assert!(plan.describe().contains("sirius orders.parquet"));
     Ok(())
 }
+
+#[test]
+fn rejects_amplified_plan_before_translation() {
+    // Each empty Plan.relations entry occupies only two bytes on the wire.
+    let bytes = [0x1a, 0x00].repeat(17_000);
+    assert!(matches!(
+        Plan::try_from_substrait(&bytes),
+        Err(PlanError::InvalidArgument(message)) if message.contains("decode budget")
+    ));
+}

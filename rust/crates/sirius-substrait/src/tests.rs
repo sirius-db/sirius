@@ -633,3 +633,46 @@ fn accepts_explicit_direct_output_for_supported_relations() {
         PlanNodeKind::ParquetScan
     );
 }
+
+#[test]
+fn decode_budget_is_per_plan_and_precedes_translation() {
+    use super::decode::DecodeBudget;
+
+    let bytes = plan(scan()).encode_to_vec();
+    let decoded = DecodeBudget::new(256 * 1024).decode(&bytes).unwrap();
+    SubstraitConsumer::from_plan(&decoded).unwrap();
+
+    // Two empty PlanRel messages. A later malformed key must never be reached.
+    let amplified = [0x1a, 0, 0x1a, 0, 0xff];
+    assert!(matches!(
+        DecodeBudget::new(4096).decode(&amplified),
+        Err(Error::Unsupported("Substrait decode budget exceeded"))
+    ));
+    assert!(matches!(
+        DecodeBudget::new(8192).decode(&amplified),
+        Err(Error::Decode(_))
+    ));
+}
+
+#[test]
+fn decode_budget_descends_into_message_fields_only() {
+    use super::decode::DecodeBudget;
+
+    // Plan.relations -> PlanRel.root -> RelRoot.names, with an empty name.
+    let nested = [0x1a, 4, 0x12, 2, 0x12, 0];
+    assert!(matches!(
+        DecodeBudget::new(8192).decode(&nested),
+        Err(Error::Unsupported(_))
+    ));
+    // A one-byte Plan.expected_type_urls value costs a header plus its payload.
+    let url = [0x2a, 1, b'x'];
+    DecodeBudget::new(132).decode(&url).unwrap();
+    assert!(matches!(
+        DecodeBudget::new(131).decode(&url),
+        Err(Error::Unsupported(_))
+    ));
+
+    // An unknown length-delimited field is opaque to the generated decoder.
+    let unknown = [0x7a, 4, 0x12, 2, 0x12, 0];
+    DecodeBudget::new(0).decode(&unknown).unwrap();
+}
