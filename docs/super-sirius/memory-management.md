@@ -192,7 +192,10 @@ A task that runs out of GPU memory is rescheduled with the same input object and
 plus the failed request. The next attempt reserves at least the floor.
 
 `operator_data::shrink_for_retry()` lets a task input reduce its own working set instead. The GPU
-pipeline executor's reschedule path calls it, on OOM only, on the input that will be retried:
+pipeline executor's reschedule path calls it on the input that will be retried, when the task ran
+out of GPU memory. It is not called for a CUDA launch failure, nor when preparing the input ran
+out of pinned HOST staging (`host_staging_reschedule_exception`): the task's GPU memory was not
+short then, and its floor is left alone too.
 
 - A pipelineable input's read-only locks are released before the call, so an override may lock,
   spill or drop its batches.
@@ -359,8 +362,10 @@ downgrade executor names an operator type.
   `set_materialize_on_gpu()` from the ports that contributed a batch. The input skips GPU
   materialization only when every contributing port opted out, and never when the operator
   restores deferred columns (a late-materialization port directive), since the restore reads GPU
-  tables. An operator that builds its own input sets the flag itself. A row-preserving
-  replacement (`with_batches_preserving_rows`) keeps it.
+  tables. An operator that builds its own input sets the flag itself, and must leave it on when
+  it carries a port directive: the restore fails the task with an error that names the operator
+  if a batch of its input is not a GPU table. A row-preserving replacement
+  (`with_batches_preserving_rows`) keeps the flag, which `adopt_row_identity` copies.
 - **Batches left in place.** The operator receives batches in any tier and on any GPU. A batch
   that lies in the task's own GPU space is treated as a materialized input is: the task's stream
   is ordered after the batch's writer, and the batch's deallocation is rebound to that stream. A
@@ -374,9 +379,9 @@ downgrade executor names an operator type.
   and the downgrade executor only applies the order it is given.
 
 DISCARD_SINK is the one operator that sets a policy. It returns
-`{.materialize_inputs_on_gpu = false, .downgrade_priority = -100}` (the order check turns
-materialization back on): it only counts its input, so a spilled batch is not read back, and
-batches about to be dropped are the last ones worth spilling.
+`{.materialize_inputs_on_gpu = false}` (the order check turns materialization back on): it only
+counts its input, so a spilled batch is not read back. It leaves the downgrade priority at 0; no
+operator in the tree sets one.
 
 ## Memory Consumption History
 
