@@ -495,6 +495,38 @@ TEST_CASE("Source policy forbids verified stream and Sirius S3 sources",
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
+TEST_CASE("Source policy marks a plan that holds a discard COPY",
+          "[transparent][policy][shared_context]")
+{
+  REQUIRE(sirius::test::g_shared_env);
+  auto con = sirius::test::g_shared_env->make_connection();
+  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
+  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
+  auto const policy_of = [&](std::string const& sql) {
+    auto plan = con.ExtractPlan(sql);
+    REQUIRE(plan);
+    return derive_plan_source_policy(*plan, *con.context);
+  };
+  auto const copy = std::string{"COPY (SELECT 42 AS i) TO '/dev/null' (FORMAT sirius_discard)"};
+
+  auto const top_level = policy_of(copy);
+  CHECK(top_level.discards_rows);
+  // The source vetoes are untouched: a discard COPY the GPU never ran stays on DuckDB.
+  CHECK(top_level.cpu_replay_permitted());
+  REQUIRE_NOTHROW(require_cpu_replay(top_level, "", "boom"));
+  REQUIRE_THROWS_WITH(
+    require_non_discard_cpu_replay(top_level, "boom"),
+    Catch::Matchers::ContainsSubstring("Sirius discard COPY failed (CPU replay disabled): boom"));
+
+  // Inside a WITH clause the statement is a SELECT; the plan still holds the COPY.
+  CHECK(policy_of("WITH copied AS (" + copy + ") SELECT * FROM copied").discards_rows);
+
+  auto const plain = policy_of("SELECT 42 AS i");
+  CHECK_FALSE(plain.discards_rows);
+  REQUIRE_NOTHROW(require_non_discard_cpu_replay(plain, "boom"));
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
 TEST_CASE("Source policy preserves S3 error text and stream reason", "[transparent][policy]")
 {
   read_view_comparison mismatch;

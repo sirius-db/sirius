@@ -679,6 +679,11 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
           sirius::references_sirius_owned_s3_parquet(data.cpu_fallback_query)) {
         gpu_error.Throw();
       }
+      // A discard COPY measures or checks the GPU run. This function's only fallback reruns the
+      // SQL on DuckDB, so a statement that holds one is not answered that way, whether its plan
+      // or its run failed.
+      sirius::transparent::require_non_discard_cpu_replay(data.source_policy,
+                                                          gpu_error.RawMessage());
       if (!duckdb_fallback_enabled(context)) {
         // Match transparent execution: keep ordinary types, but do not let a GPU
         // INTERNAL/FATAL error invalidate the database.

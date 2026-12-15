@@ -398,6 +398,90 @@ TEST_CASE_METHOD(CopyDiscardFixture,
 }
 
 TEST_CASE_METHOD(CopyDiscardFixture,
+                 "a sirius_discard COPY inside a WITH clause is not replayed on the CPU",
+                 "[integration][gpu_execution][copy_discard]")
+{
+  create_table("cd_with", "SELECT CAST(i AS BIGINT) AS id FROM range(20000) AS t(i)");
+
+  run_ok("SET gpu_execution = true;");
+  run_ok("SET enable_duckdb_fallback = true;");
+  // The statement is a SELECT, so a rule for COPY statements does not see the COPY in it.
+  auto const sql = "WITH copied AS (" + discard_copy("SELECT id FROM cd_with ORDER BY id DESC") +
+                   ") SELECT * FROM copied";
+  INFO(sql);
+  run_ok("SET sirius_test_inject_transparent_gpu_error = 'copy discard boom';");
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto result       = con->Query(sql);
+  auto const after  = sirius::test::get_transparent_execution_stats(*con);
+  run_ok("SET sirius_test_inject_transparent_gpu_error = '';");
+  REQUIRE(result);
+  // Whatever became of the statement, no GPU attempt was answered from the CPU.
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  if (result->HasError()) {
+    INFO(result->GetError());
+    CHECK(result->GetError().find("Sirius discard COPY failed (CPU replay disabled)") !=
+          std::string::npos);
+  } else {
+    // Only a statement the GPU never ran may return DuckDB's count.
+    CHECK(after.executions == before.executions);
+    REQUIRE(result->RowCount() == 1);
+    CHECK(result->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 20000);
+  }
+  REQUIRE_FALSE(std::filesystem::exists(target));
+}
+
+TEST_CASE_METHOD(CopyDiscardFixture,
+                 "gpu_execution() does not answer a sirius_discard COPY from the CPU",
+                 "[integration][gpu_execution][copy_discard]")
+{
+  create_table("cd_explicit", "SELECT CAST(i AS BIGINT) AS id FROM range(20000) AS t(i)");
+
+  run_ok("SET gpu_execution = true;");
+  run_ok("SET enable_duckdb_fallback = true;");
+  // Every GPU task launch fails and a task is tried once, so a GPU run fails after it started.
+  run_ok("SET sirius_test_gpu_task_retry_limit = 1;");
+  run_ok("SET sirius_test_gpu_task_retry_backoff_ms = 0;");
+  run_ok("SET sirius_test_inject_gpu_task_launch_error = 1000;");
+  // The statement as the function's string argument.
+  auto const call = [](std::string const& sql) {
+    std::string literal = "'";
+    for (char const c : sql) {
+      literal += c;
+      if (c == '\'') { literal += c; }
+    }
+    return "CALL gpu_execution(" + literal + "')";
+  };
+
+  // Control: the failed run of a plain query is replayed, so the failure reaches this function.
+  {
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    auto result       = con->Query(call("SELECT sum(id) FROM cd_explicit"));
+    auto const after  = sirius::test::get_transparent_execution_stats(*con);
+    REQUIRE(result);
+    if (result->HasError()) { UNSCOPED_INFO("control error: " << result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+    CHECK(result->Collection().GetValue(0, 0).ToString() == "199990000");
+    REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks + 1);
+  }
+
+  auto const copy = discard_copy("SELECT id FROM cd_explicit ORDER BY id DESC");
+  for (auto const& sql : {copy, "WITH copied AS (" + copy + ") SELECT * FROM copied"}) {
+    INFO(sql);
+    auto const before = sirius::test::get_transparent_execution_stats(*con);
+    auto result       = con->Query(call(sql));
+    auto const after  = sirius::test::get_transparent_execution_stats(*con);
+    REQUIRE(result);
+    REQUIRE(result->HasError());
+    INFO(result->GetError());
+    CHECK(result->GetError().find("Sirius discard COPY failed (CPU replay disabled)") !=
+          std::string::npos);
+    CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+    REQUIRE_FALSE(std::filesystem::exists(target));
+  }
+  run_ok("SET sirius_test_inject_gpu_task_launch_error = 0;");
+}
+
+TEST_CASE_METHOD(CopyDiscardFixture,
                  "a sirius_discard COPY that fails on the GPU is not replayed on the CPU",
                  "[integration][gpu_execution][copy_discard]")
 {

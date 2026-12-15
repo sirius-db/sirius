@@ -17,7 +17,6 @@
 #include "transparent/physical_sirius_execution.hpp"
 
 #include "log/logging.hpp"
-#include "op/discard_copy_function.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_context.hpp"
 #include "sirius_interface.hpp"
@@ -28,10 +27,8 @@
 
 #include <duckdb/common/enums/statement_type.hpp>
 #include <duckdb/execution/executor.hpp>
-#include <duckdb/execution/operator/helper/physical_execute.hpp>
 #include <duckdb/execution/operator/helper/physical_result_collector.hpp>
 #include <duckdb/execution/operator/helper/physical_result_sink.hpp>
-#include <duckdb/execution/operator/persistent/physical_copy_to_file.hpp>
 #include <duckdb/execution/physical_plan_generator.hpp>
 #include <duckdb/main/buffered_data/batched_buffered_data.hpp>
 #include <duckdb/main/buffered_data/simple_buffered_data.hpp>
@@ -48,22 +45,6 @@
 #include <thread>
 
 namespace sirius::transparent {
-
-namespace {
-
-/// Whether @p prepared is a `COPY ... (FORMAT sirius_discard)`.
-bool is_discard_copy(duckdb::PreparedStatementData const& prepared)
-{
-  if (!prepared.physical_plan) { return false; }
-  auto const* root = &prepared.physical_plan->Root();
-  while (root->type == duckdb::PhysicalOperatorType::EXECUTE) {
-    root = &root->Cast<duckdb::PhysicalExecute>().plan;
-  }
-  return root->type == duckdb::PhysicalOperatorType::COPY_TO_FILE &&
-         root->Cast<duckdb::PhysicalCopyToFile>().function.name == sirius::op::kDiscardCopyFormat;
-}
-
-}  // namespace
 
 // A settled result and the scan that drains it. The scan pins the blocks behind
 // the chunk it last returned; as the last member, it releases them before the
@@ -554,15 +535,16 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         gpu_error.Throw();
       }
 
+      // A discard COPY, as the statement or inside a WITH clause, measures or checks this GPU
+      // run: DuckDB's count would report the failed run as done.
+      require_non_discard_cpu_replay(source_policy_, gpu_msg);
+
       // File export is side-effecting. Never replay it after a runtime failure,
-      // even when no rows have yet been returned to the client. A discard COPY writes nothing,
-      // but it measures or checks the GPU run: DuckDB's count would report a failed run as done.
+      // even when no rows have yet been returned to the client.
       if (cpu_fallback_prepared_ &&
           cpu_fallback_prepared_->statement_type == duckdb::StatementType::COPY_STATEMENT) {
-        const char* const what = is_discard_copy(*cpu_fallback_prepared_)
-                                   ? "Sirius discard COPY failed (CPU replay disabled): "
-                                   : "Sirius Parquet export failed (CPU replay disabled): ";
-        throw duckdb::ExecutorException(what + gpu_msg);
+        throw duckdb::ExecutorException("Sirius Parquet export failed (CPU replay disabled): " +
+                                        gpu_msg);
       }
 
       try {
