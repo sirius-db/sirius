@@ -72,6 +72,7 @@
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/function/aggregate/distributive_functions.hpp>
 #include <duckdb/function/create_sort_key.hpp>
+#include <duckdb/function/scalar/generic_functions.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/optimizer/cte_filter_pusher.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
