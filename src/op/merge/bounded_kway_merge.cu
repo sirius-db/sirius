@@ -119,6 +119,9 @@ bounded_merge_result bounded_kway_merge(std::span<const cudf::table_view> window
   // filled by asynchronous copies.
   const auto cmp = detail::kway_key_comparator::create(
     key_windows, keys.column_order, keys.null_precedence, stream, temp_mr);
+  // Until the first wait the stream holds copies that read the comparator's host memory,
+  // host_lengths and the caller's keys and flags: a throw waits for them before unwinding.
+  const detail::sync_on_unwind drain{stream};
   const auto lengths     = cudf::detail::make_device_uvector_async(host_lengths, stream, temp_mr);
   const auto d_truncated = cudf::detail::make_device_uvector_async(
     cudf::host_span<const std::uint8_t>{truncated.data(), truncated.size()}, stream, temp_mr);

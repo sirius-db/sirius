@@ -29,6 +29,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
@@ -670,4 +671,23 @@ TEST_CASE("kway comparator handles 1024 small windows", "[kway_comparator]")
   check_all_pairs(windows,
                   {cudf::order::ASCENDING, cudf::order::DESCENDING},
                   {cudf::null_order::AFTER, cudf::null_order::BEFORE});
+}
+
+TEST_CASE("sync_on_unwind waits on the stream when its scope is left by an exception",
+          "[kway_comparator]")
+{
+  rmm::cuda_stream owner;
+  const auto stream = ::cuda::stream_ref{owner.value()};
+  rmm::device_buffer busy(std::size_t{256} << 20, stream, cudf::get_current_device_resource_ref());
+  for (int fill = 0; fill < 8; ++fill) {
+    REQUIRE(cudaMemsetAsync(busy.data(), fill, busy.size(), stream.get()) == cudaSuccess);
+  }
+
+  try {
+    const sync_on_unwind drain{stream};
+    throw std::runtime_error("unwind");
+  } catch (const std::runtime_error&) {
+  }
+  // The fills have run: nothing is left on the stream.
+  CHECK(cudaStreamQuery(stream.get()) == cudaSuccess);
 }

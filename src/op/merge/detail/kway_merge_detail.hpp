@@ -75,13 +75,33 @@ void set_kway_tuning_for_test(const kway_tuning& tuning);
 void reset_kway_tuning_for_test();
 
 /**
+ * @brief Waits on a stream when its scope is left by an exception.
+ *
+ * A copy queued on a stream reads its host source when the stream reaches it. Declare the guard
+ * after the objects that own such sources and before the first copy is queued: an exception then
+ * waits for the stream before those objects are destroyed.
+ */
+class sync_on_unwind {
+ public:
+  explicit sync_on_unwind(::cuda::stream_ref stream) noexcept;
+  ~sync_on_unwind();
+  sync_on_unwind(const sync_on_unwind&)            = delete;
+  sync_on_unwind& operator=(const sync_on_unwind&) = delete;
+
+ private:
+  ::cuda::stream_ref _stream;
+  int _uncaught;  ///< std::uncaught_exceptions() at construction.
+};
+
+/**
  * @brief Host owner of the device state needed to compare rows across k key windows (pimpl).
  *
- * Move-only. create() does not wait on the stream: its device state is filled by a copy queued on
- * that stream, which reads host memory the comparator owns. The comparator must therefore stay
- * alive until the stream has run that copy and every kernel that uses its device view (in
- * practice: until the next synchronize of the stream), and its device view must only be used on
- * the stream it was created with.
+ * Move-only. create() does not wait on the stream: its device state is filled by copies queued on
+ * that stream, which read host memory the comparator owns and the two spans passed to create().
+ * The comparator and those spans must therefore stay alive until the stream has run the copies
+ * and every kernel that uses its device view (in practice: until the next synchronize of the
+ * stream), and its device view must only be used on the stream it was created with. create()
+ * itself waits on the stream before an exception leaves it.
  */
 class kway_key_comparator {
  public:

@@ -27,6 +27,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/memory>
+#include <cuda_runtime_api.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
 
@@ -34,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -194,6 +196,17 @@ void reset_kway_tuning_for_test()
   tuning_override.reset();
 }
 
+sync_on_unwind::sync_on_unwind(::cuda::stream_ref stream) noexcept
+  : _stream(stream), _uncaught(std::uncaught_exceptions())
+{
+}
+
+sync_on_unwind::~sync_on_unwind()
+{
+  // Best effort: an error of the wait cannot be reported from here.
+  if (std::uncaught_exceptions() > _uncaught) { (void)cudaStreamSynchronize(_stream.get()); }
+}
+
 // Nothing here waits on the stream: the column views of all windows are laid out in one pinned
 // host buffer and go to the device in one asynchronous copy, whatever the number of windows.
 kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view> key_windows,
@@ -258,28 +271,35 @@ kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view
   const auto* const d_columns =
     cudf::detail::child_columns_to_device_array<cudf::column_device_view>(
       columns.begin(), columns.end(), h_begin, d_begin);
+
+  // The copies queued from here on read `staging`, the caller's two spans and the state's
+  // fixed_staging. `staging` and `state` are declared before the guard, so a throw waits for the
+  // stream before either is freed.
+  std::unique_ptr<impl> state;
+  const sync_on_unwind drain{stream};
   cudf::detail::cuda_memcpy_async<std::int8_t>(
     cudf::device_span<std::int8_t>{reinterpret_cast<std::int8_t*>(d_begin), view_bytes},
     cudf::host_span<const std::int8_t>{reinterpret_cast<const std::int8_t*>(h_begin),
                                        view_bytes,
                                        staging.get_allocator().is_device_accessible()},
     stream);
+  auto d_column_order = cudf::detail::make_device_uvector_async(
+    cudf::host_span<const cudf::order>{column_order.data(), column_order.size()}, stream, mr);
+  auto d_null_precedence = cudf::detail::make_device_uvector_async(
+    cudf::host_span<const cudf::null_order>{null_precedence.data(), null_precedence.size()},
+    stream,
+    mr);
 
-  auto state = std::make_unique<impl>(impl{
-    std::move(staging),
-    std::move(views),
-    d_columns,
-    cudf::detail::make_device_uvector_async(
-      cudf::host_span<const cudf::order>{column_order.data(), column_order.size()}, stream, mr),
-    cudf::detail::make_device_uvector_async(
-      cudf::host_span<const cudf::null_order>{null_precedence.data(), null_precedence.size()},
-      stream,
-      mr),
-    static_cast<int32_t>(key_windows.size()),
-    num_columns,
-    {},
-    std::nullopt,
-    {}});
+  state = std::make_unique<impl>(impl{std::move(staging),
+                                      std::move(views),
+                                      d_columns,
+                                      std::move(d_column_order),
+                                      std::move(d_null_precedence),
+                                      static_cast<int32_t>(key_windows.size()),
+                                      num_columns,
+                                      {},
+                                      std::nullopt,
+                                      {}});
 
   // The specialised view of a fixed-width first key column: one entry per window, in one more
   // asynchronous copy.
