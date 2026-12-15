@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -544,6 +545,14 @@ cudf::size_type decompress_column_chunks(compressed_column_cursor& cursor,
     if (dst.offsets == nullptr || (dst.offset_width != 4 && dst.offset_width != 8) ||
         dst.dst_byte_offset > dst.data_capacity) {
       throw std::invalid_argument("decompress_column_chunks: bad STRING destination");
+    }
+    // Rows of empty strings fit a chars budget of 0, so a base a 4-byte offset cannot hold
+    // would be written as a negative offset and the rows reported as decoded.
+    if (dst.offset_width == 4 &&
+        dst.dst_byte_offset > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+      throw std::invalid_argument("decompress_column_chunks: STRING dst_byte_offset " +
+                                  std::to_string(dst.dst_byte_offset) +
+                                  " does not fit 4-byte offsets");
     }
   } else if (cudf::is_fixed_width(col.dtype) && take > 0) {
     auto const rows = static_cast<std::size_t>(dst.dst_row_offset) + static_cast<std::size_t>(take);

@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -732,6 +733,68 @@ std::size_t walk_footprint(real_case const& c, cudf::size_type rows)
   return most_held;
 }
 
+// A 4-byte offset holds an append position up to INT32_MAX. Rows of empty strings fit a chars
+// budget of 0, so a base past it has to be refused: the decoders would write it as a negative
+// offset and report the rows as decoded.
+void test_string_base_at_offset_limit()
+{
+  ::cuda::stream_ref const stream{cudf::get_default_stream()};
+  auto const mr = rmm::mr::get_current_device_resource_ref();
+  chunk_test::column_options options;
+  options.rows       = 8;
+  options.max_length = 0;  // every value empty
+  auto const input   = chunk_test::make_random_column(cudf::type_id::STRING, options, stream);
+  auto const table =
+    chunk_test::compress_column_with_plan(input->view(), chunk_test::kStoredPlan, stream, mr);
+  auto const col  = chunk_test::describe_from_table(table, 0, stream);
+  auto const host = chunk_test::flatten_payload_host(table, 0, stream);
+  std::vector<std::uint8_t> payload(host.size());
+  std::transform(host.begin(), host.end(), payload.begin(), [](std::byte b) {
+    return static_cast<std::uint8_t>(b);
+  });
+  auto source = std::make_shared<recording_source>(std::move(payload));
+  compressed_column_cursor cursor{describe(col), 0, source, stream, mr};
+  expect(cursor.supported(), "offset limit: the cursor supports a stored STRING column");
+
+  auto const last_base = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+  // Empty strings write no chars, so the chars need no storage behind the capacity claimed.
+  rmm::device_buffer chars{64, stream, mr};
+  rmm::device_buffer offsets{2 * sizeof(std::int32_t), stream, mr};
+  column_write_target dst;
+  dst.data         = chars.data();
+  dst.offsets      = offsets.data();
+  dst.offset_width = 4;
+
+  dst.data_capacity   = last_base;
+  dst.dst_byte_offset = last_base;
+  expect(decompress_column_chunks(cursor, 0, 1, 0, 1, dst, stream) == 1,
+         "offset limit: an empty string decodes at the last base a 4-byte offset holds");
+  stream.sync();
+  std::int32_t written[2] = {0, 0};
+  cuda_check(cudaMemcpy(written, offsets.data(), sizeof(written), cudaMemcpyDeviceToHost));
+  expect(written[0] == std::numeric_limits<std::int32_t>::max() &&
+           written[1] == std::numeric_limits<std::int32_t>::max(),
+         "offset limit: both offsets of the row are the base");
+
+  dst.data_capacity   = last_base + 1;
+  dst.dst_byte_offset = last_base + 1;
+  expect(throws<std::invalid_argument>(
+           [&] { decompress_column_chunks(cursor, 0, 1, 0, 1, dst, stream); }),
+         "offset limit: a base past INT32_MAX is refused with 4-byte offsets");
+
+  // 8-byte offsets hold the same base.
+  rmm::device_buffer wide_offsets{2 * sizeof(std::int64_t), stream, mr};
+  dst.offsets      = wide_offsets.data();
+  dst.offset_width = 8;
+  expect(decompress_column_chunks(cursor, 0, 1, 0, 1, dst, stream) == 1,
+         "offset limit: 8-byte offsets take a base past INT32_MAX");
+  stream.sync();
+  std::int64_t wide[2] = {0, 0};
+  cuda_check(cudaMemcpy(wide, wide_offsets.data(), sizeof(wide), cudaMemcpyDeviceToHost));
+  expect(wide[0] == static_cast<std::int64_t>(last_base + 1) && wide[1] == wide[0],
+         "offset limit: both 8-byte offsets of the row are the base");
+}
+
 // What a cursor holds between calls is sized by its windows, not by the column: a column of
 // about a million rows walked in windows of four chunks leaves the cursor the footprint a column
 // a sixteenth of its length does.
@@ -776,6 +839,7 @@ int main()
     test_kept_dictionary_keys();
     test_device_resident();
     test_span_validation();
+    test_string_base_at_offset_limit();
     test_long_walk_footprint();
   } catch (std::exception const& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());
