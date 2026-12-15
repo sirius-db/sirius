@@ -17,10 +17,15 @@
 #include "catch.hpp"
 #include "downgrade/spill_io_stats.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <string>
+#include <thread>
+#include <vector>
 
 using sirius::spill::encode_outcome;
 using sirius::spill::io_stats;
+using sirius::spill::io_totals;
 using Tier = cucascade::memory::Tier;
 
 // The counters are process-wide, so every check is on the difference a call makes.
@@ -92,6 +97,112 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   CHECK(after.from_disk_compressed_stored_bytes - before.from_disk_compressed_stored_bytes == 9);
   CHECK(after.from_disk_compressed_micros - before.from_disk_compressed_micros == 300);
   CHECK(after.from_host_compressed_batches == before.from_host_compressed_batches);
+}
+
+TEST_CASE("spill io stats take returns the counters and leaves them at zero", "[spill_io_stats]")
+{
+  auto& stats = io_stats::get();
+  stats.take();  // whatever earlier cases recorded
+  stats.record_store(Tier::HOST, 1000, 250, true, 40);
+  stats.record_store(Tier::DISK, 600, 600, false, 8);
+  stats.record_uncompressed_fallback(encode_outcome::small_saving, 600, 3);
+  stats.record_encode(100, 130);
+  stats.record_exchange_landing(21);
+  stats.record_reload(Tier::HOST, 250, 1000, 12, true);
+  stats.record_reload(Tier::DISK, 600, 600, 5);
+
+  io_totals expected;
+  expected.to_host_batches                   = 1;
+  expected.to_host_source_bytes              = 1000;
+  expected.to_host_stored_bytes              = 250;
+  expected.to_host_micros                    = 40;
+  expected.to_disk_batches                   = 1;
+  expected.to_disk_source_bytes              = 600;
+  expected.to_disk_stored_bytes              = 600;
+  expected.to_disk_micros                    = 8;
+  expected.compressed_batches                = 1;
+  expected.compressed_input_bytes            = 1000;
+  expected.compressed_output_bytes           = 250;
+  expected.compress_micros                   = 40;
+  expected.declined_small_saving             = 1;
+  expected.uncompressed_fallback_bytes       = 600;
+  expected.fallback_micros                   = 3;
+  expected.encodes                           = 1;
+  expected.encode_reserved_bytes             = 100;
+  expected.encode_peak_bytes                 = 130;
+  expected.encodes_over_reservation          = 1;
+  expected.exchange_to_host_batches          = 1;
+  expected.exchange_to_host_stored_bytes     = 21;
+  expected.from_host_batches                 = 1;
+  expected.from_host_stored_bytes            = 250;
+  expected.from_host_device_bytes            = 1000;
+  expected.from_host_micros                  = 12;
+  expected.from_host_compressed_batches      = 1;
+  expected.from_host_compressed_stored_bytes = 250;
+  expected.from_host_compressed_micros       = 12;
+  expected.from_disk_batches                 = 1;
+  expected.from_disk_stored_bytes            = 600;
+  expected.from_disk_device_bytes            = 600;
+  expected.from_disk_micros                  = 5;
+
+  CHECK(stats.take() == expected);
+  CHECK(stats.snapshot() == io_totals{});
+  CHECK(stats.take() == io_totals{});
+}
+
+TEST_CASE("spill io stats lose nothing between concurrent recorders and take", "[spill_io_stats]")
+{
+  constexpr std::uint64_t recorders = 4;
+  constexpr std::uint64_t rounds    = 20'000;
+  auto& stats                       = io_stats::get();
+  stats.take();
+
+  // One take is not a consistent cut, so a batch and its bytes can land in two takes. Their
+  // sums over all takes are exact.
+  io_totals sum;
+  auto const add = [&sum](io_totals const& t) {
+    sum.to_host_batches += t.to_host_batches;
+    sum.to_host_source_bytes += t.to_host_source_bytes;
+    sum.to_host_stored_bytes += t.to_host_stored_bytes;
+    sum.to_host_micros += t.to_host_micros;
+    sum.to_disk_batches += t.to_disk_batches;
+    sum.to_disk_stored_bytes += t.to_disk_stored_bytes;
+    sum.from_disk_batches += t.from_disk_batches;
+    sum.from_disk_stored_bytes += t.from_disk_stored_bytes;
+    sum.from_disk_device_bytes += t.from_disk_device_bytes;
+  };
+
+  std::atomic<std::uint64_t> running{recorders};
+  std::vector<std::thread> threads;
+  for (std::uint64_t r = 0; r < recorders; ++r) {
+    threads.emplace_back([&stats, &running] {
+      for (std::uint64_t i = 0; i < rounds; ++i) {
+        stats.record_store(Tier::HOST, 8, 3, false, 2);
+        stats.record_store(Tier::DISK, 3, 5, false);
+        stats.record_reload(Tier::DISK, 5, 8);
+      }
+      running.fetch_sub(1);
+    });
+  }
+  while (running.load() != 0) {
+    add(stats.take());
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  add(stats.take());
+
+  auto const events = recorders * rounds;
+  CHECK(sum.to_host_batches == events);
+  CHECK(sum.to_host_source_bytes == 8 * events);
+  CHECK(sum.to_host_stored_bytes == 3 * events);
+  CHECK(sum.to_host_micros == 2 * events);
+  CHECK(sum.to_disk_batches == events);
+  CHECK(sum.to_disk_stored_bytes == 5 * events);
+  CHECK(sum.from_disk_batches == events);
+  CHECK(sum.from_disk_stored_bytes == 5 * events);
+  CHECK(sum.from_disk_device_bytes == 8 * events);
+  CHECK(stats.snapshot() == io_totals{});
 }
 
 TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]")
