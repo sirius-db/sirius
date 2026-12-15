@@ -44,3 +44,29 @@ requests OS page-cache clearing, but a fully cold cache is not guaranteed.
 
 The completed 2026-12-14 run, comparison, and exact per-query data are in
 [RESULTS.md](RESULTS.md).
+
+## Latest-main 32 GB cache-off repeat
+
+[`run_sf10k_32gb_main.sh`](run_sf10k_32gb_main.sh) runs three conditions at
+32 decimal GB, in order: no proactive spilling/no spill compression, proactive
+spilling/no spill compression, then proactive spilling/with spill compression.
+It retains the 384 GiB host cap and the other saved GB300 cold settings. The
+script sets `SIRIUS_PRE_SQL='SET enable_external_file_cache = false;'`, which
+the benchmark harness executes on every fresh DuckDB connection before timing
+the query. It records the Sirius commit, pinned submodules, extension hash,
+Pixi version, CPU governor, and per-query Quent traces.
+
+Point `RUNTIME_ROOT` at a built checkout of the Sirius main commit being tested.
+The SF10k Parquet dataset must be at
+`$RUNTIME_ROOT/test_datasets/tpch_parquet_sf10000`. Use a Pixi version accepted
+by that checkout; set `PIXI_BIN` if it is not the `pixi` on `PATH`. For example:
+
+```bash
+RUNTIME_ROOT=/path/to/built/sirius PIXI_BIN=/path/to/pixi \
+  bash bench/gb300/device-spill-ablation/run_sf10k_32gb_main.sh
+```
+
+Set `SWEEP_OUTPUT` to choose a persistent output directory. The script accepts
+`--queries 1` for a small check, but the full experiment runs Q1–Q22 once per
+condition. Each query uses a fresh process. As in the original sweep, no
+`--profile` override is passed to the harness.
