@@ -11,7 +11,8 @@ use quent_query_engine_analyzer::{
     EngineEntity, OperatorEntity, PlanEntity, PortEntity, QueryEntity, WorkerEntity,
 };
 use quent_query_engine_ui::{
-    DataFlowTimelineBinned, EntityRef, OperatorFilter, QueryBundle, QueryEntities, QueryFilter,
+    DataFlowTimelineBinned, EntityRef, OperatorFilter, Plan as UiPlan, PlanTree as UiPlanTree,
+    QueryBundle, QueryEntities, QueryFilter,
 };
 use quent_store::{
     context::ContextSet,
@@ -485,6 +486,57 @@ impl FsmCollection for DataBatchCollection<'_> {
     }
 }
 
+fn virtual_plan_tree(
+    query_id: Uuid,
+    plans: &mut StdHashMap<Uuid, UiPlan>,
+) -> AnalyzerResult<UiPlanTree> {
+    let root_id = uuid::Builder::from_custom_bytes(*query_id.as_bytes()).into_uuid();
+
+    if root_id == query_id || plans.contains_key(&root_id) {
+        return Err(AnalyzerError::Validation(format!(
+            "virtual plan ID collision for query {query_id}"
+        )));
+    }
+
+    let mut children = Vec::with_capacity(plans.len());
+    for plan in plans.values_mut() {
+        let worker = plan
+            .worker_id
+            .ok_or_else(|| AnalyzerError::Validation(format!("plan {} has no worker", plan.id)))?;
+        plan.parent = Some(root_id);
+        children.push(UiPlanTree {
+            id: plan.id,
+            worker: Some(worker),
+            children: Vec::new(),
+        });
+    }
+    children.sort_unstable_by_key(|child| (child.worker, child.id));
+
+    // Group worker plans without rendering every worker's DAG on startup.
+    // Quent requires a plan even for statements such as CREATE VIEW.
+    let label = if children.is_empty() {
+        "No plan recorded"
+    } else {
+        "Distributed Query"
+    };
+    plans.insert(
+        root_id,
+        UiPlan {
+            id: root_id,
+            instance_name: Some(label.into()),
+            parent: None,
+            worker_id: None,
+            edges: Vec::new(),
+        },
+    );
+
+    Ok(UiPlanTree {
+        id: root_id,
+        worker: None,
+        children,
+    })
+}
+
 impl UiAnalyzer for SiriusUiAnalyzer {
     type Event = SiriusEvent;
 
@@ -560,7 +612,15 @@ impl UiAnalyzer for SiriusUiAnalyzer {
         let engine = view.engine()?.to_ui()?;
         let query = query.to_ui()?;
         let workers = view.workers().map(|w| (w.id(), w.to_ui(epoch))).collect();
-        let plans = view.plans().map(|p| (p.id(), p.to_ui())).collect();
+        let mut plans = view
+            .plans()
+            .map(|p| (p.id(), p.to_ui()))
+            .collect::<StdHashMap<_, _>>();
+        let plan_tree = if plans.len() == 1 {
+            view.plan_tree(query_id)?.to_ui()
+        } else {
+            virtual_plan_tree(query_id, &mut plans)?
+        };
         let operators = view
             .operators()
             .map(|operator| {
@@ -671,9 +731,6 @@ impl UiAnalyzer for SiriusUiAnalyzer {
             resource_group_types,
             fsm_types,
         };
-
-        debug!("deriving plan tree");
-        let plan_tree = view.plan_tree(query_id)?.to_ui();
 
         debug!("deriving resource tree");
         let engine = view.engine()?;

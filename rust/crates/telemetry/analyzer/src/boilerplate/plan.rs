@@ -6,9 +6,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct PlanAccumulator {
     pub(crate) instance_name: Option<String>,
-    pub(crate) parent_query_id: Option<Uuid>,
-    pub(crate) parent_plan_id: Option<Uuid>,
-    pub(crate) worker_id: Option<Uuid>,
+    worker_query_id: Option<Uuid>,
     pub(crate) edges: Vec<(Uuid, Uuid)>,
 }
 
@@ -17,15 +15,12 @@ impl EntityEventAccumulator for PlanAccumulator {
 
     fn push(&mut self, event: Self::Payload) {
         let schema::PlanEvent::Declaration {
-            query_id,
+            worker_query_id,
             label,
             edges,
-            worker_id,
         } = event;
         self.instance_name = Some(label);
-        self.parent_query_id = Some(query_id.target);
-        self.parent_plan_id = None;
-        self.worker_id = worker_id.map(|worker| worker.target);
+        self.worker_query_id = Some(worker_query_id.target);
         self.edges = edges
             .into_iter()
             .map(|edge| (edge.source.target, edge.target.target))
@@ -34,61 +29,71 @@ impl EntityEventAccumulator for PlanAccumulator {
 }
 
 #[derive(Debug)]
-pub struct Plan(AnalyzedEntity<PlanAccumulator>);
+pub struct Plan {
+    entity: AnalyzedEntity<PlanAccumulator>,
+    query_id: Option<Uuid>,
+    worker_id: Option<Uuid>,
+}
 
 impl Plan {
     pub(crate) fn try_from_event(event: Event<schema::PlanEvent>) -> AnalyzerResult<Self> {
-        Ok(Self(AnalyzedEntity::try_from_event(event)?))
+        Ok(Self {
+            entity: AnalyzedEntity::try_from_event(event)?,
+            query_id: None,
+            worker_id: None,
+        })
     }
 
     pub(crate) fn push(&mut self, event: Event<schema::PlanEvent>) -> AnalyzerResult<()> {
-        self.0.push(event)
+        self.entity.push(event)
     }
 
     pub(crate) fn data(&self) -> &PlanAccumulator {
-        self.0.accumulator()
+        self.entity.accumulator()
+    }
+
+    pub(crate) fn bind_worker_query(&mut self, parent: &WorkerQuery) {
+        debug_assert_eq!(self.parent_id(), Some(parent.id()));
+        self.query_id = parent.query_id();
+        self.worker_id = parent.worker_id();
     }
 }
 
 impl Entity for Plan {
     fn id(&self) -> Uuid {
-        self.0.id()
+        self.entity.id()
     }
 
     fn type_name(&self) -> &str {
-        self.0.type_name()
+        self.entity.type_name()
     }
 
     fn earliest_timestamp(&self) -> TimeUnixNanoSec {
-        self.0.earliest_timestamp()
+        self.entity.earliest_timestamp()
     }
 
     fn latest_timestamp(&self) -> TimeUnixNanoSec {
-        self.0.latest_timestamp()
+        self.entity.latest_timestamp()
     }
 }
 
 impl RefTreeEntity for Plan {
     fn parent_id(&self) -> Option<Uuid> {
-        self.0.accumulator().parent_query_id
+        self.data().worker_query_id
     }
 }
 
 impl PlanEntity for Plan {
     fn parent_query_id(&self) -> Option<Uuid> {
-        let data = self.data();
-        data.parent_plan_id
-            .is_none()
-            .then_some(data.parent_query_id)
-            .flatten()
+        self.query_id
     }
 
     fn parent_plan_id(&self) -> Option<Uuid> {
-        self.data().parent_plan_id
+        None
     }
 
     fn worker_id(&self) -> Option<Uuid> {
-        self.data().worker_id
+        self.worker_id
     }
 
     fn edges(&self) -> impl Iterator<Item = (Uuid, Uuid)> + '_ {
@@ -100,8 +105,8 @@ impl PlanEntity for Plan {
         query_engine_ui::Plan {
             id: self.id(),
             instance_name: data.instance_name.clone(),
-            parent: data.parent_plan_id.or(data.parent_query_id),
-            worker_id: data.worker_id,
+            parent: self.parent_query_id(),
+            worker_id: self.worker_id(),
             edges: data
                 .edges
                 .iter()

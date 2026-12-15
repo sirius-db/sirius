@@ -41,6 +41,7 @@ mod task_manager_loop_thread;
 mod task_queue;
 mod thread_group;
 mod worker;
+mod worker_query;
 
 pub(crate) use channel::Channel;
 pub(crate) use data_batch::DataBatchBuilder;
@@ -61,3 +62,4 @@ pub(crate) use task_manager_loop_thread::TaskManagerLoopThread;
 pub(crate) use task_queue::TaskQueue;
 pub(crate) use thread_group::ThreadGroup;
 pub use worker::Worker;
+pub(crate) use worker_query::{WorkerQuery, WorkerQueryAccumulator};

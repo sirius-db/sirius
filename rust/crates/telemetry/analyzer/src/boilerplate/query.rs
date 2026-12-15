@@ -13,6 +13,14 @@ pub(crate) type QueryBuilder = AnalyzedFsmBuilder<schema::QueryEvent>;
 pub struct Query {
     fsm: AnalyzedFsm<schema::QueryEvent>,
     group_label: Option<String>,
+
+    // point in time when atleast one nested WorkerQuery
+    // transitioned into planning
+    first_planning: Option<TimeUnixNanoSec>,
+
+    // point in time when atleast one nested WorkerQuery
+    // transitioned into planning
+    first_executing: Option<TimeUnixNanoSec>,
 }
 
 impl Query {
@@ -20,6 +28,8 @@ impl Query {
         Ok(Self {
             fsm: builder.try_build()?,
             group_label: None,
+            first_planning: None,
+            first_executing: None,
         })
     }
 
@@ -35,6 +45,38 @@ impl Query {
         match self.fsm.transition(0).map(|transition| &transition.data)? {
             schema::QueryEvent::Init { query_group_id, .. } => Some(query_group_id.target),
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn running_timestamp(&self) -> Option<TimeUnixNanoSec> {
+        self.transitions().iter().find_map(|transition| {
+            matches!(transition.data, schema::QueryEvent::Running { .. })
+                .then(|| transition.timestamp())
+        })
+    }
+
+    #[cfg(test)]
+    fn success(&self) -> Option<bool> {
+        match self.transitions().last()?.data {
+            schema::QueryEvent::Finished { success, .. } => Some(success),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn include_worker_timing(&mut self, worker: &WorkerQuery) {
+        assert_eq!(worker.query_id(), Some(self.id()));
+
+        // Different workers can reach planning and execution first.
+        for state in worker.states() {
+            let transition = state.next_transition();
+            let first = match transition.data {
+                schema::WorkerQueryEvent::Planning { .. } => &mut self.first_planning,
+                schema::WorkerQueryEvent::Executing { .. } => &mut self.first_executing,
+                _ => continue,
+            };
+            let time = transition.timestamp();
+            *first = Some(first.map_or(time, |previous| previous.min(time)));
         }
     }
 }
@@ -90,27 +132,10 @@ impl RefTreeEntity for Query {
 impl QueryEntity for Query {
     fn to_ui(&self) -> AnalyzerResult<query_engine_ui::Query> {
         let transitions = self.transitions();
-        let epoch = transitions.first().map(Timestamp::timestamp);
-        let mut planning_s = None;
-        let mut executing_s = None;
-        let mut completed_s = None;
 
-        if let Some(epoch) = epoch {
-            for (index, transition) in transitions.iter().enumerate() {
-                match transition.data {
-                    schema::QueryEvent::Planning { .. } => {
-                        planning_s = Some(try_to_secs_relative(transition.timestamp(), epoch)?);
-                    }
-                    schema::QueryEvent::Executing { .. } => {
-                        executing_s = Some(try_to_secs_relative(transition.timestamp(), epoch)?);
-                        if let Some(next) = transitions.get(index + 1) {
-                            completed_s = Some(try_to_secs_relative(next.timestamp(), epoch)?);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let epoch = self.earliest_timestamp();
+        // Clock skew can put a worker before the query. Omit that offset.
+        let relative = |time| try_to_secs_relative(time, epoch).ok();
 
         Ok(query_engine_ui::Query {
             id: self.id(),
@@ -127,10 +152,105 @@ impl QueryEntity for Query {
                     schema::QueryEvent::Init { instance_name, .. } => Some(instance_name.clone()),
                     _ => None,
                 }),
-            start_unix_ns: epoch,
-            planning_s,
-            executing_s,
-            completed_s,
+            start_unix_ns: Some(epoch),
+            planning_s: self.first_planning.and_then(relative),
+            executing_s: self.first_executing.and_then(relative),
+            completed_s: Some(try_to_secs_relative(self.latest_timestamp(), epoch)?),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quent_events::EntityRef;
+
+    const SECOND: u64 = 1_000_000_000;
+    const QUERY: Uuid = Uuid::from_u128(1);
+
+    fn query_builder() -> QueryBuilder {
+        let mut builder = QueryBuilder::try_new(QUERY).unwrap();
+        builder.push_transition(Event::new(
+            QUERY,
+            SECOND,
+            schema::QueryEvent::Init {
+                seq: 0,
+                instance_name: "SELECT 1".into(),
+                query_group_id: EntityRef::new(Uuid::from_u128(2), ()),
+            },
+        ));
+        builder
+    }
+
+    #[test]
+    fn failure_before_running() {
+        let mut builder = query_builder();
+        builder.push_transition(Event::new(
+            QUERY,
+            2 * SECOND,
+            schema::QueryEvent::Finished {
+                seq: 1,
+                success: false,
+            },
+        ));
+        let query = Query::try_from_builder(builder).unwrap();
+        assert_eq!(query.running_timestamp(), None);
+        assert_eq!(query.success(), Some(false));
+        let ui = query.to_ui().unwrap();
+        assert_eq!(ui.planning_s, None);
+        assert_eq!(ui.executing_s, None);
+        assert_eq!(ui.completed_s, Some(1.0));
+    }
+
+    #[test]
+    fn earliest_worker_phases() {
+        use schema::WorkerQueryEvent::*;
+        let mut builder = query_builder();
+        builder.push_transition(Event::new(
+            QUERY,
+            2 * SECOND,
+            schema::QueryEvent::Running { seq: 1 },
+        ));
+        builder.push_transition(Event::new(
+            QUERY,
+            8 * SECOND,
+            schema::QueryEvent::Finished {
+                seq: 2,
+                success: true,
+            },
+        ));
+        let mut query = Query::try_from_builder(builder).unwrap();
+
+        for (worker, plan, execute) in [(3, 4, 5), (4, 3, 6)] {
+            let id = Uuid::from_u128(worker + 10);
+            let mut builder = WorkerQueryAccumulator::try_new(id).unwrap();
+            builder.push_transition(Event::new(
+                id,
+                2 * SECOND,
+                Init {
+                    seq: 0,
+                    query_id: EntityRef::new(QUERY, ()),
+                    worker_id: EntityRef::new(Uuid::from_u128(worker), ()),
+                },
+            ));
+            builder.push_transition(Event::new(id, plan * SECOND, Planning { seq: 1 }));
+            builder.push_transition(Event::new(id, execute * SECOND, Executing { seq: 2 }));
+            builder.push_transition(Event::new(
+                id,
+                7 * SECOND,
+                Finished {
+                    seq: 3,
+                    success: true,
+                },
+            ));
+            query.include_worker_timing(&WorkerQuery::try_from_builder(builder).unwrap());
+        }
+
+        assert_eq!(query.running_timestamp(), Some(2 * SECOND));
+        assert_eq!(query.success(), Some(true));
+        let ui = query.to_ui().unwrap();
+        assert_eq!(ui.planning_s, Some(2.0));
+        assert_eq!(ui.executing_s, Some(4.0));
+        assert_eq!(ui.completed_s, Some(7.0));
     }
 }

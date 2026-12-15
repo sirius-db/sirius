@@ -27,6 +27,7 @@ use crate::{
     boilerplate::{
         Channel, DataBatch, DataBatchBuilder, DataBatchExt, ExecutorThread, GpuDevice, Memory,
         QueryBuilder, Task, TaskBuilder, TaskExt, TaskManagerLoopThread, TaskQueue, ThreadGroup,
+        WorkerQuery, WorkerQueryAccumulator,
     },
     view::SiriusModelQueryView,
 };
@@ -112,6 +113,7 @@ pub struct SiriusModel {
     pub(crate) workers: HashMap<Uuid, Worker>,
     pub(crate) query_groups: HashMap<Uuid, QueryGroup>,
     pub(crate) queries: HashMap<Uuid, Query>,
+    pub(crate) worker_queries: HashMap<Uuid, WorkerQuery>,
     pub(crate) plans: HashMap<Uuid, Plan>,
     pub(crate) operators: HashMap<Uuid, Operator>,
     pub(crate) ports: HashMap<Uuid, Port>,
@@ -145,6 +147,11 @@ impl Model for SiriusModel {
             Ok(EntityRef::ResourceGroup(entity_id))
         } else if self.queries.contains_key(&entity_id) {
             Ok(EntityRef::Query(entity_id))
+        } else if let Some(query) = self.worker_queries.get(&entity_id) {
+            Ok(EntityRef::Application {
+                type_name: query.type_name().to_owned(),
+                id: entity_id,
+            })
         } else if self.plans.contains_key(&entity_id) {
             Ok(EntityRef::Plan(entity_id))
         } else if self.operators.contains_key(&entity_id) {
@@ -237,6 +244,27 @@ impl QueryEngineModel for SiriusModel {
 
     fn ports(&self) -> impl Iterator<Item = &Port> {
         self.ports.values()
+    }
+
+    fn query_plans(&self, query_id: Uuid) -> AnalyzerResult<impl Iterator<Item = &Plan>> {
+        self.query(query_id)?;
+
+        // Each worker can contribute an independent root plan.
+        Ok(self
+            .plans()
+            .filter(move |plan| plan.parent_query_id() == Some(query_id)))
+    }
+
+    fn query_workers(&self, query_id: Uuid) -> AnalyzerResult<impl Iterator<Item = &Worker>> {
+        self.query(query_id)?;
+
+        // A worker can participate even if planning fails.
+        let mut seen = HashSet::default();
+        Ok(self
+            .worker_queries_for(query_id)
+            .filter_map(WorkerQuery::worker_id)
+            .filter(move |id| seen.insert(*id))
+            .filter_map(|id| self.workers.get(&id)))
     }
 
     fn plan_tree(&self, query_id: Uuid) -> AnalyzerResult<PlanTree> {
@@ -383,6 +411,12 @@ impl SiriusModel {
             .unwrap_or_else(Uuid::nil)
     }
 
+    pub(crate) fn worker_queries_for(&self, query_id: Uuid) -> impl Iterator<Item = &WorkerQuery> {
+        self.worker_queries
+            .values()
+            .filter(move |worker_query| worker_query.query_id() == Some(query_id))
+    }
+
     /// Resolves a batch number as seen by a task of `pipeline_id`.
     #[cfg(test)]
     pub(crate) fn data_batch_by_number(
@@ -486,6 +520,11 @@ impl RefTreeCollection for SiriusModel {
                     .values()
                     .map(|entity| entity as &dyn RefTreeEntity),
             )
+            .chain(
+                self.worker_queries
+                    .values()
+                    .map(|entity| entity as &dyn RefTreeEntity),
+            )
     }
 
     fn ref_tree_entity(&self, entity_id: Uuid) -> AnalyzerResult<&dyn RefTreeEntity> {
@@ -496,6 +535,8 @@ impl RefTreeCollection for SiriusModel {
         } else if let Some(entity) = self.query_groups.get(&entity_id) {
             Ok(entity)
         } else if let Some(entity) = self.queries.get(&entity_id) {
+            Ok(entity)
+        } else if let Some(entity) = self.worker_queries.get(&entity_id) {
             Ok(entity)
         } else if let Some(entity) = self.plans.get(&entity_id) {
             Ok(entity)
@@ -550,6 +591,7 @@ pub struct SiriusModelBuilder {
     workers: HashMap<Uuid, Worker>,
     query_groups: HashMap<Uuid, QueryGroup>,
     queries: HashMap<Uuid, QueryBuilder>,
+    worker_queries: HashMap<Uuid, WorkerQueryAccumulator>,
     plans: HashMap<Uuid, Plan>,
     operators: HashMap<Uuid, Operator>,
     ports: HashMap<Uuid, Port>,
@@ -581,6 +623,7 @@ impl SiriusModelBuilder {
             workers: HashMap::default(),
             query_groups: HashMap::default(),
             queries: HashMap::default(),
+            worker_queries: HashMap::default(),
             plans: HashMap::default(),
             operators: HashMap::default(),
             ports: HashMap::default(),
@@ -676,6 +719,14 @@ impl SiriusModelBuilder {
                         entry.insert(builder);
                     }
                 }
+                Ok(())
+            }
+            SiriusEvent::WorkerQuery(event) => {
+                let builder = match self.worker_queries.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(WorkerQueryAccumulator::try_new(id)?),
+                };
+                builder.push_transition(Event::new(id, timestamp, event));
                 Ok(())
             }
             SiriusEvent::Plan(event) => {
@@ -800,7 +851,6 @@ impl SiriusModelBuilder {
         // than failing the whole model. A skipped query takes its plan subtree with it, since
         // plans, operators and ports would otherwise be orphaned in the ref tree.
         let mut queries = HashMap::default();
-        let mut dropped_queries = HashSet::default();
         for (query_id, builder) in self.queries {
             match Query::try_from_builder(builder) {
                 Ok(mut query) => {
@@ -813,14 +863,47 @@ impl SiriusModelBuilder {
                 }
                 Err(err) => {
                     tracing::warn!(%query_id, %err, "skipping invalid query FSM and its plans");
-                    dropped_queries.insert(query_id);
                 }
             }
         }
+
+        let mut worker_queries = HashMap::default();
+        for (worker_query_id, builder) in self.worker_queries {
+            match WorkerQuery::try_from_builder(builder) {
+                Ok(worker_query) => {
+                    let parent_id = worker_query.query_id();
+
+                    let Some(parent) = parent_id.and_then(|id| queries.get_mut(&id)) else {
+                        tracing::warn!(%worker_query_id, ?parent_id,
+                            "skipping worker query without a valid parent");
+                        continue;
+                    };
+
+                    parent.include_worker_timing(&worker_query);
+                    worker_queries.insert(worker_query_id, worker_query);
+                }
+                Err(err) => {
+                    tracing::warn!(%worker_query_id, %err, "skipping invalid worker_query FSM and its plans");
+                }
+            }
+        }
+
         let mut plans = self.plans;
         let mut operators = self.operators;
         let mut ports = self.ports;
-        let dropped_plans = drop_orphans(&mut plans, &dropped_queries);
+
+        let mut dropped_plans = HashSet::default();
+        plans.retain(|id, plan| {
+            let Some(parent) = plan.parent_id().and_then(|id| worker_queries.get(&id)) else {
+                tracing::warn!(%id, "skipping plan without a valid worker query");
+                dropped_plans.insert(*id);
+                return false;
+            };
+
+            plan.bind_worker_query(parent);
+            true
+        });
+
         let dropped_operators = drop_orphans(&mut operators, &dropped_plans);
         drop_orphans(&mut ports, &dropped_operators);
 
@@ -840,6 +923,7 @@ impl SiriusModelBuilder {
             workers: self.workers,
             query_groups: self.query_groups,
             queries,
+            worker_queries,
             plans,
             operators,
             ports,

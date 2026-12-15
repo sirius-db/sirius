@@ -173,7 +173,7 @@ fsms:
           success: bool
 
   Query:
-    doc: The logical lifecycle a of query.
+    doc: The logical lifecycle of a query.
     states:
       init:
         initial: true
