@@ -19,6 +19,7 @@
 #include "cudf/column_data_buffer.hpp"
 #include "operator/operator_type_traits.hpp"
 #include "scan/test_utils.hpp"
+#include "utils/scoped_temp_directory.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -52,13 +53,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <optional>
-#include <random>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -142,27 +140,23 @@ struct tiered_memory_fixture {
   cucascade::memory::memory_space* gpu1  = nullptr;  ///< Null unless set up with two GPUs.
   cucascade::memory::memory_space* host0 = nullptr;
   cucascade::memory::memory_space* disk0 = nullptr;  ///< Null unless set up with a disk tier.
-  std::filesystem::path disk_directory;              ///< Of the disk tier; removed on destruction.
+  /// Directory of the disk tier, removed on destruction.
+  std::optional<sirius::test::scoped_temp_directory> disk_directory;
 
   /// Builds the manager; false if the memory spaces could not be created. A CUDA error is rethrown
   /// rather than reported as false, so a broken device fails the test instead of being skipped.
   /// @p with_disk adds a disk space in a temporary directory of its own.
   bool setup(std::size_t n_gpus = 1, bool with_disk = false)
   {
-    if (with_disk) {
-      std::random_device random;
-      do {
-        disk_directory =
-          std::filesystem::temp_directory_path() / ("sirius_tiered_" + std::to_string(random()));
-      } while (!std::filesystem::create_directory(disk_directory));
-    }
+    if (with_disk) { disk_directory.emplace(); }
     try {
-      manager = initialize_memory_manager(n_gpus,
-                                          {.gpu_bytes                = std::size_t{256} << 20,
-                                           .gpu_reservation_fraction = 0.75,
-                                           .divide_among_gpus        = false,
-                                           .per_stream_tracking      = false,
-                                           .disk_directory           = disk_directory.string()});
+      manager = initialize_memory_manager(
+        n_gpus,
+        {.gpu_bytes                = std::size_t{256} << 20,
+         .gpu_reservation_fraction = 0.75,
+         .divide_among_gpus        = false,
+         .per_stream_tracking      = false,
+         .disk_directory           = disk_directory ? disk_directory->directory : ""});
     } catch (cucascade::cuda_error const&) {
       throw;
     } catch (std::exception const&) {
@@ -191,10 +185,6 @@ struct tiered_memory_fixture {
     if (manager) {
       manager->shutdown();
       sirius::converter_registry::shutdown();
-    }
-    if (!disk_directory.empty()) {
-      std::error_code ignored;
-      std::filesystem::remove_all(disk_directory, ignored);
     }
   }
 
