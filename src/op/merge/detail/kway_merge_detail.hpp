@@ -276,6 +276,10 @@ tile_merge_shape tile_merge_launch_shape(cudf::size_type tiles,
                                          std::int32_t requested_sub_tiles = 0,
                                          const tile_merge_policy& policy  = {});
 
+/// Most rows one gather_kway call can emit for windows of @p schema: the column size limit, and
+/// one row less with a STRING column, whose offsets hold one entry more than its rows.
+cudf::size_type max_gather_rows(cudf::table_view const& schema) noexcept;
+
 /// A small device array that gather_kway copies to the host in the same wait on the stream as
 /// its own counts. `source` and `destination` have the same number of entries.
 struct gather_read_back {
@@ -299,7 +303,8 @@ struct gather_read_back {
  * Everything queued on @p stream has run when it returns.
  *
  * @param windows The k windows; all share one schema.
- * @param src_input Source window of each output row.
+ * @param src_input Source window of each output row; at most max_gather_rows(windows[0]) rows,
+ *        more throw std::invalid_argument.
  * @param src_row Row within the source window of each output row.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resource used to allocate the output table.

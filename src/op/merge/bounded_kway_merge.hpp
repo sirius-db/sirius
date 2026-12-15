@@ -66,6 +66,9 @@ inline constexpr std::size_t kMaxKwayMergeInputs = 4096;
  * A truncated window with no rows makes the target 0: the call emits nothing and consumes nothing,
  * so the caller must refill such a window before the round.
  *
+ * With a STRING column the target is at most one row below the column size limit, whatever
+ * max_rows is: the offsets of an output STRING column hold one entry more than its rows.
+ *
  * Fan-in: at most kMaxKwayMergeInputs windows; more throw std::invalid_argument, so a caller with
  * a configurable fan-in must clamp it to this constant.
  *

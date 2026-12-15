@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -738,6 +739,24 @@ TEST_CASE("gather_kway rejects mismatched and unsupported schemas", "[kway_gathe
   REQUIRE_THROWS_AS(run_gather({int32->view(), int32->view()}, host_map{{0, 1}, {1}}),
                     std::invalid_argument);
   REQUIRE_NOTHROW(gather({int32->view(), int32->view()}));
+
+  // A STRING column's offsets hold rows + 1 entries, so its output stops one row below the
+  // column size limit. The spans only claim their size: the call throws before it reads them.
+  using sirius::op::merge::detail::max_gather_rows;
+  auto const limit = std::numeric_limits<cudf::size_type>::max();
+  CHECK(max_gather_rows(int32->view()) == limit);
+  CHECK(max_gather_rows(strings->view()) == limit - 1);
+  CHECK(max_gather_rows(cudf::table_view{{int32->view(), strings->view()}}) == limit - 1);
+  auto const one_input = to_device(std::vector<std::int32_t>{0});
+  auto const one_row   = to_device(std::vector<cudf::size_type>{0});
+  cudf::device_span<const std::int32_t> const claimed_input{one_input.data(),
+                                                            static_cast<std::size_t>(limit)};
+  cudf::device_span<const cudf::size_type> const claimed_row{one_row.data(),
+                                                             static_cast<std::size_t>(limit)};
+  std::vector<cudf::table_view> const string_windows{strings->view(), strings->view()};
+  REQUIRE_THROWS_AS(
+    gather_kway(string_windows, claimed_input, claimed_row, test_stream(), test_mr()),
+    std::invalid_argument);
 }
 
 TEST_CASE("gather_kway counts nulls from the masks, not from the windows' null counts",

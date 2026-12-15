@@ -29,6 +29,7 @@
 
 #include <thrust/tabulate.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -135,8 +136,14 @@ bounded_merge_result bounded_kway_merge(std::span<const cudf::table_view> window
     cudf::host_span<const std::uint8_t>{truncated.data(), truncated.size()}, stream, temp_mr);
 
   bounded_merge_result result;
-  // First sync: the target comes back to the host, it sizes everything below.
-  const auto target = detail::safe_target(cmp, lengths, d_truncated, max_rows, stream);
+  // First sync: the target comes back to the host, it sizes everything below. It stops at what
+  // one gather can emit, which with a STRING column is one row below the column size limit.
+  const auto target =
+    detail::safe_target(cmp,
+                        lengths,
+                        d_truncated,
+                        std::min(max_rows, detail::max_gather_rows(windows.front())),
+                        stream);
   if (target == 0) {
     result.output = cudf::empty_like(windows.front());
     result.consumed.assign(k, 0);

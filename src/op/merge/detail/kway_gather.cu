@@ -487,6 +487,15 @@ void validate_schema(std::span<const cudf::table_view> windows)
 
 }  // namespace
 
+cudf::size_type max_gather_rows(cudf::table_view const& schema) noexcept
+{
+  auto const limit = std::numeric_limits<cudf::size_type>::max();
+  for (auto const& column : schema) {
+    if (column.type().id() == cudf::type_id::STRING) { return limit - 1; }
+  }
+  return limit;
+}
+
 // Every column's kernels are queued first; the null counts and the STRING chars sizes they
 // leave on the device then come back in one copy, together with the caller's read-back, so the
 // waits on the stream do not grow with the number of columns or windows.
@@ -501,7 +510,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
   if (src_input.size() != src_row.size()) {
     throw std::invalid_argument("gather_kway: src_input and src_row differ in size");
   }
-  if (src_input.size() > static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
+  if (src_input.size() > static_cast<std::size_t>(max_gather_rows(windows.front()))) {
     throw std::invalid_argument("gather_kway: the map exceeds the column size limit");
   }
   if (read_back.source.size() != read_back.destination.size()) {
