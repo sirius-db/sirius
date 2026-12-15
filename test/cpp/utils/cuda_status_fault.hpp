@@ -43,10 +43,14 @@ class scoped_cuda_status_fault {
   // device.
   // launch_kernel fails cuLaunchKernel with the driver result of the same value as the status.
   // synchronize_stream reports its failure after the stream's work retires, while
-  // synchronize_stream_unjoined fails without waiting and leaves that work pending. copy_batch
-  // targets `cudaMemcpyBatchAsync` calls made by Sirius and submits a real one-entry prefix before
-  // failing; enqueue_copy_batch fails `sirius::cuda::device_copy_batch::enqueue`, whose batch call
-  // libcudf makes, before submitting anything.
+  // synchronize_stream_unjoined fails without waiting and leaves that work pending. Until a
+  // synchronize_stream fault that names a stream fires, including while it skips waits, the
+  // calling thread's cudaStreamQuery reports that stream busy, so a caller that waits only for a
+  // busy stream still makes every wait the fault counts; one that polls until the stream is idle
+  // never consumes the fault. copy_batch targets `cudaMemcpyBatchAsync` calls made by Sirius and
+  // submits a real one-entry prefix before failing; enqueue_copy_batch fails
+  // `sirius::cuda::device_copy_batch::enqueue`, whose batch call libcudf makes, before submitting
+  // anything.
   enum operation {
     wait_event                  = 1,
     synchronize_device          = 2,
