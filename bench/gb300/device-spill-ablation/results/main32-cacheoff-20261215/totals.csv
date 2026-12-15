@@ -1,0 +1,4 @@
+condition,scale_factor,gpu_cap_gb,host_cap_gib,completed_queries,successful_queries,requested_queries,runtime_sum_s,gpu_to_host_bytes,host_to_disk_bytes,gpu_to_disk_bytes,gpu_monitor_requests,host_monitor_requests
+no-proactive-no-compression,10000,32,384,22,22,22,1303.141401,2305425110396,0,580536614964,0,0
+proactive-no-compression,10000,32,384,22,22,22,665.031963,3494321492388,428443740792,0,8489,16
+proactive-compression,10000,32,384,22,22,22,704.255931,2432954540773,335822794504,80374615638,10873,11

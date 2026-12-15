@@ -47,6 +47,9 @@ The completed 2026-12-14 run, comparison, and exact per-query data are in
 
 ## Latest-main 32 GB cache-off repeat
 
+The completed [results](RESULTS_MAIN32_CACHEOFF.md) and exact per-query data
+are saved in this draft PR.
+
 [`run_sf10k_32gb_main.sh`](run_sf10k_32gb_main.sh) runs three conditions at
 32 decimal GB, in order: no proactive spilling/no spill compression, proactive
 spilling/no spill compression, then proactive spilling/with spill compression.
