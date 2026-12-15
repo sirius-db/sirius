@@ -72,8 +72,10 @@ TIMEOUT_MIN = {
     "late_mat": 20,
 }
 SUMMARY_PREFIXES = ("All tests passed", "test cases:", "No tests ran")
-# Catch2's exit status of a process that ran no test, under every reporter.
+# Catch2's exit status of a process that ran no test, and of one that skipped every test it
+# ran, under every reporter.
 NO_TESTS_RAN = 2
+ALL_TESTS_SKIPPED = 4
 REPORT_NAME = "unittest.trs"
 FAILED_TEST_PREFIX = ":test-result: FAIL "
 SHARDS_PER_GPU = 6
@@ -129,13 +131,28 @@ class Launcher:
 _launcher = Launcher()
 
 
-def option_value(options: list[str], name: str) -> str | None:
-    """The value that follows the last `name` in a list of Catch2 options."""
-    value = None
-    for option, following in zip(options, options[1:]):
-        if option == name:
-            value = following
-    return value
+def split_option(options: list[str], name: str) -> tuple[str | None, list[str]]:
+    """The last value of `name value` or `name=value`, and the options without `name`."""
+    value, rest, skip = None, [], False
+    for i, option in enumerate(options):
+        if skip:
+            skip = False
+        elif option == name and i + 1 < len(options):
+            value, skip = options[i + 1], True
+        elif option.startswith(name + "="):
+            value = option[len(name) + 1 :]
+        else:
+            rest.append(option)
+    return value, rest
+
+
+def is_number(text: str | None) -> bool:
+    """Whether Catch2 reads `text` as a seed: a number in base 8, 10 or 16."""
+    try:
+        int(text or "", 0)
+    except ValueError:
+        return False
+    return True
 
 
 def visible_gpus() -> list[str]:
@@ -261,6 +278,12 @@ def main() -> int:
         help="fail when fewer than N GPUs are visible",
     )
     parser.add_argument(
+        "--log-dir",
+        type=Path,
+        help="directory for the logs of the processes "
+        "(default: <build-dir>/test/cpp/log)",
+    )
+    parser.add_argument(
         "--failure-summary",
         type=Path,
         help="append Markdown diagnostics for failed processes to this file "
@@ -275,7 +298,7 @@ def main() -> int:
 
     build_dir = args.build_dir.resolve()
     binary = build_dir / UNITTEST_DIR / "sirius_unittest"
-    log_root = build_dir / UNITTEST_DIR / "log"
+    log_root = (args.log_dir or build_dir / UNITTEST_DIR / "log").resolve()
     gpus = visible_gpus()
     print(f"Visible GPUs: {', '.join(gpus) or 'none'}", flush=True)
     needed = max(args.require_gpus, 1)
@@ -288,17 +311,25 @@ def main() -> int:
         return 1
 
     defaults = [
-        *(["--order", "decl"] if "--order" not in args.catch2_args else []),
-        *(["--durations", "yes"] if "--durations" not in args.catch2_args else []),
+        *(
+            ["--order", "decl"]
+            if split_option(args.catch2_args, "--order")[0] is None
+            else []
+        ),
+        *(
+            ["--durations", "yes"]
+            if split_option(args.catch2_args, "--durations")[0] is None
+            else []
+        ),
     ]
     # Catch2 cuts the shards out of the shuffled list, so the processes of a step must
     # shuffle with one seed. They start at different times: "time" is not one seed.
     catch2_args = list(args.catch2_args)
-    seed = option_value(catch2_args, "--rng-seed")
-    if option_value(catch2_args, "--order") == "rand" and not (seed or "").isdigit():
-        while "--rng-seed" in catch2_args[:-1]:
-            at = catch2_args.index("--rng-seed")
-            del catch2_args[at : at + 2]
+    order, _ = split_option(catch2_args, "--order")
+    seed, without_seed = split_option(catch2_args, "--rng-seed")
+    # Catch2 takes every prefix of "random" as that order.
+    if order and "random".startswith(order.lower()) and not is_number(seed):
+        catch2_args = without_seed
         seed = str(random.SystemRandom().randrange(1, 2**32))
         print(f"Random order: --rng-seed {seed} for every process", flush=True)
         defaults += ["--rng-seed", seed]
@@ -408,18 +439,31 @@ def main() -> int:
                 print("Interrupted", file=sys.stderr)
                 return 130
         if step == "shards":
-            # A filter can match fewer cases than there are shards, so an empty shard
-            # passes unless every shard is empty.
-            empty = [r.status == NO_TESTS_RAN for r in step_results]
+            # Catch2 judges one process: 2 when it ran no test, 4 when it skipped every test.
+            # A shard is a part of the selection, so the two are judged over all shards.
+            quiet = {
+                NO_TESTS_RAN: "No tests ran",
+                ALL_TESTS_SKIPPED: "All tests skipped",
+            }
+            outcomes = [r.status for r in step_results]
             step_results = [
-                r._replace(status=0, summary="No tests ran") if e else r
-                for r, e in zip(step_results, empty)
+                (
+                    r._replace(status=0, summary=quiet[r.status])
+                    if r.status in quiet
+                    else r
+                )
+                for r in step_results
             ]
-            if all(empty):
+            if all(outcome == NO_TESTS_RAN for outcome in outcomes):
                 print(
                     "No shard ran a test: the filter matches no test case", flush=True
                 )
                 step_results.append(Result("shards", 1, 0.0, "No tests ran"))
+            elif all(outcome in quiet for outcome in outcomes):
+                print("Every selected test case was skipped", flush=True)
+                step_results.append(
+                    Result("shards", ALL_TESTS_SKIPPED, 0.0, "All tests skipped")
+                )
         results += step_results
         if any(r.status != 0 for r in step_results):
             print(f"Stopping after the failed {step} step", flush=True)

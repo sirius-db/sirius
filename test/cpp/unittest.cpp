@@ -245,7 +245,7 @@ int main(int argc, char* argv[])
   auto const* preload_child = std::getenv("SIRIUS_REGISTRY_PRELOAD_CHILD");
   if (preload_child && std::string(preload_child) == "1") {
     Catch::Session session;
-    session.applyCommandLine(argc, argv);
+    if (int const status = session.applyCommandLine(argc, argv); status != 0) { return status; }
     return exit_code_after_compile_failures(session.run());
   }
 
@@ -305,8 +305,10 @@ int main(int argc, char* argv[])
   }
 
   Catch::Session session;
-  session.applyCommandLine(argc, argv);
-  int result = exit_code_after_compile_failures(session.run());
+  // Catch2 prints what it rejects. Running on would ignore the filter and the shard, and run
+  // every test.
+  int result = session.applyCommandLine(argc, argv);
+  if (result == 0) { result = exit_code_after_compile_failures(session.run()); }
 
   sirius::test::shutdown_s3_test_env();
 
