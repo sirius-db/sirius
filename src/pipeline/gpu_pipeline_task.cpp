@@ -221,7 +221,17 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   views.reserve(batches.size());
   std::size_t matching = 0;
   for (auto const& batch : batches) {
-    views.push_back(batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view());
+    auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(batch.get_data());
+    if (table == nullptr) {
+      // The base get_next_task_input_data() takes the input of an operator with a directive on
+      // the GPU. An operator that builds its own input and leaves it in place reaches this.
+      throw std::runtime_error(
+        "[gpu_pipeline_task] operator " + op.get_name() + " (id " +
+        std::to_string(op.get_operator_id()) +
+        ") restores deferred columns, but a batch of its input is not a GPU table: an operator "
+        "with a port directive must take its task input on the GPU");
+    }
+    views.push_back(table->get_table_view());
     late_mat::check_port_batch_is_not_orphaned(directive, views.back(), op.get_operator_id());
     matching += late_mat::port_directive_matches(directive, views.back()) ? 1 : 0;
   }

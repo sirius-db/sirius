@@ -2560,3 +2560,53 @@ TEST_CASE("an operator that restores deferred columns takes its input on the GPU
   REQUIRE(pipelineable != nullptr);
   CHECK(pipelineable->materializes_on_gpu() == restores);
 }
+
+TEST_CASE("restoring deferred columns from an input left in place names the operator",
+          "[gpu_pipeline_task][history][residency_policy][late_mat]")
+{
+  constexpr std::size_t kPinRows   = 16;
+  constexpr std::size_t kBatchRows = 8;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  rmm::cuda_stream stream;
+  deferral_test_pin pin(kPinRows, stream);
+  auto ctx = create_pipeline_context();
+  REQUIRE(sirius::planner::install_deferral(
+    *ctx.stub_source,
+    *ctx.stub_op,
+    sirius::late_mat::make_defer_pair(
+      deferred_schema(), {0, 1}, deferred_schema(), {0, 1}, {pin.origin(0), pin.origin(1)})));
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+
+  // What an operator that builds its own input must not do: leave the input of a restore in
+  // place. The batch is in host memory, so the restore cannot read it as a GPU table.
+  auto in_place = std::make_unique<sirius::op::pipelineable_operator_data>(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{
+      f.create_host_data_batch(kBatchRows, stream)});
+  in_place->set_materialize_on_gpu(false);
+
+  // Resume at the sink sentinel: only the sink-side restoration runs.
+  auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+    2,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+      std::move(in_place), ctx.pipeline->get_operators().size()),
+    global);
+  auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+  auto reservation = f.manager->request_reservation(
+    cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, 1ULL << 20);
+  REQUIRE(reservation != nullptr);
+  auto* local =
+    dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(task->local_state());
+  REQUIRE(local != nullptr);
+  local->set_reservation(std::move(reservation), info);
+  advance_to_reserving(*task);
+  REQUIRE_THROWS_WITH(task->execute(stream),
+                      Catch::Matchers::ContainsSubstring("stub_operator") &&
+                        Catch::Matchers::ContainsSubstring("must take its task input on the GPU"));
+}
