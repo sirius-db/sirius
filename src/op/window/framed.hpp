@@ -103,19 +103,38 @@ struct framed_window_plan : window_aggregate_plan {
     std::variant<empty_frame, rows_frame, peer_range_frame, offset_range_frame>;
 
   struct frame {
+    window_frame definition;
     frame_strategy strategy;
     /// Indices into `requests` of the requests over this frame.
     std::vector<std::size_t> requests;
   };
 
+  /// Indices in the input schema passed to plan_framed_window() of the distinct columns read by
+  /// this plan (`dense_index -> input_column`). `group_columns`, `order.columns`,
+  /// `argument_columns`, and `values[*].input_column` all index into `table.select(input_columns)`.
+  std::vector<cudf::size_type> input_columns;
   std::vector<cudf::size_type> group_columns;
   window_order order;
   std::vector<frame> frames;
+
+  /// Group column indices in the original input schema passed to plan_framed_window().
+  [[nodiscard]] std::vector<cudf::size_type> input_group_columns() const;
+
+  /// Window ORDER BY with column indices in the original input schema passed to
+  /// plan_framed_window().
+  [[nodiscard]] window_order input_order() const;
 };
 
-/// The input columns evaluate_framed_window() needs in their logical types, each once: the
-/// aggregate arguments, and the order key when a frame has a RANGE offset, which is in the unit of
-/// the key's type. Every other group and order column only has to keep equality and order.
+/// Dense indices (into `table.select(plan.input_columns)`) of the columns that must have their
+/// logical types when evaluated, each once: the aggregate arguments, and the order key when a frame
+/// has a RANGE offset.
+[[nodiscard]] std::vector<cudf::size_type> active_logical_type_columns(
+  framed_window_plan const& plan);
+
+/// The input columns (in the original schema passed to plan_framed_window()) that
+/// evaluate_framed_window() needs in their logical types, each once: the aggregate arguments, and
+/// the order key when a frame has a RANGE offset, which is in the unit of the key's type. Every
+/// other group and order column only has to keep equality and order.
 std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan);
 
 /**
@@ -124,8 +143,9 @@ std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan
  * Rows with equal group column values form one partition, and NULL group values are equal to each
  * other. Without group columns the whole table is one partition. `ROWS` frames ignore the order
  * keys. A `RANGE` frame without order keys spans the whole partition, since every row is a peer
- * of every other. A `RANGE` frame with an offset and a NULL order key spans the row's NULL peers on
- * the offset side. A frame whose start lies after its end is empty.
+ * of every other. A `RANGE` frame with an offset and a NULL or temporal `+/-infinity` order key
+ * spans the row's peers on the offset side. A frame whose start lies after its end is empty for
+ * finite non-NULL keys.
  *
  * Group and order columns can be in any representation that preserves equality and order, so an
  * exact narrower carrier is fine, except the order key of a frame with a frame_range_offset: it
@@ -193,6 +213,18 @@ std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& pl
                                                     cudf::table_view sorted_input,
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Evaluate @p plan over @p active_sorted_input (already projected to `plan.input_columns`)
+ * and materialize only `[cursor_offset, cursor_offset + cursor_rows)` into the returned output
+ * columns.
+ */
+std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan const& plan,
+                                                           cudf::table_view active_sorted_input,
+                                                           cudf::size_type cursor_offset,
+                                                           cudf::size_type cursor_rows,
+                                                           ::cuda::stream_ref stream,
+                                                           rmm::device_async_resource_ref mr);
 
 /**
  * @brief Plan and evaluate framed window aggregates over @p sorted_input in one call.

@@ -82,6 +82,7 @@
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "op/sirius_physical_union.hpp"
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_ghost_slice.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
@@ -2152,6 +2153,24 @@ void insert_gpu_pipeline_operators_recursive(
           // A window partition must stay whole in one range.
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::no));
+      } else if (window.input_exchange() == sirius::op::window_exchange::sorted_full_key) {
+        auto range_index  = std::make_shared<sirius::op::window_range_index>();
+        auto indexed_sort = sirius::planner::build_window_sort_exchange(
+          std::move(slot->children[0]),
+          keys,
+          window.order(),
+          slot->estimated_cardinality,
+          sirius::planner::sort_exchange_options::from(op_params,
+                                                       sirius::op::split_equal_keys::yes),
+          range_index,
+          window.restore_key_types());
+        auto slicer = duckdb::make_uniq<sirius::op::sirius_physical_window_ghost_slice>(
+          window.prepared_types(),
+          slot->estimated_cardinality,
+          *window.framed_plan(),
+          std::move(range_index));
+        slicer->children.push_back(std::move(indexed_sort));
+        slot->children[0] = std::move(slicer);
       } else {
         slot->children[0] = build_window_exchange(std::move(slot->children[0]),
                                                   keys,
