@@ -601,19 +601,31 @@ TEST_CASE("non-aligned geometries publish with exactly the scratch lease free",
   fixture.contribute(extra);
 
   // The root (GPU 0) has one source, GPU 1.
-  auto const scratch = acc::root_merge_scratch_bytes(shape);
-  auto const spare   = fixture.reservable(0);
+  auto const scratch =
+    op::detail::tracked_replica_allocation_bytes(acc::root_merge_scratch_bytes(shape));
+  auto const spare = fixture.reservable(0);
   REQUIRE(spare > scratch);
   auto blocker = fixture.gpu(0).make_reservation_or_null(spare - scratch);
   REQUIRE(blocker);
   REQUIRE(fixture.reservable(0) == scratch);
-  fixture.publish(0, extra->get_batch_id());
+  auto const stream = fixture.publication_stream(0);
+  auto& allocator   = fixture.allocator(0);
+  {
+    acc::task_reservation exact_task{
+      fixture.gpu(0), scratch, stream, acc::task_reservation::beyond::REFUSED};
+    REQUIRE(fixture.reservable(0) == 0);
+    auto const peak = allocator.get_peak_allocated_bytes(stream);
+    auto const live = allocator.get_allocated_bytes(stream);
+    fixture.publish(0, extra->get_batch_id(), stream);
+    REQUIRE(allocator.get_allocated_bytes(stream) == live);
+    REQUIRE(allocator.get_peak_allocated_bytes(stream) == peak + scratch);
+  }
   blocker.reset();
 
-  // The scratch lease is gone with its allocation: the root holds no reservation, its publication
-  // stream no tracker, and exactly the published arrays remain.
+  // Once the task reservation and blocker end, the root holds no reservation, its publication
+  // stream no tracker, and only the published arrays remain.
   REQUIRE(fixture.gpu(0).get_total_reserved_memory() == 0);
-  REQUIRE_FALSE(fixture.allocator(0).is_stream_tracked(fixture.publication_stream(0)));
+  REQUIRE_FALSE(fixture.allocator(0).is_stream_tracked(stream));
   require_no_tracker(fixture);
   REQUIRE(fixture.allocated_bytes()[0] == baseline[0] + shape.arrays_bytes);
   auto const counters = fixture.stats.snapshot();
