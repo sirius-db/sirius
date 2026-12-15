@@ -434,12 +434,21 @@ TEST_CASE("decimal128 partial sums - partials that met in one column are measure
   CHECK_THROWS_AS(check({near_max->view()}), sirius::not_implemented_exception);
   auto const lowest = d128({std::numeric_limits<__int128>::min(), 1});
   CHECK_THROWS_AS(check({lowest->view()}), sirius::not_implemented_exception);
-  // The measured bound is too high by up to 10^10 per row: a total that close to 2^127 falls back.
-  constexpr auto unit    = __int128{10'000'000'000};
-  auto const three_under = d128({max128 - 3 * unit, unit});
-  auto const one_under   = d128({max128 - unit, unit});
-  CHECK_NOTHROW(check({three_under->view()}));
-  CHECK_THROWS_AS(check({one_under->view()}), sirius::not_implemented_exception);
+  // The sum of the magnitudes is exact: a total of 2^127 - 1 passes, in one column or over
+  // several, and one more falls back.
+  auto const at_max = d128({big, big - 1});
+  CHECK_NOTHROW(check({at_max->view()}));
+  auto const at_max_signed = d128({-big, big - 1});
+  CHECK_NOTHROW(check({at_max_signed->view()}));
+  auto const rest = d128({big - small - 1});
+  CHECK_NOTHROW(check({both->view(), rest->view()}));
+  constexpr auto unit      = __int128{10'000'000'000};
+  auto const at_max_units  = d128({max128 - unit, unit});
+  auto const one_past_max  = d128({max128 - unit, unit, 1});
+  auto const one_past_rest = d128({big - small});
+  CHECK_NOTHROW(check({at_max_units->view()}));
+  CHECK_THROWS_AS(check({one_past_max->view()}), sirius::not_implemented_exception);
+  CHECK_THROWS_AS(check({both->view(), one_past_rest->view()}), sirius::not_implemented_exception);
   // NULL partials count for nothing.
   auto with_null = d128({big, big, small});
   set_validity(*with_null, 0b101);

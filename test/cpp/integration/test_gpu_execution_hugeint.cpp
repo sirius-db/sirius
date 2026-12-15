@@ -185,3 +185,18 @@ TEST_CASE_METHOD(HugeintFixture,
     "SELECT a, b, SUM(x::HUGEINT * 2597416079867642043666744867815424) s "
     "FROM (SELECT * FROM big UNION ALL SELECT * FROM little) GROUP BY a, b;");
 }
+
+TEST_CASE_METHOD(HugeintFixture,
+                 "hugeint - SUM over HUGEINT partials that add up to exactly the largest HUGEINT",
+                 "[integration][gpu_execution][hugeint][partition_input_group]")
+{
+  // As above, with partials of 2^126 and 2^126 - 1: their sum is 2^127 - 1.
+  run_ok("CREATE TABLE half AS SELECT 1::INTEGER a, 2::INTEGER b, 1::SMALLINT x;");
+  run_ok("CREATE TABLE rest AS SELECT 1::INTEGER a, 2::INTEGER b, 0::SMALLINT x;");
+  run_ok("CHECKPOINT;");
+  run_ok("SET hash_partition_bytes = 1;");
+  compare_gpu_vs_cpu(
+    "SELECT a, b, SUM(CASE WHEN x = 1 THEN 85070591730234615865843651857942052864::HUGEINT "
+    "ELSE 85070591730234615865843651857942052863::HUGEINT END) s "
+    "FROM (SELECT * FROM half UNION ALL SELECT * FROM rest) GROUP BY a, b;");
+}

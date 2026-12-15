@@ -762,10 +762,10 @@ TEST_CASE("grouped merge sums HUGEINT partials that a grouped PARTITION left in 
   auto* const router = partition.get();
   merge.children.push_back(std::move(partition));
 
-  // Two batches of partials for one key, one row each: 2^126 and 2^64. Their sum fits HUGEINT;
-  // twice the larger one does not.
-  constexpr auto big   = __int128_t{1} << 126;
-  constexpr auto small = __int128_t{1} << 64;
+  // Two batches of partials for one key, one row each: 2^126 and 2^64, or 2^126 and 2^126 - 1.
+  // Their sum fits HUGEINT, the second one exactly; twice the larger one does not.
+  constexpr auto big = __int128_t{1} << 126;
+  auto const small   = GENERATE(__int128_t{1} << 64, (__int128_t{1} << 126) - 1);
   for (auto const value : {big, small}) {
     std::vector<std::unique_ptr<cudf::column>> cols;
     cols.push_back(vector_to_cudf_column<Key>({7}, stream, mr));
