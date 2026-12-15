@@ -2912,8 +2912,7 @@ void sirius_physical_hash_join::record_matched_rows(
                              std::to_string(this->get_operator_id()));
     }
   }
-  join::mark_row_bits(
-    {bits->words->data(), bits->words->size()}, {matched.data(), matched.size()}, stream);
+  join::mark_row_bits(*bits->words, matched, stream);
 }
 
 std::unique_ptr<operator_data> sirius_physical_hash_join::execute_match_pair(
@@ -2942,7 +2941,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_match_pair(
   auto const batch_ids      = task.original_batch_ids();
   auto const build_id       = batch_ids.back();
   // The last steps of a join that pads take the other side's columns from these (side_schema).
-  bool const pads = !is_anti && !is_right_anti;
+  bool const pads = pads_unmatched_rows();
   if (pads) { remember_side_schema(join::join_side::build, right_full); }
 
   // With several probe batches, the table over the build batch is built once and probed with
@@ -3027,7 +3026,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_match_pair(
                           stream);
     }
     // The rows an ANTI or RIGHT ANTI join keeps are known only at the last step.
-    if (is_anti || is_right_anti) { continue; }
+    if (!pads) { continue; }
     auto const matches  = gather_join_output(duckdb::JoinType::INNER,
                                             left_full,
                                             right_full,
@@ -3047,7 +3046,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_match_pair(
     output_batches.insert(
       output_batches.end(), batches->get_data_batches().begin(), batches->get_data_batches().end());
   }
-  if (is_anti || is_right_anti) {
+  if (!pads) {
     auto const kept = is_anti
                         ? get_cudf_table_view(input_batches[0]).select(lhs_output_columns.col_idxs)
                         : right_full.select(rhs_output_columns.col_idxs);
@@ -3108,36 +3107,36 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_last_step(
   // The rows no batch of the other side matched go out through the path the matches take, which
   // gathers them in batches of at most `_hash_partition_bytes`. The probe side's columns come
   // first, as in the batches the pair tasks return.
-  auto const own_rows         = join::unset_row_indices({bits->words->data(), bits->words->size()},
-                                                full.num_rows(),
-                                                stream,
-                                                cudf::get_current_device_resource_ref());
-  cudf::column_view const own = as_gather_map({own_rows.data(), own_rows.size()});
+  auto const own_rows = join::unset_row_indices(
+    *bits->words, full.num_rows(), stream, cudf::get_current_device_resource_ref());
+  cudf::column_view const own = as_gather_map(own_rows);
   // LEFT, RIGHT and FULL OUTER: the other side's columns of an unmatched row are NULL. They are
   // gathered from a zero-row table with that side's columns, where every index is out of bounds.
   // The table comes from a batch of that side, so a LIST column keeps its element type, also in
   // the batch of a side with no unmatched row. The map has a row per unmatched row whatever
   // columns the join outputs, so the rows are counted even when it outputs none of this side.
-  bool const pads =
-    join_type != duckdb::JoinType::ANTI && join_type != duckdb::JoinType::RIGHT_ANTI;
   std::shared_ptr<const cudf::table> other_schema;
   std::unique_ptr<cudf::column> other_map;
   std::optional<cudf::column_view> other;
-  if (pads) {
+  if (pads_unmatched_rows()) {
     other_schema = side_schema(is_build ? join::join_side::probe : join::join_side::build);
     other_map    = cudf::make_column_from_scalar(
       cudf::numeric_scalar<cudf::size_type>(0, true, stream), own.size(), stream);
     other = other_map->view();
   }
-  cudf::table_view const other_full        = pads ? other_schema->view() : cudf::table_view{};
-  cudf::column_view const* const other_ptr = other ? &*other : nullptr;
-  auto output                              = gather_join_output_from_maps(join_type,
-                                             is_build ? other_full : full,
-                                             is_build ? full : other_full,
+  // Each side as the table to gather from and the map into it; the probe side is the left one.
+  using gathered = std::pair<cudf::table_view, cudf::column_view const*>;
+  gathered left{full, &own};
+  gathered right{other_schema ? other_schema->view() : cudf::table_view{},
+                 other ? &*other : nullptr};
+  if (is_build) { std::swap(left, right); }
+  auto output = gather_join_output_from_maps(join_type,
+                                             left.first,
+                                             right.first,
                                              lhs_output_columns.col_idxs,
                                              rhs_output_columns.col_idxs,
-                                             is_build ? other_ptr : &own,
-                                             is_build ? &own : other_ptr,
+                                             left.second,
+                                             right.second,
                                              *input_batches[0].get_memory_space(),
                                              stream,
                                              batch_telemetry(),

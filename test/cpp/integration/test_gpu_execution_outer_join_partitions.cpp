@@ -118,6 +118,10 @@ constexpr char const* kProbe = "(SELECT id, k FROM probe WHERE id % 16 = 0)";
 // being provably empty at plan time.
 constexpr char const* kNoRows = "id % 300001 = 300000";
 
+// The build and the probe side with that predicate: inputs that are empty at run time.
+std::string const kEmptyBuild = std::string("(SELECT * FROM build_unique WHERE ") + kNoRows + ")";
+std::string const kEmptyProbe = std::string("(SELECT id, k FROM probe WHERE ") + kNoRows + ")";
+
 // Each table spans three row groups, so a scan delivers it in three batches.
 //
 // `probe` has 300000 rows over the keys 0 to 199999: half of the keys occur twice, and 1 row in 97
@@ -373,18 +377,16 @@ TEST_CASE_METHOD(PartitionedOuterJoinFixture,
   CAPTURE(several_build_batches);
   disabled_optimizer_guard keep_left(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
   partitioned_join_settings settings(*con, several_build_batches);
-  std::string const empty_build = std::string("(SELECT * FROM build_unique WHERE ") + kNoRows + ")";
-  std::string const empty_probe = std::string("(SELECT id, k FROM probe WHERE ") + kNoRows + ")";
 
   // A build that yields no row: every probe row is padded, or kept.
   compare_gpu_vs_cpu(std::string("SELECT p.id, p.k, b.id, b.v FROM ") + kProbe + " p LEFT JOIN " +
-                     empty_build + " b ON p.k = b.k");
+                     kEmptyBuild + " b ON p.k = b.k");
   compare_gpu_vs_cpu(std::string("SELECT p.id, p.k FROM ") + kProbe + " p ANTI JOIN " +
-                     empty_build + " b ON p.k = b.k");
+                     kEmptyBuild + " b ON p.k = b.k");
   // A probe that yields no row: the join returns nothing.
-  compare_gpu_vs_cpu("SELECT p.id, p.k, b.id, b.v FROM " + empty_probe +
+  compare_gpu_vs_cpu("SELECT p.id, p.k, b.id, b.v FROM " + kEmptyProbe +
                      " p LEFT JOIN build_unique b ON p.k = b.k");
-  compare_gpu_vs_cpu("SELECT p.id, p.k FROM " + empty_probe +
+  compare_gpu_vs_cpu("SELECT p.id, p.k FROM " + kEmptyProbe +
                      " p ANTI JOIN build_unique b ON p.k = b.k");
 }
 
@@ -436,15 +438,13 @@ TEST_CASE_METHOD(PartitionedOuterJoinFixture,
   CAPTURE(several_batches, full_outer);
   disabled_optimizer_guard keep_sides(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
   partitioned_join_settings settings(*con, several_batches);
-  std::string const join        = full_outer ? " p FULL OUTER JOIN " : " p RIGHT JOIN ";
-  std::string const empty_build = std::string("(SELECT * FROM build_unique WHERE ") + kNoRows + ")";
-  std::string const empty_probe = std::string("(SELECT id, k FROM probe WHERE ") + kNoRows + ")";
+  std::string const join = full_outer ? " p FULL OUTER JOIN " : " p RIGHT JOIN ";
 
   // A build that yields no row: RIGHT returns nothing, FULL OUTER pads every probe row.
   compare_gpu_vs_cpu(std::string("SELECT p.id, p.k, b.id, b.v FROM ") + kProbe + join +
-                     empty_build + " b ON p.k = b.k");
+                     kEmptyBuild + " b ON p.k = b.k");
   // A probe that yields no row: every build row is padded.
-  compare_gpu_vs_cpu("SELECT p.id, p.k, b.id, b.v FROM " + empty_probe + join +
+  compare_gpu_vs_cpu("SELECT p.id, p.k, b.id, b.v FROM " + kEmptyProbe + join +
                      "build_unique b ON p.k = b.k");
 }
 

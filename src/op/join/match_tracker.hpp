@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -142,7 +143,7 @@ class match_tracker {
     std::size_t partition = 0;
     std::size_t issued    = 0;
     /// Batches of the other side whose pair has completed.
-    std::vector<std::uint64_t> completed;
+    std::unordered_set<std::uint64_t> completed;
     /// Pairs in all, once close() has declared them.
     std::optional<std::size_t> pairs;
     /// Whether the batch has been put in `_ready`.

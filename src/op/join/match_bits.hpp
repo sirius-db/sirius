@@ -45,6 +45,18 @@ inline constexpr std::size_t match_word_bits = 8 * sizeof(match_word);
   return (rows + match_word_bits - 1) / match_word_bits;
 }
 
+/// Index of the word that holds the bit of row @p row.
+[[nodiscard]] constexpr std::size_t match_word_of(std::size_t row) noexcept
+{
+  return row / match_word_bits;
+}
+
+/// The bit of row @p row within its word.
+[[nodiscard]] constexpr match_word match_bit_of(std::size_t row) noexcept
+{
+  return match_word{1} << (row % match_word_bits);
+}
+
 /**
  * @brief Which rows of one batch a batch of the other join side matched, as bits on the GPU
  *

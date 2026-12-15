@@ -41,9 +41,8 @@ void mark_row_bits(cudf::device_span<match_word> bits,
                    indices.begin(),
                    indices.end(),
                    [bits = bits.data()] __device__(cudf::size_type row) {
-                     auto const index = static_cast<unsigned int>(row);
-                     atomicOr(bits + index / match_word_bits,
-                              match_word{1} << (index % match_word_bits));
+                     auto const index = static_cast<std::size_t>(row);
+                     atomicOr(bits + match_word_of(index), match_bit_of(index));
                    });
 }
 
@@ -56,15 +55,14 @@ rmm::device_uvector<cudf::size_type> unset_row_indices(cudf::device_span<match_w
   auto const unset = cudf::null_count(bits.data(), 0, rows, stream);
   rmm::device_uvector<cudf::size_type> indices(static_cast<std::size_t>(unset), stream, mr);
   if (unset > 0) {
-    thrust::copy_if(
-      rmm::exec_policy_nosync(stream),
-      thrust::counting_iterator<cudf::size_type>(0),
-      thrust::counting_iterator<cudf::size_type>(rows),
-      indices.begin(),
-      [words = bits.data()] __device__(cudf::size_type row) {
-        auto const index = static_cast<unsigned int>(row);
-        return (words[index / match_word_bits] & (match_word{1} << (index % match_word_bits))) == 0;
-      });
+    thrust::copy_if(rmm::exec_policy_nosync(stream),
+                    thrust::counting_iterator<cudf::size_type>(0),
+                    thrust::counting_iterator<cudf::size_type>(rows),
+                    indices.begin(),
+                    [words = bits.data()] __device__(cudf::size_type row) {
+                      auto const index = static_cast<std::size_t>(row);
+                      return (words[match_word_of(index)] & match_bit_of(index)) == 0;
+                    });
   }
   return indices;
 }

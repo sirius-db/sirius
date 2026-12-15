@@ -16,7 +16,6 @@
 
 #include "op/join/match_tracker.hpp"
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -85,9 +84,9 @@ bool match_tracker::complete_pair(join_side side,
   auto const it = _records.find({side, batch_id});
   if (it == _records.end()) { fail(batch_id, "completed a pair without a record"); }
   auto& rec = it->second;
-  if (std::ranges::find(rec.completed, other_batch_id) != rec.completed.end()) { return false; }
+  if (rec.completed.contains(other_batch_id)) { return false; }
   if (rec.completed.size() == rec.issued) { fail(batch_id, "completed more pairs than issued"); }
-  rec.completed.push_back(other_batch_id);
+  rec.completed.insert(other_batch_id);
   return queue_if_ready(it->first, rec);
 }
 
