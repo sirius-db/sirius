@@ -8,9 +8,8 @@ use sirius_starrocks_cn::SiriusEngine;
 #[cfg(not(feature = "sirius-engine"))]
 use sirius_starrocks_cn::StubExecutor;
 use sirius_starrocks_cn::{
-    BackendServer, BrpcServer, ComputeNodeConfig, FeConfig, FragmentExecutor, HeartbeatServer,
-    SharedHeartbeatState, register_node, report_to_frontend_once, start_backend_server,
-    start_heartbeat_server,
+    BackendServer, BrpcServer, ComputeNodeConfig, FeConfig, HeartbeatServer, SharedHeartbeatState,
+    register_node, report_to_frontend_once, start_backend_server, start_heartbeat_server,
 };
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -52,32 +51,51 @@ struct RegistrationConfig {
     registration_max_attempts: NonZeroU32,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum PlanBackend {
+    Substrait,
+    #[value(name = "libsirius")]
+    LibSirius,
+}
+
 #[derive(Clone, Debug, clap::Args)]
 /// Sirius engine bring-up settings.
 struct EngineConfig {
+    /// Plan translation and execution backend.
+    #[arg(long, value_enum, default_value = "substrait")]
+    plan_backend: PlanBackend,
     /// Path to a Sirius YAML config file. When unset, built-in engine defaults are used.
     #[arg(long)]
     sirius_config: Option<PathBuf>,
+}
+
+impl EngineConfig {
+    fn start_server(&self) -> Result<BrpcServer> {
+        #[cfg(feature = "sirius-engine")]
+        match self.plan_backend {
+            PlanBackend::Substrait => Ok(BrpcServer::with_executor(Arc::new(
+                SiriusEngine::start(self.sirius_config.clone()).map_err(|err| anyhow!(err))?,
+            ))),
+            PlanBackend::LibSirius => BrpcServer::with_native_engine(self.sirius_config.as_deref()),
+        }
+        #[cfg(not(feature = "sirius-engine"))]
+        match self.plan_backend {
+            PlanBackend::Substrait => {
+                warn_engine_disabled(self);
+                Ok(BrpcServer::with_executor(Arc::new(StubExecutor)))
+            }
+            PlanBackend::LibSirius => {
+                anyhow::bail!("--plan-backend=libsirius requires the sirius-engine feature")
+            }
+        }
+    }
 }
 
 impl Args {
     /// Starts the CN listeners, registers with FE, and waits for shutdown.
     #[instrument(name = "compute_node", skip_all)]
     async fn run(self) -> Result<()> {
-        // Build the fragment executor before serving any RPC. Compiled with the engine, this brings
-        // up the GPU engine on its dedicated thread (fail-fast: a bad config or GPU failure exits
-        // before FE can route work here); otherwise it is a stub. The handle is held for the
-        // process lifetime and torn down after the servers stop, below.
-        #[cfg(feature = "sirius-engine")]
-        let executor: Arc<dyn FragmentExecutor> = Arc::new(
-            SiriusEngine::start(self.engine.sirius_config.clone()).map_err(|err| anyhow!(err))?,
-        );
-        #[cfg(not(feature = "sirius-engine"))]
-        let executor: Arc<dyn FragmentExecutor> = {
-            warn_engine_disabled(&self.engine);
-            Arc::new(StubExecutor)
-        };
-
+        let server = self.engine.start_server()?;
         let state = SharedHeartbeatState::new();
 
         // HeartbeatService tells FE this process is alive and captures FE identity. The configured
@@ -90,7 +108,7 @@ impl Args {
         // BackendService exposes the shallow CN RPC skeleton on the normal thrift port.
         let backend_server = start_backend_server(&self.compute_node)?;
         // BRPC PInternalService dispatches plan fragments on the brpc port.
-        let brpc_runtime = BrpcRuntime::start(&self.compute_node, executor.clone())?;
+        let brpc_runtime = BrpcRuntime::start(&self.compute_node, server)?;
         self.registration
             .register_node_with_retries(&self.fe, &self.compute_node)
             .await?;
@@ -104,7 +122,7 @@ impl Args {
             tokio::spawn(RegistrationMonitor::new(self.fe, self.compute_node, state).run());
 
         info!("compute node registered; waiting for FE heartbeats");
-        let result = RunningComputeNode {
+        RunningComputeNode {
             heartbeat_server,
             backend_server,
             brpc_runtime,
@@ -112,15 +130,7 @@ impl Args {
             report_task,
         }
         .wait_until_shutdown()
-        .await;
-
-        // The servers have stopped by the time `wait_until_shutdown` returns, so no in-flight RPC
-        // can touch the engine. Drop the executor last for an ordered teardown — the engine closes
-        // its thread and tears down the context (joined) here.
-        #[cfg(feature = "sirius-engine")]
-        info!("tearing down Sirius engine");
-        drop(executor);
-        result
+        .await
     }
 }
 
@@ -261,12 +271,8 @@ struct BrpcRuntime {
 }
 
 impl BrpcRuntime {
-    /// Binds the BRPC listener and starts serving it on a dedicated runtime, dispatching fragments
-    /// to `executor`.
-    fn start(
-        compute_node: &ComputeNodeConfig,
-        executor: Arc<dyn FragmentExecutor>,
-    ) -> Result<Self> {
+    /// Binds the BRPC listener and serves the selected backend on a dedicated runtime.
+    fn start(compute_node: &ComputeNodeConfig, server: BrpcServer) -> Result<Self> {
         let listener = BrpcServer::bind(compute_node.bind_host.as_str(), compute_node.brpc_port)?;
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
@@ -276,8 +282,7 @@ impl BrpcRuntime {
                 .build()
                 .map_err(|err| anyhow!("failed to create BRPC service runtime: {err}"))?;
             runtime.block_on(
-                BrpcServer::with_executor(executor)
-                    .serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
+                server.serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
             )
         });
 

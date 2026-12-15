@@ -27,6 +27,13 @@ use thrift::{
 };
 use tracing::{info, instrument};
 
+#[derive(Clone, Debug)]
+pub(crate) enum FragmentBackend {
+    Substrait(Arc<dyn FragmentExecutor>),
+    #[cfg(feature = "sirius-engine")]
+    LibSirius(Arc<crate::native_engine::NativeEngine>),
+}
+
 /// Sirius compute-node implementation of StarRocks PInternalService.
 ///
 /// Plan-fragment translation is the first implemented RPC path; future
@@ -35,9 +42,7 @@ use tracing::{info, instrument};
 pub(crate) struct SiriusComputeNodeService {
     /// Reusable StarRocks thrift-to-Substrait fragment translator.
     translator: PlanTranslator,
-    /// Executes a translated fragment into Arrow result batches. Production injects the GPU-backed
-    /// `SiriusEngine` (via [`with_executor`](Self::with_executor)); tests use a stub.
-    executor: Arc<dyn FragmentExecutor>,
+    backend: FragmentBackend,
     /// Buffers executed-fragment results for FE `fetch_data` collection. Shared across BRPC
     /// connections so a `fetch_data` poll sees what an `exec_plan_fragment` buffered.
     results: Arc<ResultStore>,
@@ -47,18 +52,18 @@ pub(crate) struct SiriusComputeNodeService {
 
 impl SiriusComputeNodeService {
     /// Test-only constructor with the placeholder [`StubExecutor`]. Production injects a real
-    /// executor via [`with_executor`](Self::with_executor).
+    /// executor via [`with_backend`](Self::with_backend).
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_executor(Arc::new(StubExecutor))
+        Self::with_backend(FragmentBackend::Substrait(Arc::new(StubExecutor)))
     }
 
     /// Builds the service with a caller-provided fragment executor (e.g. the GPU-backed
     /// `SiriusEngine`), shared across BRPC connections via the `Arc`.
-    pub(crate) fn with_executor(executor: Arc<dyn FragmentExecutor>) -> Self {
+    pub(crate) fn with_backend(backend: FragmentBackend) -> Self {
         Self {
             translator: PlanTranslator::new(),
-            executor,
+            backend,
             results: Arc::new(ResultStore::default()),
             descriptor_tables: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -205,16 +210,35 @@ impl SiriusComputeNodeService {
     ) -> std::result::Result<(), String> {
         let params = self.resolve_descriptor_table(params)?;
         let dump_seq = Self::dump_fragment(&params);
-        // Survey mode: accept every fragment so the FE dispatches (and we dump) the whole
-        // plan even when translation fails. Queries still fail at fetch_data.
-        if std::env::var_os("SIRIUS_CN_TRANSLATE_ONLY").is_some() {
-            if let Err(err) = self.translate_fragment_logged(&params, dump_seq) {
-                tracing::warn!(error = %err, "translate-only mode: accepting untranslatable fragment");
+        let translate_only = std::env::var_os("SIRIUS_CN_TRANSLATE_ONLY").is_some();
+        match &self.backend {
+            #[cfg(feature = "sirius-engine")]
+            FragmentBackend::LibSirius(engine) => {
+                let plan = starrocks_plan_translator::build_sirius_plan(&params)
+                    .map_err(|err| format!("translate native fragment: {err}"))?;
+                if translate_only {
+                    return Ok(());
+                }
+                self.execute_and_buffer(&params, || {
+                    engine.execute(&plan).map_err(|err| format!("{err:#}"))
+                })
             }
-            return Ok(());
+            FragmentBackend::Substrait(executor) => {
+                // Survey mode: accept every fragment so the FE dispatches (and we dump) the whole
+                // plan even when translation fails. Queries still fail at fetch_data.
+                if translate_only {
+                    if let Err(err) = self.translate_fragment_logged(&params, dump_seq) {
+                        tracing::warn!(error = %err, "translate-only mode: accepting untranslatable fragment");
+                    }
+                    return Ok(());
+                }
+                let translated = self.translate_fragment_logged(&params, dump_seq)?;
+                if !Self::is_mysql_result_sink(&params)? {
+                    return Ok(());
+                }
+                self.execute_and_buffer(&params, || executor.execute(&translated))
+            }
         }
-        let translated = self.translate_fragment_logged(&params, dump_seq)?;
-        self.execute_and_buffer(&params, &translated)
     }
 
     /// Restores descriptor tables omitted by StarRocks's per-query cache protocol.
@@ -270,21 +294,15 @@ impl SiriusComputeNodeService {
         Some(seq)
     }
 
-    /// Executes a RESULT_SINK fragment and buffers its rows. Non-result-sink fragments (e.g. a
-    /// DATA_STREAM_SINK feeding another fragment) are translate-only. An unsupported result-sink
-    /// format or a missing fragment instance id fails loudly so integration gaps surface as an
-    /// error rather than as a silent empty result at `fetch_data`.
+    /// Publish the fragment's rows for fetch_data only after execution and encoding succeed.
     fn execute_and_buffer(
         &self,
         params: &TExecPlanFragmentParams,
-        translated: &TranslatedPlan,
+        execute: impl FnOnce() -> Result<crate::FragmentResult, String>,
     ) -> std::result::Result<(), String> {
-        if !Self::is_mysql_result_sink(params)? {
-            return Ok(());
-        }
         let id = Self::fragment_instance_id(params)
             .ok_or_else(|| "RESULT_SINK fragment is missing a fragment_instance_id".to_string())?;
-        let result = self.executor.execute(translated)?;
+        let result = execute()?;
         let batch = result_encoder::MysqlResultEncoder::encode(&result.batches, 0)?;
         self.results.insert(id, batch);
         Ok(())
@@ -731,6 +749,86 @@ mod tests {
             SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&fetched.attachment)
                 .unwrap();
         assert_eq!(result_batch.rows.len(), 1);
+    }
+
+    #[cfg(feature = "sirius-engine")]
+    #[test]
+    #[ignore = "run in its own process with a GPU and libSirius"]
+    fn native_batch_dispatch_returns_filtered_mysql_rows() {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let values = Int64Array::from(vec![None, Some(9), Some(10), Some(11), Some(42)]);
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        let mut writer = ArrowWriter::try_new(file.as_file(), schema, None).unwrap();
+        writer.write(&rows).unwrap();
+        writer.close().unwrap();
+
+        // Replay the FE's id > 10 assignment, pointing its whole-file range at this fixture.
+        let mut instance: TExecPlanFragmentParams =
+            SiriusComputeNodeService::deserialize_binary(include_bytes!(
+                "../crates/starrocks-plan-translator/tests/fixtures/1cn-files-filter/scan.bin"
+            ))
+            .unwrap();
+        let params = instance.params.as_mut().unwrap();
+        let id = params.fragment_instance_id.clone();
+        let range = &mut params.per_node_scan_ranges.get_mut(&0).unwrap()[0]
+            .scan_range
+            .broker_scan_range
+            .as_mut()
+            .unwrap()
+            .ranges[0];
+        range.path = format!("file://{}", file.path().display());
+        range.size = i64::try_from(file.as_file().metadata().unwrap().len()).unwrap();
+        range.file_size = Some(range.size);
+        let common = fragment_params(None, instance.desc_tbl.take());
+        let batch = TExecBatchPlanFragmentsParams::new(Some(common), Some(vec![instance]));
+        let engine = crate::native_engine::NativeEngine::new(None).unwrap();
+        let service =
+            SiriusComputeNodeService::with_backend(FragmentBackend::LibSirius(Arc::new(engine)));
+        let reply = route(
+            &service,
+            methods::EXEC_BATCH_PLAN_FRAGMENTS,
+            PExecBatchPlanFragmentsRequest {
+                attachment_protocol: Some("binary".into()),
+            }
+            .encode_to_vec(),
+            serialize_binary(&batch),
+        );
+        let status = PExecBatchPlanFragmentsResult::decode(reply.body.as_slice())
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(
+            status.status_code,
+            TStatusCode::OK.0,
+            "{:?}",
+            status.error_msgs
+        );
+
+        let fetch = || {
+            route(
+                &service,
+                methods::FETCH_DATA,
+                fetch_request(id.hi, id.lo),
+                Vec::new(),
+            )
+        };
+        let first = fetch();
+        let mut rows =
+            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&first.attachment)
+                .unwrap()
+                .rows;
+        rows.sort();
+        assert_eq!(rows, [b"\x0211".to_vec(), b"\x0242".to_vec()]);
+        let end = fetch();
+        let status = PFetchDataResult::decode(end.body.as_slice()).unwrap();
+        assert_eq!(status.status.status_code, TStatusCode::OK.0);
+        assert_eq!(status.eos, Some(true));
+        assert!(end.attachment.is_empty());
     }
 
     #[test]
