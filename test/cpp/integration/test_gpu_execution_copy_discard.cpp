@@ -452,10 +452,14 @@ TEST_CASE_METHOD(CopyDiscardFixture,
     return "CALL gpu_execution(" + literal + "')";
   };
 
+  // gpu_execution() reruns a statement on a connection of its own, which has not run this
+  // fixture's USE: the table is named in full.
+  auto const table = attach_alias + ".cd_explicit";
+
   // Control: the failed run of a plain query is replayed, so the failure reaches this function.
   {
     auto const before = sirius::test::get_transparent_execution_stats(*con);
-    auto result       = con->Query(call("SELECT sum(id) FROM cd_explicit"));
+    auto result       = con->Query(call("SELECT sum(id) FROM " + table));
     auto const after  = sirius::test::get_transparent_execution_stats(*con);
     REQUIRE(result);
     if (result->HasError()) { UNSCOPED_INFO("control error: " << result->GetError()); }
@@ -464,7 +468,7 @@ TEST_CASE_METHOD(CopyDiscardFixture,
     REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks + 1);
   }
 
-  auto const copy = discard_copy("SELECT id FROM cd_explicit ORDER BY id DESC");
+  auto const copy = discard_copy("SELECT id FROM " + table + " ORDER BY id DESC");
   for (auto const& sql : {copy, "WITH copied AS (" + copy + ") SELECT * FROM copied"}) {
     INFO(sql);
     auto const before = sirius::test::get_transparent_execution_stats(*con);
