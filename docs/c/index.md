@@ -10,7 +10,8 @@ The public C API provides a C ABI for embedding Sirius. Include the headers unde
 - `<sirius-c/object_store/config_builder.h>` builds immutable object-store configurations.
 - `<sirius-c/object_store/registry.h>` maps URI prefixes to object-store configurations.
 - `<sirius-c/context/context.h>` creates and owns an engine context.
-- `<sirius-c/plan/prepare.h>` binds and inspects plans.
+- `<sirius-c/plan/prepare.h>` binds, inspects, and starts plans.
+- `<sirius-c/execution/execution.h>` waits for or releases a running plan.
 - `<sirius-c/schema.h>` constructs and inspects immutable typed schemas.
 - `<sirius-c/plan/plan.h>` constructs and inspects immutable physical plans.
 - `<sirius-c/error.h>` defines fixed-width status codes and owned diagnostics.
@@ -130,9 +131,12 @@ consumes a registry yet.
 
 Use sirius_context_create() with a built configuration and release the result
 with sirius_context_destroy(). Hardware discovery and resource allocation happen
-at creation. Only one active engine context per process is supported; callers
-must enforce that restriction. See sirius_context for process-wide settings and
-lifetime constraints.
+at creation. Only one active Sirius engine per process is supported, including
+other Sirius integrations. Before creating another engine, destroy the context and
+all of its prepared plans, executions, and batch readers, including readers that
+have reached end of output. The last owner shuts down the engine on the releasing thread.
+Exported Arrow batches own independent host memory. See sirius_context for other
+process-wide settings.
 
 ## Physical plan construction
 
@@ -211,6 +215,28 @@ sirius_context_prepare() checks that a context can run a plan and binds it, usin
 bindings from sirius_bindings_local(). The local runtime selects GPUs when execution starts.
 Preparation opens no files unless sirius_context_prepare_with() asks for an early source check.
 `<sirius-c/plan/prepare.h>` documents each function.
+
+## Starting a prepared plan
+
+`sirius_prepared_plan_start()` consumes a prepared plan, lowers it and dispatches a native
+execution. A lowering or dispatch failure is returned by start. Admission, file-open and
+query failures are returned by `sirius_execution_wait()`, which consumes the execution and
+returns row and batch counts on success. The execution retains the engine after its context
+handle is destroyed.
+
+Pass a reader output slot to receive the local plan's host result across the admitted
+GPUs, or pass NULL to run without materializing results. Use `sirius_batch_reader_get_schema()`
+to export the schema and `sirius_batch_reader_next()` to read one batch. This version
+buffers the full result and reads wait for retirement. A successful read with a NULL
+release callback marks end of output. On cancellation, the reader and wait return
+`SIRIUS_CANCELLED` when cancellation was the terminal cause.
+
+Exported Arrow schemas and batches can outlive the engine. Release each through its
+release callback.
+
+`sirius_batch_reader_destroy()` frees unread batches and stops output conversion while the
+query continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
+The host result is buffered in memory until read or released.
 
 ## Ownership and errors
 

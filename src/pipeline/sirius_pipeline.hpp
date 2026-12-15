@@ -220,7 +220,7 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   //! True once any inline LIMIT has claimed its quota; in-flight tasks must still finish.
   [[nodiscard]] bool is_limit_exhausted() const;
 
-  //! Query-terminal sink (RESULT_COLLECTOR, STREAMING_SINK, or COPY_TO_FILE): no downstream
+  //! Query-terminal sink: no downstream
   //! schedule/wiring; completion signals execute().
   [[nodiscard]] bool is_query_terminal() const;
 

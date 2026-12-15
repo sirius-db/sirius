@@ -68,13 +68,61 @@ pub struct SiriusPlan {
 }
 pub use SiriusPlan as sirius_plan;
 
+/// Opaque owned context handle.
+#[repr(C)]
+pub struct SiriusContext {
+    _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+pub use SiriusContext as sirius_context;
+
+/// Opaque owned bindings handle.
+#[repr(C)]
+pub struct SiriusBindings {
+    _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+pub use SiriusBindings as sirius_bindings;
+
+/// Opaque owned prepare options handle.
+#[repr(C)]
+pub struct SiriusPrepareOptions {
+    _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+pub use SiriusPrepareOptions as sirius_prepare_options;
+
+/// Opaque owned prepared plan handle.
+#[repr(C)]
+pub struct SiriusPreparedPlan {
+    _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+pub use SiriusPreparedPlan as sirius_prepared_plan;
+
+/// Opaque owned execution handle.
+#[repr(C)]
+pub struct SiriusExecution {
+    _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+pub use SiriusExecution as sirius_execution;
+
+/// Opaque owned batch reader handle.
+#[repr(C)]
+pub struct SiriusBatchReader {
+    _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+pub use SiriusBatchReader as sirius_batch_reader;
+
 #[allow(non_camel_case_types)]
 mod generated {
     include!("generated.rs");
 }
 pub use generated::SIRIUS_BINDGEN_ABI_VERSION as SIRIUS_ABI_VERSION;
 pub use generated::{
-    SIRIUS_ALLOCATION_FAILURE, SIRIUS_BINDING_MISMATCH, SIRIUS_COMPARISON_EQUAL,
+    SIRIUS_ALLOCATION_FAILURE, SIRIUS_BINDING_MISMATCH, SIRIUS_CANCELLED, SIRIUS_COMPARISON_EQUAL,
     SIRIUS_COMPARISON_GREATER, SIRIUS_COMPARISON_GREATER_EQUAL, SIRIUS_COMPARISON_LESS,
     SIRIUS_COMPARISON_LESS_EQUAL, SIRIUS_COMPARISON_NOT_EQUAL, SIRIUS_CONFIGURATION_IO,
     SIRIUS_CONTEXT_INITIALIZATION, SIRIUS_INTERNAL_ERROR, SIRIUS_INVALID_ARGUMENT,
@@ -94,6 +142,17 @@ pub use generated::{
     sirius_plan_release, sirius_plan_retain, sirius_plan_root, sirius_plan_scan_parquet,
     sirius_schema_create, sirius_schema_field, sirius_schema_field_count, sirius_schema_release,
     sirius_schema_retain, sirius_status,
+};
+
+pub use generated::{
+    ARROW_FLAG_DICTIONARY_ORDERED, ARROW_FLAG_MAP_KEYS_SORTED, ARROW_FLAG_NULLABLE, ArrowArray,
+    ArrowSchema, SIRIUS_SOURCE_CHECK_AT_OPEN, SIRIUS_SOURCE_CHECK_AT_PREPARE,
+    sirius_batch_reader_destroy, sirius_batch_reader_get_schema, sirius_batch_reader_next,
+    sirius_bindings_destroy, sirius_bindings_local, sirius_context_create, sirius_context_destroy,
+    sirius_context_prepare, sirius_context_prepare_with, sirius_execution_destroy,
+    sirius_execution_report, sirius_execution_wait, sirius_prepare_options_create,
+    sirius_prepare_options_destroy, sirius_prepared_plan_destroy, sirius_prepared_plan_plan,
+    sirius_prepared_plan_start, sirius_source_check,
 };
 
 /// Return the linked library's C ABI revision.

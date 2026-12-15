@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
+#include "utils/log_test_utils.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
@@ -15,13 +16,17 @@
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -273,3 +278,408 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
   CHECK(unsupported.error().message.find("private") == std::string::npos);
   CHECK((*context)->prepare(missing, local));
 }
+
+TEST_CASE("public prepare bounds expanded filter expressions",
+          "[public_context][isolated_context][prepare]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  const sirius::Field fields[] = {{"keep", sirius::DataType::boolean, false}};
+  auto schema                  = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet("unused.parquet", *schema);
+  REQUIRE(scan);
+  auto literal = sirius::Expression::literal_boolean(true);
+  REQUIRE(literal);
+
+  // A full binary expression with n leaves expands to 2n - 1 nodes.
+  auto expression = [&](auto&& self, size_t leaves) -> sirius::Expression {
+    if (leaves == 1) return *literal;
+    auto half = self(self, leaves / 2);
+    auto pair = half.compare(sirius::Comparison::equal, half);
+    REQUIRE(pair);
+    if (leaves % 2 == 0) return *pair;
+    auto with_leaf = pair->compare(sirius::Comparison::equal, *literal);
+    REQUIRE(with_leaf);
+    return *with_leaf;
+  };
+
+  const auto leaves = GENERATE(50'000u, 50'001u);
+  auto filter       = scan->filter(expression(expression, leaves));
+  REQUIRE(filter);
+  auto plan = sirius::Plan::from_root(*filter);
+  REQUIRE(plan);
+  auto description = plan->describe();
+  REQUIRE(description);
+  CHECK(description->size() < 10'000);
+
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  if (leaves == 50'000) {
+    INFO((prepared ? "" : prepared.error().message));
+    CHECK(prepared);
+  } else {
+    REQUIRE_FALSE(prepared);
+    CHECK(prepared.error().code == sirius::ErrorCode::unsupported);
+    CHECK(prepared.error().message.find("100000") != std::string::npos);
+  }
+}
+
+TEST_CASE("public start and wait reject missing handles", "[public_context][start]")
+{
+  sirius_prepared_plan* prepared = nullptr;
+  sirius_execution* execution    = nullptr;
+  auto* reader                   = reinterpret_cast<sirius_batch_reader*>(&prepared);
+  sirius_error* error            = nullptr;
+  CHECK(sirius_prepared_plan_start(&prepared, &execution, &reader, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(execution == nullptr);
+  CHECK(reader == nullptr);
+  CHECK(error != nullptr);
+  sirius_error_destroy(error);
+
+  sirius_execution_report report{1, 1};
+  CHECK(sirius_execution_wait(&execution, &report, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(report.rows == 0);
+  CHECK(report.batches == 0);
+  sirius_execution_destroy(nullptr);
+}
+
+TEST_CASE("public start executes a prepared Parquet scan and filters",
+          "[public_context][isolated_context][start]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "integration/data/iceberg_eq_seq_number/data/data1.parquet";
+  REQUIRE(std::filesystem::is_regular_file(fixture));
+  sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
+  auto schema            = sirius::Schema::create(fields);
+  REQUIRE(schema);
+
+  auto prepare = [&](const std::filesystem::path& path, bool filter_rows) {
+    auto scan = sirius::PlanNode::scan_parquet(path.native(), *schema);
+    REQUIRE(scan);
+    if (filter_rows) {
+      auto count = scan->column(0);
+      auto one   = sirius::Expression::literal_int64(1);
+      REQUIRE(count);
+      REQUIRE(one);
+      // Preserve operand order for a non-commutative comparison.
+      auto predicate = one->compare(sirius::Comparison::less, *count);
+      REQUIRE(predicate);
+      auto filter = scan->filter(*predicate);
+      REQUIRE(filter);
+      auto nested_count = filter->column(0);
+      auto three        = sirius::Expression::literal_int64(3);
+      REQUIRE(nested_count);
+      REQUIRE(three);
+      auto nested_predicate = nested_count->compare(sirius::Comparison::less, *three);
+      REQUIRE(nested_predicate);
+      auto nested = filter->filter(*nested_predicate);
+      REQUIRE(nested);
+      scan = std::move(nested);
+    }
+    auto plan = sirius::Plan::from_root(*scan);
+    REQUIRE(plan);
+    auto prepared = plan->prepare(**context, sirius::Bindings::local());
+    REQUIRE(prepared);
+    return std::move(*prepared);
+  };
+
+  SECTION("wait before reading and keep the exported batch after the handles are destroyed")
+  {
+    auto prepared = prepare(fixture, true);
+    context->reset();
+    auto started = std::move(prepared).start();
+    INFO((started ? "" : started.error().message));
+    REQUIRE(started);
+    REQUIRE(started->outputs.size() == 1);
+    CHECK(started->outputs.front().name == "result");
+    auto& reader = started->outputs.front().reader;
+
+    ArrowSchema output_schema{};
+    REQUIRE(reader.get_schema(output_schema));
+    auto release_schema = [](ArrowSchema* schema) {
+      if (schema->release) schema->release(schema);
+    };
+    std::unique_ptr<ArrowSchema, decltype(release_schema)> schema_owner(&output_schema,
+                                                                        release_schema);
+    REQUIRE(output_schema.n_children == 1);
+    CHECK(std::string_view(output_schema.format) == "+s");
+    CHECK(std::string_view(output_schema.children[0]->name) == "count");
+    CHECK(std::string_view(output_schema.children[0]->format) == "l");
+    CHECK((output_schema.children[0]->flags & ARROW_FLAG_NULLABLE) != 0);
+
+    auto report = std::move(started->execution).wait();
+    INFO((report ? "" : report.error().message));
+    REQUIRE(report);
+    CHECK(report->rows == 1);
+    CHECK(report->batches > 0);
+    auto reused = std::move(started->execution).wait();
+    REQUIRE_FALSE(reused);
+    CHECK(reused.error().code == sirius::ErrorCode::invalid_argument);
+
+    auto next = reader.next();
+    REQUIRE(next);
+    REQUIRE(next->has_value());
+    for (int i = 0; i < 2; ++i) {
+      auto end = reader.next();
+      REQUIRE(end);
+      CHECK_FALSE(end->has_value());
+    }
+    started->outputs.clear();
+
+    auto array = std::move(**next).release();
+    REQUIRE(array.release);
+    auto release_array = [](ArrowArray* value) {
+      if (value->release) value->release(value);
+    };
+    std::unique_ptr<ArrowArray, decltype(release_array)> array_owner(&array, release_array);
+    REQUIRE(array.n_children == 1);
+    REQUIRE(array.length == 1);
+    auto column                = *array.children[0];
+    array.children[0]->release = nullptr;
+    std::unique_ptr<ArrowArray, decltype(release_array)> column_owner(&column, release_array);
+    array_owner.reset();
+
+    auto field                         = *output_schema.children[0];
+    output_schema.children[0]->release = nullptr;
+    std::unique_ptr<ArrowSchema, decltype(release_schema)> field_owner(&field, release_schema);
+    schema_owner.reset();
+
+    // Moved-out children own what they need after parent release and engine shutdown.
+    auto replacement = sirius::Context::create(*config);
+    REQUIRE(replacement);
+    CHECK(static_cast<const int64_t*>(column.buffers[1])[column.offset] == 2);
+    CHECK(std::string_view(field.name) == "count");
+  }
+
+  SECTION("missing source fails with the same error in the reader and wait")
+  {
+    auto missing = prepare(fixture.parent_path() / "missing.parquet", false);
+    auto started = std::move(missing).start();
+    REQUIRE(started);
+    REQUIRE(started->outputs.size() == 1);
+    auto& reader = started->outputs.front().reader;
+    auto read    = reader.next();
+    REQUIRE_FALSE(read);
+    auto result = std::move(started->execution).wait();
+    REQUIRE_FALSE(result);
+    INFO(result.error().message);
+    CHECK(result.error().code == sirius::ErrorCode::source_mismatch);
+    CHECK(read.error().code == result.error().code);
+    CHECK(read.error().message == result.error().message);
+    auto again = reader.next();
+    REQUIRE_FALSE(again);
+    CHECK(again.error().message == result.error().message);
+
+    auto scan      = prepare(fixture, false);
+    auto recovered = std::move(scan).start();
+    REQUIRE(recovered);
+    auto report = std::move(recovered->execution).wait();
+    INFO((report ? "" : report.error().message));
+    REQUIRE(report);
+    CHECK(report->rows == 3);
+  }
+
+  SECTION("dropping the reader still lets the query finish")
+  {
+    auto scan    = prepare(fixture, false);
+    auto started = std::move(scan).start();
+    REQUIRE(started);
+    REQUIRE(started->outputs.size() == 1);
+    started->outputs.clear();
+    auto report = std::move(started->execution).wait();
+    INFO((report ? "" : report.error().message));
+    REQUIRE(report);
+    CHECK(report->rows == 3);
+    CHECK(report->batches > 0);
+  }
+
+  SECTION("starting reads a relative source from the directory where it was prepared")
+  {
+    struct restore_directory {
+      std::filesystem::path path = std::filesystem::current_path();
+      ~restore_directory()
+      {
+        std::error_code error;
+        std::filesystem::current_path(path, error);
+      }
+    } original;
+    std::filesystem::current_path(fixture.parent_path());
+    auto prepared = prepare(fixture.filename(), false);
+    std::filesystem::current_path(fixture.parent_path().parent_path());
+
+    auto started = std::move(prepared).start();
+    REQUIRE(started);
+    auto report = std::move(started->execution).wait();
+    INFO((report ? "" : report.error().message));
+    REQUIRE(report);
+    CHECK(report->rows == 3);
+  }
+
+  SECTION("an empty result still exports a schema")
+  {
+    auto input   = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+    auto no_rows = sirius::Expression::literal_boolean(false);
+    REQUIRE(input);
+    REQUIRE(no_rows);
+    auto filter = input->filter(*no_rows);
+    REQUIRE(filter);
+    auto plan = sirius::Plan::from_root(*filter);
+    REQUIRE(plan);
+    auto prepared = plan->prepare(**context, sirius::Bindings::local());
+    REQUIRE(prepared);
+    auto started = std::move(*prepared).start();
+    REQUIRE(started);
+    auto& reader = started->outputs.front().reader;
+    ArrowSchema output_schema{};
+    REQUIRE(reader.get_schema(output_schema));
+    REQUIRE(output_schema.n_children == 1);
+    CHECK(std::string_view(output_schema.children[0]->name) == "count");
+    output_schema.release(&output_schema);
+    auto read = reader.next();
+    REQUIRE(read);
+    CHECK_FALSE(read->has_value());
+    auto report = std::move(started->execution).wait();
+    REQUIRE(report);
+    CHECK(report->rows == 0);
+    CHECK(report->batches == 0);
+  }
+
+  SECTION("dropping the execution leaves the reader safe to use")
+  {
+    auto prepared = prepare(fixture, false);
+    auto started  = std::move(prepared).start();
+    REQUIRE(started);
+    auto reader = std::move(started->outputs.front().reader);
+    context->reset();
+    std::thread([execution = std::move(started->execution)] {}).join();
+    // A cancellation can race with completion. Both a finished result and an error
+    // are safe to observe after the execution handle has been destroyed.
+    auto read = reader.next();
+    if (read) {
+      REQUIRE(read->has_value());
+      CHECK((*read)->array().length > 0);
+    } else {
+      CHECK_FALSE(read.error().message.empty());
+    }
+  }
+}
+
+TEST_CASE("public host Arrow output preserves values and nulls",
+          "[public_context][isolated_context][start]")
+{
+  // Fixture rows: (17::BIGINT, TRUE), (NULL, FALSE), (31, NULL).
+  const auto fixture =
+    std::filesystem::path(__FILE__).parent_path() / "data/host_arrow_result.parquet";
+  REQUIRE(std::filesystem::is_regular_file(fixture));
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  sirius::Field fields[] = {{"id", sirius::DataType::int64, true},
+                            {"flag", sirius::DataType::boolean, true}};
+  auto schema            = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+  REQUIRE(scan);
+  auto plan = sirius::Plan::from_root(*scan);
+  REQUIRE(plan);
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  REQUIRE(prepared);
+  auto started = std::move(*prepared).start();
+  REQUIRE(started);
+  REQUIRE(started->outputs.size() == 1);
+  auto& reader = started->outputs.front().reader;
+
+  const auto bit = [](const void* buffer, int64_t index) {
+    return (static_cast<const uint8_t*>(buffer)[index / 8] >> (index % 8)) & 1;
+  };
+  const auto valid = [&](const ArrowArray& column, int64_t index) {
+    return column.buffers[0] == nullptr || bit(column.buffers[0], index);
+  };
+  using row = std::pair<std::optional<int64_t>, std::optional<bool>>;
+  std::vector<row> actual;
+  while (true) {
+    auto next = reader.next();
+    INFO((next ? "" : next.error().message));
+    REQUIRE(next);
+    if (!*next) break;
+    const auto& batch = (**next).array();
+    REQUIRE(batch.n_children == 2);
+    const auto& ids   = *batch.children[0];
+    const auto& flags = *batch.children[1];
+    for (int64_t i = 0; i < batch.length; ++i) {
+      const auto id_index   = ids.offset + i;
+      const auto flag_index = flags.offset + i;
+      std::optional<int64_t> id;
+      std::optional<bool> flag;
+      if (valid(ids, id_index)) id = static_cast<const int64_t*>(ids.buffers[1])[id_index];
+      if (valid(flags, flag_index)) flag = bit(flags.buffers[1], flag_index) != 0;
+      actual.emplace_back(id, flag);
+    }
+  }
+  std::ranges::sort(actual);
+  const std::vector<row> expected{{std::nullopt, false}, {17, true}, {31, std::nullopt}};
+  CHECK(actual == expected);
+  auto report = std::move(started->execution).wait();
+  REQUIRE(report);
+  CHECK(report->rows == 3);
+}
+
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_INFO
+TEST_CASE("local execution honors the per-query GPU cap at admission",
+          "[isolated_context][start][multi_gpu]")
+{
+  int devices = 0;
+  REQUIRE(cudaGetDeviceCount(&devices) == cudaSuccess);
+  if (devices < 2) SKIP("requires two GPUs");
+
+  const auto cap = GENERATE(0, 1);
+  CAPTURE(cap);
+  YAML::Node root;
+  root["sirius"]["topology"]["num_gpus"]                       = 2;
+  root["sirius"]["topology"]["gpus_per_query"]                 = cap;
+  root["sirius"]["operator_params"]["admission_bytes_per_gpu"] = 0;
+  auto context = sirius::Context::create(from_yaml(root));
+  REQUIRE(context);
+
+  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+                       "integration/data/iceberg_eq_seq_number/data/data1.parquet";
+  sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
+  auto schema            = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
+  REQUIRE(scan);
+  auto plan = sirius::Plan::from_root(*scan);
+  REQUIRE(plan);
+
+  sirius::test::scoped_recording_log_sink logs("info");
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  REQUIRE(prepared);
+  auto allocation = [](const auto& record) {
+    return record.message.starts_with("[gpu_alloc] query allocated ");
+  };
+  CHECK(std::ranges::none_of(logs.records(), allocation));
+  auto started = std::move(*prepared).start();
+  REQUIRE(started);
+  REQUIRE(started->outputs.size() == 1);
+  auto report = std::move(started->execution).wait();
+  REQUIRE(report);
+  CHECK(report->rows == 3);
+
+  const auto records = logs.records();
+  REQUIRE(std::ranges::count_if(records, allocation) == 1);
+  const auto& message = std::ranges::find_if(records, allocation)->message;
+  CHECK(message.starts_with(cap == 1 ? "[gpu_alloc] query allocated 1 GPU(s)"
+                                     : "[gpu_alloc] query allocated 2 GPU(s)"));
+}
+#endif
