@@ -406,9 +406,9 @@ std::optional<flattened_scan> flatten_scan(
                                   ProjectionIndex(i));
       auto const inputs = columns_read(expr);
       if (!needed.contains(binding)) {
-        if (expr.IsVolatile() ||
-            !std::ranges::all_of(inputs,
-                                 [&](auto input) { return result.node_counts.contains(input); })) {
+        if (expr.IsVolatile() || !std::ranges::all_of(inputs, [&](auto input) {
+              return result.node_counts.contains(input);
+            })) {
           return std::nullopt;
         }
         result.node_counts.emplace(binding, std::nullopt);
@@ -430,9 +430,7 @@ std::optional<flattened_scan> flatten_scan(
  *        @p budget
  */
 std::optional<std::vector<std::vector<unique_ptr<Expression>>>> resolve_aggregate_arguments(
-  duckdb::LogicalAggregate const& aggregate,
-  flattened_scan const& sub,
-  expansion_budget& budget)
+  duckdb::LogicalAggregate const& aggregate, flattened_scan const& sub, expansion_budget& budget)
 {
   std::vector<std::vector<unique_ptr<Expression>>> all_arguments;
   all_arguments.reserve(aggregate.expressions.size());
