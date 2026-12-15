@@ -510,8 +510,17 @@ classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expres
   }
   bool const use_sorted_carries =
     allow_full_key_cuts && !expression.OrderBy().empty() && !wide_decimal_sum;
-  if (covers_whole_partition(expression) && !use_sorted_carries) {
-    return {function, window_kind::whole_partition};
+  if (covers_whole_partition(expression)) {
+    // The hash evaluator can ignore ORDER BY entirely. Use the sorted path only when the
+    // existing input provides usable order keys without preparing an extra expression.
+    auto const& order = expression.OrderBy();
+    if (!use_sorted_carries || !std::all_of(order.begin(), order.end(), [](auto const& key) {
+          return key.null_order != duckdb::OrderByNullType::ORDER_DEFAULT &&
+                 key.expression->GetExpressionType() == duckdb::ExpressionType::BOUND_REF &&
+                 is_supported_order_key(key.expression->GetReturnType());
+        })) {
+      return {function, window_kind::whole_partition};
+    }
   }
   if (expression.OrderBy().empty()) { decline("frame does not cover the whole partition"); }
   if (!use_sorted_carries && runs_cumulatively(function, expression)) {
