@@ -22,8 +22,10 @@
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -328,6 +330,68 @@ unique_ptr<Expression> resolve_with_budget(Expression const& expr,
 }
 
 /**
+ * @brief Collect column bindings that @p expr is guaranteed to evaluate on every row without
+ *        suppressing errors
+ *
+ * Conservatively descends only into child slots that both DuckDB and Sirius evaluate
+ * unconditionally on every input row (first `CASE WHEN`, first `AND`/`OR` operand, first
+ * `COALESCE` / `IN` operand, unary `NOT` / `IS [NOT] NULL`, plain aggregate arguments, and
+ * non-lambda function arguments). Anything else — including `TRY`, later short-circuit operands,
+ * `CASE THEN`/`ELSE`, and lambdas — is skipped.
+ */
+void collect_unconditional_reads(Expression const& expr, duckdb::column_binding_set_t& out)
+{
+  switch (expr.GetExpressionClass()) {
+    case ExpressionClass::BOUND_COLUMN_REF: out.insert(binding_of(expr)); return;
+    case ExpressionClass::BOUND_CONSTANT: return;
+    case ExpressionClass::BOUND_AGGREGATE: {
+      auto const& aggr = expr.Cast<duckdb::BoundAggregateExpression>();
+      if (aggr.GetFilter()) { return; }
+      for (auto const& child : aggr.GetChildren()) {
+        collect_unconditional_reads(*child, out);
+      }
+      return;
+    }
+    case ExpressionClass::BOUND_CASE: {
+      auto const& case_expr = expr.Cast<duckdb::BoundCaseExpression>();
+      if (!case_expr.CaseChecks().empty()) {
+        collect_unconditional_reads(*case_expr.CaseChecks()[0].when_expr, out);
+      }
+      return;
+    }
+    case ExpressionClass::BOUND_CONJUNCTION: {
+      auto const& conj = expr.Cast<duckdb::BoundConjunctionExpression>();
+      if (!conj.GetChildren().empty()) { collect_unconditional_reads(*conj.GetChildren()[0], out); }
+      return;
+    }
+    case ExpressionClass::BOUND_OPERATOR: {
+      auto const& op = expr.Cast<duckdb::BoundOperatorExpression>();
+      switch (op.GetExpressionType()) {
+        case ExpressionType::OPERATOR_NOT:
+        case ExpressionType::OPERATOR_IS_NULL:
+        case ExpressionType::OPERATOR_IS_NOT_NULL:
+        case ExpressionType::OPERATOR_COALESCE:
+        case ExpressionType::COMPARE_IN:
+        case ExpressionType::COMPARE_NOT_IN:
+          if (!op.GetChildren().empty()) { collect_unconditional_reads(*op.GetChildren()[0], out); }
+          return;
+        default: return;
+      }
+    }
+    case ExpressionClass::BOUND_FUNCTION: {
+      auto const& fn = expr.Cast<duckdb::BoundFunctionExpression>();
+      for (auto const& child : fn.GetChildren()) {
+        // `BOUND_LAMBDA` hits default and is skipped, so lambda bodies and captures are never
+        // treated as unconditional.
+        collect_unconditional_reads(*child, out);
+      }
+      return;
+    }
+    default: return;
+  }
+}
+
+/**
  * @brief Flatten a single scan under filters and projections, expanding only the
  *        expressions required to determine whether the scan can be shared.
  *
@@ -337,7 +401,11 @@ unique_ptr<Expression> resolve_with_budget(Expression const& expr,
  * resolving only those bindings into expressions over base-table columns.
  *
  * Projections used only by the outer query's output remain in the CTE definition
- * as written. They are validated without expanding their expressions.
+ * as written. They are validated without expanding their expressions. When @p projections_removed
+ * is true (the subquery side, whose projections the rewrite drops), any throwing projection
+ * expression must sit above every filter and be evaluated unconditionally by @p
+ * required_expressions; otherwise dropping the projection could suppress errors by dropping the
+ * expression or moving it behind a filter or short-circuit guard.
  *
  * Each expression expansion is charged against @p budget before copying. Both
  * sides of a candidate share the same budget.
@@ -346,15 +414,18 @@ unique_ptr<Expression> resolve_with_budget(Expression const& expr,
  * @param required_expressions Additional expressions above @p op (such as aggregate expressions)
  *                             whose referenced columns must be resolved.
  * @param budget               Remaining expression-node budget for the scan-sharing candidate.
+ * @param projections_removed  True when the rewrite drops @p op's projections (subquery side).
  * @return The flattened scan and its per-binding node counts, or `std::nullopt` if the subtree is
  *         unsupported, an expression cannot be resolved safely, or the budget is exhausted.
  */
 std::optional<flattened_scan> flatten_scan(
   LogicalOperator& op,
   std::span<unique_ptr<Expression> const> required_expressions,
-  expansion_budget& budget)
+  expansion_budget& budget,
+  bool projections_removed)
 {
   duckdb::column_binding_set_t needed;
+  duckdb::column_binding_set_t unconditional;
   auto const require_inputs = [&](Expression const& expr) {
     for (auto binding : columns_read(expr)) {
       needed.insert(binding);
@@ -362,21 +433,32 @@ std::optional<flattened_scan> flatten_scan(
   };
   for (auto const& expr : required_expressions) {
     require_inputs(*expr);
+    if (projections_removed) { collect_unconditional_reads(*expr, unconditional); }
   }
 
   std::vector<LogicalOperator*> path;
   auto* scan = &op;
   while (scan->type != LogicalOperatorType::LOGICAL_GET) {
     if (scan->type == LogicalOperatorType::LOGICAL_FILTER) {
+      // Removing a projection below a filter can move a throwing expression after a filter that
+      // drops rows or behind a short-circuit guard (e.g. `keep = 1 OR v * v > k`), suppressing
+      // errors the projection would have raised.
+      unconditional.clear();
       for (auto const& expr : scan->expressions) {
         require_inputs(*expr);
       }
     } else if (scan->type == LogicalOperatorType::LOGICAL_PROJECTION) {
       auto const table = scan->Cast<duckdb::LogicalProjection>().table_index;
       for (std::size_t i = 0; i < scan->expressions.size(); ++i) {
-        if (needed.contains(ColumnBinding(table, ProjectionIndex(i)))) {
-          require_inputs(*scan->expressions[i]);
+        ColumnBinding const binding(table, ProjectionIndex(i));
+        auto const& expr = *scan->expressions[i];
+        bool const evaluated_unconditionally =
+          projections_removed && unconditional.contains(binding);
+        if (projections_removed && !evaluated_unconditionally && can_throw(expr)) {
+          return std::nullopt;
         }
+        if (evaluated_unconditionally) { collect_unconditional_reads(expr, unconditional); }
+        if (needed.contains(binding)) { require_inputs(expr); }
       }
     } else {
       return std::nullopt;
@@ -1041,14 +1123,16 @@ struct rewriter {
         continue;
       }
       expansion_budget budget;
-      auto const outer = flatten_scan(*join.children[1 - side], {}, budget);
+      auto const outer =
+        flatten_scan(*join.children[1 - side], {}, budget, /*projections_removed=*/false);
       if (!outer) { continue; }
       // optional_filters_covered copies the outer hints to rebind them to the subquery scan.
       if (!std::ranges::all_of(outer->tree.leaves[0].optional_filters,
                                [&](auto const& hint) { return charge_copy(*hint, budget); })) {
         continue;
       }
-      auto sub = flatten_scan(*aggregate->children[0], aggregate->expressions, budget);
+      auto sub = flatten_scan(
+        *aggregate->children[0], aggregate->expressions, budget, /*projections_removed=*/true);
       if (!sub) { continue; }
       auto arguments = resolve_aggregate_arguments(*aggregate, *sub, budget);
       if (!arguments) { continue; }
@@ -1073,7 +1157,7 @@ struct rewriter {
       // An added condition moved into an aggregate FILTER can lose an earlier filter's guard,
       // and a runtime filter is a scan hint rather than a condition an aggregate can evaluate.
       if (std::ranges::any_of(result.added_conditions, [](auto const& added_condition) {
-            return added_condition->CanThrow() || reads_runtime_filter(*added_condition);
+            return can_throw(*added_condition) || reads_runtime_filter(*added_condition);
           })) {
         continue;
       }
@@ -1081,7 +1165,7 @@ struct rewriter {
       // Added conditions can expose arguments to rows the original aggregate never read.
       if (!result.added_conditions.empty() &&
           std::ranges::any_of(result.arguments | std::views::join,
-                              [](auto const& argument) { return argument->CanThrow(); })) {
+                              [](auto const& argument) { return can_throw(*argument); })) {
         continue;
       }
       return result;
