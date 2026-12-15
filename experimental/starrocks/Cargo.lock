@@ -1905,6 +1905,7 @@ dependencies = [
  "prost-build",
  "protox 0.10.0",
  "quote",
+ "sirius",
  "sirius-ffi",
  "starrocks-plan-translator",
  "starrocks-thrift",
@@ -1924,6 +1925,10 @@ dependencies = [
 [[package]]
 name = "sirius-sys"
 version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+]
 
 [[package]]
 name = "slab"

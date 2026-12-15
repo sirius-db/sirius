@@ -70,3 +70,24 @@ expressions, and a MySQL result sink. Use the re-encoding command above on each
 SELECT's dump to produce `scan.bin` and `scores.bin`, respectively. Schema discovery
 and view creation can produce other dumps. Capture needs only the FE assignment,
 so a CN built with `--no-default-features` suffices.
+
+### Run the query through the native CN
+
+With a local FE running, start one engine-enabled CN from `experimental/starrocks`:
+
+```sh
+pixi run cn-run --plan-backend=libsirius
+```
+
+The default backend is `substrait`. For the native run, leave
+`SIRIUS_CN_TRANSLATE_ONLY` unset. Connect with `pixi run client` and confirm
+the CN is alive with `SHOW COMPUTE NODES`. In a writable database, use the
+fixture, view, and single-node session settings above. Run these checks in that session:
+
+```sql
+SELECT * FROM mvp_ids WHERE id > 10;       -- 11 and 42, in either order
+SELECT * FROM mvp_ids WHERE id > 100;      -- zero rows
+SELECT id + 1 FROM mvp_ids WHERE id > 10;  -- unsupported projection error from the CN
+```
+
+The CN log records the native row and batch counts after a successful execution.
