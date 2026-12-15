@@ -176,16 +176,26 @@ class SubqueryAggregateReuseFixture : public sirius::test::GpuExecutionFixture {
 
   /// The GPU plans with and without the rewrite against the CPU. The rewrite must fire exactly
   /// @p times times, or not, as @p expected says when enabled, and never when disabled.
-  void compare_reused_and_not(std::string const& query, reuse expected, std::uint64_t times = 1)
+  void compare_reused_and_not(std::string const& query,
+                              reuse expected,
+                              cell_canonicalizer canonicalize = nullptr,
+                              std::uint64_t times             = 1)
   {
+    auto const compare = [&] {
+      if (canonicalize) {
+        compare_gpu_vs_cpu_canonical(query, canonicalize);
+      } else {
+        compare_gpu_vs_cpu(query);
+      }
+    };
     INFO(query);
     auto const before = rewrites();
-    compare_gpu_vs_cpu(query);
+    compare();
     auto const after = rewrites();
     if (expected == reuse::FIRES) { CHECK(after - before == times); }
     if (expected == reuse::DECLINES) { CHECK(after == before); }
     sirius::test::scoped_sirius_setting off{*con, "enable_subquery_aggregate_reuse", false};
-    compare_gpu_vs_cpu(query);
+    compare();
     CHECK(rewrites() == after);
   }
 
@@ -323,6 +333,7 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
   compare_reused_and_not(
     base + " union all " + q18_query{.having = "having sum(l_quantity) > 150"}.sql(),
     reuse::FIRES,
+    /*canonicalize=*/nullptr,
     2);
   compare_reused_and_not(
     "with q as materialized (" + base +
@@ -538,9 +549,10 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
            group;
   };
   compare_reused_and_not(by("syn.orders", "syn.lineitem", "l_orderkey"), reuse::FIRES);
-  // -0.0 = 0.0, yet they are different groups.
+  // Either sign can represent the zero group in the result.
   compare_reused_and_not(by("syn.orders_double", "syn.lineitem_double", "l_orderkey"),
-                         reuse::DECLINES);
+                         reuse::DECLINES,
+                         canonical_float_key);
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,

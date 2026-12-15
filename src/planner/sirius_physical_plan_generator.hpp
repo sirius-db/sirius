@@ -114,6 +114,10 @@ struct scan_contract_provenance {
 [[nodiscard]] op::scan::bound_row_lineage bound_file_row_lineage(
   duckdb::FunctionData const* bind_data);
 
+/// Provenance for the scans of one plan built outside an execution window. It reserves a planning
+/// generation: call it once per plan and give every scan of that plan the same value.
+[[nodiscard]] scan_contract_provenance standalone_scan_contract_provenance();
+
 /// Resolved parquet file set identifying a parquet-family scan
 /// ("parquet_scan" / "read_parquet" / "sirius_read_parquet"), derived exactly
 /// as the scan's ingestible_table_info derives it — so a plan-time cache probe

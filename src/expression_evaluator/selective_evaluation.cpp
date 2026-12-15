@@ -35,6 +35,7 @@
 
 // standard library
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -42,6 +43,24 @@
 
 namespace sirius {
 using evaluate_result = expression_evaluator::evaluate_result;
+
+std::exception_ptr expression_evaluator::row_dependent_error(
+  std::function<void()> const& evaluation)
+{
+  try {
+    evaluation();
+  } catch (invalid_input_exception const&) {
+    // A checked operation rejected a row, perhaps one its branch does not select.
+    return std::current_exception();
+  } catch (not_implemented_exception const&) {
+    // Unsupported shapes throw this too, and fail again in the selective pass.
+    return std::current_exception();
+  } catch (duckdb::InvalidInputException const&) {
+    // A type the GPU cannot map, such as a hand-written error()'s, fails only the branch it is in.
+    return std::current_exception();
+  }
+  return nullptr;
+}
 
 evaluate_result expression_evaluator::with_selective_retry(
   std::function<evaluate_result()> const& eager,
@@ -65,16 +84,12 @@ evaluate_result expression_evaluator::with_selective_retry(
   };
   auto const first_temp_scalar = _temp_scalars.size();
   auto const first_temp_column = _temp_columns.size();
-  try {
+  std::optional<evaluate_result> result;
+  auto const error = row_dependent_error([&] {
     eager_scope const scope(_in_eager_conditional);
-    return eager();
-  } catch (invalid_input_exception const&) {
-    // A checked operation rejected a row, perhaps one its branch does not select.
-  } catch (not_implemented_exception const&) {
-    // Unsupported shapes throw this too, and fail again in the selective pass.
-  } catch (duckdb::InvalidInputException const&) {
-    // A type the GPU cannot map, such as a hand-written error()'s, fails only the branch it is in.
-  }
+    result.emplace(eager());
+  });
+  if (!error) { return std::move(*result); }
 
   // Release what the failed pass left. AST nodes built before it address temporaries by index, so
   // the slots stay.

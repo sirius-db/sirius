@@ -8,6 +8,7 @@
 
 #include "api/compressed_table_io.hpp"
 #include "api/simpatico_codegen.hpp"
+#include "codegen/device_buffer.hpp"
 #include "codegen/plan/leaf_desc.hpp"
 #include "codegen/plan/plan_dsl.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
@@ -25,6 +26,11 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <rmm/aligned.hpp>
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
+
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <nvcomp/version.h>
@@ -32,15 +38,19 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -173,9 +183,11 @@ void io_roundtrip(char const* label,
 // build_compressed_table_header enumerates payload buffers, we assemble the
 // payload host-side, then read_compressed_table_from_memory reconstructs
 // through the same fetch seam pin_table uses. Read errors land in `rerr`.
-simpatico::compressed_table memory_reread(char const* label,
-                                          simpatico::compressed_table const& ct,
-                                          std::string& rerr)
+simpatico::compressed_table memory_reread(
+  char const* label,
+  simpatico::compressed_table const& ct,
+  std::string& rerr,
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt)
 {
   ::cuda::stream_ref stream = cudf::get_default_stream();
   auto mr                   = rmm::mr::get_current_device_resource_ref();
@@ -205,7 +217,7 @@ simpatico::compressed_table memory_reread(char const* label,
         throw std::runtime_error("memory_roundtrip: fetch copy failed");
     };
 
-  return simpatico::read_compressed_table_from_memory(header, fetch, stream, mr, &rerr);
+  return simpatico::read_compressed_table_from_memory(header, fetch, stream, mr, &rerr, leaf_mr);
 }
 
 // In-memory (pinned-blob) roundtrip; see memory_reread.
@@ -1062,11 +1074,11 @@ std::unique_ptr<cudf::table> with_int64_offsets(cudf::table_view t, ::cuda::stre
   cudf::strings_column_view const sv(t.column(0));
   auto offsets       = cudf::cast(sv.offsets(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
   auto const n_chars = static_cast<std::size_t>(sv.chars_size(stream));
-  rmm::device_buffer chars(sv.chars_begin(stream), n_chars, stream, mr);
+  auto chars = simpatico::copy_column_data_buffer(sv.chars_begin(stream), n_chars, stream, mr);
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(cudf::make_strings_column(sv.size(),
                                            std::move(offsets),
-                                           std::move(chars),
+                                           simpatico::strings_data_buffer(std::move(chars)),
                                            sv.null_count(),
                                            cudf::copy_bitmask(t.column(0), stream, mr)));
   return std::make_unique<cudf::table>(std::move(cols));
@@ -1237,6 +1249,109 @@ void test_terminal_outputs_unnamed()
   }
 }
 
+struct aligned_leaf_resource {
+  rmm::device_async_resource_ref upstream;
+  std::vector<std::size_t>* allocations;
+  std::size_t offset    = 0;
+  std::size_t max_bytes = std::numeric_limits<std::size_t>::max();
+
+  void record_allocation(std::size_t bytes, std::size_t alignment)
+  {
+    allocations->push_back(bytes);
+    expect(bytes <= max_bytes, "leaf allocation exceeds the test's bounded resource");
+    expect(offset == 0 ? alignment >= rmm::CUDA_ALLOCATION_ALIGNMENT : alignment == 1,
+           "leaf allocations request the expected alignment");
+  }
+  void* allocate_sync(std::size_t bytes, std::size_t alignment)
+  {
+    record_allocation(bytes, alignment);
+    return static_cast<std::byte*>(upstream.allocate_sync(bytes + offset, alignment)) + offset;
+  }
+  void deallocate_sync(void* ptr, std::size_t bytes, std::size_t alignment) noexcept
+  {
+    upstream.deallocate_sync(static_cast<std::byte*>(ptr) - offset, bytes + offset, alignment);
+  }
+  void* allocate(::cuda::stream_ref stream, std::size_t bytes, std::size_t alignment)
+  {
+    record_allocation(bytes, alignment);
+    return static_cast<std::byte*>(upstream.allocate(stream, bytes + offset, alignment)) + offset;
+  }
+  void deallocate(::cuda::stream_ref stream,
+                  void* ptr,
+                  std::size_t bytes,
+                  std::size_t alignment) noexcept
+  {
+    upstream.deallocate(stream, static_cast<std::byte*>(ptr) - offset, bytes + offset, alignment);
+  }
+  friend void get_property(aligned_leaf_resource const&, ::cuda::mr::device_accessible) noexcept {}
+  friend bool operator==(aligned_leaf_resource const& a, aligned_leaf_resource const& b) noexcept
+  {
+    return a.upstream == b.upstream && a.allocations == b.allocations && a.offset == b.offset &&
+           a.max_bytes == b.max_bytes;
+  }
+};
+
+// A corrupt channel's row count must be rejected before attempting its allocation.
+void test_oversized_leaf_rejected_before_allocation()
+{
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = rmm::mr::get_current_device_resource_ref();
+  for (auto const bytes : {std::uint64_t{1} << 31, std::uint64_t{1} << 32}) {
+    std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 17};
+    auto append = [&](std::uint64_t value, int width) {
+      for (int i = 0; i < width; ++i)
+        header.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+    };
+    auto text = [&](std::string_view value) {
+      append(value.size(), 2);
+      header.insert(header.end(), value.begin(), value.end());
+    };
+    append(1, 2);  // columns
+    text("");
+    append(simpatico::dtype_to_tag(cudf::data_type{cudf::type_id::UINT8}), 1);
+    append(0, 4);  // scale
+    append(1, 8);  // rows
+    append(0, 1);  // all-valid
+    append(1, 2);  // nodes
+    text("identity");
+    append(0, 1);                                          // no bitjoin attributes
+    append(0, 2);                                          // children
+    append(0, 2);                                          // outputs
+    append(1, 2);                                          // leaves
+    append(0, 4);                                          // node index
+    append(std::numeric_limits<std::uint32_t>::max(), 4);  // own representation
+    append(static_cast<std::uint8_t>(simpatico::OpId::Identity), 1);
+    append(simpatico::dtype_to_tag(cudf::data_type{cudf::type_id::UINT8}), 1);
+    append(1, 8);  // leaf rows
+    append(0, 1);  // no metadata
+    append(1, 1);  // buffers
+    text("data");
+    append(simpatico::dtype_to_tag(cudf::data_type{cudf::type_id::UINT8}), 1);
+    append(bytes, 8);
+    append(0, 8);  // payload offset
+
+    std::vector<std::size_t> allocations;
+    aligned_leaf_resource bounded_resource{mr, &allocations, 0, 0};
+    bool fetched  = false;
+    bool rejected = false;
+    std::string error;
+    try {
+      simpatico::read_compressed_table_from_memory(
+        header,
+        [&](std::uint64_t, std::size_t, void*, ::cuda::stream_ref) { fetched = true; },
+        stream,
+        mr,
+        &error,
+        rmm::device_async_resource_ref{bounded_resource});
+    } catch (std::invalid_argument const& exception) {
+      rejected =
+        std::string_view(exception.what()).find("leaf row count") != std::string_view::npos;
+    }
+    expect(rejected && allocations.empty() && !fetched,
+           "oversized leaf is rejected before allocation or payload fetch");
+  }
+}
+
 // Stored OnPair metadata that does not describe its channels is rejected, not decoded.
 void test_onpair_corrupt_metadata()
 {
@@ -1262,29 +1377,98 @@ void test_onpair_corrupt_metadata()
     nodes.begin(), nodes.end(), [](auto const& node) { return node.op == "onpair_strings"; });
   expect(leaf != nodes.end() && leaf->rep, "onpair representation found");
   auto const stored = leaf->rep->named_channels(stream);
+  stream.sync();
+  rmm::cuda_stream channel_stream;
+  ::cuda::stream_ref allocation_stream = channel_stream;
   // A copy of stored channel i, resized to @p bytes.
   auto column = [&](std::size_t i, std::size_t bytes) {
     auto const type  = stored[i].view.type();
     auto const width = static_cast<std::size_t>(cudf::size_of(type));
-    auto out         = cudf::make_fixed_width_column(
-      type, static_cast<cudf::size_type>(bytes / width), cudf::mask_state::UNALLOCATED, stream, mr);
-    cuda_check(cudaMemsetAsync(out->mutable_view().head<void>(), 0, bytes, stream.get()));
+    auto out         = cudf::make_fixed_width_column(type,
+                                             static_cast<cudf::size_type>(bytes / width),
+                                             cudf::mask_state::UNALLOCATED,
+                                             allocation_stream,
+                                             mr);
+    cuda_check(
+      cudaMemsetAsync(out->mutable_view().head<void>(), 0, bytes, allocation_stream.get()));
     cuda_check(cudaMemcpyAsync(out->mutable_view().head<void>(),
                                stored[i].view.head<void>(),
                                std::min(bytes, channels[i].second),
                                cudaMemcpyDeviceToDevice,
-                               stream.get()));
+                               allocation_stream.get()));
     return out;
   };
   auto rebuild = [&](simpatico::leaf_meta::onpair const& meta, std::size_t sidecar_bytes) {
-    return simpatico::onpair_compressed_representation::from_channels(meta,
-                                                                      column(0, channels[0].second),
-                                                                      column(1, sidecar_bytes),
-                                                                      column(2, channels[2].second),
-                                                                      column(3, channels[3].second),
-                                                                      stream);
+    auto codes   = column(0, channels[0].second);
+    auto sidecar = column(1, sidecar_bytes);
+    auto dict    = column(2, channels[2].second);
+    auto lens    = column(3, channels[3].second);
+    allocation_stream.sync();
+    auto const* codes_data   = codes->view().head<void>();
+    auto const* sidecar_data = sidecar->view().head<void>();
+    auto const* dict_data    = dict->view().head<void>();
+    auto const* lens_data    = lens->view().head<void>();
+    auto rep                 = simpatico::onpair_compressed_representation::from_channels(
+      meta, std::move(codes), std::move(sidecar), std::move(dict), std::move(lens), stream);
+    expect(rep->codes_buf.data() == codes_data && rep->sidecar_buf.data() == sidecar_data &&
+             rep->dict_buf.data() == dict_data && rep->lens_nib_buf.data() == lens_data,
+           "onpair reload transfers all channel allocations without copying");
+    expect(rep->codes_buf.stream() == allocation_stream &&
+             rep->sidecar_buf.stream() == allocation_stream &&
+             rep->dict_buf.stream() == allocation_stream &&
+             rep->lens_nib_buf.stream() == allocation_stream,
+           "onpair reload preserves channel allocation streams");
+    return rep;
   };
   expect(rebuild(good, channels[1].second) != nullptr, "the stored metadata rebuilds");
+  std::vector<std::uint8_t> header;
+  std::vector<simpatico::payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+  expect(
+    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes, stream).empty(),
+    "onpair header builds");
+  std::vector<std::size_t> allocations;
+  aligned_leaf_resource leaf_resource{mr, &allocations};
+  std::string reread_error;
+  auto aligned = memory_reread(
+    "onpair aligned reload", ct, reread_error, rmm::device_async_resource_ref{leaf_resource});
+  expect(reread_error.empty() && !aligned.columns.empty() && !allocations.empty(),
+         "onpair reload retains aligned leaf allocations");
+  std::vector<std::size_t> advertised_allocations;
+  for (auto const& ref : buffers) {
+    if (ref.alloc_bytes != 0) advertised_allocations.push_back(ref.alloc_bytes);
+  }
+  expect(allocations == advertised_allocations,
+         "advertised leaf allocations match memory-resource requests in payload order");
+  if constexpr (!std::is_same_v<simpatico::column_data_buffer, rmm::device_buffer>) {
+    std::vector<std::size_t> misaligned_allocations;
+    aligned_leaf_resource misaligned_resource{mr, &misaligned_allocations, 1};
+    for (int const width : {8, 16}) {
+      auto codes   = column(0, channels[0].second);
+      auto sidecar = column(1, channels[1].second);
+      auto lens    = column(3, channels[3].second);
+      auto dict =
+        cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::UINT8},
+                                      static_cast<cudf::size_type>(channels[2].second),
+                                      cudf::mask_state::UNALLOCATED,
+                                      allocation_stream,
+                                      rmm::device_async_resource_ref{misaligned_resource});
+      expect(reinterpret_cast<std::uintptr_t>(dict->view().head<void>()) % 8 != 0,
+             "dictionary fixture is misaligned for vector loads");
+      allocation_stream.sync();
+      auto metadata = good;
+      metadata.w    = width;
+      expect(throws<std::invalid_argument>([&] {
+               simpatico::onpair_compressed_representation::from_channels(metadata,
+                                                                          std::move(codes),
+                                                                          std::move(sidecar),
+                                                                          std::move(dict),
+                                                                          std::move(lens),
+                                                                          stream);
+             }),
+             "onpair rejects a misaligned dictionary before reading it");
+    }
+  }
   auto with = [&](auto change) {
     auto m = good;
     change(m);
@@ -1315,12 +1499,6 @@ void test_onpair_corrupt_metadata()
          "an onpair sidecar of the wrong size is rejected");
 
   // Every truncation of the header fails to read, before fetching a payload it cannot place.
-  std::vector<std::uint8_t> header;
-  std::vector<simpatico::payload_buffer_ref> buffers;
-  std::uint64_t payload_bytes = 0;
-  expect(
-    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes, stream).empty(),
-    "onpair header builds");
   for (std::size_t n = 0; n < header.size(); ++n) {
     std::vector<std::uint8_t> const cut(header.begin(), header.begin() + n);
     std::string error;
@@ -1710,6 +1888,7 @@ int main()
     {"onpair_decimal_scale", test_onpair_decimal_scale},
     {"terminal_outputs_unnamed", test_terminal_outputs_unnamed},
     {"onpair_corrupt_metadata", test_onpair_corrupt_metadata},
+    {"oversized_leaf_before_allocation", test_oversized_leaf_rejected_before_allocation},
     {"onpair_reuse_after_random_bytes", test_onpair_reuse_after_random_bytes},
     {"onpair_strings_padded_chars", test_onpair_strings_padded_chars},
     {"validity_sidecar", test_validity_sidecar_roundtrip},

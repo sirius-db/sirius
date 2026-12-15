@@ -1593,11 +1593,13 @@ The specialized path applies only to eligible batches and otherwise uses cuDF's 
 Only in a build with `SIRIUS_ENABLE_MELD_UNITS`, which needs Meld's source tree in
 `SIMPATICO_MELD_SOURCE_DIR` and turns on `SIMPATICO_ENABLE_MELD`, Simpatico's Meld decoders, with
 it; the `release-meld` preset sets both (`pixi run make release-meld`, with Meld checked out beside
-Sirius).
+Sirius). Sirius is pinned to the Meld commit `SIRIUS_MELD_COMMIT` in
+`cmake/sirius-dependencies.cmake`: configuring refuses a checkout that does not contain it, unless
+`SIRIUS_MELD_COMMIT_CHECK` is off, and warns about one past it.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `meld_units` | false | Hand an aggregate, grouped or not, whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators; Sirius merges the partials across batches as before. Takes effect when a plan is built. Meld computes `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` of a column, grouped by one set of integer or date keys. It does not support floating point or string keys, grouping sets, `DISTINCT`, ordered, `FIRST` or `STDDEV` aggregates, decimals, integer sums, or columns in other physical carriers; what it refuses runs as before, with the reason logged at debug level. |
+| `meld_units` | false | Hand an aggregate, grouped or not, whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators; Sirius merges the partials across batches as before. Takes effect when a plan is built. Meld computes `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` of a column, grouped by one set of integer, date, decimal or `VARCHAR` keys, over filters and projections of comparisons, `BETWEEN`, `IN`, `CASE`, casts, `+`, `-` and `*` of floating point and decimal values, `LIKE`, `substring` and the year of a date. It does not support floating point keys, grouping sets, `DISTINCT`, ordered, `FIRST` or `STDDEV` aggregates, a `SUM` or `AVG` other than of floating point or decimal values, a `MIN` or `MAX` of `VARCHAR`, `BOOLEAN` columns, or columns in other physical carriers; what it refuses runs as before. The pass logs at info level each aggregate Meld takes, and at debug level why it left the rest. Over a table pinned compressed on the GPU (`pin_table_compression`), a scan with no filter or column order of its own hands the unit its batches still compressed, and Meld decodes the columns whose layout it reads inside the unit, with no decoded copy. Meld reads strings through cuDF's 32-bit or 64-bit offsets in place, so a batch whose column holds more than 2 GB of characters, or a host pin's strings, which Sirius moves to the GPU through 64-bit offsets, stays on the GPU. |
 
 ### Fused Scan Filtering
 
