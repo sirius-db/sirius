@@ -25,6 +25,8 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cuvs/neighbors/brute_force.hpp>
 
 namespace sirius::vss {
@@ -34,7 +36,7 @@ knn_result brute_force_knn(raft::device_resources const& res,
                            dataset_matrix_view queries,
                            int64_t k,
                            cuvs::distance::DistanceType metric,
-                           rmm::device_async_resource_ref mr)
+                           ::cuda::mr::device_resource_ref mr)
 {
   namespace bf = cuvs::neighbors::brute_force;
 

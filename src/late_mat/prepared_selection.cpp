@@ -18,6 +18,8 @@
 
 #include "telemetry/nvtx.hpp"
 
+#include <cuda/memory_resource>
+
 #include <codegen/selection/row_id_space.hpp>
 
 #include <stdexcept>
@@ -55,7 +57,7 @@ prepared_selection::prepared_selection(pinned_table_layout layout, row_id_list i
 }
 
 canonical_selection const& prepared_selection::canonical(::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr) const
+                                                         ::cuda::mr::device_resource_ref mr) const
 {
   // call_once so the form stays single-built and single-shared even if several
   // pipeline threads materialize different columns of the same table at once.

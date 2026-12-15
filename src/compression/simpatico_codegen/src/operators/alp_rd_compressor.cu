@@ -38,8 +38,8 @@
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -330,7 +330,7 @@ __global__ void alp_rd_scatter_exceptions_kernel(
 
 template <typename T>
 std::unique_ptr<alp_rd_compressed_representation> alp_rd_compress_impl(
-  cudf::column_view const& col, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::column_view const& col, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   using traits = alp_rd_traits<T>;
   using uint_t = typename traits::uint_t;
@@ -556,7 +556,7 @@ std::unique_ptr<cudf::column> alp_rd_compressed_representation::decompress(
 std::unique_ptr<compressed_representation> alp_rd_compressor::compress(
   cudf::column_view column_to_compress,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto const dt = column_to_compress.type();
   switch (dt.id()) {

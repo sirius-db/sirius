@@ -5,9 +5,12 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/cudf_utils.hpp>
 
+#include <rmm/detail/error.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_scalar.hpp>
 #include <rmm/error.hpp>
+
+#include <cuda/memory_resource>
 
 #include <algorithm>
 #include <limits>
@@ -87,7 +90,7 @@ std::unique_ptr<cudf::table> apply_positional_visibility(
   std::unique_ptr<gpu_row_positions> positions,
   position_lookup const& lookup,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (!table || !positions || !positions->rows || positions->sources.empty())
     throw std::invalid_argument("visibility requires reader positions and source bindings");

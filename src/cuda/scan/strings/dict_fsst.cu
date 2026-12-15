@@ -46,6 +46,7 @@
 
 #include <cub/block/block_scan.cuh>
 #include <cuda/cmath>
+#include <cuda/memory_resource>
 #include <cuda/std/algorithm>
 #include <cuda_runtime.h>
 
@@ -586,7 +587,7 @@ __global__ void kernel_dict_fsst_codes(dict_fsst_desc const* __restrict__ descs,
 //! are present, for device-built offsets, decoders and decoded totals needed by the host.
 prepared_dict_fsst prepare_dict_fsst(gpu_string_codec_run const& run,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
 {
   prepared_dict_fsst out;
   out.any_inline_nulls      = false;

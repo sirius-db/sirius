@@ -25,8 +25,10 @@
 #include <cudf/column/column_factories.hpp>
 
 #include <rmm/aligned.hpp>
+#include <rmm/detail/error.hpp>
 #include <rmm/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <absl/cleanup/cleanup.h>
@@ -71,7 +73,7 @@ using gpu_buffer = incoming_batch::gpu_buffer;
 
 bitmask_buffer make_mask(std::size_t bytes,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
 {
   return bitmask_buffer{stream,
                         mr,
@@ -93,7 +95,7 @@ void buffer_kinds(column_metadata const& c, std::vector<bool>& masks)
 std::unique_ptr<cudf::column> rebuild(column_metadata const& c,
                                       std::vector<gpu_buffer>::iterator& next,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   auto const id           = static_cast<cudf::type_id>(c.type_id);
   auto const rows         = static_cast<cudf::size_type>(c.num_rows);

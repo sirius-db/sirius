@@ -8,6 +8,8 @@
 #include "op/scan/row_group_metadata.hpp"
 #include "op/scan/scan_plan.hpp"
 
+#include <cuda/memory_resource>
+
 #include <stop_token>
 
 namespace sirius::op::scan {
@@ -82,7 +84,7 @@ using decode_fn = std::function<decode_result(prepared_split const&,
                                               materializer_inputs const&,
                                               cucascade::memory::memory_space const&,
                                               ::cuda::stream_ref,
-                                              rmm::device_async_resource_ref)>;
+                                              ::cuda::mr::device_resource_ref)>;
 // Only parquet_scan_core can issue the default reader's completion protocol.
 // An ordinary replacement callback always uses the checked retirement entry.
 class default_reader {
@@ -91,7 +93,7 @@ class default_reader {
                             materializer_inputs const&,
                             cucascade::memory::memory_space const&,
                             ::cuda::stream_ref,
-                            rmm::device_async_resource_ref) const;
+                            ::cuda::mr::device_resource_ref) const;
 
  private:
   friend class parquet_scan_core;
@@ -162,20 +164,20 @@ void apply_materialization_residual(materialized_batch&,
                                     materialization_program const&,
                                     semantic_options const&,
                                     ::cuda::stream_ref,
-                                    rmm::device_async_resource_ref);
+                                    ::cuda::mr::device_resource_ref);
 void apply_materialization_projection(materialized_batch&,
                                       materialization_program const&,
                                       scan_plan const&,
                                       std::vector<std::string> const& partition_values,
                                       semantic_options const&,
                                       ::cuda::stream_ref,
-                                      rmm::device_async_resource_ref);
+                                      ::cuda::mr::device_resource_ref);
 decode_result materialize_shared(prepared_split const&,
                                  materializer_inputs const&,
                                  decode_fn const&,
                                  cucascade::memory::memory_space const&,
                                  ::cuda::stream_ref,
-                                 rmm::device_async_resource_ref);
+                                 ::cuda::mr::device_resource_ref);
 
 // Extra peak for canonical selection, validation and visibility, above decoder
 // buffers. payload_bytes includes normalized data and requested virtual columns;

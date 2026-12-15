@@ -11,7 +11,8 @@
 
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <nvcomp/version.h>
 
@@ -135,7 +136,7 @@ compressed_table roundtrip_once(cudf::table_view input,
 void test_async_mr_free_safety()
 {
   rmm::mr::cuda_async_memory_resource async_mr{};
-  auto prev = cudf::set_current_device_resource(rmm::device_async_resource_ref{async_mr});
+  auto prev = cudf::set_current_device_resource(::cuda::mr::device_resource_ref{async_mr});
   try {
     auto t = make_int32_table(3, 8192, 21);
     std::string dsl =

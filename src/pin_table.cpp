@@ -41,6 +41,7 @@
 #include <rmm/error.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime.h>
 
@@ -152,7 +153,7 @@ struct narrowed_pin_chunk {
 narrowed_pin_chunk narrow_pin_chunk(std::unique_ptr<cudf::table> table,
                                     duckdb::vector<duckdb::LogicalType> const& column_types,
                                     ::cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    ::cuda::mr::device_resource_ref mr)
 {
   if (column_types.size() != static_cast<std::size_t>(table->num_columns())) {
     throw std::invalid_argument(

@@ -60,6 +60,7 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/disk_io_context.hpp>
@@ -1296,7 +1297,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
           sirius::memory::make_host_device_resource_view_checked(small_pinned_allocator_.get()));
         prev_pinned_threshold_ = cudf::get_allocate_host_as_pinned_threshold();
         prev_pinned_mr_        = cudf::set_pinned_memory_resource(
-          rmm::host_device_async_resource_ref{*small_pinned_allocator_view_});
+          ::cuda::mr::host_device_resource_ref{*small_pinned_allocator_view_});
         cudf::set_allocate_host_as_pinned_threshold(
           cucascade::memory::small_pinned_host_memory_resource::MAX_SLAB_SIZE);
         SIRIUS_LOG_INFO(

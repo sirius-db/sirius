@@ -47,8 +47,8 @@
 #include "late_mat/column_origin.hpp"
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <codegen/selection/chunk_row_set.hpp>
@@ -144,7 +144,7 @@ class prepared_selection {
   /// pinned table means the caller's addressing disagrees with the pin, and
   /// materializing under that disagreement would produce plausible wrong rows.
   [[nodiscard]] canonical_selection const& canonical(::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr) const;
+                                                     ::cuda::mr::device_resource_ref mr) const;
 
   /// Whether anything has needed the canonical form yet. Diagnostics and tests
   /// — the point of the laziness is that this stays false for a table of

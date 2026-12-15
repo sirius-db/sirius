@@ -35,6 +35,7 @@
 #include <thrust/iterator/counting_iterator.h>
 
 #include <cuda/atomic>
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -425,7 +426,7 @@ void write_null_group_row(cudf::column& key_col,
                           dense_count_semantics semantics,
                           int64_t null_group_rows,
                           ::cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr)
+                          ::cuda::mr::device_resource_ref mr)
 {
   auto key_view        = key_col.mutable_view();
   auto value_view      = value_col.mutable_view();
@@ -461,7 +462,7 @@ template <group_row_writer Fn>
                                                               dense_count_semantics semantics,
                                                               int64_t null_group_rows,
                                                               ::cuda::stream_ref stream,
-                                                              rmm::device_async_resource_ref mr,
+                                                              ::cuda::mr::device_resource_ref mr,
                                                               Fn&& fill_groups)
 {
   if (null_group_rows < 0) {
@@ -502,7 +503,7 @@ std::unique_ptr<cudf::table> emit_impl(CountT const* presence,
                                        int64_t null_group_rows,
                                        dense_count_bounds bounds,
                                        ::cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       ::cuda::mr::device_resource_ref mr)
 {
   auto const slots = static_cast<int64_t>(layout.slots());
   // Use this memory space's resource for Thrust/CUB temporaries so reservations account for them.
@@ -580,7 +581,7 @@ std::optional<dense_count_layout> dense_count_layout::plan(int64_t min_key,
 std::optional<std::pair<int64_t, int64_t>> dense_count_global_minmax(
   std::vector<cudf::column_view> const& keys,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   using scalar_pair = std::pair<std::unique_ptr<cudf::scalar>, std::unique_ptr<cudf::scalar>>;
   std::vector<scalar_pair> batch_extrema;
@@ -612,7 +613,7 @@ std::optional<std::pair<int64_t, int64_t>> dense_count_global_minmax(
 template <typename CountT>
 auto dense_count_state::make_bins(std::size_t slots,
                                   ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr) -> histograms<CountT>
+                                  ::cuda::mr::device_resource_ref mr) -> histograms<CountT>
 {
   // plan() proved 2 * slots * sizeof(CountT) fits size_t.
   histograms<CountT> result{rmm::device_uvector<CountT>(2 * slots, stream, mr)};
@@ -622,7 +623,7 @@ auto dense_count_state::make_bins(std::size_t slots,
 
 dense_count_state::dense_count_state(dense_count_layout const& layout,
                                      ::cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
   : _layout(layout),
     _bins(layout.slot_bytes() == sizeof(uint64_t)
             ? bins_variant{make_bins<uint64_t>(layout.slots(), stream, mr)}
@@ -657,7 +658,7 @@ std::unique_ptr<cudf::table> dense_count_state::emit(cudf::data_type key_type,
                                                      int64_t null_group_rows,
                                                      dense_count_bounds bounds,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr) const
+                                                     ::cuda::mr::device_resource_ref mr) const
 {
   return std::visit(
     [&](auto const& bins) {
@@ -677,7 +678,7 @@ std::unique_ptr<cudf::table> dense_count_state::emit(cudf::data_type key_type,
 void throw_if_count_product_overflows(cudf::column_view const& lhs,
                                       cudf::column_view const& rhs,
                                       ::cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      ::cuda::mr::device_resource_ref mr)
 {
   if (lhs.type().id() != cudf::type_id::INT64 || rhs.type().id() != cudf::type_id::INT64) {
     throw sirius::internal_exception(
@@ -712,7 +713,7 @@ std::unique_ptr<cudf::table> make_null_group_table(cudf::data_type key_type,
                                                    dense_count_semantics semantics,
                                                    int64_t null_group_rows,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   ::cuda::mr::device_resource_ref mr)
 {
   return build_output_table(
     key_type,

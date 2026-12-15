@@ -22,6 +22,7 @@
 
 #include <rmm/detail/error.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -37,7 +38,7 @@ std::unique_ptr<cudf::table> apply_positional_visibility(std::unique_ptr<cudf::t
                                                          std::span<batch_row_run const> layout,
                                                          position_lookup const& positions_for,
                                                          ::cuda::stream_ref stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         ::cuda::mr::device_resource_ref mr)
 {
   int64_t offset = 0;
   for (auto const& run : layout) {
@@ -105,7 +106,7 @@ std::unique_ptr<cudf::table> apply_positional_visibility(std::unique_ptr<cudf::t
 void apply_positional_visibility(materialized_batch& batch,
                                  position_lookup const& positions,
                                  ::cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 ::cuda::mr::device_resource_ref mr)
 {
   batch.lineage.validate(batch.rows);
   if (batch.rows && !batch.lineage.available())

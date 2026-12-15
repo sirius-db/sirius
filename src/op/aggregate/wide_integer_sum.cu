@@ -27,6 +27,7 @@
 #include <rmm/device_scalar.hpp>
 
 #include <cub/device/device_reduce.cuh>
+#include <cuda/memory_resource>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 
@@ -108,7 +109,7 @@ void sum_rows_into(cudf::column_view const& input,
                    RowValue row_value,
                    Out* result,
                    ::cuda::stream_ref stream,
-                   rmm::device_async_resource_ref mr)
+                   ::cuda::mr::device_resource_ref mr)
 {
   auto const values =
     thrust::make_transform_iterator(thrust::make_counting_iterator<cudf::size_type>(0), row_value);
@@ -124,7 +125,7 @@ void sum_rows_into(cudf::column_view const& input,
 
 std::unique_ptr<cudf::column> wide_integer_sum(cudf::column_view const& input,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   auto const type_id = input.type().id();
   if (type_id != cudf::type_id::INT32 && type_id != cudf::type_id::INT64) {
@@ -148,7 +149,7 @@ std::unique_ptr<cudf::column> wide_integer_sum(cudf::column_view const& input,
 }
 
 std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> split_int64_halves(
-  cudf::column_view const& input, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::column_view const& input, ::cuda::stream_ref stream, ::cuda::mr::device_resource_ref mr)
 {
   if (input.type().id() != cudf::type_id::INT64) {
     throw sirius::internal_exception("split_int64_halves: expected an INT64 column, got {}",
@@ -173,7 +174,7 @@ std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> split_in
 std::unique_ptr<cudf::column> combine_int64_halves(cudf::column_view const& high,
                                                    cudf::column_view const& low,
                                                    ::cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   ::cuda::mr::device_resource_ref mr)
 {
   if (high.type().id() != cudf::type_id::INT64 || low.type().id() != cudf::type_id::INT64 ||
       high.size() != low.size()) {
@@ -204,7 +205,7 @@ std::unique_ptr<cudf::column> combine_int64_halves(cudf::column_view const& high
 
 double sum_of_magnitudes(cudf::column_view const& input,
                          ::cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+                         ::cuda::mr::device_resource_ref mr)
 {
   if (input.type().id() != cudf::type_id::INT64) {
     throw sirius::internal_exception("sum_of_magnitudes: expected an INT64 column, got {}",

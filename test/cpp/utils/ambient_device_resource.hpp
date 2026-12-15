@@ -20,7 +20,8 @@
 
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <cstdint>
 #include <optional>
@@ -49,7 +50,7 @@ class ambient_device_resource {
   /** @brief Makes this the current device resource until it is destroyed. */
   void install()
   {
-    _previous.emplace(cudf::set_current_device_resource(rmm::device_async_resource_ref{_stats}));
+    _previous.emplace(cudf::set_current_device_resource(::cuda::mr::device_resource_ref{_stats}));
   }
 
   /** @brief Bytes allocated from this resource and not yet freed. */
@@ -57,8 +58,8 @@ class ambient_device_resource {
 
  private:
   rmm::mr::statistics_resource_adaptor _stats{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{rmm::mr::cuda_memory_resource{}}};
-  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> _previous;
+    ::cuda::mr::any_device_resource{rmm::mr::cuda_memory_resource{}}};
+  std::optional<::cuda::mr::any_device_resource> _previous;
 };
 
 }  // namespace sirius::test

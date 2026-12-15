@@ -28,7 +28,8 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <absl/cleanup/cleanup.h>
 #include <api/compressed_table_io.hpp>
@@ -452,7 +453,7 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   // Storing every column as is saves nothing, and the encode would still copy the batch.
   if (all_stored) { throw spill_compression_declined("no column of the batch compresses"); }
 
-  auto const mr = rmm::device_async_resource_ref{*gpu_mr};
+  auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
   if (per_thread) {
     // The pool streams are not ordered after `stream`, which the batch and the plan
     // sampling ran on.

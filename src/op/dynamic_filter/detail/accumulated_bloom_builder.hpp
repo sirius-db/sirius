@@ -26,8 +26,8 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/resource_ref.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -266,7 +266,7 @@ class accumulated_bloom_builder final {
    */
   [[nodiscard]] std::optional<publication> finish(rmm::cuda_device_id root,
                                                   ::cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref scratch_mr);
+                                                  ::cuda::mr::device_resource_ref scratch_mr);
 
   /**
    * @brief True iff releasing this builder's storage now credits no allocation tracker.
@@ -343,7 +343,7 @@ class accumulated_bloom_builder final {
    */
   [[nodiscard]] std::optional<publication> finish_impl(rmm::cuda_device_id root,
                                                        ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref scratch_mr,
+                                                       ::cuda::mr::device_resource_ref scratch_mr,
                                                        bool force_host,
                                                        workspace_observation* observation);
 

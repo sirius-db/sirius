@@ -23,8 +23,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <compare>
@@ -100,7 +99,7 @@ struct window_key_spec {
 [[nodiscard]] window_key_value extract_key_cell(cudf::column_view col,
                                                 cudf::size_type row,
                                                 ::cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr);
+                                                ::cuda::mr::device_resource_ref mr);
 
 /// Extract the first (`begin_row`) and last (`end_row - 1`) key rows of `[begin_row, end_row)`
 /// from device table @p sorted_table, optionally widening columns per @p restore_key_types.
@@ -110,13 +109,13 @@ struct window_key_spec {
   cudf::size_type begin_row,
   cudf::size_type end_row,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  ::cuda::mr::device_resource_ref mr,
   std::span<std::optional<cudf::data_type> const> restore_key_types = {});
 
 /// Materialize a 1-row device table holding @p key for cuDF `lower_bound` / `upper_bound`.
 [[nodiscard]] std::unique_ptr<cudf::table> make_key_needle_table(
   std::span<window_key_value const> key,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op

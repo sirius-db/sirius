@@ -17,6 +17,7 @@
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <absl/cleanup/cleanup.h>
@@ -1324,10 +1325,9 @@ TEST_CASE("Empty nested COPY avoids an excluded ambient GPU and restores the cal
     },
     [](::cuda::stream_ref, void*, std::size_t, std::size_t, void*) {},
     &excluded_allocations};
-  auto previous =
-    rmm::mr::set_per_device_resource(rmm::cuda_device_id{0},
-                                     ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-                                       rmm::device_async_resource_ref{reject_excluded}});
+  auto previous = rmm::mr::set_per_device_resource(
+    rmm::cuda_device_id{0},
+    ::cuda::mr::any_device_resource{::cuda::mr::device_resource_ref{reject_excluded}});
   absl::Cleanup restore_resource = [&] {
     rmm::mr::set_per_device_resource(rmm::cuda_device_id{0}, std::move(previous));
   };

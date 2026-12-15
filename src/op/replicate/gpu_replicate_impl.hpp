@@ -22,8 +22,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -94,7 +93,7 @@ plan plan_slices(cudf::table_view const& data,
                  cudf::column_view const& counts,
                  limits const& caps,
                  ::cuda::stream_ref stream,
-                 rmm::device_async_resource_ref mr);
+                 ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Copies one slice of an expansion
@@ -110,6 +109,6 @@ std::unique_ptr<cudf::table> materialize(cudf::table_view const& data,
                                          plan const& expansion,
                                          slice const& part,
                                          ::cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr);
+                                         ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::gpu_replicate_impl

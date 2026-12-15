@@ -23,6 +23,7 @@
 #include "codegen/selection/chunk_row_set.hpp"
 
 #include <cub/device/device_scan.cuh>
+#include <cuda/memory_resource>
 #include <cuda_runtime.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
@@ -170,7 +171,7 @@ chunk_row_set_owner build_chunk_row_set(std::int32_t const* row_ids,
                                         std::int64_t num_ids,
                                         std::int64_t num_rows,
                                         ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        ::cuda::mr::device_resource_ref mr)
 {
   if (num_rows <= 0) {
     throw std::runtime_error("chunk_row_set_build: build over a batch of no rows");
