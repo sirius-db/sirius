@@ -877,6 +877,7 @@ TEST_CASE("spill IO: incorrect counts and failures reject both disk conversion r
   context->write_completion = failure;
   scoped_disk_context install(context);
   direct_spill_input input(via_host);
+  auto const before = sirius::spill::io_stats::get().snapshot();
 
   if (failure == context_type::completion::short_count) {
     REQUIRE_THROWS_WITH(input.to_disk(),
@@ -884,6 +885,11 @@ TEST_CASE("spill IO: incorrect counts and failures reject both disk conversion r
   } else {
     REQUIRE_THROWS_WITH(input.to_disk(), "injected spill write failure");
   }
+  // The GPU batch encoded and its write failed: a failure of the store, not of the encoder.
+  // Writing out a batch that is already compressed is no compression attempt, so none is counted.
+  auto const after = sirius::spill::io_stats::get().snapshot();
+  CHECK(after.compressed_store_failed - before.compressed_store_failed == (via_host ? 0u : 1u));
+  CHECK(after.encode_failed == before.encode_failed);
   auto const observed = context->observed();
   CHECK(observed.calls == 1);
   CHECK(observed.requested_bytes > 0);

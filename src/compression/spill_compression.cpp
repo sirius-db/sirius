@@ -48,6 +48,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -492,6 +493,39 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   return out;
 }
 
+/// Runs @p encode, the part of a conversion up to the encoded batch, and counts a throw of it as
+/// a failure of the encoder. A decline is not one: whoever falls back counts it, with its reason.
+template <typename Encode>
+encoded_batch counting_encode_failure(Encode&& encode)
+{
+  try {
+    return std::forward<Encode>(encode)();
+  } catch (spill_compression_declined const&) {
+    throw;
+  } catch (...) {
+    spill::io_stats::get().record_encode_failure();
+    throw;
+  }
+}
+
+/// Counts a failed store of an encoded batch. Constructed once the batch is encoded, it records
+/// the failure when its scope is left by an exception.
+class store_failure_scope {
+ public:
+  store_failure_scope() = default;
+  ~store_failure_scope()
+  {
+    if (std::uncaught_exceptions() > _exceptions) {
+      spill::io_stats::get().record_compressed_store_failure();
+    }
+  }
+  store_failure_scope(const store_failure_scope&)            = delete;
+  store_failure_scope& operator=(const store_failure_scope&) = delete;
+
+ private:
+  int _exceptions{std::uncaught_exceptions()};
+};
+
 /// A file under the disk space's mount directory, deleted unless released.
 class spill_file {
  public:
@@ -525,8 +559,9 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
   cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::gpu_to_compressed_host"};
-  auto const& gpu  = source.cast<cucascade::gpu_table_representation>();
-  auto encoded     = encode_for_spill(gpu, stream);
+  auto const& gpu = source.cast<cucascade::gpu_table_representation>();
+  auto encoded    = counting_encode_failure([&] { return encode_for_spill(gpu, stream); });
+  store_failure_scope const store_failure;
   auto* host_space = const_cast<cucascade::memory::memory_space*>(target_memory_space);
   auto* host_mr    = host_space->get_memory_resource_of<cucascade::memory::Tier::HOST>();
   if (host_mr == nullptr) {
@@ -571,13 +606,16 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   auto const& gpu          = source.cast<cucascade::gpu_table_representation>();
   auto const source_device = gpu.get_memory_space().get_device_id();
   rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{source_device}};
-  int stream_device = -1;
-  CUCASCADE_CUDA_TRY(cudaStreamGetDevice(stream.get(), &stream_device));
-  if (stream_device != source_device) {
-    throw std::invalid_argument("compressed spill: stream belongs to a different GPU");
-  }
-  auto encoded = encode_for_spill(gpu, stream);
-  auto ctx     = compression::detail::spill_context(*target_memory_space);
+  auto encoded = counting_encode_failure([&] {
+    int stream_device = -1;
+    CUCASCADE_CUDA_TRY(cudaStreamGetDevice(stream.get(), &stream_device));
+    if (stream_device != source_device) {
+      throw std::invalid_argument("compressed spill: stream belongs to a different GPU");
+    }
+    return encode_for_spill(gpu, stream);
+  });
+  store_failure_scope const store_failure;
+  auto ctx = compression::detail::spill_context(*target_memory_space);
   if (!ctx->supports_write() || !ctx->supports_device_write()) {
     throw std::logic_error("compressed spill: DISK context cannot write host and device memory");
   }

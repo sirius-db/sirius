@@ -26,12 +26,11 @@
 
 namespace sirius::spill {
 
-/// Why a batch that qualified for spill compression was stored uncompressed.
+/// Why the encoder declined a batch that qualified for spill compression.
 enum class encode_outcome : std::uint8_t {
   no_headroom,   ///< the encoder's GPU headroom could not be reserved
   tracker_busy,  ///< the headroom was reserved, but the tracker already held a reservation
   small_saving,  ///< the compressed form saved too little, or no column compresses
-  failed,        ///< the encode threw (out of device memory, in practice)
 };
 
 /// A copy of the counters of io_stats.
@@ -56,11 +55,14 @@ struct io_totals {
   std::uint64_t compressed_input_bytes{0};
   std::uint64_t compressed_output_bytes{0};
   std::uint64_t compress_micros{0};  ///< their part of to_host_micros and to_disk_micros
-  // Batches that qualified for compression and were stored uncompressed.
+  // Batches that qualified for compression and were stored uncompressed: the encoder declined
+  // them, the encoder threw (encode_failed), or they encoded and the compressed form could not
+  // be stored (compressed_store_failed: the host blocks, the copy or the file).
   std::uint64_t declined_no_headroom{0};
   std::uint64_t declined_tracker_busy{0};
   std::uint64_t declined_small_saving{0};
   std::uint64_t encode_failed{0};
+  std::uint64_t compressed_store_failed{0};
   std::uint64_t uncompressed_fallback_bytes{0};
   std::uint64_t fallback_micros{0};  ///< wall time of the attempts that were given up
   // Encode attempts that got their reservation, also those that then declined (no column
@@ -141,10 +143,21 @@ class io_stats {
                     std::uint64_t micros = 0) noexcept;
 
   /// A batch of @p bytes qualified for compression and is stored uncompressed, after an attempt
-  /// that took @p micros.
-  void record_uncompressed_fallback(encode_outcome outcome,
+  /// that took @p micros and that the encoder declined for @p reason.
+  void record_uncompressed_fallback(encode_outcome reason,
                                     std::size_t bytes,
                                     std::uint64_t micros = 0) noexcept;
+
+  /// The same after an attempt that failed. The failure is counted where it happens, by
+  /// record_encode_failure or record_compressed_store_failure, since the caller of a conversion
+  /// cannot tell the two apart.
+  void record_uncompressed_fallback(std::size_t bytes, std::uint64_t micros = 0) noexcept;
+
+  /// The encoder threw (out of device memory, in practice).
+  void record_encode_failure() noexcept;
+
+  /// A batch was encoded and its compressed form could not be stored.
+  void record_compressed_store_failure() noexcept;
 
   /// An encode that reserved @p reserved_bytes of GPU memory allocated @p peak_bytes at most.
   void record_encode(std::size_t reserved_bytes, std::size_t peak_bytes) noexcept;
@@ -185,6 +198,7 @@ class io_stats {
     std::atomic<std::uint64_t> declined_tracker_busy{0};
     std::atomic<std::uint64_t> declined_small_saving{0};
     std::atomic<std::uint64_t> encode_failed{0};
+    std::atomic<std::uint64_t> compressed_store_failed{0};
     std::atomic<std::uint64_t> uncompressed_fallback_bytes{0};
     std::atomic<std::uint64_t> fallback_micros{0};
     std::atomic<std::uint64_t> encodes{0};

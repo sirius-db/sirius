@@ -62,7 +62,13 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   stats.record_uncompressed_fallback(encode_outcome::no_headroom, 20);
   stats.record_uncompressed_fallback(encode_outcome::tracker_busy, 50);
   stats.record_uncompressed_fallback(encode_outcome::small_saving, 30);
-  stats.record_uncompressed_fallback(encode_outcome::failed, 40);
+  // A failed attempt: the failure is counted where it happened, the fallback by its catcher.
+  stats.record_encode_failure();
+  stats.record_uncompressed_fallback(40);
+  stats.record_compressed_store_failure();
+  stats.record_compressed_store_failure();
+  stats.record_uncompressed_fallback(60, 9);
+  stats.record_uncompressed_fallback(70);
   stats.record_encode(100, 60);
   stats.record_encode(100, 130);
   stats.record_exchange_landing(21);
@@ -77,7 +83,9 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   CHECK(after.declined_tracker_busy - before.declined_tracker_busy == 1);
   CHECK(after.declined_small_saving - before.declined_small_saving == 1);
   CHECK(after.encode_failed - before.encode_failed == 1);
-  CHECK(after.uncompressed_fallback_bytes - before.uncompressed_fallback_bytes == 150);
+  CHECK(after.compressed_store_failed - before.compressed_store_failed == 2);
+  CHECK(after.uncompressed_fallback_bytes - before.uncompressed_fallback_bytes == 280);
+  CHECK(after.fallback_micros - before.fallback_micros == 9);
   CHECK(after.encodes - before.encodes == 2);
   CHECK(after.encode_reserved_bytes - before.encode_reserved_bytes == 200);
   CHECK(after.encode_peak_bytes - before.encode_peak_bytes == 190);
@@ -106,6 +114,9 @@ TEST_CASE("spill io stats take returns the counters and leaves them at zero", "[
   stats.record_store(Tier::HOST, 1000, 250, true, 40);
   stats.record_store(Tier::DISK, 600, 600, false, 8);
   stats.record_uncompressed_fallback(encode_outcome::small_saving, 600, 3);
+  stats.record_encode_failure();
+  stats.record_compressed_store_failure();
+  stats.record_uncompressed_fallback(50, 4);
   stats.record_encode(100, 130);
   stats.record_exchange_landing(21);
   stats.record_reload(Tier::HOST, 250, 1000, 12, true);
@@ -125,8 +136,10 @@ TEST_CASE("spill io stats take returns the counters and leaves them at zero", "[
   expected.compressed_output_bytes           = 250;
   expected.compress_micros                   = 40;
   expected.declined_small_saving             = 1;
-  expected.uncompressed_fallback_bytes       = 600;
-  expected.fallback_micros                   = 3;
+  expected.encode_failed                     = 1;
+  expected.compressed_store_failed           = 1;
+  expected.uncompressed_fallback_bytes       = 650;
+  expected.fallback_micros                   = 7;
   expected.encodes                           = 1;
   expected.encode_reserved_bytes             = 100;
   expected.encode_peak_bytes                 = 130;
@@ -210,6 +223,7 @@ TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]"
   sirius::spill::io_totals totals;
   totals.to_disk_stored_bytes          = 123456;
   totals.to_disk_micros                = 31;
+  totals.compressed_store_failed       = 2;
   totals.exchange_to_host_stored_bytes = 4096;
   totals.from_disk_batches             = 7;
   totals.from_disk_compressed_micros   = 99;
@@ -217,6 +231,7 @@ TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]"
   CHECK(line.find("to_disk_stored_bytes=123456 ") != std::string::npos);
   CHECK(line.find("to_host_micros=0 ") != std::string::npos);
   CHECK(line.find("to_disk_micros=31 ") != std::string::npos);
+  CHECK(line.find("encode_failed=0 compressed_store_failed=2 ") != std::string::npos);
   CHECK(line.find("exchange_to_host_batches=0 ") != std::string::npos);
   CHECK(line.find("exchange_to_host_stored_bytes=4096 ") != std::string::npos);
   CHECK(line.find("from_disk_batches=7 ") != std::string::npos);

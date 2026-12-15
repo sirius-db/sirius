@@ -62,19 +62,27 @@ void io_stats::record_store(cucascade::memory::Tier target,
   }
 }
 
-void io_stats::record_uncompressed_fallback(encode_outcome outcome,
+void io_stats::record_uncompressed_fallback(encode_outcome reason,
                                             std::size_t bytes,
                                             std::uint64_t micros) noexcept
 {
-  switch (outcome) {
+  switch (reason) {
     case encode_outcome::no_headroom: add(_c.declined_no_headroom, 1); break;
     case encode_outcome::tracker_busy: add(_c.declined_tracker_busy, 1); break;
     case encode_outcome::small_saving: add(_c.declined_small_saving, 1); break;
-    case encode_outcome::failed: add(_c.encode_failed, 1); break;
   }
+  record_uncompressed_fallback(bytes, micros);
+}
+
+void io_stats::record_uncompressed_fallback(std::size_t bytes, std::uint64_t micros) noexcept
+{
   add(_c.uncompressed_fallback_bytes, bytes);
   add(_c.fallback_micros, micros);
 }
+
+void io_stats::record_encode_failure() noexcept { add(_c.encode_failed, 1); }
+
+void io_stats::record_compressed_store_failure() noexcept { add(_c.compressed_store_failed, 1); }
 
 void io_stats::record_encode(std::size_t reserved_bytes, std::size_t peak_bytes) noexcept
 {
@@ -143,6 +151,7 @@ io_totals io_stats::read() noexcept
   t.declined_tracker_busy             = value(_c.declined_tracker_busy);
   t.declined_small_saving             = value(_c.declined_small_saving);
   t.encode_failed                     = value(_c.encode_failed);
+  t.compressed_store_failed           = value(_c.compressed_store_failed);
   t.uncompressed_fallback_bytes       = value(_c.uncompressed_fallback_bytes);
   t.fallback_micros                   = value(_c.fallback_micros);
   t.encodes                           = value(_c.encodes);
@@ -179,9 +188,9 @@ std::string format_io_totals(const io_totals& t)
     "to_disk_batches={} to_disk_source_bytes={} to_disk_stored_bytes={} to_disk_micros={} "
     "compressed_batches={} compressed_input_bytes={} compressed_output_bytes={} compress_micros={} "
     "declined_no_headroom={} declined_tracker_busy={} declined_small_saving={} encode_failed={} "
-    "uncompressed_fallback_bytes={} fallback_micros={} encodes={} encode_reserved_bytes={} "
-    "encode_peak_bytes={} encodes_over_reservation={} exchange_to_host_batches={} "
-    "exchange_to_host_stored_bytes={} from_host_batches={} "
+    "compressed_store_failed={} uncompressed_fallback_bytes={} fallback_micros={} encodes={} "
+    "encode_reserved_bytes={} encode_peak_bytes={} encodes_over_reservation={} "
+    "exchange_to_host_batches={} exchange_to_host_stored_bytes={} from_host_batches={} "
     "from_host_stored_bytes={} from_host_device_bytes={} from_host_micros={} "
     "from_disk_batches={} from_disk_stored_bytes={} from_disk_device_bytes={} "
     "from_disk_micros={} from_host_compressed_batches={} from_host_compressed_stored_bytes={} "
@@ -203,6 +212,7 @@ std::string format_io_totals(const io_totals& t)
     t.declined_tracker_busy,
     t.declined_small_saving,
     t.encode_failed,
+    t.compressed_store_failed,
     t.uncompressed_fallback_bytes,
     t.fallback_micros,
     t.encodes,

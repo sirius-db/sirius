@@ -252,8 +252,9 @@ class convertible_data_batch : public convertible_data {
    *        applies to it.
    *
    * @return true when the batch now holds a @p Compressed representation; false when
-   *         it was not a candidate, or the encode declined or failed, in which case the
-   *         batch is unchanged and the caller spills it uncompressed.
+   *         it was not a candidate, the encode declined, or the encode or the store of the
+   *         compressed form failed, in which case the batch is unchanged and the caller
+   *         spills it uncompressed.
    */
   template <typename Compressed>
   static bool try_spill_compressed(cucascade::mutable_data_batch& mut,
@@ -275,9 +276,10 @@ class convertible_data_batch : public convertible_data {
       spill::io_stats::get().record_uncompressed_fallback(
         e.outcome(), bytes, spill::micros_since(started));
     } catch (std::exception const& e) {
-      SIRIUS_LOG_DEBUG("[spill_compression] encode failed, spilling uncompressed: {}", e.what());
-      spill::io_stats::get().record_uncompressed_fallback(
-        spill::encode_outcome::failed, bytes, spill::micros_since(started));
+      // The converter counted the failure where it happened: in the encoder or in the store.
+      SIRIUS_LOG_DEBUG("[spill_compression] compressed spill failed, spilling uncompressed: {}",
+                       e.what());
+      spill::io_stats::get().record_uncompressed_fallback(bytes, spill::micros_since(started));
     }
     return false;
   }
