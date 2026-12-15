@@ -2996,6 +2996,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 name = "sirius"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
  "sirius-plan-builder",
  "sirius-sys",
  "tempfile",
@@ -3048,6 +3049,8 @@ dependencies = [
 name = "sirius-sys"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "bindgen 0.73.2",
  "prettyplease 0.3.0",
  "syn 3.0.10",
