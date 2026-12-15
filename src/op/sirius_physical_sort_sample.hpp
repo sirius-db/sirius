@@ -62,13 +62,14 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
    * The planner hands it to the operators that cut rows by it: SORT_PARTITION and, in a
    * distributed sort, the range EXCHANGE_SINK. They read the layout, not this operator.
    *
-   * Only tests call the accessors that forward to it: get_range_sample_stats(),
-   * get_input_batch_count(), get_partition_boundaries(), get_equal_key_fractions() and
-   * get_num_partitions(). They do not check that the layout is ready. Before it is, the
-   * statistics are defaults, there are no fractions, and get_partition_boundaries() must not be
-   * called: it has no rows to return, as with one partition. That holds between the two tasks of
-   * a cross-worker sort too: what the first task learned of the sample reaches the layout with
-   * the second.
+   * Only tests use the forwarding accessors. get_input_batch_count() reads an atomic counter
+   * and get_num_partitions() returns 1 until the layout is ready. Both are safe at any time.
+   *
+   * Wait for ready() before reading get_range_sample_stats() or get_equal_key_fractions().
+   * Tests that keep the boundary task from running can also inspect the defaults (initial
+   * statistics and empty fractions), including between the two tasks of a cross-worker sort.
+   * Call get_partition_boundaries() only after ready(), with more than one partition and
+   * before SORT_PARTITION releases the boundary rows.
    */
   [[nodiscard]] std::shared_ptr<sort_range_layout> const& range_layout() const noexcept
   {

@@ -655,7 +655,7 @@ TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its bo
   REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
 
   // As the plan wired them: each worker's SORT_SAMPLE, which asks every worker for its boundaries,
-  // and worker 0's range exchange source below SORT_PARTITION, gated on that worker's sample.
+  // and worker 0's range exchange source below SORT_PARTITION, gated on that worker's layout.
   std::vector<sirius::op::sirius_physical_sort_sample*> samples;
   for (std::size_t r = 0; r < plans.size(); ++r) {
     auto* sample = find(*plans[r], T::SORT_SAMPLE);
@@ -727,10 +727,17 @@ TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its bo
   CHECK(source.get_next_task_input_data() == nullptr);
   CHECK_FALSE(source.all_ports_empty());
 
-  // Worker 0's second boundary task makes its layout ready, which opens the gate, and the batch is
-  // handed on.
-  run_boundary_task(*samples[0]);
-  REQUIRE(samples[0]->boundaries_computed());
+  SECTION("worker 0 runs its second boundary task")
+  {
+    run_boundary_task(*samples[0]);
+    REQUIRE(samples[0]->boundaries_computed());
+  }
+  SECTION("the layout opens the gate before SORT_SAMPLE reports completion")
+  {
+    // Publish the same single partition the empty sample would produce, leaving the task undone.
+    samples[0]->range_layout()->set_partitions(1, nullptr, {}, {});
+    REQUIRE_FALSE(samples[0]->boundaries_computed());
+  }
   REQUIRE(samples[0]->range_layout()->ready());
   auto const hint = source.get_next_task_hint();
   REQUIRE(hint.has_value());
