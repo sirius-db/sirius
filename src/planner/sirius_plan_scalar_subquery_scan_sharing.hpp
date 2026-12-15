@@ -28,50 +28,6 @@ class LogicalOperator;
 
 namespace sirius::planner {
 
-namespace scan_sharing {
-
-/**
- * @brief A budget for the number of expression nodes that the optimizer may copy during exploration
- *        of candidate joins for scan sharing.
- *
- * 2 techniques to bound the expansion of the plan tree are used:
- *  - selective resolution: refuse to expand expressions that are not needed to determine the
- *    validity of any potential scan sharing
- *  - expansion budget (this): bound the total number of nodes copied for one candidate join
- *
- * @invariant Both scans and all aggregate filters share one budget per candidate.
- * Each successful call to @c consume permanently deducts its charge. A failed call
- * leaves the balance unchanged. The matcher discards the candidate on failure, so
- * earlier charges never need to be rolled back.
- */
-class expansion_budget {
-  static constexpr std::size_t default_budget = 4096;
-
- public:
-  /**
-   * @brief Consume a number of expression nodes from the budget.
-   * @param nodes The number of nodes to consume.
-   * @return True if the nodes were consumed, false if @p nodes exceeds the remaining budget.
-   */
-  [[nodiscard]] bool consume(std::size_t nodes) noexcept
-  {
-    if (nodes > remaining_) { return false; }
-    remaining_ -= nodes;
-    return true;
-  }
-
-  /**
-   * @brief Get the number of expression nodes remaining in the budget.
-   * @return The number of nodes remaining.
-   */
-  [[nodiscard]] std::size_t remaining() const noexcept { return remaining_; }
-
- private:
-  std::size_t remaining_ = default_budget;
-};
-
-}  // namespace scan_sharing
-
 /**
  * @brief Compute each uncorrelated scalar aggregate subquery from the outer query's scan of the
  *        same table, so that the table is scanned once.
@@ -91,8 +47,9 @@ class expansion_budget {
  * @param plan    Root of the plan to rewrite in place
  * @return The number of subqueries rewritten
  */
-std::size_t share_scans_with_scalar_subqueries(duckdb::ClientContext& context,
-                                               duckdb::Binder& binder,
-                                               duckdb::unique_ptr<duckdb::LogicalOperator>& plan);
+[[nodiscard]] std::size_t share_scans_with_scalar_subqueries(
+  duckdb::ClientContext& context,
+  duckdb::Binder& binder,
+  duckdb::unique_ptr<duckdb::LogicalOperator>& plan);
 
 }  // namespace sirius::planner

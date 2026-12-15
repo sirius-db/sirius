@@ -24,7 +24,7 @@
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/log_test_utils.hpp>
-#include <utils/scoped_sirius_setting.hpp>
+#include <utils/scan_sharing_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/tpch_queries.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
@@ -195,14 +195,7 @@ class GPUExecutionFixtureBase {
   bool compare_gpu_vs_cpu_with_and_without_scan_sharing(int num_gpus, const std::string& query)
   {
     if (!bind_env(num_gpus)) { return false; }
-    for (bool const on : {true, false}) {
-      CAPTURE(on);
-      sirius::test::scoped_sirius_setting setting{*con, "enable_scalar_subquery_scan_sharing", on};
-      auto const before = sirius::test::get_transparent_execution_stats(*con);
-      compare_gpu_vs_cpu(query);
-      auto const after = sirius::test::get_transparent_execution_stats(*con);
-      CHECK((after.scalar_subquery_scan_shares > before.scalar_subquery_scan_shares) == on);
-    }
+    sirius::test::compare_with_and_without_scan_sharing(*con, [&] { compare_gpu_vs_cpu(query); });
     return true;
   }
 

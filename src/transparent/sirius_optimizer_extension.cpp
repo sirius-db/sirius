@@ -32,7 +32,6 @@
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
-#include <duckdb/common/exception.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -75,15 +74,6 @@ bool parquet_footer_statistics_enabled(const duckdb::ClientContext& context)
   duckdb::Value setting;
   auto lookup_result = context.TryGetCurrentSetting("parquet_footer_statistics", setting);
   return lookup_result && !setting.IsNull() && setting.GetValue<bool>();
-}
-
-/// Whether the boolean test-only setting @p name is on. Test-only settings exist only when test
-/// options are enabled.
-bool test_setting_enabled(duckdb::ClientContext const& context, char const* name)
-{
-  duckdb::Value setting;
-  return context.TryGetCurrentSetting(name, setting) && !setting.IsNull() &&
-         setting.GetValue<bool>();
 }
 
 /// Whether a plan optimization is on: its `operator_params` switch, read without creating the
@@ -546,13 +536,8 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
                                  &sirius::operator_params::enable_scalar_subquery_scan_sharing),
        &scan_shares,
        [&](plan_ptr& p) {
-         auto const shared =
-           sirius::planner::share_scans_with_scalar_subqueries(context, input.optimizer.binder, p);
-         if (test_setting_enabled(context,
-                                  "sirius_test_inject_scalar_subquery_scan_sharing_failure")) {
-           throw duckdb::InternalException("injected scalar subquery scan sharing failure");
-         }
-         return shared;
+         return sirius::planner::share_scans_with_scalar_subqueries(
+           context, input.optimizer.binder, p);
        }},
       {"delim aggregate reuse",
        plan_optimization_enabled(context, &sirius::operator_params::enable_delim_aggregate_reuse),

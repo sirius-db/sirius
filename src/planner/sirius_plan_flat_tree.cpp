@@ -384,6 +384,40 @@ std::vector<ColumnBinding> columns_read(Expression const& expression)
   return read;
 }
 
+namespace detail {
+
+bool visit_lambda_children(Expression const& expression,
+                           bool (*visit)(Expression const&, void const*),
+                           void const* state)
+{
+  switch (expression.GetExpressionClass()) {
+    case ExpressionClass::BOUND_LAMBDA: {
+      // DuckDB's expression iterator does not enter a lambda, though equality and copy traverse
+      // both its body and its captures.
+      auto const& lambda = expression.Cast<duckdb::BoundLambdaExpression>();
+      return visit(*lambda.LambdaExpr(), state) &&
+             std::ranges::all_of(lambda.Captures(),
+                                 [&](auto const& capture) { return visit(*capture, state); });
+    }
+    case ExpressionClass::BOUND_FUNCTION: {
+      // A lambda function also keeps its body in its bind data. In this DuckDB the function's
+      // `BoundLambdaExpression` child holds the same body, so this is a defensive fallback for a
+      // plan whose lambda lives only in bind data.
+      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
+      auto const* lambda =
+        dynamic_cast<duckdb::LambdaFunctionData const*>(function.BindInfo().get());
+      if (lambda != nullptr) {
+        auto const body = lambda->GetLambdaExpression();
+        if (body && !visit(*body, state)) { return false; }
+      }
+      return true;
+    }
+    default: return true;
+  }
+}
+
+}  // namespace detail
+
 namespace {
 
 /// Whether DuckDB's expression equality treats `value` as equal to a constant that behaves
@@ -417,32 +451,12 @@ bool is_ambiguous_constant(duckdb::Value const& value)
 /// Whether `expression` holds an ambiguous constant anywhere, lambda bodies included.
 bool holds_ambiguous_constant(Expression const& expression)
 {
-  switch (expression.GetExpressionClass()) {
-    case ExpressionClass::BOUND_CONSTANT:
-      return is_ambiguous_constant(expression.Cast<duckdb::BoundConstantExpression>().GetValue());
-    case ExpressionClass::BOUND_LAMBDA: {
-      // DuckDB's expression iterator does not enter a lambda, but its equality compares the body
-      // and captures.
-      auto const& lambda = expression.Cast<duckdb::BoundLambdaExpression>();
-      return holds_ambiguous_constant(*lambda.LambdaExpr()) ||
-             std::ranges::any_of(lambda.Captures(), [](auto const& capture) {
-               return holds_ambiguous_constant(*capture);
-             });
-    }
-    case ExpressionClass::BOUND_FUNCTION: {
-      // A lambda function also keeps its body in its bind data, whose equality compares it. In this
-      // DuckDB the function's `BoundLambdaExpression` child holds the same body, so this check is a
-      // defensive fallback for a plan whose lambda lives only in bind data.
-      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
-      auto const* lambda =
-        dynamic_cast<duckdb::LambdaFunctionData const*>(function.BindInfo().get());
-      if (lambda != nullptr) {
-        auto const body = lambda->GetLambdaExpression();
-        if (body && holds_ambiguous_constant(*body)) { return true; }
-      }
-      break;
-    }
-    default: break;
+  if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+    return is_ambiguous_constant(expression.Cast<duckdb::BoundConstantExpression>().GetValue());
+  }
+  if (!visit_lambda_children(
+        expression, [](Expression const& child) { return !holds_ambiguous_constant(child); })) {
+    return true;
   }
   // An optional filter keeps its condition in bind data, which DuckDB's equality compares.
   if (auto const optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expression);
@@ -460,23 +474,24 @@ bool holds_ambiguous_constant(Expression const& expression)
 /// Equal and holding no ambiguous constant (see the header).
 bool same_expression(Expression const& a, Expression const& b)
 {
-  return !holds_ambiguous_constant(a) && !holds_ambiguous_constant(b) && a.Equals(b);
+  return a.Equals(b) && !holds_ambiguous_constant(a) && !holds_ambiguous_constant(b);
 }
 
 /// Equal, or the same comparison with its operands swapped, and holding no ambiguous constant.
 bool same_predicate(Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
-  if (same_expression(a, b)) { return true; }
-  if (!BoundComparisonExpression::IsComparison(a) || !BoundComparisonExpression::IsComparison(b) ||
-      b.GetExpressionType() != duckdb::FlipComparisonExpression(a.GetExpressionType())) {
-    return false;
+  bool structurally_same = a.Equals(b);
+  if (!structurally_same && BoundComparisonExpression::IsComparison(a) &&
+      BoundComparisonExpression::IsComparison(b) &&
+      b.GetExpressionType() == duckdb::FlipComparisonExpression(a.GetExpressionType())) {
+    auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
+    auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
+    structurally_same =
+      BoundComparisonExpression::Left(fa).Equals(BoundComparisonExpression::Right(fb)) &&
+      BoundComparisonExpression::Right(fa).Equals(BoundComparisonExpression::Left(fb));
   }
-  auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
-  auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
-  return same_expression(BoundComparisonExpression::Left(fa),
-                         BoundComparisonExpression::Right(fb)) &&
-         same_expression(BoundComparisonExpression::Right(fa), BoundComparisonExpression::Left(fb));
+  return structurally_same && !holds_ambiguous_constant(a) && !holds_ambiguous_constant(b);
 }
 
 /// `x = y` between two plain columns.

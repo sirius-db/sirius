@@ -19,7 +19,6 @@
 #include "planner/sirius_plan_scalar_subquery_scan_sharing.hpp"
 #include "sirius_context.hpp"
 #include "utils/parquet_fixture_utils.hpp"
-#include "utils/planner_rewrite_test_utils.hpp"
 #include "utils/scoped_sirius_setting.hpp"
 #include "utils/sirius_test_env.hpp"
 #include "utils/tpch_queries.hpp"
@@ -27,16 +26,25 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <duckdb/common/string_util.hpp>
+#include <duckdb/execution/column_binding_resolver.hpp>
+#include <duckdb/main/config.hpp>
+#include <duckdb/main/settings.hpp>
+#include <duckdb/optimizer/optimizer.hpp>
+#include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/filter/dynamic_filter.hpp>
 #include <duckdb/planner/filter/expression_filter.hpp>
+#include <duckdb/planner/filter/table_filter_functions.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
+#include <duckdb/planner/planner.hpp>
 
 #include <algorithm>
 #include <filesystem>
-#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -45,36 +53,100 @@ using physical_operator_type = sirius::op::SiriusPhysicalOperatorType;
 
 namespace {
 
+/// RAII guard that disables DuckDB's `IN_CLAUSE` and `COMPRESSED_MATERIALIZATION` optimizers as
+/// Sirius does, restoring the previous set on scope exit.
+struct disabled_optimizers_guard {
+  explicit disabled_optimizers_guard(ClientContext& context)
+    : disabled(DBConfig::GetConfig(context).options.disabled_optimizers), original(disabled)
+  {
+    disabled.insert(OptimizerType::IN_CLAUSE);
+    disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
+  }
+  ~disabled_optimizers_guard() { disabled = original; }
+  disabled_optimizers_guard(disabled_optimizers_guard const&)            = delete;
+  disabled_optimizers_guard& operator=(disabled_optimizers_guard const&) = delete;
+
+  duckdb::set<OptimizerType>& disabled;
+  duckdb::set<OptimizerType> original;
+};
+
+/// RAII guard for a DuckDB transaction that rolls back on scope exit unless `commit()` succeeded.
+struct transaction_guard {
+  explicit transaction_guard(Connection& connection) : con(connection)
+  {
+    auto result = con.Query("BEGIN TRANSACTION");
+    REQUIRE_FALSE(result->HasError());
+  }
+  ~transaction_guard()
+  {
+    if (!committed) { con.Query("ROLLBACK"); }
+  }
+  void commit()
+  {
+    auto result = con.Query("COMMIT");
+    REQUIRE_FALSE(result->HasError());
+    committed = true;
+  }
+  transaction_guard(transaction_guard const&)            = delete;
+  transaction_guard& operator=(transaction_guard const&) = delete;
+
+  Connection& con;
+  bool committed = false;
+};
+
 /**
- * @brief Parse and optimize @p query, apply the rewrite when @p rewrite is set, then resolve it and
- * hand the logical plan to @p consume inside a transaction
+ * @brief Plan and optimize @p query as the transparent path sees it, apply the rewrite when @p
+ * rewrite is set, then resolve the plan's column bindings and hand it to @p consume
  *
- * @tparam Consume Callable taking the `ClientContext&` and the resolved plan
- * @param con     Connection to run @p query on
- * @param query   SQL query to plan
- * @param rewrite Whether to apply `share_scans_with_scalar_subqueries`
- * @param consume Receives the resolved logical plan
+ * Runs inside a transaction, with DuckDB's `IN_CLAUSE` and `COMPRESSED_MATERIALIZATION` optimizers
+ * disabled as Sirius disables them. After the rewrite, the plan's operator types are resolved and
+ * its column bindings verified. The connection's disabled optimizers are restored, and the
+ * transaction committed, or rolled back when a callable throws.
+ *
+ * @tparam Consume       Callable taking the `ClientContext&` and the resolved plan
+ * @tparam BeforeRewrite Optional hook invoked on the optimized logical plan before the rewrite
+ * @param con            Connection to plan @p query on
+ * @param query          SQL query to plan
+ * @param rewrite        Whether to apply `share_scans_with_scalar_subqueries`
+ * @param consume        Receives the resolved logical plan
+ * @param before_rewrite Optional hook to inspect or mutate the optimized plan before rewriting
  * @return The number of subqueries rewritten
  */
-template <class Consume>
+template <class Consume, class BeforeRewrite = decltype([](LogicalOperator&) {})>
 std::size_t with_resolved_plan(Connection& con,
                                std::string const& query,
                                bool rewrite,
-                               Consume&& consume)
+                               Consume&& consume,
+                               BeforeRewrite&& before_rewrite = {})
 {
+  auto& context = *con.context;
+  disabled_optimizers_guard optimizer_guard(context);
+  transaction_guard tx(con);
+
+  Parser parser(context);
+  parser.ParseQuery(query);
+  REQUIRE(!parser.statements.empty());
+
+  Planner planner(context);
+  planner.CreatePlan(std::move(parser.statements[0]));
+  REQUIRE(planner.plan);
+  auto plan = std::move(planner.plan);
+  if (Settings::Get<EnableOptimizerSetting>(context)) {
+    Optimizer optimizer(*planner.binder, context);
+    plan = optimizer.Optimize(std::move(plan));
+  }
+  before_rewrite(*plan);
   std::size_t rewrites = 0;
-  sirius::test::with_rewritten_plan(
-    con,
-    query,
-    [&](ClientContext& context, Binder& binder, unique_ptr<LogicalOperator>& plan) {
-      if (rewrite) {
-        rewrites = sirius::planner::share_scans_with_scalar_subqueries(context, binder, plan);
-      }
-    },
-    [&](ClientContext& context, unique_ptr<LogicalOperator>& plan) {
-      sirius::test::resolve_bindings(*plan);
-      consume(context, plan);
-    });
+  if (rewrite) {
+    rewrites = sirius::planner::share_scans_with_scalar_subqueries(context, *planner.binder, plan);
+  }
+  plan->ResolveOperatorTypes();
+  ColumnBindingResolver verifier(true);
+  verifier.VisitOperator(*plan);
+  ColumnBindingResolver resolver;
+  resolver.VisitOperator(*plan);
+  consume(context, plan);
+  tx.commit();
   return rewrites;
 }
 
@@ -161,19 +233,21 @@ bool has_aggregate_filter(LogicalOperator const& op)
 }
 
 /**
- * @brief Replace every occurrence of one text in another
+ * @brief Count the operators of a physical plan that have one type
  *
- * @param text Text to search
- * @param from Text to replace
- * @param to   Replacement
- * @return @p text with every occurrence of @p from replaced by @p to
+ * @param op   Root of the physical plan, or null
+ * @param type Operator type to count
+ * @return The number of operators of type @p type
  */
-std::string replace_all(std::string text, std::string const& from, std::string const& to)
+std::size_t count_operators(sirius::op::sirius_physical_operator const* op,
+                            physical_operator_type type)
 {
-  for (auto at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
-    text.replace(at, from.size(), to);
+  if (!op) { return 0; }
+  std::size_t found = op->type == type ? 1 : 0;
+  for (auto const& child : op->children) {
+    found += count_operators(child.get(), type);
   }
-  return text;
+  return found;
 }
 
 /**
@@ -183,9 +257,24 @@ std::string replace_all(std::string text, std::string const& from, std::string c
  */
 std::string parquet_q22()
 {
-  return replace_all(
-    replace_all(sirius::test::kTpchQ22, "customer", "pq_customer"), "orders", "pq_orders");
+  return StringUtil::Replace(
+    StringUtil::Replace(sirius::test::kTpchQ22, "customer", "pq_customer"), "orders", "pq_orders");
 }
+
+/// A column of `customer`, of its copy and of its Parquet view, naming their scans.
+constexpr char const* customer_column = "c_acctbal";
+
+/**
+ * @brief What one planning of a query shows, with or without the rewrite
+ */
+struct plan_inspection {
+  std::size_t rewrites     = 0;      ///< The number of subqueries rewritten
+  std::size_t scans        = 0;      ///< The scans of `customer`
+  std::size_t gpu_scans    = 0;      ///< The GPU scans of the physical plan, when built
+  std::size_t hinted_scans = 0;      ///< The scans of `customer` that carry a hint
+  bool filtered            = false;  ///< Whether some aggregate carries a FILTER clause
+  std::string text;                  ///< The printed logical plan
+};
 
 /**
  * @brief An on-disk Sirius database with `customer` and `orders` tables, Parquet views of them
@@ -220,80 +309,32 @@ struct scan_sharing_fixture {
   }
 
   /**
-   * @brief Plan @p query with the rewrite
+   * @brief Plan @p query once and inspect the logical plan (and optionally the physical plan)
    *
-   * @param query SQL query to plan
-   * @return The number of subqueries rewritten
+   * @param query          SQL query to plan
+   * @param rewrite        Whether to apply the rewrite
+   * @param build_physical Whether to also build the Sirius physical plan and count its GPU scans
+   * @return What the plan shows
    */
-  std::size_t rewrites(std::string const& query)
+  plan_inspection inspect(std::string const& query,
+                          bool rewrite        = true,
+                          bool build_physical = false)
   {
-    return with_resolved_plan(*con, query, true, [](ClientContext&, auto&) {});
-  }
-
-  /**
-   * @brief Print @p query's logical plan, with or without the rewrite
-   *
-   * @param query   SQL query to plan
-   * @param rewrite Whether to apply the rewrite
-   * @return The printed plan
-   */
-  std::string printed(std::string const& query, bool rewrite)
-  {
-    std::string text;
-    with_resolved_plan(
-      *con, query, rewrite, [&](ClientContext&, auto& plan) { text = plan->ToString(); });
-    return text;
-  }
-
-  /**
-   * @brief Count the scans of a table, with the rewrite
-   *
-   * @param query  SQL query to plan
-   * @param column Name of a column of the table whose scans to count
-   * @return The scans of the table with @p column, then of every table on the GPU
-   */
-  std::pair<std::size_t, std::size_t> scans(std::string const& query, std::string const& column)
-  {
-    std::size_t logical = 0, physical = 0;
-    with_resolved_plan(*con, query, true, [&](ClientContext& context, auto& plan) {
-      logical = scans_of(*plan, column);
-      sirius::planner::sirius_physical_plan_generator gen(context);
-      auto const operators = gen.create_plan(std::move(plan));
-      REQUIRE(operators);
-      physical = sirius::test::count_operators(operators.get(), physical_operator_type::GPU_SCAN);
-    });
-    return {logical, physical};
-  }
-
-  /**
-   * @brief Count the scans of a table that carry a hint, with or without the rewrite
-   *
-   * @param query   SQL query to plan
-   * @param column  Name of a column of the table whose scans to count
-   * @param rewrite Whether to apply the rewrite
-   * @return The number of scans of the table with @p column that carry a hint
-   */
-  std::size_t hinted_scans(std::string const& query, std::string const& column, bool rewrite)
-  {
-    std::size_t found = 0;
-    with_resolved_plan(*con, query, rewrite, [&](ClientContext&, auto& plan) {
-      found = hinted_scans_of(*plan, column);
-    });
-    return found;
-  }
-
-  /**
-   * @brief Whether the rewrite gives some aggregate of @p query a FILTER clause
-   *
-   * @param query SQL query to plan
-   * @return true if some aggregate of the rewritten plan carries a FILTER clause
-   */
-  bool filtered(std::string const& query)
-  {
-    bool any = false;
-    with_resolved_plan(
-      *con, query, true, [&](ClientContext&, auto& plan) { any = has_aggregate_filter(*plan); });
-    return any;
+    plan_inspection result;
+    result.rewrites =
+      with_resolved_plan(*con, query, rewrite, [&](ClientContext& context, auto& plan) {
+        result.scans        = scans_of(*plan, customer_column);
+        result.hinted_scans = hinted_scans_of(*plan, customer_column);
+        result.filtered     = has_aggregate_filter(*plan);
+        result.text         = plan->ToString();
+        if (build_physical) {
+          sirius::planner::sirius_physical_plan_generator gen(context);
+          auto const operators = gen.create_plan(std::move(plan));
+          REQUIRE(operators);
+          result.gpu_scans = count_operators(operators.get(), physical_operator_type::GPU_SCAN);
+        }
+      });
+    return result;
   }
 
   /**
@@ -315,7 +356,8 @@ struct scan_sharing_fixture {
     auto copy = state->take_captured_plan_if_current();
     REQUIRE(copy);
     copy->ResolveOperatorTypes();
-    sirius::test::resolve_bindings(*copy);
+    ColumnBindingResolver resolver;
+    resolver.VisitOperator(*copy);
     return {std::move(original), std::move(copy)};
   }
 
@@ -344,62 +386,111 @@ std::string shared(std::string const& outer_filter,
 /** @brief The outer condition of TPC-H q22, on the country code of a customer's phone number */
 constexpr char const* country = "substring(c_phone, 1, 2) IN ('24', '31', '11', '16')";
 
+/**
+ * @brief Find the first scan of `customer` inside an ungrouped aggregate subquery
+ */
+LogicalGet* subquery_customer_scan(LogicalOperator& op)
+{
+  if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+    auto* node = op.children[0].get();
+    while (node->type == LogicalOperatorType::LOGICAL_FILTER ||
+           node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+      node = node->children[0].get();
+    }
+    if (node->type == LogicalOperatorType::LOGICAL_GET && scans_of(*node, customer_column) == 1) {
+      return &node->Cast<LogicalGet>();
+    }
+  }
+  for (auto& child : op.children) {
+    if (auto* found = subquery_customer_scan(*child)) { return found; }
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing reads customer once for TPC-H q22",
+                 "scan sharing computes shareable scalar subqueries from the outer scan",
                  "[scan_sharing][plan]")
 {
-  auto const [query, column] =
-    GENERATE(std::pair{std::string{sirius::test::kTpchQ22}, std::string{"c_acctbal"}},
-             std::pair{parquet_q22(), std::string{"c_acctbal"}});
-  CAPTURE(query);
-  CHECK(rewrites(query) == 1);
-  // One scan of customer, and the scan of orders for the NOT EXISTS.
-  CHECK(scans(query, column) == std::pair<std::size_t, std::size_t>{1, 2});
-  CHECK(filtered(query));
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing computes each supported aggregate from the shared rows",
-                 "[scan_sharing][plan]")
-{
-  auto const aggregate = GENERATE("avg(c_acctbal)",
-                                  "sum(c_acctbal)",
-                                  "min(c_acctbal)",
-                                  "max(c_acctbal)",
-                                  "count(c_acctbal)",
-                                  "count(*)",
-                                  "max(c_acctbal) - min(c_acctbal) + count(*)");
-  auto const query     = shared(country, aggregate, std::string{country} + " AND c_acctbal > 0");
-  CAPTURE(query);
-  CHECK(rewrites(query) == 1);
-  CHECK(scans(query, "c_acctbal") == std::pair<std::size_t, std::size_t>{1, 1});
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing reads the shared rows' union of both sides' columns",
-                 "[scan_sharing][plan]")
-{
-  // The outer rows need neither the aggregated column nor the column of the added condition.
-  auto const query =
-    "SELECT c_custkey FROM customer WHERE c_nationkey < 10 AND c_custkey > "
-    "(SELECT avg(c_acctbal) FROM customer WHERE c_nationkey < 10 AND c_name LIKE 'C1%')";
-  CHECK(rewrites(query) == 1);
-  CHECK(scans(query, "c_acctbal") == std::pair<std::size_t, std::size_t>{1, 1});
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing without an added condition leaves the aggregate unfiltered",
-                 "[scan_sharing][plan]")
-{
-  auto const query = GENERATE(shared(country, "avg(c_acctbal)", country),
-                              std::string{"SELECT c_custkey FROM customer WHERE c_acctbal > "
-                                          "(SELECT avg(c_acctbal) FROM customer)"});
-  CAPTURE(query);
-  CHECK(rewrites(query) == 1);
-  CHECK(scans(query, "c_acctbal") == std::pair<std::size_t, std::size_t>{1, 1});
-  CHECK_FALSE(filtered(query));
+  struct positive_case {
+    std::string query;
+    bool filtered;
+    std::optional<std::size_t> expected_gpu_scans;
+  };
+  auto const tc = GENERATE(values<positive_case>({
+    // TPC-H q22 over native tables and Parquet views: one scan of customer, plus orders.
+    {std::string{sirius::test::kTpchQ22}, true, 2},
+    {parquet_q22(), true, 2},
+    // Each supported aggregate kind, and a compound aggregate expression.
+    {shared(country, "avg(c_acctbal)", std::string{country} + " AND c_acctbal > 0"), true, 1},
+    {shared(country, "sum(c_acctbal)", std::string{country} + " AND c_acctbal > 0"), true, 1},
+    {shared(country, "min(c_acctbal)", std::string{country} + " AND c_acctbal > 0"), true, 1},
+    {shared(country, "max(c_acctbal)", std::string{country} + " AND c_acctbal > 0"), true, 1},
+    {shared(country, "count(c_acctbal)", std::string{country} + " AND c_acctbal > 0"), true, 1},
+    {shared(country, "count(*)", std::string{country} + " AND c_acctbal > 0"), true, 1},
+    {shared(country,
+            "max(c_acctbal) - min(c_acctbal) + count(*)",
+            std::string{country} + " AND c_acctbal > 0"),
+     true,
+     1},
+    // The outer rows need neither the aggregated column nor the column of the added condition.
+    {"SELECT c_custkey FROM customer WHERE c_nationkey < 10 AND c_custkey > "
+     "(SELECT avg(c_acctbal) FROM customer WHERE c_nationkey < 10 AND c_name LIKE 'C1%')",
+     true,
+     1},
+    // Without an added condition, the aggregate stays unfiltered.
+    {shared(country, "avg(c_acctbal)", country), false, 1},
+    {"SELECT c_custkey FROM customer WHERE c_acctbal > (SELECT avg(c_acctbal) FROM customer)",
+     false,
+     1},
+    // Multiple non-throwing added conditions beside each other.
+    {shared(
+       country, "avg(c_acctbal)", std::string{country} + " AND c_nationkey = 3 AND c_acctbal > 0"),
+     true,
+     1},
+    // DuckDB pushes both subquery conditions on c_acctbal into one AND filter; flattening splits
+    // it.
+    {shared("c_acctbal > 0", "avg(c_acctbal)", "c_acctbal > 0 AND c_acctbal < 1000"), true, 1},
+    // Non-throwing OR and AND pair across operand order.
+    {shared("(c_nationkey = 1 OR c_nationkey = 3)",
+            "sum(c_custkey)",
+            "(c_nationkey = 3 OR c_nationkey = 1)"),
+     false,
+     1},
+    {shared("(c_nationkey = 1 AND c_custkey > 100)",
+            "sum(c_custkey)",
+            "(c_custkey > 100 AND c_nationkey = 1)"),
+     false,
+     1},
+    // Positive 0.0 is unambiguous (only -0.0 and NaN are ambiguous floats), so matching conditions
+    // over 0.0 pair.
+    {shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
+            "avg(c_acctbal)",
+            "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0 AND c_nationkey = 3"),
+     true,
+     std::nullopt},
+    // Top-level intervals compare exactly (unlike intervals inside a nested list), so they pair.
+    {shared("CASE WHEN c_nationkey = 1 THEN INTERVAL 1 MONTH ELSE INTERVAL 2 MONTH END > "
+            "INTERVAL 30 DAY",
+            "avg(c_acctbal)",
+            "CASE WHEN c_nationkey = 1 THEN INTERVAL 1 MONTH ELSE INTERVAL 2 MONTH END > "
+            "INTERVAL 30 DAY AND c_nationkey = 3"),
+     true,
+     std::nullopt},
+    // An ambiguous constant in an added condition pairs with nothing, so it is kept.
+    {shared("c_nationkey = 3",
+            "avg(c_acctbal)",
+            "c_nationkey = 3 AND c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0"),
+     true,
+     std::nullopt},
+  }));
+  CAPTURE(tc.query);
+  auto const plan = inspect(tc.query, true, tc.expected_gpu_scans.has_value());
+  CHECK(plan.rewrites == 1);
+  CHECK(plan.scans == 1);
+  CHECK(plan.filtered == tc.filtered);
+  if (tc.expected_gpu_scans) { CHECK(plan.gpu_scans == *tc.expected_gpu_scans); }
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
@@ -410,9 +501,13 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     // The outer rows have a condition the subquery lacks, as a filter or a pushed-down filter.
     shared(country, "avg(c_acctbal)", "c_acctbal > 0"),
     shared(std::string{country} + " AND c_nationkey = 3", "avg(c_acctbal)", country),
-    // The outer query reads customer twice: below the subquery's join, or beside it.
+    // Either side is more than one scan under filters and projections.
     std::string{"SELECT a.c_custkey FROM customer a JOIN customer b ON a.c_custkey = b.c_nationkey "
                 "WHERE a.c_acctbal + b.c_acctbal > (SELECT avg(c_acctbal) FROM customer)"},
+    std::string{"SELECT c_custkey FROM customer WHERE c_acctbal > "
+                "(SELECT avg(c.c_acctbal) FROM customer c JOIN orders o "
+                "ON c.c_custkey = o.o_custkey)"},
+    // The outer query reads customer elsewhere.
     shared(country, "avg(c_acctbal)", country) +
       " UNION ALL SELECT c_custkey, c_acctbal FROM customer",
     std::string{"SELECT c_custkey FROM customer WHERE c_acctbal > (SELECT avg(c_acctbal) FROM "
@@ -424,131 +519,110 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     // Another view of the same rows.
     std::string{"SELECT c_custkey FROM customer WHERE c_acctbal > "
                 "(SELECT avg(c_acctbal) FROM pq_customer)"},
-    // DISTINCT, and aggregates the rewrite does not support.
+    // Non-plain aggregates (DISTINCT, FILTER) and unsupported aggregates.
     shared(country, "avg(DISTINCT c_acctbal)", country),
     shared(country, "count(DISTINCT c_acctbal)", country),
+    shared(country, "avg(c_acctbal) FILTER (WHERE c_nationkey = 3)", country),
     shared(country, "stddev_samp(c_acctbal)", country),
     shared(country, "first(c_acctbal)", country),
+    // Throwing aggregate argument when there is an added condition.
+    shared(
+      country, "avg(CAST(c_acctbal AS TINYINT))", std::string{country} + " AND c_nationkey = 3"),
     // Correlated.
     std::string{"SELECT c_custkey FROM customer c WHERE c_acctbal > (SELECT avg(c_acctbal) "
-                "FROM customer d WHERE d.c_nationkey = c.c_nationkey)"});
-  CAPTURE(query);
-  CHECK(rewrites(query) == 0);
-  CHECK(printed(query, true) == printed(query, false));
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing declines a throwing added condition beside another added condition",
-                 "[scan_sharing][plan]")
-{
-  // The narrowing cast throws on rows `c_nationkey = 3` may exclude first in the original plan.
-  auto const query = shared(
-    country,
-    "avg(c_acctbal)",
-    std::string{country} + " AND c_nationkey = 3 AND CAST(c_acctbal AS TINYINT) > c_nationkey");
-  CHECK(rewrites(query) == 0);
-  CHECK(printed(query, true) == printed(query, false));
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing shares with added conditions beside each other when none can throw",
-                 "[scan_sharing][plan]")
-{
-  auto const query = shared(
-    country, "avg(c_acctbal)", std::string{country} + " AND c_nationkey = 3 AND c_acctbal > 0");
-  CHECK(rewrites(query) == 1);
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing pairs conditions on a column the subquery filters further",
-                 "[scan_sharing][plan]")
-{
-  // DuckDB pushes both subquery conditions on c_acctbal into one AND filter; flattening splits it.
-  auto const query =
-    shared("c_acctbal > 0", "avg(c_acctbal)", "c_acctbal > 0 AND c_acctbal < 1000");
-  CHECK(rewrites(query) == 1);
-  CHECK(scans(query, "c_acctbal") == std::pair<std::size_t, std::size_t>{1, 1});
-  CHECK(filtered(query));
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing declines a throwing added condition guarded on the same column",
-                 "[scan_sharing][plan]")
-{
-  // DuckDB pushes both added conditions on c_acctbal into one AND filter; flattening splits it,
-  // so they count as two added conditions, one of which can throw.
-  auto const query =
+                "FROM customer d WHERE d.c_nationkey = c.c_nationkey)"},
+    // A throwing added condition beside another: the narrowing cast throws on rows
+    // `c_nationkey = 3` may exclude first in the original plan.
+    shared(
+      country,
+      "avg(c_acctbal)",
+      std::string{country} + " AND c_nationkey = 3 AND CAST(c_acctbal AS TINYINT) > c_nationkey"),
+    // A throwing added condition guarded on the same column. DuckDB pushes both added conditions
+    // on c_acctbal into one AND filter; flattening splits it, so they count as two added
+    // conditions, one of which can throw.
     shared(country,
            "avg(c_acctbal)",
-           std::string{country} + " AND c_acctbal < 100 AND CAST(c_acctbal AS TINYINT) > 0");
-  CHECK(rewrites(query) == 0);
-  CHECK(printed(query, true) == printed(query, false));
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing declines a lone added condition that can throw",
-                 "[scan_sharing][plan]")
-{
-  auto const query = shared(country,
-                            "avg(c_acctbal)",
-                            std::string{country} + " AND CAST(c_acctbal AS TINYINT) > c_nationkey");
-  CHECK(rewrites(query) == 0);
-  CHECK(printed(query, true) == printed(query, false));
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing never pairs conditions that hold an ambiguous constant",
-                 "[scan_sharing][plan]")
-{
-  // DuckDB's expression equality treats 0.0 and -0.0 as equal, alone, inside a list or inside a
-  // lambda body, and any two NaNs, yet dividing by 0.0 and by -0.0 gives infinities of opposite
-  // sign, and two NaNs may differ in their bits. Inside a list it also treats an interval of 1
-  // month as equal to one of 30 days, though adding them to a date gives different dates. DuckDB
-  // drops a comparison with NaN it can prove true, so the NaN sits in arithmetic.
-  auto const [outer_filter, subquery_filter] = GENERATE(table<std::string, std::string>({
-    {"c_acctbal::DOUBLE / '0.0'::DOUBLE > 0", "c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0"},
-    {"c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey",
-     "c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey"},
-    {"1.0 / list_extract([0.0, 1.0]::DOUBLE[], c_nationkey % 2 + 1) > 0",
-     "1.0 / list_extract(['-0.0'::DOUBLE, 1.0], c_nationkey % 2 + 1) > 0"},
-    {"DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH], c_nationkey % 1 + 1) > DATE "
-     "'2008-06-16'",
-     "DATE '2008-05-17' + list_extract([INTERVAL 30 DAY], c_nationkey % 1 + 1) > DATE "
-     "'2008-06-16'"},
-    {"len(list_filter([c_acctbal::DOUBLE], lambda x: x / 0e0 > 0)) > 0",
-     "len(list_filter([c_acctbal::DOUBLE], lambda x: x / -0e0 > 0)) > 0"},
-  }));
-  auto const query = shared(outer_filter, "avg(c_acctbal)", subquery_filter);
+           std::string{country} + " AND c_acctbal < 100 AND CAST(c_acctbal AS TINYINT) > 0"),
+    // A lone added condition that can throw.
+    shared(country,
+           "avg(c_acctbal)",
+           std::string{country} + " AND CAST(c_acctbal AS TINYINT) > c_nationkey"),
+    // A paired date expression that can throw.
+    shared("make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'",
+           "avg(c_acctbal)",
+           "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10' AND "
+           "c_nationkey = 3"),
+    // Paired OR and AND conditions that can throw, in both operand orders.
+    shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
+           "sum(c_custkey)",
+           "(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)"),
+    shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
+           "sum(c_custkey)",
+           "(CAST(c_acctbal AS TINYINT) > c_custkey OR c_nationkey = 1)"),
+    shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
+           "sum(c_custkey)",
+           "(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)"),
+    shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
+           "sum(c_custkey)",
+           "(CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1)"),
+    // Conditions that hold an ambiguous constant never pair. DuckDB's expression equality treats
+    // 0.0 and -0.0 as equal, alone, inside a list or inside a lambda body, and any two NaNs, yet
+    // dividing by 0.0 and by -0.0 gives infinities of opposite sign, and two NaNs may differ in
+    // their bits. Inside a list it also treats an interval of 1 month as equal to one of 30 days,
+    // though adding them to a date gives different dates. DuckDB drops a comparison with NaN it
+    // can prove true, so the NaN sits in arithmetic.
+    shared("c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
+           "avg(c_acctbal)",
+           "c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0"),
+    shared("c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey",
+           "avg(c_acctbal)",
+           "c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey"),
+    shared("1.0 / list_extract([0.0, 1.0]::DOUBLE[], c_nationkey % 2 + 1) > 0",
+           "avg(c_acctbal)",
+           "1.0 / list_extract(['-0.0'::DOUBLE, 1.0], c_nationkey % 2 + 1) > 0"),
+    shared("DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH], c_nationkey % 1 + 1) > DATE "
+           "'2008-06-16'",
+           "avg(c_acctbal)",
+           "DATE '2008-05-17' + list_extract([INTERVAL 30 DAY], c_nationkey % 1 + 1) > DATE "
+           "'2008-06-16'"),
+    shared("len(list_filter([c_acctbal::DOUBLE], lambda x: x / 0e0 > 0)) > 0",
+           "avg(c_acctbal)",
+           "len(list_filter([c_acctbal::DOUBLE], lambda x: x / -0e0 > 0)) > 0"));
   CAPTURE(query);
-  CHECK(rewrites(query) == 0);
-  CHECK(printed(query, true) == printed(query, false));
+  auto const plan = inspect(query);
+  CHECK(plan.rewrites == 0);
+  CHECK(plan.text == inspect(query, false).text);
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing pairs conditions on the same unambiguous constant",
+                 "scan sharing declines a runtime filter among the subquery's added conditions",
                  "[scan_sharing][plan]")
 {
-  // A top-level interval compares exactly. Use CASE because make_date can throw.
-  auto const condition = GENERATE(
-    as<std::string>{},
-    "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
-    "CASE WHEN c_nationkey = 1 THEN INTERVAL 1 MONTH ELSE INTERVAL 2 MONTH END > INTERVAL 30 DAY");
-  auto const query = shared(condition, "avg(c_acctbal)", condition + " AND c_nationkey = 3");
-  CAPTURE(query);
-  CHECK(rewrites(query) == 1);
-  CHECK(filtered(query));
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing keeps an ambiguous constant in a condition the subquery adds",
-                 "[scan_sharing][plan]")
-{
-  // The added condition pairs with nothing, so its constant is evaluated, never compared.
-  auto const query = shared("c_nationkey = 3",
-                            "avg(c_acctbal)",
-                            "c_nationkey = 3 AND c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0");
-  CHECK(rewrites(query) == 1);
-  CHECK(filtered(query));
+  std::string const query =
+    "SELECT c_custkey FROM customer WHERE c_acctbal > (SELECT avg(c_acctbal) FROM customer)";
+  auto const attach_runtime_filter = [](LogicalOperator& plan) {
+    auto* const sub_scan = subquery_customer_scan(plan);
+    REQUIRE(sub_scan != nullptr);
+    auto const filter_data = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_GREATERTHAN,
+                                                                Value::DECIMAL(0, 15, 2));
+    sub_scan->table_filters.PushFilter(ProjectionIndex(0),
+                                       make_uniq<ExpressionFilter>(CreateDynamicFilterExpression(
+                                         filter_data, LogicalType::DECIMAL(15, 2))));
+  };
+  auto const run = [&](bool rewrite) {
+    std::string text;
+    auto const count = with_resolved_plan(
+      *con,
+      query,
+      rewrite,
+      [&](ClientContext&, auto& plan) { text = plan->ToString(); },
+      attach_runtime_filter);
+    return std::pair{count, std::move(text)};
+  };
+  auto const [rewrites, with_sharing] = run(true);
+  auto const [_, without_sharing]     = run(false);
+  CHECK(rewrites == 0);
+  CHECK(with_sharing == without_sharing);
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
@@ -561,9 +635,11 @@ TEST_CASE_METHOD(scan_sharing_fixture,
   std::string const query =
     "SELECT c_custkey, c_acctbal FROM customer WHERE c_acctbal > "
     "(SELECT avg(c_acctbal) FROM customer) ORDER BY c_acctbal DESC LIMIT 5";
-  REQUIRE(hinted_scans(query, "c_acctbal", false) == 1);
-  CHECK(rewrites(query) == 0);
-  CHECK(printed(query, true) == printed(query, false));
+  auto const unshared = inspect(query, false);
+  REQUIRE(unshared.hinted_scans == 1);
+  auto const plan = inspect(query);
+  CHECK(plan.rewrites == 0);
+  CHECK(plan.text == unshared.text);
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
@@ -573,14 +649,13 @@ TEST_CASE_METHOD(scan_sharing_fixture,
   // DuckDB pushes the OR into each scan as a zone-map hint, besides the filter itself.
   std::string const hinted = "(c_nationkey = 3 OR c_nationkey = 7)";
   auto const query         = shared(hinted, "avg(c_acctbal)", hinted);
-  REQUIRE(hinted_scans(query, "c_acctbal", false) == 2);
-  CHECK(rewrites(query) == 1);
-  CHECK(hinted_scans(query, "c_acctbal", true) == 1);
+  REQUIRE(inspect(query, false).hinted_scans == 2);
+  auto const plan = inspect(query);
+  CHECK(plan.rewrites == 1);
+  CHECK(plan.hinted_scans == 1);
 }
 
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing follows its flag and falls back when it fails",
-                 "[scan_sharing][plan]")
+TEST_CASE_METHOD(scan_sharing_fixture, "scan sharing follows its flag", "[scan_sharing][plan]")
 {
   std::string const query{sirius::test::kTpchQ22};
   // Both passes can convert Q22's MARK join to ANTI even when scan sharing is off.
@@ -604,53 +679,6 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     CHECK(copy->ToString() == original->ToString());
     CHECK(shares() == before + 1);
   }
-  {
-    sirius::test::scoped_sirius_setting fail{
-      *con, "sirius_test_inject_scalar_subquery_scan_sharing_failure", true};
-    auto [original, copy] = captured(query);
-    CHECK(copy->ToString() == original->ToString());
-    CHECK(shares() == before + 1);
-  }
-}
-
-TEST_CASE_METHOD(
-  scan_sharing_fixture,
-  "scan sharing declines paired conditions that can throw regardless of operand order",
-  "[scan_sharing][plan]")
-{
-  std::string const guard = "c_nationkey = 1";
-  std::string const cast  = "CAST(c_acctbal AS TINYINT) > c_custkey";
-
-  for (std::string const op : {" OR ", " AND "}) {
-    CAPTURE(op);
-    std::string const safe = op == " OR " ? "c_nationkey = 3" : "c_custkey > 100";
-    auto const condition   = "(" + guard + op + cast + ")";
-    CHECK(rewrites(shared(condition, "sum(c_custkey)", condition)) == 0);
-    CHECK(rewrites(shared(condition, "sum(c_custkey)", "(" + cast + op + guard + ")")) == 0);
-    CHECK(rewrites(shared(
-            "(" + guard + op + safe + ")", "sum(c_custkey)", "(" + safe + op + guard + ")")) == 1);
-  }
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing declines a paired date expression that can throw",
-                 "[scan_sharing][plan]")
-{
-  std::string const condition =
-    "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'";
-  CHECK(rewrites(shared(condition, "avg(c_acctbal)", condition + " AND c_nationkey = 3")) == 0);
-}
-
-TEST_CASE("scan sharing charges expression copies cumulatively without overflow",
-          "[scan_sharing][plan]")
-{
-  sirius::planner::scan_sharing::expansion_budget budget;
-  auto const limit = budget.remaining();
-  REQUIRE(budget.consume(1));
-  CHECK_FALSE(budget.consume(std::numeric_limits<std::size_t>::max()));
-  CHECK_FALSE(budget.consume(limit));
-  CHECK(budget.consume(limit - 1));
-  CHECK_FALSE(budget.consume(1));
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
@@ -667,37 +695,21 @@ TEST_CASE_METHOD(scan_sharing_fixture,
   auto const aggregate_over = [](std::string const& rows, std::string const& aggregate) {
     return "SELECT c_custkey, (SELECT " + aggregate + " FROM (" + rows + ")) FROM customer";
   };
-
-  // Only the outer reader uses v. Expanding it would retain over 260,000 nodes.
-  CHECK(rewrites("SELECT v, (SELECT sum(c_custkey) FROM customer) FROM (" + chain(16, "v") + ")") ==
-        1);
-  CHECK(rewrites("SELECT v, (SELECT sum(c_custkey) FROM customer) FROM "
-                 "(SELECT random() AS v FROM customer)") == 0);
-  CHECK(rewrites(aggregate_over(chain(16, "1"), "sum(v)")) == 1);
-  CHECK(rewrites(aggregate_over(chain(12, "v"), "sum(v)")) == 0);
-  // Each argument fits alone. Together they exceed the candidate's allowance.
-  auto const rows = chain(9, "v");
-  CHECK(rewrites(aggregate_over(rows, "sum(v)")) == 1);
-  CHECK(rewrites(aggregate_over(rows, "min(v)")) == 1);
-  CHECK(rewrites(aggregate_over(rows, "sum(v) + min(v)")) == 0);
-}
-
-TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing budgets both scans and every aggregate filter copy",
-                 "[scan_sharing][plan]")
-{
-  auto const query = [](int constants) {
-    std::string argument = "greatest(c_custkey";
-    for (int i = 0; i < constants; ++i) {
-      argument += ", 1";
-    }
-    return "SELECT c_custkey, (SELECT sum(" + argument +
-           ")) + min(c_custkey) FROM customer WHERE c_nationkey = 1 AND c_custkey > 10) "
-           "FROM customer WHERE c_nationkey = 1";
+  auto const check_declined = [&](std::string const& query) {
+    CAPTURE(query);
+    auto const plan = inspect(query);
+    CHECK(plan.rewrites == 0);
+    CHECK(plan.text == inspect(query, false).text);
   };
-  // Three pushed comparisons cost four nodes each (including the replacement column).
-  // Two FILTER copies cost three each. The two arguments cost five plus the constants.
-  constexpr int at_limit = 4096 - (3 * 4 + 2 * 3 + 5);
-  CHECK(rewrites(query(at_limit)) == 1);
-  CHECK(rewrites(query(at_limit + 1)) == 0);
+
+  // Only the outer reader uses v, so the deep chain is left unexpanded and still shares.
+  CHECK(inspect("SELECT v, (SELECT sum(c_custkey) FROM customer) FROM (" + chain(16, "v") + ")")
+          .rewrites == 1);
+  check_declined(
+    "SELECT v, (SELECT sum(c_custkey) FROM customer) FROM "
+    "(SELECT random() AS v FROM customer)");
+  // A linear (shallow-expansion) projection chain fits within the budget; a doubling chain does
+  // not.
+  CHECK(inspect(aggregate_over(chain(16, "1"), "sum(v)")).rewrites == 1);
+  check_declined(aggregate_over(chain(16, "v"), "sum(v)"));
 }

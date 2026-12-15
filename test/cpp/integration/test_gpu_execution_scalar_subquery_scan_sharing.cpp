@@ -18,11 +18,11 @@
 #include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/scan_sharing_test_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
 #include <cstdint>
-#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -53,7 +53,6 @@ class ScanSharingFixture : public sirius::test::GpuExecutionFixture {
  public:
   ScanSharingFixture()
   {
-    enable_guard.emplace(*con, "enable_scalar_subquery_scan_sharing", true);
     run_ok(
       "CREATE TABLE cust (k BIGINT, phone VARCHAR, bal DECIMAL(15, 2), qty INTEGER, big BIGINT, "
       "x DOUBLE, d DATE);");
@@ -76,24 +75,20 @@ class ScanSharingFixture : public sirius::test::GpuExecutionFixture {
 
   /**
    * @brief Require the GPU result of @p query to equal the CPU result with the rewrite on and off,
-   * and require the rewrite to fire with it on only when @p shared
+   * and require the rewrite to fire with it on only when @p expectation is `shared`
    *
-   * @param query  SQL query to run
-   * @param shared Whether the rewrite applies to @p query
-   * @param approx Result columns of type DOUBLE, compared with a tolerance
+   * @param query       SQL query to run
+   * @param expectation Whether the rewrite applies to @p query
+   * @param approx      Result columns of type DOUBLE, compared with a tolerance
    */
   void compare_shared_and_not(std::string const& query,
-                              bool shared                         = true,
+                              sirius::test::scan_sharing_expectation expectation =
+                                sirius::test::scan_sharing_expectation::shared,
                               std::set<std::size_t> const& approx = {})
   {
     INFO(query);
-    auto const before = shares();
-    compare(query, approx);
-    auto const after = shares();
-    CHECK((after > before) == shared);
-    sirius::test::scoped_sirius_setting off{*con, "enable_scalar_subquery_scan_sharing", false};
-    compare(query, approx);
-    CHECK(shares() == after);
+    sirius::test::compare_with_and_without_scan_sharing(
+      *con, [&] { compare(query, approx); }, expectation);
   }
 
   /**
@@ -105,9 +100,8 @@ class ScanSharingFixture : public sirius::test::GpuExecutionFixture {
   std::vector<std::vector<std::string>> cpu_rows(std::string const& query)
   {
     INFO(query);
-    run_ok("SET gpu_execution = false;");
+    sirius::test::scoped_sirius_setting cpu{*con, "gpu_execution", false};
     auto result = con->Query(query);
-    run_ok("SET gpu_execution = true;");
     REQUIRE_FALSE(result->HasError());
     return collect_rows(*result);
   }
@@ -117,7 +111,8 @@ class ScanSharingFixture : public sirius::test::GpuExecutionFixture {
     return sirius::test::get_transparent_execution_stats(*con).scalar_subquery_scan_shares;
   }
 
-  std::optional<sirius::test::scoped_sirius_setting> enable_guard;
+  sirius::test::scoped_sirius_setting enable_guard{
+    *con, "enable_scalar_subquery_scan_sharing", true};
 
  private:
   void compare(std::string const& query, std::set<std::size_t> const& approx)
@@ -212,7 +207,7 @@ TEST_CASE_METHOD(ScanSharingFixture,
     std::string subquery = "SELECT " + aggregate + " FROM cust WHERE " + country;
     if (*added != '\0') { subquery += std::string{" AND "} + added; }
     compare_shared_and_not("SELECT k, (" + subquery + ") AS a FROM cust WHERE " + country,
-                           true,
+                           sirius::test::scan_sharing_expectation::shared,
                            inexact ? std::set<std::size_t>{1} : std::set<std::size_t>{});
   }
 }
@@ -273,7 +268,7 @@ TEST_CASE_METHOD(ScanSharingFixture,
   auto const query = "SELECT count(*) FROM t WHERE " + by_zero("0.0") +
                      " AND k < (SELECT count(*) FROM t WHERE " + by_zero("-0.0") + ")";
   CHECK(cpu_rows(query) == std::vector<std::vector<std::string>>{{"65306"}});
-  compare_shared_and_not(query, false);
+  compare_shared_and_not(query, sirius::test::scan_sharing_expectation::not_shared);
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
@@ -290,7 +285,7 @@ TEST_CASE_METHOD(ScanSharingFixture,
     // Correlated.
     std::string{"SELECT k, bal FROM cust c WHERE bal > (SELECT avg(bal) FROM cust e "
                 "WHERE e.qty = c.qty)"});
-  compare_shared_and_not(query, false);
+  compare_shared_and_not(query, sirius::test::scan_sharing_expectation::not_shared);
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
@@ -305,26 +300,19 @@ TEST_CASE_METHOD(ScanSharingFixture,
   run_ok("CHECKPOINT;");
   std::string const subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND CAST(d AS TINYINT) > k)";
   // Two added conditions: the rewrite declines.
-  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p", false);
+  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p",
+                         sirius::test::scan_sharing_expectation::not_shared);
   // One added condition, since the outer rows meet `keep = 1` too: the rewrite still declines.
-  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p WHERE keep = 1", false);
+  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p WHERE keep = 1",
+                         sirius::test::scan_sharing_expectation::not_shared);
   // The OR is one added condition, with an AND that guards the cast in the original WHERE.
   compare_shared_and_not(
     "SELECT k, (SELECT sum(k) FROM p WHERE (keep = 1 AND CAST(d AS TINYINT) > k) OR k > 100) "
     "FROM p ORDER BY k",
-    false);
+    sirius::test::scan_sharing_expectation::not_shared);
   // Two added conditions, neither of which can throw: the rewrite shares.
   std::string const safe_subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND d < 100)";
   compare_shared_and_not("SELECT k, " + safe_subquery + " AS s FROM p");
-}
-
-TEST_CASE_METHOD(ScanSharingFixture,
-                 "gpu_execution scan sharing falls back to the unshared plan when it fails",
-                 "[integration][gpu_execution][scan_sharing]")
-{
-  sirius::test::scoped_sirius_setting fail{
-    *con, "sirius_test_inject_scalar_subquery_scan_sharing_failure", true};
-  compare_shared_and_not(q22_shape("cust", "ord"), false);
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,

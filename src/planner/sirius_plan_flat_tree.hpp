@@ -21,7 +21,9 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <concepts>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -115,6 +117,24 @@ bool same_source(duckdb::ClientContext& context,
 bool same_rows(duckdb::ClientContext& context, leaf const& a, leaf const& b);
 
 std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expression);
+
+namespace detail {
+bool visit_lambda_children(duckdb::Expression const& expression,
+                           bool (*visit)(duckdb::Expression const&, void const*),
+                           void const* state);
+}  // namespace detail
+
+/// Visit every expression attached to a lambda node that `ExpressionIterator::EnumerateChildren`
+/// skips: a `BoundLambdaExpression`'s body and captures, or a lambda function's bind-data body.
+/// Stops early and returns false as soon as @p visit returns false.
+template <std::predicate<duckdb::Expression const&> Visit>
+bool visit_lambda_children(duckdb::Expression const& expression, Visit const& visit)
+{
+  auto const call = [](duckdb::Expression const& child, void const* state) {
+    return (*static_cast<Visit const*>(state))(child);
+  };
+  return detail::visit_lambda_children(expression, call, std::addressof(visit));
+}
 
 /// Whether @p a and @p b are the same expression: equal (`Expression::Equals`) and holding no
 /// ambiguous constant, that is a float `-0.0` or NaN, or an interval inside a nested constant;

@@ -1011,6 +1011,7 @@ class SiriusContext : public ClientContextState {
 
   /// \brief Record @p count scalar aggregate subqueries computed from the outer query's scan.
   void record_scalar_subquery_scan_shares(uint64_t count) noexcept;
+
   /// \brief Record @p count pairs of equal joins computed once, as a materialized CTE.
   void record_equal_join_shares(uint64_t count) noexcept;
   /// \brief Record @p count IN subqueries whose aggregates the outer query reuses.

@@ -35,7 +35,6 @@ namespace duckdb {
 class BoundAggregateExpression;
 class LogicalCTERef;
 class LogicalGet;
-class LogicalProjection;
 }  // namespace duckdb
 
 /**
@@ -45,48 +44,12 @@ class LogicalProjection;
  * - `reuse_delim_rows_for_subquery_aggregates`
  * - `rewrite_correlated_inequality_exists`
  * - `share_scans_with_scalar_subqueries`
- * use these helpers to peel a subquery down to its scan, re-address expressions between scans of
- * one table, match a subquery's conditions to the outer query's, and materialize rows in a CTE that
- * several readers scan. Like those rewrites, every helper works on DuckDB's optimized, unresolved
- * plan, where expressions read columns through `ColumnBinding`s.
+ * use these helpers to re-address the columns an expression reads, match a subquery's conditions to
+ * the outer query's, and materialize rows in a CTE that several readers scan. Like those rewrites,
+ * every helper works on DuckDB's optimized, unresolved plan, where expressions read columns through
+ * `ColumnBinding`s.
  */
 namespace sirius::planner::rewrite {
-
-/**
- * @brief Follow a column down through projections that pass it through unchanged
- *
- * @param projections Projections the column passes through, outermost first
- * @param binding     Column read above the outermost projection
- * @return The column below the innermost projection, or nothing when a projection computes the
- *         column rather than passing it through
- */
-std::optional<duckdb::ColumnBinding> see_through(
-  std::vector<duckdb::LogicalProjection const*> const& projections, duckdb::ColumnBinding binding);
-
-/**
- * @brief A subquery's scan with its filters peeled off, as `peel_scan` finds it
- */
-struct peeled_scan {
-  duckdb::LogicalGet* get = nullptr;  ///< The scan
-  duckdb::unique_ptr<duckdb::LogicalOperator>* get_owner =
-    nullptr;  ///< The slot of the plan that holds 'get'
-  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>
-    predicates;  ///< The conditions on the scan's rows
-  std::vector<duckdb::LogicalProjection const*>
-    projections;  ///< The projections above the scan, outermost first
-};
-
-/**
- * @brief Peel filters and plain-column projections from a subtree down to its scan
- *
- * The plan is left unchanged; the peeled filters are copied into the result.
- *
- * @param root Slot holding the root of the subtree
- * @return The scan and its conditions, or nothing when an operator other than a filter or a
- *         projection lies above the scan, or when a condition cannot be expressed over the scan's
- *         own columns
- */
-std::optional<peeled_scan> peel_scan(duckdb::unique_ptr<duckdb::LogicalOperator>& root);
 
 /**
  * @brief Find, or add, the slot of a scan that outputs a base-table column
@@ -95,16 +58,7 @@ std::optional<peeled_scan> peel_scan(duckdb::unique_ptr<duckdb::LogicalOperator>
  * @param[in]     base Base-table column to read
  * @return The slot of @p get that outputs @p base
  */
-duckdb::idx_t widen(duckdb::LogicalGet& get, duckdb::idx_t base);
-
-/**
- * @brief Whether every column an expression reads is a plain base-table column of one scan
- *
- * @param expression Expression to inspect
- * @param get        Scan the expression should read from
- * @return True when every column @p expression reads is a plain base-table column of @p get
- */
-bool reads_only(duckdb::Expression const& expression, duckdb::LogicalGet const& get);
+[[nodiscard]] duckdb::idx_t ensure_scan_column(duckdb::LogicalGet& get, duckdb::idx_t base);
 
 /**
  * @brief A callable that maps a column an expression reads to the column to read instead
@@ -125,8 +79,8 @@ concept column_rebinder =
  * @param rebind     Maps each column read to its replacement
  * @return @p expression reading the replacement columns, or null when a column has no replacement
  */
-duckdb::unique_ptr<duckdb::Expression> rebind_columns(
-  duckdb::unique_ptr<duckdb::Expression> expression, column_rebinder auto&& rebind)
+[[nodiscard]] duckdb::unique_ptr<duckdb::Expression> rebind_columns(
+  duckdb::unique_ptr<duckdb::Expression> expression, column_rebinder auto rebind)
 {
   bool rebound = true;
   duckdb::ExpressionIterator::VisitExpressionClassMutable(
@@ -141,31 +95,6 @@ duckdb::unique_ptr<duckdb::Expression> rebind_columns(
 }
 
 /**
- * @brief Re-address an expression from one scan of a table onto another scan of that table
- *
- * Each column read keeps its base-table column.
- *
- * @param[in]     expression Expression that satisfies `reads_only` for @p from
- * @param[in]     from       Scan @p expression reads
- * @param[in,out] to         Scan to read instead, widened with any base-table column it does not
- * read yet
- * @return The re-addressed expression
- */
-duckdb::unique_ptr<duckdb::Expression> move_onto(duckdb::unique_ptr<duckdb::Expression> expression,
-                                                 duckdb::LogicalGet const& from,
-                                                 duckdb::LogicalGet& to);
-
-/**
- * @brief Apply a boolean operator, such as `IS NULL` or `NOT`, to one operand
- *
- * @param type    Operator to apply
- * @param operand Its operand
- * @return The boolean operator expression
- */
-duckdb::unique_ptr<duckdb::Expression> unary(duckdb::ExpressionType type,
-                                             duckdb::unique_ptr<duckdb::Expression> operand);
-
-/**
  * @brief Combine two conditions with `AND` or `OR`
  *
  * A null @p a yields @p b alone, so that a conjunction can be accumulated starting from null.
@@ -175,9 +104,10 @@ duckdb::unique_ptr<duckdb::Expression> unary(duckdb::ExpressionType type,
  * @param b    Second condition
  * @return The combined condition
  */
-duckdb::unique_ptr<duckdb::Expression> combine_conditions(duckdb::ExpressionType type,
-                                                          duckdb::unique_ptr<duckdb::Expression> a,
-                                                          duckdb::unique_ptr<duckdb::Expression> b);
+[[nodiscard]] duckdb::unique_ptr<duckdb::Expression> combine_conditions(
+  duckdb::ExpressionType type,
+  duckdb::unique_ptr<duckdb::Expression> a,
+  duckdb::unique_ptr<duckdb::Expression> b);
 
 /**
  * @brief The aggregate an expression computes, when it is an aggregate without DISTINCT, a FILTER
@@ -186,7 +116,8 @@ duckdb::unique_ptr<duckdb::Expression> combine_conditions(duckdb::ExpressionType
  * @param expression Expression to inspect
  * @return The aggregate, or null when @p expression is not such an aggregate
  */
-duckdb::BoundAggregateExpression const* plain_aggregate(duckdb::Expression const& expression);
+[[nodiscard]] duckdb::BoundAggregateExpression const* plain_aggregate(
+  duckdb::Expression const& expression);
 
 /**
  * @brief Pair each condition of one set with a distinct, same condition of another
@@ -200,7 +131,7 @@ duckdb::BoundAggregateExpression const* plain_aggregate(duckdb::Expression const
  * @return Per condition of `superset`, whether it was paired, so that the unpaired ones are the
  * conditions `superset` adds; or nothing when a condition of `subset` has no pair
  */
-std::optional<std::vector<bool>> match_predicates(
+[[nodiscard]] std::optional<std::vector<bool>> match_predicates(
   std::span<duckdb::unique_ptr<duckdb::Expression> const> subset,
   std::span<duckdb::unique_ptr<duckdb::Expression> const> superset);
 
@@ -215,10 +146,11 @@ std::optional<std::vector<bool>> match_predicates(
  * @param name_prefix Column names are this prefix followed by the column's position
  * @return The CTE scan
  */
-duckdb::unique_ptr<duckdb::LogicalCTERef> cte_scan(duckdb::TableIndex scan_index,
-                                                   duckdb::TableIndex cte_index,
-                                                   duckdb::LogicalOperator const& rows,
-                                                   std::string_view name_prefix);
+[[nodiscard]] duckdb::unique_ptr<duckdb::LogicalCTERef> cte_scan(
+  duckdb::TableIndex scan_index,
+  duckdb::TableIndex cte_index,
+  duckdb::LogicalOperator const& rows,
+  std::string_view name_prefix);
 
 /**
  * @brief Materialize rows in a CTE read by the `cte_scan`s of a consumer
@@ -232,7 +164,7 @@ duckdb::unique_ptr<duckdb::LogicalCTERef> cte_scan(duckdb::TableIndex scan_index
  * @param consumer    Plan that reads the rows; it must hold every scan of the CTE
  * @return The CTE operator
  */
-duckdb::unique_ptr<duckdb::LogicalOperator> materialize(
+[[nodiscard]] duckdb::unique_ptr<duckdb::LogicalOperator> materialize(
   std::string_view name_prefix,
   duckdb::TableIndex cte_index,
   duckdb::unique_ptr<duckdb::LogicalOperator> definition,

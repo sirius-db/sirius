@@ -17,13 +17,12 @@
 #include "planner/sirius_plan_scalar_subquery_scan_sharing.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -39,10 +38,12 @@
 #include "planner/sirius_plan_rewrite_utils.hpp"
 
 #include <algorithm>
+#include <concepts>
 #include <map>
 #include <optional>
 #include <ranges>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace sirius::planner {
@@ -140,60 +141,105 @@ duckdb::LogicalAggregate* scalar_aggregate(LogicalOperator& op)
 }
 
 //===----------Expansion Budget----------===//
-using scan_sharing::expansion_budget;
+/**
+ * @brief A budget for the number of expression nodes that the optimizer may copy while it explores
+ * one candidate join for scan sharing
+ *
+ * Two techniques bound the expansion of the plan tree:
+ *  - selective resolution: refuse to expand expressions that are not needed to determine the
+ * validity of any potential scan sharing
+ *  - expansion budget (this): bound the total number of nodes copied for one candidate join
+ *
+ * @invariant Both scans and all aggregate filters share one budget per candidate. Each successful
+ * call to `consume` permanently deducts its charge. A failed call leaves the balance unchanged.
+ * The matcher discards the candidate on failure, so earlier charges never need to be rolled back.
+ */
+class expansion_budget {
+  static constexpr std::size_t default_budget = 4096;
 
-/// Expanded node count per binding. Zero marks a validated projection we never substitute.
-using column_sizes = duckdb::column_binding_map_t<std::size_t>;
+ public:
+  /**
+   * @brief Consume a number of expression nodes from the budget.
+   * @param nodes The number of nodes to consume.
+   * @return True if the nodes were consumed, false if @p nodes exceeds the remaining budget.
+   */
+  [[nodiscard]] bool consume(std::size_t nodes) noexcept
+  {
+    if (nodes > remaining_) { return false; }
+    remaining_ -= nodes;
+    return true;
+  }
+
+  /**
+   * @brief Get the number of expression nodes remaining in the budget.
+   * @return The number of nodes remaining.
+   */
+  [[nodiscard]] std::size_t remaining() const noexcept { return remaining_; }
+
+ private:
+  std::size_t remaining_ = default_budget;
+};
+
+/// Expanded node count per binding. `std::nullopt` marks a validated projection never substituted.
+using column_sizes = duckdb::column_binding_map_t<std::optional<std::size_t>>;
 
 /**
- * @brief Charge the expansion budget for copying an expression and, when requested,
- *        substituting its column references with their resolved definitions.
+ * @brief Charge the expansion budget for copying @p expression @p copies times without column
+ *        substitution
  *
- * Walks the expression tree without allocating copies. When @p sizes is provided,
- * each column reference incurs the additional cost of copying its resolved
- * definition, matching the substitutions performed by @c flat::resolve.
- *
- * Lambda bodies and captures contribute to the copy cost but are excluded from
- * column substitution, consistent with DuckDB's expression traversal.
+ * Walks the expression tree without allocating copies, including lambda bodies and captures.
  *
  * @param expression Expression whose copy cost is charged against @p budget.
- * @param budget Remaining expression-node budget for the scan-sharing candidate.
- * @param sizes Expanded node count for each resolved column binding, or @c nullptr
- *        when copying the expression without column substitution.
- * @param copies Number of identical expression copies to account for. Must be one
- *        when @p sizes is provided.
- * @return True if the expression fits within the remaining budget and all required
- *         column bindings have been resolved, false otherwise.
+ * @param budget     Remaining expression-node budget for the scan-sharing candidate.
+ * @param copies     Number of identical expression copies to account for.
+ * @return True if the copies fit within the remaining budget, false otherwise.
  */
-bool charge_expression(Expression const& expression,
-                       expansion_budget& budget,
-                       column_sizes const* sizes = nullptr,
-                       std::size_t copies        = 1)
+bool charge_copy(Expression const& expression, expansion_budget& budget, std::size_t copies = 1)
 {
   if (!budget.consume(copies)) { return false; }
-  if (sizes && is_column(expression)) {
-    auto const it = sizes->find(binding_of(expression));
-    return it != sizes->end() && it->second != 0 && budget.consume(it->second);
-  }
-  // DuckDB copies lambda bodies and captures but skips them during column substitution.
-  if (expression.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
-    auto const& lambda = expression.Cast<duckdb::BoundLambdaExpression>();
-    return charge_expression(*lambda.LambdaExpr(), budget, nullptr, copies) &&
-           std::ranges::all_of(lambda.Captures(), [&](auto const& capture) {
-             return charge_expression(*capture, budget, nullptr, copies);
-           });
-  }
-  if (expression.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-    auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
-    if (auto const* lambda =
-          dynamic_cast<duckdb::LambdaFunctionData const*>(function.BindInfo().get())) {
-      auto const body = lambda->GetLambdaExpression();
-      if (body && !charge_expression(*body, budget, nullptr, copies)) { return false; }
-    }
+  if (!visit_lambda_children(
+        expression, [&](Expression const& child) { return charge_copy(child, budget, copies); })) {
+    return false;
   }
   bool fits = true;
   duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
-    fits = fits && charge_expression(child, budget, sizes, copies);
+    fits = fits && charge_copy(child, budget, copies);
+  });
+  return fits;
+}
+
+/**
+ * @brief Charge the expansion budget for copying @p expression and substituting its column
+ *        references with their resolved definitions
+ *
+ * Walks the expression tree without allocating copies. Each column reference incurs the additional
+ * cost of copying its resolved definition, matching the substitutions performed by `flat::resolve`.
+ * Lambda bodies and captures contribute to the copy cost without column substitution, matching
+ * DuckDB's expression traversal.
+ *
+ * @param expression Expression whose resolution cost is charged against @p budget.
+ * @param budget     Remaining expression-node budget for the scan-sharing candidate.
+ * @param sizes      Expanded node count for each resolved column binding.
+ * @return True if the expression fits within the remaining budget and every required column binding
+ *         has been resolved, false otherwise.
+ */
+bool charge_resolve(Expression const& expression,
+                    expansion_budget& budget,
+                    column_sizes const& sizes)
+{
+  if (!budget.consume(1)) { return false; }
+  if (is_column(expression)) {
+    auto const it = sizes.find(binding_of(expression));
+    return it != sizes.end() && it->second.has_value() && budget.consume(*it->second);
+  }
+  // DuckDB copies lambda bodies and captures but skips them during column substitution.
+  if (!visit_lambda_children(expression,
+                             [&](Expression const& child) { return charge_copy(child, budget); })) {
+    return false;
+  }
+  bool fits = true;
+  duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
+    fits = fits && charge_resolve(child, budget, sizes);
   });
   return fits;
 }
@@ -202,8 +248,8 @@ bool charge_expression(Expression const& expression,
  * @brief Charge the expansion budget for converting a scan's pushed-down filters
  *        into expressions over base-table columns.
  *
- * DuckDB's @c ExpressionFilter::ToExpression copies each filter expression and
- * replaces every @c BOUND_REF with a copy of the corresponding column expression.
+ * DuckDB's `ExpressionFilter::ToExpression` copies each filter expression and
+ * replaces every `BOUND_REF` with a copy of the corresponding column expression.
  * Both operations are charged against @p budget before the scan is flattened.
  *
  * Filters whose expansion cost cannot be determined disqualify the candidate
@@ -220,7 +266,7 @@ bool charge_scan_filters(duckdb::LogicalGet const& scan, expansion_budget& budge
     auto const& filter = entry.Filter();
     if (filter.filter_type != duckdb::TableFilterType::EXPRESSION_FILTER) { return false; }
     auto const& expr = filter.Cast<duckdb::ExpressionFilter>().expr;
-    if (!expr || !charge_expression(*expr, budget)) { return false; }
+    if (!expr || !charge_copy(*expr, budget)) { return false; }
     bool fits = true;
     duckdb::ExpressionIterator::VisitExpressionClass(
       *expr, ExpressionClass::BOUND_REF, [&](Expression const&) {
@@ -236,7 +282,7 @@ bool charge_aggregate_filters(shareable_subquery const& match, expansion_budget&
 {
   auto const copies = match.aggregate->expressions.size();
   for (std::size_t i = 0; i < match.added_conditions.size(); ++i) {
-    if (!charge_expression(*match.added_conditions[i], budget, nullptr, copies)) { return false; }
+    if (!charge_copy(*match.added_conditions[i], budget, copies)) { return false; }
     if (i > 0 && (!budget.consume(1) || !budget.consume(copies))) { return false; }
   }
   return true;
@@ -262,7 +308,7 @@ bool charge_aggregate_filters(shareable_subquery const& match, expansion_budget&
  * @param subquery Subquery whose aggregate arguments are resolved and stored during
  *        flattening, or nullptr when flattening the outer side.
  * @param budget Remaining expression-node budget for the scan-sharing candidate.
- * @return The flattened scan, or @c std::nullopt if the subtree is unsupported,
+ * @return The flattened scan, or `std::nullopt` if the subtree is unsupported,
  *         an expression cannot be resolved safely, or the budget is exhausted.
  */
 std::optional<flat_tree> flatten_scan(LogicalOperator& op,
@@ -309,11 +355,11 @@ std::optional<flat_tree> flatten_scan(LogicalOperator& op,
   }
   column_sizes sizes;
   for (auto const& [binding, value] : tree.columns) {
-    sizes.emplace(binding, 1);
+    sizes.emplace(binding, std::size_t{1});
   }
 
   auto const expand = [&](Expression const& expr) -> unique_ptr<Expression> {
-    if (!charge_expression(expr, budget, &sizes)) { return nullptr; }
+    if (!charge_resolve(expr, budget, sizes)) { return nullptr; }
     return resolve(expr, tree);
   };
 
@@ -336,7 +382,7 @@ std::optional<flat_tree> flatten_scan(LogicalOperator& op,
             !std::ranges::all_of(inputs, [&](auto input) { return sizes.contains(input); })) {
           return std::nullopt;
         }
-        sizes.emplace(binding, 0);
+        sizes.emplace(binding, std::nullopt);
         continue;
       }
       auto const before = budget.remaining();
@@ -380,132 +426,106 @@ bool reads_runtime_filter(Expression const& expression)
   return found;
 }
 
-/**
- * @brief Count the scans in a plan that read the same view of the same source as a given scan
- *
- * @param context Client context of the query
- * @param op      Root of the plan to search
- * @param scan    Scan whose source to look for
- * @param skip    Subtree of the plan to leave out of the search
- * @return The number of scans of the source of @p scan in @p op outside @p skip
- */
-std::size_t scans_of_source(duckdb::ClientContext& context,
-                            LogicalOperator const& op,
-                            duckdb::LogicalGet const& scan,
-                            LogicalOperator const& skip)
+/// Per scan of a plan, the number of the plan's scans, itself included, that read the same view of
+/// the same source.
+using source_scan_counts = std::unordered_map<duckdb::LogicalGet const*, std::size_t>;
+
+void collect_scans(LogicalOperator const& op, std::vector<duckdb::LogicalGet const*>& scans)
 {
-  if (&op == &skip) { return 0; }
-  std::size_t found = op.type == LogicalOperatorType::LOGICAL_GET &&
-                          same_source(context, op.Cast<duckdb::LogicalGet>(), scan)
-                        ? 1
-                        : 0;
-  for (auto const& child : op.children) {
-    found += scans_of_source(context, *child, scan, skip);
+  if (op.type == LogicalOperatorType::LOGICAL_GET) {
+    scans.push_back(&op.Cast<duckdb::LogicalGet>());
   }
-  return found;
+  for (auto const& child : op.children) {
+    collect_scans(*child, scans);
+  }
 }
 
 /**
- * @brief Decide whether the subquery joined by @p join can read its rows from the outer scan joined
- *        beside it
- *
- * Let T be the scan on the outer side of the join, with conditions P, and let the subquery's
- * ungrouped aggregate read a scan of the same view of the same table with conditions Q. When every
- * condition of P is also one of Q, the subquery's rows are T's rows that satisfy P (the outer
- * side's rows, R), narrowed by the conditions of Q that are not in P (the added conditions).
- * Aggregating R with the added conditions as `FILTER` clauses then gives the subquery's result.
- * Both sides must be a scan under filters and projections only: an outer side that joins further
- * tables, or reads T twice, does not hold R. The rest of the plan must not read T's view either, so
- * that the rewrite applies only to a query that reads T once outside the subquery.
+ * @brief Count, for each scan of a plan, the scans that read the same view of the same source
  *
  * @param context Client context of the query
- * @param root    Root of the plan that holds @p join
- * @param join    Inner join or cross product of the outer scan and the subquery
- * @return The subquery and what its aggregate reads, or `std::nullopt` when the subquery cannot
- * read the outer scan's rows
+ * @param plan    Root of the plan
+ * @return The count per scan of @p plan
  */
-std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext& context,
-                                                           LogicalOperator const& root,
-                                                           LogicalOperator& join)
+source_scan_counts count_scans_per_source(duckdb::ClientContext& context,
+                                          LogicalOperator const& plan)
 {
-  bool const inner =
-    join.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
-    (join.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-     join.Cast<duckdb::LogicalComparisonJoin>().join_type == duckdb::JoinType::INNER);
-  if (!inner || join.children.size() != 2) { return std::nullopt; }
-  for (std::size_t side = 0; side < 2; ++side) {
-    auto* const aggregate = scalar_aggregate(*join.children[side]);
-    if (!aggregate) { continue; }
-    expansion_budget budget;
-    auto const outer = flatten_scan(*join.children[1 - side], nullptr, budget);
-    if (!outer) { continue; }
-    // optional_filters_covered copies the outer hints to rebind them to the subquery scan.
-    if (!std::ranges::all_of(outer->leaves[0].optional_filters,
-                             [&](auto const& hint) { return charge_expression(*hint, budget); })) {
-      continue;
-    }
-    shareable_subquery result{.outer_child = 1 - side, .aggregate = aggregate};
-    auto sub = flatten_scan(*aggregate->children[0], &result, budget);
-    if (!sub || !same_rows(context, outer->leaves[0], sub->leaves[0]) ||
-        scans_of_source(context,
-                        root,
-                        outer->leaves[0].op->Cast<duckdb::LogicalGet>(),
-                        *aggregate->children[0]) != 1) {
-      continue;
-    }
-    // A hint on the outer scan may skip rows the subquery needs, so it must be one of the
-    // subquery scan's hints or the rewrite declines: the scan of the shared rows carries only hints
-    // the subquery's scan carries too. A hint only the subquery's scan carries skips only rows it
-    // does not need, so the shared rows may keep them.
-    // The shared rows ignore `LogicalGet::dynamic_filters` from DuckDB's join filter pushdown: safe
-    // while Sirius never reads them and its runtime filters enter only `__duckdb_delim_N` CTEs.
-    if (!optional_filters_covered(*outer, 0, *sub, 0)) { continue; }
-    // DuckDB pairs reordered AND/OR operands even when their short-circuit order determines
-    // whether a cast throws. An added condition can also lose its guard in an aggregate FILTER.
-    if (std::ranges::any_of(sub->predicates,
-                            [](auto const& predicate) { return predicate->CanThrow(); })) {
-      continue;
-    }
-    auto const paired = match_predicates(outer->predicates, sub->predicates);
-    if (!paired) { continue; }
-
-    for (std::size_t i = 0; i < sub->predicates.size(); ++i) {
-      if (!(*paired)[i]) { result.added_conditions.push_back(std::move(sub->predicates[i])); }
-    }
-    if (std::ranges::any_of(result.added_conditions, [](auto const& added_condition) {
-          return reads_runtime_filter(*added_condition);
-        })) {
-      continue;
-    }
-    if (!charge_aggregate_filters(result, budget)) { continue; }
-    // Added conditions can expose arguments to rows the original aggregate never read.
-    if (!result.added_conditions.empty() &&
-        std::ranges::any_of(result.arguments | std::views::join,
-                            [](auto const& argument) { return argument->CanThrow(); })) {
-      continue;
-    }
-    return result;
+  std::vector<duckdb::LogicalGet const*> scans;
+  collect_scans(plan, scans);
+  source_scan_counts counts;
+  for (auto const* scan : scans) {
+    counts.emplace(scan, std::ranges::count_if(scans, [&](auto const* other) {
+                     return same_source(context, *scan, *other);
+                   }));
   }
-  return std::nullopt;
+  return counts;
+}
+
+/**
+ * @brief The scan under a chain of filters and projections
+ *
+ * @param op Root of the chain
+ * @return The scan, or null when an operator other than a filter or a projection lies above it
+ */
+duckdb::LogicalGet const* scan_below(LogicalOperator const& op)
+{
+  auto const* node = &op;
+  while (node->type == LogicalOperatorType::LOGICAL_FILTER ||
+         node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+    node = node->children[0].get();
+  }
+  return node->type == LogicalOperatorType::LOGICAL_GET ? &node->Cast<duckdb::LogicalGet>()
+                                                        : nullptr;
+}
+
+/**
+ * @brief Whether any non-optional conjunct of @p expression satisfies @p predicate, without copying
+ */
+template <std::predicate<Expression const&> Predicate>
+bool any_required_term(Expression const& expression, Predicate const& predicate)
+{
+  if (duckdb::ExpressionFilter::IsRootOptionalExpression(expression)) { return false; }
+  if (expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+    return std::ranges::any_of(
+      expression.Cast<duckdb::BoundConjunctionExpression>().GetChildren(),
+      [&](auto const& term) { return any_required_term(*term, predicate); });
+  }
+  return predicate(expression);
+}
+
+/**
+ * @brief Whether any filter expression or non-optional pushed-down table filter on the scan chain
+ * rooted at @p op satisfies @p predicate, without copying or flattening
+ *
+ * @param op        Root of a chain of filters and projections over a `LogicalGet`
+ * @param predicate Predicate tested on each filter expression and required pushed-down term
+ * @return true if any such condition satisfies @p predicate
+ */
+template <std::predicate<Expression const&> Predicate>
+bool any_condition(LogicalOperator const& op, Predicate const& predicate)
+{
+  auto const* node = &op;
+  while (node->type != LogicalOperatorType::LOGICAL_GET) {
+    if (node->type == LogicalOperatorType::LOGICAL_FILTER &&
+        std::ranges::any_of(node->expressions,
+                            [&](auto const& expr) { return predicate(*expr); })) {
+      return true;
+    }
+    node = node->children[0].get();
+  }
+  for (auto const& entry : node->Cast<duckdb::LogicalGet>().table_filters) {
+    auto const& filter = entry.Filter();
+    if (filter.filter_type == duckdb::TableFilterType::EXPRESSION_FILTER) {
+      auto const& expr = filter.Cast<duckdb::ExpressionFilter>().expr;
+      if (expr && any_required_term(*expr, predicate)) { return true; }
+    }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Rewriting: materialize the outer scan's rows once and read them twice
 // ---------------------------------------------------------------------------------------------
-
-/**
- * @brief Position of the first element of a range that satisfies a predicate
- *
- * @param range     Range to search
- * @param predicate Predicate an element must satisfy
- * @return The position of that element, or the size of @p range when no element satisfies it
- */
-template <std::ranges::random_access_range Range, class Predicate>
-duckdb::idx_t index_where(Range const& range, Predicate predicate)
-{
-  return static_cast<duckdb::idx_t>(std::ranges::find_if(range, predicate) -
-                                    std::ranges::begin(range));
-}
 
 /**
  * @brief Make the chain of filters and projections over a scan rooted at @p op output a base-table
@@ -521,15 +541,19 @@ ColumnBinding expose(LogicalOperator& op, duckdb::idx_t base, LogicalType const&
   switch (op.type) {
     case LogicalOperatorType::LOGICAL_GET: {
       auto& get = op.Cast<duckdb::LogicalGet>();
-      return ColumnBinding(get.table_index, ProjectionIndex(widen(get, base)));
+      return ColumnBinding(get.table_index, ProjectionIndex(ensure_scan_column(get, base)));
     }
     case LogicalOperatorType::LOGICAL_FILTER: {
       auto const below = expose(*op.children[0], base, type);
       auto& filter     = op.Cast<duckdb::LogicalFilter>();
       if (filter.HasProjectionMap()) {
         auto const passed = op.children[0]->GetColumnBindings();
-        ProjectionIndex const position(
-          index_where(passed, [&](ColumnBinding binding) { return binding == below; }));
+        auto const it     = std::ranges::find(passed, below);
+        if (it == passed.end()) {
+          throw duckdb::InternalException(
+            "Scalar subquery scan sharing: exposed column missing below filter");
+        }
+        ProjectionIndex const position(static_cast<duckdb::idx_t>(it - passed.begin()));
         if (std::ranges::find(filter.projection_map, position) == filter.projection_map.end()) {
           filter.projection_map.push_back(position);
         }
@@ -540,9 +564,11 @@ ColumnBinding expose(LogicalOperator& op, duckdb::idx_t base, LogicalType const&
       auto const below = expose(*op.children[0], base, type);
       auto& projection = op.Cast<duckdb::LogicalProjection>();
       auto& outputs    = projection.expressions;
-      auto const at    = index_where(outputs, [&](auto const& output) {
-        return is_column(*output) && binding_of(*output) == below;
-      });
+      auto const at    = static_cast<duckdb::idx_t>(
+        std::ranges::find_if(
+          outputs,
+          [&](auto const& output) { return is_column(*output) && binding_of(*output) == below; }) -
+        outputs.begin());
       if (at == outputs.size()) { outputs.push_back(column(type, below)); }
       return ColumnBinding(projection.table_index, ProjectionIndex(at));
     }
@@ -615,7 +641,12 @@ void share_rows(duckdb::Binder& binder,
   definition->ResolveOperatorTypes();
   auto const rows_columns = definition->GetColumnBindings();
   auto const position_of  = [&](ColumnBinding binding) {
-    return index_where(rows_columns, [&](ColumnBinding candidate) { return candidate == binding; });
+    auto const it = std::ranges::find(rows_columns, binding);
+    if (it == rows_columns.end()) {
+      throw duckdb::InternalException(
+        "Scalar subquery scan sharing: exposed column missing from CTE definition");
+    }
+    return static_cast<duckdb::idx_t>(it - rows_columns.begin());
   };
   std::map<duckdb::idx_t, duckdb::idx_t> position;
   for (auto const& [base, binding] : exposed) {
@@ -679,20 +710,123 @@ void share_rows(duckdb::Binder& binder,
   replacer.VisitOperator(*root);
 }
 
-void rewrite_tree(duckdb::ClientContext& context,
-                  duckdb::Binder& binder,
-                  unique_ptr<LogicalOperator>& root,
-                  unique_ptr<LogicalOperator>& slot,
-                  std::size_t& rewrites)
-{
-  if (auto match = match_shareable_subquery(context, *root, *slot)) {
-    share_rows(binder, root, slot, *match);
-    ++rewrites;
+/// Walks the plan matching and rewriting shareable scalar subqueries. A rewrite consumes the only
+/// two scans of its view (see `match_shareable_subquery`), so `counts` stays accurate for every
+/// remaining scan.
+struct rewriter {
+  duckdb::ClientContext& context;
+  duckdb::Binder& binder;
+  unique_ptr<LogicalOperator>& root;
+  std::optional<source_scan_counts> counts;
+  std::size_t rewrites = 0;
+
+  /**
+   * @brief Decide whether the subquery joined by @p join can read its rows from the outer scan
+   *        joined beside it
+   *
+   * Let T be the scan on the outer side of the join, with conditions P, and let the subquery's
+   * ungrouped aggregate read a scan of the same view of the same table with conditions Q. When
+   * every condition of P is also one of Q, the subquery's rows are T's rows that satisfy P (the
+   * outer side's rows, R), narrowed by the conditions of Q that are not in P (the added
+   * conditions). Aggregating R with the added conditions as `FILTER` clauses then gives the
+   * subquery's result. Both sides must be a scan under filters and projections only: an outer side
+   * that joins further tables, or reads T twice, does not hold R. The rest of the plan must not
+   * read T's view either. That is not needed for a correct result: it keeps this rewrite from
+   * stacking with subquery aggregate reuse (`reuse_subquery_aggregates`) on the same table.
+   *
+   * @param join Inner join or cross product of the outer scan and the subquery
+   * @return The subquery and what its aggregate reads, or `std::nullopt` when the subquery cannot
+   *         read the outer scan's rows
+   */
+  std::optional<shareable_subquery> match_shareable_subquery(LogicalOperator& join)
+  {
+    bool const inner =
+      join.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+      (join.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+       join.Cast<duckdb::LogicalComparisonJoin>().join_type == duckdb::JoinType::INNER);
+    if (!inner || join.children.size() != 2) { return std::nullopt; }
+    for (std::size_t side = 0; side < 2; ++side) {
+      auto* const aggregate = scalar_aggregate(*join.children[side]);
+      if (!aggregate) { continue; }
+      auto const* const outer_scan = scan_below(*join.children[1 - side]);
+      auto const* const sub_scan   = scan_below(*aggregate->children[0]);
+      if (!outer_scan || !sub_scan || !same_source(context, *outer_scan, *sub_scan)) { continue; }
+      // The outer scan and the subquery's scan must be the only scans of T's view in the plan.
+      if (!counts) { counts = count_scans_per_source(context, *root); }
+      if (auto const count = counts->find(outer_scan);
+          count == counts->end() || count->second != 2) {
+        continue;
+      }
+      // Reject throwing subquery conditions and unpaired runtime filters before flattening or
+      // copying.
+      if (any_condition(*aggregate->children[0],
+                        [](Expression const& expr) { return expr.CanThrow(); })) {
+        continue;
+      }
+      if (any_condition(*aggregate->children[0], reads_runtime_filter) &&
+          !any_condition(*join.children[1 - side], reads_runtime_filter)) {
+        continue;
+      }
+      expansion_budget budget;
+      auto const outer = flatten_scan(*join.children[1 - side], nullptr, budget);
+      if (!outer) { continue; }
+      // optional_filters_covered copies the outer hints to rebind them to the subquery scan.
+      if (!std::ranges::all_of(outer->leaves[0].optional_filters,
+                               [&](auto const& hint) { return charge_copy(*hint, budget); })) {
+        continue;
+      }
+      shareable_subquery result{.outer_child = 1 - side, .aggregate = aggregate};
+      auto sub = flatten_scan(*aggregate->children[0], &result, budget);
+      if (!sub) { continue; }
+      // A hint on the outer scan may skip rows the subquery needs, so it must be one of the
+      // subquery scan's hints or the rewrite declines: the scan of the shared rows carries only
+      // hints the subquery's scan carries too. A hint only the subquery's scan carries skips only
+      // rows it does not need, so the shared rows may keep them.
+      // The shared rows ignore `LogicalGet::dynamic_filters` from DuckDB's join filter pushdown:
+      // safe while Sirius never reads them and its runtime filters enter only `__duckdb_delim_N`
+      // CTEs.
+      if (!optional_filters_covered(*outer, 0, *sub, 0)) { continue; }
+      // Re-check resolved predicates in case a filter reads a throwing projection expression.
+      // DuckDB pairs reordered AND/OR operands even when their short-circuit order determines
+      // whether a cast throws. An added condition can also lose its guard in an aggregate FILTER.
+      if (std::ranges::any_of(sub->predicates,
+                              [](auto const& predicate) { return predicate->CanThrow(); })) {
+        continue;
+      }
+      auto const paired = match_predicates(outer->predicates, sub->predicates);
+      if (!paired) { continue; }
+
+      for (std::size_t i = 0; i < sub->predicates.size(); ++i) {
+        if (!(*paired)[i]) { result.added_conditions.push_back(std::move(sub->predicates[i])); }
+      }
+      if (std::ranges::any_of(result.added_conditions, [](auto const& added_condition) {
+            return reads_runtime_filter(*added_condition);
+          })) {
+        continue;
+      }
+      if (!charge_aggregate_filters(result, budget)) { continue; }
+      // Added conditions can expose arguments to rows the original aggregate never read.
+      if (!result.added_conditions.empty() &&
+          std::ranges::any_of(result.arguments | std::views::join,
+                              [](auto const& argument) { return argument->CanThrow(); })) {
+        continue;
+      }
+      return result;
+    }
+    return std::nullopt;
   }
-  for (auto& child : slot->children) {
-    rewrite_tree(context, binder, root, child, rewrites);
+
+  void visit(unique_ptr<LogicalOperator>& slot)
+  {
+    if (auto match = match_shareable_subquery(*slot)) {
+      share_rows(binder, root, slot, *match);
+      ++rewrites;
+    }
+    for (auto& child : slot->children) {
+      visit(child);
+    }
   }
-}
+};
 
 }  // namespace
 
@@ -700,16 +834,16 @@ std::size_t share_scans_with_scalar_subqueries(duckdb::ClientContext& context,
                                                duckdb::Binder& binder,
                                                duckdb::unique_ptr<duckdb::LogicalOperator>& plan)
 {
-  plan->ResolveOperatorTypes();
-  std::size_t rewrites = 0;
-  rewrite_tree(context, binder, plan, plan, rewrites);
-  if (rewrites > 0) {
+  rewriter pass{context, binder, plan};
+  pass.visit(plan);
+  if (pass.rewrites > 0) {
+    plan->ResolveOperatorTypes();
     SIRIUS_LOG_INFO(
       "[sirius_plan_scalar_subquery_scan_sharing] Computed {} scalar subquery aggregate(s) from "
       "the outer query's scan of the same table instead of scanning it again",
-      rewrites);
+      pass.rewrites);
   }
-  return rewrites;
+  return pass.rewrites;
 }
 
 }  // namespace sirius::planner
