@@ -31,16 +31,13 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
 
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -96,28 +93,6 @@ key_storage storage_of(cudf::data_type type)
 std::mutex tuning_mutex;
 std::optional<kway_tuning> tuning_override;  // set_kway_tuning_for_test
 
-/// The switches of SIRIUS_KWAY_TUNING; unknown names and malformed values are ignored.
-kway_tuning tuning_from_environment()
-{
-  kway_tuning tuning;
-  const char* const text = std::getenv("SIRIUS_KWAY_TUNING");
-  if (text == nullptr) { return tuning; }
-  std::string_view rest{text};
-  while (!rest.empty()) {
-    const auto end  = rest.find(';');
-    const auto item = rest.substr(0, end);
-    rest            = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
-    const auto eq   = item.find('=');
-    if (eq == std::string_view::npos) { continue; }
-    const auto digits  = item.substr(eq + 1);
-    std::int32_t value = 0;
-    const auto parsed  = std::from_chars(digits.data(), digits.data() + digits.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) { continue; }
-    set_kway_tuning_field(tuning, item.substr(0, eq), value);
-  }
-  return tuning;
-}
-
 }  // namespace
 
 /// compare_pairs_for_test: less() of one pair through the view of type View.
@@ -155,33 +130,8 @@ struct kway_key_comparator::impl {
 
 kway_tuning current_kway_tuning()
 {
-  static const kway_tuning from_environment = tuning_from_environment();
   const std::lock_guard lock(tuning_mutex);
-  return tuning_override.value_or(from_environment);
-}
-
-bool set_kway_tuning_field(kway_tuning& tuning, std::string_view name, std::int32_t value)
-{
-  if (name == "specialized_keys") {
-    tuning.specialized_keys = value;
-  } else if (name == "warp_corank") {
-    tuning.warp_corank = value;
-  } else if (name == "tile_rows") {
-    tuning.tile_rows = value;
-  } else if (name == "baseline_shape") {
-    tuning.baseline_shape = value;
-  } else if (name == "threads_per_sm") {
-    tuning.threads_per_sm = value;
-  } else if (name == "max_block_threads") {
-    tuning.max_block_threads = value;
-  } else if (name == "min_sub_tile_rows") {
-    tuning.min_sub_tile_rows = value;
-  } else if (name == "sub_tiles") {
-    tuning.sub_tiles = value;
-  } else {
-    return false;
-  }
-  return true;
+  return tuning_override.value_or(kway_tuning{});
 }
 
 void set_kway_tuning_for_test(const kway_tuning& tuning)

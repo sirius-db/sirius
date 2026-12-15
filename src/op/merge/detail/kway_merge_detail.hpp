@@ -28,7 +28,6 @@
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <string_view>
 
 namespace sirius::op::merge::detail {
 
@@ -38,12 +37,11 @@ struct kway_key_device_view;
 struct fixed_key_parts;
 
 /**
- * @brief Switches of the k-way merge kernels, for A/B measurements and tests.
+ * @brief Switches of the k-way merge kernels, for tests and A/B measurements made from them.
  *
- * The defaults are what production runs. The process reads `SIRIUS_KWAY_TUNING` once, a list of
- * `name=value` pairs separated by ';' (for example `specialized_keys=0;tile_rows=2048`); a test
- * replaces the whole set with set_kway_tuning_for_test. None of the switches changes a result:
- * every combination produces the same rows in the same order.
+ * The defaults are what the engine runs: no setting or environment variable changes them. A
+ * test replaces the whole set with set_kway_tuning_for_test. None of the switches changes a
+ * result: every combination produces the same rows in the same order.
  */
 struct kway_tuning {
   /// Compare a fixed-width first key column through the specialised device view: 0: never (the
@@ -68,9 +66,7 @@ struct kway_tuning {
 
 /// The switches in effect.
 kway_tuning current_kway_tuning();
-/// Sets one switch by name; false when @p name is not a switch.
-bool set_kway_tuning_field(kway_tuning& tuning, std::string_view name, std::int32_t value);
-/// Test-only: replaces the switches in effect, and restores the environment's with no argument.
+/// Test-only: replaces the switches in effect; reset_kway_tuning_for_test restores the defaults.
 void set_kway_tuning_for_test(const kway_tuning& tuning);
 void reset_kway_tuning_for_test();
 
