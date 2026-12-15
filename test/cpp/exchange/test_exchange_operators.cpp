@@ -290,17 +290,11 @@ std::shared_ptr<cucascade::data_batch> sorted_batch(key_value_rows const& rows)
   return gpu_batch(std::move(sorted));
 }
 
-/// The rows of @p batch, brought back to the GPU first, as a task brings back a spilled input.
-key_value_rows rows_of(std::shared_ptr<cucascade::data_batch> const& batch)
+/// The rows of @p batch, which is on the GPU.
+key_value_rows rows_of(cucascade::data_batch& batch)
 {
-  if (batch->to_read_only().get_current_tier() != Tier::GPU) {
-    rmm::cuda_stream stream;
-    sirius::convertible_data_batch convertible(batch);
-    REQUIRE(convertible.convert({env().gpu}, ::cuda::stream_ref{stream.value()}, *env().mgr, true)
-              .has_value());
-    stream.synchronize();
-  }
-  auto ro = batch->to_read_only();
+  auto ro = batch.to_read_only();
+  REQUIRE(ro.get_current_tier() == Tier::GPU);
   if (cudaEvent_t writer = ro.get_writer_event()) { cudaEventSynchronize(writer); }
   auto const view   = sirius::get_cudf_table_view(ro);
   auto const keys   = utils::copy_column_to_host<std::int64_t>(view.column(0));
@@ -319,6 +313,13 @@ struct stub_operator : sirius::op::sirius_physical_operator {
   {
     return sirius::OrderPreservationType::NO_ORDER;
   }
+};
+
+/// A task creator that only counts how often a source asks to be scheduled.
+struct counting_creator final : sirius::creator::task_creator {
+  using task_creator::task_creator;
+  void schedule(sirius::op::sirius_physical_operator*) override { ++wakes; }
+  std::atomic<int> wakes{0};
 };
 
 }  // namespace
@@ -642,11 +643,6 @@ TEST_CASE("an exchange source hints READY with data, waits while open, ends when
 TEST_CASE("an exchange source held by a gate keeps what arrives until the gate opens",
           "[exchange][operators]")
 {
-  struct counting_creator final : sirius::creator::task_creator {
-    using task_creator::task_creator;
-    void schedule(sirius::op::sirius_physical_operator*) override { ++wakes; }
-    std::atomic<int> wakes{0};
-  };
   auto const query  = sirius::make_query_id(5);
   auto const stream = sirius::exchange::make_stream_id(5, 1);
   sirius::exec::query_lifecycle_registry lifecycle;
@@ -667,15 +663,28 @@ TEST_CASE("an exchange source held by a gate keeps what arrives until the gate o
   pipeline->set_task_creator(&creator);
   sirius::pipeline::sirius_pipeline_build_state build;
   build.set_pipeline_source(*pipeline, source);
+  // A query wires the port before it sets the pipeline, and setting the pipeline binds the
+  // repository. A port wired after that is bound at the task creator's next call.
+  auto const port_wired_first = GENERATE(true, false);
+  CAPTURE(port_wired_first);
+  auto const wire_port = [&] {
+    source.add_port("default",
+                    std::make_unique<sirius::op::sirius_physical_operator::port>(
+                      sirius::op::MemoryBarrierType::PIPELINE, &repo, nullptr, nullptr));
+  };
+  if (port_wired_first) { wire_port(); }
   source.set_pipeline(pipeline);
-  source.add_port("default",
-                  std::make_unique<sirius::op::sirius_physical_operator::port>(
-                    sirius::op::MemoryBarrierType::PIPELINE, &repo, nullptr, nullptr));
-  // The port is wired after the pipeline is set here, so the first arrival wakes the creator to
-  // bind the spillable repository.
+  if (!port_wired_first) { wire_port(); }
   sink_batch(sink, key_value_batch(0, 0));
-  REQUIRE(creator.wakes.exchange(0) == 1);
-  REQUIRE(source.get_next_task_hint().has_value());
+  if (port_wired_first) {
+    // The arrival is in the repository already, and the closed gate keeps it from waking the
+    // creator.
+    CHECK(creator.wakes.load() == 0);
+  } else {
+    // The arrival waits outside the repository, so it wakes the creator to bind one.
+    REQUIRE(creator.wakes.exchange(0) == 1);
+    REQUIRE(source.get_next_task_hint().has_value());
+  }
   CHECK(repo.total_size() == 1);
 
   sink_batch(sink, key_value_batch(0, 1));
@@ -969,6 +978,18 @@ TEST_CASE("an ordered gather's batches spill while they wait, and come out in Du
     REQUIRE(batch != nullptr);
     CHECK(batch->get_batch_id() == id);
   }
+  // The repository refuses a second batch at a taken position, spilled or not, and keeps the
+  // first. The source's own duplicate check rests on that rule. No arrival reaches the check: the
+  // sender's transport refuses to send a number twice.
+  {
+    auto const [key, id] = *waiting.begin();
+    CHECK_THROWS_AS(repo->add_data_batch_at_position(key_value_batch(0, 0), key.second, key.first),
+                    cucascade::repository_duplicate_error);
+    CHECK(repo->total_size() == waiting.size());
+    auto const kept = repo->get_data_batch_by_position(key.second, key.first);
+    REQUIRE(kept != nullptr);
+    CHECK(kept->get_batch_id() == id);
+  }
   // Senders are still open, so nothing is released, spilled or not.
   CHECK(source.get_next_task_input_data() == nullptr);
 
@@ -985,24 +1006,86 @@ TEST_CASE("an ordered gather's batches spill while they wait, and come out in Du
 
   auto data = source.get_next_task_input_data();
   REQUIRE(data != nullptr);
-  auto const& batches = dynamic_cast<pipelineable_operator_data&>(*data).get_data_batches();
-  REQUIRE(batches.size() == partitions * world);
+  auto& input = dynamic_cast<pipelineable_operator_data&>(*data);
+  REQUIRE(input.get_data_batches().size() == partitions * world);
   CHECK(repo->total_size() == 0);
   CHECK(source.all_ports_empty());
-  std::size_t reloaded = 0;
+  // The release hands the spilled batches on as they are, on host.
+  auto const released_on_host = std::count_if(
+    input.get_data_batches().begin(), input.get_data_batches().end(), [](auto const& batch) {
+      return batch->to_read_only().get_current_tier() == Tier::HOST;
+    });
+  CHECK(released_on_host == static_cast<std::ptrdiff_t>(waiting.size()));
+  // A task prepares its input on its GPU before it runs: that brings them back.
+  auto stream = utils::default_stream();
+  input.prepare_for_processing(env().gpu, stream);
+  stream.sync();
   key_value_rows got;
-  for (auto const& batch : batches) {
-    if (batch->to_read_only().get_current_tier() == Tier::HOST) { ++reloaded; }
-    auto const rows = rows_of(batch);
+  for (auto const& batch : input.get_data_batches()) {
+    auto const rows = rows_of(*batch);
     got.insert(got.end(), rows.begin(), rows.end());
   }
-  CHECK(reloaded == waiting.size());
 
   // Row for row what DuckDB returns, so every row came out once and in the global order.
   REQUIRE(got.size() == want.size());
   auto const first_difference =
     std::mismatch(got.begin(), got.end(), want.begin()).first - got.begin();
   CHECK(first_difference == static_cast<std::ptrdiff_t>(want.size()));
+}
+
+TEST_CASE("an ordered gather whose port is wired late moves the batches it kept to the repository",
+          "[exchange][operators]")
+{
+  auto const query  = sirius::make_query_id(44);
+  auto const stream = sirius::exchange::make_stream_id(44, 1);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(query);
+  counting_creator creator(lifecycle, {}, *env().mgr);
+  cucascade::shared_data_repository repo;
+  workers c(1);
+  sirius_physical_exchange_source source(
+    key_value_types(), 0, c.all[0].service, stream, {0}, /*ordered=*/true);
+  exchange_spec spec;
+  spec.routing = mode::gather;
+  spec.target  = 0;
+  spec.ordered = true;
+  sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[0].service, stream, spec);
+  source.set_query_lifecycle(lifecycle);
+  auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr});
+  pipeline->set_query_id(query);
+  pipeline->set_task_creator(&creator);
+  sirius::pipeline::sirius_pipeline_build_state build;
+  build.set_pipeline_source(*pipeline, source);
+  source.set_pipeline(pipeline);
+
+  // No port yet: the batch is kept outside any repository, and wakes the creator so that its next
+  // call can bind one.
+  sink_batch(sink, key_value_batch(0, 1), std::size_t{4});
+  CHECK(creator.wakes.exchange(0) == 1);
+  source.add_port("default",
+                  std::make_unique<sirius::op::sirius_physical_operator::port>(
+                    sirius::op::MemoryBarrierType::PIPELINE, &repo, nullptr, nullptr));
+  auto const hint = source.get_next_task_hint();
+  REQUIRE(hint.has_value());
+  CHECK(hint->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  CHECK(repo.get_positions(0) == std::vector<std::size_t>{4});
+
+  // Bound: a later arrival goes straight to the repository, and nothing wakes the creator until
+  // the last sender ends.
+  sink_batch(sink, key_value_batch(0, 0), std::size_t{1});
+  CHECK(repo.get_positions(0) == std::vector<std::size_t>{1, 4});
+  CHECK(creator.wakes.load() == 0);
+  CHECK(source.get_next_task_input_data() == nullptr);
+
+  sink.finalize_operator();
+  CHECK(creator.wakes.load() == 1);
+  auto const tasks = drain(source);
+  REQUIRE(tasks.size() == 1);
+  // By position, whichever of the two places a batch first waited in.
+  std::vector<std::int64_t> want(2 * rows_per_batch);
+  std::iota(want.begin(), want.end(), std::int64_t{0});
+  CHECK(tasks[0] == want);
 }
 
 TEST_CASE("an aborted query fails its streams on every worker, and only its streams",
