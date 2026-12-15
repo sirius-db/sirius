@@ -1743,7 +1743,9 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
                       workers_.size() > 1 && !q.settings.describe_sql.empty() &&
                       !q.settings.use_plan_sql.empty() && !q.settings.number_setting.empty();
   q.shared_plan = false;
-  q.started     = steady_clock::now();
+  // One deadline for the statement: a read that runs again has the time that is left of its
+  // timeout, not a new one.
+  if (q.attempts == 1) { q.started = steady_clock::now(); }
   run_outcome ran;
   {
     on_workers shown{*this, q};

@@ -53,7 +53,8 @@ struct query {
   std::string description;
   /// Whether every worker followed that description in the last run.
   bool shared_plan = false;
-  /// When this run started: its describe and its statement count the timeout from here.
+  /// When its first run started: the describe, the statement and a run after a lost worker
+  /// count the timeout from here.
   std::chrono::steady_clock::time_point started;
 };
 

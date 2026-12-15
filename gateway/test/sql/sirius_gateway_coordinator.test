@@ -1149,6 +1149,26 @@ SELECT phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE
 ----
 cancelled	cancelled	1	true
 
+# A read that runs again has the time that is left of its timeout, not a new one: a describe of
+# 1.5 s, a lost worker with the restart of the workers, and a read of 2 s do not fit in 3 s,
+# though the read alone does.
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+statement error
+FROM sirius_gateway_run('SELECT s + 910 FROM seven WHERE sleep_ms(2000) IS NULL');
+----
+timed out after 3 s
+
+query TTI
+SELECT phase, failure, attempts FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT s + 910 FROM seven%';
+----
+cancelled	cancelled	2
+
+# A call of the second run that got no answer in the time that was left ends on its own.
+statement ok
+SELECT sleep_ms(1000);
+
 # It also counts while the workers are given the description: here each worker takes 2.5 s to
 # take it, and the read is not sent.
 statement ok

@@ -234,7 +234,9 @@ before the first health answer is not seen. With a timeout of 0 the monitor only
 
 **Retry.** A read that lost a worker, or the exchange between the workers, runs again
 `sirius_gateway_read_retries` times (default 1): the workers restart and replay the DDL log, and
-the read takes a new number, all under the same turn. A statement that changes state does not run
+the read takes a new number, all under the same turn. The statement timeout counts from the
+first run: the read that runs again has the time that is left, and ends as timed out if the
+restart used it up. A statement that changes state does not run
 again, since some workers may have made the change. A read that is passed on does not run again
 once worker 0 has answered: if its result breaks after that, also before its first row, the read
 fails.
