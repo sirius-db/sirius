@@ -486,3 +486,32 @@ TEST_CASE_METHOD(ResultTypesFixture,
     require_cpu_result_types(*this, query);
   }
 }
+
+TEST_CASE_METHOD(
+  ResultTypesFixture,
+  "result types - a NULL-padded ARRAY join, an empty LIST aggregate and empty ranking windows",
+  "[integration][gpu_execution][result_types]")
+{
+  // test/sql/gpu/array.test (the join that pads an ARRAY side with NULL),
+  // aggregate_nulls.test (a grouped list() over no rows) and window.test (rank() over no rows).
+  // The printed cells are NULL or there are none, so a label there does not see a changed type.
+  run_ok("CREATE TABLE dim AS SELECT i::INTEGER id FROM range(5) r(i);");
+  run_ok("CREATE TABLE arr_prune_join (id INTEGER, a INTEGER[3]);");
+  run_ok("INSERT INTO arr_prune_join SELECT i, [i, i + 1, i + 2] FROM range(3000) t(i);");
+  run_ok("CREATE TABLE agg_n AS SELECT (i % 4)::INTEGER g, i::INTEGER v FROM range(3000) r(i);");
+  run_ok(
+    "CREATE TABLE w AS SELECT i::INTEGER id, (i % 7)::INTEGER p, (i % 17)::INTEGER v "
+    "FROM range(3000) r(i);");
+  run_ok("CHECKPOINT;");
+  // A filter that keeps nothing must reach the scan: DuckDB folds it into an empty result.
+  sirius::test::disabled_optimizers_guard guard(*con, "statistics_propagation");
+  for (auto const* query : {
+         "SELECT d.id, t.a FROM dim d LEFT JOIN "
+         "(SELECT * FROM arr_prune_join WHERE id >= 1000000) t USING (id);",
+         "SELECT g, list(v) FROM agg_n WHERE g = 999 GROUP BY g;",
+         "SELECT id, rank() OVER (ORDER BY v) FROM w WHERE id < 0;",
+         "SELECT id, rank() OVER (PARTITION BY p ORDER BY v) FROM w WHERE id < 0;",
+       }) {
+    require_cpu_result_types(*this, query);
+  }
+}
