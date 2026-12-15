@@ -494,8 +494,9 @@ static bool narrow_to_range(duckdb::Expression const& condition,
 /// the range's share of the column's min to max. DuckDB estimates every such range at a
 /// fifth of the scan, whatever its width. Nullopt for any other side.
 ///
-/// The row count is the footers'. A scan whose caller supplied column_statistics has its footers
-/// left unread, so there the count is DuckDB's estimate of the unfiltered scan.
+/// Prefer the footer row count. With supplied column_statistics, the footer pass skips multi-file
+/// scans but can still count rows for a single file. If no footer count is available and the scan
+/// has column_statistics, use DuckDB's estimate of the unfiltered scan.
 static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext& context,
                                                            duckdb::LogicalOperator const& side)
 {

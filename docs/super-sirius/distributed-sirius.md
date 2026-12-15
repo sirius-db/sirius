@@ -392,13 +392,15 @@ row matches nothing off its home worker, since every probe row with its key hash
 A `RIGHT_SEMI` or `RIGHT_ANTI` join builds on its kept side, and streams its probe side instead of
 collecting it, when one worker's share of the kept side fits that worker's
 `max_build_probe_resident_bytes` budget: the estimate of the whole kept side divided by the workers.
-Where the kept side is one Parquet scan under a constant range on an integer or `DATE` column, its
-rows are the footers' row count times the range's share of the column's min to max, when that is
-below DuckDB's estimate (a fifth of the scan for any range). A scan with supplied
-`column_statistics` has its footers left unread, so there the row count is DuckDB's estimate of the
-unfiltered scan and the min and max are the supplied ones.
-The share takes the column's values as spread evenly from min to max, so one value far from the
-rest widens that span and makes the estimate too low. An integer column wider than 64 bits and a
+For a single Parquet scan with a constant range on an integer or `DATE` column, Sirius multiplies
+the unfiltered row count by the fraction of the column's min-to-max range that the filter keeps.
+It uses this estimate only when it is lower than DuckDB's estimate for the filtered scan.
+Sirius prefers the footer row count when available. With supplied `column_statistics`, Sirius
+skips the footer pass for multiple files but can still read a single file's footer for its row
+count. If no footer count is available, Sirius uses DuckDB's unfiltered row estimate with the
+supplied bounds.
+This calculation assumes values are spread evenly from min to max, so a single outlier can
+widen the span and make the estimate too low. An integer column wider than 64 bits and a
 `DATE` column whose min or max is `infinity` keep DuckDB's estimate.
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
