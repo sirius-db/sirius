@@ -6,6 +6,7 @@
 #include "catch.hpp"
 #include "data/data_batch_utils.hpp"
 #include "sirius_context.hpp"
+#include "utils/scoped_temp_directory.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -16,10 +17,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -50,14 +53,13 @@ auto make_c_context()
   return own<sirius_context_destroy>(context);
 }
 
-auto prepare_c_scan(const sirius_context& context, bool filter_rows = false)
+auto make_c_scan_plan(std::string_view path, bool filter_rows = false)
 {
   const sirius_field field{"count", 5, SIRIUS_TYPE_INT64, 1};
   sirius_schema* schema = nullptr;
   REQUIRE(sirius_schema_create(&field, 1, &schema, nullptr) == SIRIUS_SUCCESS);
   auto owned_schema       = own<sirius_schema_release>(schema);
   sirius_plan_node* input = nullptr;
-  const auto& path        = parquet_fixture.native();
   REQUIRE(sirius_plan_scan_parquet(path.data(), path.size(), schema, &input, nullptr) ==
           SIRIUS_SUCCESS);
   auto root = own<sirius_plan_node_release>(input);
@@ -78,12 +80,23 @@ auto prepare_c_scan(const sirius_context& context, bool filter_rows = false)
   }
   sirius_plan* plan = nullptr;
   REQUIRE(sirius_plan_from_root(root.get(), &plan, nullptr) == SIRIUS_SUCCESS);
-  auto owned_plan           = own<sirius_plan_release>(plan);
+  return own<sirius_plan_release>(plan);
+}
+
+auto make_local_bindings()
+{
   sirius_bindings* bindings = nullptr;
   REQUIRE(sirius_bindings_local(&bindings, nullptr) == SIRIUS_SUCCESS);
-  auto owned_bindings            = own<sirius_bindings_destroy>(bindings);
+  return own<sirius_bindings_destroy>(bindings);
+}
+
+auto prepare_c_scan(const sirius_context& context, bool filter_rows = false)
+{
+  auto plan                      = make_c_scan_plan(parquet_fixture.native(), filter_rows);
+  auto bindings                  = make_local_bindings();
   sirius_prepared_plan* prepared = nullptr;
-  REQUIRE(sirius_context_prepare(&context, plan, bindings, &prepared, nullptr) == SIRIUS_SUCCESS);
+  REQUIRE(sirius_context_prepare(&context, plan.get(), bindings.get(), &prepared, nullptr) ==
+          SIRIUS_SUCCESS);
   return own<sirius_prepared_plan_destroy>(prepared);
 }
 
@@ -286,4 +299,96 @@ TEST_CASE("public execution filters the expected values",
   CHECK(report.rows == 2);
   std::ranges::sort(values);
   CHECK(values == std::vector<int64_t>{2, 3});
+}
+
+TEST_CASE("public execution reports a malformed Parquet footer as a source mismatch",
+          "[public_context][isolated_context][start]")
+{
+  sirius::test::scoped_temp_directory temporary;
+  const auto path = std::filesystem::path(temporary.directory) / "corrupt.parquet";
+  {
+    // Valid magic and footer length surround an invalid Compact Protocol field.
+    constexpr char corrupt[] =
+      "PAR1"
+      "\x1d"
+      "\x01\x00\x00\x00"
+      "PAR1";
+    std::ofstream file(path, std::ios::binary);
+    file.write(corrupt, sizeof(corrupt) - 1);
+    file.close();
+    REQUIRE(file.good());
+  }
+
+  auto context                    = make_c_context();
+  auto plan                       = make_c_scan_plan(path.native());
+  auto bindings                   = make_local_bindings();
+  sirius_prepare_options* options = nullptr;
+  REQUIRE(sirius_prepare_options_create(SIRIUS_SOURCE_CHECK_AT_PREPARE, &options, nullptr) ==
+          SIRIUS_SUCCESS);
+  auto owned_options             = own<sirius_prepare_options_destroy>(options);
+  sirius_prepared_plan* prepared = nullptr;
+  sirius_error* error            = nullptr;
+  const auto checked             = sirius_context_prepare_with(
+    context.get(), plan.get(), bindings.get(), options, &prepared, &error);
+  auto owned_prepared = own<sirius_prepared_plan_destroy>(prepared);
+  auto diagnostic     = own<sirius_error_destroy>(error);
+  CHECK(checked == SIRIUS_SOURCE_MISMATCH);
+  CHECK(prepared == nullptr);
+  REQUIRE(diagnostic);
+  CHECK(
+    std::string_view(sirius_error_message(diagnostic.get())).find("invalid compact field type") !=
+    std::string_view::npos);
+
+  diagnostic.reset();
+  error = nullptr;
+
+  REQUIRE(sirius_context_prepare(context.get(), plan.get(), bindings.get(), &prepared, nullptr) ==
+          SIRIUS_SUCCESS);
+  owned_prepared.reset(prepared);
+  auto* slot                  = owned_prepared.release();
+  sirius_execution* started   = nullptr;
+  sirius_batch_reader* reader = nullptr;
+  const auto status           = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
+  owned_prepared.reset(slot);
+  auto execution = own<sirius_execution_destroy>(started);
+  REQUIRE(status == SIRIUS_SUCCESS);
+
+  started = execution.release();
+  sirius_execution_report report{};
+  const auto result = sirius_execution_wait(&started, &report, &error);
+  execution.reset(started);
+  diagnostic.reset(error);
+  CHECK(result == SIRIUS_SOURCE_MISMATCH);
+  REQUIRE(diagnostic);
+  CHECK(
+    std::string_view(sirius_error_message(diagnostic.get())).find("invalid compact field type") !=
+    std::string_view::npos);
+}
+
+TEST_CASE("public wait preserves a worker allocation failure",
+          "[public_context][isolated_context][start]")
+{
+  auto context  = make_c_context();
+  auto prepared = prepare_c_scan(*context);
+  auto observe  = [](const auto&, ::cuda::stream_ref, std::stop_token) { throw std::bad_alloc{}; };
+
+  auto* slot                  = prepared.release();
+  sirius_execution* started   = nullptr;
+  sirius_batch_reader* reader = nullptr;
+  const auto status =
+    sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
+  prepared.reset(slot);
+  auto execution = own<sirius_execution_destroy>(started);
+  REQUIRE(status == SIRIUS_SUCCESS);
+
+  started = execution.release();
+  sirius_execution_report report{1, 1};
+  sirius_error* error = nullptr;
+  const auto result   = sirius_execution_wait(&started, &report, &error);
+  execution.reset(started);
+  auto diagnostic = own<sirius_error_destroy>(error);
+  CHECK(result == SIRIUS_ALLOCATION_FAILURE);
+  CHECK(started == nullptr);
+  CHECK(report.rows == 0);
+  CHECK(report.batches == 0);
 }

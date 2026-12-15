@@ -25,9 +25,7 @@ comparison_type lower_comparison(sirius_comparison operation)
   throw not_implemented_exception("Unsupported plan comparison {}", operation);
 }
 
-}  // namespace
-
-std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& expression)
+std::unique_ptr<ast::node> lower_expression(const sirius_expression& expression)
 {
   const auto type = c_api::engine_type(expression.type);
   return std::visit(
@@ -39,10 +37,9 @@ std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& ex
         return std::make_unique<ast::node>(
           ast::reference{static_cast<uint32_t>(value.index), type});
       } else if constexpr (std::is_same_v<T, c_api::plan::comparison>) {
-        return std::make_unique<ast::node>(
-          ast::comparison{lower_comparison(value.operation),
-                          lower_prepared_expression(*value.left),
-                          lower_prepared_expression(*value.right)});
+        return std::make_unique<ast::node>(ast::comparison{lower_comparison(value.operation),
+                                                           lower_expression(*value.left),
+                                                           lower_expression(*value.right)});
       } else if constexpr (std::is_same_v<T, int64_t> || std::is_same_v<T, bool>) {
         return std::make_unique<ast::node>(ast::constant{value, type});
       } else {
@@ -50,6 +47,17 @@ std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& ex
       }
     },
     expression.value);
+}
+
+}  // namespace
+
+std::unique_ptr<ast::node> lower_prepared_expression(const sirius_expression& expression)
+{
+  if (expression.expanded_nodes > c_api::plan::max_expanded_nodes) {
+    throw not_implemented_exception("Filter expression expands to more than {} nodes",
+                                    c_api::plan::max_expanded_nodes);
+  }
+  return lower_expression(expression);
 }
 
 }  // namespace sirius::planner

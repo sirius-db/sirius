@@ -102,7 +102,8 @@ SIRIUS_EXPORT sirius_status sirius_context_prepare(const sirius_context* context
  *
  * Preparation currently supports a Parquet scan of a local file with optional filters; S3
  * sources are unsupported. It resolves relative scan paths against the working directory
- * and binds filter predicates to engine expressions.
+ * and binds filter predicates to engine expressions. A filter predicate that expands to
+ * more than 100,000 expression nodes after duplicating shared operands is unsupported.
  * With local bindings, the runtime selects GPUs when execution starts. Preparation never changes
  * the plan, builds operators or admits a query. With SIRIUS_SOURCE_CHECK_AT_PREPARE, it also reads
  * the footer of every bound Parquet file and compares it with the plan's schema. A required field

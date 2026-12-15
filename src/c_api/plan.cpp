@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -274,12 +275,17 @@ sirius_status sirius_expression_compare(const sirius_expression* left,
             "Comparison operands belong to different input scopes");
     auto depth = 1 + std::max(left->depth, right->depth);
     require(depth <= max_depth, "Expression depth exceeds 256");
-    auto scope = acquire(left->scope ? left->scope.get() : right->scope.get());
+    constexpr auto size_limit = std::numeric_limits<size_t>::max();
+    const auto expanded_nodes = left->expanded_nodes >= size_limit - right->expanded_nodes
+                                  ? size_limit
+                                  : left->expanded_nodes + right->expanded_nodes + 1;
+    auto scope                = acquire(left->scope ? left->scope.get() : right->scope.get());
     return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
                                  left->nullable || right->nullable,
                                  std::move(scope),
                                  comparison{acquire(left), acquire(right), operation},
-                                 depth);
+                                 depth,
+                                 expanded_nodes);
   });
 }
 sirius_status sirius_plan_filter(const sirius_plan_node* input,

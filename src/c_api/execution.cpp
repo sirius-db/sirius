@@ -86,7 +86,8 @@ sirius_status execution_status(transparent::late_failure_cause cause)
     case physical_input:
     case reader_io:
     case object_changed: return SIRIUS_SOURCE_MISMATCH;
-    case oom_exhausted: return SIRIUS_ALLOCATION_FAILURE;
+    case oom_exhausted:
+    case allocation_failure: return SIRIUS_ALLOCATION_FAILURE;
     default: return SIRIUS_INTERNAL_ERROR;
   }
 }

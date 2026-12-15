@@ -279,6 +279,54 @@ TEST_CASE("public prepare optionally checks the Parquet footer",
   CHECK((*context)->prepare(missing, local));
 }
 
+TEST_CASE("public prepare bounds expanded filter expressions",
+          "[public_context][isolated_context][prepare]")
+{
+  auto config = sirius::ContextConfigBuilder{}.build();
+  REQUIRE(config);
+  auto context = sirius::Context::create(*config);
+  REQUIRE(context);
+
+  const sirius::Field fields[] = {{"keep", sirius::DataType::boolean, false}};
+  auto schema                  = sirius::Schema::create(fields);
+  REQUIRE(schema);
+  auto scan = sirius::PlanNode::scan_parquet("unused.parquet", *schema);
+  REQUIRE(scan);
+  auto literal = sirius::Expression::literal_boolean(true);
+  REQUIRE(literal);
+
+  // A full binary expression with n leaves expands to 2n - 1 nodes.
+  auto expression = [&](auto&& self, size_t leaves) -> sirius::Expression {
+    if (leaves == 1) return *literal;
+    auto half = self(self, leaves / 2);
+    auto pair = half.compare(sirius::Comparison::equal, half);
+    REQUIRE(pair);
+    if (leaves % 2 == 0) return *pair;
+    auto with_leaf = pair->compare(sirius::Comparison::equal, *literal);
+    REQUIRE(with_leaf);
+    return *with_leaf;
+  };
+
+  const auto leaves = GENERATE(50'000u, 50'001u);
+  auto filter       = scan->filter(expression(expression, leaves));
+  REQUIRE(filter);
+  auto plan = sirius::Plan::from_root(*filter);
+  REQUIRE(plan);
+  auto description = plan->describe();
+  REQUIRE(description);
+  CHECK(description->size() < 10'000);
+
+  auto prepared = plan->prepare(**context, sirius::Bindings::local());
+  if (leaves == 50'000) {
+    INFO((prepared ? "" : prepared.error().message));
+    CHECK(prepared);
+  } else {
+    REQUIRE_FALSE(prepared);
+    CHECK(prepared.error().code == sirius::ErrorCode::unsupported);
+    CHECK(prepared.error().message.find("100000") != std::string::npos);
+  }
+}
+
 TEST_CASE("public start and wait reject missing handles", "[public_context][start]")
 {
   sirius_prepared_plan* prepared = nullptr;
