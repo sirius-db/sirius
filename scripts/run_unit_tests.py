@@ -132,14 +132,18 @@ _launcher = Launcher()
 
 
 def split_option(options: list[str], name: str) -> tuple[str | None, list[str]]:
-    """The last value of `name value` or `name=value`, and the options without `name`."""
+    """The last value of option `name`, and the options without it.
+
+    Catch2 ends an option at its first space, colon or equals sign (catch_clara.cpp), and
+    otherwise takes the next argument as its value.
+    """
     value, rest, skip = None, [], False
     for i, option in enumerate(options):
         if skip:
             skip = False
         elif option == name and i + 1 < len(options):
             value, skip = options[i + 1], True
-        elif option.startswith(name + "="):
+        elif option[: len(name) + 1] in (name + " ", name + ":", name + "="):
             value = option[len(name) + 1 :]
         else:
             rest.append(option)
@@ -280,8 +284,8 @@ def main() -> int:
     parser.add_argument(
         "--log-dir",
         type=Path,
-        help="directory for the logs of the processes "
-        "(default: <build-dir>/test/cpp/log)",
+        help="directory in which each run makes a new folder for the logs of its "
+        "processes (default: the logs replace those in <build-dir>/test/cpp/log)",
     )
     parser.add_argument(
         "--failure-summary",
@@ -298,7 +302,14 @@ def main() -> int:
 
     build_dir = args.build_dir.resolve()
     binary = build_dir / UNITTEST_DIR / "sirius_unittest"
-    log_root = (args.log_dir or build_dir / UNITTEST_DIR / "log").resolve()
+    if args.log_dir:
+        # Each step empties its own folder first, so a given folder only gets a new one.
+        args.log_dir.mkdir(parents=True, exist_ok=True)
+        log_root = Path(
+            tempfile.mkdtemp(prefix="unit-tests-", dir=args.log_dir)
+        ).resolve()
+    else:
+        log_root = (build_dir / UNITTEST_DIR / "log").resolve()
     gpus = visible_gpus()
     print(f"Visible GPUs: {', '.join(gpus) or 'none'}", flush=True)
     needed = max(args.require_gpus, 1)
