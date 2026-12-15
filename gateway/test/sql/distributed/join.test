@@ -87,6 +87,30 @@ SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULL
 ----
 done	true
 
+# A read that does not bind fails with a worker's own error in both modes. With the coordinator
+# on it is worker 0's, from the describe, and it does not name the coordinator's switch: each
+# worker's own plan fails alike.
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM fact');
+----
+no_such_column
+
+query I
+SELECT error LIKE 'worker 0: %no_such_column%' AND error NOT LIKE '%sirius_gateway_coordinator%' FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM fact';
+----
+true
+
+statement ok
+SET sirius_gateway_coordinator = false;
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM fact');
+----
+no_such_column
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
 # A read that loses a worker runs again on restarted workers, with worker 0's plan, and its
 # answer is DuckDB's. The test hook kills worker 1 when the next statement is about to go to the
 # workers.

@@ -223,7 +223,9 @@ is late: the status says for how long, the gateway's stderr has one line when th
 one when the worker answers again, and a statement that runs goes on, bounded by its own
 timeout, or by nothing if that is 0. A worker that cannot be reached, or one that has not
 answered for `sirius_gateway_health_timeout` seconds (default 60) while no statement had the
-turn, counted from the end of the last turn at the earliest, is lost:
+turn, counted from the end of the last turn of a statement that was sent to the workers at the
+earliest, is lost (a read that was not sent, because a worker did not take the plan, does not
+start the count again):
 the cluster fails, a spawned worker is killed, and the statement that runs is cancelled as one
 that lost a worker. So is a registered worker whose answer has another `boot_id` than the
 process that joined: its launcher restarted it. The two ids come from two settings
@@ -326,7 +328,9 @@ the client has left, the read is not sent.
 
 **No description.** The describe returns one row with one BLOB. If it fails, or returns anything
 else (no row, a NULL, another type, several rows), the read fails with worker 0's error and the
-same advice, and the workers keep serving; if worker 0 is gone, the read runs again as above. An
+same advice, and the workers keep serving; if worker 0 is gone, the read runs again as above. A
+read that does not parse or bind on worker 0 (a wrong column name, a table that does not exist)
+fails with that error alone, as it does when it runs: each worker's own plan fails alike. An
 empty BLOB is worker 0's word that the read has no distributed plan, which
 `sirius_worker_describe` gives for a statement that Sirius leaves to DuckDB (one over a hidden
 catalog, for example): that read runs as any statement does, and shares no plan. Only a read
@@ -348,7 +352,7 @@ again.
 | `sirius_gateway_status()`, `sirius_gateway_log()`, `sirius_gateway_queries()` | The gateway |
 | `SET` of a setting the gateway sets on each worker (`sirius_distributed_query_id`, `sirius_exchange_*`, `enable_duckdb_fallback`, `gpu_execution`) | Refused |
 | `sirius_gateway_add_worker`, `sirius_gateway_drop_worker`, with `sirius_gateway_allow_join` on (`sirius_gateway.sh` with 0 workers sets it) | The gateway: a node registers its worker. A client's token already runs any SQL on every worker |
-| Other `sirius_gateway_*`, `quack_*`, `sirius_worker_*` calls anywhere in a statement, and `SET` of such settings | Refused: gateway console only. A `CALL` or `SELECT` is searched as a tree, subqueries and CTEs included. Any other statement (`CREATE TABLE AS`, `INSERT`, `COPY`, a view, a macro) is searched by name: such a name before an opening parenthesis is refused, an alias's or a CTE's too, except right after `TABLE`, `INTO`, `VIEW`, `ON`, `EXISTS`, `COPY` or a dot |
+| Other `sirius_gateway_*`, `quack_*`, `sirius_worker_*` calls anywhere in a statement, and `SET` of such settings | Refused: gateway console only. A `CALL` or `SELECT` is searched as a tree, subqueries and CTEs included. Any other statement (`CREATE TABLE AS`, `INSERT`, `COPY`, a view, a macro) is searched by name: such a name before an opening parenthesis is refused, an alias's or a CTE's too, except right after `TABLE`, `INTO`, `VIEW`, `ON`, `EXISTS` or `COPY`, where it names a table or a view, with or without its schema |
 | `query`, `query_table`, `json_execute_serialized_sql` called anywhere in a statement | Refused: each runs SQL from a string, which the router does not read. Searched as in the row above |
 | `PREPARE`, `EXECUTE` | Refused: a prepared plan keeps the query number it was planned with |
 | A batch of statements that does not parse | Refused whole, with the parser's error: none of its statements runs |
@@ -492,8 +496,9 @@ A released extension has none of these.
 
 The gateway reads the settings that shape a start (`sirius_gateway_duckdb_binary`,
 `sirius_gateway_sirius_extension`, `sirius_gateway_worker_init`, the six
-`sirius_gateway_exchange_*`, `sirius_gateway_log_dir` and the three
-`sirius_gateway_worker_*_sql`) when `sirius_gateway_start` runs, or when a statement starts the
+`sirius_gateway_exchange_*`, `sirius_gateway_log_dir`, `sirius_gateway_worker_boot_id_sql`,
+`sirius_gateway_worker_joined_sql` and `sirius_gateway_worker_exit_sql`) when
+`sirius_gateway_start` runs, or when a statement starts the
 registered workers: the first statement, and a later one that finds no worker running after a
 start that failed. `sirius_gateway_restart` and the gateway's own restarts of running workers
 reuse what it read then; a restart before any start reads them. The other settings are read
@@ -616,6 +621,8 @@ when they are used, so a change applies from the next statement.
   started again on the same port. Unless `sirius_gateway_health_timeout` is 0, the monitor's
   health calls find the second at once, and the first once no statement runs: during a statement
   such a worker is only reported as late, and the statement timeout ends the statement. The
+  monitor makes no health calls with the coordinator off or with
+  `sirius_gateway_health_interval` at 0: nothing then finds either worker. The
   gateway cannot kill a registered worker; a cancel it ignores holds the gateway's turn for up to
   the grace period plus 15 s, and the cluster is then `failed`.
 - **Joins** wait up to 10 minutes each, also for a worker that takes the connection and gives no

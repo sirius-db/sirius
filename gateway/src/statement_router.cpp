@@ -64,13 +64,18 @@ std::string refused_call_in(std::string const& sql)
       ++next;
     }
     if (next == tokens.size() || sql[tokens[next].start] != '(') { continue; }
-    // The name of a table or a view before its columns is no call.
-    if (i > 0) {
-      auto before =
-        StringUtil::Lower(sql.substr(tokens[i - 1].start, tokens[i].start - tokens[i - 1].start));
+    // The name of a table or a view before its columns is no call. What stands before the name
+    // says which it is: before a qualified name, what stands before its first part.
+    auto first = i;
+    while (first >= 2 && sql[tokens[first - 1].start] == '.') {
+      first -= 2;
+    }
+    if (first > 0) {
+      auto before = StringUtil::Lower(
+        sql.substr(tokens[first - 1].start, tokens[first].start - tokens[first - 1].start));
       StringUtil::Trim(before);
       if (before == "table" || before == "into" || before == "view" || before == "on" ||
-          before == "exists" || before == "copy" || before == ".") {
+          before == "exists" || before == "copy") {
         continue;
       }
     }

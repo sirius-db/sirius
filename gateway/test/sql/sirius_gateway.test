@@ -434,6 +434,28 @@ SET VARIABLE n = (SELECT count(*) FROM sirius_worker_exit());
 ----
 gateway's console
 
+# Nor with its schema before its name: the function's name counts, whatever qualifies it.
+statement error con2
+CREATE TABLE t_exit AS FROM system.main.sirius_worker_exit();
+----
+gateway's console
+
+statement error con2
+CREATE VIEW v_query AS FROM system.main.query('FROM sirius_worker_exit()');
+----
+cannot run through the gateway
+
+# A table before its columns is no call, with or without its schema: here one named as such a
+# function.
+statement ok con2
+CREATE TABLE main.query (k BIGINT);
+
+statement ok con2
+INSERT INTO main.query (k) VALUES (1);
+
+statement ok con2
+DROP TABLE main.query;
+
 # Nor in SQL that a function is given as a string: the router does not read it, and the workers
 # would run it.
 statement error con2

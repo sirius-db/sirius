@@ -284,6 +284,14 @@ bool waited_for_peers(std::string const& message)
          message.find(" peers in ") != std::string::npos;
 }
 
+/// Whether an error of @p type is the statement's own: one that it gives on every worker,
+/// whichever worker plans it.
+bool statement_mistake(duckdb::ExceptionType type)
+{
+  return type == duckdb::ExceptionType::PARSER || type == duckdb::ExceptionType::BINDER ||
+         type == duckdb::ExceptionType::CATALOG;
+}
+
 /// The error of a read with the coordinator on whose plan the workers do not share. It did not
 /// run: no worker plans such a read alone unless the operator asks for that.
 std::string no_shared_plan(uint64_t query, std::string const& why)
@@ -619,7 +627,9 @@ gateway_state::turn::~turn()
   {
     std::lock_guard lock{gateway_.state_mutex_};
     gateway_.running_query_id_ = 0;
-    gateway_.turn_ended_       = steady_clock::now();
+    // A statement that was not sent kept no worker busy: a worker that gave no health answer
+    // meanwhile was silent for that time too.
+    if (std::exchange(gateway_.sent_, false)) { gateway_.turn_ended_ = steady_clock::now(); }
   }
   std::lock_guard lock{gateway_.queue_mutex_};
   gateway_.turn_holder_ = nullptr;
@@ -1466,8 +1476,13 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
     bool const ends = !described.cancelled.empty() || stopped.why == failure::worker_lost;
     if (stopped.error && ends) { return stopped; }
     // So does any other error of the describe: no worker plans a read alone that worker 0 could
-    // not describe.
+    // not describe. A statement that does not parse or bind there fails with that error, as it
+    // does when it runs: each worker's own plan fails alike.
     if (auto const& failed = described.workers[0].error) {
+      if (statement_mistake(failed->Type())) {
+        return {failure::statement_error,
+                duckdb::ErrorData(failed->Type(), "worker 0: " + failed->RawMessage())};
+      }
       return {failure::statement_error,
               io(no_shared_plan(q.number,
                                 "worker 0 gave no plan for this read: " + failed->RawMessage()))};
@@ -1564,6 +1579,10 @@ verdict gateway_state::stopped_before_send(query const& q, chunk_sink& watch)
 
 run_outcome gateway_state::dispatch(query& q, chunk_sink& out)
 {
+  {
+    std::lock_guard lock{state_mutex_};
+    sent_ = true;
+  }
   try {
     auto ran = dispatcher_->run(q, workers_, out);
     if (!ran.broken.empty()) {

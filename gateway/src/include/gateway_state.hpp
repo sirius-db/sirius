@@ -503,8 +503,10 @@ class gateway_state {
   /// Counts the stops of the workers: an answer of a call that began under another count is of
   /// workers that are gone.
   uint64_t stops_ = 0;
-  /// When the last statement gave its turn back.
+  /// When the last statement that was sent to the workers gave its turn back.
   std::chrono::steady_clock::time_point turn_ended_;
+  /// Whether the statement that has the turn was sent to the workers.
+  bool sent_                 = false;
   uint64_t query_id_         = 0;
   uint64_t running_query_id_ = 0;
   std::vector<log_entry> ddl_log_;
