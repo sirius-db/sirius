@@ -1965,9 +1965,7 @@ void wrap_dense_count_join(sirius::op::sirius_physical_operator& dense_count_op,
 }
 
 // Bind the exact wrappers just constructed by this pass. Conversion does not discover roles.
-void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op,
-                       bool probe_drives,
-                       bool distributed)
+void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op, bool probe_drives)
 {
   if (join_op.children.size() != 2) { throw std::logic_error("partitioned join needs two inputs"); }
   auto& build_concat = join_op.children[1]->Cast<sirius::op::sirius_physical_concat>();
@@ -1975,7 +1973,7 @@ void bind_wrapped_join(sirius::op::sirius_physical_operator& join_op,
   auto& probe = join_op.children[0]->children[0]->Cast<sirius::op::sirius_physical_partition>();
   if (join_op.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN) {
     auto& join         = join_op.Cast<sirius::op::sirius_physical_hash_join>();
-    auto* probe_concat = distributed && join.kept_build_streaming()
+    auto* probe_concat = join.kept_build_streaming()
                            ? &join_op.children[0]->Cast<sirius::op::sirius_physical_concat>()
                            : nullptr;
     sirius::op::bind_partition_inputs(
@@ -2004,7 +2002,7 @@ void wrap_join(sirius::op::sirius_physical_operator& join_op,
     auto const& hash_join = join_op.Cast<sirius::op::sirius_physical_hash_join>();
     probe_drives          = hash_join.is_right_family() && !hash_join.kept_build_streaming();
   }
-  bind_wrapped_join(join_op, probe_drives, op_params.distributed());
+  bind_wrapped_join(join_op, probe_drives);
 }
 
 //! Terminate one UNION arm with a `PASSTHROUGH_SINK`. Where a join arm needs `PARTITION -> CONCAT`

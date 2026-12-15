@@ -58,10 +58,11 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
                            sirius_physical_partition& probe,
                            sirius_physical_concat* build_concat,
                            bool probe_drives,
-                           sirius_physical_concat* distributed_kept_probe)
+                           sirius_physical_concat* kept_probe_concat)
 {
-  if (distributed_kept_probe && (!build_concat || probe_drives || !join.kept_build_streaming())) {
-    throw std::logic_error("distributed kept build requires both CONCATs and build sizing");
+  if (join.kept_build_streaming() != (kept_probe_concat != nullptr) ||
+      (kept_probe_concat && (!build_concat || probe_drives))) {
+    throw std::logic_error("kept build requires both CONCATs and build sizing");
   }
   build.set_input_barrier(MemoryBarrierType::FULL);
   probe.set_input_barrier(probe_drives ? MemoryBarrierType::FULL : MemoryBarrierType::PARTIAL);
@@ -71,12 +72,12 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
     {&build, &probe},
     probe_drives ? 1 : 0,
     false,
-    [&join, build_concat, probe_drives, distributed_kept_probe](
+    [&join, build_concat, probe_drives, kept_probe_concat](
       auto const& stats, bool empty) -> std::optional<std::vector<partition_layout>> {
-      // Equal keys travel together. Before either router releases a batch, recheck this
-      // worker's full post-exchange input. Even one partition may hold every kept row.
+      // Range selectivity and worker shares both assume uniformity. Recheck the complete
+      // local input before routing it. One partition may hold every kept row.
       bool size_from_probe = probe_drives;
-      if (distributed_kept_probe && !empty) {
+      if (kept_probe_concat && !empty) {
         auto const& kept = stats[0];
         auto const budget =
           memory::saturating_mul(std::max<std::size_t>(1, join.active_gpu_ids().size()),
@@ -89,7 +90,7 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
           // many partitions it needs. No CONCAT can have claimed input before publication.
           if (!stats[1].complete) { return std::nullopt; }
           build_concat->set_concat_all(false);
-          distributed_kept_probe->set_concat_all(true);
+          kept_probe_concat->set_concat_all(true);
           size_from_probe = true;
         }
       }

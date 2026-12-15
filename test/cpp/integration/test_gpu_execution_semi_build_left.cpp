@@ -30,8 +30,10 @@
 #include <duckdb/planner/planner.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/log_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -261,6 +263,37 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
 
   REQUIRE(kept_build_joins(*con, query) == 0);
   compare_gpu_vs_cpu(query);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a finite DATE outlier triggers measured local fallback",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // One far-future date makes the first day look like one row. Its 1,000 rows exceed
+  // the budget even after the join's dynamic filters prune the kept input.
+  run_ok(
+    "COPY (SELECT (2 * i)::INTEGER AS k, CASE WHEN i = 7999 THEN DATE '9999-12-31' ELSE "
+    "DATE '2026-01-01' + (i % 8)::INTEGER END AS d FROM range(8000) t(i)) TO " +
+    dir.file_literal("skew.parquet") + " (FORMAT PARQUET);");
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+  for (auto const* kind : {"SEMI", "ANTI"}) {
+    auto const query = "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+                       dir.file_literal("skew.parquet") + ") WHERE d < DATE '2026-01-02') s " +
+                       kind + " JOIN big ON s.k = big.k";
+    INFO(query);
+    sirius::test::scoped_recording_log_sink logs("debug");
+    compare_gpu_vs_cpu(query);
+    // Either join mode returns the same rows. Check the plan and the runtime choice
+    // from this execution to prove the measurement overrode the estimate.
+    auto const records = logs.records();
+    CHECK(std::any_of(records.begin(), records.end(), [](auto const& record) {
+      return record.message.find("builds on its kept side and streams the probe") !=
+             std::string::npos;
+    }));
+    CHECK(std::any_of(records.begin(), records.end(), [](auto const& record) {
+      return record.message.find("Join Mode: STANDARD") != std::string::npos;
+    }));
+  }
 }
 
 TEST_CASE_METHOD(SemiBuildLeftFixture,
