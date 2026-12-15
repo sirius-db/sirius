@@ -69,7 +69,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_sort_exchange(
   sample->children.push_back(std::move(key_sample));
 
   auto partition = duckdb::make_uniq<op::sirius_physical_sort_partition>(order_ptr);
-  partition->set_sample_op(sample_ptr);
+  partition->set_range_layout(sample_ptr->range_layout());
   partition->children.push_back(std::move(sample));
 
   auto merge = duckdb::make_uniq<op::sirius_physical_merge_sort>(order_ptr);
