@@ -219,7 +219,7 @@ than decoding when enough rows are dropped:
 - below `fused_scan_index_walk_max_selectivity` (0.15) the decode walks a survivor index list
   instead of the mask bits.
 
-These thresholds and `fused_scan_max_membership_sources` (default 1) accept connection-local
+These thresholds and `fused_scan_max_membership_sources` (default 3) accept connection-local
 `SET` overrides and YAML startup defaults under `sirius.operator_params`. A query snapshots its
 policy, including diagnostics, so later settings changes do not affect work already submitted.
 

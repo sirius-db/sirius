@@ -384,7 +384,7 @@ The settings live under `sirius.operator_params`:
 
 - Hash-join builds are the only producers, and publication is a single immutable snapshot.
 - `filter-target` evidence is a planning-time prediction. It covers only a build that is one scan of known size behind projections and filters, and it is off in distributed plans (see the list after the evidence rules above). A join wired on it gives its probe scan a filter channel when the plan is built, as any wired join does, even if the run-time check then publishes nothing.
-- A newly published filter competes for the fused decode's membership slot (`fused_scan_max_membership_sources`), which is filled by a fixed ranking and not by measured selectivity, so it can displace a more selective filter there.
+- A newly published filter competes for the fused decode's membership slots (`fused_scan_max_membership_sources`), which is filled by a fixed ranking and not by measured selectivity, so it can displace a more selective filter there.
 - Routing is deliberately allowlisted by join type, key shape, and lineage; unsupported shapes lose optimization rather than results.
 - Membership filters currently support integer keys (`INT8`..`INT64`, `UINT8`..`UINT64`), `DATE` and same-unit `TIMESTAMP` keys, fixed-point keys (`DECIMAL32`/`64`, and `DECIMAL128` whose unscaled build values fit int64), and `STRING` keys (as 64-bit fingerprints, no false negatives), nullable or not; floating-point, duration, and nested keys are declined (see "Key types" for where a family plugs in).
 - A `DECIMAL128` key whose build values exceed int64 receives no membership filter (only the zone map); a 16-byte Bloom rep would lift this and is not implemented.
