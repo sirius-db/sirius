@@ -1208,6 +1208,29 @@ SELECT sleep_ms(3000);
 statement ok
 SET sirius_gateway_statement_timeout = 3600;
 
+# A worker that does not answer in time, and is still there, did not take the plan: the read
+# fails after the 10 s that the gateway waits, and no worker is lost or restarts.
+statement ok
+SET GLOBAL sirius_gateway_worker_use_plan_sql = 'SELECT {query} AS query, octet_length({description}) AS bytes FROM (SELECT sleep_ms(11000) AS slept) WHERE slept IS NULL';
+
+statement error
+FROM sirius_gateway_run('SELECT s + 955 FROM seven');
+----
+did not take worker 0's plan: no answer within 10000 ms
+
+query TTII
+SELECT phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 955 FROM seven';
+----
+failed	statement_error	1	false
+
+query TT
+SELECT DISTINCT state, cluster FROM sirius_gateway_status();
+----
+up	ready
+
+statement ok
+SELECT sleep_ms(2500);
+
 statement ok
 SET GLOBAL sirius_gateway_worker_use_plan_sql = 'INSERT INTO plans VALUES ({query}, {description}) RETURNING k AS query, octet_length(description) AS bytes';
 
