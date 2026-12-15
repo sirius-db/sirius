@@ -29,6 +29,7 @@
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 
 #include <cstddef>
 #include <string>
@@ -457,9 +458,15 @@ TEST_CASE_METHOD(ResultTypesFixture,
     "CASE WHEN i%5=0 OR i%7=3 THEN NULL ELSE (i%17)::INTEGER END v, "
     "CASE WHEN i%5=0 THEN NULL ELSE (i%13*0.25)::DECIMAL(18,2) END d FROM range(3000) r(i);");
   run_ok("CHECKPOINT;");
+  sirius::test::disabled_optimizers_guard guard(*con, "window_self_join");
+  run_ok("SET hash_partition_bytes = 1024;");
   auto const types = require_cpu_result_types(
     *this, "SELECT id, sum(v) OVER (), avg(d) OVER () FROM w WHERE id < 0;");
   REQUIRE(types == std::vector<std::string>{"INTEGER", "HUGEINT", "DOUBLE"});
+  auto const extrema = require_cpu_result_types(*this,
+                                                "SELECT count(*) OVER (), count(v) OVER (), min(v) "
+                                                "OVER (), max(v) OVER () FROM w WHERE id < 0;");
+  REQUIRE(extrema == std::vector<std::string>{"BIGINT", "BIGINT", "INTEGER", "INTEGER"});
 }
 
 TEST_CASE_METHOD(ResultTypesFixture,
@@ -514,4 +521,61 @@ TEST_CASE_METHOD(
        }) {
     require_cpu_result_types(*this, query);
   }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - ungrouped LIST over no rows retains its element type",
+                 "[integration][gpu_execution][result_types]")
+{
+  // aggregate_nulls.test returns one NULL in both cases, unlike the grouped LIST above.
+  run_ok("CREATE TABLE agg_n (g INTEGER, v INTEGER);");
+  run_ok(
+    "INSERT INTO agg_n VALUES (1,10), (1,20), (1,NULL), (2,5), (2,NULL), "
+    "(NULL,100), (NULL,200), (3,NULL);");
+  run_ok("CREATE TABLE list_empty_text(g INTEGER, v VARCHAR);");
+  run_ok("CHECKPOINT;");
+  auto const integers = require_cpu_result_types(*this, "SELECT list(v) FROM agg_n WHERE g = 999");
+  REQUIRE(integers == std::vector<std::string>{"INTEGER[]"});
+  auto const strings = require_cpu_result_types(*this, "SELECT list(v) FROM list_empty_text");
+  REQUIRE(strings == std::vector<std::string>{"VARCHAR[]"});
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - IN with only NULLs projects a BOOLEAN even without rows",
+                 "[integration][gpu_execution][result_types]")
+{
+  auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
+  CAPTURE(strategy);
+  run_ok("CREATE TABLE nt (id INTEGER, i INTEGER);");
+  run_ok(
+    "INSERT INTO nt VALUES (1,10), (2,NULL), (3,10), (4,NULL), (5,20), (6,0), (7,10), (8,NULL);");
+  run_ok("CHECKPOINT;");
+  sirius::test::disabled_optimizers_guard guard(*con, "in_clause");
+  sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
+  auto const types =
+    require_cpu_result_types(*this, "SELECT id, i IN (NULL, NULL) AS r FROM nt WHERE FALSE");
+  REQUIRE(types == std::vector<std::string>{"INTEGER", "BOOLEAN"});
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - aggregates over all-NULL Parquet columns",
+                 "[integration][gpu_execution][result_types]")
+{
+  // Keep the scan and the physical types of parquet_nulls.test. Each aggregate prints NULL.
+  sirius::test::scratch_dir directory("result_types");
+  auto const file = directory.file_literal("nulls.parquet");
+  run_ok("SET gpu_execution = false;");
+  run_ok(
+    "COPY (SELECT i::INTEGER id, NULL::INTEGER n_int, NULL::DECIMAL(9,2) n_dec32, "
+    "NULL::DECIMAL(18,2) n_dec64, NULL::DATE n_date, NULL::TIMESTAMP n_ts "
+    "FROM range(1, 17) t(i)) TO " +
+    file + " (FORMAT PARQUET);");
+  run_ok("SET gpu_execution = true;");
+  auto const scan = " FROM read_parquet(" + file + ")";
+  require_cpu_result_types(*this, "SELECT SUM(n_int), MIN(n_int), MAX(n_int)" + scan);
+  auto const decimal =
+    require_cpu_result_types(*this, "SELECT SUM(n_dec32), MIN(n_dec32), MAX(n_dec32)" + scan);
+  REQUIRE(decimal == std::vector<std::string>{"DECIMAL(38,2)", "DECIMAL(9,2)", "DECIMAL(9,2)"});
+  require_cpu_result_types(*this, "SELECT SUM(n_dec64), MIN(n_dec64), MAX(n_dec64)" + scan);
+  require_cpu_result_types(*this, "SELECT MIN(n_date), MAX(n_date), MIN(n_ts), MAX(n_ts)" + scan);
 }
