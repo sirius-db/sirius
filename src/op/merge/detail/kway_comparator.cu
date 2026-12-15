@@ -240,16 +240,18 @@ kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view
     stream,
     mr);
 
-  state = std::make_unique<impl>(impl{std::move(staging),
-                                      std::move(views),
-                                      d_columns,
-                                      std::move(d_column_order),
-                                      std::move(d_null_precedence),
-                                      static_cast<int32_t>(key_windows.size()),
-                                      num_columns,
-                                      {},
-                                      std::nullopt,
-                                      {}});
+  // A new-expression allocates before it evaluates its initializer. std::make_unique would move
+  // `staging` into a temporary first, and a failed allocation would free it ahead of the guard.
+  state.reset(new impl{std::move(staging),
+                       std::move(views),
+                       d_columns,
+                       std::move(d_column_order),
+                       std::move(d_null_precedence),
+                       static_cast<int32_t>(key_windows.size()),
+                       num_columns,
+                       {},
+                       std::nullopt,
+                       {}});
 
   // The specialised view of a fixed-width first key column: one entry per window, in one more
   // asynchronous copy.
