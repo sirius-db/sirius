@@ -39,8 +39,10 @@ struct io_totals {
   [[nodiscard]] bool operator==(io_totals const&) const = default;
 
   // Batches moved down a tier. "stored" is what the target tier holds (the file size for the
-  // disk tier), "source" what the batch occupied in the tier it left. "micros" is the wall time
-  // of the conversions, with an attempt at compression that was given up.
+  // disk tier), "source" what the batch occupied in the tier it left. For the host tier "stored"
+  // is the data size of the representation: the host pool holds more, as it rounds every batch
+  // up to whole blocks. "micros" is the wall time of the conversions, with an attempt at
+  // compression that was given up.
   std::uint64_t to_host_batches{0};
   std::uint64_t to_host_source_bytes{0};
   std::uint64_t to_host_stored_bytes{0};
@@ -61,8 +63,11 @@ struct io_totals {
   std::uint64_t encode_failed{0};
   std::uint64_t uncompressed_fallback_bytes{0};
   std::uint64_t fallback_micros{0};  ///< wall time of the attempts that were given up
-  // Encodes that ran under a reservation: what they reserved, the peak they allocated (scratch
-  // and compressed output), and how many of them allocated more than they had reserved.
+  // Encode attempts that got their reservation, also those that then declined (no column
+  // compresses, too small a saving) or failed, which are counted above as well: the sum of what
+  // they reserved, the sum of the peaks they allocated (scratch and compressed output), and how
+  // many of them allocated more than they had reserved. With
+  // compression.spill_encode_reserve_fraction at 0 no encode reserves, and none is counted here.
   std::uint64_t encodes{0};
   std::uint64_t encode_reserved_bytes{0};
   std::uint64_t encode_peak_bytes{0};
@@ -103,7 +108,9 @@ struct io_totals {
  *
  * The counters belong to the process, not to a query: a line holds what moved since the window
  * end before it. With one query at a time that is the query's own traffic; with queries running
- * at the same time it is whatever any of them moved.
+ * at the same time it is whatever any of them moved. Database instances in one process share
+ * the counters too: each SiriusContext takes them at its own window ends and prints the line
+ * under its own instance= key, so a line of one instance holds the traffic of the others.
  *
  * Counted are the conversions of convertible_data_batch::convert, which the downgrade
  * executor runs, the conversion to the GPU in lock_and_prepare_batch, and the batches the

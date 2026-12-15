@@ -255,16 +255,41 @@ The compressed host representation decodes with the converter `pin_table` alread
 tier it relieves, which for a batch stored compressed is not what reaches the host pool or the
 disk. `sirius::spill::io_stats` (`src/downgrade/spill_io_stats.hpp`) counts both directions in
 stored bytes: batches moved to host and to disk (source and stored bytes, so a compressed file
-counts as its file size), GPU batches stored compressed (input and output bytes), batches that
-qualified and were stored uncompressed (no headroom, too small a saving, failed encode), what
-the encodes reserved and the peak they allocated, and whole batches converted back to the GPU
-from host and from disk (stored and decoded bytes). `SiriusContext` logs them as one
-`[spill_io]` line at the end of every query and resets them. The counters belong to the
-process, not to a query: with queries running at the same time, a line holds what any of them
-moved since the line before it. They cover the conversions of
-`convertible_data_batch::convert` and the conversion to the GPU in `lock_and_prepare_batch`.
+counts as its file size, and the time the stores took), GPU batches stored compressed (input
+and output bytes), batches that qualified and were stored uncompressed (no headroom, a busy
+allocation tracker, too small a saving, failed encode), what the encodes reserved and the peak
+they allocated, batches the exchange received into host memory, and whole batches converted
+back to the GPU from host and from disk (stored and decoded bytes). `SiriusContext` takes the
+counters at the end of every execution window (a query, a `pin_table`, a streaming fragment),
+which resets them, and logs them as one `[spill_io]` line when any of them is not zero. A
+window in which nothing moved prints no line. The counters belong to the process, not to a
+query or a database instance: with queries running at the same time, or with two instances in
+one process, a line holds what any of them moved since the window end before it. They cover
+the conversions of `convertible_data_batch::convert`, the conversion to the GPU in
+`lock_and_prepare_batch` and the exchange's landings in host memory (`incoming_batch::seal`).
 A scan's decode of pinned data, the memory prefetcher and the conversion to a HOST space in
 `lock_and_prepare_batch` are not counted.
+
+What the fields of the line mean:
+
+- `to_host_*` and `to_disk_*` are the stores of the downgrade path, and compare with the sums
+  of the executor's `request done` lines. `exchange_to_host_*` are the batches a distributed
+  worker received into host memory because no GPU reservation was free. No downgrade stored
+  them.
+- `from_host_*` counts every host batch an operator input brings to the GPU. That is the
+  read-back of `to_host_*` and `exchange_to_host_*`, and also host batches that nothing counted
+  when they were made (a vector search result, a scan's batch held in host memory, the
+  conversion to a HOST space in `lock_and_prepare_batch`). `from_host_batches` can therefore
+  exceed `to_host_batches` plus `exchange_to_host_batches`.
+- `to_host_stored_bytes` is the data size of the stored representation. The host pool holds
+  more, because it rounds every batch up to whole blocks
+  (`fixed_size_host_memory_resource::get_block_size()`).
+- `to_host_micros` and `to_disk_micros` time every store, compressed or not, with an attempt at
+  compression that was given up. `compress_micros` is their part for batches stored compressed.
+- `encodes` counts every encode attempt that got its reservation, also the ones that then
+  declined (no column compresses, too small a saving) or failed. `encode_reserved_bytes` and
+  `encode_peak_bytes` are sums over those attempts. With
+  `compression.spill_encode_reserve_fraction` at 0 no encode reserves, and none is counted.
 
 ### Candidate Selection Strategy
 
