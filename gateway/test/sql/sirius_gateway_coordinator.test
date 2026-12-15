@@ -1252,6 +1252,70 @@ SET GLOBAL sirius_gateway_worker_use_plan_sql = 'INSERT INTO plans VALUES ({quer
 statement ok
 SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT encode(''plan by '' || (SELECT port FROM quack_server_list()) || '' for query '' || getvariable(''sirius_query_id'') || '' of '' || {sql}) AS description';
 
+# A read does not fail because an earlier call on a worker's second session has had no answer
+# yet: the worker may only have been slow. Here worker 1 is stopped for 4 s. The first read waits
+# for its timeout and leaves its call without an answer; the second waits for the session within
+# its own time, and runs with worker 0's plan once the worker goes on.
+statement ok
+FROM sirius_gateway_test_signal(1, 19, resume_after_ms := 4000);
+
+statement ok
+SET sirius_gateway_statement_timeout = 2;
+
+statement error
+FROM sirius_gateway_run('SELECT s + 951 FROM seven');
+----
+timed out after 2 s; the statement was not sent to the workers
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+query I
+FROM sirius_gateway_run('SELECT s + 952 FROM seven');
+----
+959
+
+query TTI
+SELECT phase, failure, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 952 FROM seven';
+----
+done	NULL	true
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# A catalog read that worker 0 does not answer in time (10 s, or the statement timeout if that is
+# shorter) is cancelled on the second session, where neither the timeout nor the client's cancel
+# reaches it. It does not keep the session: the next catalog read is answered there again, and
+# takes no number.
+statement ok
+SET sirius_gateway_statement_timeout = 2;
+
+statement error
+FROM sirius_gateway_run('SELECT count(*) FROM duckdb_functions() a, duckdb_functions() b, duckdb_functions() c, duckdb_functions() d');
+----
+timed out
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+statement ok
+SELECT sleep_ms(1000);
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT count(*) FROM duckdb_views() WHERE view_name = ''seven''');
+----
+1
+
+query I
+SELECT max(last_query_id) = getvariable('before') FROM sirius_gateway_status();
+----
+true
+
 # A worker that stops answering on its second session, and is still there, is lost once it has
 # given no health answer for sirius_gateway_health_timeout, also while reads keep arriving. Such
 # a read is not sent, so it is no sign that the workers were busy: it does not start the count
