@@ -29,11 +29,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
 namespace sirius::op {
+
+bool window_key_value::is_temporal_infinity() const noexcept
+{
+  auto const* ticks = std::get_if<__int128_t>(&value);
+  if (!ticks || !cudf::is_timestamp(type)) { return false; }
+  auto const inf = type.id() == cudf::type_id::TIMESTAMP_DAYS
+                     ? static_cast<__int128_t>(std::numeric_limits<std::int32_t>::max())
+                     : static_cast<__int128_t>(std::numeric_limits<std::int64_t>::max());
+  return *ticks == inf || *ticks == -inf;
+}
 
 std::vector<cudf::size_type> window_key_spec::columns() const
 {

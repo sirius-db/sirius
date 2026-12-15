@@ -121,10 +121,14 @@ struct window_plan {
  *
  * The plan is refused, even when the input is empty, if:
  * - an expression is not a form the window evaluators run, such as `DISTINCT`, `FILTER`,
- *   `EXCLUDE`, or an unsupported function or result type
- * - an aggregate's frame is not the whole partition and the window has no `ORDER BY`, or is not
- *   a running aggregate and has no `PARTITION BY`, uses `GROUPS` or `RANGE` offsets, or has a frame
- * offset that is not a non-negative `BIGINT` constant after optimization
+ *   `EXCLUDE`, or an unsupported function or result type (including a framed `SUM` or `AVG` over a
+ *   `DECIMAL` wider than 18 digits)
+ * - an aggregate's frame is not the whole partition and the window has no `ORDER BY`, or is a
+ *   framed aggregate without `PARTITION BY` when @p allow_full_key_cuts is false
+ * - a frame uses `GROUPS`, has a `ROWS` offset that is not a non-negative `BIGINT` constant after
+ *   optimization, or has a `RANGE` offset that does not fold to a non-negative constant in the unit
+ *   of a single supported signed integer, decimal, `DATE`, or fixed-unit (`months == 0`) timestamp
+ *   `ORDER BY` key
  * - the expressions mix kinds, or do not share one specification
  * - a key or an argument is volatile, cannot be translated, or has an unsupported type
  *
@@ -177,7 +181,9 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
  *
  * Puts `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` on the prepared
  * @p child, built by `build_sort_exchange`. ORDER_BY sorts on the partition keys followed by
- * @p order, and MERGE_SORT publishes each range sorted on the full key.
+ * @p order, and MERGE_SORT publishes each range sorted on the full key. When @p range_index is
+ * non-null (full-key mode), appends a fused `WINDOW_INDEX` root above `MERGE_SORT` to record each
+ * non-empty range's endpoint keys.
  *
  * With `options.split_equal_keys == op::split_equal_keys::no`, range boundaries are sampled and
  * compared on the partition keys only (`boundary_key_count = partition_slots.size()`), so every
@@ -195,10 +201,16 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
  * @param order The window ORDER BY over slots of the prepared input.
  * @param estimated_cardinality Estimated number of input rows.
  * @param options Sort sizing and equal-key split policy.
- * @return The MERGE_SORT at the root of the input.
+ * @param range_index Optional shared host index populated by a fused `WINDOW_INDEX` above
+ * `MERGE_SORT` (only valid with `op::split_equal_keys::yes`).
+ * @param restore_keys Optional logical types to restore compressed key columns to when
+ * `WINDOW_INDEX` extracts endpoint keys, aligned with `partition_slots` followed by `order`.
+ * @return `WINDOW_INDEX` above `MERGE_SORT` when @p range_index is non-null, or `MERGE_SORT`
+ * when @p range_index is null.
  * @throws std::invalid_argument if @p child is null, no sort keys are given, @p partition_slots is
- * empty with `op::split_equal_keys::no`, a slot is outside the child's schema, or a shorter
- * boundary prefix is requested with `op::split_equal_keys::yes`.
+ * empty or @p range_index is non-null with `op::split_equal_keys::no`, a slot is outside the
+ * child's schema, @p restore_keys has a mismatched length, or a shorter boundary prefix is
+ * requested with `op::split_equal_keys::yes`.
  */
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,

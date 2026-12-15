@@ -16,11 +16,15 @@
 
 #include "op/window/framed.hpp"
 
+#include "helper/timestamp_semantics.hpp"
+
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
@@ -364,10 +368,13 @@ class frame_runner {
     };
     auto const start_delta      = delta(range.start);
     auto const end_delta        = delta(range.end);
+    auto const order_col        = _input.column(_plan.order.columns[0]);
+    auto const order_dir        = _plan.order.directions[0];
+    auto const order_nulls      = _plan.order.nulls[0];
     auto [preceding, following] = cudf::make_range_windows(_group_keys,
-                                                           _input.column(_plan.order.columns[0]),
-                                                           _plan.order.directions[0],
-                                                           _plan.order.nulls[0],
+                                                           order_col,
+                                                           order_dir,
+                                                           order_nulls,
                                                            cudf_endpoint(range.start, start_delta),
                                                            cudf_endpoint(range.end, end_delta),
                                                            _stream,
@@ -382,6 +389,27 @@ class frame_runner {
       following = cudf::binary_operation(
         following->view(), negated->view(), cudf::binary_operator::NULL_MAX, i32, _stream, _mr);
     }
+    if (cudf::is_timestamp(range.key_type)) {
+      if (auto const finite = finite_temporal_order_mask(order_col)) {
+        auto const inf_ep = [](plan_type::range_endpoint const& ep) -> cudf::range_window_type {
+          return ep.type == plan_type::range_endpoint::kind::unbounded
+                   ? cudf::range_window_type{cudf::unbounded{}}
+                   : cudf::range_window_type{cudf::current_row{}};
+        };
+        auto [inf_preceding, inf_following] = cudf::make_range_windows(_group_keys,
+                                                                       order_col,
+                                                                       order_dir,
+                                                                       order_nulls,
+                                                                       inf_ep(range.start),
+                                                                       inf_ep(range.end),
+                                                                       _stream,
+                                                                       _mr);
+        preceding =
+          cudf::copy_if_else(preceding->view(), inf_preceding->view(), *finite, _stream, _mr);
+        following =
+          cudf::copy_if_else(following->view(), inf_following->view(), *finite, _stream, _mr);
+      }
+    }
     for (auto r : *_members) {
       _results[r] = cudf::rolling_window(values(r),
                                          preceding->view(),
@@ -394,6 +422,28 @@ class frame_runner {
   }
 
  private:
+  std::optional<cudf::column_view> finite_temporal_order_mask(cudf::column_view order_col)
+  {
+    if (!_finite_order_checked) {
+      _finite_order_checked = true;
+      auto mask             = sirius::temporal::finite_mask(order_col, _stream, _mr);
+      auto const all        = cudf::reduce(mask->view(),
+                                    *cudf::make_all_aggregation<cudf::reduce_aggregation>(),
+                                    cudf::data_type{cudf::type_id::BOOL8},
+                                    _stream,
+                                    _mr);
+      if (all->is_valid(_stream) &&
+          !static_cast<cudf::numeric_scalar<bool> const&>(*all).value(_stream)) {
+        if (mask->nullable()) {
+          cudf::numeric_scalar<bool> const no(false, true, _stream, _mr);
+          mask = cudf::replace_nulls(mask->view(), no, _stream, _mr);
+        }
+        _finite_order_mask = std::move(mask);
+      }
+    }
+    return _finite_order_mask ? std::optional{_finite_order_mask->view()} : std::nullopt;
+  }
+
   cudf::column_view values(std::size_t request) const
   {
     return *_values.views[_plan.requests[request].values];
@@ -408,6 +458,8 @@ class frame_runner {
   rmm::device_async_resource_ref _mr;
   std::vector<std::size_t> _running;
   std::vector<std::size_t> const* _members = nullptr;
+  bool _finite_order_checked               = false;
+  std::unique_ptr<cudf::column> _finite_order_mask;
 };
 
 // Throws unless @p input matches @p plan's active column schema.

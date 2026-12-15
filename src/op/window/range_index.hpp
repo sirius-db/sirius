@@ -39,8 +39,10 @@ namespace sirius::op {
 
 /// Construct the order-key bound reached from non-NULL @p order_key by @p endpoint (`is_start`
 /// names which side of the frame @p endpoint came from) under @p direction.
-/// Outward overflows saturate at the key type's representable limit; inward (displaced) overflows
-/// past the far end of the domain return `std::nullopt` (no non-NULL row can match).
+/// Temporal `+/-infinity` keys (`+/-MAX` of cuDF's timestamp representation) are preserved under
+/// any finite offset. Outward overflows saturate at the key type's representable limit; inward
+/// (displaced) overflows past the far end of the domain return `std::nullopt` (no non-NULL row can
+/// match).
 [[nodiscard]] std::optional<window_key_value> offset_range_endpoint_value(
   window_key_value const& order_key,
   framed_window_plan::range_endpoint const& endpoint,

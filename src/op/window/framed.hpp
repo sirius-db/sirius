@@ -143,8 +143,9 @@ std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan
  * Rows with equal group column values form one partition, and NULL group values are equal to each
  * other. Without group columns the whole table is one partition. `ROWS` frames ignore the order
  * keys. A `RANGE` frame without order keys spans the whole partition, since every row is a peer
- * of every other. A `RANGE` frame with an offset and a NULL order key spans the row's NULL peers on
- * the offset side. A frame whose start lies after its end is empty.
+ * of every other. A `RANGE` frame with an offset and a NULL or temporal `+/-infinity` order key
+ * spans the row's peers on the offset side. A frame whose start lies after its end is empty for
+ * finite non-NULL keys.
  *
  * Group and order columns can be in any representation that preserves equality and order, so an
  * exact narrower carrier is fine, except the order key of a frame with a frame_range_offset: it

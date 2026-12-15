@@ -50,7 +50,7 @@ class sirius_physical_window_index : public sirius_physical_operator {
                                std::vector<std::optional<cudf::data_type>> restore_key_types,
                                std::shared_ptr<window_range_index> range_index);
 
-  bool is_source() const override { return true; }
+  bool is_source() const override { return false; }
   bool is_sink() const override { return true; }
 
   std::unique_ptr<operator_data> execute(operator_data const& input_data,

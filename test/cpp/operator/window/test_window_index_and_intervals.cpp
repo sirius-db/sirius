@@ -757,12 +757,19 @@ TEST_CASE(
       {aggregate_id::count_star,
        0,
        {frame_unit::range, frame_range_offset{100, true}, frame_range_offset{10, true}}},
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_unbounded{}, frame_range_offset{10, true}}},
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_range_offset{10, false}, frame_unbounded{}}},
     };
     auto const plan       = plan_framed_window({i32, i32}, {}, order, aggs);
     auto const uncut      = make_test_table(rows, /*partitioned=*/false, stream, mr);
     auto const uncut_eval = evaluate_framed_window(plan, uncut->view(), stream, mr);
 
-    std::vector<cudf::size_type> const cuts{0, 2, 4, 6};
+    std::vector<cudf::size_type> const cuts = GENERATE(
+      std::vector<cudf::size_type>{0, 2, 4, 6}, std::vector<cudf::size_type>{0, 1, 2, 4, 5, 6});
     window_range_index index;
     std::vector<cudf::table_view> batch_views;
     std::array<cudf::size_type, 1> const key_cols{1};
@@ -818,8 +825,181 @@ TEST_CASE(
           }
         } else {
           CHECK(sirius::test::operator_utils::copy_column_to_host<std::int64_t>(
-                  eval->view().column(1), stream) ==
+                  eval->view().column(c), stream) ==
                 sirius::test::operator_utils::copy_column_to_host<std::int64_t>(exp, stream));
+        }
+      }
+    }
+  }
+
+  SECTION("temporal +/-infinity endpoints and multi-range peer runs match uncut evaluation")
+  {
+    using ep              = framed_window_plan::range_endpoint;
+    auto const dt_type    = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
+    auto const ts_type    = cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS};
+    constexpr auto d_inf  = static_cast<__int128_t>(std::numeric_limits<std::int32_t>::max());
+    constexpr auto ts_inf = static_cast<__int128_t>(std::numeric_limits<std::int64_t>::max());
+
+    for (auto const dir : {cudf::order::ASCENDING, cudf::order::DESCENDING}) {
+      for (auto const delta : {__int128_t{-10}, __int128_t{0}, __int128_t{10}}) {
+        for (auto const is_start : {false, true}) {
+          CHECK(offset_range_endpoint_value(
+                  {dt_type, d_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
+                std::optional<window_key_value>{{dt_type, d_inf}});
+          CHECK(offset_range_endpoint_value(
+                  {dt_type, -d_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
+                std::optional<window_key_value>{{dt_type, -d_inf}});
+          CHECK(offset_range_endpoint_value(
+                  {ts_type, ts_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
+                std::optional<window_key_value>{{ts_type, ts_inf}});
+          CHECK(offset_range_endpoint_value(
+                  {ts_type, -ts_inf}, ep{ep::kind::offset, delta}, is_start, dir) ==
+                std::optional<window_key_value>{{ts_type, -ts_inf}});
+        }
+      }
+    }
+
+    auto const descending  = GENERATE(false, true);
+    auto const nulls_first = GENERATE(false, true);
+    auto const dir         = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+    auto const nulls =
+      (nulls_first != descending) ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+    auto const d_hi = std::numeric_limits<std::int32_t>::max();
+    auto const kv   = [&](std::optional<std::int32_t> v) -> window_key_value {
+      if (!v) { return {dt_type, std::monostate{}}; }
+      return {dt_type, static_cast<__int128_t>(*v)};
+    };
+
+    std::vector<std::optional<std::int32_t>> raw_dates{
+      std::nullopt,
+      std::nullopt,
+      -d_hi,
+      -d_hi,
+      -d_hi,
+      -d_hi + 3,
+      100,
+      d_hi - 3,
+      d_hi,
+      d_hi,
+      d_hi,
+    };
+    window_order const order{{1}, {dir}, {nulls}};
+    window_key_spec const spec{{}, order};
+    std::stable_sort(raw_dates.begin(), raw_dates.end(), [&](auto const& a, auto const& b) {
+      return compare_window_keys(spec, {kv(a)}, {kv(b)}) < 0;
+    });
+
+    std::vector<std::optional<std::int32_t>> payload(raw_dates.size());
+    for (std::size_t i = 0; i < raw_dates.size(); ++i) {
+      payload[i] = static_cast<std::int32_t>(1 + i);
+    }
+    auto const null_cnt =
+      static_cast<cudf::size_type>(std::count(raw_dates.begin(), raw_dates.end(), std::nullopt));
+    auto id_col       = make_nullable_i32(payload, stream, mr);
+    auto raw_key_col  = make_nullable_i32(raw_dates, stream, mr);
+    auto key_contents = raw_key_col->release();
+    auto dt_col       = std::make_unique<cudf::column>(dt_type,
+                                                 static_cast<cudf::size_type>(raw_dates.size()),
+                                                 std::move(*key_contents.data),
+                                                 std::move(*key_contents.null_mask),
+                                                 null_cnt);
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(std::move(id_col));
+    cols.push_back(std::move(dt_col));
+    cudf::table const uncut(std::move(cols));
+
+    std::vector<framed_aggregate> const aggs{
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_range_offset{1, false}, frame_range_offset{2, false}}},
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_range_offset{2, true}, frame_range_offset{1, true}}},
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_range_offset{2, false}, frame_range_offset{1, false}}},
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_unbounded{}, frame_range_offset{10, true}}},
+      {aggregate_id::count_star,
+       0,
+       {frame_unit::range, frame_range_offset{10, false}, frame_unbounded{}}},
+      {aggregate_id::sum,
+       0,
+       {frame_unit::range, frame_range_offset{1, false}, frame_range_offset{2, false}}},
+    };
+    auto const plan       = plan_framed_window({i32, dt_type}, {}, order, aggs);
+    auto const uncut_eval = evaluate_framed_window(plan, uncut.view(), stream, mr);
+
+    std::vector<std::vector<cudf::size_type>> const cut_sets{
+      {0, 1, 2, 4, 6, 8, 9, 11},
+      {0, 2, 3, 5, 7, 10, 11},
+      {0, 3, 6, 9, 11},
+    };
+    std::array<cudf::size_type, 1> const key_cols{1};
+    for (auto const& cuts : cut_sets) {
+      window_range_index index;
+      std::vector<cudf::table_view> batch_views;
+      for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
+        auto v = cudf::slice(uncut.view(), {cuts[b], cuts[b + 1]}, stream).front();
+        batch_views.push_back(v);
+        auto [fk, lk] = extract_endpoint_keys(v, key_cols, 0, v.num_rows(), stream, mr);
+        index.record({b, v.num_rows(), 64, std::move(fk), std::move(lk)});
+      }
+      index.finalize();
+      auto const descs        = index.descriptors();
+      auto const source_plans = build_source_ghost_plans(descs, plan);
+
+      std::vector<std::vector<std::pair<std::size_t, std::pair<cudf::size_type, cudf::size_type>>>>
+        per_primary(descs.size());
+      for (std::size_t b = 0; b < descs.size(); ++b) {
+        per_primary[b].push_back({b, {0, descs[b].rows}});
+        for (auto const& t : source_plans[b]) {
+          for (auto const& iv :
+               resolve_batch_slices_on_device(descs[b],
+                                              t.requests,
+                                              plan,
+                                              batch_views[b].select(plan.input_columns),
+                                              stream,
+                                              mr)) {
+            per_primary[t.target_primary].push_back({b, iv});
+          }
+        }
+      }
+
+      for (std::size_t p = 0; p < descs.size(); ++p) {
+        auto& entries = per_primary[p];
+        std::sort(entries.begin(), entries.end());
+        std::vector<cudf::table_view> views;
+        cudf::size_type cursor_offset = 0;
+        for (auto const& [b, iv] : entries) {
+          if (b < p) { cursor_offset += (iv.second - iv.first); }
+          views.push_back(
+            cudf::slice(batch_views[b].select(plan.input_columns), {iv.first, iv.second}, stream)
+              .front());
+        }
+        auto concat = cudf::concatenate(views, stream, mr);
+        auto eval   = evaluate_active_framed_window(
+          plan, concat->view(), cursor_offset, descs[p].rows, stream, mr);
+        for (cudf::size_type c = 0; c < uncut_eval->num_columns(); ++c) {
+          auto exp =
+            cudf::slice(uncut_eval->view().column(c), {cuts[p], cuts[p + 1]}, stream).front();
+          CHECK(sirius::test::operator_utils::copy_validity_to_host(eval->view().column(c)) ==
+                sirius::test::operator_utils::copy_validity_to_host(exp));
+          if (c == 5) {
+            auto const av = sirius::test::operator_utils::copy_column_to_host<__int128_t>(
+              eval->view().column(c), stream);
+            auto const ev =
+              sirius::test::operator_utils::copy_column_to_host<__int128_t>(exp, stream);
+            auto const val = sirius::test::operator_utils::copy_validity_to_host(exp);
+            for (std::size_t r = 0; r < val.size(); ++r) {
+              if (val[r]) { CHECK(av[r] == ev[r]); }
+            }
+          } else {
+            CHECK(sirius::test::operator_utils::copy_column_to_host<std::int64_t>(
+                    eval->view().column(c), stream) ==
+                  sirius::test::operator_utils::copy_column_to_host<std::int64_t>(exp, stream));
+          }
         }
       }
     }

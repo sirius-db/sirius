@@ -496,8 +496,9 @@ struct classified_aggregate {
  * Aggregates whose frame covers the whole partition, with or without a window `ORDER BY`, are
  * evaluated without sorting: the order cannot change the result of these functions. Aggregates
  * that `runs_cumulatively` accepts are running aggregates, sorted within each hash bucket. Any
- * other frame needs a window `ORDER BY` and a `PARTITION BY`, and is translated by
- * `translate_frame`. A framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits is declined.
+ * other frame needs a window `ORDER BY` (and a `PARTITION BY` when @p allow_full_key_cuts is
+ * false), and is translated by `translate_frame`. A framed `SUM` or `AVG` over a `DECIMAL` wider
+ * than 18 digits is declined.
  */
 classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expression,
                                      bool allow_full_key_cuts)

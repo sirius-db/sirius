@@ -1240,6 +1240,7 @@ TEST_CASE("full-key framed window exchange covers unpartitioned and partitioned 
   REQUIRE(slicer->children.size() == 1);
   auto* index_op = slicer->children[0].get();
   REQUIRE(index_op->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  CHECK_FALSE(index_op->is_source());
   CHECK(index_op->is_sink());
   CHECK(slicer->input_barrier_for(*index_op) == MemoryBarrierType::FULL);
 

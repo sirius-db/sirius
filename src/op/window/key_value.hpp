@@ -56,6 +56,7 @@ struct window_key_value {
   {
     return std::holds_alternative<std::monostate>(value);
   }
+  [[nodiscard]] bool is_temporal_infinity() const noexcept;
   bool operator==(window_key_value const&) const = default;
 };
 

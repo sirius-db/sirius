@@ -180,14 +180,22 @@ struct key_type {
   char const* name;
 };
 
+constexpr std::int32_t raw_temporal_inf = std::numeric_limits<std::int32_t>::max();
+
 // The SQL expression of the key from its raw INTEGER column `kraw`.
 std::string key_sql(key_kind kind)
 {
   switch (kind) {
     case key_kind::integer: return "kraw";
     case key_kind::decimal: return "CAST(kraw * 0.25 AS DECIMAL(9,2))";
-    case key_kind::date: return "DATE '1970-01-01' + kraw";
-    case key_kind::timestamp: return "TIMESTAMP '1970-01-01 00:00:00' + to_seconds(kraw)";
+    case key_kind::date:
+      return "CASE WHEN kraw = 2147483647 THEN DATE 'infinity' "
+             "WHEN kraw = -2147483647 THEN DATE '-infinity' "
+             "ELSE DATE '1970-01-01' + kraw END";
+    case key_kind::timestamp:
+      return "CASE WHEN kraw = 2147483647 THEN TIMESTAMP 'infinity' "
+             "WHEN kraw = -2147483647 THEN TIMESTAMP '-infinity' "
+             "ELSE TIMESTAMP '1970-01-01 00:00:00' + to_seconds(kraw) END";
   }
   return "";
 }
@@ -232,10 +240,18 @@ std::unique_ptr<cudf::column> key_column(key_kind kind,
     case key_kind::date:
       return column(raw, cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, stream, mr);
     case key_kind::timestamp: {
+      constexpr auto ts_inf = std::numeric_limits<std::int64_t>::max();
       std::vector<std::optional<std::int64_t>> micros;
       for (auto const& r : raw) {
-        micros.push_back(r ? std::optional<std::int64_t>{std::int64_t{*r} * 1'000'000}
-                           : std::nullopt);
+        if (!r) {
+          micros.push_back(std::nullopt);
+        } else if (*r == raw_temporal_inf) {
+          micros.push_back(ts_inf);
+        } else if (*r == -raw_temporal_inf) {
+          micros.push_back(-ts_inf);
+        } else {
+          micros.push_back(std::int64_t{*r} * 1'000'000);
+        }
       }
       return column(micros, cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, stream, mr);
     }
@@ -399,7 +415,17 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     row r;
     if (keyed && pick(0, 19) != 0) { r.g = pick(0, 6); }
     if (keyed && i >= 236) { r.g = 100 + i; }  // Groups of one row.
-    if (pick(0, 9) != 0) { r.k = pick(-12, 12); }
+    if (pick(0, 9) != 0) {
+      auto const inf_draw =
+        (key.kind == key_kind::date || key.kind == key_kind::timestamp) ? pick(0, 11) : -1;
+      if (inf_draw == 0) {
+        r.k = -raw_temporal_inf;
+      } else if (inf_draw == 1) {
+        r.k = raw_temporal_inf;
+      } else {
+        r.k = pick(-12, 12);
+      }
+    }
     r.k2 = pick(0, 2);
     if (pick(0, 6) != 0) {
       r.v = pick(0, 9) == 0 ? std::int64_t{pick(-9, 9)} << 50 : pick(-99, 99);
@@ -949,4 +975,34 @@ TEST_CASE("framed evaluator rejects invalid requests", "[window][framed][gpu]")
                            {{function::sum, 1, range(preceding_range(127), following_range(127))}},
                            stream,
                            mr));
+}
+
+TEST_CASE("framed evaluator isolates temporal infinities from extreme finite dates",
+          "[window][framed][gpu]")
+{
+  rmm::cuda_stream owning_stream;
+  auto stream          = static_cast<::cuda::stream_ref>(owning_stream);
+  auto mr              = cudf::get_current_device_resource_ref();
+  constexpr auto inf   = std::numeric_limits<std::int32_t>::max();
+  auto const date_type = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
+  auto dates =
+    column<std::int32_t>({-inf, -inf, -inf + 1, inf - 1, inf, inf}, date_type, stream, mr);
+  auto vals =
+    column<std::int32_t>({1, 2, 4, 8, 16, 32}, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+  auto result = evaluate_framed_window(
+    cudf::table_view{{dates->view(), vals->view()}},
+    {},
+    ascending({0}),
+    {{function::count_star, 1, range(frame_current_row{}, following_range(2))},
+     {function::count_star, 1, range(preceding_range(2), frame_current_row{})},
+     {function::sum, 1, range(following_range(1), following_range(2))},
+     {function::sum, 1, range(following_range(2), following_range(1))}},
+    stream,
+    mr);
+  // -inf + 2 == -inf does not reach -inf + 1; +inf - 2 == +inf does not reach +inf - 1.
+  check_column<std::int64_t>(result->view().column(0), {2, 2, 1, 3, 2, 2}, stream);
+  check_column<std::int64_t>(result->view().column(1), {2, 2, 3, 1, 2, 2}, stream);
+  check_column<__int128_t>(result->view().column(2), {3, 3, std::nullopt, 48, 48, 48}, stream);
+  check_column<__int128_t>(
+    result->view().column(3), {3, 3, std::nullopt, std::nullopt, 48, 48}, stream);
 }

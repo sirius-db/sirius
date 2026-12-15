@@ -204,7 +204,13 @@ void plan_offset_range_side(std::span<window_range_descriptor const> descriptors
     }
     return;
   }
-  if (range.clamp_reversed) { return; }
+  if (range.clamp_reversed) {
+    if (near_val.is_temporal_infinity()) {
+      auto const ik = with_order_value(near_group, near_val);
+      add_key_interval_requests(descriptors, spec, b_begin, b_end, near_group, ik, ik, out);
+    }
+    return;
+  }
 
   auto const dir = spec.order.directions.at(0);
   std::optional<window_key_tuple> outward_bound;
@@ -216,9 +222,18 @@ void plan_offset_range_side(std::span<window_range_descriptor const> descriptors
 
   std::optional<window_key_tuple> inward_bound;
   if (single_group && !far_val.is_null() && inward_ep.type != kind::unbounded) {
-    auto val = offset_range_endpoint_value(far_val, inward_ep, /*is_start=*/!is_preceding, dir);
-    if (!val) { return; }
-    inward_bound = with_order_value(near_group, std::move(*val));
+    if (auto val =
+          offset_range_endpoint_value(far_val, inward_ep, /*is_start=*/!is_preceding, dir)) {
+      inward_bound = with_order_value(near_group, std::move(*val));
+    } else if (near_val.is_temporal_infinity()) {
+      inward_bound = with_order_value(near_group, near_val);
+    } else {
+      if (outward_ep.type == kind::unbounded) {
+        auto const nk = with_order_value(near_group, {range.key_type, std::monostate{}});
+        add_key_interval_requests(descriptors, spec, b_begin, b_end, near_group, nk, nk, out);
+      }
+      return;
+    }
   }
 
   auto const& lo = is_preceding ? outward_bound : inward_bound;
@@ -254,7 +269,8 @@ std::optional<window_key_value> offset_range_endpoint_value(
   if (endpoint.type == kind::unbounded) {
     throw std::invalid_argument("Unbounded RANGE endpoint has no finite key value");
   }
-  if (order_key.is_null() || endpoint.type == kind::current_row || endpoint.delta == 0) {
+  if (order_key.is_null() || order_key.is_temporal_infinity() ||
+      endpoint.type == kind::current_row || endpoint.delta == 0) {
     return order_key;
   }
   auto const [lo, hi] = key_type_limits(order_key.type);
