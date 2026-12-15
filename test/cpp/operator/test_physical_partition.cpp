@@ -1387,6 +1387,19 @@ TEST_CASE("partition sizing counts decoded compressed payload and exact host row
 
 namespace {
 
+/// A repository that counts the batch IDs get_batch_ids() hands out.
+struct id_counting_repository : cucascade::shared_data_repository {
+  mutable std::size_t ids_copied = 0;
+
+ protected:
+  std::vector<uint64_t> get_batch_ids_unlocked(size_t partition_idx) const override
+  {
+    auto ids = cucascade::shared_data_repository::get_batch_ids_unlocked(partition_idx);
+    ids_copied += ids.size();
+    return ids;
+  }
+};
+
 /// A hash PARTITION over one INTEGER key with @p partitions destinations, its input port on
 /// @p input and its output on @p consumer.
 struct grouped_partition_fixture {
@@ -1394,7 +1407,7 @@ struct grouped_partition_fixture {
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
   sirius_physical_partition router;
   sirius::op::test_physical_operator consumer{SiriusPhysicalOperatorType::WINDOW, types, 6};
-  cucascade::shared_data_repository input;
+  id_counting_repository input;
   cucascade::shared_data_repository consumer_repo;
 
   explicit grouped_partition_fixture(partition_spec spec,
@@ -1627,6 +1640,49 @@ TEST_CASE("a hash PARTITION's next input group starts at the first batch still w
     CHECK(claim() == tiers{Tier::GPU, Tier::GPU});
     CHECK(claim().empty());
   }
+}
+
+TEST_CASE("a hash PARTITION walks a queue of alternating memory spaces without copying it again",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  auto* host   = manager->get_memory_space(Tier::HOST, 0);
+  REQUIRE(space);
+  REQUIRE(host);
+  // No second batch fits the budget, so a task takes the first batch still waiting, passes over
+  // the next one (of the other memory space) and stops at the one after.
+  grouped_partition_fixture f(partition_spec{{0}});
+  auto params                = std::make_shared<sirius::operator_params>();
+  params->concat_batch_bytes = 1;
+  f.router.set_pipeline(std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)}));
+  constexpr std::size_t batches = 200;
+  auto const stream             = space->acquire_stream();
+  std::vector<Tier> queued;
+  for (std::size_t i = 0; i < batches; ++i) {
+    auto batch =
+      make_numeric_batch<int32_t>(*space, std::vector<int32_t>(100, 1), cudf::type_id::INT32);
+    if (i % 2 == 1) {
+      default_stream().sync();
+      auto writable = batch->to_mutable();
+      writable.convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), host, stream);
+    }
+    queued.push_back(i % 2 == 1 ? Tier::HOST : Tier::GPU);
+    f.input.add_data_batch(std::move(batch));
+  }
+
+  std::vector<Tier> claimed;
+  while (auto input = f.router.get_next_task_input_data()) {
+    auto const& group = dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches();
+    REQUIRE(group.size() == 1);
+    claimed.push_back(group.front()->to_read_only().get_current_tier());
+  }
+  CHECK(claimed == queued);
+  // The walk goes back to the batch it passed over. Copying the IDs again for every task would
+  // hand out batches * (batches + 1) / 2 of them.
+  CHECK(f.input.ids_copied <= 2 * batches);
 }
 
 TEST_CASE("a PARTITION that keeps a single key's order takes one batch per task",

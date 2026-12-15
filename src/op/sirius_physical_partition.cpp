@@ -534,14 +534,16 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   cucascade::memory::memory_space const* group_space = nullptr;
   // The queue's IDs are copied when the last copy has been walked to its end, not once per task:
   // a task stops at the first batch that does not fit, and the next task starts there.
-  bool copied  = false;
-  bool skipped = false;
+  bool copied = false;
+  // The first batch this task passed over, in _claim_ids.
+  std::optional<std::size_t> passed_over;
   while (true) {
     if (_claim_next == _claim_ids.size()) {
       if (copied) { break; }
       _claim_ids  = port->repo->get_batch_ids(0);
       _claim_next = 0;
       copied      = true;
+      passed_over.reset();
       continue;
     }
     auto const id    = _claim_ids[_claim_next];
@@ -560,7 +562,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
       batch_bytes = locked->get_data()->get_uncompressed_data_size_in_bytes();
     }
     if (!group.empty() && (space == nullptr || space != group_space)) {
-      skipped = true;
+      if (!passed_over) { passed_over = _claim_next; }
       ++_claim_next;
       continue;
     }
@@ -584,8 +586,9 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
       }
     }
   }
-  // A batch that was passed over is first in line for the next task, which copies the IDs again.
-  if (skipped) { _claim_next = _claim_ids.size(); }
+  // A batch that was passed over is first in line for the next task: the walk goes back to it,
+  // and finds no batch for the IDs this task claimed after it.
+  if (passed_over) { _claim_next = *passed_over; }
   if (group.empty()) { return nullptr; }
   return std::make_unique<pipelineable_operator_data>(std::move(group));
 }
