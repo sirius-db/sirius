@@ -100,7 +100,15 @@ class coordinator::record {
  private:
   query_status row() const
   {
-    return {q_.number, q_.at, q_.attempts, q_.why, q_.sql, q_.unbound, changes_, q_.shared_plan};
+    return {q_.number,
+            q_.at,
+            q_.attempts,
+            q_.why,
+            q_.sql,
+            q_.unbound,
+            changes_,
+            q_.shared_plan,
+            q_.error};
   }
 
   coordinator& owner_;
@@ -183,19 +191,18 @@ class coordinator::accepted final : public statement, private chunk_sink {
       client_ = &context;
       run(context, *this);
       if (!rows_) {
-        finish(failure::statement_error);
-        throw duckdb::IOException(
-          "query %d: worker 0's result cannot be read: %s", q_.number, stream_open_error_);
+        fail(failure::statement_error,
+             duckdb::ErrorData(duckdb::IOException(
+               "query %d: worker 0's result cannot be read: %s", q_.number, stream_open_error_)));
       }
       if (rows_->ColumnCount() != types_.size()) {
-        auto const columns = rows_->ColumnCount();
-        finish(failure::statement_error);
-        throw duckdb::IOException(
-          "query %d: worker 0 returned %d columns where the gateway planned %d: the gateway's "
-          "copy of the catalog is not the workers'",
-          q_.number,
-          columns,
-          types_.size());
+        fail(failure::statement_error,
+             duckdb::ErrorData(duckdb::IOException(
+               "query %d: worker 0 returned %d columns where the gateway planned %d: the "
+               "gateway's copy of the catalog is not the workers'",
+               q_.number,
+               rows_->ColumnCount(),
+               types_.size())));
       }
       // The client was told the copy's names and types, and worker 0's must be those. The copy
       // can lack a table or a variable of the workers; a type that it then only guessed is not
@@ -209,17 +216,16 @@ class coordinator::accepted final : public statement, private chunk_sink {
         if (duckdb::StringUtil::CIEquals(name, planned[column]) && sent == types_[column]) {
           continue;
         }
-        auto const got = name + " " + sent.ToString();
-        finish(failure::statement_error);
-        throw duckdb::IOException(
-          "query %d: worker 0 returned column %d as %s where the gateway planned %s %s: the "
-          "gateway's copy of the catalog is not the workers'. A cast of the column in the "
-          "statement gives it one type on both",
-          q_.number,
-          column + 1,
-          got,
-          names_[column],
-          types_[column].ToString());
+        fail(failure::statement_error,
+             duckdb::ErrorData(duckdb::IOException(
+               "query %d: worker 0 returned column %d as %s where the gateway planned %s %s: the "
+               "gateway's copy of the catalog is not the workers'. A cast of the column in the "
+               "statement gives it one type on both",
+               q_.number,
+               column + 1,
+               name + " " + sent.ToString(),
+               names_[column],
+               types_[column].ToString())));
       }
       // The run's own cancel ladder has ended: from here the monitor watches the result too.
       std::lock_guard lock{owner_.reading_mutex_};
@@ -269,8 +275,7 @@ class coordinator::accepted final : public statement, private chunk_sink {
             if (!turn_) { continue; }
             broke = owner_.gateway_.stream_broke(q_, *error);
           }
-          finish(broke.why);
-          broke.error->Throw();
+          fail(broke.why, *broke.error);
         }
         // No chunk yet. The run's own cancel ladder has ended, so the client is watched here.
         if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
@@ -366,26 +371,36 @@ class coordinator::accepted final : public statement, private chunk_sink {
       bool const read = q_.planned ? q_.planned->read_only : !changes_state(q_.sql);
       if (ran.why != failure::worker_lost || !read || q_.attempts > q_.settings.read_retries ||
           out.closed()) {
-        finish(ran.why);
-        ran.error->Throw();
+        fail(ran.why, *ran.error);
       }
       shown_.move(phase::queued);
     }
   }
 
   /// The statement's end, by its own thread; a second end changes nothing.
-  void finish(failure why)
+  /// @param error What its client is told, for its record.
+  void finish(failure why, std::string error = {})
   {
     {
       std::lock_guard lock{owner_.reading_mutex_};
       if (owner_.reading_ == this) { owner_.reading_ = nullptr; }
     }
-    end(why);
+    end(why, std::nullopt, std::move(error));
+  }
+
+  /// Ends the statement with @p error and throws it: the record keeps what the client is told.
+  void fail(failure why, duckdb::ErrorData const& error)
+  {
+    finish(why, error.RawMessage());
+    error.Throw();
   }
 
   /// The statement's end, by its own thread or the monitor's; a second end changes nothing.
   /// @param stopped What the next read of the result throws.
-  void end(failure why, std::optional<duckdb::ErrorData> stopped = std::nullopt)
+  /// @param error What its client is told, if not @p stopped.
+  void end(failure why,
+           std::optional<duckdb::ErrorData> stopped = std::nullopt,
+           std::string error                        = {})
   {
     std::shared_ptr<stream> unread;
     std::unique_ptr<gateway_state::turn> held;
@@ -393,6 +408,7 @@ class coordinator::accepted final : public statement, private chunk_sink {
       std::lock_guard lock{mutex_};
       if (std::exchange(ended_, true)) { return; }
       stopped_ = std::move(stopped);
+      q_.error = stopped_ ? stopped_->RawMessage() : std::move(error);
       // A result that was not read to its end is closed, which asks worker 0 to cancel it.
       if (why != failure::none) { unread = std::move(rows_); }
       rows_.reset();
@@ -411,12 +427,16 @@ class coordinator::accepted final : public statement, private chunk_sink {
   {
     try {
       body();
-    } catch (duckdb::InterruptException&) {
-      finish(failure::cancelled);
+    } catch (duckdb::InterruptException& e) {
+      finish(failure::cancelled, duckdb::ErrorData(e).RawMessage());
+      throw;
+    } catch (std::exception& e) {
+      // Thrown, not given as a verdict: the gateway refused it, no workers could run it, or the
+      // cluster failed right after it ran. A statement that fail() ended has ended already.
+      finish(q_.attempts == 0 ? failure::refused : failure::worker_lost,
+             duckdb::ErrorData(e).RawMessage());
       throw;
     } catch (...) {
-      // Thrown, not given as a verdict: the gateway refused it, no workers could run it, or the
-      // cluster failed right after it ran.
       finish(q_.attempts == 0 ? failure::refused : failure::worker_lost);
       throw;
     }

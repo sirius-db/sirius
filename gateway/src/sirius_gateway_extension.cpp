@@ -436,31 +436,38 @@ unique_ptr<FunctionData> queries_bind(ClientContext& context,
                                       vector<LogicalType>& types,
                                       vector<Identifier>& names)
 {
-  names     = {"query", "phase", "attempts", "failure", "unbound", "shared_plan", "sql"};
+  names     = {"query", "phase", "attempts", "failure", "unbound", "shared_plan", "sql", "error"};
   types     = {LogicalType::UBIGINT,
                LogicalType::VARCHAR,
                LogicalType::UINTEGER,
                LogicalType::VARCHAR,
                LogicalType::VARCHAR,
                LogicalType::BOOLEAN,
+               LogicalType::VARCHAR,
                LogicalType::VARCHAR};
   auto data = make_uniq<rows_data>();
   // Quack's server keeps this state in each session that it makes for a client. A client sees how
-  // the statements fare, but neither their bind errors (column 4) nor their text (column 6).
+  // the statements fare, but neither their bind errors (column 4), their text (column 6) nor why
+  // they failed (column 7), which can quote the text.
   auto const client = context.registered_state->Get<ClientContextState>("quack_session");
   for (auto const& q : input.info->Cast<gateway_info>().coordinator.queries()) {
-    data->rows.push_back({q.number == 0 ? Value(LogicalType::UBIGINT) : Value::UBIGINT(q.number),
-                          Value(sirius_gateway::to_string(q.at)),
-                          Value::UINTEGER(q.attempts),
-                          q.why == sirius_gateway::failure::none
-                            ? Value(LogicalType::VARCHAR)
-                            : Value(sirius_gateway::to_string(q.why)),
-                          q.unbound.empty() ? Value(LogicalType::VARCHAR) : Value(q.unbound),
-                          Value::BOOLEAN(q.shared_plan),
-                          Value(sirius_gateway::holds_credentials(q.sql)
-                                  ? "-- not shown: this statement carries credentials"
-                                  : q.sql)});
-    if (client) { data->rows.back()[4] = data->rows.back()[6] = Value(LogicalType::VARCHAR); }
+    data->rows.push_back(
+      {q.number == 0 ? Value(LogicalType::UBIGINT) : Value::UBIGINT(q.number),
+       Value(sirius_gateway::to_string(q.at)),
+       Value::UINTEGER(q.attempts),
+       q.why == sirius_gateway::failure::none ? Value(LogicalType::VARCHAR)
+                                              : Value(sirius_gateway::to_string(q.why)),
+       q.unbound.empty() ? Value(LogicalType::VARCHAR) : Value(q.unbound),
+       Value::BOOLEAN(q.shared_plan),
+       Value(sirius_gateway::holds_credentials(q.sql)
+               ? "-- not shown: this statement carries credentials"
+               : q.sql),
+       q.error.empty() || sirius_gateway::holds_credentials(q.sql) ? Value(LogicalType::VARCHAR)
+                                                                   : Value(q.error)});
+    if (client) {
+      data->rows.back()[4] = data->rows.back()[6] = data->rows.back()[7] =
+        Value(LogicalType::VARCHAR);
+    }
   }
   return std::move(data);
 }

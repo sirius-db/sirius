@@ -507,17 +507,27 @@ SELECT quack_note FROM t_names;
 ----
 sirius_worker_exit()
 
-# A client sees how each statement fared, but neither its text nor why the gateway did not bind
-# it: the statements are every client's. The console sees both.
+# A client sees how each statement fared, but neither its text, why the gateway did not bind it,
+# nor why it failed: the statements are every client's. The console sees all three.
+statement error con2
+SELECT no_such_column FROM t_names;
+----
+no_such_column
+
 query I con2
 SELECT count(*) > 0 FROM sirius_gateway_queries() WHERE sql IS NULL AND unbound IS NULL;
 ----
 true
 
 query I con2
-SELECT count(*) FROM sirius_gateway_queries() WHERE sql IS NOT NULL OR unbound IS NOT NULL;
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql IS NOT NULL OR unbound IS NOT NULL OR error IS NOT NULL;
 ----
 0
+
+query I
+SELECT error LIKE '%no_such_column%' FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM t_names';
+----
+true
 
 query I
 SELECT count(*) > 0 FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT quack_note FROM t_names%' AND unbound LIKE '%the gateway keeps no tables, and t_names is one%';

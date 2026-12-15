@@ -44,6 +44,9 @@ struct query {
   /// How many times it ran on the workers.
   unsigned attempts = 0;
   failure why       = failure::none;
+  /// Why it failed or was cancelled, as its client was told; empty if it did not, or was told
+  /// nothing.
+  std::string error;
   run_settings settings;
   /// The coordinator runs it: it is neither a replay of the DDL log nor a statement that runs
   /// with the coordinator off.
@@ -51,7 +54,8 @@ struct query {
   /// Worker 0's description of its plan of the statement, which each run gives to every worker;
   /// empty if worker 0 gave none.
   std::string description;
-  /// Whether every worker followed that description in the last run.
+  /// Whether every worker took that description for the last run: each keeps it then, and
+  /// builds it when it plans the run.
   bool shared_plan = false;
   /// When its first run started: the describe, the statement and a run after a lost worker
   /// count the timeout from here.
@@ -203,8 +207,10 @@ struct query_status {
   std::string unbound;
   /// Whether it may change what a later statement binds to.
   bool changes = false;
-  /// Whether its last run followed one worker's plan on every worker.
+  /// Whether every worker took worker 0's plan for its last run.
   bool shared_plan = false;
+  /// Why it failed or was cancelled, as its client was told; empty if it did not.
+  std::string error;
 };
 
 /// A statement in the coordinator's hands, until its result is read.

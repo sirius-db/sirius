@@ -77,16 +77,27 @@ SELECT query, phase, failure FROM sirius_gateway_queries() WHERE sql = 'FROM mis
 ----
 3	failed	statement_error
 
+# The record keeps what the client was told. A statement that ran has none.
+query I
+SELECT error LIKE '%missing_table%' FROM sirius_gateway_queries() WHERE sql = 'FROM missing_table';
+----
+true
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE failure IS NULL AND error IS NOT NULL;
+----
+0
+
 # A text of several statements is refused: it gets no number and reaches no worker.
 statement error
 FROM sirius_gateway_run('SELECT 1; SELECT 2');
 ----
 takes one statement
 
-query ITTI
-SELECT query, phase, failure, attempts FROM sirius_gateway_queries() WHERE sql = 'SELECT 1; SELECT 2';
+query ITTIT
+SELECT query, phase, failure, attempts, error LIKE '%takes one statement%' FROM sirius_gateway_queries() WHERE sql = 'SELECT 1; SELECT 2';
 ----
-NULL	failed	refused	0
+NULL	failed	refused	0	true
 
 query I
 SELECT DISTINCT last_query_id FROM sirius_gateway_status();
@@ -1160,10 +1171,10 @@ FROM sirius_gateway_run('SELECT s + 910 FROM seven WHERE sleep_ms(2000) IS NULL'
 ----
 timed out after 3 s
 
-query TTI
-SELECT phase, failure, attempts FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT s + 910 FROM seven%';
+query TTIT
+SELECT phase, failure, attempts, error LIKE '%timed out after 3 s%' FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT s + 910 FROM seven%';
 ----
-cancelled	cancelled	2
+cancelled	cancelled	2	true
 
 # A call of the second run that got no answer in the time that was left ends on its own.
 statement ok
@@ -1234,10 +1245,10 @@ FROM sirius_gateway_run('SELECT s + 700 FROM seven');
 ----
 worker 1 did not take worker 0's plan
 
-query ITTII
-SELECT query - getvariable('before'), phase, failure, attempts, shared_plan FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 700 FROM seven';
+query ITTIIT
+SELECT query - getvariable('before'), phase, failure, attempts, shared_plan, error LIKE '%worker 1 did not take worker 0''s plan%' FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 700 FROM seven';
 ----
-1	failed	statement_error	1	false
+1	failed	statement_error	1	false	true
 
 query I
 SELECT max(last_query_id) - getvariable('before') FROM sirius_gateway_status();
