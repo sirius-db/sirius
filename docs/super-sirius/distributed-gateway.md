@@ -252,6 +252,20 @@ before it lowers each scan, before it distributes or describes the plan, and onc
 made. A cancel during planning therefore takes effect when the current step ends. On workers
 without Sirius the gateway sends `quack_cancel`, which has no number.
 
+**Finding the feature that fails.** A read that fails with the coordinator on, and runs with it
+off, is narrowed with the settings that take single features out. Run the read at each step on
+the gateway's console; the first step that fails names the feature.
+
+| Step | Settings | What the step adds |
+|---|---|---|
+| 0 | `SET GLOBAL sirius_gateway_coordinator = false` | Nothing: the gateway without a coordinator. A failure here is not the coordinator's |
+| 1 | The coordinator on, with `sirius_gateway_worker_describe_sql = ''`, `sirius_gateway_read_retries = 0` and `sirius_gateway_health_interval = 0` | The statement's life: its record, the bind on the gateway, the queue, the passed-on result |
+| 2 | Step 1 with `sirius_gateway_worker_describe_sql = 'auto'` | The shared plan: the describe, the workers taking the description, and the comparison before the run |
+| 3 | Every setting at its default | The retry and the rounds of health calls |
+
+`sirius_gateway_queries()` shows what the failing run did: `attempts`, `failure`, `shared_plan`
+and `error`.
+
 ## Shared plan
 
 One worker decides the distributed plan of a read, and every worker builds it. Otherwise each
