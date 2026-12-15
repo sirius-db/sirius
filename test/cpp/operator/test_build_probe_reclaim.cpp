@@ -36,6 +36,7 @@
 #include <pipeline/repository_wiring.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -205,6 +206,24 @@ void expect_reclaim_flow(
   CHECK_FALSE(h.hash_join->get_next_task_hint().has_value());
 }
 
+// A build batch of @p rows distinct keys, up to 65,536 of them: INT32, the harness join's key
+// type, or INT16, a narrower type the join restores to it.
+std::shared_ptr<cucascade::data_batch> make_build_keys_batch(cucascade::memory::memory_space& space,
+                                                             std::size_t rows,
+                                                             bool narrow)
+{
+  if (!narrow) {
+    std::vector<int32_t> keys(rows);
+    std::iota(keys.begin(), keys.end(), 0);
+    return make_numeric_batch<int32_t>(space, keys, cudf::type_id::INT32);
+  }
+  std::vector<int16_t> keys(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    keys[i] = static_cast<int16_t>(static_cast<int32_t>(i) + std::numeric_limits<int16_t>::min());
+  }
+  return make_numeric_batch<int16_t>(space, keys, cudf::type_id::INT16);
+}
+
 }  // namespace
 
 TEST_CASE("hash_join BUILD_PROBE reclaim - broadcast join with a zero-batch probe side",
@@ -348,7 +367,8 @@ TEST_CASE("hash_join BUILD_PROBE reclaim safely reclaims HOST and DISK builds wi
 // as the engine runs, the join leases it: the building task is not charged for it, and the task
 // that finalizes the join is not credited for freeing it. When the space has nothing left to
 // lease, the building task is charged as before. The table comes from the allocator of the build's
-// space, where the lease is, whatever device resource is current.
+// space, where the lease is, whatever device resource is current. A build key stored in a narrower
+// type than the join's is copied in the join's type and kept with the table, in the same way.
 TEST_CASE("hash_join BUILD_PROBE keeps its table out of the tasks that build and free it",
           "[hash_join][build_probe][held_gpu_state]")
 {
@@ -358,7 +378,10 @@ TEST_CASE("hash_join BUILD_PROBE keeps its table out of the tasks that build and
 
   bool const leased                 = GENERATE(true, false);
   bool const other_current_resource = GENERATE(false, true);
-  CAPTURE(leased, other_current_resource);
+  bool const narrow_key             = GENERATE(false, true);
+  // The INT32 copy of an INT16 build key.
+  std::size_t const key_copy_bytes = narrow_key ? rows * sizeof(int32_t) : 0;
+  CAPTURE(leased, other_current_resource, narrow_key);
   auto manager =
     sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
   auto* space = manager->get_memory_space(Tier::GPU, 0);
@@ -374,10 +397,8 @@ TEST_CASE("hash_join BUILD_PROBE keeps its table out of the tasks that build and
   REQUIRE(strategy.num_partitions == 1);
   h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
 
-  std::vector<int32_t> build_keys(rows);
-  std::iota(build_keys.begin(), build_keys.end(), 0);
   h->hash_join->push_data_batch_partitioned(
-    "build", make_numeric_batch<int32_t>(*space, build_keys, cudf::type_id::INT32), 0);
+    "build", make_build_keys_batch(*space, rows, narrow_key), 0);
   h->hash_join->push_data_batch_partitioned(
     "default",
     sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
@@ -388,12 +409,12 @@ TEST_CASE("hash_join BUILD_PROBE keeps its table out of the tasks that build and
   if (other_current_resource) { ambient.install(); }
 
   // The build-and-probe task runs as a pipeline task does: under a reservation attached to its
-  // thread. To have the lease refused, that reservation takes all the space can still reserve,
-  // to within a quarter of the lease.
+  // thread. To have the leases refused, that reservation takes all the space can still reserve,
+  // to within an eighth of the table's lease, which is less than the key copy's lease too.
   auto task_reservation = space->make_reservation_or_null(16 * mib);
   if (!leased) {
     task_reservation.reset();
-    for (auto bytes = 512 * mib; bytes > 0 && !task_reservation; bytes -= table_bytes / 4) {
+    for (auto bytes = 512 * mib; bytes > 0 && !task_reservation; bytes -= table_bytes / 8) {
       task_reservation = space->make_reservation_or_null(bytes);
     }
   }
@@ -417,31 +438,36 @@ TEST_CASE("hash_join BUILD_PROBE keeps its table out of the tasks that build and
   if (leased) {
     CHECK(held_by_task == 0);
   } else {
-    CHECK(held_by_task >= table_bytes / 2);
+    CHECK(held_by_task >= table_bytes / 2 + key_copy_bytes);
   }
   // cuDF keeps a join's column descriptors, tens of bytes, with the current resource.
   CHECK(ambient.allocated_bytes() < 1024);
   allocator->reset_stream_reservation(stream);
 
-  // Another task finalizes the join. The table's bytes leave the total while that task still
-  // holds its reservation, so they were not credited to it.
+  // Another task finalizes the join. The bytes of the table and the key copy leave the total
+  // while that task still holds its reservation, so they were not credited to it.
   REQUIRE(allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(mib)));
   auto const before = allocator->get_total_allocated_bytes();
   h->hash_join->on_finalize_operator();
-  CHECK(before - allocator->get_total_allocated_bytes() >= table_bytes);
+  CHECK(before - allocator->get_total_allocated_bytes() >= table_bytes + key_copy_bytes);
   allocator->reset_stream_reservation(stream);
   CHECK(allocator->get_total_reserved_bytes() == 0);
 }
 
 // A kept build's match flags outlive the task that allocates them, as a BUILD_PROBE slot's table
 // does. They come from the allocator of the build's space, where their lease is, whatever device
-// resource is current.
+// resource is current. So does the copy of a build key stored in a narrower type than the join's,
+// and the task that builds is charged for neither.
 TEST_CASE("hash_join kept build allocates its match flags from the build's space",
           "[hash_join][build_probe][kept_build][held_gpu_state]")
 {
   constexpr std::size_t mib  = std::size_t{1} << 20;
   constexpr std::size_t rows = std::size_t{1} << 16;
 
+  bool const narrow_key = GENERATE(false, true);
+  // The INT32 copy of an INT16 build key.
+  std::size_t const key_copy_bytes = narrow_key ? rows * sizeof(int32_t) : 0;
+  CAPTURE(narrow_key);
   auto manager =
     sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
   auto* space = manager->get_memory_space(Tier::GPU, 0);
@@ -458,10 +484,8 @@ TEST_CASE("hash_join kept build allocates its match flags from the build's space
   REQUIRE(strategy.num_partitions == 1);
   h->hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
 
-  std::vector<int32_t> build_keys(rows);
-  std::iota(build_keys.begin(), build_keys.end(), 0);
   h->hash_join->push_data_batch_partitioned(
-    "build", make_numeric_batch<int32_t>(*space, build_keys, cudf::type_id::INT32), 0);
+    "build", make_build_keys_batch(*space, rows, narrow_key), 0);
   h->hash_join->push_data_batch_partitioned(
     "default",
     sirius::test::operator_utils::make_two_column_batch<int32_t, int32_t>(
@@ -481,9 +505,12 @@ TEST_CASE("hash_join kept build allocates its match flags from the build's space
   auto const input = h->hash_join->get_next_task_input_data();
   REQUIRE(input != nullptr);
   REQUIRE(h->hash_join->execute(*input, stream) != nullptr);
+  // Once its output is gone the task holds nothing: the flags and the key copy are leased.
+  CHECK(allocator->get_allocated_bytes(stream) == 0);
   allocator->reset_stream_reservation(stream);
 
-  // The flags, a byte a row, are counted in the space and are not with the current resource.
-  CHECK(allocator->get_total_allocated_bytes() - before >= rows);
+  // The flags, a byte a row, and the key copy are counted in the space and are not with the
+  // current resource.
+  CHECK(allocator->get_total_allocated_bytes() - before >= rows + key_copy_bytes);
   CHECK(ambient.allocated_bytes() < 1024);
 }

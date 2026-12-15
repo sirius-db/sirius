@@ -1651,11 +1651,14 @@ struct join_side_keys_result {
 };
 
 /// Select evaluated key columns, restoring only proven compressed carriers. Partitioning uses
-/// the same prepared types and restoration contract before hashing.
-static join_side_keys_result prepare_join_keys(const ::cucascade::read_only_data_batch& input_batch,
-                                               const std::vector<cudf::size_type>& key_col_indices,
-                                               const std::vector<cudf::data_type>& key_types,
-                                               ::cuda::stream_ref stream)
+/// the same prepared types and restoration contract before hashing. A restored column is a copy
+/// allocated from @p mr.
+static join_side_keys_result prepare_join_keys(
+  const ::cucascade::read_only_data_batch& input_batch,
+  const std::vector<cudf::size_type>& key_col_indices,
+  const std::vector<cudf::data_type>& key_types,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
 {
   join_side_keys_result result;
   auto const table = get_cudf_table_view(input_batch);
@@ -1665,13 +1668,50 @@ static join_side_keys_result prepare_join_keys(const ::cucascade::read_only_data
       throw std::out_of_range("prepare_join_keys: key column is outside the input batch");
     }
     auto const column = table.column(idx);
-    auto restored =
-      restore_prepared_key(column, key_types[i], stream, cudf::get_current_device_resource_ref());
+    auto restored     = restore_prepared_key(column, key_types[i], stream, mr);
     result.key_views.push_back(restored ? restored->view() : column);
     if (restored) { result.owned_cast_columns.push_back(std::move(restored)); }
   }
   result.keys = cudf::table_view(result.key_views);
   return result;
+}
+
+// GPU bytes prepare_join_keys allocates for @p input_batch: a copy, in the join's key type, of each
+// key column stored in a narrower one. Only fixed-width types are restored (can_restore_to), so
+// the size follows from the types and the row count.
+static std::size_t restored_key_bytes(const ::cucascade::read_only_data_batch& input_batch,
+                                      const std::vector<cudf::size_type>& key_col_indices,
+                                      const std::vector<cudf::data_type>& key_types)
+{
+  auto const table  = get_cudf_table_view(input_batch);
+  std::size_t bytes = 0;
+  for (std::size_t i = 0; i < key_col_indices.size(); ++i) {
+    auto const idx = key_col_indices[i];
+    // prepare_join_keys rejects a key outside the batch and a type it cannot restore.
+    if (idx < 0 || idx >= table.num_columns()) { continue; }
+    auto const column = table.column(idx);
+    if (column.type() == key_types[i] || !cudf::is_fixed_width(key_types[i])) { continue; }
+    bytes += static_cast<std::size_t>(column.size()) * cudf::size_of(key_types[i]);
+    if (column.nullable()) { bytes += cudf::bitmask_allocation_size_bytes(column.size()); }
+  }
+  return bytes;
+}
+
+// Prepares the keys of a build whose slot keeps them. The copies of restored key columns live as
+// long as the slot's table, so they are leased and allocated as it is (see build_kept_state): kept
+// out of the build task's reservation and peak, and taken from the allocator of the build's space.
+static join_side_keys_result prepare_kept_build_keys(
+  const ::cucascade::read_only_data_batch& build_batch,
+  const std::vector<cudf::size_type>& key_col_indices,
+  const std::vector<cudf::data_type>& key_types,
+  ::cuda::stream_ref stream)
+{
+  auto* const space = build_batch.get_memory_space();
+  return build_kept_state(
+    space, restored_key_bytes(build_batch, key_col_indices, key_types), stream, [&] {
+      return prepare_join_keys(
+        build_batch, key_col_indices, key_types, stream, kept_memory_resource(space));
+    });
 }
 
 static cudf::column_view as_gather_map(cudf::device_span<cudf::size_type const> indices)
@@ -2330,7 +2370,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
     }
     // Single writer: no other task touches this slot until BUILT is published below.
     auto const& build_ro = input_batches[1];
-    auto build_keys = prepare_join_keys(build_ro, right_key_col_indices, _hash_key_types, stream);
+    auto build_keys =
+      prepare_kept_build_keys(build_ro, right_key_col_indices, _hash_key_types, stream);
     auto* const build_space = build_ro.get_memory_space();
     if (build_space != nullptr) { slot.device_id = build_space->get_device_id(); }
     slot.kept_space       = build_space;
@@ -2547,7 +2588,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       }
       auto const& build_batch_ro = input_batches[1];
       auto build_keys_result =
-        prepare_join_keys(build_batch_ro, right_key_col_indices, _hash_key_types, stream);
+        prepare_kept_build_keys(build_batch_ro, right_key_col_indices, _hash_key_types, stream);
       cudf::table_view build_keys = build_keys_result.keys;
       {
         // This partition's slot has a single writer — the one SCHEDULED build task — and no probe
