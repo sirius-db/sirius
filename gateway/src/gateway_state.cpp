@@ -1418,12 +1418,12 @@ void gateway_state::make_ready(ClientContext& context, bool replay)
   }
 }
 
-verdict gateway_state::await_closed_result()
+verdict gateway_state::await_closed_result(std::chrono::seconds grace)
 {
   if (workers_.empty() || !workers_[0].channel) { return {}; }
   // On a thread of its own: the check takes the connection's lock, and a close holds that lock
   // while it waits for a worker that does not answer.
-  auto const until  = steady_clock::now() + 5s;
+  auto const until  = steady_clock::now() + std::max<std::chrono::seconds>(grace, 5s);
   auto const closed = answer_by(until, [until, channel = workers_[0].channel] {
     call_answer left;
     for (;;) {
@@ -1515,6 +1515,18 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
   // worker that took it says which query it keeps the plan for, and how many bytes of it: that
   // is stored, not built.
   std::vector<std::future<std::string>> calls;
+  // The read is not sent while it waits here, so it excuses no worker's missed health call.
+  struct waiting {
+    gateway_state& gateway;
+    explicit waiting(gateway_state& g) : gateway(g) { set(true); }
+    ~waiting() { set(false); }
+    void set(bool value)
+    {
+      std::lock_guard lock{gateway.state_mutex_};
+      gateway.giving_plan_ = value;
+    }
+  };
+  std::optional<waiting> gives{std::in_place, *this};
   for (uint32_t i = 0; i < workers_.size(); ++i) {
     calls.push_back(std::async(std::launch::async, [this, i, &sql, patience, &q] {
       std::string why;
@@ -1534,6 +1546,7 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
     refused = i;
     reason  = std::move(why);
   }
+  gives.reset();
   // While the workers were given the description.
   if (auto stopped = stopped_before_send(q, watch); stopped.error) { return stopped; }
   // Told as a round of health calls tells it: a worker that refused, or only answered late, is
@@ -1771,7 +1784,10 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   run_outcome ran;
   {
     on_workers shown{*this, q};
-    if (auto stopped = await_closed_result(); stopped.error) { return stopped; }
+    if (auto stopped = await_closed_result(std::chrono::seconds(q.settings.grace_s));
+        stopped.error) {
+      return stopped;
+    }
     // The wait above takes time of the statement.
     if (auto stopped = stopped_before_send(q, out); stopped.error) { return stopped; }
     if (shares) {
@@ -1994,8 +2010,10 @@ void gateway_state::check_workers(std::string const& sql,
       kept.text =
         gone ? "no answer: " + why : "late: no answer for " + std::to_string(silent.count()) + " s";
       // A statement runs until its turn ends: worker 0 may still compute a result that is passed
-      // on, which running_ does not tell.
-      bool const busy = running_query_id_ != 0;
+      // on, which running_ does not tell. Not a read that waits for a worker to take the plan:
+      // it keeps no worker busy, and reads that keep arriving would excuse a worker that
+      // gives no answer for ever.
+      bool const busy = running_query_id_ != 0 && !giving_plan_;
       if (busy) { kept.excused = now; }
       // The statement timeout bounds a statement. The health timeout bounds an idle worker, and
       // counts no time before the last round that a statement saw, or before the last turn ended.

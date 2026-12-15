@@ -190,7 +190,9 @@ makes the copy start over. So:
   database no name), a statement that does not bind is no longer refused, only one that does
   not parse: an extension can add an overload to a function the copy has, so the copy cannot
   tell such a statement from one with a mistake. It is not bound, and its errors are the
-  workers'.
+  workers'. The same holds for a statement that has in its text the name of a variable whose
+  `SET` failed on the copy (the variable is a NULL without a type there), and for every
+  statement while a setting whose `SET` failed on the copy stands.
 - Before the gateway first starts its workers it binds nothing: it learns their init statement
   (`sirius_gateway_worker_init`) and a saved DDL log only then. The first statement after a
   launch with registered workers runs as without a coordinator, and starts them.
@@ -234,7 +236,8 @@ timeout, or by nothing if that is 0. A worker that cannot be reached, or one tha
 answered for `sirius_gateway_health_timeout` seconds (default 60) while no statement had the
 turn, counted from the end of the last turn of a statement that was sent to the workers at the
 earliest, is lost (a read that was not sent, because a worker did not take the plan, does not
-start the count again):
+start the count again, and while it waits for the workers to take the plan it excuses no
+worker that gives no answer):
 the cluster fails, a spawned worker is killed, and the statement that runs is cancelled as one
 that lost a worker. So is a registered worker whose answer has another `boot_id` than the
 process that joined: its launcher restarted it. The two ids come from two settings

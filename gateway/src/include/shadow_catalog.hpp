@@ -66,6 +66,12 @@ class shadow_catalog {
   /// The names, in lower case, of the databases that the applied statements attached. A
   /// statement that names one is the workers' to bind.
   std::set<std::string> databases_;
+  /// The names, in lower case, of the variables and of the settings whose last SET failed on the
+  /// copy, so they are reset here and set on the workers. A bind error of a statement that has
+  /// such a variable's name in its text, and any bind error while such a setting stands,
+  /// refuses no statement.
+  std::set<std::string> unknown_variables_;
+  std::set<std::string> unset_settings_;
   /// Whether an applied statement loaded an extension, or attached a database without a name:
   /// a bind error may then be for what the copy lacks, so it refuses no statement.
   bool lacks_ = false;

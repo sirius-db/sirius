@@ -423,8 +423,9 @@ class gateway_state {
   /// Before any call of a statement: the result that the statement before passed on is closed on
   /// a thread of its own, and DuckDB refuses a statement on a connection whose result is open.
   /// Waits for worker 0's connection to have none.
-  /// @return The error, if the result is still open after 5 s: the workers are then failed.
-  verdict await_closed_result();
+  /// @param grace The cancel grace of the statement; the wait is that long, and 5 s at least.
+  /// @return The error, if the result is still open after the wait: the workers are then failed.
+  verdict await_closed_result(std::chrono::seconds grace);
   /// Whether @p q may still be sent: not if the client left, its timeout passed, or the workers
   /// failed meanwhile, such as in a round of health calls.
   /// @return The error that ends the run, if it may not.
@@ -510,6 +511,8 @@ class gateway_state {
   uint64_t stops_ = 0;
   /// When the last statement that was sent to the workers gave its turn back.
   std::chrono::steady_clock::time_point turn_ended_;
+  /// Whether the statement that has the turn waits for the workers to take worker 0's plan.
+  bool giving_plan_ = false;
   /// Whether the statement that has the turn was sent to the workers.
   bool sent_                 = false;
   uint64_t query_id_         = 0;

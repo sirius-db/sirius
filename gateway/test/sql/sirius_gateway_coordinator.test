@@ -1376,6 +1376,45 @@ SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'r
 ----
 2
 
+# A read that waits for a worker to take the plan keeps no worker busy, so it excuses no worker
+# that gives no health answer meanwhile. Here the monitor makes its rounds every second and
+# worker 1 is stopped: the read waits for it, the monitor loses it after 4 s of silence, and the
+# read runs again on restarted workers.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 4;
+
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 1;
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health = 'ok' AND cluster = 'ready';
+----
+2
+
+statement ok
+FROM sirius_gateway_test_signal(1, 19);
+
+query I
+FROM sirius_gateway_run('SELECT s + 959 FROM seven');
+----
+966
+
+query TI
+SELECT phase, attempts FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 959 FROM seven';
+----
+done	2
+
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 0;
+
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 0;
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
 # A worker keeps a description for a query's number. Without a setting that carries the number to
 # the workers no plan is shared, and worker 0 is not asked for one.
 statement ok

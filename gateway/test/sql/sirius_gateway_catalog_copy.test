@@ -114,6 +114,25 @@ SELECT s, typeof(s) FROM sirius_gateway_run('SELECT (getvariable(''scale'') + 1)
 ----
 3.5	DOUBLE
 
+# Where the type of the unknown value picks the function, the statement does not bind in the
+# copy ("Could not choose a best candidate function"), and that is no mistake of the statement:
+# the workers bind it.
+statement ok
+FROM sirius_gateway_run('CREATE TABLE days AS SELECT DATE ''2024-03-05'' AS d');
+
+statement ok
+FROM sirius_gateway_run('SET VARIABLE since = (SELECT d FROM days)');
+
+query I
+FROM sirius_gateway_run('SELECT year(getvariable(''since''))');
+----
+2024
+
+query TI
+SELECT phase, unbound LIKE '%Could not choose a best candidate function%' FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT year(getvariable(%';
+----
+done	true
+
 # A name that repeats in a result is numbered by the workers' sessions (x, x_1): the names that
 # the gateway planned are compared in that form.
 query II

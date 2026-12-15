@@ -88,6 +88,8 @@ void shadow_catalog::start_over(std::string const& worker_init)
   started_ = true;
   tables_.clear();
   databases_.clear();
+  unknown_variables_.clear();
+  unset_settings_.clear();
   lacks_ = false;
   // The workers' sessions run it before the log's statements.
   if (!worker_init.empty()) { apply(worker_init); }
@@ -150,6 +152,8 @@ void shadow_catalog::apply(std::string const& sql)
     duckdb::CatalogType replaced = duckdb::CatalogType::INVALID;
     duckdb::QualifiedName name;
     duckdb::unique_ptr<duckdb::SQLStatement> reset;
+    // Of a SET: whether it sets a variable, and the name in lower case.
+    std::optional<std::pair<bool, std::string>> set_name;
     switch (statement->type) {
       case duckdb::StatementType::CREATE_STATEMENT: {
         auto& info = *statement->Cast<duckdb::CreateStatement>().info;
@@ -212,6 +216,8 @@ void shadow_catalog::apply(std::string const& sql)
           continue;
         }
         reset = duckdb::make_uniq<duckdb::ResetVariableStatement>(set.name, set.scope);
+        set_name.emplace(set.scope == duckdb::SetScope::VARIABLE,
+                         duckdb::StringUtil::Lower(option));
         break;
       }
       // What these bring to the workers the copy does not have: it loads no extension and
@@ -246,6 +252,15 @@ void shadow_catalog::apply(std::string const& sql)
     }
     failed = failed || fails_in(*session_, std::move(statement));
     if (failed && reset) { session_->Query(std::move(reset)); }
+    // What the copy could not set differs from the workers' until it is set again.
+    if (set_name) {
+      auto& differs = set_name->first ? unknown_variables_ : unset_settings_;
+      if (failed) {
+        differs.insert(set_name->second);
+      } else {
+        differs.erase(set_name->second);
+      }
+    }
     if (failed && replaced != duckdb::CatalogType::INVALID) { drop(replaced, std::move(name)); }
   }
 }
@@ -311,9 +326,17 @@ bind_result shadow_catalog::bind(std::string const& sql)
     out.bound.reset();
     out.error = duckdb::ErrorData(e);
     // An overload that the copy lacks fails the bind here as a mistake in the statement would,
-    // so then only the workers can tell.
+    // so then only the workers can tell. So does a variable that the copy could not set: it is
+    // a NULL without a type here. And under a setting that it could not set (a schema of a
+    // database that only the workers attached), a name may mean something else here.
+    auto const lower         = duckdb::StringUtil::Lower(sql);
+    bool const names_unknown = std::any_of(
+      unknown_variables_.begin(), unknown_variables_.end(), [&](std::string const& variable) {
+        return lower.find(variable) != std::string::npos;
+      });
     out.refuses = out.error->Type() == duckdb::ExceptionType::PARSER ||
-                  (out.error->Type() == duckdb::ExceptionType::BINDER && !lacks_);
+                  (out.error->Type() == duckdb::ExceptionType::BINDER && !lacks_ &&
+                   unset_settings_.empty() && !names_unknown);
   }
   return out;
 }
