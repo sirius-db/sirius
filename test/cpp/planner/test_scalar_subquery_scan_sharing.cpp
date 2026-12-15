@@ -632,6 +632,23 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
            "sum(c_custkey)",
            "(c_nationkey = 2 OR (CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1))"),
+    // A throwing projection below a subquery filter runs before the filter; resolving it into a
+    // paired OR condition would move it behind a short-circuit guard and suppress its error.
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(c_custkey) "
+                " FROM (SELECT c_custkey, c_nationkey, CAST(c_acctbal AS TINYINT) AS v "
+                "       FROM customer) a "
+                " WHERE c_nationkey = 1 OR v * v > c_custkey) "
+                "FROM customer "
+                "WHERE c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) * CAST(c_acctbal AS TINYINT) "
+                "      > c_custkey"},
+    // A throwing projection above all filters still declines when the aggregate reads it only
+    // conditionally (removing the projection would move the cast into the CASE branch).
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(CASE WHEN c_nationkey = 1 THEN 0 ELSE v END) "
+                " FROM (SELECT c_custkey, c_nationkey, CAST(c_acctbal AS TINYINT) AS v "
+                "       FROM customer) a) "
+                "FROM customer"},
     // Conditions that hold an ambiguous constant never pair. DuckDB's expression equality treats
     // 0.0 and -0.0 as equal, alone, inside a list or inside a lambda body, and any two NaNs, yet
     // dividing by 0.0 and by -0.0 gives infinities of opposite sign, and two NaNs may differ in

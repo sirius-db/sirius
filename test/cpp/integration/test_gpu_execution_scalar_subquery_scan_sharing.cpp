@@ -322,18 +322,37 @@ TEST_CASE_METHOD(ScanSharingFixture,
   run_ok("CREATE TABLE p (k INTEGER, keep INTEGER, d DECIMAL(9, 2))");
   run_ok("INSERT INTO p VALUES (1, 1, 200)");
   run_ok("CHECKPOINT");
-  sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", false};
+  auto const query = GENERATE(
+    // Swapped OR operands: subquery evaluates the cast before `keep = 1`.
+    std::string{"SELECT k, (SELECT sum(k) FROM p WHERE CAST(d AS TINYINT) > k OR keep = 1) "
+                "FROM p WHERE keep = 1 OR CAST(d AS TINYINT) > k"},
+    // Same-order OR, but the subquery projects the throwing cast before its filter.
+    std::string{"SELECT k, "
+                "(SELECT sum(k) "
+                " FROM (SELECT k, keep, CAST(d AS TINYINT) AS v FROM p) a "
+                " WHERE keep = 1 OR v * v > k) "
+                "FROM p "
+                "WHERE keep = 1 OR CAST(d AS TINYINT) * CAST(d AS TINYINT) > k"},
+    // No filter, but the subquery projects the throwing cast outside the aggregate's CASE branch.
+    std::string{"SELECT k, "
+                "(SELECT sum(CASE WHEN keep = 1 THEN 0 ELSE v END) "
+                " FROM (SELECT k, keep, CAST(d AS TINYINT) AS v FROM p) a) "
+                "FROM p"});
+  CAPTURE(query);
   auto const before = shares();
-  for (bool const enabled : {false, true}) {
-    CAPTURE(enabled);
-    sirius::test::scoped_sirius_setting sharing{
-      *con, "enable_scalar_subquery_scan_sharing", enabled};
-    auto result = con->Query(
-      "SELECT k, (SELECT sum(k) FROM p WHERE CAST(d AS TINYINT) > k OR keep = 1) "
-      "FROM p WHERE keep = 1 OR CAST(d AS TINYINT) > k");
-    REQUIRE(result->HasError());
-    CHECK(result->GetError().find("out of range for TINYINT") != std::string::npos);
-    CHECK(shares() == before);
+  for (bool const fallback_enabled : {false, true}) {
+    sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", fallback_enabled};
+    for (bool const sharing_enabled : {false, true}) {
+      CAPTURE(fallback_enabled, sharing_enabled);
+      sirius::test::scoped_sirius_setting sharing{
+        *con, "enable_scalar_subquery_scan_sharing", sharing_enabled};
+      auto result = con->Query(query);
+      REQUIRE(result->HasError());
+      char const* const expected_error =
+        fallback_enabled ? "Conversion Error" : "out of range for TINYINT";
+      CHECK(result->GetError().find(expected_error) != std::string::npos);
+      CHECK(shares() == before);
+    }
   }
 }
 

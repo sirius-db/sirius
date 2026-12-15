@@ -522,32 +522,6 @@ namespace {
   return found;
 }
 
-/// Whether @p expression can throw when evaluated, including inside standalone
-/// `BoundLambdaExpression` nodes/captures and optional filter wrappers that `Expression::CanThrow`
-/// does not traverse.
-[[nodiscard]] bool can_throw_anywhere(Expression const& expression)
-{
-  // Call `Expression::CanThrow` once per root rather than on every enumerated child (which would
-  // be O(N^2) because `Expression::CanThrow` already walks `EnumerateChildren`), then scan for
-  // hidden subtrees it skips.
-  if (expression.CanThrow()) { return true; }
-  bool found       = false;
-  auto const check = [&](Expression const& child) {
-    if (can_throw_anywhere(child)) {
-      found = true;
-      return false;
-    }
-    return true;
-  };
-  auto const walk = [&](auto const& self, Expression const& node) -> void {
-    if (found || !visit_hidden_children(node, check)) { return; }
-    duckdb::ExpressionIterator::EnumerateChildren(
-      node, [&](Expression const& child) { self(self, child); });
-  };
-  walk(walk, expression);
-  return found;
-}
-
 /// Whether @p a and @p b, already known to be equal (`Expression::Equals`), keep the same operand
 /// order at every node whose DuckDB equality ignores child order (`BoundConjunctionExpression`).
 [[nodiscard]] bool same_operand_order(Expression const& a, Expression const& b)
@@ -589,7 +563,7 @@ namespace {
 bool same_expression(Expression const& a, Expression const& b)
 {
   if (!a.Equals(b) || holds_declined_constant(a) || holds_declined_constant(b)) { return false; }
-  return !(can_throw_anywhere(a) || can_throw_anywhere(b)) || same_operand_order(a, b);
+  return !(can_throw(a) || can_throw(b)) || same_operand_order(a, b);
 }
 
 /// The same expression, or the same comparison with its operands swapped (see the header).
@@ -611,7 +585,7 @@ bool same_predicate(Expression const& a, Expression const& b)
       holds_declined_constant(b)) {
     return false;
   }
-  return !(can_throw_anywhere(a) || can_throw_anywhere(b)) ||
+  return !(can_throw(a) || can_throw(b)) ||
          (same_operand_order(a_left, b_right) && same_operand_order(a_right, b_left));
 }
 
@@ -798,10 +772,33 @@ bool optional_filters_covered(flat_tree const& supplier,
     });
 }
 
+bool can_throw(Expression const& expression)
+{
+  // Call `Expression::CanThrow` once per root rather than on every enumerated child (which would
+  // be O(N^2) because `Expression::CanThrow` already walks `EnumerateChildren`), then scan for
+  // hidden subtrees it skips.
+  if (expression.CanThrow()) { return true; }
+  bool found       = false;
+  auto const check = [&](Expression const& child) {
+    if (can_throw(child)) {
+      found = true;
+      return false;
+    }
+    return true;
+  };
+  auto const walk = [&](auto const& self, Expression const& node) -> void {
+    if (found || !visit_hidden_children(node, check)) { return; }
+    duckdb::ExpressionIterator::EnumerateChildren(
+      node, [&](Expression const& child) { self(self, child); });
+  };
+  walk(walk, expression);
+  return found;
+}
+
 bool can_throw(flat_tree const& tree)
 {
   auto const throws = [](unique_ptr<Expression> const& expression) {
-    return expression->CanThrow();
+    return can_throw(*expression);
   };
   return std::ranges::any_of(tree.predicates, throws) ||
          std::ranges::any_of(tree.columns,

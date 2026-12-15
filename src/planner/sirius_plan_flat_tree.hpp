@@ -280,8 +280,11 @@ std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_eq
                                             flat_tree const& user,
                                             std::size_t user_leaf);
 
-/// Whether a column value or predicate of @p tree can throw when evaluated
-/// (`duckdb::Expression::CanThrow`).
+/// Whether @p expression can throw when evaluated (`duckdb::Expression::CanThrow`, plus standalone
+/// `BoundLambdaExpression` bodies/captures and optional filter wrappers).
+[[nodiscard]] bool can_throw(duckdb::Expression const& expression);
+
+/// Whether a column value or predicate of @p tree can throw when evaluated.
 [[nodiscard]] bool can_throw(flat_tree const& tree);
 
 /// A copy of @p expression, an expression over the canonical leaf columns of one tree, with each
