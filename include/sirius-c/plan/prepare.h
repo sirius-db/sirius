@@ -11,7 +11,7 @@
 #pragma once
 
 #include <sirius-c/context/context.h>
-#include <sirius-c/plan/execution.h>
+#include <sirius-c/execution/execution.h>
 #include <sirius-c/plan/plan.h>
 
 #ifdef __cplusplus

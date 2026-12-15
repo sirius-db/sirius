@@ -11,7 +11,7 @@ The public C API provides a C ABI for embedding Sirius. Include the headers unde
 - `<sirius-c/object_store/registry.h>` maps URI prefixes to object-store configurations.
 - `<sirius-c/context/context.h>` creates and owns an engine context.
 - `<sirius-c/plan/prepare.h>` binds, inspects, and starts plans.
-- `<sirius-c/plan/execution.h>` waits for or releases a running plan.
+- `<sirius-c/execution/execution.h>` waits for or releases a running plan.
 - `<sirius-c/schema.h>` constructs and inspects immutable typed schemas.
 - `<sirius-c/plan/plan.h>` constructs and inspects immutable physical plans.
 - `<sirius-c/error.h>` defines fixed-width status codes and owned diagnostics.

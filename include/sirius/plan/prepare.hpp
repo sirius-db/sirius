@@ -6,7 +6,7 @@
 #pragma once
 
 #include <sirius-c/plan/prepare.h>
-#include <sirius/plan/execution.hpp>
+#include <sirius/execution/execution.hpp>
 #include <sirius/plan/plan.hpp>
 
 #include <memory>

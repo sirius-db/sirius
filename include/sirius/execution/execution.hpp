@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#include <sirius-c/plan/execution.h>
+#include <sirius-c/execution/execution.h>
 #include <sirius/error.hpp>
 
 #include <cstdint>
