@@ -295,7 +295,8 @@ worker's, as workers that plan alone do (the description check in
 query before every worker has built the plan. A worker that was given a description for K and no
 longer has it when it plans K fails the query: it does not plan K alone. That holds for the sizes too: a worker builds the Bloom filter and sort sample
 sizes that worker 0 chose from its own configuration, so every worker needs the same
-configuration (`scan_task_batch_size` sets the Bloom budget). `shared_plan` in `sirius_gateway_queries()` says whether every worker took the
+configuration (`scan_task_batch_size` sets the Bloom budget; a worker refuses a Bloom size that
+its own budget does not hold). `shared_plan` in `sirius_gateway_queries()` says whether every worker took the
 description for the last run.
 
 **A worker whose plan does not match.** Each worker still binds and plans the statement itself.
@@ -306,7 +307,10 @@ for a scan than the description, or a file of another size, does the same. So do
 whose description holds a join record that no worker's planner makes: one that neither merges
 nor cancels the dynamic filters of a join that publishes them, one that merges the filters of a
 join that publishes none or of a right semi or anti join, or one that sizes the merged Bloom
-filters outside 2^16 to 2^30 keys.
+filters outside 2^16 to 2^30 keys. A worker also refuses merged Bloom filters that its own Bloom
+budget does not hold: the error names the size, the worker's budget and the size it holds. That
+worker's `scan_task_batch_size` is smaller than worker 0's; turning the coordinator off does not
+help, since workers with different budgets plan differently.
 
 **A worker that does not take the description.** A worker that takes it answers with the query
 it keeps the plan for and the plan's size in bytes (the columns `query` and `bytes`, which

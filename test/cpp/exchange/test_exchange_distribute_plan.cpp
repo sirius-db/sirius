@@ -886,6 +886,36 @@ TEST_CASE("instantiate_plan builds a description only into a plan whose joins it
                                                            std::to_string(keys) + " keys"));
     }
   }
+
+  SECTION("a record that sizes the merged Bloom filters over this worker's budget is refused")
+  {
+    // A build estimated above 2^16 rows: the describing worker's budget, the default, sizes the
+    // Blooms above the floor.
+    auto const sql =
+      "SELECT b.v, c.v FROM huge b JOIN huge c ON b.k = c.k WHERE b.v < 5 AND c.v < 5";
+    auto described         = f.lowered(sql);
+    auto const description = sirius::planner::describe_plan(described, 3);
+    REQUIRE(description.joins.size() == 1);
+    REQUIRE(description.joins[0].filters == publication::merged);
+    auto const sized = description.joins[0].bloom_keys;
+    REQUIRE(sized > std::uint64_t{1} << 16);
+    // A worker with the same budget builds that size.
+    auto same = f.lowered(sql);
+    CHECK_NOTHROW(instantiate(same, description));
+    // The budget is 4x scan_task_batch_size. At 2 bytes a key and 4 Blooms a key on 3 workers,
+    // 512 KiB hold 2^16 keys a Bloom, and 256 KiB hold no Bloom of the smallest size.
+    for (auto const [batch, holds] : {std::pair{131072, 65536}, std::pair{65536, 0}}) {
+      REQUIRE_FALSE(
+        f.con->Query("SET scan_task_batch_size = " + std::to_string(batch))->HasError());
+      auto mine = f.lowered(sql);
+      CHECK_THROWS_WITH(instantiate(mine, description),
+                        Catch::Matchers::ContainsSubstring(
+                          "merged Bloom filters for " + std::to_string(sized) +
+                          " keys, and this worker's Bloom budget of " + std::to_string(4 * batch) +
+                          " bytes holds " + std::to_string(holds) + ":"));
+      CHECK(find(*mine, T::EXCHANGE_SINK) == nullptr);
+    }
+  }
 }
 
 TEST_CASE("instantiate_plan gives a range-exchanged sort the description's sample size",

@@ -81,8 +81,8 @@ enum class placement {
 /// merged_bloom_keys()'s budget: the same size on every worker, since every worker plans the same
 /// estimate and, with like GPUs and settings, the same budget. Where the budgets differ the sizes
 /// do: workers that plan for themselves then fail the description check, and a worker that
-/// follows a description builds worker 0's size. A budget under the smallest size merges no
-/// filters.
+/// follows a description builds worker 0's size, or refuses one that its own budget does not
+/// hold. A budget under the smallest size merges no filters.
 constexpr std::size_t min_bloom_keys = std::size_t{1} << 16;
 constexpr std::size_t max_bloom_keys = std::size_t{1} << 30;
 /// A hash join whose estimated build has fewer rows publishes no merged Bloom filters.
@@ -360,6 +360,19 @@ struct rewriter {
         "admits {} on this worker: it was made for another plan",
         decided.filter_streams,
         keys);
+    }
+    // Worker 0 sized the filters from its own budget. This worker holds that size, or it
+    // refuses the description: it does not build another size.
+    auto const budget = join.dynamic_filter_plan().max_bloom_bytes_per_gpu();
+    auto const holds  = merged_bloom_keys(max_bloom_keys, budget, service->world_size(), keys);
+    if (!holds || decided.bloom_keys > *holds) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: the plan's description sizes a join's merged Bloom filters for "
+        "{} keys, and this worker's Bloom budget of {} bytes holds {}: its scan_task_batch_size "
+        "is smaller than that of the worker that made the plan",
+        decided.bloom_keys,
+        budget,
+        holds.value_or(0));
     }
     // One stream per admitted key: key k merges on first + k. The keys are fixed while planning,
     // so every worker reserves the same streams.
