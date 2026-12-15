@@ -39,6 +39,7 @@ import os
 import queue
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,22 @@ class Launcher:
             self._cancelled = True
             for proc in self._procs:
                 proc.terminate()
+
+    def cancel_on_sigint(self) -> threading.Event:
+        """From now on Ctrl-C calls cancel(); the event tells whether it came.
+
+        A handler, not KeyboardInterrupt: the exception can land inside the thread
+        pool's own code and leave a process unrecorded or the pool stuck. Ctrl-C does
+        not reach the tests in timeout's process group, but timeout passes SIGTERM on.
+        """
+        interrupted = threading.Event()
+
+        def handler(signum, frame) -> None:
+            interrupted.set()
+            self.cancel()
+
+        signal.signal(signal.SIGINT, handler)
+        return interrupted
 
 
 _launcher = Launcher()
@@ -255,6 +272,7 @@ def write_failure_summary(path: Path, log_root: Path, results: list[Result]) -> 
 
 
 def main() -> int:
+    interrupted = _launcher.cancel_on_sigint()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -441,14 +459,10 @@ def main() -> int:
                     slots.put(gpu)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            try:
-                step_results = list(pool.map(run, jobs))
-            except KeyboardInterrupt:
-                # Ctrl-C does not reach the tests in timeout's process group, but timeout
-                # passes SIGTERM on to them.
-                _launcher.cancel()
-                print("Interrupted", file=sys.stderr)
-                return 130
+            step_results = list(pool.map(run, jobs))
+        if interrupted.is_set():
+            print("Interrupted", file=sys.stderr)
+            return 130
         if step == "shards":
             # Catch2 judges one process: 2 when it ran no test, 4 when it skipped every test.
             # A shard is a part of the selection, so the two are judged over all shards.
