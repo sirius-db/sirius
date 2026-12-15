@@ -663,13 +663,13 @@ TEST_CASE(
 {
   auto const counting = make_sink(duckdb::LogicalType::BIGINT).input_residency_policy("default");
   CHECK_FALSE(counting.materialize_inputs_on_gpu);
-  // Spilled last: below the default priority (0).
-  CHECK(counting.downgrade_priority < 0);
+  // The sink asks for no place of its own in the downgrade sweep.
+  CHECK(counting.downgrade_priority == 0);
 
   auto const checking =
     make_sink(duckdb::LogicalType::BIGINT, check_first_column()).input_residency_policy("default");
   CHECK(checking.materialize_inputs_on_gpu);
-  CHECK(checking.downgrade_priority == counting.downgrade_priority);
+  CHECK(checking.downgrade_priority == 0);
 
   // `check_order` without key columns checks nothing, so it needs nothing on the GPU.
   auto const keyless =

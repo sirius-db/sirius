@@ -343,7 +343,7 @@ MemoryBarrierType sirius_physical_discard_sink::input_barrier_for(
 port_residency_policy sirius_physical_discard_sink::input_residency_policy(
   std::string_view /*port_id*/) const
 {
-  return {.materialize_inputs_on_gpu = order_checked(), .downgrade_priority = -100};
+  return {.materialize_inputs_on_gpu = order_checked()};
 }
 
 std::unique_ptr<operator_data> sirius_physical_discard_sink::get_next_task_input_data()

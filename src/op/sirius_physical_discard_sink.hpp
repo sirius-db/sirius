@@ -78,8 +78,7 @@ class sirius_physical_discard_sink : public sirius_physical_operator {
     sirius_physical_operator const& producer) const override;
 
   //! Input batches are counted where they are, so a batch that spilled while it waited is not read
-  //! back; only the order check needs them on the GPU. The repository is also the last one the
-  //! downgrade sweep spills: spilling a batch that is about to be dropped is wasted work.
+  //! back; only the order check needs them on the GPU.
   [[nodiscard]] port_residency_policy input_residency_policy(
     std::string_view port_id) const override;
 
