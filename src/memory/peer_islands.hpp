@@ -50,6 +50,11 @@ namespace sirius::memory {
  *
  * Nothing is cached: each call asks for every grant again.
  *
+ * Side effect: this changes CUDA pool permissions. Every grant that succeeds persists after the
+ * call, including grants between devices that end up in different islands (a one-way grant, or a
+ * mutual one that non-transitive access splits). Callers that need such access revoked must do it
+ * themselves.
+ *
  * @throw std::invalid_argument if @c spaces.size() exceeds UINT8_MAX.
  * @throw Whatever @c try_grant_pool_access throws.
  * @param spaces GPU spaces on distinct devices, at most UINT8_MAX.
