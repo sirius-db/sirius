@@ -59,6 +59,8 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   stats.record_uncompressed_fallback(encode_outcome::failed, 40);
   stats.record_encode(100, 60);
   stats.record_encode(100, 130);
+  stats.record_exchange_landing(21);
+  stats.record_exchange_landing(4);
   stats.record_reload(Tier::HOST, 5, 50);
   stats.record_reload(Tier::DISK, 7, 70);
   stats.record_reload(Tier::DISK, 9, 90, 300, true);
@@ -73,6 +75,10 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   CHECK(after.encode_reserved_bytes - before.encode_reserved_bytes == 200);
   CHECK(after.encode_peak_bytes - before.encode_peak_bytes == 190);
   CHECK(after.encodes_over_reservation - before.encodes_over_reservation == 1);
+  CHECK(after.exchange_to_host_batches - before.exchange_to_host_batches == 2);
+  CHECK(after.exchange_to_host_stored_bytes - before.exchange_to_host_stored_bytes == 25);
+  // A landing is not a downgrade's store.
+  CHECK(after.to_host_batches == before.to_host_batches);
   CHECK(after.from_host_batches - before.from_host_batches == 1);
   CHECK(after.from_host_stored_bytes - before.from_host_stored_bytes == 5);
   CHECK(after.from_host_device_bytes - before.from_host_device_bytes == 50);
@@ -89,11 +95,17 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
 TEST_CASE("spill io stats format every counter as key=value", "[spill_io_stats]")
 {
   sirius::spill::io_totals totals;
-  totals.to_disk_stored_bytes        = 123456;
-  totals.from_disk_batches           = 7;
-  totals.from_disk_compressed_micros = 99;
-  auto const line                    = sirius::spill::format_io_totals(totals);
+  totals.to_disk_stored_bytes          = 123456;
+  totals.to_disk_micros                = 31;
+  totals.exchange_to_host_stored_bytes = 4096;
+  totals.from_disk_batches             = 7;
+  totals.from_disk_compressed_micros   = 99;
+  auto const line                      = sirius::spill::format_io_totals(totals);
   CHECK(line.find("to_disk_stored_bytes=123456 ") != std::string::npos);
+  CHECK(line.find("to_host_micros=0 ") != std::string::npos);
+  CHECK(line.find("to_disk_micros=31 ") != std::string::npos);
+  CHECK(line.find("exchange_to_host_batches=0 ") != std::string::npos);
+  CHECK(line.find("exchange_to_host_stored_bytes=4096 ") != std::string::npos);
   CHECK(line.find("from_disk_batches=7 ") != std::string::npos);
   CHECK(line.find("to_host_batches=0 ") == 0);
   CHECK(line.ends_with("from_disk_compressed_micros=99"));

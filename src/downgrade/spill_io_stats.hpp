@@ -65,8 +65,13 @@ struct io_totals {
   std::uint64_t encode_reserved_bytes{0};
   std::uint64_t encode_peak_bytes{0};
   std::uint64_t encodes_over_reservation{0};
+  // Batches the exchange received into host memory because no GPU reservation was free. No
+  // downgrade stored them, and they are read from host like the batches a downgrade stored.
+  std::uint64_t exchange_to_host_batches{0};
+  std::uint64_t exchange_to_host_stored_bytes{0};
   // Whole batches converted back to the GPU tier: the bytes read from the tier they were in
-  // and the device bytes they decoded to.
+  // and the device bytes they decoded to. Every host or disk batch an operator input brings to
+  // the GPU is counted, whatever put it there.
   std::uint64_t from_host_batches{0};
   std::uint64_t from_host_stored_bytes{0};
   std::uint64_t from_host_device_bytes{0};
@@ -99,7 +104,13 @@ struct io_totals {
  * at the same time it is whatever any of them moved.
  *
  * Counted are the conversions of convertible_data_batch::convert, which the downgrade
- * executor runs, and the conversion to the GPU in lock_and_prepare_batch.
+ * executor runs, the conversion to the GPU in lock_and_prepare_batch, and the batches the
+ * exchange lands in host memory.
+ *
+ * The read side is not limited to what the write side stored. from_host_* holds the batches
+ * of to_host_* and exchange_to_host_* that were read back, and also host batches that nothing
+ * counted when they were made (the conversion to a HOST space in lock_and_prepare_batch, a
+ * vector search result, a scan's batch held in host memory).
  *
  * Thread-safe; every counter is a relaxed atomic, so a snapshot taken while batches move is
  * not a consistent cut.
@@ -125,6 +136,9 @@ class io_stats {
 
   /// An encode that reserved @p reserved_bytes of GPU memory allocated @p peak_bytes at most.
   void record_encode(std::size_t reserved_bytes, std::size_t peak_bytes) noexcept;
+
+  /// The exchange received a batch into host memory, where it occupies @p stored_bytes.
+  void record_exchange_landing(std::size_t stored_bytes) noexcept;
 
   /// A whole batch held in @p source (HOST or DISK) as @p stored_bytes was converted to a GPU
   /// table of @p device_bytes, in @p micros. @p compressed marks a batch that was decoded.
@@ -164,6 +178,8 @@ class io_stats {
     std::atomic<std::uint64_t> encode_reserved_bytes{0};
     std::atomic<std::uint64_t> encode_peak_bytes{0};
     std::atomic<std::uint64_t> encodes_over_reservation{0};
+    std::atomic<std::uint64_t> exchange_to_host_batches{0};
+    std::atomic<std::uint64_t> exchange_to_host_stored_bytes{0};
     std::atomic<std::uint64_t> from_host_batches{0};
     std::atomic<std::uint64_t> from_host_stored_bytes{0};
     std::atomic<std::uint64_t> from_host_device_bytes{0};

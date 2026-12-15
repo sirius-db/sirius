@@ -83,6 +83,12 @@ void io_stats::record_encode(std::size_t reserved_bytes, std::size_t peak_bytes)
   if (peak_bytes > reserved_bytes) { add(_c.encodes_over_reservation, 1); }
 }
 
+void io_stats::record_exchange_landing(std::size_t stored_bytes) noexcept
+{
+  add(_c.exchange_to_host_batches, 1);
+  add(_c.exchange_to_host_stored_bytes, stored_bytes);
+}
+
 void io_stats::record_reload(cucascade::memory::Tier source,
                              std::size_t stored_bytes,
                              std::size_t device_bytes,
@@ -141,6 +147,8 @@ io_totals io_stats::read() noexcept
   t.encode_reserved_bytes             = value(_c.encode_reserved_bytes);
   t.encode_peak_bytes                 = value(_c.encode_peak_bytes);
   t.encodes_over_reservation          = value(_c.encodes_over_reservation);
+  t.exchange_to_host_batches          = value(_c.exchange_to_host_batches);
+  t.exchange_to_host_stored_bytes     = value(_c.exchange_to_host_stored_bytes);
   t.from_host_batches                 = value(_c.from_host_batches);
   t.from_host_stored_bytes            = value(_c.from_host_stored_bytes);
   t.from_host_device_bytes            = value(_c.from_host_device_bytes);
@@ -170,7 +178,8 @@ std::string format_io_totals(const io_totals& t)
     "compressed_batches={} compressed_input_bytes={} compressed_output_bytes={} compress_micros={} "
     "declined_no_headroom={} declined_small_saving={} encode_failed={} "
     "uncompressed_fallback_bytes={} fallback_micros={} encodes={} encode_reserved_bytes={} "
-    "encode_peak_bytes={} encodes_over_reservation={} from_host_batches={} "
+    "encode_peak_bytes={} encodes_over_reservation={} exchange_to_host_batches={} "
+    "exchange_to_host_stored_bytes={} from_host_batches={} "
     "from_host_stored_bytes={} from_host_device_bytes={} from_host_micros={} "
     "from_disk_batches={} from_disk_stored_bytes={} from_disk_device_bytes={} "
     "from_disk_micros={} from_host_compressed_batches={} from_host_compressed_stored_bytes={} "
@@ -197,6 +206,8 @@ std::string format_io_totals(const io_totals& t)
     t.encode_reserved_bytes,
     t.encode_peak_bytes,
     t.encodes_over_reservation,
+    t.exchange_to_host_batches,
+    t.exchange_to_host_stored_bytes,
     t.from_host_batches,
     t.from_host_stored_bytes,
     t.from_host_device_bytes,
