@@ -268,6 +268,14 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     });
   };
 
+  // HASH_GROUP_BY emits one partial per full key (including the grouping set id).
+  // PARTITION splits a single input batch. Combining batches or inserting an exchange
+  // between these operators would allow a key to repeat within a merge input.
+  bool const distinct_keys_per_batch =
+    children.size() == 1 && children[0]->type == SiriusPhysicalOperatorType::PARTITION &&
+    children[0]->children.size() == 1 &&
+    children[0]->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY;
+
   // Fast path: single batch with no post-processing needed
   if (input_batches.size() == 1 && partials_are_output() &&
       !has_int64_hugeint(get_cudf_table_view(input_batches[0]))) {
@@ -297,7 +305,10 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
         partials.push_back(get_cudf_table_view(batch).column(layout.partial_column(*sum_idx)));
       }
       require_decimal128_partial_sums_in_range(
-        partials, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        partials,
+        stream,
+        input_batches[0].get_memory_space()->get_default_allocator(),
+        distinct_keys_per_batch);
     }
     merged =
       gpu_merge_impl::merge_grouped_aggregate(input_batches,
