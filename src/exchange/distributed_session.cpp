@@ -137,6 +137,7 @@ void distributed_session::release_connection(std::uint64_t connection)
   std::lock_guard lock{_mutex};
   if (_connection == connection) { _connection.reset(); }
   _statements.erase(connection);
+  _setting.erase(connection);
 }
 
 void distributed_session::tie(std::uint64_t window, std::uint64_t query)
@@ -172,16 +173,30 @@ void distributed_session::begin_statement(std::uint64_t connection, std::uint64_
 {
   std::lock_guard lock{_mutex};
   _statements.erase(connection);
+  _setting.erase(connection);
   if (query > _spent) { _statements[connection] = query; }
 }
 
 void distributed_session::end_statement(std::uint64_t connection, bool spent)
 {
   std::lock_guard lock{_mutex};
+  _setting.erase(connection);
   auto const it = _statements.find(connection);
   if (it == _statements.end()) { return; }
   if (spent) { _spent = std::max(_spent, it->second); }
   _statements.erase(it);
+}
+
+void distributed_session::mark_setting(std::uint64_t connection)
+{
+  std::lock_guard lock{_mutex};
+  _setting.insert(connection);
+}
+
+bool distributed_session::is_setting(std::uint64_t connection) const
+{
+  std::lock_guard lock{_mutex};
+  return _setting.count(connection) != 0;
 }
 
 std::optional<std::uint64_t> distributed_session::held(std::uint64_t connection) const

@@ -168,6 +168,27 @@ TEST_CASE("a statement holds its connection's number once, from its start to its
   CHECK_FALSE(cancel(query));
 }
 
+TEST_CASE("a SET holds its number until it ends, and is marked until then",
+          "[exchange][query_windows]")
+{
+  sirius::exchange::distributed_session session;
+  auto const cancel = [&](std::uint64_t query) {
+    return session.interrupt(query, [](std::uint64_t) {});
+  };
+  session.begin_statement(3, 7);
+  session.mark_setting(3);
+  // The SET may run a query: a cancel of the number still finds it.
+  CHECK(cancel(7));
+  CHECK(session.is_setting(3));
+  session.end_statement(3, false);
+  CHECK_FALSE(session.is_setting(3));
+  // The statement after it holds the number, and is no SET.
+  session.begin_statement(3, 7);
+  CHECK(cancel(7));
+  CHECK_FALSE(session.is_setting(3));
+  session.end_statement(3);
+}
+
 TEST_CASE("a describe leaves its number to the read after it, unless it was cancelled",
           "[exchange][query_windows]")
 {

@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -121,6 +122,14 @@ class distributed_session {
   /// sends between a number and its statement: the connection's next statement holds the number.
   void end_statement(std::uint64_t connection, bool spent = true);
 
+  /// The statement of @p connection is a SET: it holds its number while it runs, so that a
+  /// cancel of the number reaches it, and its end leaves the number to the next statement.
+  void mark_setting(std::uint64_t connection);
+
+  /// Whether the statement of @p connection was marked as a SET. The mark ends with the
+  /// statement.
+  [[nodiscard]] bool is_setting(std::uint64_t connection) const;
+
   /// The number that the statement of @p connection holds now, or none.
   [[nodiscard]] std::optional<std::uint64_t> held(std::uint64_t connection) const;
 
@@ -177,6 +186,8 @@ class distributed_session {
   std::unordered_map<std::uint64_t, std::uint64_t> _by_window;
   /// The number each connection's statement holds (begin_statement).
   std::unordered_map<std::uint64_t, std::uint64_t> _statements;
+  /// The connections whose statement is a SET.
+  std::unordered_set<std::uint64_t> _setting;
   /// The highest number whose statement ended.
   std::uint64_t _spent = 0;
   /// The plan description kept, with its query's number.

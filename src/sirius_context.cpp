@@ -402,7 +402,13 @@ void SiriusContext::QueryEnd()
 void SiriusContext::QueryEnd(ClientContext& context)
 {
   if (is_internal_query_active(context)) { return; }
-  if (auto* session = distributed()) { session->end_statement(context.GetConnectionId()); }
+  if (auto* session = distributed()) {
+    // A SET that was cancelled spends its number, as a describe does: no statement follows, and
+    // a cancel that comes late must not reach the connection's next SET.
+    auto const connection = context.GetConnectionId();
+    session->end_statement(connection,
+                           /*spent=*/!session->is_setting(connection) || context.IsInterrupted());
+  }
   QueryEnd();
 }
 
@@ -2399,11 +2405,10 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
   }
   if (is_internal_query_active(context)) { return RebindQueryInfo::DO_NOT_REBIND; }
   // A gateway sends settings between a query's number and its statement (gpu_execution): a SET
-  // leaves the number it holds to the connection's next statement.
+  // leaves the number it holds to the connection's next statement. It holds it until it ends,
+  // not until here: a SET VARIABLE can run a query, which a cancel of the number must reach.
   if (statement.statement_type == StatementType::SET_STATEMENT) {
-    if (auto* session = distributed()) {
-      session->end_statement(context.GetConnectionId(), /*spent=*/false);
-    }
+    if (auto* session = distributed()) { session->mark_setting(context.GetConnectionId()); }
   }
   auto conn_state = get_sirius_connection_state(context);
 
