@@ -686,10 +686,10 @@ void sirius_physical_sort_sample::set_shared_boundaries(cucascade::memory::memor
   stats.num_ranges       = made.num_partitions;
   stats.split_equal_keys = equal_key_fractions_enabled();
   stats.split_boundaries = count_split_boundaries(made.equal_key_fractions);
+  // The range exchange's source holds what the other processes send until the layout is ready,
+  // which is also what sort_partition checks: it never cuts a batch before that.
   _layout->set_partitions(
     made.num_partitions, std::move(made.table), std::move(made.equal_key_fractions), stats);
-  // The range exchange's source holds what the other processes send until this is set, so
-  // sort_partition never cuts a batch before the layout is ready.
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 

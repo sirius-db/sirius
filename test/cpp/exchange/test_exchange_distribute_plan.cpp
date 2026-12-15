@@ -695,6 +695,8 @@ TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its bo
   run_boundary_task(*samples[1]);
   REQUIRE(samples[1]->boundaries_computed());
   REQUIRE_FALSE(samples[0]->boundaries_computed());
+  // The gate reads worker 0's layout, the flag its SORT_PARTITION checks a batch against.
+  REQUIRE_FALSE(samples[0]->range_layout()->ready());
 
   std::vector<std::int64_t> const keys(8, 0);
   auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
@@ -725,9 +727,11 @@ TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its bo
   CHECK(source.get_next_task_input_data() == nullptr);
   CHECK_FALSE(source.all_ports_empty());
 
-  // Worker 0's second boundary task opens the gate, and the batch is handed on.
+  // Worker 0's second boundary task makes its layout ready, which opens the gate, and the batch is
+  // handed on.
   run_boundary_task(*samples[0]);
   REQUIRE(samples[0]->boundaries_computed());
+  REQUIRE(samples[0]->range_layout()->ready());
   auto const hint = source.get_next_task_hint();
   REQUIRE(hint.has_value());
   CHECK(hint->hint == sirius::op::TaskCreationHint::READY);

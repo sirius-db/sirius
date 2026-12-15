@@ -579,10 +579,11 @@ struct rewriter {
         install_sort_boundaries(sample, *sink, service, stream(), *gpu);
         sample.set_query_lifecycle(*lifecycle);
         // A worker that has its boundaries sends at once, to workers that may not have theirs yet:
-        // SORT_PARTITION gets those rows only once this worker's boundaries are made.
+        // SORT_PARTITION gets those rows only once this worker's layout is ready, the flag it
+        // checks a batch against.
         expect(*partition.children[0], T::EXCHANGE_SOURCE)
           .Cast<op::sirius_physical_exchange_source>()
-          .hold_until([&sample] { return sample.boundaries_computed(); });
+          .hold_until([layout = sample.range_layout()] { return layout->ready(); });
         return placement::ranged;
       }
 

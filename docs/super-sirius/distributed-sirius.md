@@ -277,6 +277,8 @@ neither routed nor sent, so a range exchange needs no boundaries when no worker 
 - **A gate** (`hold_until()`) keeps arrivals until this worker has made something their consumer
   needs. The range exchange of a sort uses it: a worker that has its boundaries sends at once, and
   the receiving worker's `SORT_PARTITION` must not cut those rows before its own boundaries exist.
+  The gate reads the sort's range layout (`ready()`), the flag `SORT_PARTITION` checks a batch
+  against.
   Once the source binds its repository, batches arriving at a closed gate stay there without
   scheduling a task. Completing the local boundary task wakes the source to drain those batches.
   Exchange errors and the last sender's end still wake it immediately.
