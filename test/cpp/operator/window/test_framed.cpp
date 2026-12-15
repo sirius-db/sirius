@@ -309,8 +309,6 @@ std::vector<sql_frame> comparison_frames(key_kind kind)
      range(preceding_range(offset_units(kind, 3)), frame_current_row{})},
     {"RANGE BETWEEN CURRENT ROW AND " + off(2) + " FOLLOWING",
      range(frame_current_row{}, following_range(offset_units(kind, 2)))},
-    {"RANGE BETWEEN UNBOUNDED PRECEDING AND " + off(1) + " PRECEDING",
-     range(frame_unbounded{}, preceding_range(offset_units(kind, 1)))},
     {"RANGE BETWEEN " + off(1) + " FOLLOWING AND UNBOUNDED FOLLOWING",
      range(following_range(offset_units(kind, 1)), frame_unbounded{})},
     {"RANGE BETWEEN " + off(3) + " PRECEDING AND " + off(1) + " PRECEDING",
@@ -520,12 +518,67 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
 
   SECTION("one order key")
   {
+    window_order const order{{1}, {cudf_direction}, {cudf_nulls}};
     // ROWS frames over tied keys depend on the order of the peers, so DuckDB breaks ties by
     // position, which is the evaluator's row order.
-    run({{1}, {cudf_direction}, {cudf_nulls}},
-        comparison_frames(key.kind),
-        "k" + direction,
-        "k" + direction + ", pos");
+    run(order, comparison_frames(key.kind), "k" + direction, "k" + direction + ", pos");
+
+    // Check this frame by row membership. DuckDB v2.0.1 can seed its PRECEDING end-bound search
+    // from an uninitialized VALID_END slot and truncate an infinity peer group.
+    INFO("RANGE BETWEEN UNBOUNDED PRECEDING AND " << offset_sql(key.kind, 1) << " PRECEDING");
+    auto const frame  = range(frame_unbounded{}, preceding_range(offset_units(key.kind, 1)));
+    auto const result = evaluate_framed_window(input.view(),
+                                               group_columns,
+                                               order,
+                                               {{function::sum, 3, frame},
+                                                {function::avg, 3, frame},
+                                                {function::count, 3, frame},
+                                                {function::count_star, 3, frame},
+                                                {function::min, 3, frame},
+                                                {function::max, 3, frame}},
+                                               stream,
+                                               mr);
+    std::vector<std::optional<__int128_t>> sums;
+    std::vector<std::optional<double>> averages;
+    std::vector<std::optional<std::int64_t>> counts, row_counts, minima, maxima;
+    for (auto const& current : data) {
+      // The offset is one raw key unit. Infinite keys retain their value under an offset.
+      auto end = current.k;
+      if (end && *end != -raw_temporal_inf && *end != raw_temporal_inf) {
+        *end += descending ? 1 : -1;
+      }
+      std::int64_t count = 0, row_count = 0;
+      __int128_t sum = 0;
+      std::optional<std::int64_t> minimum, maximum;
+      for (auto const& candidate : data) {
+        if (candidate.g != current.g) { continue; }
+        auto const& k       = candidate.k;
+        bool const included = !end ? (!k || !nulls_first)
+                              : !k ? nulls_first
+                                   : (descending ? *k >= *end : *k <= *end);
+        if (!included) { continue; }
+        ++row_count;
+        if (auto const value = candidate.v) {
+          ++count;
+          sum += *value;
+          minimum = std::min(minimum.value_or(*value), *value);
+          maximum = std::max(maximum.value_or(*value), *value);
+        }
+      }
+      sums.push_back(count ? std::optional{sum} : std::nullopt);
+      averages.push_back(count ? std::optional{static_cast<double>(sum) / count} : std::nullopt);
+      counts.push_back(count);
+      row_counts.push_back(row_count);
+      minima.push_back(minimum);
+      maxima.push_back(maximum);
+    }
+    auto const output = result->view();
+    check_column(output.column(0), sums, stream);
+    check_column(output.column(1), averages, stream);
+    check_column(output.column(2), counts, stream);
+    check_column(output.column(3), row_counts, stream);
+    check_column(output.column(4), minima, stream);
+    check_column(output.column(5), maxima, stream);
   }
   SECTION("two order keys")
   {
