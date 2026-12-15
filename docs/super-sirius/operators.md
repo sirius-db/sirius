@@ -261,7 +261,10 @@ SELECT k, s FROM sirius_generate(
   is an `input_free_operator_data` whose sequence number is the batch index.
 - **Only referenced columns are generated.** A column keeps the values it has in the full spec.
 - **No CPU body.** The table function throws when DuckDB executes it, and its scan contract
-  forbids a CPU replay, so a query that reads it runs on the GPU or fails.
+  forbids a CPU replay, so a query that reads it runs on the GPU or fails. Sirius takes it in a
+  `SELECT`, or a `COPY` in `FORMAT sirius_discard` or to per-thread Parquet files; any other
+  statement (`CREATE TABLE AS`, `INSERT`, a `COPY` to another format) stays on DuckDB and fails
+  with an error that says so.
 
 ### `sirius_physical_dummy_scan` — `DUMMY_SCAN`
 **File:** `src/op/sirius_physical_dummy_scan.hpp`
@@ -820,9 +823,8 @@ then row, so the result matches a stable merge. Nested key types are not support
 A single fixed-width key column (integers, BOOL8, floating point, timestamps, durations,
 decimals) is compared through `kway_fixed_key_device_view<T>`: one load of the storage type and
 one unsigned compare of the normalised value, with the generic comparator's order, ties included.
-Every other key uses the generic comparator. `detail::kway_tuning` (environment
-`SIRIUS_KWAY_TUNING`) switches the specialised paths off for A/B measurements; no switch changes
-a result.
+Every other key uses the generic comparator. The tests switch the specialised paths off through
+`detail::kway_tuning`; the engine always runs the defaults, and no switch changes a result.
 
 ### `sirius_physical_window_index` — `WINDOW_INDEX`
 **File:** `src/op/sirius_physical_window_index.hpp`
@@ -897,8 +899,10 @@ COPY (SELECT ... ORDER BY k) TO 'ignored' (FORMAT sirius_discard, check_order tr
 ```
 
 The path is never opened. The result is COPY's: one BIGINT row, the row count. With
-`gpu_execution = false` (or after a runtime fallback) DuckDB's copy function for the format
-counts and drops the rows on the CPU.
+`gpu_execution = false`, or for a query Sirius does not plan, DuckDB's copy function for the
+format counts and drops the rows on the CPU. A COPY that fails while it runs on the GPU is not
+replayed there, whatever `enable_duckdb_fallback` says: the statement fails, as a Parquet export
+does, so a failed GPU run never returns DuckDB's count.
 
 - **Plan.** `query → DISCARD_SINK → UNGROUPED_AGGREGATE(SUM) → MERGE_AGGREGATE → PROJECTION`. The
   sink emits one row per task (the task's row count, at the input's position), so its declared
@@ -910,9 +914,14 @@ counts and drops the rows on the CPU.
   leaves it off. Each batch is checked with `cudf::is_sorted`, and the first and last key rows of
   each task are copied to the host. When the pipeline finishes (`on_finalize_operator` →
   `finish()`), the tasks are walked in position order and every seam is compared with a host
-  comparator that follows cudf's row order.
+  comparator that follows cudf's row order. A violation fails the statement, after the summary
+  line below is logged. A check that was left off does not: the statement succeeds, and only the
+  WARN and `order_checked=0` say that nothing was compared.
 - `finish()` logs `[discard_sink] rows=… bytes=… order_violations=… order_checked=…
   ranges_checked=…` at INFO, once.
+- **Distributed.** The sink keeps its input's placement: each worker drops and counts the rows it
+  holds, and the partial sums of the counts are gathered to worker 0. With `check_order` each
+  worker checks its own rows; the seam between two workers' ranges is not compared.
 
 ### `sirius_physical_empty_result` — `EMPTY_RESULT`
 **File:** `src/op/sirius_physical_empty_result.hpp`
