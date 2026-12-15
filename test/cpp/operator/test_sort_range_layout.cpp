@@ -22,6 +22,7 @@
 
 #include <catch.hpp>
 #include <op/sort_range_layout.hpp>
+#include <sirius/exception.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -714,4 +715,41 @@ TEST_CASE("Sort partition cuts by a layout set without a sample operator", "[sor
   REQUIRE(range_layout->partition_boundaries() != nullptr);
   partition.finalize_operator();
   CHECK(range_layout->partition_boundaries() == nullptr);
+}
+
+TEST_CASE("Sort partition rejects a batch that precedes a cross-worker layout",
+          "[sort_range_layout]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream = cudf::get_default_stream();
+
+  // The layout of a sort across workers, marked by hand: no sample operator.
+  auto range_layout = std::make_shared<sirius::op::sort_range_layout>();
+  range_layout->set_cross_worker(true);
+  sirius::op::sirius_physical_sort_partition partition(
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+    one_order(),
+    {},
+    3);
+  partition.set_range_layout(range_layout);
+  auto const batch = make_numeric_batch<std::int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32);
+
+  // The range exchange's source holds every batch until the layout is ready, so one that gets
+  // here earlier is an error. A task with no batch is not.
+  CHECK_THROWS_AS(partition.execute(sirius::op::pipelineable_operator_data({batch}), stream),
+                  sirius::internal_exception);
+  {
+    auto out          = partition.execute(sirius::op::pipelineable_operator_data(), stream);
+    auto const& empty = dynamic_cast<sirius::op::sort_partition_output const&>(*out);
+    CHECK(empty.partitions.empty());
+    CHECK(empty.get_data_batches().empty());
+  }
+
+  // Once the layout is ready, here with one partition, the batch passes.
+  range_layout->set_partitions(1, nullptr, {}, sirius::op::sort_range_layout::stats{});
+  auto out          = partition.execute(sirius::op::pipelineable_operator_data({batch}), stream);
+  auto const& whole = dynamic_cast<sirius::op::sort_partition_output const&>(*out);
+  CHECK(whole.partitions == std::vector<std::size_t>{0});
+  CHECK(whole.get_data_batches().size() == 1);
 }
