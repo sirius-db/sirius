@@ -135,7 +135,7 @@ duckdb::unique_ptr<duckdb::GlobalFunctionData> discard_copy_initialize_global(
   duckdb::FunctionData& bind_data,
   const duckdb::string& /*file_path*/)
 {
-  // Runs once per COPY that DuckDB executes: gpu_execution off, or a fallback from the GPU.
+  // Runs once per COPY that DuckDB executes: gpu_execution off, or a query Sirius did not plan.
   if (bind_data.Cast<discard_copy_bind_data>().check_order) {
     SIRIUS_LOG_WARN(
       "sirius_discard: check_order disabled, the COPY runs on the CPU path, where the order is not "

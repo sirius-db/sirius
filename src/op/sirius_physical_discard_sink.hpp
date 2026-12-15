@@ -47,7 +47,7 @@ struct discard_sink_options {
 //! rows/bytes of its batches, optionally checks key order (within each batch, and across batches
 //! and tasks by their positions), drops the batches, and emits a one-row INT64 table holding
 //! their total row count. The planner sums those rows (an ungrouped SUM) to produce COPY's single
-//! count row.
+//! count row. A query whose order check finds a violation fails when the sink's pipeline finishes.
 class sirius_physical_discard_sink : public sirius_physical_operator {
  public:
   static constexpr const SiriusPhysicalOperatorType TYPE = SiriusPhysicalOperatorType::DISCARD_SINK;
@@ -108,7 +108,8 @@ class sirius_physical_discard_sink : public sirius_physical_operator {
   void finish();
 
  protected:
-  void on_finalize_operator() override { finish(); }
+  //! Runs finish(), then throws when the order check found a violation, which fails the query.
+  void on_finalize_operator() override;
 
  private:
   //! What the order check remembers between tasks, and whether finish() already ran.

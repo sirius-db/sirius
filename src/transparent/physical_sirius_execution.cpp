@@ -51,7 +51,7 @@ namespace sirius::transparent {
 
 namespace {
 
-/// Whether @p prepared is a `COPY ... (FORMAT sirius_discard)`, which writes no file.
+/// Whether @p prepared is a `COPY ... (FORMAT sirius_discard)`.
 bool is_discard_copy(duckdb::PreparedStatementData const& prepared)
 {
   if (!prepared.physical_plan) { return false; }
@@ -555,13 +555,14 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       }
 
       // File export is side-effecting. Never replay it after a runtime failure,
-      // even when no rows have yet been returned to the client. The discard format writes
-      // nothing, so DuckDB's copy function can finish it.
+      // even when no rows have yet been returned to the client. A discard COPY writes nothing,
+      // but it measures or checks the GPU run: DuckDB's count would report a failed run as done.
       if (cpu_fallback_prepared_ &&
-          cpu_fallback_prepared_->statement_type == duckdb::StatementType::COPY_STATEMENT &&
-          !is_discard_copy(*cpu_fallback_prepared_)) {
-        throw duckdb::ExecutorException("Sirius Parquet export failed (CPU replay disabled): " +
-                                        gpu_msg);
+          cpu_fallback_prepared_->statement_type == duckdb::StatementType::COPY_STATEMENT) {
+        const char* const what = is_discard_copy(*cpu_fallback_prepared_)
+                                   ? "Sirius discard COPY failed (CPU replay disabled): "
+                                   : "Sirius Parquet export failed (CPU replay disabled): ";
+        throw duckdb::ExecutorException(what + gpu_msg);
       }
 
       try {

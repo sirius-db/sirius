@@ -224,6 +224,47 @@ TEST_CASE("sirius_physical_discard_sink order check counts batches out of order 
   CHECK(summary == 1);
 }
 
+TEST_CASE("sirius_physical_discard_sink fails the query when its order check found a violation",
+          "[physical_discard_sink]")
+{
+  SECTION("batches out of order across positions")
+  {
+    auto sink = make_sink(duckdb::LogicalType::BIGINT, check_first_column());
+    discard(sink, {int64_batch({10, 20})}, 0);
+    discard(sink, {int64_batch({5, 6})}, 1);
+
+    sirius::test::scoped_recording_log_sink log("info");
+    // What the engine calls when the sink's pipeline finishes.
+    CHECK_THROWS_WITH(sink.finalize_operator(),
+                      Catch::Matchers::ContainsSubstring("1 order violation(s) in 4 rows"));
+    CHECK(sink.order_violations() == 1);
+
+    // The summary line is logged before the query fails.
+    auto const records = log.records();
+    auto const summary = std::count_if(records.begin(), records.end(), [](auto const& record) {
+      return record.message ==
+             "[discard_sink] rows=4 bytes=32 order_violations=1 order_checked=1 ranges_checked=2";
+    });
+    CHECK(summary == 1);
+  }
+
+  SECTION("sorted input")
+  {
+    auto sink = make_sink(duckdb::LogicalType::BIGINT, check_first_column());
+    discard(sink, {int64_batch({1, 2})}, 0);
+    discard(sink, {int64_batch({2, 3})}, 1);
+    CHECK_NOTHROW(sink.finalize_operator());
+    CHECK(sink.order_violations() == 0);
+  }
+
+  SECTION("unsorted input without the order check")
+  {
+    auto sink = make_sink(duckdb::LogicalType::BIGINT);
+    discard(sink, {int64_batch({9, 1, 5})}, 0);
+    CHECK_NOTHROW(sink.finalize_operator());
+  }
+}
+
 TEST_CASE("sirius_physical_discard_sink order check covers the seam between batches of one task",
           "[physical_discard_sink]")
 {

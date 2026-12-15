@@ -397,27 +397,27 @@ TEST_CASE_METHOD(CopyDiscardFixture,
   run_ok("DEALLOCATE cd_prepared_copy;");
 }
 
-TEST_CASE_METHOD(
-  CopyDiscardFixture,
-  "a sirius_discard COPY that fails on the GPU is finished by DuckDB's copy function",
-  "[integration][gpu_execution][copy_discard]")
+TEST_CASE_METHOD(CopyDiscardFixture,
+                 "a sirius_discard COPY that fails on the GPU is not replayed on the CPU",
+                 "[integration][gpu_execution][copy_discard]")
 {
   create_table("cd_fallback", "SELECT CAST(i AS BIGINT) AS id FROM range(20000) AS t(i)");
 
   run_ok("SET gpu_execution = true;");
   run_ok("SET enable_duckdb_fallback = true;");
-  // Fails the GPU attempt at run time; the CPU plan kept for the replay is DuckDB's COPY.
+  // Fails the GPU attempt at run time. DuckDB's COPY could count the rows, but its count would
+  // report the failed GPU run as done.
   run_ok("SET sirius_test_inject_transparent_gpu_error = 'copy discard boom';");
   auto const before = sirius::test::get_transparent_execution_stats(*con);
   auto result       = con->Query(discard_copy("SELECT id FROM cd_fallback ORDER BY id DESC"));
   auto const after  = sirius::test::get_transparent_execution_stats(*con);
   run_ok("SET sirius_test_inject_transparent_gpu_error = '';");
   REQUIRE(result);
-  if (result->HasError()) { UNSCOPED_INFO("COPY error: " << result->GetError()); }
-  REQUIRE_FALSE(result->HasError());
-  sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1, 1);
-  REQUIRE(result->GetTypes() == duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT});
-  REQUIRE(result->RowCount() == 1);
-  CHECK(result->Collection().GetValue(0, 0).GetValue<std::int64_t>() == 20000);
+  REQUIRE(result->HasError());
+  INFO(result->GetError());
+  CHECK(result->GetError().find("Sirius discard COPY failed (CPU replay disabled)") !=
+        std::string::npos);
+  CHECK(result->GetError().find("copy discard boom") != std::string::npos);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
   REQUIRE_FALSE(std::filesystem::exists(target));
 }

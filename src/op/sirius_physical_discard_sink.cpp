@@ -34,9 +34,11 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <cmath>
+#include <format>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -410,6 +412,18 @@ void sirius_physical_discard_sink::finish()
     _order_violations.load(),
     order_checked() ? 1 : 0,
     _ranges_checked.load());
+}
+
+void sirius_physical_discard_sink::on_finalize_operator()
+{
+  // The summary line first, so a failed check is in the log as well as in the error.
+  finish();
+  if (auto const violations = _order_violations.load(); violations != 0) {
+    throw std::runtime_error(
+      std::format("sirius_discard: check_order found {} order violation(s) in {} rows",
+                  violations,
+                  _rows_discarded.load()));
+  }
 }
 
 }  // namespace op
