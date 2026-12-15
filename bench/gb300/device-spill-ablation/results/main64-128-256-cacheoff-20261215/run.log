@@ -1,0 +1,32 @@
+SF10000 / 64, 128, 256 GB GPU-budget ablation
+Code: 13470d33b90ec4f23063854fa9dd5f47139c513c
+Submodules:
+ 672f02e97e0662d38258fc40380cf726248dd673 cucascade (remotes/origin/release/26.04-140-g672f02e)
+ 8d78114e90a53823803660bf821f6073ac87da8c duckdb (v2.0.1)
+ 8d78114e90a53823803660bf821f6073ac87da8c sirius-duckdb/duckdb (v2.0.1)
+Pixi: pixi 0.84.2
+Sirius extension: 8da24f5aab2a5b7102e5db66a61eaf065d7e02b69744421211e42dd7de667e1f  /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+Input: /mnt/datasets/tpch_parquet_sf10000
+Output: /localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-device-spill-ablation/main64-128-256-cacheoff-20261215
+CPU governor: performance
+GPU budgets: 64, 128, 256 decimal GB, in that order; host budget: 384 GiB
+DuckDB pre-SQL: SET enable_external_file_cache = false;
+All conditions: cold/unpinned, one process per query, 22 queries
+2026-12-15T18:41:45Z starting gpu64GB no-proactive-no-compression (monitor_period=0ms, spill_compression=false)
+2026-12-15T18:55:41Z finished gpu64GB no-proactive-no-compression (runner exit=0)
+2026-12-15T18:55:41Z starting gpu64GB proactive-no-compression (monitor_period=10ms, spill_compression=false)
+2026-12-15T19:08:20Z finished gpu64GB proactive-no-compression (runner exit=0)
+2026-12-15T19:08:20Z starting gpu64GB proactive-compression (monitor_period=10ms, spill_compression=true)
+2026-12-15T19:21:13Z finished gpu64GB proactive-compression (runner exit=0)
+2026-12-15T19:21:13Z starting gpu128GB no-proactive-no-compression (monitor_period=0ms, spill_compression=false)
+2026-12-15T19:33:29Z finished gpu128GB no-proactive-no-compression (runner exit=0)
+2026-12-15T19:33:29Z starting gpu128GB proactive-no-compression (monitor_period=10ms, spill_compression=false)
+2026-12-15T19:45:32Z finished gpu128GB proactive-no-compression (runner exit=0)
+2026-12-15T19:45:32Z starting gpu128GB proactive-compression (monitor_period=10ms, spill_compression=true)
+2026-12-15T19:57:40Z finished gpu128GB proactive-compression (runner exit=0)
+2026-12-15T19:57:40Z starting gpu256GB no-proactive-no-compression (monitor_period=0ms, spill_compression=false)
+2026-12-15T20:09:38Z finished gpu256GB no-proactive-no-compression (runner exit=0)
+2026-12-15T20:09:38Z starting gpu256GB proactive-no-compression (monitor_period=10ms, spill_compression=false)
+2026-12-15T20:21:45Z finished gpu256GB proactive-no-compression (runner exit=0)
+2026-12-15T20:21:45Z starting gpu256GB proactive-compression (monitor_period=10ms, spill_compression=true)
+2026-12-15T20:33:41Z finished gpu256GB proactive-compression (runner exit=0)

@@ -91,4 +91,4 @@ RUNTIME_ROOT=/path/to/built/sirius PIXI_BIN=/path/to/pixi \
 ```
 
 Set `SWEEP_OUTPUT` to a persistent output directory. A repeated invocation
-skips completed queries; pass `--retry-failed` to rerun failed ones. Results and exact per-query CSV will be saved in this PR after the run.
+skips completed queries; pass `--retry-failed` to rerun failed ones. The completed [results](RESULTS_MAIN64_128_256_CACHEOFF.md) and exact per-query CSV are saved in this PR.

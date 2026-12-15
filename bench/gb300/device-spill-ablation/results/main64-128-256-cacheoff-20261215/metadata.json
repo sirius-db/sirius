@@ -1,0 +1,45 @@
+{
+  "date_utc": "2026-12-15",
+  "sirius_main_commit": "13470d33b90ec4f23063854fa9dd5f47139c513c",
+  "cucascade_commit": "672f02e97e0662d38258fc40380cf726248dd673",
+  "duckdb_commit": "8d78114e90a53823803660bf821f6073ac87da8c",
+  "extension_sha256": "8da24f5aab2a5b7102e5db66a61eaf065d7e02b69744421211e42dd7de667e1f",
+  "dataset": "/mnt/datasets/tpch_parquet_sf10000",
+  "source_result_directory": "/localhome/local-byogatama/.codex/worktrees/gb300-sf10k-32gb-cacheoff/sirius/test_datasets/gb300-device-spill-ablation/main64-128-256-cacheoff-20261215",
+  "gpu_budgets_decimal_gb": [
+    64,
+    128,
+    256
+  ],
+  "host_cap_gib": 384,
+  "cpu_governor": "performance",
+  "pixi_version": "0.84.2",
+  "duckdb_external_file_cache": false,
+  "duckdb_cache_pre_sql": "SET enable_external_file_cache = false;",
+  "conditions_order": [
+    "no-proactive-no-compression",
+    "proactive-no-compression",
+    "proactive-compression"
+  ],
+  "queries_per_condition": 22,
+  "iterations_per_query": 1,
+  "pin": "none",
+  "profile": null,
+  "all_queries_gpu": true,
+  "all_queries_successful": true,
+  "all_query_logs_confirm_cache_pre_sql": true,
+  "all_query_logs_fallback_free": true,
+  "all_queries_have_nonempty_quent_trace": true,
+  "runner_exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "all_effective_configs_match_requested_budget_monitor_and_compression": true
+}
