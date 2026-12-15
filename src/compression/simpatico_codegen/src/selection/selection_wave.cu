@@ -52,6 +52,7 @@
 // — but it is the one worth revisiting if cudf promotes it.
 
 #include "codegen/selection/selection.hpp"
+#include "codegen/util/cuda_check.hpp"
 #include "util/host_observation.hpp"
 
 #include <rmm/device_buffer.hpp>
@@ -495,13 +496,14 @@ void and_validity_into_mask(uint32_t* mask_words,
     throw std::runtime_error("selection_wave: and_validity_into_mask on an unbound mask");
   int64_t const num_words = selection_mask::WordsFor(num_rows);
   if (validity == nullptr) {
-    throw_on_cuda(cudaMemsetAsync(mask_words, 0, num_words * sizeof(uint32_t), stream.get()),
-                  "all-null validity memset");
+    simpatico::throw_if_cuda_error(
+      cudaMemsetAsync(mask_words, 0, num_words * sizeof(uint32_t), stream.get()),
+      "all-null validity memset");
     return;
   }
   and_validity_kernel<<<grid_for(num_words, kBlock), kBlock, 0, stream.get()>>>(
     mask_words, validity, num_words);
-  throw_on_cuda(cudaPeekAtLastError(), "and_validity launch");
+  simpatico::throw_if_cuda_error(cudaPeekAtLastError(), "and_validity launch");
 }
 
 void count_valid_survivors(selection_mask const& mask,
@@ -515,7 +517,7 @@ void count_valid_survivors(selection_mask const& mask,
   int64_t const num_words = selection_mask::WordsFor(mask.num_rows);
   count_valid_survivors_kernel<<<grid_for(num_words, kBlock), kBlock, 0, stream.get()>>>(
     mask.words, validity, num_words, count);
-  throw_on_cuda(cudaPeekAtLastError(), "count_valid_survivors launch");
+  simpatico::throw_if_cuda_error(cudaPeekAtLastError(), "count_valid_survivors launch");
 }
 
 void compact_validity(selection_mask const& mask,
@@ -532,7 +534,7 @@ void compact_validity(selection_mask const& mask,
   int const warps_per_block = kBlock / 32;
   compact_validity_kernel<<<grid_for(nc, warps_per_block), kBlock, 0, stream.get()>>>(
     mask.words, validity, mask.chunk_offsets, nc, out_bitmask);
-  throw_on_cuda(cudaPeekAtLastError(), "compact_validity launch");
+  simpatico::throw_if_cuda_error(cudaPeekAtLastError(), "compact_validity launch");
 }
 
 }  // namespace sirius::codegen
