@@ -24,6 +24,10 @@
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 
+// standard library
+#include <exception>
+#include <vector>
+
 namespace sirius {
 using evaluate_result = expression_evaluator::evaluate_result;
 
@@ -53,6 +57,22 @@ cudf::binary_operator conjunction_op_to_binary(sirius::ast::conjunction::kind op
       throw invalid_input_exception(
         "[expression_evaluator:conjunction] unrecognized conjunction type {}",
         static_cast<int>(op));
+  }
+}
+
+// Consecutive ANDs belong to one scan filter set. Stop at OR so its operands keep their order.
+void collect_scan_filters(sirius::ast::conjunction const& filters,
+                          std::vector<sirius::ast::node const*>& waiting)
+{
+  for (auto const& filter : filters.children) {
+    if (filter->holds<sirius::ast::conjunction>()) {
+      auto const& nested = filter->get<sirius::ast::conjunction>();
+      if (nested.op == sirius::ast::conjunction::kind::op_and && !nested.children.empty()) {
+        collect_scan_filters(nested, waiting);
+        continue;
+      }
+    }
+    waiting.push_back(filter.get());
   }
 }
 
@@ -181,6 +201,60 @@ evaluate_result expression_evaluator::evaluate_predicate(sirius::ast::node const
   return with_selective_retry(
     [&] { return evaluate(alt, evaluation_mode::MATERIALIZE, nvrtc::operand_position::condition); },
     [&] { return evaluate_conjunction_selectively(alt); });
+}
+
+evaluate_result expression_evaluator::evaluate_filter_set_predicate(sirius::ast::node const& expr)
+{
+  auto const eager = [&] {
+    return evaluate(expr, evaluation_mode::MATERIALIZE, nvrtc::operand_position::filter_set);
+  };
+  if (!expr.holds<sirius::ast::conjunction>()) { return eager(); }
+  // Only an AND joins the filters of a Filter Set; an OR is one filter, which DuckDB runs with
+  // `Select`.
+  auto const& alt   = expr.get<sirius::ast::conjunction>();
+  bool const is_set = alt.op == sirius::ast::conjunction::kind::op_and;
+  return with_selective_retry(eager, [&] {
+    return is_set ? evaluate_filter_set_selectively(alt) : evaluate_conjunction_selectively(alt);
+  });
+}
+
+std::unique_ptr<cudf::column> expression_evaluator::evaluate_filter_set_selectively(
+  sirius::ast::conjunction const& alt)
+{
+  // DuckDB runs the filters one after another, each as a predicate on the rows the earlier ones
+  // kept, in an order the plan does not show. This looks for an order in which no filter raises:
+  // a filter that raises on the rows kept so far waits until the others have narrowed them. When
+  // every filter still waiting raises, DuckDB raises in every order too.
+  std::vector<sirius::ast::node const*> waiting;
+  waiting.reserve(alt.children.size());
+  collect_scan_filters(alt, waiting);
+  // The rows every filter that ran kept, a null-free BOOL8 column over all input rows; empty
+  // while that is every row.
+  std::unique_ptr<cudf::column> kept;
+  while (!waiting.empty()) {
+    std::vector<sirius::ast::node const*> raised;
+    std::exception_ptr first_error;
+    for (auto const* filter : waiting) {
+      std::unique_ptr<cudf::column> passed;
+      auto const error =
+        row_dependent_error([&] { passed = evaluate_mask_on_selected_rows(*filter, kept.get()); });
+      if (error) {
+        if (!first_error) { first_error = error; }
+        raised.push_back(filter);
+        continue;
+      }
+      // No row is left, so DuckDB runs no further filter.
+      if (!passed) { return kept; }
+      kept = std::move(passed);
+    }
+    if (raised.size() == waiting.size()) { std::rethrow_exception(first_error); }
+    waiting = std::move(raised);
+  }
+  if (!kept) {
+    throw invalid_input_exception(
+      "[expression_evaluator:conjunction] conjunction has no children — malformed AST.");
+  }
+  return kept;
 }
 
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_conjunction_selectively(

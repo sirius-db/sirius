@@ -1,5 +1,6 @@
 # cmake-format: off
 set(TEST_SOURCES
+    test/cpp/test_exception.cpp
     test/cpp/output/test_parquet_session.cpp
     test/cpp/integration/test_parquet_output.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
@@ -55,6 +56,7 @@ set(TEST_SOURCES
     test/cpp/creator/test_task_creator_schedule_validation.cpp
     test/cpp/memory/test_pool_peer_access.cpp
     test/cpp/memory/test_device_transfer.cpp
+    test/cpp/memory/test_held_gpu_state_accounting.cpp
     test/cpp/downgrade/test_downgrade_acquisition_failure.cpp
     test/cpp/data/test_chunked_spill_copy.cpp
     test/cpp/data/test_convertible_data_batch.cpp
@@ -122,6 +124,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
+    test/cpp/expression_evaluator/test_narrow_integer_arithmetic.cpp
     test/cpp/expression_evaluator/test_nvrtc_arithmetic.cpp
     test/cpp/expression_evaluator/test_nvrtc_casts.cpp
     test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
@@ -202,6 +205,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
     test/cpp/integration/test_gpu_execution_abs.cpp
     test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
+    test/cpp/integration/test_gpu_execution_narrow_integer_arithmetic.cpp
     test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp

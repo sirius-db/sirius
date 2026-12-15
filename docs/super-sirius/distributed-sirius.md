@@ -98,8 +98,21 @@ allocations, and a pool block could be reused while a peer's write into it is st
   credits. That stops the peer until room appears.
 - **End of stream** carries the batch count, so frames, ends and credits may arrive in any order.
   A frame that arrives before its batch's header waits for it.
-- **Fail-stop.** A failed write, a malformed notification, a peer's error or a stall past the
-  timeout calls `on_error` once and tells every peer.
+- **Fail-stop.** If the running transport detects a failed write, a malformed notification,
+  a peer's error or a stall past the timeout, it tries to notify every peer and calls `on_error` once.
+- **Stop.** A batch counts as sent once its last frame is posted. At shutdown the transport
+  sends queued ends and aborts, then polls posted writes for up to `stop_timeout` (10 s by
+  default). While waiting, it also polls its receive agent so peers can finish direct writes
+  into its ring during simultaneous shutdown. It drops batches with unposted frames.
+  For same-host staging, polling a completed copy
+  sends the notification that tells the peer to read its mirror. For a TCP lane, the fabric
+  reports the write as done when it queues the copied frame for the lane thread. A network
+  write that fails after the transport exits can therefore go unreported.
+
+  If polling detects a failure or a write is still pending at the deadline, the transport
+  tries to notify every peer. NIXL teardown can drop a queued error notification, so a peer
+  waiting for the missing batch can still reach its stall timeout.
+  [Issue #2729](https://github.com/sirius-db/sirius/issues/2729) tracks this notification loss.
 - **Threading.** One engine thread owns the fabric, the rings' free lists and every landing. It
   polls CUDA events instead of synchronizing. A batch sent to the worker itself is handed over
   without a copy.

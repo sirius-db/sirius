@@ -42,6 +42,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/datetime.hpp>
+#include <cudf/errc.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/lists/count_elements.hpp>
 #include <cudf/lists/lists_column_view.hpp>
@@ -61,6 +62,7 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -77,8 +79,10 @@
 #include <optional>
 #include <ranges>
 #include <regex>
+#include <span>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace sirius {
@@ -308,6 +312,104 @@ bool holds_signed_minimum(cudf::column_view const& column,
       }
     });
   return cudf::contains(column, *lowest, stream);
+}
+
+char const* arithmetic_name(cudf::binary_operator op)
+{
+  switch (op) {
+    case cudf::binary_operator::ADD: return "addition";
+    case cudf::binary_operator::SUB: return "subtraction";
+    case cudf::binary_operator::MUL: return "multiplication";
+    default: throw internal_exception("Expected addition, subtraction or multiplication");
+  }
+}
+
+/**
+ * @brief Throws invalid_input_exception, an overflow error as DuckDB raises, when a valid row of
+ * @p exact lies outside @p type, an 8- or 16-bit integer type or INTEGER. Synchronizes the stream.
+ *
+ * @p exact holds the exact results of @p op, which a cuDF kernel writing @p type would wrap. With
+ * fallback enabled, runtime CPU replay then lets DuckDB raise its own error, or none for a row it
+ * does not evaluate. NULL rows are ignored.
+ */
+void require_in_small_integer_range(cudf::column_view const& exact,
+                                    logical_type const& type,
+                                    cudf::binary_operator op,
+                                    ::cuda::stream_ref stream,
+                                    rmm::device_async_resource_ref mr)
+{
+  struct bounds {
+    __int128_t minimum;
+    __int128_t maximum;
+    char const* name;  ///< DuckDB's name in its overflow error
+  };
+  auto const [minimum, maximum, name] = [&]() -> bounds {
+    switch (type.id()) {
+      case type_id::TINYINT:
+        return {std::numeric_limits<int8_t>::min(), std::numeric_limits<int8_t>::max(), "INT8"};
+      case type_id::SMALLINT:
+        return {std::numeric_limits<int16_t>::min(), std::numeric_limits<int16_t>::max(), "INT16"};
+      case type_id::INTEGER:
+        return {std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max(), "INT32"};
+      case type_id::UTINYINT: return {0, std::numeric_limits<uint8_t>::max(), "UINT8"};
+      case type_id::USMALLINT: return {0, std::numeric_limits<uint16_t>::max(), "UINT16"};
+      default: throw internal_exception("expected an 8- or 16-bit integer type or INTEGER");
+    }
+  }();
+  // nullopt: no valid row.
+  auto const range = compute_exact_numeric_range(exact, stream, mr);
+  if (!range || (range->minimum >= minimum && range->maximum <= maximum)) { return; }
+  throw invalid_input_exception("Overflow in {} of {}", arithmetic_name(op), name);
+}
+
+// For UINT32, INT64 and UINT64 even an INT64 intermediate can overflow. A cuDF transform
+// invokes the checked operation only on valid pairs and preserves the combined null mask.
+std::unique_ptr<cudf::column> checked_wide_arithmetic(
+  std::array<cudf::transform_input, 2> const& inputs,
+  cudf::data_type type,
+  cudf::binary_operator op,
+  cudf::size_type rows,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  auto const [cpp_type, name] = [&] {
+    switch (type.id()) {
+      case cudf::type_id::INT64: return std::pair{"int64_t", "INT64"};
+      case cudf::type_id::UINT32: return std::pair{"uint32_t", "UINT32"};
+      case cudf::type_id::UINT64: return std::pair{"uint64_t", "UINT64"};
+      default: throw internal_exception("Expected INT64, UINT32 or UINT64");
+    }
+  }();
+  auto const operation = op == cudf::binary_operator::ADD   ? "add_overflow"
+                         : op == cudf::binary_operator::SUB ? "sub_overflow"
+                                                            : "mul_overflow";
+  auto const udf       = std::string{"#include <cuda/numeric>\nusing T = "} + cpp_type + R"(;
+__device__ cudf::errc checked_arithmetic(T* out, T left, T right)
+{
+  auto const result = cuda::)" +
+                   operation + R"((left, right);
+  if (result.overflow) { return cudf::errc::ARITHMETIC_OVERFLOW; }
+  *out = result.value;
+  return cudf::errc::SUCCESS;
+}
+)";
+  cudf::transform_output const output{type, cudf::output_nullability::PRESERVE};
+  try {
+    auto result = cudf::transform(udf,
+                                  cudf::udf_source_type::CUDA,
+                                  cudf::null_aware::NO,
+                                  std::nullopt,
+                                  inputs,
+                                  std::span(&output, 1),
+                                  {},
+                                  rows,
+                                  stream,
+                                  mr);
+    return std::move(result->release().front());
+  } catch (cudf::evaluation_error const& error) {
+    if (error.error_code() != cudf::errc::ARITHMETIC_OVERFLOW) { throw; }
+    throw invalid_input_exception("Overflow in {} of {}", arithmetic_name(op), name);
+  }
 }
 
 }  // namespace
@@ -679,15 +781,15 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
   }
   auto const output_type = sirius::require_cudf_type(alt.return_type());
 
+  auto as_transform_input = [&](evaluate_result& value) -> cudf::transform_input {
+    if (!value.is_scalar()) { return value.get_column_view(); }
+    // Retain the one-row column in the evaluation result while its view is broadcast.
+    value = evaluate_result(cudf::make_column_from_scalar(value.get_scalar(), 1, _stream, _mr));
+    return cudf::scalar_column_view{value.get_column_view()};
+  };
   if (auto const date_operation = alt.date_operation(); date_operation.has_value()) {
-    auto left               = evaluate(*args[0], evaluation_mode::MATERIALIZE);
-    auto right              = evaluate(*args[1], evaluation_mode::MATERIALIZE);
-    auto as_transform_input = [&](evaluate_result& value) -> cudf::transform_input {
-      if (!value.is_scalar()) { return value.get_column_view(); }
-      // Retain the one-row column in the evaluation result while its view is broadcast.
-      value = evaluate_result(cudf::make_column_from_scalar(value.get_scalar(), 1, _stream, _mr));
-      return cudf::scalar_column_view{value.get_column_view()};
-    };
+    auto left              = evaluate(*args[0], evaluation_mode::MATERIALIZE);
+    auto right             = evaluate(*args[1], evaluation_mode::MATERIALIZE);
     auto const left_input  = as_transform_input(left);
     auto const right_input = as_transform_input(right);
     return evaluate_result(temporal::date_arithmetic_checked(
@@ -710,16 +812,36 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
          op == cudf::binary_operator::MUL)) {
       require_hugeint_arithmetic_in_range(alt, left, right);
     }
-    if (left.is_scalar()) {
-      return evaluate_result(cudf::binary_operation(
-        left.get_scalar(), right.get_column_view(), op, output_type, _stream, _mr));
+    auto const apply = [&](cudf::data_type type) {
+      if (left.is_scalar()) {
+        return cudf::binary_operation(
+          left.get_scalar(), right.get_column_view(), op, type, _stream, _mr);
+      }
+      if (right.is_scalar()) {
+        return cudf::binary_operation(
+          left.get_column_view(), right.get_scalar(), op, type, _stream, _mr);
+      }
+      return cudf::binary_operation(
+        left.get_column_view(), right.get_column_view(), op, type, _stream, _mr);
+    };
+    if (needs_checked_arithmetic(alt)) {
+      if (!is_promoted_integer_type(alt.return_type()) &&
+          alt.return_type().id() != type_id::INTEGER) {
+        return evaluate_result(
+          checked_wide_arithmetic({as_transform_input(left), as_transform_input(right)},
+                                  output_type,
+                                  op,
+                                  _input_table.num_rows(),
+                                  _stream,
+                                  _mr));
+      }
+      // cuDF computes in the common type of both operands and the output. INT64 holds
+      // every sum, difference and product of 8- and 16-bit integers and signed INT32.
+      auto const exact = apply(cudf::data_type{cudf::type_id::INT64});
+      require_in_small_integer_range(exact->view(), alt.return_type(), op, _stream, _mr);
+      return evaluate_result(cudf::cast(exact->view(), output_type, _stream, _mr));
     }
-    if (right.is_scalar()) {
-      return evaluate_result(cudf::binary_operation(
-        left.get_column_view(), right.get_scalar(), op, output_type, _stream, _mr));
-    }
-    return evaluate_result(cudf::binary_operation(
-      left.get_column_view(), right.get_column_view(), op, output_type, _stream, _mr));
+    return evaluate_result(apply(output_type));
   };
   if (resolved_id == function_id::add) {
     return execute_numeric_binary_func(cudf::binary_operator::ADD);

@@ -29,6 +29,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -669,7 +670,8 @@ static std::int64_t constant_key_width_from_offsets(std::span<std::int32_t const
 // self-stored representation, or from a terminal identity INT32 `keys_offsets` leaf whose offsets
 // are read back on `stream`, the stream the leaf fetches were enqueued on (one staged read per such
 // column, host memory only). INT64 offsets and a consumed `keys_offsets` stay unknown. Returns an
-// error message, or empty on success.
+// error message, or empty on success; a readback that finds the device out of memory throws
+// rmm::out_of_memory.
 static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::stream_ref stream)
 {
   for (auto& node : tree.nodes) {
@@ -695,6 +697,10 @@ static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::str
     try {
       read_device_bytes_completed(
         host.data(), offsets.data<std::int32_t>(), count * sizeof(std::int32_t), stream);
+    } catch (std::bad_alloc const&) {
+      // A full device (rmm::out_of_memory) is the caller's to retry: as a message it would lose
+      // its type.
+      throw;
     } catch (std::exception const& error) {
       return std::string("dictionary key width readback: ") + error.what();
     }
