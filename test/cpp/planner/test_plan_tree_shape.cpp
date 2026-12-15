@@ -97,6 +97,7 @@
 #include <duckdb/planner/operator/logical_projection.hpp>
 #include <duckdb/planner/operator/logical_set_operation.hpp>
 #include <duckdb/planner/planner.hpp>
+#include <duckdb/transaction/meta_transaction.hpp>
 #include <unistd.h>
 
 #include <algorithm>
@@ -3067,18 +3068,23 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     REQUIRE_FALSE(con->Query("CREATE SCHEMA custom")->HasError());
     con->context->RunFunctionInTransaction([&]() {
       auto& catalog = Catalog::GetCatalog(*con->context, Identifier::InvalidCatalog());
+      // Outside a statement, a catalog write must mark its database modified, and only the system
+      // catalog takes the internal entries a function info defaults to.
+      MetaTransaction::Get(*con->context).ModifyDatabase(catalog.GetAttached(), {});
       // GetFunctions() leaves a set unnamed, and the entry takes the set's name.
       for (auto [name, functions] : {std::pair{"arg_min", ArgMinFun::GetFunctions()},
                                      std::pair{"any_value", AnyValueFun::GetFunctions()}}) {
         functions.name = Identifier(name);
         CreateAggregateFunctionInfo info(std::move(functions));
         info.SetQualification(Identifier::InvalidCatalog(), Identifier("custom"));
+        info.internal = false;
         catalog.CreateFunction(*con->context, info);
       }
       ScalarFunctionSet sort_key(Identifier("create_sort_key"));
       sort_key.AddFunction(CreateSortKeyFun::GetFunction());
       CreateScalarFunctionInfo info(std::move(sort_key));
       info.SetQualification(Identifier::InvalidCatalog(), Identifier("custom"));
+      info.internal = false;
       catalog.CreateFunction(*con->context, info);
     });
     // A FIRST refusal names arg_min() too, so the fragments start at the translator's message.
@@ -3105,8 +3111,10 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
       functions.name = Identifier("arg_min");
       CreateAggregateFunctionInfo info(std::move(functions));
       info.SetQualification(Identifier::InvalidCatalog(), Identifier("main"));
-      Catalog::GetCatalog(*con->context, Identifier::InvalidCatalog())
-        .CreateFunction(*con->context, info);
+      info.internal = false;
+      auto& catalog = Catalog::GetCatalog(*con->context, Identifier::InvalidCatalog());
+      MetaTransaction::Get(*con->context).ModifyDatabase(catalog.GetAttached(), {});
+      catalog.CreateFunction(*con->context, info);
     });
     require_rejected(query, "Unsupported expression in aggregate (falling back to CPU): arg_min(");
   }
