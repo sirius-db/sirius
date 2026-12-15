@@ -22,7 +22,6 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -170,17 +169,12 @@ TEST_CASE(
       bool joined            = false;
       std::optional<union_report> report;
       {
-        auto refusing_task = entry.refuse_root_scratch
-                               ? ut::acquire_refusing_root_scratch(fixture, entry.root)
-                               : std::nullopt;
-        std::optional<rmm::device_async_resource_ref> root_scratch;
-        if (entry.refuse_root_scratch) {
-          REQUIRE(refusing_task);
-          root_scratch = refusing_task->allocator();
-        }
+        auto refusing_task =
+          entry.refuse_root_scratch ? data.acquire_refusing_root_scratch(entry.root) : std::nullopt;
+        if (entry.refuse_root_scratch) { REQUIRE(refusing_task); }
         fault injection{operation, cudaErrorInvalidValue, call};
         try {
-          report = data.unite(islands, entry.mask, entry.root, root_scratch);
+          report = data.unite(islands, entry.mask, entry.root);
         } catch (sirius::op::detail::accumulation_cuda_error const&) {
           ended = outcome::CUDA_ERROR_AFTER_JOIN;
         } catch (cucascade::cuda_error const&) {
@@ -202,7 +196,8 @@ TEST_CASE(
       }
       CHECK(ended == (preparation ? outcome::PREPARATION_ERROR : outcome::CUDA_ERROR_AFTER_JOIN));
       CHECK(joined);
-      CHECK(data.streams_idle());
+      // A preparation failure can leave the caller's asynchronous reset in flight.
+      if (!preparation) { CHECK(data.streams_idle()); }
       CHECK(fixture.allocated_bytes() == baseline);
       CHECK(host->get_total_allocated_bytes() == host_before);
       // Whatever the failed call left in the arrays, a second call completes the union.
@@ -237,16 +232,11 @@ TEST_CASE("delaying any single submitted call of a unite never changes the union
       bool consumed = false;
       std::optional<union_report> report;
       {
-        auto refusing_task = entry.refuse_root_scratch
-                               ? ut::acquire_refusing_root_scratch(fixture, entry.root)
-                               : std::nullopt;
-        std::optional<rmm::device_async_resource_ref> root_scratch;
-        if (entry.refuse_root_scratch) {
-          REQUIRE(refusing_task);
-          root_scratch = refusing_task->allocator();
-        }
+        auto refusing_task =
+          entry.refuse_root_scratch ? data.acquire_refusing_root_scratch(entry.root) : std::nullopt;
+        if (entry.refuse_root_scratch) { REQUIRE(refusing_task); }
         fault injection{operation, cudaSuccess, call, nullptr, std::chrono::milliseconds{4}};
-        report   = data.unite(islands, entry.mask, entry.root, root_scratch);
+        report   = data.unite(islands, entry.mask, entry.root);
         consumed = injection.consumed();
       }
       REQUIRE(report);

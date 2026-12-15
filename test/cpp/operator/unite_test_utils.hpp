@@ -27,14 +27,13 @@
 #pragma once
 
 #include "dynamic_filter_accumulation_test_utils.hpp"
+#include "memory/held_gpu_memory.hpp"
 #include "memory/peer_islands.hpp"
 #include "op/dynamic_filter/detail/union_transfer.hpp"
-#include "op/dynamic_filter/dynamic_filter_replica_reservation.hpp"
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -125,19 +124,6 @@ namespace sirius::test::unite {
     std::ranges::any_of(shapes, [](auto const& shape) { return shape.bytes != 0; });
   if (!any_bytes) { return false; }
   return std::set<std::uint8_t>(island_ids.begin(), island_ids.end()).size() >= 2;
-}
-
-/**
- * @brief Acquires a tiny 256-byte reservation on @p root so `allocator()` refuses every scratch
- * allocation larger than 256 bytes.
- */
-[[nodiscard]] inline std::optional<sirius::op::detail::scoped_replica_reservation>
-acquire_refusing_root_scratch(accumulation::fixture const& fixture, std::size_t root)
-{
-  auto const device = static_cast<int>(root);
-  rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
-  return sirius::op::detail::scoped_replica_reservation::try_acquire(
-    fixture.gpu(device), 256, fixture.publication_stream(device));
 }
 
 /**
@@ -293,20 +279,27 @@ class gpu_arrays {
   }
 
   /**
+   * @brief Limits the root stream to 256 bytes so larger scratch allocations fail.
+   */
+  [[nodiscard]] std::optional<sirius::memory::held_gpu_memory::scope> acquire_refusing_root_scratch(
+    std::size_t root) const
+  {
+    auto const device = static_cast<int>(root);
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
+    return sirius::memory::held_gpu_memory::try_charge_exact(
+      _fixture.gpu(device), 256, ::cuda::stream_ref{_members.at(root).root_stream->value()});
+  }
+
+  /**
    * @brief Calls `unite` over the arrays with the root's GPU current.
    *
    * @param island_ids One island id per GPU, dividing the real islands
    * @param mask Bit `m` is set iff member `m` contributes
    * @param root The member that runs the call
-   * @param root_scratch Allocates the root's merge scratch; the root GPU's default allocator when
-   * absent
    * @return What `unite` returned
    */
   [[nodiscard]] std::optional<sirius::op::detail::union_report> unite(
-    std::span<std::uint8_t const> island_ids,
-    unsigned mask,
-    std::size_t root,
-    std::optional<rmm::device_async_resource_ref> root_scratch = std::nullopt)
+    std::span<std::uint8_t const> island_ids, unsigned mask, std::size_t root)
   {
     std::vector<sirius::op::detail::union_member> members;
     for (std::size_t index = 0; index < _members.size(); ++index) {
@@ -317,14 +310,13 @@ class gpu_arrays {
     }
     auto const device = static_cast<int>(root);
     rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
-    return sirius::op::detail::unite(
-      {members,
-       island_ids,
-       _shapes,
-       root,
-       ::cuda::stream_ref{_members[root].root_stream->value()},
-       root_scratch ? *root_scratch : _fixture.gpu(device).get_default_allocator(),
-       host(root)});
+    return sirius::op::detail::unite({members,
+                                      island_ids,
+                                      _shapes,
+                                      root,
+                                      ::cuda::stream_ref{_members[root].root_stream->value()},
+                                      _fixture.gpu(device).get_default_allocator(),
+                                      host(root)});
   }
 
   /**
