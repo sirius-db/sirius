@@ -129,6 +129,25 @@ TEST_CASE("sirius_worker_describe describes the plan that the statement runs",
                   .GetValue<bool>());
   }
 
+  // A statement that this connection leaves to DuckDB, here one over a HIDDEN catalog, has no
+  // distributed plan. The describe says so with an empty description and no error, and the
+  // statement's run is left to DuckDB by the same rule.
+  run_ok(con, "ATTACH ':memory:' AS describe_hidden (HIDDEN true)");
+  run_ok(con, "CREATE TABLE describe_hidden.main.t AS SELECT 7 AS i");
+  auto const none =
+    run_ok(con,
+           "SELECT description FROM sirius_worker_describe('SELECT i FROM describe_hidden.main.t')")
+      ->Fetch()
+      ->GetValue(0, 0);
+  REQUIRE_FALSE(none.IsNull());
+  CHECK(duckdb::StringValue::Get(none).empty());
+  run_ok(con, "SET gpu_execution = true");
+  CHECK(run_ok(con, "SELECT i FROM describe_hidden.main.t")->Fetch()->GetValue(0, 0) ==
+        duckdb::Value::INTEGER(7));
+  CHECK(duckdb::get_sirius_connection_state(*con.context)->attempt_declined());
+  run_ok(con, "SET gpu_execution = false");
+  run_ok(con, "DETACH describe_hidden");
+
   // DuckDB plans a statement with a parameter that has no value only once it has the value: the
   // describe gives an ordinary error, and the session goes on.
   auto const unset =

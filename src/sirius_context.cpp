@@ -1609,10 +1609,10 @@ std::string SiriusContext::describe_distributed_plan(ClientContext& context, std
   std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs;
   if (conn_state) {
     plan_statement();
-    if (conn_state->attempt_declined()) {
-      throw InvalidInputException(
-        "sirius_worker_describe: this connection leaves the statement to DuckDB");
-    }
+    // No distributed plan to describe: the statement stays with DuckDB when it runs, too
+    // (should_use_duckdb decides both). The empty description says so: encode() never returns
+    // one.
+    if (conn_state->attempt_declined()) { return {}; }
     logical_plan = conn_state->take_captured_plan_if_current();
     if (logical_plan) {
       cte_reader_proofs = conn_state->take_captured_cte_reader_proofs_if_current();

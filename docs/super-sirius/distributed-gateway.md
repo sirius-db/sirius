@@ -292,16 +292,25 @@ nor cancels the dynamic filters of a join that publishes them, one that merges t
 join that publishes none or of a right semi or anti join, or one that sizes the merged Bloom
 filters outside 2^16 to 2^30 keys.
 
-**A worker that does not take the description.** If the call fails on a worker, or a worker does
-not answer it within 10 s, the read takes a new number, for which no worker has a description,
-and runs without one: no worker follows a plan that the others lack. The gateway prints the first
-such worker's reason to its standard error. The calls wait no longer than the time the statement
-has left: once its timeout has passed, or the client has left, the read is not sent. If the
-monitor loses a worker meanwhile, the read ends as it does when it loses a worker while it runs,
-and runs again on restarted workers.
+**A worker that does not take the description.** A worker that takes it answers with the query
+it keeps the plan for and the plan's size in bytes (the columns `query` and `bytes`, which
+`sirius_worker_use_plan` returns): the plan is stored then, not built. If the call fails on a
+worker, a worker does not answer it within 10 s, or its answer is not that query and that size,
+the read fails before it is sent, and the workers keep serving: no worker follows a plan that the
+others lack, and none plans the read alone. The error names the worker and its reason, and says
+how to run the read with each worker's own plan: `SET GLOBAL sirius_gateway_coordinator = false`
+on the gateway's console. The gateway never turns the coordinator off by itself. A worker that
+is gone is lost, as when a read loses it while it runs: the read runs again on restarted workers.
+The calls wait no longer than the time the statement has left: once its timeout has passed, or
+the client has left, the read is not sent.
 
-**No description.** If the describe fails or returns nothing, every worker plans the read itself,
-and the error reported is the read's own. Only a read gets a description: one `SELECT` that
+**No description.** The describe returns one row with one BLOB. If it fails, or returns anything
+else (no row, a NULL, another type, several rows), the read fails with worker 0's error and the
+same advice, and the workers keep serving; if worker 0 is gone, the read runs again as above. An
+empty BLOB is worker 0's word that the read has no distributed plan, which
+`sirius_worker_describe` gives for a statement that Sirius leaves to DuckDB (one over a hidden
+catalog, for example): that read runs as any statement does, and shares no plan. Only a read
+gets a description: one `SELECT` that
 changes nothing. A statement that changes state, an `EXPLAIN`, a catalog read, a single worker,
 workers without Sirius, and a statement that runs with the coordinator off share no plan. A read
 that the gateway did not bind (one over a table or a file) is described like any other.
@@ -418,7 +427,8 @@ statement restarts every worker and replays the DDL log.
 | A worker's plan does not match the description it was given | Error on every worker; the workers keep serving |
 | A worker has other files for a scan than the description, or a file of another size | Error on every worker; the workers keep serving |
 | A file changed its size after the query was planned | Error from the worker that opens it; the workers keep serving |
-| A worker did not take the description of a read | No error: the read runs under a new number, and every worker decides its own plan |
+| Worker 0 could not describe a read, or returned no description | Error naming worker 0; the read is not sent, and the workers keep serving. Worker 0 gone: `failed`, and the read runs again |
+| A worker did not take the description of a read | Error naming the worker; the read is not sent, and the workers keep serving. A worker that is gone: `failed`, and the read runs again |
 | A worker could not turn `gpu_execution` back on after a catalog read or a describe | `failed` |
 | A DDL-log entry failed while it was replayed on restarted workers | `failed`, naming the entry. Except for the saved log that a fresh gateway replays: see [Limits](#limits) |
 | Otherwise cancelled (client interrupt, `sirius_gateway_statement_timeout`) | Error; the workers keep serving |
@@ -492,8 +502,8 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_worker_exit_sql` | `CALL sirius_worker_exit()` | Ends it, for its launcher to restart it |
 | `sirius_gateway_query_id_setting` | `sirius_distributed_query_id` | Setting that carries K to each worker; empty sends none, and then no plan is shared and a cancel is `quack_cancel` |
 | `sirius_gateway_coordinator` | true | Runs each statement through the coordinator, which also shares worker 0's plan of each read; false runs it as the gateway did without one |
-| `sirius_gateway_worker_describe_sql` | `auto` | Query that returns worker 0's description of its plan of the read `{sql}`, as one BLOB. `auto` is `SELECT description FROM sirius_worker_describe({sql})` for Sirius workers, and no shared plan for workers without Sirius, as is an empty value |
-| `sirius_gateway_worker_use_plan_sql` | `CALL sirius_worker_use_plan({query}, {description})` | Statement that gives a worker the plan `{description}` to follow for query `{query}`, on the worker's second session; empty shares no plan |
+| `sirius_gateway_worker_describe_sql` | `auto` | Query that returns worker 0's description of its plan of the read `{sql}`, as one row with one BLOB; an empty BLOB says that the read has no plan to share. `auto` is `SELECT description FROM sirius_worker_describe({sql})` for Sirius workers, and no shared plan for workers without Sirius, as is an empty value |
+| `sirius_gateway_worker_use_plan_sql` | `CALL sirius_worker_use_plan({query}, {description})` | Statement that gives a worker the plan `{description}` to follow for query `{query}`, on the worker's second session. It returns the columns `query` and `bytes`: the query it keeps the plan for and the plan's size. Empty shares no plan |
 | `sirius_gateway_read_retries` | 1 | Times a read runs again after it lost a worker |
 | `sirius_gateway_health_interval` | 5 | Seconds between the monitor's rounds of health calls; 0 makes none |
 | `sirius_gateway_worker_health_sql` | `FROM sirius_worker_info()` | The health call; a column named `query` is taken as the query the worker runs, and one named `boot_id` as its process, which must be the id that `sirius_gateway_worker_boot_id_sql` gives for a restart to be seen |

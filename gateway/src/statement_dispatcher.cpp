@@ -229,14 +229,21 @@ run_outcome statement_dispatcher::describe(query& q,
     duckdb::StringUtil::Replace(limits.cancel_sql, "{query}", std::to_string(q.number));
   auto ran = calls_.send(workers, statements, limits, &watch, false, q.started);
   if (on_cpu) { restore_gpu(workers, 1, limits, ran); }
-  auto const& answer = ran.workers[0];
-  if (answer.error || !answer.result) { return ran; }
-  auto const row = answer.result->Fetch();
-  if (!row || row->size() == 0) { return ran; }
-  auto const bytes = row->GetValue(0, 0);
-  if (!bytes.IsNull() && bytes.type().id() == duckdb::LogicalTypeId::BLOB) {
-    q.description = duckdb::StringValue::Get(bytes);
+  auto& answer = ran.workers[0];
+  if (answer.error) { return ran; }
+  // The answer is one row with one BLOB. An empty BLOB is worker 0's word that the read has no
+  // distributed plan. Anything else is no description, and no leave to run the read without one.
+  auto const row = answer.result ? answer.result->Fetch() : nullptr;
+  auto const bytes =
+    row && row->size() == 1 && row->ColumnCount() == 1 ? row->GetValue(0, 0) : duckdb::Value();
+  if (bytes.IsNull() || bytes.type().id() != duckdb::LogicalTypeId::BLOB) {
+    answer.error = duckdb::ErrorData(
+      duckdb::ExceptionType::IO,
+      "the describe statement did not return one row with one BLOB, which is the plan's "
+      "description");
+    return ran;
   }
+  q.description = duckdb::StringValue::Get(bytes);
   return ran;
 }
 

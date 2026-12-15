@@ -284,6 +284,44 @@ bool waited_for_peers(std::string const& message)
          message.find(" peers in ") != std::string::npos;
 }
 
+/// The error of a read with the coordinator on whose plan the workers do not share. It did not
+/// run: no worker plans such a read alone unless the operator asks for that.
+std::string no_shared_plan(uint64_t query, std::string const& why)
+{
+  return "query " + std::to_string(query) + ": " + why +
+         ". The read did not run. To run it with each worker's own plan, SET GLOBAL "
+         "sirius_gateway_coordinator = false on the gateway's console, and run it again";
+}
+
+/// Why @p answer, a worker's answer to the statement that gives it a plan, does not say that the
+/// worker keeps @p bytes bytes of a plan for query @p query; empty if it says so.
+std::string not_stored(duckdb::QueryResult& answer, uint64_t query, std::size_t bytes)
+{
+  std::optional<uint64_t> kept_for;
+  std::optional<uint64_t> kept;
+  try {
+    auto const& columns = answer.GetNames();
+    auto const row      = answer.Fetch();
+    for (duckdb::idx_t c = 0; row && row->size() == 1 && c < columns.size(); ++c) {
+      if (row->GetValue(c, 0).IsNull()) { continue; }
+      if (columns[c].GetIdentifierName() == "query") {
+        kept_for = row->GetValue(c, 0).GetValue<uint64_t>();
+      } else if (columns[c].GetIdentifierName() == "bytes") {
+        kept = row->GetValue(c, 0).GetValue<uint64_t>();
+      }
+    }
+  } catch (std::exception& e) {
+    return duckdb::ErrorData(e).RawMessage();
+  }
+  if (kept_for == query && kept == bytes) { return {}; }
+  auto const said = [](std::optional<uint64_t> const& value) {
+    return value ? std::to_string(*value) : std::string{"none"};
+  };
+  return "it answered query " + said(kept_for) + " and bytes " + said(kept) +
+         " where the gateway gave it " + std::to_string(bytes) + " bytes for query " +
+         std::to_string(query);
+}
+
 /// What a call to a worker left: its result, or why it has none.
 struct call_answer {
   std::unique_ptr<duckdb::QueryResult> result;
@@ -1423,12 +1461,19 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
       fail_locked("query " + std::to_string(q.number) + ": " + described.broken + restarts);
       return {failure::worker_lost, io(reason_)};
     }
-    // A cancel ends the statement, as one does while it runs. Any other error of the describe
-    // is not reported: the workers plan the statement themselves, and report its own.
-    if (!described.cancelled.empty()) {
-      if (auto stopped = classify(described, q, false); stopped.error) { return stopped; }
+    // A cancel or a lost worker 0 ends the statement, as one does while the read runs.
+    auto stopped    = classify(described, q, false);
+    bool const ends = !described.cancelled.empty() || stopped.why == failure::worker_lost;
+    if (stopped.error && ends) { return stopped; }
+    // So does any other error of the describe: no worker plans a read alone that worker 0 could
+    // not describe.
+    if (auto const& failed = described.workers[0].error) {
+      return {failure::statement_error,
+              io(no_shared_plan(q.number,
+                                "worker 0 gave no plan for this read: " + failed->RawMessage()))};
     }
   }
+  // Worker 0's word that the read has no distributed plan: it runs as any statement does.
   if (q.description.empty()) { return {}; }
   static char const digits[] = "0123456789abcdef";
   std::string hex;
@@ -1451,39 +1496,49 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
       std::chrono::milliseconds{1},
       patience);
   }
-  // Each call's answer is why the worker did not take the description; empty if it did.
+  // Each call's answer is why the worker did not take the description; empty if it did. A
+  // worker that took it says which query it keeps the plan for, and how many bytes of it: that
+  // is stored, not built.
   std::vector<std::future<std::string>> calls;
   for (uint32_t i = 0; i < workers_.size(); ++i) {
-    calls.push_back(std::async(std::launch::async, [this, i, &sql, patience] {
+    calls.push_back(std::async(std::launch::async, [this, i, &sql, patience, &q] {
       std::string why;
       auto const answer = control_call(i, sql, patience, why);
-      return answer && answer->HasError() ? answer->GetError() : why;
+      if (!answer || answer->HasError()) { return answer ? answer->GetError() : why; }
+      return not_stored(*answer, q.number, q.description.size());
     }));
   }
-  bool taken = true;
+  std::optional<uint32_t> refused;
+  std::string reason;
   for (uint32_t i = 0; i < calls.size(); ++i) {
-    auto const why = calls[i].get();
-    if (!why.empty() && std::exchange(taken, false)) {
-      std::fprintf(stderr,
-                   "sirius_gateway: worker %u did not take the description of query %llu, which "
-                   "runs without one: %s\n",
-                   i,
-                   static_cast<unsigned long long>(q.number),
-                   why.c_str());
-    }
+    auto why = calls[i].get();
+    if (why.empty() || refused) { continue; }
+    refused = i;
+    reason  = std::move(why);
   }
   // While the workers were given the description.
   if (auto stopped = stopped_before_send(q, watch); stopped.error) { return stopped; }
+  // Told as a round of health calls tells it: a worker that refused, or only answered late, is
+  // still there.
+  bool const gone = refused && (worker_unreachable(reason) || !still_there(*refused, 2s));
   std::lock_guard lock{state_mutex_};
-  if (taken) {
+  if (!refused) {
     q.shared_plan = true;
     return {};
   }
-  // A worker that took the description would follow it, and the others would wait for its
-  // decisions to compare them with their own. Under a new number no worker has a description.
-  q.number          = ++query_id_;
-  running_query_id_ = q.number;
-  return {};
+  auto const who = "worker " + std::to_string(*refused);
+  // A worker that is gone is lost, as when the read loses it while it runs: a read runs again.
+  if (gone) {
+    last_errors_[workers_[*refused].name] =
+      "lost in query " + std::to_string(q.number) + ": " + reason;
+    fail_locked("query " + std::to_string(q.number) + ": lost " + who + " (" + reason + ")" +
+                restarts);
+    return {failure::worker_lost, io(reason_)};
+  }
+  // The read is not sent: the workers that took the description would follow it, and this one
+  // would plan alone. A worker drops a description when it plans a later query.
+  return {failure::statement_error,
+          io(no_shared_plan(q.number, who + " did not take worker 0's plan: " + reason))};
 }
 
 verdict gateway_state::stopped_before_send(query const& q, chunk_sink& watch)

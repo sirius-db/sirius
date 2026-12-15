@@ -734,13 +734,15 @@ void LoadInternal(ExtensionLoader& loader)
          Value("auto"));
   option("sirius_gateway_worker_describe_sql",
          "Query that returns worker 0's description of its plan of the read {sql}, "
-         "as one BLOB. auto is SELECT description FROM sirius_worker_describe({sql}) for "
+         "as one row with one BLOB; an empty BLOB says that the read has no plan to share. "
+         "auto is SELECT description FROM sirius_worker_describe({sql}) for "
          "Sirius workers; empty, and auto for workers without Sirius, shares no plan",
          LogicalType::VARCHAR,
          Value("auto"));
   option("sirius_gateway_worker_use_plan_sql",
          "Statement that gives a worker the plan {description}, a BLOB, to follow for "
-         "query {query}, run on the worker's second session; empty shares no plan",
+         "query {query}, run on the worker's second session. It returns the columns query "
+         "and bytes: the query it keeps the plan for and the plan's size. Empty shares no plan",
          LogicalType::VARCHAR,
          Value("CALL sirius_worker_use_plan({query}, {description})"));
   option("sirius_gateway_read_retries",

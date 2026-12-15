@@ -408,10 +408,12 @@ class gateway_state {
   void make_ready(duckdb::ClientContext& context, bool replay);
   /// Before the dispatch of a read: worker 0 describes its plan, once per query, and every worker
   /// is given the description for @p q's number, so that none decides a plan of its own. A read
-  /// with no description, or one that a worker did not take, runs as without this: the second
-  /// under a new number, which no worker has a description for.
+  /// that worker 0 says has no distributed plan (an empty description) runs as without this.
   /// @param watch The client's sink: closed, it cancels the describe.
-  /// @return The error, if the describe was cancelled or left the workers unfit: the run ends.
+  /// @return The error that ends the run: the describe was cancelled, failed, returned no
+  ///         description or left the workers unfit, or a worker did not take the description
+  ///         (the read is not sent, and the workers keep serving). A worker that is gone is
+  ///         lost: the cluster fails, and the read can run again.
   verdict share_plan(query& q, chunk_sink& watch);
   /// Before any call of a statement: the result that the statement before passed on is closed on
   /// a thread of its own, and DuckDB refuses a statement on a connection whose result is open.

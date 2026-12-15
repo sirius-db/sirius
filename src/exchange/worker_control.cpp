@@ -226,9 +226,9 @@ unique_ptr<FunctionData> describe_bind(ClientContext& context,
   auto const sirius = context.registered_state->Get<SiriusContext>("sirius_state");
   if (!sirius) { throw InvalidInputException("sirius_worker_describe: Sirius is not loaded"); }
   auto data = make_uniq<describe_data>();
-  // The number is for the read that follows: a describe leaves it unspent, as a SET does, also
-  // when it fails and the workers plan the read themselves. A describe that was cancelled spends
-  // it: no read follows, and a cancel that comes late must not reach the connection's next SET.
+  // The number is for the read that follows: a describe leaves it unspent, as a SET does. A
+  // describe that was cancelled spends it: no read follows, and a cancel that comes late must
+  // not reach the connection's next SET.
   auto const leave_number = [&](bool spent) {
     if (auto* session = sirius->distributed()) {
       session->end_statement(context.GetConnectionId(), spent);

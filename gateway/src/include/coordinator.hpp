@@ -149,8 +149,9 @@ class dispatcher {
  public:
   virtual ~dispatcher() = default;
   /// Before the run of a read whose plan the workers are to share: gets the description of that
-  /// plan and keeps it as @p q's. Nothing runs. No description is left if the call fails, or by
-  /// a dispatcher whose workers decide nothing that a description could carry.
+  /// plan and keeps it as @p q's. Nothing runs. An empty description is worker 0's word that the
+  /// read has no plan to share. A call that fails, or that returns anything but one description,
+  /// leaves worker 0's outcome with the error.
   /// @param watch The client's sink: closed, it cancels the call.
   /// @param on_cpu The workers have Sirius, which would take the call for a query to run: GPU
   ///        execution is off around it.

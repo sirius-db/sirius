@@ -1002,9 +1002,9 @@ class SiriusContext : public ClientContextState {
 
   /// \brief The bytes of the plan description of @p sql as this connection would plan it for its
   /// workers (`planner::describe_plan`): the decisions of the distributed plan, for a gateway to
-  /// give to every worker. Nothing runs, and no query is numbered.
-  /// @throws InvalidInputException on a connection that runs no distributed queries, or that
-  ///         leaves the statement to DuckDB.
+  /// give to every worker. Nothing runs, and no query is numbered. Empty for a statement that
+  /// this connection leaves to DuckDB: it has no distributed plan.
+  /// @throws InvalidInputException on a connection that runs no distributed queries.
   [[nodiscard]] std::string describe_distributed_plan(ClientContext& context,
                                                       std::string const& sql);
 

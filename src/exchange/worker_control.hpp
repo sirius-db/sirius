@@ -42,7 +42,8 @@ namespace sirius::exchange {
 ///   late answers false and does not end the next statement;
 /// - `sirius_worker_describe(sql)`: the decisions of the distributed plan of `sql`, as the calling
 ///   connection would plan it for its workers, in one BLOB (`planner::plan_description`). Nothing
-///   runs, and no query is numbered;
+///   runs, and no query is numbered. The BLOB is empty for a statement that the connection
+///   leaves to DuckDB, which has no distributed plan;
 /// - `CALL sirius_worker_use_plan(K, description)`: keeps such a description for distributed
 ///   query K. The planner of K then builds what it says and decides nothing, and never plans K
 ///   without it. A gateway describes a query on one worker and gives every worker the answer.
