@@ -160,6 +160,8 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   EXCHANGE_SINK,
   EXCHANGE_SOURCE,
   C_API_DISCARD_SINK,
+  WINDOW_ENDPOINT_ROUTE,
+  WINDOW_ENDPOINT_REPLY
 };
 
 std::string SiriusPhysicalOperatorToString(SiriusPhysicalOperatorType type);

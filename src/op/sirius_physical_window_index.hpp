@@ -70,6 +70,7 @@ class sirius_physical_window_index : public sirius_physical_operator {
   std::vector<std::optional<cudf::data_type>> _restore_key_types;
   std::shared_ptr<window_range_index> _range_index;
   std::optional<framed_window_plan> _carry_plan;
+  bool _capture_range_extrema = false;
 };
 
 }  // namespace sirius::op

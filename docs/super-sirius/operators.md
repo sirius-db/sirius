@@ -608,17 +608,27 @@ Evaluates the window functions of one stage and publishes the input's payload co
 | Whole partition | aggregates whose frame is the whole partition, with or without `ORDER BY` | `hash` | `build_window_exchange`: `PARTITION (hash, FULL) → CONCAT`, one bucket per batch |
 | Ranking | `rank`, `dense_rank`, `row_number` | `hash` | as above |
 | Running | `SUM`, `COUNT`, `COUNT(*)`, `MIN`, `MAX` over `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (no string `MIN` or `MAX`), with or without `PARTITION BY` | `hash` | as above; each bucket is sorted inside the task |
-| Framed | aggregates over any other `ROWS` frame or any `RANGE` frame (`UNBOUNDED`, `CURRENT ROW`, or constant non-negative offsets), and the running aggregates the running mode does not take, with `ORDER BY` and with or without `PARTITION BY` | `sorted_full_key` (`sorted` when opted into partition-key cuts) | `build_window_sort_exchange` + `WINDOW_GHOST_SLICE`: full-key sort fused with `WINDOW_INDEX`, then parallel ghost slicing into positioned partitions |
+| Framed | aggregates over any other `ROWS` frame or any `RANGE` frame (`UNBOUNDED`, `CURRENT ROW`, or constant non-negative offsets), and the running aggregates the running mode does not take, with `ORDER BY` and with or without `PARTITION BY` | `sorted_full_key` (`sorted` when opted into partition-key cuts) | `build_window_sort_exchange`: full-key sort fused with `WINDOW_INDEX`, followed by the carry, endpoint, or ghost-slice path |
 
-The default framed input is `ORDER_BY → SORT_KEY_SAMPLE → SORT_SAMPLE → SORT_PARTITION → MERGE_SORT → WINDOW_INDEX → WINDOW_GHOST_SLICE` on the partition keys (`ASC NULLS FIRST`, if any) followed by the window order keys, cutting ranges on the full key with equal-key splitting enabled (`split_equal_keys::yes`). Window groups and equal-key peer runs may therefore span arbitrarily many sorted ranges, and unpartitioned framed windows (`OVER (ORDER BY ...)`) distribute across ranges the same way.
+The default framed sort exchange is `ORDER_BY → SORT_KEY_SAMPLE → SORT_SAMPLE → SORT_PARTITION → MERGE_SORT → WINDOW_INDEX`. It sorts on the partition keys (`ASC NULLS FIRST`, if any) followed by the window order keys and cuts on the full key with equal-key splitting enabled (`split_equal_keys::yes`). Window groups and equal-key peer runs may therefore span arbitrarily many sorted ranges, and unpartitioned framed windows (`OVER (ORDER BY ...)`) distribute across ranges the same way.
 
-- `MERGE_SORT` and `WINDOW_INDEX` fuse into one pipeline (`MERGE_SORT::is_sink()` is false when parented by `WINDOW_INDEX`). As each non-empty range is merged on GPU, `WINDOW_INDEX` gathers its first and last full keys into a host `window_range_index` (`src/op/window/range_index.hpp`) and forwards the positioned batch into `WINDOW_GHOST_SLICE`'s `ORDERED` repository.
+- `MERGE_SORT` and `WINDOW_INDEX` fuse into one pipeline (`MERGE_SORT::is_sink()` is false when parented by `WINDOW_INDEX`). As each non-empty range is merged on GPU, `WINDOW_INDEX` gathers its first and last full keys into a host `window_range_index` (`src/op/window/range_index.hpp`) and forwards the batch into the next stage's positioned repository.
 - For current-row frames with one unbounded endpoint and for frames with both endpoints
   unbounded, `WINDOW_INDEX` also reduces boundary partition fragments. At the barrier,
   `WINDOW` folds these summaries into exclusive preceding and following carries. For
   `RANGE CURRENT ROW`, separate full-key summaries cover peer fragments across the cut.
   A stage composed of these frames reads `WINDOW_INDEX` directly. If it also evaluates a
   bounded or displaced frame, only that frame contributes to ghost planning.
+- A single `RANGE` or `ROWS` frame with a literal offset opposite an unbounded endpoint, alone
+  or alongside bounded siblings, uses `WINDOW_ENDPOINT_ROUTE → WINDOW_ENDPOINT_REPLY → WINDOW`
+  across `FULL` barriers. Displaced `RANGE` routes contiguous requester intervals using ordered
+  cuts on the reachable fragments of each group. `ROWS` routes owner-local ordinal intervals.
+  The owner scans the groups that cross batch boundaries once and applies its exclusive carry
+  to the requested states. Final `WINDOW` copies dense reply intervals into their original
+  requester rows, broadcasts clipped `ROWS` states and evaluates contained `RANGE` groups
+  in bulk. A single sorted `RANGE` batch uses the local segmented scan and cut lookup. Bounded
+  siblings use active-column ghost slices from the same sorted exchange when they share its
+  order.
 - Across a `FULL` barrier, `WINDOW_GHOST_SLICE` finalizes the range descriptors once, inverts per-primary ghost envelopes into per-source-batch slice plans (`build_source_ghost_plans`), and schedules one independent task per sorted batch `b`. Each task prepares `b` once on its home GPU, routes `b` to `(partition_idx = b, position = b)` in `WINDOW`'s repository, and slices only the active partition/order/argument columns needed by neighbour primaries `p != b` into `(partition_idx = p, position = b)` (skipping unreachable gap batches for `RANGE` frames and dropping sparse slices that trim empty on GPU).
 - Across a second `FULL` barrier, each `WINDOW` task drains one partition `p` (`window_framed_task_data`: `pre_ghosts ++ primary ++ post_ghosts`) through standard `prepare_for_processing`, concatenates active columns in source order, evaluates `evaluate_framed_window` over `[cursor_offset, cursor_offset + cursor_rows)`, and pairs the results zero-copy with `primary`'s payload columns. A partition whose concatenated input and ghosts exceed `2^31 - 1` rows or GPU memory capacity fails cleanly.
 - Partition and order keys are compared in their carriers, except a `RANGE` offset's order key and aggregate arguments, which are restored to their logical types.
@@ -631,7 +641,7 @@ The default framed input is `ORDER_BY → SORT_KEY_SAMPLE → SORT_SAMPLE → SO
 ### Framed window evaluator
 **File:** `src/op/window/frame.hpp`, `src/op/window/framed.hpp`, `src/op/window/framed.cpp`
 
-The evaluator is split in two. `plan_framed_window()` is a host-only function of the input column types, the partition and order columns and the aggregates. It does all validation (throwing `std::invalid_argument`, so a planner can decline) and returns a `framed_window_plan`: the value columns to prepare (casts to the sum type, NaN to NULL, NaN flags), the deduplicated cuDF rolling requests grouped by frame with each frame's execution strategy, and a recipe per output (a request as is, `sum / count`, or a NaN-restoring float extremum). `evaluate_framed_window(plan, table)` only executes it. `evaluate_framed_window()` computes `SUM`, `AVG`, `COUNT`, `COUNT(*)`, `MIN` and `MAX` over a `ROWS` or `RANGE` frame (`window_frame`) of one table that is already sorted on the partition columns and the order keys. It neither sorts nor reorders: the results are in the input row order. Each aggregate has its own frame, and aggregates that read the same prepared column over the same frame share one cuDF rolling aggregation (so `SUM(x)` and `AVG(x)` share the sum). `ROWS` frames run `cudf::grouped_rolling_window`. A `RANGE` frame whose endpoints are only `UNBOUNDED` and `CURRENT ROW`, with one order key or several, runs `cudf::grouped_range_rolling_window` over the peers of each row. A `RANGE` frame with an offset endpoint needs exactly one order key: `cudf::make_range_windows` computes the per-row windows (preserving temporal `+/-infinity` peers across offsets and reversed bounds) and `cudf::rolling_window` evaluates them. SQL planning translates constant non-negative `RANGE` offsets via DuckDB's `WindowRangeBoundary` / `WindowRangeCast` metadata when the widened order key and offset match Sirius's native signed integer, decimal (including cross-scale alignment), `DATE`, or `TIMESTAMP` (`_S`, `_MS`, `_US`, `_NS`, with `months == 0`) representation. `evaluate_framed_window` also accepts an optional `[cursor_offset, cursor_offset + cursor_rows)` slice so cross-batch window tasks compact raw request results to the primary cursor before output finalization. A frame whose start lies after its end (e.g. `ROWS 3 PRECEDING AND 5 PRECEDING`) is empty: for `ROWS` the evaluator bypasses cuDF, which rejects such bounds, and returns zero for `COUNT` and `COUNT(*)` and NULL for `SUM`, `AVG`, `MIN` and `MAX`; for `RANGE` it clamps windows that would end before they start. `RANGE` offsets are host integers in the order key's unit and must fit that type. A `SUM` over `DECIMAL128` values is checked against `DECIMAL(38)` only after the frame was summed, so a frame sum that wraps its 128 bit accumulator is not detected; the window planner declines a framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits for that reason. Shared typing (`window_sum_type`, `window_result_type`, `check_decimal_sum_fits`) lives in `src/op/window/aggregate_types.hpp`. The parts of a plan both aggregate evaluators share (`window_aggregate_plan`: value columns, requests and output recipes, with the builder, value preparation and output assembly) live in `src/op/window/aggregate_plan.hpp`. A floating point `MIN` or `MAX` plans an extremum over the argument with NaN replaced by NULL and a `MAX` over its NaN flags. At execution the argument is checked for NaN once (`make_nan_free_argument`): without NaN the extremum reads the argument as it is and the flag request does not run, and with NaN `restore_nan` puts NaN back from the flags. A framed `WINDOW` runs it on each merged range of its sorted input.
+The evaluator is split in two. `plan_framed_window()` is a host-only function of the input column types, the partition and order columns and the aggregates. It does all validation (throwing `std::invalid_argument`, so a planner can decline) and returns a `framed_window_plan`: the value columns to prepare (casts to the sum type, NaN to NULL, NaN flags), the deduplicated cuDF rolling requests grouped by frame with each frame's execution strategy, and a recipe per output (a request as is, `sum / count`, or a NaN-restoring float extremum). `evaluate_framed_window(plan, table)` only executes it. `evaluate_framed_window()` computes `SUM`, `AVG`, `COUNT`, `COUNT(*)`, `MIN` and `MAX` over a `ROWS` or `RANGE` frame (`window_frame`) of one table that is already sorted on the partition columns and the order keys. It neither sorts nor reorders: the results are in the input row order. Each aggregate has its own frame, and aggregates that read the same prepared column over the same frame share one cuDF rolling aggregation (so `SUM(x)` and `AVG(x)` share the sum). `ROWS` frames run `cudf::grouped_rolling_window`. A `RANGE` frame whose endpoints are only `UNBOUNDED` and `CURRENT ROW`, with one order key or several, runs `cudf::grouped_range_rolling_window` over the peers of each row. A `RANGE` frame with an offset endpoint needs exactly one order key. The evaluator finds the start and end cuts inside each group, converts them to the row-relative bounds expected by `cudf::rolling_window`, and evaluates the frame. Ghost planning converts open cuts at representable edges to adjacent inclusive keys. SQL planning translates constant non-negative `RANGE` offsets via DuckDB's `WindowRangeBoundary` / `WindowRangeCast` metadata when the widened order key and offset match Sirius's native signed integer, decimal (including cross-scale alignment), `DATE`, or `TIMESTAMP` (`_S`, `_MS`, `_US`, `_NS`, with `months == 0`) representation. `evaluate_framed_window` also accepts an optional `[cursor_offset, cursor_offset + cursor_rows)` slice so cross-batch window tasks compact raw request results to the primary cursor before output finalization. A frame whose start lies after its end (e.g. `ROWS 3 PRECEDING AND 5 PRECEDING`) is empty: for `ROWS` the evaluator bypasses cuDF, which rejects such bounds, and returns zero for `COUNT` and `COUNT(*)` and NULL for `SUM`, `AVG`, `MIN` and `MAX`; for `RANGE` it clamps windows that would end before they start. `RANGE` offsets are host integers in the order key's unit and must fit that type. A `SUM` over `DECIMAL128` values is checked against `DECIMAL(38)` only after the frame was summed, so a frame sum that wraps its 128 bit accumulator is not detected; the window planner declines a framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits for that reason. Shared typing (`window_sum_type`, `window_result_type`, `check_decimal_sum_fits`) lives in `src/op/window/aggregate_types.hpp`. The parts of a plan both aggregate evaluators share (`window_aggregate_plan`: value columns, requests and output recipes, with the builder, value preparation and output assembly) live in `src/op/window/aggregate_plan.hpp`. A floating point `MIN` or `MAX` plans an extremum over the argument with NaN replaced by NULL and a `MAX` over its NaN flags. At execution the argument is checked for NaN once (`make_nan_free_argument`): without NaN the extremum reads the argument as it is and the flag request does not run, and with NaN `restore_nan` puts NaN back from the flags. A framed `WINDOW` runs it on each merged range of its sorted input.
 
 ### Ranking window evaluator
 **File:** `src/op/window/ranking.hpp`, `src/op/window/ranking.cpp`
@@ -836,6 +846,59 @@ Every other key uses the generic comparator. The tests switch the specialised pa
 **File:** `src/op/sirius_physical_window_index.hpp`
 
 Fused sink above `MERGE_SORT` for full-key framed windows. While each non-empty merged range is resident on GPU, gathers its first and last full keys (`partition_columns ++ order.columns`, widening any key column whose logical type is required for `RANGE` offset arithmetic), records a `window_range_descriptor` (`position`, `rows`, `bytes`, `first_key`, `last_key`) in the shared `window_range_index`, and forwards the positioned batch unchanged into the downstream `ORDERED` repository. Retries overwrite the same position entry idempotently before downstream `FULL`-barrier finalization.
+
+For displaced `RANGE`, the index also records the inner order keys of the first and last
+groups in a multi-group range. Finalization links equal groups across adjacent nonempty
+ranges. The resulting fragments record their original batch row interval, exact order
+extrema, and their interval in the shared fragment sequence. Groups contained within one
+batch stay on the device. Ungrouped input forms one group across all nonempty batches.
+
+### `sirius_physical_window_endpoint` for displaced frames
+
+`WINDOW_ENDPOINT_ROUTE` and `WINDOW_ENDPOINT_REPLY` use FULL barriers and positioned
+repositories. Slot zero holds each primary, and the next slots hold bounded sibling ghosts.
+Endpoint slots encode the producing batch and an original requester row offset.
+
+For `RANGE`, translation by a constant gives a cut before or after all peers of a key.
+A suffix uses the first fragment with a last row after the cut. A prefix uses the last
+fragment with a first row before the cut. The cut preserves NULL peer boundaries and keeps
+temporal infinities fixed. A finite result outside the temporal tick domain still falls
+between the infinities. A finite sum equal to a reserved infinity encoding also remains
+finite. Signed integer and decimal overflow falls outside the non-null domain. The NULL
+placement determines whether rows remain on the unbounded side of that cut.
+
+Offset `RANGE` on temporal keys uses a hidden order column. It swaps the raw signed
+minimum and the negative-infinity encoding so the mathematical order is negative infinity,
+finite minimum, the remaining finite ticks, and positive infinity. The original value
+remains in the payload. Arithmetic decodes the finite minimum back to its original tick.
+A finite sum equal to the raw negative-infinity encoding falls in the gap after the finite
+minimum. Other window frames using ordinary temporal ordering have their own stage when
+the order encodings differ. Scalar temporal arithmetic and SQL offset admission retain
+their DuckDB rules.
+
+The router binary-searches the fragment sequence for the owners reached by the source's
+extreme cuts. Across a group of B fragments, the resulting consecutive intervals contain
+at most 2B−1 owner edges in total. Each source uploads its interval once per attempt and
+reuses it across workspace chunks. Route counters distinguish host comparisons, uploaded
+edges, and device searches per edge per chunk.
+
+A remote request copies one order column from the requester, including its validity and
+prepared temporal encoding. A same-batch request carries a length with the start in the
+slot. The reply uses typed binary search to form each cut and find its row inside the owner
+fragment. Non-null INT32 and INT64 keys use a fused integer lookup. The lookup rebases hits
+into scan coordinates. A routed miss fails the owner task before the reply barrier, with one
+device flag checked per owner. Replies contain state columns in requester order.
+
+A reply task scans its owner once, skipping contained groups where possible. It rebases
+fragment-relative answers into the scan and adds the owner's exclusive carry where the
+scan crosses a batch boundary. Final `WINDOW` assembles returned states and evaluates
+contained groups locally. A request targeting a contained-only batch fails an invariant check.
+A single nonempty `RANGE` batch takes the local shortcut.
+`ROWS` retains ordinal interval routing and its separate broadcast reply format.
+
+Requests and replies remain individually spillable. Once a task chooses a chunk size,
+retries reuse it and publish at the same positions. A request stays in the repository
+until all of its replies have published.
 
 ### `sirius_physical_window_ghost_slice` — `WINDOW_GHOST_SLICE`
 **File:** `src/op/sirius_physical_window_ghost_slice.hpp`

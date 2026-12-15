@@ -224,7 +224,7 @@ graph LR
 2. `SORT_SAMPLE` and `SORT_PARTITION` run back-to-back in one task. Sorted batches arrive through `PIPELINE` as they are produced. `SORT_SAMPLE`'s task hint waits for the whole input (or `sort_sample_bytes` of it) before computing range boundaries from the kept key rows. The planner gives both operators the same `sort_range_layout`, which `SORT_SAMPLE` writes and `SORT_PARTITION` reads.
 3. `MERGE_SORT` waits for every range through `FULL`.
 
-For a full-key framed `WINDOW`, `MERGE_SORT` fuses into `WINDOW_INDEX`. A stage that needs only aggregate carries reads `WINDOW_INDEX` directly across a `FULL` barrier. Stages with raw ghosts read `WINDOW_GHOST_SLICE` across a second `FULL` barrier; when opted into partition-key cuts, `WINDOW` reads `MERGE_SORT` directly through `PIPELINE`, since each merged range holds complete window partitions.
+For a full-key framed `WINDOW`, `MERGE_SORT` fuses into `WINDOW_INDEX`. Stages using current-row or whole-partition carries alone read `WINDOW_INDEX` directly across a `FULL` barrier. A stage with one eligible displaced frame uses `WINDOW_ENDPOINT_ROUTE` and `WINDOW_ENDPOINT_REPLY` across `FULL` barriers, with ghost slices for any bounded siblings. Other stages with raw ghosts read `WINDOW_GHOST_SLICE` across a second `FULL` barrier. With partition-key cuts, `WINDOW` reads `MERGE_SORT` directly through `PIPELINE`, since each merged range holds complete window partitions.
 
 ### HASH_GROUP_BY
 

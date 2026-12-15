@@ -19,6 +19,7 @@
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_merge_sort.hpp"
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_endpoint.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
 #include "op/sirius_physical_window_index.hpp"
 #include "op/window/framed.hpp"
@@ -240,6 +241,17 @@ std::vector<std::int32_t> reference_frame_members(std::vector<test_row> const& r
   return members;
 }
 
+void wire_window_test_stage(sirius_physical_operator& producer,
+                            sirius_physical_operator& consumer,
+                            cucascade::shared_data_repository& repo)
+{
+  auto port  = std::make_unique<sirius_physical_operator::port>();
+  port->repo = &repo;
+  port->type = MemoryBarrierType::FULL;
+  consumer.add_port("default", std::move(port));
+  producer.add_next_port_after_sink({&consumer, "default", {}});
+}
+
 }  // namespace
 
 namespace {
@@ -433,6 +445,179 @@ TEST_CASE("Ordered RANGE prunes owner edges with two extrema searches",
   }
   CHECK(uploaded <= 2 * ranges.size() - 1);
   CHECK(comparisons <= 2 * ranges.size() * std::bit_width(ranges.size()));
+}
+
+TEST_CASE("Uncut displaced RANGE agrees with mathematical membership",
+          "[window][window_index][displaced_window][gpu]")
+{
+  auto manager           = sirius::test::operator_utils::initialize_memory_manager();
+  auto& space            = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto mr                = sirius::test::operator_utils::get_resource_ref(space);
+  auto stream            = space.acquire_stream();
+  auto const descending  = GENERATE(false, true);
+  auto const nulls_first = GENERATE(false, true);
+  auto const type_id     = GENERATE(cudf::type_id::INT8,
+                                cudf::type_id::INT16,
+                                cudf::type_id::INT32,
+                                cudf::type_id::INT64,
+                                cudf::type_id::DECIMAL32,
+                                cudf::type_id::DECIMAL64,
+                                cudf::type_id::DECIMAL128,
+                                cudf::type_id::TIMESTAMP_DAYS,
+                                cudf::type_id::TIMESTAMP_NANOSECONDS);
+  auto const type  = cudf::is_fixed_point(cudf::data_type{type_id}) ? cudf::data_type{type_id, -2}
+                                                                    : cudf::data_type{type_id};
+  auto const limit = displaced_test_limit(type_id);
+  auto const direction = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+  auto const nulls = nulls_first != descending ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+  window_key_spec const spec{{0}, {{1}, {direction}, {nulls}}};
+  auto keys = displaced_keys(spec, type, limit);
+  if (cudf::is_timestamp(type)) {
+    std::erase_if(keys, [&](auto const& row) {
+      return row.back().value == window_key_value{type, -limit - 1}.value;
+    });
+  }
+  std::vector<std::unique_ptr<cudf::table>> rows;
+  std::vector<cudf::table_view> views;
+  for (auto const& key : keys) {
+    rows.push_back(make_key_needle_table(key, stream, mr));
+    views.push_back(rows.back()->view());
+  }
+  auto const table     = cudf::concatenate(views, stream, mr);
+  auto const prefix    = GENERATE(false, true);
+  auto const preceding = GENERATE(false, true);
+  window_frame const frame{
+    frame_unit::range,
+    prefix ? frame_bound{frame_unbounded{}} : frame_bound{frame_range_offset{10, preceding}},
+    prefix ? frame_bound{frame_range_offset{10, preceding}} : frame_bound{frame_unbounded{}}};
+  auto const plan   = plan_framed_window({keys.front().front().type, type},
+                                       spec.group_columns,
+                                       spec.order,
+                                         {{aggregate_id::count_star, 0, frame}});
+  auto const result = evaluate_framed_window(plan, table->view(), stream, mr);
+  auto const side   = prefix ? window_endpoint_side::prefix : window_endpoint_side::suffix;
+  using kind        = framed_window_plan::range_endpoint::kind;
+  framed_window_plan::range_endpoint const finite{kind::offset, preceding == prefix ? -10 : 10};
+  auto const local_result = evaluate_local_window_range(
+    plan, table->view(), plan.frames.front().requests, finite, side, 3, stream, mr);
+  auto const local_outputs =
+    sirius::op::detail::make_window_outputs(plan, local_result->release(), stream, mr);
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    CAPTURE(descending, nulls_first, type_id, prefix, preceding, row);
+    auto const shift    = preceding != descending ? -10 : 10;
+    auto const expected = std::ranges::count_if(keys, [&](auto const& candidate) {
+      if (candidate.front() != keys[row].front()) { return false; }
+      auto const order = mathematical_range_order(
+        candidate.back(), keys[row].back(), shift, descending, nulls_first);
+      return prefix ? order <= 0 : order >= 0;
+    });
+    auto const actual =
+      extract_key_cell(result->view().column(0), static_cast<cudf::size_type>(row), stream, mr);
+    REQUIRE(std::get<__int128_t>(actual.value) == expected);
+    REQUIRE(extract_key_cell(
+              local_outputs.front()->view(), static_cast<cudf::size_type>(row), stream, mr) ==
+            actual);
+  }
+}
+
+TEST_CASE("A straddling RANGE group routes a same-batch interval and remote keys",
+          "[window][window_index][displaced_window][gpu]")
+{
+  auto manager  = sirius::test::operator_utils::initialize_memory_manager();
+  auto& space   = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto const mr = space.get_default_allocator();
+  auto stream   = space.acquire_stream();
+  cudf::data_type const i32{cudf::type_id::INT32};
+  auto const key = [&](int group, int value) -> window_key_tuple {
+    return {{i32, __int128_t{group}}, {i32, __int128_t{value}}};
+  };
+  std::vector<window_range_descriptor> ranges{
+    {0, 1, 0, key(1, 50), key(1, 50)},
+    {1, 4, 0, key(7, 10), key(7, 40)},
+    {2, 2, 0, key(7, 50), key(7, 60)},
+    {3, 1, 0, key(8, 50), key(8, 50)},
+  };
+  window_key_spec const spec{{0}, {{1}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}}};
+  auto const side = window_endpoint_side::suffix;
+  framed_window_plan::range_endpoint const endpoint{
+    framed_window_plan::range_endpoint::kind::offset, -15};
+  for (auto& range : ranges) {
+    range.boundary_states.first_group_end = range.rows;
+  }
+  auto const index     = index_window_fragments(ranges, spec);
+  auto const* fragment = window_fragment_at(index, 1, 0);
+  REQUIRE(fragment);
+  auto const route =
+    make_window_ordered_range_route(index, *fragment, spec, endpoint, side, stream, mr);
+  REQUIRE(route.bounds->size() == 2);
+  auto const orders   = make_nullable_i32({10, 20, 30, 40}, stream, mr);
+  auto const outgoing = slice_window_range_requests(orders->view(),
+                                                    route,
+                                                    1,
+                                                    spec.order.directions.front(),
+                                                    spec.order.nulls.front(),
+                                                    side,
+                                                    5,
+                                                    stream,
+                                                    mr);
+  REQUIRE(outgoing.size() == 2);
+  CHECK(outgoing[0].owner == 1);
+  CHECK(outgoing[0].first_primary_row == 5);
+  REQUIRE(outgoing[0].rows->num_columns() == 1);
+  using sirius::test::operator_utils::copy_column_to_host;
+  CHECK(copy_column_to_host<int>(outgoing[0].rows->view().column(0), stream) == std::vector{2});
+  CHECK(outgoing[1].owner == 2);
+  CHECK(outgoing[1].first_primary_row == 7);
+  REQUIRE(outgoing[1].rows->num_columns() == 1);
+  CHECK(copy_column_to_host<int>(outgoing[1].rows->view().column(0), stream) ==
+        std::vector{30, 40});
+
+  auto const plan =
+    plan_framed_window({i32, i32},
+                       spec.group_columns,
+                       spec.order,
+                       {{aggregate_id::count_star,
+                         0,
+                         {frame_unit::range, frame_range_offset{15, false}, frame_unbounded{}}}});
+  auto owner                            = ranges[1];
+  owner.boundary_states.first_group_end = owner.rows;
+  window_group_carries carries;
+  carries.following = {{cudf::data_type{cudf::type_id::INT64}, __int128_t{2}}};
+  std::vector<std::unique_ptr<cudf::column>> scan;
+  scan.push_back(make_nullable_i32({4, 3, 2, 1}, stream, mr));
+  auto const endpoints = make_nullable_i32({10, 20}, stream, mr);
+  cudf::size_type const zero = 0;
+  rmm::device_scalar<cudf::size_type> valid_route(zero, stream, mr);
+  auto const reply = answer_window_range_fragment(plan,
+                                                  plan.frames.front().requests,
+                                                  scan,
+                                                  owner,
+                                                  carries,
+                                                  side,
+                                                  orders->view(),
+                                                  endpoints->view(),
+                                                  0,
+                                                  endpoint,
+                                                  valid_route.data(),
+                                                  stream,
+                                                  mr);
+  CHECK(valid_route.value(stream) == 0);
+  CHECK(reply->num_columns() == 1);
+  CHECK(copy_column_to_host<std::int64_t>(reply->view().column(0), stream) ==
+        std::vector<std::int64_t>{4, 3});
+
+  // A miss flags the reply task and keeps the gather inside the chosen fragment.
+  // In the rebased scan row 5 belongs to the next fragment.
+  auto const storage = make_nullable_i32({99, 10, 20, 30, 40}, stream, mr);
+  auto const self    = cudf::slice(storage->view(), {1, 5}, stream).front();
+  auto const remote  = cudf::column(self, stream, mr);
+  for (auto probes : {self, remote.view()}) {
+    rmm::device_scalar<cudf::size_type> miss(zero, stream, mr);
+    auto const indices = resolve_shifted_window_range(
+      orders->view(), probes, {}, 0, spec.order, endpoint, side, stream, mr, 1, miss.data());
+    CHECK(copy_column_to_host<cudf::size_type>(indices->view(), stream) == std::vector{3, 4, 1, 1});
+    CHECK(miss.value(stream) == 1);
+  }
 }
 
 TEST_CASE("Fused integer group lookup handles inward and outward overflow",
@@ -740,6 +925,806 @@ TEST_CASE("Window fragment index records only groups crossing physical cuts",
   }
   check({0, 2, 4, 6, 10, order.size()});
   check({0, 3, 8, 9, order.size()});
+}
+
+TEST_CASE("Constant partition keys preserve cut displaced RANGE results",
+          "[window][window_index][displaced_window][range_control]")
+{
+  int device_count{};
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+    SKIP("Requires a CUDA device");
+  }
+  enum class partition { absent, integer, string, null, adjacent, adjacent_overflow };
+  auto const grouping = GENERATE(partition::absent,
+                                 partition::integer,
+                                 partition::string,
+                                 partition::null,
+                                 partition::adjacent,
+                                 partition::adjacent_overflow);
+  bool const adjacent = grouping == partition::adjacent || grouping == partition::adjacent_overflow;
+  auto const prefix   = GENERATE(false, true);
+  auto const descending = GENERATE(false, true);
+  auto const shift      = GENERATE(2, 100);
+  CAPTURE(static_cast<int>(grouping), prefix, descending, shift);
+  auto manager       = sirius::test::operator_utils::initialize_memory_manager(1);
+  auto& space        = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto stream        = space.acquire_stream();
+  auto mr            = space.get_default_allocator();
+  using stage        = sirius_physical_window_endpoint;
+  auto const i32     = cudf::data_type{cudf::type_id::INT32};
+  auto const integer = sirius::logical_type::make(sirius::type_id::INTEGER);
+  auto const bigint  = sirius::logical_type::make(sirius::type_id::BIGINT);
+  duckdb::vector<sirius::logical_type> types{integer, integer, integer};
+  std::vector<cudf::data_type> cudf_types{i32, i32, i32};
+  std::vector<cudf::size_type> groups;
+  if (grouping != partition::absent) {
+    groups.push_back(3);
+    auto const string_group = grouping == partition::string;
+    types.push_back(string_group ? sirius::logical_type::make(sirius::type_id::VARCHAR) : integer);
+    cudf_types.push_back(string_group ? cudf::data_type{cudf::type_id::STRING} : i32);
+  }
+  window_order const order{{1},
+                           {descending ? cudf::order::DESCENDING : cudf::order::ASCENDING},
+                           {cudf::null_order::AFTER}};
+  window_frame const frame =
+    prefix ? window_frame{frame_unit::range, frame_unbounded{}, frame_range_offset{shift, true}}
+           : window_frame{frame_unit::range, frame_range_offset{shift, false}, frame_unbounded{}};
+  auto const plan =
+    plan_framed_window(cudf_types,
+                       groups,
+                       order,
+                       {{aggregate_id::count_star, 0, frame}, {aggregate_id::sum, 2, frame}});
+  auto const displaced = select_displaced_window_frame(plan);
+  REQUIRE(displaced);
+  std::vector<std::int32_t> keys{0, 1, 3, 3, 3, 3, 3, 6, 6, 7, 9, 12, 12, 16};
+  if (descending) {
+    for (auto& key : keys) {
+      key = -key;
+    }
+  }
+  bool const overflow = grouping == partition::adjacent_overflow && shift == 2;
+  if (overflow) {
+    keys[prefix ? 3 : 7] = prefix != descending ? std::numeric_limits<std::int32_t>::min()
+                                                : std::numeric_limits<std::int32_t>::max();
+  }
+  std::vector<std::optional<std::int32_t>> values;
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    values.emplace_back(row % 4 == 0 ? std::nullopt
+                                     : std::optional<std::int32_t>(1 + (17 * row + 3) % 97));
+  }
+  std::array<cudf::size_type, 6> const cuts{0, 2, overflow && prefix ? 5 : 4, 6, 10, 14};
+  std::array<std::optional<std::int32_t>, 14> const group_ids{
+    0, 0, 0, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3, 3};
+  auto const index = std::make_shared<window_range_index>();
+  sirius_physical_window_index index_op(types, keys.size(), {groups, order}, {}, index, plan);
+  stage route(types, keys.size(), plan, index, *displaced, stage::phase::route);
+  stage reply(types, keys.size(), plan, index, *displaced, stage::phase::reply);
+  auto result_types = types;
+  result_types.insert(result_types.end(), {bigint, bigint});
+  sirius_physical_window window(
+    result_types, types, types.size(), plan, keys.size(), framed_cut_mode::full_key);
+  window.use_endpoint_replies(index);
+  struct route_repository : cucascade::shared_data_repository {
+    int payloads_before_failure = -1;
+    void add_data_batch_at_position_unlocked(std::shared_ptr<cucascade::data_batch> const& batch,
+                                             std::size_t position,
+                                             std::size_t partition) override
+    {
+      if (payloads_before_failure >= 0 && position != 0 && payloads_before_failure-- == 0) {
+        throw rmm::out_of_memory("injected route publication failure");
+      }
+      cucascade::shared_data_repository::add_data_batch_at_position_unlocked(
+        batch, position, partition);
+    }
+  } requests;
+  cucascade::shared_data_repository indexed, replies;
+  wire_window_test_stage(index_op, route, indexed);
+  wire_window_test_stage(route, reply, requests);
+  wire_window_test_stage(reply, window, replies);
+  auto const execute = [&](sirius_physical_operator& op, operator_data& input, bool publish) {
+    input.prepare_for_processing(&space, stream);
+    auto output = op.execute(input, stream);
+    if (publish) { op.sink(*output, stream); }
+    return output;
+  };
+  for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
+    auto const begin = cuts[b];
+    auto const end   = cuts[b + 1];
+    std::vector<std::optional<std::int32_t>> ids;
+    for (auto row = begin; row < end; ++row) {
+      ids.emplace_back(row);
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(make_nullable_i32(ids, stream, mr));
+    columns.push_back(make_nullable_i32({keys.begin() + begin, keys.begin() + end}, stream, mr));
+    columns.push_back(
+      make_nullable_i32({values.begin() + begin, values.begin() + end}, stream, mr));
+    if (grouping == partition::string) {
+      cudf::string_scalar const key("constant", true, stream, mr);
+      columns.push_back(cudf::make_column_from_scalar(key, end - begin, stream, mr));
+    } else if (adjacent) {
+      columns.push_back(
+        make_nullable_i32({group_ids.begin() + begin, group_ids.begin() + end}, stream, mr));
+    } else if (grouping != partition::absent) {
+      cudf::numeric_scalar<std::int32_t> const key(7, grouping != partition::null, stream, mr);
+      columns.push_back(cudf::make_column_from_scalar(key, end - begin, stream, mr));
+    }
+    auto batch = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                         space,
+                                         stream,
+                                         sirius::telemetry::batch_telemetry_info{});
+    pipelineable_operator_data input({batch}, 2 * b + 1);
+    execute(index_op, input, true);
+  }
+  std::size_t routed_batch = 0;
+  while (auto input = route.get_next_task_input_data()) {
+    if (routed_batch == 3 && shift == 2 && !adjacent) {
+      auto const before                = route.transfers().payloads;
+      requests.payloads_before_failure = 1;
+      REQUIRE_THROWS_AS(execute(route, *input, true), rmm::out_of_memory);
+      CHECK(route.transfers().payloads == before + 1);
+      dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*input).set_workspace_reservation(1024 *
+                                                                                            1024);
+    }
+    execute(route, *input, true);
+    ++routed_batch;
+  }
+  auto const ranges = index->descriptors();
+  REQUIRE(ranges.size() + 1 == cuts.size());
+  for (std::size_t b = 0; b < ranges.size(); ++b) {
+    CHECK(ranges[b].position == 2 * b + 1);
+    CHECK(ranges[b].rows == cuts[b + 1] - cuts[b]);
+    auto const& key = ranges[b].first_key;
+    REQUIRE(key.size() == groups.size() + 1);
+    if (grouping == partition::integer) { CHECK(std::get<__int128_t>(key[0].value) == 7); }
+    if (grouping == partition::string) { CHECK(std::get<std::string>(key[0].value) == "constant"); }
+    if (grouping == partition::null) {
+      CHECK(std::holds_alternative<std::monostate>(key[0].value));
+    }
+  }
+  auto const& fragments = index->fragments();
+  REQUIRE(fragments.batches.size() == ranges.size());
+  for (auto const& fragment : fragments.fragments) {
+    auto const begin = cuts[fragment.batch] + fragment.begin;
+    auto const end   = cuts[fragment.batch] + fragment.end;
+    CHECK(std::get<__int128_t>(fragment.first_order.value) == keys.at(begin));
+    CHECK(std::get<__int128_t>(fragment.last_order.value) == keys.at(end - 1));
+  }
+  if (adjacent) {
+    CHECK(fragments.fragments.size() == 7);
+    CHECK(fragments.batches[1].contained_begin == fragments.batches[1].contained_end);
+    CHECK(fragments.batches[3].contained_end - fragments.batches[3].contained_begin == 1);
+  } else {
+    REQUIRE(fragments.fragments.size() == ranges.size());
+    for (auto const& f : fragments.fragments) {
+      CHECK(f.sequence_begin == 0);
+      CHECK(f.sequence_end == ranges.size());
+    }
+  }
+  // Decode the actual traffic. In particular a single INT32 remote key must
+  // not be interpreted as a self interval length.
+  std::vector<int> actual_owner(keys.size(), -1);
+  auto const rank_key = [&](std::size_t row) {
+    return static_cast<std::int64_t>(keys[row]) * (descending ? -1 : 1);
+  };
+  auto const same_group = [&](std::size_t lhs, std::size_t rhs) {
+    return !adjacent || group_ids[lhs] == group_ids[rhs];
+  };
+  for (std::size_t owner = 0; owner < ranges.size(); ++owner) {
+    for (auto slot : requests.get_positions(owner)) {
+      if (slot == 0) { continue; }
+      auto const [source, start] = decode_window_endpoint_slot(ranges.size(), slot);
+      auto const batch           = requests.get_data_batch_by_position(slot, owner)->to_read_only();
+      batch.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
+      auto const payload   = sirius::get_cudf_table_view(batch);
+      auto const domain    = decode_window_range_domain(ranges, fragments, source, owner, start);
+      auto const rows      = dense_window_range_request_rows(domain, start, payload, stream, mr);
+      for (auto i = 0; i < rows; ++i) {
+        auto const row = cuts[source] + start + i;
+        REQUIRE(actual_owner.at(row) == -1);
+        actual_owner[row] = owner;
+        if (!domain.self) {
+          CHECK(std::get<__int128_t>(extract_key_cell(payload.column(0), i, stream, mr).value) ==
+                keys[row]);
+        }
+      }
+    }
+  }
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    auto const bound = rank_key(row) + (prefix ? -shift : shift);
+    std::optional<std::size_t> answer;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      if (!same_group(row, i)) { continue; }
+      if (prefix && rank_key(i) <= bound) { answer = i; }
+      if (!prefix && rank_key(i) >= bound) {
+        answer = i;
+        break;
+      }
+    }
+    auto const source  = std::upper_bound(cuts.begin(), cuts.end(), row) - cuts.begin() - 1;
+    int expected_owner = -1;
+    if (answer && window_fragment_at(fragments, source, row - cuts[source])) {
+      expected_owner = std::upper_bound(cuts.begin(), cuts.end(), *answer) - cuts.begin() - 1;
+    }
+    CHECK(actual_owner[row] == expected_owner);
+  }
+  while (auto input = reply.get_next_task_input_data()) {
+    execute(reply, *input, true);
+  }
+  auto const route_stats = route.transfers();
+  auto const reply_stats = reply.transfers();
+  UNSCOPED_INFO("route payloads/remote/bytes: "
+                << route_stats.payloads << '/' << route_stats.remote_payloads << '/'
+                << route_stats.routed_bytes
+                << " reply payloads/remote/bytes: " << reply_stats.payloads << '/'
+                << reply_stats.remote_payloads << '/' << reply_stats.routed_bytes);
+  if (shift == 2) {
+    CHECK(route_stats.remote_payloads > 0);
+    CHECK(reply_stats.remote_payloads > 0);
+  } else {
+    CHECK(route_stats.payloads == 0);
+    CHECK(reply_stats.payloads == 0);
+  }
+  std::vector<bool> seen(keys.size());
+  while (auto input = window.get_next_task_input_data()) {
+    auto output        = execute(window, *input, false);
+    auto const batches = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
+    auto const table   = sirius::get_cudf_table_view(batches.front());
+    for (cudf::size_type pos = 0; pos < table.num_rows(); ++pos) {
+      auto const id  = extract_key_cell(table.column(0), pos, stream, mr);
+      auto const row = static_cast<std::size_t>(std::get<__int128_t>(id.value));
+      REQUIRE(row < keys.size());
+      CHECK_FALSE(seen[row]);
+      seen[row] = true;
+      CAPTURE(row);
+      // Compare candidates directly in logical order, using widened arithmetic for translation.
+      auto const bound            = rank_key(row) + (prefix ? -shift : shift);
+      std::int64_t expected_count = 0;
+      std::optional<std::int64_t> expected_sum;
+      for (std::size_t candidate = 0; candidate < keys.size(); ++candidate) {
+        if (!same_group(row, candidate)) { continue; }
+        auto const key = rank_key(candidate);
+        if (!(prefix ? key <= bound : key >= bound)) { continue; }
+        ++expected_count;
+        if (values[candidate]) { expected_sum = expected_sum.value_or(0) + *values[candidate]; }
+      }
+      auto const count = extract_key_cell(table.column(types.size()), pos, stream, mr);
+      auto const sum   = extract_key_cell(table.column(types.size() + 1), pos, stream, mr);
+      CHECK(std::get<__int128_t>(count.value) == expected_count);
+      if (expected_sum) {
+        CHECK(std::get<__int128_t>(sum.value) == *expected_sum);
+      } else {
+        CHECK(std::holds_alternative<std::monostate>(sum.value));
+      }
+    }
+  }
+  CHECK(std::all_of(seen.begin(), seen.end(), [](bool present) { return present; }));
+}
+
+TEST_CASE("Timestamp RANGE cuts survive positioned routing and replies",
+          "[window][window_index][displaced_window][ordered_cuts_gpu]")
+{
+  int devices{};
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { SKIP("Requires CUDA"); }
+  auto manager              = sirius::test::operator_utils::initialize_memory_manager(1);
+  auto& space               = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto stream               = space.acquire_stream();
+  auto const mr             = space.get_default_allocator();
+  using stage               = sirius_physical_window_endpoint;
+  auto const descending     = GENERATE(false, true);
+  auto const nulls_first    = GENERATE(false, true);
+  auto const prefix         = GENERATE(false, true);
+  auto const preceding      = GENERATE(false, true);
+  auto const grouped        = GENERATE(false, true);
+  auto const has_infinities = GENERATE(false, true);
+  auto const has_nulls      = GENERATE(false, true);
+  auto const split          = GENERATE(false, true);
+  auto const direction      = descending ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+  auto const nulls = nulls_first != descending ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+  auto const i32   = cudf::data_type{cudf::type_id::INT32};
+  auto const ts    = cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS};
+  auto const integer   = sirius::logical_type::make(sirius::type_id::INTEGER);
+  auto const bigint    = sirius::logical_type::make(sirius::type_id::BIGINT);
+  auto const hugeint   = sirius::logical_type::make(sirius::type_id::HUGEINT);
+  auto const timestamp = sirius::logical_type::make(sirius::type_id::TIMESTAMP);
+  std::vector<cudf::size_type> const groups =
+    grouped ? std::vector<cudf::size_type>{0} : std::vector<cudf::size_type>{};
+  window_order const order{{1}, {direction}, {nulls}};
+  window_key_spec const spec{groups, order};
+  auto const frame =
+    prefix ? window_frame{frame_unit::range, frame_unbounded{}, frame_range_offset{10, preceding}}
+           : window_frame{frame_unit::range, frame_range_offset{10, preceding}, frame_unbounded{}};
+  auto plan =
+    plan_framed_window({i32, ts, i32},
+                       groups,
+                       order,
+                       {{aggregate_id::count_star, 0, frame}, {aggregate_id::sum, 2, frame}});
+  auto& range = std::get<framed_window_plan::offset_range_frame>(plan.frames.front().strategy);
+  range.start.normalized_temporal = true;
+  range.end.normalized_temporal   = true;
+  auto const displaced            = select_displaced_window_frame(plan);
+  REQUIRE(displaced);
+
+  std::vector<window_key_value> keys;
+  constexpr __int128_t inf = INT64_MAX;
+  for (auto tick : std::array<__int128_t, 11>{
+         -inf, -inf, -inf - 1, -inf + 1, -inf + 10, 0, 20, inf - 10, inf - 1, inf, inf}) {
+    if (has_infinities || (tick != -inf && tick != inf)) { keys.push_back({ts, tick}); }
+  }
+  if (has_nulls) {
+    keys.push_back({ts});
+    keys.push_back({ts});
+  }
+  std::stable_sort(keys.begin(), keys.end(), [&](auto const& a, auto const& b) {
+    return mathematical_range_order(a, b, 0, descending, nulls_first) < 0;
+  });
+  auto const n = static_cast<cudf::size_type>(keys.size());
+  duckdb::vector<sirius::logical_type> const types{integer, timestamp, integer};
+  auto const index = std::make_shared<window_range_index>();
+  sirius_physical_window_index index_op(types, n, spec, {}, index, plan);
+  stage route(types, n, plan, index, *displaced, stage::phase::route);
+  stage reply(types, n, plan, index, *displaced, stage::phase::reply);
+  sirius_physical_window window({integer, timestamp, integer, bigint, hugeint},
+                                types,
+                                types.size(),
+                                plan,
+                                n,
+                                framed_cut_mode::full_key);
+  window.use_endpoint_replies(index);
+  cucascade::shared_data_repository indexed, requests, replies;
+  wire_window_test_stage(index_op, route, indexed);
+  wire_window_test_stage(route, reply, requests);
+  wire_window_test_stage(reply, window, replies);
+
+  std::vector<std::unique_ptr<cudf::table>> owners;
+  std::vector<cudf::table_view> rows;
+  for (cudf::size_type id = 0; id < n; ++id) {
+    auto encoded = keys[id];
+    if (!encoded.is_null()) {
+      auto& value = std::get<__int128_t>(encoded.value);
+      if (value == -inf) {
+        --value;
+      } else if (value == -inf - 1) {
+        ++value;
+      }
+    }
+    owners.push_back(make_key_needle_table(
+      window_key_tuple{{i32, __int128_t{7}},
+                       encoded,
+                       id % 3 == 0 ? window_key_value{i32} : window_key_value{i32, __int128_t{id}}},
+      stream,
+      mr));
+    rows.push_back(owners.back()->view());
+  }
+  std::vector<cudf::size_type> starts;
+  auto const stride = split ? 1 : 3;
+  for (cudf::size_type start = 0; start < n; start += stride) {
+    starts.push_back(start);
+    auto const end = std::min(start + stride, n);
+    auto table     = cudf::concatenate({rows.begin() + start, rows.begin() + end}, stream, mr);
+    auto batch     = sirius::make_data_batch(std::move(table), space, stream, {});
+    pipelineable_operator_data input({std::move(batch)}, starts.size() - 1);
+    input.prepare_for_processing(&space, stream);
+    index_op.sink(*index_op.execute(input, stream), stream);
+  }
+  while (auto input = route.get_next_task_input_data()) {
+    input->prepare_for_processing(&space, stream);
+    route.sink(*route.execute(*input, stream), stream);
+  }
+  auto const stats = route.transfers();
+  CHECK(stats.owner_bounds_uploaded <= 2 * starts.size() - 1);
+  CHECK(stats.owner_bound_searches == stats.owner_bounds_uploaded);
+  CHECK(stats.owner_bound_comparisons <= 2 * starts.size() * std::bit_width(starts.size()));
+  auto const ranges = index->descriptors();
+  std::vector<int> destinations(n, -1);
+  for (std::size_t b = 0; b < ranges.size(); ++b) {
+    for (auto slot : requests.get_positions(b)) {
+      if (slot == 0) { continue; }
+      auto const [source, offset] = decode_window_endpoint_slot(ranges.size(), slot);
+      auto const request          = requests.get_data_batch_by_position(slot, b)->to_read_only();
+      request.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
+      auto const length = dense_window_range_request_rows(
+        decode_window_range_domain(ranges, index->fragments(), source, b, offset),
+        offset,
+        sirius::get_cudf_table_view(request),
+        stream,
+        mr);
+      for (auto i = starts[source] + offset; i < starts[source] + offset + length; ++i) {
+        REQUIRE(destinations.at(i) == -1);
+        destinations[i] = b;
+      }
+    }
+  }
+  while (auto input = reply.get_next_task_input_data()) {
+    input->prepare_for_processing(&space, stream);
+    reply.sink(*reply.execute(*input, stream), stream);
+  }
+
+  std::size_t batch = 0;
+  while (auto input = window.get_next_task_input_data()) {
+    input->prepare_for_processing(&space, stream);
+    auto output        = window.execute(*input, stream);
+    auto const batches = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
+    auto const table   = sirius::get_cudf_table_view(batches.front());
+    for (cudf::size_type row = 0; row < table.num_rows(); ++row) {
+      auto const id = starts[batch] + row;
+      CAPTURE(
+        id, descending, nulls_first, prefix, preceding, grouped, has_infinities, has_nulls, split);
+      auto const shift = preceding != descending ? -10 : 10;
+      std::optional<cudf::size_type> endpoint;
+      __int128_t count = 0;
+      window_key_value sum{cudf::data_type{cudf::type_id::DECIMAL128, 0}};
+      for (cudf::size_type i = 0; i < n; ++i) {
+        auto const cmp =
+          mathematical_range_order(keys[i], keys[id], shift, descending, nulls_first);
+        if (!(prefix ? cmp <= 0 : cmp >= 0)) { continue; }
+        if (prefix || !endpoint) { endpoint = i; }
+        ++count;
+        if (i % 3 != 0) {
+          sum.value = (sum.is_null() ? __int128_t{0} : std::get<__int128_t>(sum.value)) + i;
+        }
+      }
+      auto const expected_owner =
+        endpoint ? std::upper_bound(starts.begin(), starts.end(), *endpoint) - starts.begin() - 1
+                 : -1;
+      CHECK(destinations[id] == expected_owner);
+      CHECK(std::get<__int128_t>(extract_key_cell(table.column(3), row, stream, mr).value) ==
+            count);
+      CHECK(extract_key_cell(table.column(4), row, stream, mr) == sum);
+    }
+    ++batch;
+  }
+  CHECK(batch == starts.size());
+}
+
+TEST_CASE("Exceptional RANGE replies replay after trimming a contained group",
+          "[window][window_index][displaced_window][multi_gpu]")
+{
+  int devices{};
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { SKIP("Requires CUDA"); }
+  using tier   = cucascade::memory::Tier;
+  using stage  = sirius_physical_window_endpoint;
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(1);
+  auto& space  = *manager->get_memory_space(tier::GPU, 0);
+  auto* host   = manager->get_memory_space(tier::HOST, 0);
+  REQUIRE(host);
+  auto stream   = space.acquire_stream();
+  auto const mr = space.get_default_allocator();
+
+  constexpr cudf::size_type rows = 4096;
+  auto const i32                 = cudf::data_type{cudf::type_id::INT32};
+  auto const integer             = sirius::logical_type::make(sirius::type_id::INTEGER);
+  auto const bigint              = sirius::logical_type::make(sirius::type_id::BIGINT);
+  duckdb::vector<sirius::logical_type> const types{integer, integer, integer};
+  window_order const order{{1}, {cudf::order::ASCENDING}, {cudf::null_order::BEFORE}};
+  window_frame const frame{frame_unit::range, frame_unbounded{}, frame_range_offset{10, true}};
+  auto const plan =
+    plan_framed_window({i32, i32, i32}, {0}, order, {{aggregate_id::count_star, 0, frame}});
+  auto const displaced = select_displaced_window_frame(plan);
+  REQUIRE(displaced);
+  auto const index                = std::make_shared<window_range_index>();
+  constexpr cudf::size_type total = 2 * rows + 4;
+  sirius_physical_window_index index_op(types, total, {{0}, order}, {}, index, plan);
+  stage route(types, total, plan, index, *displaced, stage::phase::route);
+  stage reply(types, total, plan, index, *displaced, stage::phase::reply);
+  sirius_physical_window window({integer, integer, integer, bigint},
+                                types,
+                                types.size(),
+                                plan,
+                                total,
+                                framed_cut_mode::full_key);
+  window.use_endpoint_replies(index);
+
+  struct reply_repository : cucascade::shared_data_repository {
+    std::size_t published = 0;
+    bool fail             = true;
+
+    void add_data_batch_at_position_unlocked(std::shared_ptr<cucascade::data_batch> const& batch,
+                                             std::size_t slot,
+                                             std::size_t partition) override
+    {
+      if (partition == 2 && slot != 0) {
+        if (fail && published == 1) {
+          throw rmm::out_of_memory("injected split RANGE reply failure");
+        }
+        ++published;
+      }
+      cucascade::shared_data_repository::add_data_batch_at_position_unlocked(
+        batch, slot, partition);
+    }
+  } replies;
+  cucascade::shared_data_repository indexed, requests;
+  wire_window_test_stage(index_op, route, indexed);
+  wire_window_test_stage(route, reply, requests);
+  wire_window_test_stage(reply, window, replies);
+  auto const execute = [&](
+                         sirius_physical_operator& op, operator_data& input, bool publish = true) {
+    input.prepare_for_processing(&space, stream);
+    auto output = op.execute(input, stream);
+    if (publish) { op.sink(*output, stream); }
+    return output;
+  };
+
+  std::vector<std::optional<std::int32_t>> group{0, 0, 0, 1};
+  std::vector<std::optional<std::int32_t>> key{100, 100, 110, 5};
+  group.resize(total, 2);
+  key.resize(rows + 4, std::nullopt);
+  key.resize(total, std::numeric_limits<std::int32_t>::min() + 5);
+  std::vector<std::optional<std::int32_t>> id;
+  for (cudf::size_type row = 0; row < total; ++row) {
+    id.emplace_back(row);
+  }
+  std::array<cudf::size_type, 4> const cuts{0, 2, rows + 4, total};
+  for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
+    auto const make = [&](std::vector<std::optional<std::int32_t>> const& column) {
+      return make_nullable_i32(
+        {column.begin() + cuts[b], column.begin() + cuts[b + 1]}, stream, mr);
+    };
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(make(group));
+    cols.push_back(make(key));
+    cols.push_back(make(id));
+    auto batch =
+      sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)), space, stream, {});
+    pipelineable_operator_data input({std::move(batch)}, b);
+    execute(index_op, input);
+  }
+  while (auto input = route.get_next_task_input_data()) {
+    execute(route, *input);
+  }
+
+  auto owner0 = reply.get_next_task_input_data();
+  REQUIRE(owner0);
+  execute(reply, *owner0);
+  auto owner1 = reply.get_next_task_input_data();
+  REQUIRE(owner1);
+  auto const& spans = index->fragments().batches[1];
+  REQUIRE(spans.contained_end - spans.contained_begin == 1);
+  REQUIRE(spans.fragment_end - spans.fragment_begin == 2);
+  auto& workspace = dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*owner1);
+  workspace.set_workspace_reservation(128 * 1024);
+  REQUIRE_THROWS_AS(execute(reply, *owner1), rmm::out_of_memory);
+  REQUIRE(replies.published == 1);
+  auto const first_slots = replies.get_positions(2);
+  REQUIRE(first_slots.size() == 1);
+
+  auto const spill = [&](std::shared_ptr<cucascade::data_batch> const& batch) {
+    REQUIRE(batch);
+    {
+      auto writable = batch->to_mutable();
+      writable.convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), host, stream);
+      stream.sync();
+    }
+    CHECK(batch->to_read_only().get_memory_space()->get_tier() == tier::HOST);
+  };
+  auto const pending = requests.get_positions(1);
+  auto const remote  = std::ranges::find_if(
+    pending, [](auto slot) { return decode_window_endpoint_slot(3, slot).batch == 2; });
+  REQUIRE(remote != pending.end());
+  spill(requests.get_data_batch_by_position(*remote, 1));
+  spill(replies.get_data_batch_by_position(first_slots.front(), 2));
+  workspace.set_workspace_reservation(1024 * 1024);
+  replies.fail = false;
+  execute(reply, *owner1);
+  CHECK(requests.get_positions(1).empty());
+  CHECK(replies.published > 1);
+  CHECK(replies.get_data_batch_by_position(first_slots.front(), 2)
+          ->to_read_only()
+          .get_memory_space()
+          ->get_tier() == tier::HOST);
+  auto const published = replies.get_positions(2);
+  CHECK(published.size() == replies.published);
+  while (auto input = reply.get_next_task_input_data()) {
+    execute(reply, *input);
+  }
+
+  using sirius::test::operator_utils::copy_column_to_host;
+  std::size_t checked = 0;
+  while (auto input = window.get_next_task_input_data()) {
+    auto output        = execute(window, *input, false);
+    auto const batches = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
+    auto const table   = sirius::get_cudf_table_view(batches.front());
+    auto const ids     = copy_column_to_host<std::int32_t>(table.column(2), stream);
+    auto const counts  = copy_column_to_host<std::int64_t>(table.column(3), stream);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      auto const expected = ids[i] >= 4 ? rows : ids[i] == 2 ? 2 : 0;
+      CHECK(counts[i] == expected);
+      ++checked;
+    }
+  }
+  CHECK(checked == total);
+}
+
+TEST_CASE("A hot displaced endpoint streams spillable chunks and replays split replies",
+          "[window][window_index][displaced_window][multi_gpu]")
+{
+  int device_count{};
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+    SKIP("Requires a CUDA device");
+  }
+  using stage  = sirius_physical_window_endpoint;
+  using tier   = cucascade::memory::Tier;
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(std::min(device_count, 2));
+  auto& gpu0   = *manager->get_memory_space(tier::GPU, 0);
+  auto& gpu1   = *manager->get_memory_space(tier::GPU, device_count > 1 ? 1 : 0);
+  auto* host   = manager->get_memory_space(tier::HOST, 0);
+  REQUIRE(host);
+  struct fail_one_reply : cucascade::shared_data_repository {
+    int replies_before_failure = 1;
+
+    void add_data_batch_at_position_unlocked(std::shared_ptr<cucascade::data_batch> const& batch,
+                                             std::size_t position,
+                                             std::size_t partition) override
+    {
+      if (position != 0 && replies_before_failure-- == 0) {
+        throw rmm::out_of_memory("injected reply publication failure");
+      }
+      cucascade::shared_data_repository::add_data_batch_at_position_unlocked(
+        batch, position, partition);
+    }
+  };
+  enum class endpoints { range, clipped_rows, linear_rows };
+  auto run = [&](std::size_t n_ranges, std::int32_t offset, endpoints kind, bool split) {
+    bool const ordinal = kind != endpoints::range;
+    bool const clipped = kind == endpoints::clipped_rows;
+    CAPTURE(n_ranges, offset, ordinal, split, clipped);
+    constexpr cudf::size_type rows = 4096;
+    auto const i32                 = cudf::data_type{cudf::type_id::INT32};
+    auto const integer             = sirius::logical_type::make(sirius::type_id::INTEGER);
+    auto const bigint              = sirius::logical_type::make(sirius::type_id::BIGINT);
+    window_order const order{{0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
+    // The large preceding ROWS suffix clips every endpoint to owner zero.
+    auto const frame =
+      ordinal
+        ? window_frame{frame_unit::rows,
+                       frame_row_offset{static_cast<std::int64_t>(clipped ? rows * n_ranges : rows),
+                                        true},
+                       frame_unbounded{}}
+        : window_frame{frame_unit::range, frame_unbounded{}, frame_range_offset{offset, true}};
+    auto const plan = plan_framed_window({i32}, {}, order, {{aggregate_id::count_star, 0, frame}});
+    auto const displaced = select_displaced_window_frame(plan);
+    REQUIRE(displaced);
+    auto index = std::make_shared<window_range_index>();
+    sirius_physical_window_index index_op({integer}, rows * n_ranges, {{}, order}, {}, index, plan);
+    stage route({integer}, rows * n_ranges, plan, index, *displaced, stage::phase::route);
+    stage reply({integer}, rows * n_ranges, plan, index, *displaced, stage::phase::reply);
+    sirius_physical_window window(
+      {integer, bigint}, {integer}, 1, plan, rows * n_ranges, framed_cut_mode::full_key);
+    window.use_endpoint_replies(index);
+    cucascade::shared_data_repository indexed;
+    cucascade::shared_data_repository requests;
+    fail_one_reply replies;
+    wire_window_test_stage(index_op, route, indexed);
+    wire_window_test_stage(route, reply, requests);
+    wire_window_test_stage(reply, window, replies);
+    {
+      rmm::cuda_set_device_raii device(rmm::cuda_device_id{0});
+      auto stream = gpu0.acquire_stream();
+      auto mr     = gpu0.get_default_allocator();
+      for (std::size_t b = 0; b < n_ranges; ++b) {
+        cudf::numeric_scalar<std::int32_t> const key(b == 0 ? 0 : offset, true, stream, mr);
+        std::vector<std::unique_ptr<cudf::column>> columns;
+        columns.push_back(cudf::make_column_from_scalar(key, rows, stream, mr));
+        auto batch = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                             gpu0,
+                                             stream,
+                                             sirius::telemetry::batch_telemetry_info{});
+        pipelineable_operator_data data({batch}, 2 * b + 1);
+        data.prepare_for_processing(&gpu0, stream);
+        auto output = index_op.execute(data, stream);
+        index_op.sink(*output, stream);
+      }
+    }
+    auto const execute = [&](sirius_physical_operator& op,
+                             operator_data& input,
+                             cucascade::memory::memory_space& space,
+                             bool publish) {
+      rmm::cuda_set_device_raii device(rmm::cuda_device_id{space.get_device_id()});
+      auto stream = space.acquire_stream();
+      input.prepare_for_processing(&space, stream);
+      auto output = op.execute(input, stream);
+      if (publish) { op.sink(*output, stream); }
+      return output;
+    };
+    auto const spill = [&](std::shared_ptr<cucascade::data_batch> const& batch) {
+      REQUIRE(batch);
+      auto const device_id = batch->to_read_only().get_memory_space()->get_device_id();
+      rmm::cuda_set_device_raii device(rmm::cuda_device_id{device_id});
+      auto stream = (device_id == 0 ? gpu0 : gpu1).acquire_stream();
+      auto mut    = batch->to_mutable();
+      mut.convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), host, stream);
+      stream.sync();
+    };
+    auto const device_payload_bytes = [&](cucascade::shared_data_repository const& repo,
+                                          std::size_t partition) {
+      std::size_t bytes = 0;
+      for (auto const position : repo.get_positions(partition)) {
+        if (position <= n_ranges) { continue; }
+        auto const batch = repo.get_data_batch_by_position(position, partition)->to_read_only();
+        if (batch.get_memory_space()->get_tier() == tier::GPU) {
+          bytes += batch.get_data()->get_size_in_bytes();
+        }
+      }
+      return bytes;
+    };
+    std::size_t b = 0;
+    while (auto input = route.get_next_task_input_data()) {
+      execute(route, *input, b++ % 2 == 0 ? gpu0 : gpu1, true);
+    }
+    REQUIRE(b == n_ranges);
+    auto const hot_positions     = requests.get_positions(0);
+    auto const requests_to_owner = ordinal ? (clipped ? n_ranges : 2) : n_ranges - 1;
+    REQUIRE(hot_positions.size() == requests_to_owner + 1);
+    auto const request_bytes = device_payload_bytes(requests, 0);
+    spill(requests.get_data_batch_by_position(0, 0));
+    spill(requests.get_data_batch_by_position(hot_positions.back(), 0));
+    CHECK(device_payload_bytes(requests, 0) < request_bytes);
+    auto hot = reply.get_next_task_input_data();
+    REQUIRE(hot);
+    if (split) {
+      dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*hot).set_workspace_reservation(
+        (ordinal ? 32 : 128) * 1024);
+    }
+    CHECK(requests.get_positions(0).size() == requests_to_owner);
+    REQUIRE_THROWS_AS(execute(reply, *hot, gpu1, true), rmm::out_of_memory);
+    CHECK(requests.get_positions(0).size() == requests_to_owner - (split && !ordinal ? 0 : 1));
+    execute(reply, *hot, gpu1, true);
+    CHECK(requests.get_positions(0).empty());
+    auto const before_replay = reply.transfers();
+    execute(reply, *hot, gpu1, true);
+    CHECK(reply.transfers().routed_bytes == before_replay.routed_bytes);
+    while (auto input = reply.get_next_task_input_data()) {
+      if (split && ordinal && !clipped) {
+        dynamic_cast<sirius::pipeline::gpu_task_workspace&>(*input).set_workspace_reservation(32 *
+                                                                                              1024);
+      }
+      execute(reply, *input, gpu0, true);
+    }
+    auto const remote_positions = replies.get_positions(n_ranges - 1);
+    if (split && (!ordinal || !clipped)) {
+      REQUIRE(remote_positions.size() > 2);
+    } else {
+      REQUIRE(remote_positions.size() == 2);
+    }
+    CHECK(device_payload_bytes(replies, n_ranges - 1) > 0);
+    for (auto const position : remote_positions) {
+      if (position != 0) { spill(replies.get_data_batch_by_position(position, n_ranges - 1)); }
+    }
+    CHECK(device_payload_bytes(replies, n_ranges - 1) == 0);
+    b = 0;
+    while (auto input = window.get_next_task_input_data()) {
+      auto& space = b % 2 == 0 ? gpu0 : gpu1;
+      auto output = execute(window, *input, space, false);
+      auto const batches =
+        dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
+      rmm::cuda_set_device_raii device(rmm::cuda_device_id{space.get_device_id()});
+      auto stream = space.acquire_stream();
+      batches.front().get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(
+        stream);
+      auto const counts = sirius::get_cudf_table_view(batches.front()).column(1);
+      for (auto const row : {0, rows - 1}) {
+        auto const count    = extract_key_cell(counts, row, stream, space.get_default_allocator());
+        auto const endpoint = b == 0 || clipped ? 0 : (b - 1) * rows + row;
+        auto const expected = ordinal ? rows * n_ranges - endpoint : (b == 0 ? 0 : rows);
+        CHECK(std::get<__int128_t>(count.value) == expected);
+      }
+      ++b;
+    }
+    REQUIRE(b == n_ranges);
+    return std::pair{route.transfers(), reply.transfers()};
+  };
+  auto const [short_route, short_reply] = run(4, 10, endpoints::range, false);
+  auto const [long_route, long_reply]   = run(12, 100000, endpoints::range, false);
+  CHECK(long_route.routed_bytes > short_route.routed_bytes);
+  CHECK(long_reply.routed_bytes > short_reply.routed_bytes);
+  CHECK(long_route.peak_chunk_bytes == short_route.peak_chunk_bytes);
+  CHECK(long_reply.peak_chunk_bytes == short_reply.peak_chunk_bytes);
+  run(4, 10, endpoints::range, true);
+  auto const clipped_reply = run(4, 10, endpoints::clipped_rows, true).second;
+  CHECK(clipped_reply.routed_bytes < 1024);
+  run(4, 10, endpoints::linear_rows, true);
 }
 
 TEST_CASE("Displaced ROWS intervals clip or omit endpoints across many ranges",

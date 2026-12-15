@@ -22,6 +22,7 @@
 #include "op/window/range_index.hpp"
 #include "op/window/ranking.hpp"
 #include "op/window/whole_partition.hpp"
+#include "pipeline/gpu_task_workspace.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -36,24 +37,36 @@ namespace sirius::op {
  * @brief Task input for one primary partition of a full-key framed window: its pre-sliced
  * active-column ghost batches and its full-width primary batch at `primary_slot()`.
  */
-class window_framed_task_data final : public pipelineable_operator_data {
+class window_framed_task_data final : public pipelineable_operator_data,
+                                      public pipeline::gpu_task_workspace {
  public:
   window_framed_task_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
                           std::size_t primary_slot,
-                          window_range_descriptor const* range = nullptr,
-                          window_group_carries const* carries  = nullptr)
+                          window_range_descriptor const* range       = nullptr,
+                          window_group_carries const* carries        = nullptr,
+                          std::optional<std::size_t> first_reply     = std::nullopt,
+                          std::optional<std::size_t> workspace       = std::nullopt,
+                          std::vector<cudf::size_type> reply_offsets = {})
     : pipelineable_operator_data(std::move(batches)),
+      gpu_task_workspace(workspace),
       _primary_slot(primary_slot),
       _range(range),
-      _carries(carries)
+      _carries(carries),
+      _first_reply(first_reply),
+      _reply_offsets(std::move(reply_offsets))
   {
   }
 
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
     std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
   {
-    auto replacement = std::make_unique<window_framed_task_data>(
-      std::move(batches), _primary_slot, _range, _carries);
+    auto replacement = std::make_unique<window_framed_task_data>(std::move(batches),
+                                                                 _primary_slot,
+                                                                 _range,
+                                                                 _carries,
+                                                                 _first_reply,
+                                                                 estimated_workspace_bytes(),
+                                                                 _reply_offsets);
     replacement->adopt_row_identity(*this);
     return replacement;
   }
@@ -62,11 +75,16 @@ class window_framed_task_data final : public pipelineable_operator_data {
 
   [[nodiscard]] window_range_descriptor const* range() const noexcept { return _range; }
   [[nodiscard]] window_group_carries const* carries() const noexcept { return _carries; }
+  [[nodiscard]] std::optional<std::size_t> first_reply() const noexcept { return _first_reply; }
+
+  [[nodiscard]] auto const& reply_offsets() const noexcept { return _reply_offsets; }
 
  private:
   std::size_t _primary_slot;
   window_range_descriptor const* _range;
   window_group_carries const* _carries;
+  std::optional<std::size_t> _first_reply;
+  std::vector<cudf::size_type> _reply_offsets;
 };
 
 /// The input a window needs, and so the exchange the planner puts under it.
@@ -183,6 +201,7 @@ class sirius_physical_window : public sirius_physical_operator {
   [[nodiscard]] framed_window_plan const* framed_plan() const noexcept;
 
   void set_carry_index(std::shared_ptr<window_range_index> index, bool carry_only);
+  void use_endpoint_replies(std::shared_ptr<window_range_index> index);
 
   /// Logical target types for full-key columns that must be widened when indexed (e.g. a RANGE
   /// offset's order key), aligned with `(partition_columns ++ order.columns)`.
@@ -214,7 +233,8 @@ class sirius_physical_window : public sirius_physical_operator {
     std::size_t next_partition = 0;
     std::shared_ptr<window_range_index> carry_index{};
     std::optional<std::vector<window_group_carries>> carries{};
-    bool carry_only = false;
+    bool carry_only       = false;
+    bool endpoint_replies = false;
   };
 
   /// Cold-start estimate of the memory a task needs for a bucket.

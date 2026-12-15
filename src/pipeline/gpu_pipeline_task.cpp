@@ -26,6 +26,7 @@
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "pipeline/gpu_task_workspace.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/nvtx.hpp"
@@ -778,6 +779,11 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     throw std::runtime_error("gpu_pipeline_task::execute: input_data is null");
   }
 
+  if (auto* workspace =
+        dynamic_cast<pipeline::gpu_task_workspace*>(local_state._input_data.get())) {
+    workspace->set_workspace_reservation(reservation_bytes);
+  }
+
   auto executor_thread_resource_id = quent::executor_thread::ExecutorThreadId{quent::nil_uuid()};
   if (auto const& h = telemetry::executor_thread_telemetry_state.handle) {
     executor_thread_resource_id = h->id();
@@ -1001,8 +1007,11 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   auto& gs                         = _global_state->cast<gpu_pipeline_task_global_state>();
   std::size_t input_basis          = ls.get_task_consumption_basis();
   std::size_t bytes_to_materialize = ls.get_estimated_bytes_to_materialize_input(target_space);
-  // An input that excludes its task from the history is sized by the operators each time.
-  const bool exclude_from_history = ls._input_data && ls._input_data->exclude_from_memory_history();
+  auto const* workspace = dynamic_cast<pipeline::gpu_task_workspace const*>(ls._input_data.get());
+  auto const task_estimate = workspace ? workspace->estimated_workspace_bytes() : std::nullopt;
+  // These estimates depend on the concrete batch layout, so bypass history when supplied.
+  const bool exclude_from_history =
+    task_estimate.has_value() || (ls._input_data && ls._input_data->exclude_from_memory_history());
   std::optional<std::size_t> peak_opt;
   if (!exclude_from_history) {
     peak_opt = gs.get_memory_history().estimate_peak_memory(input_basis);
@@ -1048,7 +1057,9 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.had_history                = peak_opt.has_value();
   info.exclude_from_history       = exclude_from_history;
 
-  if (peak_opt.has_value()) {
+  if (task_estimate) {
+    info.peak_memory_estimate = *task_estimate;
+  } else if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;
     // pipeline_memory_history may estimate below the current fresh batch's known decode working
     // set.

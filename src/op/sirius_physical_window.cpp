@@ -19,17 +19,20 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "op/key_preparation.hpp"
+#include "op/sirius_physical_window_endpoint.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 
 namespace sirius::op {
@@ -194,6 +197,13 @@ void sirius_physical_window::set_carry_index(std::shared_ptr<window_range_index>
   mode.carry_only  = carry_only;
 }
 
+void sirius_physical_window::use_endpoint_replies(std::shared_ptr<window_range_index> index)
+{
+  auto& mode            = std::get<framed_mode>(_mode);
+  mode.endpoint_replies = true;
+  mode.carry_index      = std::move(index);
+}
+
 std::vector<std::optional<cudf::data_type>> sirius_physical_window::restore_key_types() const
 {
   auto const* framed = std::get_if<framed_mode>(&_mode);
@@ -237,6 +247,46 @@ std::unique_ptr<operator_data> sirius_physical_window::get_next_task_input_data(
   }
   if (auto* framed = std::get_if<framed_mode>(&_mode);
       framed && framed->cut_mode == framed_cut_mode::full_key) {
+    if (framed->endpoint_replies) {
+      auto const partition = framed->next_partition++;
+      if (partition >= port->repo->num_partitions()) { return nullptr; }
+      auto positions = port->repo->get_positions(partition);
+      if (positions.empty() && partition == 0) { return nullptr; }
+      if (positions.empty() || positions.front() != 0) {
+        throw internal_exception("Missing primary batch for window reply partition {}", partition);
+      }
+      auto const ranges      = framed->carry_index->descriptors();
+      auto const range_count = ranges.size();
+      auto const first_reply = static_cast<std::size_t>(
+        std::upper_bound(positions.begin(), positions.end(), range_count) - positions.begin());
+      auto const primary_slot = static_cast<std::size_t>(
+        std::lower_bound(positions.begin() + 1, positions.end(), partition + 1) -
+        positions.begin() - 1);
+      std::rotate(positions.begin(), positions.begin() + 1, positions.begin() + primary_slot + 1);
+      std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+      auto rows               = static_cast<std::size_t>(ranges[partition].rows);
+      std::size_t input_bytes = 0;
+      std::vector<cudf::size_type> reply_offsets;
+      for (auto const position : positions) {
+        auto batch = port->repo->pop_data_batch_by_position(position, partition);
+        if (!batch) { throw internal_exception("Missing endpoint reply slot {}", position); }
+        auto const stats = get_batch_rows_and_bytes(*batch);
+        input_bytes      = memory::saturating_add(input_bytes, stats.bytes);
+        if (position != 0 && position <= range_count) {
+          rows = memory::saturating_add(rows, stats.rows.value_or(ranges[position - 1].rows));
+        } else if (position > range_count) {
+          reply_offsets.push_back(decode_window_endpoint_slot(range_count, position).row);
+        }
+        batches.push_back(std::move(batch));
+      }
+      return std::make_unique<window_framed_task_data>(std::move(batches),
+                                                       primary_slot,
+                                                       &ranges[partition],
+                                                       nullptr,
+                                                       first_reply,
+                                                       workspace_bytes(rows, input_bytes),
+                                                       std::move(reply_offsets));
+    }
     std::span<window_range_descriptor const> ranges;
     if (framed->carry_index) {
       if (!framed->carries) {
@@ -403,51 +453,139 @@ std::unique_ptr<operator_data> sirius_physical_window::execute_framed_partition(
     throw std::runtime_error("Window input and results exceed GPU memory capacity");
   }
 
-  auto const selected = primary_table.select(framed.plan.input_columns);
-  std::vector<cudf::column_view> active_cols(selected.begin(), selected.end());
-  std::vector<std::unique_ptr<cudf::column>> restored_owners;
-  for (auto const d : active_logical_type_columns(framed.plan)) {
-    auto const orig   = framed.plan.input_columns.at(static_cast<std::size_t>(d));
-    auto const target = require_cudf_type(_prepared_types[static_cast<std::size_t>(orig)]);
-    if (auto col = restore_prepared_key(active_cols[d], target, stream, mr)) {
-      active_cols[d] = col->view();
-      restored_owners.push_back(std::move(col));
+  auto const evaluate = [&]() -> std::unique_ptr<cudf::table> {
+    auto const first_reply = task_data.first_reply().value_or(ro_batches.size());
+    std::optional<framed_window_plan> bounded;
+    std::vector<std::unique_ptr<cudf::column>> states;
+    auto const displaced =
+      framed.endpoint_replies ? select_displaced_window_frame(framed.plan) : std::nullopt;
+    framed_window_plan::range_endpoint const* local_endpoint = nullptr;
+    cudf::size_type local_begin                              = 0;
+    cudf::size_type local_end                                = 0;
+    auto const set_states = [&](std::unique_ptr<cudf::table> table) {
+      auto compact         = table->release();
+      auto const& requests = framed.plan.frames[displaced->index].requests;
+      states.resize(framed.plan.requests.size());
+      for (std::size_t r = 0; r < requests.size(); ++r) {
+        states[requests[r]] = std::move(compact[r]);
+      }
+    };
+    if (displaced) {
+      auto const ranges    = framed.carry_index->descriptors();
+      auto const* endpoint = std::get_if<framed_window_plan::range_endpoint>(&displaced->finite);
+      auto const source    = static_cast<std::size_t>(task_data.range() - ranges.data());
+      if (endpoint) {
+        auto const& spans = framed.carry_index->fragments().batches[source];
+        local_begin       = spans.contained_begin;
+        local_end         = spans.contained_end;
+      }
+      if (local_begin != local_end) { local_endpoint = endpoint; }
+      if (local_end - local_begin != cursor_rows) {
+        auto const& requests = framed.plan.frames[displaced->index].requests;
+        std::vector<cudf::table_view> replies;
+        for (std::size_t i = first_reply; i < ro_batches.size(); ++i) {
+          replies.push_back(get_cudf_table_view(ro_batches[i]));
+        }
+        bool const ordinal = std::holds_alternative<frame_row_offset>(displaced->finite);
+        set_states(assemble_window_interval_replies(framed.plan,
+                                                    requests,
+                                                    replies,
+                                                    task_data.reply_offsets(),
+                                                    cursor_rows,
+                                                    stream,
+                                                    mr,
+                                                    ordinal));
+        if (!local_endpoint && framed.plan.frames.size() == 1) {
+          return std::make_unique<cudf::table>(
+            detail::make_window_outputs(framed.plan, std::move(states), stream, mr));
+        }
+      }
+      bounded = framed.plan;
+      bounded->frames.erase(bounded->frames.begin() + displaced->index);
     }
-  }
-  cudf::table_view const primary_active(active_cols);
-
-  constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
-  std::vector<cudf::table_view> slice_views;
-  slice_views.reserve(ro_batches.size());
-  std::size_t total_rows        = 0;
-  cudf::size_type cursor_offset = 0;
-  for (std::size_t i = 0; i < ro_batches.size(); ++i) {
-    auto const view = (i == primary_slot) ? primary_active : get_cudf_table_view(ro_batches[i]);
-    auto const rows = static_cast<std::size_t>(view.num_rows());
-    if (rows > row_limit - total_rows) {
-      throw std::overflow_error("Window concatenated input exceeds cuDF row limit");
+    auto const selected = primary_table.select(framed.plan.input_columns);
+    std::vector<cudf::column_view> active_cols(selected.begin(), selected.end());
+    std::vector<std::unique_ptr<cudf::column>> restored_owners;
+    for (auto const d : active_logical_type_columns(framed.plan)) {
+      auto const orig   = framed.plan.input_columns.at(static_cast<std::size_t>(d));
+      auto const target = require_cudf_type(_prepared_types[static_cast<std::size_t>(orig)]);
+      if (auto col = restore_prepared_key(active_cols[d], target, stream, mr)) {
+        active_cols[d] = col->view();
+        restored_owners.push_back(std::move(col));
+      }
     }
-    if (i < primary_slot) { cursor_offset += view.num_rows(); }
-    total_rows += rows;
-    slice_views.push_back(view);
-  }
+    cudf::table_view const primary_active(active_cols);
+    if (local_endpoint) {
+      auto const& requests  = framed.plan.frames[displaced->index].requests;
+      auto const local_rows = local_end - local_begin;
+      auto const local      = local_rows == cursor_rows
+                                ? primary_active
+                                : cudf::slice(primary_active, {local_begin, local_end}, stream).front();
+      auto const workspace =
+        window_range_workspace_bytes(input_bytes, cursor_rows, framed.plan, requests);
+      constexpr std::size_t max_lookup_workspace = 256 * 1024 * 1024;
+      auto const batch_rows                      = window_range_batch_rows(
+        std::min(max_lookup_workspace, space.get_available_memory(stream)), workspace, local_rows);
+      auto local_states = evaluate_local_window_range(
+        framed.plan, local, requests, *local_endpoint, displaced->side, batch_rows, stream, mr);
+      if (local_rows == cursor_rows) {
+        set_states(std::move(local_states));
+      } else {
+        auto const columns = local_states->view();
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+          auto& dest        = *states[requests[i]];
+          auto const source = columns.column(i);
+          // The router omits this span, so reply assembly left it entirely NULL.
+          auto const null_count = dest.null_count() - local_rows + source.null_count();
+          auto target           = dest.mutable_view();
+          cudf::copy_range_in_place(source, target, 0, local_rows, local_begin, stream, mr);
+          dest.set_null_count(null_count);
+        }
+      }
+      if (bounded->frames.empty()) {
+        return std::make_unique<cudf::table>(
+          detail::make_window_outputs(framed.plan, std::move(states), stream, mr));
+      }
+    }
 
-  std::unique_ptr<cudf::table> concat_table;
-  cudf::table_view eval_view = slice_views.front();
-  if (slice_views.size() > 1) {
-    concat_table = cudf::concatenate(slice_views, stream, mr);
-    eval_view    = concat_table->view();
-  }
-  std::shared_ptr<cudf::table> results = evaluate_active_framed_window(framed.plan,
-                                                                       eval_view,
-                                                                       cursor_offset,
-                                                                       cursor_rows,
-                                                                       stream,
-                                                                       mr,
-                                                                       task_data.range(),
-                                                                       task_data.carries(),
-                                                                       primary_active);
-  concat_table.reset();
+    constexpr auto row_limit =
+      static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+    std::vector<cudf::table_view> slice_views;
+    slice_views.reserve(first_reply);
+    std::size_t total_rows        = 0;
+    cudf::size_type cursor_offset = 0;
+    for (std::size_t i = 0; i < first_reply; ++i) {
+      auto const view = (i == primary_slot) ? primary_active : get_cudf_table_view(ro_batches[i]);
+      auto const rows = static_cast<std::size_t>(view.num_rows());
+      if (rows > row_limit - total_rows) {
+        throw std::overflow_error("Window concatenated input exceeds cuDF row limit");
+      }
+      if (i < primary_slot) { cursor_offset += view.num_rows(); }
+      total_rows += rows;
+      slice_views.push_back(view);
+    }
+
+    std::unique_ptr<cudf::table> concat_table;
+    cudf::table_view eval_view = slice_views.front();
+    if (slice_views.size() > 1) {
+      concat_table = cudf::concatenate(slice_views, stream, mr);
+      eval_view    = concat_table->view();
+    }
+    if (bounded) {
+      return finish_active_framed_window(
+        *bounded, eval_view, cursor_offset, cursor_rows, stream, mr, std::move(states));
+    }
+    return evaluate_active_framed_window(framed.plan,
+                                         eval_view,
+                                         cursor_offset,
+                                         cursor_rows,
+                                         stream,
+                                         mr,
+                                         task_data.range(),
+                                         task_data.carries(),
+                                         primary_active);
+  };
+  std::shared_ptr<cudf::table> results = evaluate();
 
   for (std::size_t i = 0; i < ro_batches.size(); ++i) {
     if (i != primary_slot) { ro_batches[i].record_reader_event(stream); }

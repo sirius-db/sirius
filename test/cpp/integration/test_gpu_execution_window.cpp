@@ -15,6 +15,7 @@
  */
 
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_endpoint.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
 #include "op/sirius_physical_window_index.hpp"
 #include "op/window/range_index.hpp"
@@ -29,9 +30,12 @@
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <sstream>
 #include <utility>
 
@@ -672,6 +676,347 @@ TEST_CASE_METHOD(
     "sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW),"
     "sum(v) OVER (ORDER BY id ROWS BETWEEN 30 FOLLOWING AND 40 FOLLOWING) FROM w");
 
+  run_ok("RESET max_sort_partition_bytes");
+  run_ok("RESET sort_sample_bytes");
+}
+
+TEST_CASE_METHOD(WindowFixture,
+                 "displaced RANGE uses positioned request and reply stages",
+                 "[integration][gpu_execution][window_sql][displaced_window]")
+{
+  run_ok("SET max_sort_partition_bytes=1024");
+  run_ok("SET sort_sample_bytes=1024");
+  std::string const prefix =
+    "SELECT id, count(*) OVER w1, count(v) OVER w1, sum(v) OVER w1, avg(v) OVER w1, "
+    "min(v) OVER w1, max(v) OVER w1 FROM w WHERE q IS NOT NULL "
+    "WINDOW w1 AS (PARTITION BY p ORDER BY q RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)";
+  compare_window(prefix, {4});
+  compare_window(
+    "SELECT id, count(*) OVER w1, sum(v) OVER w1 FROM w WHERE q IS NOT NULL "
+    "WINDOW w1 AS (PARTITION BY p ORDER BY q DESC RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED "
+    "FOLLOWING)");
+  compare_window(
+    "SELECT id, count(*) OVER (PARTITION BY p ORDER BY q NULLS FIRST RANGE BETWEEN UNBOUNDED "
+    "PRECEDING AND 1 PRECEDING), sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST "
+    "RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM w");
+  compare_window(
+    "SELECT id, count(v) OVER w1, min(v) OVER w1, max(f) OVER w1 "
+    "FROM w WHERE q IS NOT NULL "
+    "WINDOW w1 AS (ORDER BY q DESC RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)");
+  compare_window(
+    "SELECT id, sum(v) OVER (ORDER BY q NULLS FIRST "
+    "RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) FROM w");
+  run_ok(
+    "CREATE TABLE grouped_range AS SELECT id, q, v, CASE WHEN id < 2100 THEN NULL "
+    "ELSE 'group_' || (id // 5)::VARCHAR END AS p FROM w");
+  run_ok("CHECKPOINT");
+  compare_window(
+    "SELECT id, count(*) OVER wf, sum(v) OVER wf, max(v) OVER wf FROM grouped_range "
+    "WINDOW wf AS (PARTITION BY p ORDER BY q DESC NULLS LAST "
+    "RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)");
+  compare_window(
+    "SELECT id, count(v) OVER wf, min(v) OVER wf FROM grouped_range "
+    "WINDOW wf AS (PARTITION BY p ORDER BY q NULLS FIRST "
+    "RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)");
+  std::string const mixed =
+    "SELECT id, count(*) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN UNBOUNDED PRECEDING "
+    "AND 1 PRECEDING), sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN 1 PRECEDING AND "
+    "CURRENT ROW) FROM w WHERE q IS NOT NULL";
+  compare_window(mixed);
+
+  auto const context = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context);
+  auto const verify_endpoint_execution = [&](bool single_range) {
+    duckdb::SiriusContext::StandaloneQueryScope scope(
+      *context, *con->context, "displaced_range_plan");
+    sirius::test::with_initialized_engine(
+      *con,
+      mixed,
+      [&](sirius::sirius_engine& engine) {
+        using enum sirius::op::SiriusPhysicalOperatorType;
+        std::map<sirius::op::SiriusPhysicalOperatorType, std::size_t> counts;
+        sirius::op::sirius_physical_window_index const* index    = nullptr;
+        sirius::op::sirius_physical_window_endpoint const* route = nullptr;
+        sirius::op::sirius_physical_window_endpoint const* reply = nullptr;
+        for (auto const& pipe : engine.new_scheduled) {
+          for (auto const& ref : pipe->get_operators()) {
+            ++counts[ref.get().type];
+            if (ref.get().type == WINDOW_ENDPOINT_ROUTE) {
+              route = &ref.get().Cast<sirius::op::sirius_physical_window_endpoint>();
+            }
+            if (ref.get().type == WINDOW_ENDPOINT_REPLY) {
+              reply = &ref.get().Cast<sirius::op::sirius_physical_window_endpoint>();
+            }
+            if (ref.get().type == WINDOW_INDEX) {
+              index = &ref.get().Cast<sirius::op::sirius_physical_window_index>();
+            }
+          }
+        }
+        REQUIRE(counts[WINDOW_ENDPOINT_ROUTE] == 1);
+        REQUIRE(counts[WINDOW_ENDPOINT_REPLY] == 1);
+        REQUIRE(counts[WINDOW_GHOST_SLICE] == 0);
+        REQUIRE(counts[MERGE_SORT] == 1);
+        REQUIRE(index != nullptr);
+        engine.execute();
+        auto const ranges = index->range_index()->descriptors();
+        REQUIRE(route);
+        REQUIRE(reply);
+        if (single_range) {
+          REQUIRE(ranges.size() == 1);
+          CHECK(route->transfers().payloads == 0);
+          CHECK(reply->transfers().payloads == 0);
+          return;
+        }
+        REQUIRE(ranges.size() > 1);
+        sirius::op::window_key_spec const spec{
+          {0}, {{1}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}}};
+        bool split_peer = false;
+        for (std::size_t i = 1; i < ranges.size(); ++i) {
+          split_peer |= compare_window_keys(spec, ranges[i - 1].last_key, ranges[i].first_key) == 0;
+        }
+        CHECK(split_peer);
+        CHECK(route->transfers().remote_payloads > 0);
+        CHECK(reply->transfers().remote_payloads > 0);
+      },
+      scope.query_id());
+    std::move(scope).finish();
+  };
+  verify_endpoint_execution(false);
+  run_ok("SET max_sort_partition_bytes=1073741824");
+  compare_window(mixed);
+  verify_endpoint_execution(true);
+  run_ok("RESET max_sort_partition_bytes");
+  run_ok("RESET sort_sample_bytes");
+}
+
+TEST_CASE_METHOD(WindowFixture,
+                 "timestamp RANGE uses finite cuts at infinity encodings",
+                 "[integration][gpu_execution][window_sql][displaced_window][ordered_cuts_gpu]")
+{
+  run_ok("SET gpu_execution=false");
+  run_ok(
+    "CREATE TABLE temporal_cuts AS "
+    "SELECT id::INTEGER id, CASE id%6 WHEN 0 THEN make_timestamp(9223372036854775787) "
+    "WHEN 1 THEN make_timestamp(9223372036854775797) "
+    "WHEN 2 THEN make_timestamp(9223372036854775802) "
+    "WHEN 3 THEN TIMESTAMP 'infinity' WHEN 4 THEN TIMESTAMP 'infinity' END k, "
+    "CASE id%6 WHEN 0 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 4 WHEN 5 THEN 6 END v "
+    "FROM range(3000) t(id)");
+  run_ok("CHECKPOINT");
+  std::string const sql =
+    "SELECT id, count(*) OVER suffix, sum(v) OVER suffix, count(*) OVER bounded "
+    "FROM temporal_cuts "
+    "WINDOW suffix AS (ORDER BY k NULLS LAST RANGE BETWEEN INTERVAL '10 microseconds' "
+    "FOLLOWING AND UNBOUNDED FOLLOWING), "
+    "bounded AS (ORDER BY k NULLS LAST RANGE BETWEEN CURRENT ROW AND INTERVAL '10 microseconds' "
+    "FOLLOWING)";
+  auto const cpu = con->Query(sql);
+  REQUIRE(cpu->HasError());
+  CHECK(cpu->GetError().find("timestamp range") != std::string::npos);
+
+  run_ok("SET gpu_execution=true");
+  run_ok("SET enable_duckdb_fallback=false");
+  run_ok("SET sort_sample_bytes=1024");
+  auto const context = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context);
+  for (bool const single_batch : {true, false}) {
+    run_ok(single_batch ? "SET max_sort_partition_bytes=1073741824"
+                        : "SET max_sort_partition_bytes=1024");
+    {
+      duckdb::SiriusContext::StandaloneQueryScope scope(
+        *context, *con->context, "ordered_timestamp_range_plan");
+      sirius::test::with_initialized_engine(
+        *con,
+        sql,
+        [&](sirius::sirius_engine& engine) {
+          using enum sirius::op::SiriusPhysicalOperatorType;
+          sirius::op::sirius_physical_window_index const* index    = nullptr;
+          sirius::op::sirius_physical_window_endpoint const* route = nullptr;
+          for (auto const& pipe : engine.new_scheduled) {
+            for (auto const& ref : pipe->get_operators()) {
+              if (ref.get().type == WINDOW_INDEX) {
+                index = &ref.get().Cast<sirius::op::sirius_physical_window_index>();
+              }
+              if (ref.get().type == WINDOW_ENDPOINT_ROUTE) {
+                route = &ref.get().Cast<sirius::op::sirius_physical_window_endpoint>();
+              }
+            }
+          }
+          REQUIRE(index);
+          REQUIRE(route);
+          engine.execute();
+          auto const batches = index->range_index()->descriptors().size();
+          REQUIRE(batches > 0);
+          CHECK((batches == 1) == single_batch);
+          CHECK(route->transfers().owner_bounds_uploaded <= 2 * batches - 1);
+          CHECK((route->transfers().remote_payloads == 0) == single_batch);
+        },
+        scope.query_id());
+      std::move(scope).finish();
+    }
+    auto const result = con->Query(sql);
+    if (result->HasError()) { FAIL(result->GetError()); }
+    REQUIRE(result->RowCount() == 3000);
+    constexpr std::array<std::int64_t, 6> suffix_counts{2500, 1500, 1500, 1500, 1500, 500};
+    constexpr std::array<std::int64_t, 6> sums{6500, 5000, 5000, 5000, 5000, 3000};
+    constexpr std::array<std::int64_t, 6> bounded_counts{1000, 1000, 500, 1000, 1000, 500};
+    std::vector<bool> seen(result->RowCount());
+    for (std::size_t r = 0; r < result->RowCount(); ++r) {
+      auto const id = result->Collection().GetValue(0, r).GetValue<int>();
+      REQUIRE(id >= 0);
+      REQUIRE(static_cast<std::size_t>(id) < seen.size());
+      REQUIRE_FALSE(seen[id]);
+      seen[id] = true;
+      CHECK(result->Collection().GetValue(1, r).GetValue<std::int64_t>() == suffix_counts[id % 6]);
+      CHECK(result->Collection().GetValue(2, r).GetValue<std::int64_t>() == sums[id % 6]);
+      CHECK(result->Collection().GetValue(3, r).GetValue<std::int64_t>() == bounded_counts[id % 6]);
+    }
+  }
+}
+
+TEST_CASE_METHOD(WindowFixture,
+                 "timestamp RANGE orders its finite minimum after negative infinity",
+                 "[integration][gpu_execution][window_sql][displaced_window][ordered_cuts_gpu]")
+{
+  run_ok("SET gpu_execution=false");
+  run_ok(
+    "CREATE TABLE minimum_ticks AS "
+    "SELECT id::INTEGER id, CASE id%5 WHEN 0 THEN make_timestamp('-9223372036854775808'::BIGINT) "
+    "WHEN 1 THEN TIMESTAMP '-infinity' WHEN 2 THEN make_timestamp(-9223372036854775806) "
+    "WHEN 3 THEN make_timestamp(-9223372036854775805) END k FROM range(2500) t(id)");
+  run_ok("CHECKPOINT");
+  run_ok("SET gpu_execution=true");
+  run_ok("SET enable_duckdb_fallback=false");
+  run_ok("SET sort_sample_bytes=1024");
+  std::string const sql =
+    "SELECT id, k, count(*) OVER (ORDER BY k NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING "
+    "AND INTERVAL '1 microsecond' FOLLOWING) FROM minimum_ticks";
+  for (auto const size : {1024, 1073741824}) {
+    run_ok("SET max_sort_partition_bytes=" + std::to_string(size));
+    auto const result = con->Query(sql);
+    if (result->HasError()) { FAIL(result->GetError()); }
+    REQUIRE(result->RowCount() == 2500);
+    constexpr auto minimum = std::numeric_limits<std::int64_t>::min();
+    constexpr std::array<std::int64_t, 4> original_ticks{minimum, minimum + 1, minimum + 2, minimum + 3};
+    constexpr std::array<std::int64_t, 5> counts{1000, 500, 2000, 2000, 2500};
+    for (std::size_t r = 0; r < result->RowCount(); ++r) {
+      auto const key = result->Collection().GetValue(0, r).GetValue<int>() % 5;
+      auto const timestamp = result->Collection().GetValue(1, r);
+      if (key == 4) {
+        CHECK(timestamp.IsNull());
+      } else {
+        CHECK(duckdb::TimestampValue::Get(timestamp).value == original_ticks[key]);
+      }
+      CHECK(result->Collection().GetValue(2, r).GetValue<std::int64_t>() == counts[key]);
+    }
+  }
+}
+
+TEST_CASE_METHOD(WindowFixture,
+                 "displaced RANGE retains constant partition keys in public SQL",
+                 "[integration][gpu_execution][window_sql][displaced_window][range_control]")
+{
+  run_ok("SET max_sort_partition_bytes=1024");
+  run_ok("SET sort_sample_bytes=1024");
+  run_ok(
+    "CREATE TABLE range_control AS SELECT i::INTEGER id, (i // 9)::INTEGER x, "
+    "CASE WHEN i%13=0 THEN NULL ELSE (1 + ((17*i + 3)%97))::INTEGER END v, "
+    "7::INTEGER gi, 'constant'::VARCHAR gs, NULL::INTEGER gn FROM range(2048) r(i)");
+  run_ok("CHECKPOINT");
+  auto const context = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context);
+  for (std::string const key : {"", "gi", "gs", "gn"}) {
+    CAPTURE(key);
+    auto const partition = key.empty() ? "" : "PARTITION BY " + key + " ";
+    auto const sql =
+      "SELECT id, count(*) OVER wf, sum(v) OVER wf FROM range_control WINDOW wf AS (" + partition +
+      "ORDER BY x RANGE BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING)";
+    compare_window(sql);
+    duckdb::SiriusContext::StandaloneQueryScope scope(
+      *context, *con->context, "displaced_range_constant_key");
+    sirius::test::with_initialized_engine(
+      *con,
+      sql,
+      [&](sirius::sirius_engine& engine) {
+        using enum sirius::op::SiriusPhysicalOperatorType;
+        sirius::op::sirius_physical_window_index const* index    = nullptr;
+        sirius::op::sirius_physical_window_endpoint const* route = nullptr;
+        sirius::op::sirius_physical_window_endpoint const* reply = nullptr;
+        for (auto const& pipe : engine.new_scheduled) {
+          for (auto const& ref : pipe->get_operators()) {
+            auto const& op = ref.get();
+            if (op.type == WINDOW_INDEX) {
+              index = &op.Cast<sirius::op::sirius_physical_window_index>();
+            }
+            if (op.type == WINDOW_ENDPOINT_ROUTE) {
+              route = &op.Cast<sirius::op::sirius_physical_window_endpoint>();
+            }
+            if (op.type == WINDOW_ENDPOINT_REPLY) {
+              reply = &op.Cast<sirius::op::sirius_physical_window_endpoint>();
+            }
+          }
+        }
+        REQUIRE(index);
+        REQUIRE(route);
+        REQUIRE(reply);
+        engine.execute();
+        auto const ranges = index->range_index()->descriptors();
+        REQUIRE(ranges.size() > 1);
+        for (auto const& range : ranges) {
+          REQUIRE(range.first_key.size() == (key.empty() ? 1 : 2));
+          if (key == "gi") { CHECK(std::get<__int128_t>(range.first_key[0].value) == 7); }
+          if (key == "gs") { CHECK(std::get<std::string>(range.first_key[0].value) == "constant"); }
+          if (key == "gn") { CHECK(range.first_key[0].is_null()); }
+        }
+        CHECK(route->transfers().remote_payloads > 0);
+        CHECK(reply->transfers().remote_payloads > 0);
+      },
+      scope.query_id());
+    std::move(scope).finish();
+  }
+  run_ok("RESET max_sort_partition_bytes");
+  run_ok("RESET sort_sample_bytes");
+}
+
+TEST_CASE_METHOD(WindowFixture,
+                 "displaced ROWS sends clipped and remote ordinal intervals",
+                 "[integration][gpu_execution][window_sql][displaced_window]")
+{
+  run_ok("SET max_sort_partition_bytes=1024");
+  run_ok("SET sort_sample_bytes=1024");
+  for (auto const* bounds : {"UNBOUNDED PRECEDING AND 100 PRECEDING",
+                             "UNBOUNDED PRECEDING AND 100 FOLLOWING",
+                             "100 PRECEDING AND UNBOUNDED FOLLOWING",
+                             "100 FOLLOWING AND UNBOUNDED FOLLOWING"}) {
+    compare_window(
+      "SELECT id, count(*) OVER w1, count(v) OVER w1, sum(v) OVER w1, avg(v) OVER w1 "
+      "FROM w WINDOW w1 AS (PARTITION BY p, id % 2 ORDER BY id DESC ROWS BETWEEN " +
+        std::string(bounds) + ")",
+      {4});
+  }
+  compare_window(
+    "SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND "
+    "10000 FOLLOWING) FROM w");
+  auto const context = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context);
+  duckdb::SiriusContext::StandaloneQueryScope scope(*context, *con->context, "displaced_rows_plan");
+  sirius::test::with_initialized_engine(
+    *con,
+    "SELECT count(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 100 PRECEDING) FROM w",
+    [](sirius::sirius_engine& engine) {
+      using enum sirius::op::SiriusPhysicalOperatorType;
+      std::map<sirius::op::SiriusPhysicalOperatorType, std::size_t> counts;
+      for (auto const& pipe : engine.new_scheduled) {
+        for (auto const& ref : pipe->get_operators()) {
+          ++counts[ref.get().type];
+        }
+      }
+      CHECK(counts[WINDOW_ENDPOINT_ROUTE] == 1);
+      CHECK(counts[WINDOW_ENDPOINT_REPLY] == 1);
+      CHECK(counts[WINDOW_GHOST_SLICE] == 0);
+    },
+    scope.query_id());
+  std::move(scope).finish();
   run_ok("RESET max_sort_partition_bytes");
   run_ok("RESET sort_sample_bytes");
 }

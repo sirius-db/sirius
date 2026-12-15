@@ -279,6 +279,8 @@ std::vector<descent_step> descent_steps(sirius::op::sirius_physical_operator con
     case SiriusPhysicalOperatorType::SORT_KEY_SAMPLE:
     case SiriusPhysicalOperatorType::WINDOW_INDEX:
     case SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE:
+    case SiriusPhysicalOperatorType::WINDOW_ENDPOINT_ROUTE:
+    case SiriusPhysicalOperatorType::WINDOW_ENDPOINT_REPLY:
     case SiriusPhysicalOperatorType::GPU_VALUES:
     case SiriusPhysicalOperatorType::GENERATOR:
     case SiriusPhysicalOperatorType::GPU_SCAN:

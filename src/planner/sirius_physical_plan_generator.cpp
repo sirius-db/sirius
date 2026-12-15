@@ -92,6 +92,7 @@
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "op/sirius_physical_union.hpp"
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_endpoint.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
@@ -2164,8 +2165,9 @@ void insert_gpu_pipeline_operators_recursive(
           sirius::planner::sort_exchange_options::from(op_params,
                                                        sirius::op::split_equal_keys::no));
       } else if (window.input_exchange() == sirius::op::window_exchange::sorted_full_key) {
-        auto range_index = std::make_shared<sirius::op::window_range_index>();
-        auto const& plan = *window.framed_plan();
+        auto range_index     = std::make_shared<sirius::op::window_range_index>();
+        auto const& plan     = *window.framed_plan();
+        auto const displaced = sirius::op::select_displaced_window_frame(plan);
         bool const carries =
           std::any_of(plan.frames.begin(), plan.frames.end(), sirius::op::can_use_window_carry);
         auto indexed_sort = sirius::planner::build_window_sort_exchange(
@@ -2177,7 +2179,27 @@ void insert_gpu_pipeline_operators_recursive(
                                                        sirius::op::split_equal_keys::yes),
           range_index,
           window.restore_key_types(),
-          carries ? std::optional{plan} : std::nullopt);
+          carries || displaced ? std::optional{plan} : std::nullopt);
+        if (displaced) {
+          using endpoint = sirius::op::sirius_physical_window_endpoint;
+          auto route     = duckdb::make_uniq<endpoint>(window.prepared_types(),
+                                                   slot->estimated_cardinality,
+                                                   plan,
+                                                   range_index,
+                                                   *displaced,
+                                                   endpoint::phase::route);
+          auto reply     = duckdb::make_uniq<endpoint>(window.prepared_types(),
+                                                   slot->estimated_cardinality,
+                                                   plan,
+                                                   range_index,
+                                                   *displaced,
+                                                   endpoint::phase::reply);
+          route->children.push_back(std::move(indexed_sort));
+          reply->children.push_back(std::move(route));
+          window.use_endpoint_replies(range_index);
+          slot->children[0] = std::move(reply);
+          break;
+        }
         auto ghost_plan = plan;
         if (carries) {
           std::erase_if(ghost_plan.frames, sirius::op::can_use_window_carry);

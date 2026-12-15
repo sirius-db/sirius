@@ -17,9 +17,16 @@
 #include "op/sirius_physical_window_index.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "op/key_preparation.hpp"
+#include "op/sirius_physical_window_endpoint.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/utilities/error.hpp>
+
+#include <array>
 #include <stdexcept>
 #include <utility>
 
@@ -48,6 +55,11 @@ sirius_physical_window_index::sirius_physical_window_index(
   }
   if (!_restore_key_types.empty() && _restore_key_types.size() != _key_columns.size()) {
     throw std::invalid_argument("[sirius_physical_window_index] restore_key_types length mismatch");
+  }
+  if (_carry_plan && _key_spec.group_count() != 0) {
+    auto const frame = select_displaced_window_frame(*_carry_plan);
+    _capture_range_extrema =
+      frame && std::holds_alternative<framed_window_plan::range_endpoint>(frame->finite);
   }
 }
 
@@ -97,6 +109,34 @@ std::unique_ptr<operator_data> sirius_physical_window_index::execute(
   if (_carry_plan) {
     descriptor.boundary_states =
       summarize_window_boundaries(*_carry_plan, descriptor, table, stream, mr);
+  }
+  auto const& edges = descriptor.boundary_states;
+  if (_capture_range_extrema && edges.first_group_end != rows) {
+    std::array<cudf::size_type, 2> const positions{edges.first_group_end - 1,
+                                                   edges.last_group_begin};
+    auto map = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                         positions.size(),
+                                         cudf::mask_state::UNALLOCATED,
+                                         stream,
+                                         mr);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(map->mutable_view().data<cudf::size_type>(),
+                                  positions.data(),
+                                  sizeof(positions),
+                                  cudaMemcpyHostToDevice,
+                                  stream.get()));
+    auto keys  = cudf::gather(cudf::table_view{{table.column(_key_columns.back())}},
+                             map->view(),
+                             cudf::out_of_bounds_policy::DONT_CHECK,
+                             stream,
+                             mr);
+    auto order = keys->view().column(0);
+    std::unique_ptr<cudf::column> restored;
+    if (!_restore_key_types.empty() && _restore_key_types.back()) {
+      restored = restore_prepared_key(order, *_restore_key_types.back(), stream, mr);
+      if (restored) { order = restored->view(); }
+    }
+    descriptor.inner_order_keys.emplace(extract_key_cell(order, 0, stream, mr),
+                                        extract_key_cell(order, 1, stream, mr));
   }
   _range_index->record(std::move(descriptor));
 
