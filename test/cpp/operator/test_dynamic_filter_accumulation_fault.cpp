@@ -16,6 +16,7 @@
 
 #include "dynamic_filter_accumulation_test_utils.hpp"
 #include "memory/peer_islands.hpp"
+#include "op/dynamic_filter/detail/union_plan.hpp"
 #include "op/dynamic_filter/dynamic_filter_replica_reservation.hpp"
 #include "utils/cuda_status_fault.hpp"
 
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -223,9 +225,28 @@ TEST_CASE("a held upload does not stop the other islands' uploads or the next do
                                fixture.gpu(0).get_default_allocator());
     REQUIRE(injection.consumed());
     REQUIRE_FALSE(injection.invalid_join());
-    // While it was held: island 0's second upload, the other two islands' uploads, and later
-    // chunks' downloads and uploads.
-    REQUIRE(injection.submissions_during_delay() >= 5);
+    auto const delayed  = injection.delayed_stream();
+    auto const activity = injection.copy_batch_activity();
+    REQUIRE(delayed != nullptr);
+    std::size_t download_streams               = 0;
+    std::size_t unblocked_download_streams     = 0;
+    std::size_t unblocked_other_upload_streams = 0;
+    for (auto const& entry : activity) {
+      if (entry.before_match > 0) {
+        // Batches 0..2 are the three islands' chunk-0 downloads, on dedicated download streams.
+        REQUIRE(entry.stream != delayed);
+        REQUIRE(entry.before_match == 1);
+        ++download_streams;
+        if (entry.during_delay_unblocked > 0) { ++unblocked_download_streams; }
+      } else if (entry.stream != delayed && entry.during_delay_unblocked > 0) {
+        ++unblocked_other_upload_streams;
+      }
+    }
+    REQUIRE(download_streams == 3);
+    // While island 0's upload is held, all three islands submit next-chunk downloads without
+    // waiting on it and both other islands submit their uploads.
+    REQUIRE(unblocked_download_streams == 3);
+    REQUIRE(unblocked_other_upload_streams == 2);
   }
   REQUIRE(published);
   REQUIRE(published->crossed_host);
@@ -300,13 +321,41 @@ TEST_CASE(
 }
 
 namespace {
+enum class skip_origin : std::uint8_t { ABSOLUTE, STAGE3_PEER_COPY };
+
 /// A failure of one transfer stage on a machine whose GPUs form several islands.
 struct island_failure {
   fault::operation operation;
   std::size_t skip;
   bool refuse_root_scratch;
   char const* stage;
+  skip_origin origin = skip_origin::ABSOLUTE;
 };
+
+struct peer_copy_counts {
+  std::size_t stage1 = 0;
+  std::size_t stage3 = 0;
+};
+
+/// Counts Stage 1 and Stage 3 peer copies when every GPU in @p islands contributes @p total_chunks
+/// chunks across at least two islands.
+[[nodiscard]] peer_copy_counts count_peer_copies(std::span<std::uint8_t const> islands,
+                                                 std::size_t total_chunks)
+{
+  auto const contributed = std::make_unique<bool[]>(islands.size());
+  std::fill_n(contributed.get(), islands.size(), true);
+  auto const plan =
+    sirius::op::detail::union_plan::make(islands, {contributed.get(), islands.size()}, 0);
+  peer_copy_counts counts;
+  for (auto const& island : plan.islands) {
+    if (island.members.size() < 2) { continue; }
+    for (std::size_t chunk = 0; chunk < total_chunks; ++chunk) {
+      counts.stage1 += island.sources_for(island.owner(chunk)).size();
+    }
+    counts.stage3 += total_chunks * (island.members.size() - 1);
+  }
+  return counts;
+}
 }  // namespace
 
 TEST_CASE("a fault in any stage of a publication over several islands is joined and cleaned up",
@@ -317,22 +366,22 @@ TEST_CASE("a fault in any stage of a publication over several islands is joined 
     WARN("island fault test needs 3 GPUs, " << devices << " visible; skipping");
     return;
   }
-  auto const point =
-    GENERATE(island_failure{fault::copy_peer, 0, false, "stage-1 ingress"},
-             island_failure{fault::copy_peer, 1, false, "second stage-1 ingress"},
-             island_failure{fault::copy_peer, 15, false, "stage-3 fan-out"},
-             island_failure{fault::wait_event, 0, false, "source ready"},
-             island_failure{fault::wait_event, 7, false, "stage-1 merge"},
-             island_failure{fault::wait_event, 25, false, "later chunk"},
-             island_failure{fault::record_event, 0, false, "source ready"},
-             island_failure{fault::record_event, 9, false, "settled"},
-             island_failure{fault::record_event, 20, false, "later chunk"},
-             island_failure{fault::enqueue_copy_batch, 0, false, "download"},
-             island_failure{fault::enqueue_copy_batch, 4, false, "upload"},
-             island_failure{fault::enqueue_copy_batch, 9, false, "later chunk"},
-             island_failure{fault::synchronize_event, 0, true, "degraded host OR, first chunk"},
-             island_failure{fault::synchronize_event, 5, true, "degraded host OR, later chunk"},
-             island_failure{fault::synchronize_stream_unjoined, 0, false, "final wait"});
+  auto const point = GENERATE(
+    island_failure{fault::copy_peer, 0, false, "stage-1 ingress"},
+    island_failure{fault::copy_peer, 1, false, "second stage-1 ingress"},
+    island_failure{fault::copy_peer, 3, false, "stage-3 fan-out", skip_origin::STAGE3_PEER_COPY},
+    island_failure{fault::wait_event, 0, false, "source ready"},
+    island_failure{fault::wait_event, 7, false, "stage-1 merge"},
+    island_failure{fault::wait_event, 25, false, "later chunk"},
+    island_failure{fault::record_event, 0, false, "source ready"},
+    island_failure{fault::record_event, 9, false, "settled"},
+    island_failure{fault::record_event, 20, false, "later chunk"},
+    island_failure{fault::enqueue_copy_batch, 0, false, "download"},
+    island_failure{fault::enqueue_copy_batch, 4, false, "upload"},
+    island_failure{fault::enqueue_copy_batch, 9, false, "later chunk"},
+    island_failure{fault::synchronize_event, 0, true, "degraded host OR, first chunk"},
+    island_failure{fault::synchronize_event, 5, true, "degraded host OR, later chunk"},
+    island_failure{fault::synchronize_stream_unjoined, 0, false, "final wait"});
   CAPTURE(devices, point.operation, point.skip, point.refuse_root_scratch, point.stage);
   acc::fixture fixture({.devices = static_cast<std::size_t>(std::min(devices, 4))});
   auto const count = fixture.spaces.size();
@@ -356,7 +405,9 @@ TEST_CASE("a fault in any stage of a publication over several islands is joined 
     WARN("GPUs 0 and 1 lack mutual pool access for multi-island peer+host fault test; skipping");
     return;
   }
-  auto builder = acc::make_builder(fixture, acc::bloom_geometry(2'097'153), 2, islands);
+  constexpr std::size_t keys = 2;
+  auto const geometry        = acc::bloom_geometry(2'097'153, keys);
+  auto builder               = acc::make_builder(fixture, geometry, keys, islands);
   std::vector<acc::batch_ptr> batches;
   for (std::size_t device = 0; device < count; ++device) {
     batches.push_back(
@@ -373,8 +424,15 @@ TEST_CASE("a fault in any stage of a publication over several islands is joined 
   if (point.refuse_root_scratch) {
     refusing_task.emplace(fixture.gpu(0), 256, stream, acc::task_reservation::beyond::REFUSED);
   }
+  auto skip = point.skip;
+  if (point.origin == skip_origin::STAGE3_PEER_COPY) {
+    auto const peer_counts = count_peer_copies(islands, keys * geometry.chunks_per_key());
+    REQUIRE(peer_counts.stage3 > 0);
+    skip = peer_counts.stage1 + std::min(point.skip, peer_counts.stage3 - 1);
+  }
+  CAPTURE(skip);
   {
-    fault injection{point.operation, cudaErrorInvalidValue, point.skip};
+    fault injection{point.operation, cudaErrorInvalidValue, skip};
     try {
       (void)builder.finish(rmm::cuda_device_id{0},
                            stream,
