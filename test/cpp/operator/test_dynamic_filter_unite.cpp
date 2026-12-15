@@ -22,7 +22,6 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -288,9 +287,9 @@ TEST_CASE("the workspace after device scratch is refused, spelled out",
 
   SECTION("refused root scratch moves the root's pair to the host; the other pair still merges")
   {
-    auto refusing_task = ut::acquire_refusing_root_scratch(fixture, 0);
+    auto refusing_task = data.acquire_refusing_root_scratch(0);
     REQUIRE(refusing_task);
-    report        = data.unite(pairs, 0b1111, 0, refusing_task->allocator());
+    report        = data.unite(pairs, 0b1111, 0);
     scratch_bytes = {0, 0, scratch, scratch};
   }
   SECTION("a refused scratch lease on the other pair moves only that pair to the host")
@@ -302,9 +301,9 @@ TEST_CASE("the workspace after device scratch is refused, spelled out",
   }
   SECTION("refused Stage 2 scratch on separate GPUs combines on the host with zero device scratch")
   {
-    auto refusing_task = ut::acquire_refusing_root_scratch(fixture, 0);
+    auto refusing_task = data.acquire_refusing_root_scratch(0);
     REQUIRE(refusing_task);
-    report              = data.unite(separate, 0b1111, 0, refusing_task->allocator());
+    report              = data.unite(separate, 0b1111, 0);
     expected_islands    = 4;
     expected_inputs     = 4;
     expected_window     = 2;
@@ -415,12 +414,8 @@ TEST_CASE("unite stays exact when device scratch and pinned memory are refused t
     data.reset(mask, std::chrono::microseconds{500});
     auto const baseline = fixture.allocated_bytes();
     auto refusing_task =
-      (refuse & 1U) != 0 ? ut::acquire_refusing_root_scratch(fixture, root) : std::nullopt;
-    std::optional<rmm::device_async_resource_ref> scratch;
-    if ((refuse & 1U) != 0) {
-      REQUIRE(refusing_task);
-      scratch = refusing_task->allocator();
-    }
+      (refuse & 1U) != 0 ? data.acquire_refusing_root_scratch(root) : std::nullopt;
+    if ((refuse & 1U) != 0) { REQUIRE(refusing_task); }
     std::optional<union_report> report;
     {
       std::vector<decltype(fixture.gpu(0).make_reservation_or_null(0))> hogs;
@@ -439,7 +434,7 @@ TEST_CASE("unite stays exact when device scratch and pinned memory are refused t
         taken = host->allocate_multiple_blocks(host->get_available_memory() - 5 * slot);
       }
       auto const host_before = host->get_total_allocated_bytes();
-      report                 = data.unite(pairs, mask, root, scratch);
+      report                 = data.unite(pairs, mask, root);
       CHECK(host->get_total_allocated_bytes() == host_before);
     }
     refusing_task.reset();

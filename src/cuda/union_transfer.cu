@@ -29,6 +29,7 @@
  */
 
 #include "cuda/device_copy_batch.hpp"
+#include "memory/held_gpu_memory.hpp"
 #include "memory/runtime_stream_pool.hpp"
 
 #include <rmm/cuda_device.hpp>
@@ -70,6 +71,7 @@ namespace sirius::op::detail {
 
 namespace {
 
+using sirius::memory::held_gpu_memory;
 using stream_lease = sirius::memory::runtime_stream_pool::lease;
 
 /**
@@ -249,8 +251,8 @@ struct device_workspace {
   cudaStream_t ingress = nullptr;             ///< Carries Stage 1 peer copies into @c scratch
   std::optional<stream_lease> download;       ///< Owner-to-host transfer stream
   std::optional<stream_lease> upload;         ///< Host-to-owner transfer stream
-  std::optional<scoped_replica_reservation> scratch_lease;  ///< Absent for root
-  std::unique_ptr<rmm::device_buffer> scratch;  ///< Shared by Stage 1 and Stage 2 GPU-OR
+  std::optional<held_gpu_memory::scope> scratch_lease;  ///< Absent for root
+  std::unique_ptr<rmm::device_buffer> scratch;          ///< Shared by Stage 1 and Stage 2 GPU-OR
 
   /**
    * @brief Constructs an empty workspace bound to CUDA device @p gpu
@@ -639,6 +641,20 @@ class union_run {
   }
 
   /**
+   * @brief Restores caller accounting before abandoning an unjoined workspace
+   *
+   * Live scratch remains charged to each allocator's total after its scope ends.
+   */
+  void detach_scratch_reservations() noexcept
+  {
+    for (auto& entry : _islands) {
+      for (auto& m : entry.members) {
+        m.ws.scratch_lease.reset();
+      }
+    }
+  }
+
+  /**
    * @brief Moves out the completed @c union_report
    *
    * @return Report summarizing islands, workspace sizes, degradation, and host-OR timings
@@ -837,11 +853,11 @@ class union_run {
           }
           alloc_stream = m.ws.upload->get();
         }
-        auto lease = scoped_replica_reservation::try_acquire(space, charge, alloc_stream);
+        auto lease = held_gpu_memory::try_charge_exact(space, charge, alloc_stream);
         if (lease) {
           m.ws.scratch_lease.emplace(std::move(*lease));
           m.ws.scratch = std::make_unique<rmm::device_buffer>(
-            bytes, alloc_stream, m.ws.scratch_lease->allocator());
+            bytes, alloc_stream, space.get_default_allocator());
         } else {
           refused = true;
         }
@@ -1715,7 +1731,8 @@ decltype(auto) join_on_failure_on_devices(std::span<device_stream const> streams
       if (synced == cudaSuccess) { continue; }
       failed_join = synced;
       (void)cudaGetLastError();
-      unjoined = unjoined || cudaStreamQuery(stream.get()) == cudaErrorNotReady;
+      // A query can also report an asynchronous error without establishing completion.
+      if (cudaStreamQuery(stream.get()) != cudaSuccess) { unjoined = true; }
       (void)cudaGetLastError();
       sirius::log::log_noexcept([&] {
         SIRIUS_LOG_ERROR("[join_on_failure] host join after a failure failed on GPU {}: {}",
@@ -1782,6 +1799,7 @@ std::optional<union_report> unite(union_request const& request)
     });
   } catch (unjoined_gpu_work const&) {
     // Unfinished work may still touch the workspace: never free it or reuse its streams.
+    run->detach_scratch_reservations();
     (void)run.release();
     throw;
   }
