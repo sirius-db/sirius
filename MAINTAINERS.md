@@ -7,7 +7,7 @@
 | Amin Aramoon | NVIDIA | aminaramoon |
 | James Bourbeau | NVIDIA | jrbourbeau |
 | Matthijs Brobbel | NVIDIA | mbrobbel |
-| Abel Brown | NVIDIA | infblueocean |
+| Abel Brown | NVIDIA | abelatnvidia |
 | Jiang Cao | NVIDIA | giancao |
 | Pradeep Garigipati | NVIDIA | 9prady9 |
 | Joost Hoozemans | NVIDIA | joosthooz |
