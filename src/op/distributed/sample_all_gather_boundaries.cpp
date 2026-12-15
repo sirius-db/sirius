@@ -105,7 +105,8 @@ struct merge_load {
   {
     local_rows += source.local_rows * fraction;
     observed_rows += source.observed_rows * fraction;
-    // Any one unfinished sender could hold all the rows still missing from the cluster plan.
+    // Any one unfinished sender could hold more than its equal share of the rows still missing
+    // from the cluster plan (uncounted_rows_share()).
     unread_rows = std::max(unread_rows, source.unread_rows * fraction);
     local_bytes += source.local_bytes * fraction;
     expected_bytes += source.expected_bytes * fraction;
@@ -126,9 +127,11 @@ merge_load sender_load(exchange::input_estimate const& input,
     input.local.bytes + static_cast<long double>(shares.unread_bytes_by_sender[sender]);
   auto const expected_bytes =
     std::max<long double>(shared_bytes, own_sort_input(input, shares).bytes);
+  auto const unread =
+    reading ? uncounted_rows_share(shares.unobserved_plan_rows, shares.reading) : std::uint64_t{0};
   return {input.local.rows / row_budget,
           input.observed_rows.value_or(input.local.rows) / row_budget,
-          reading ? shares.unobserved_plan_rows / row_budget : 0,
+          unread / row_budget,
           bytes(input.local.bytes),
           bytes(expected_bytes)};
 }

@@ -35,6 +35,23 @@ namespace sirius::op {
 //! own run is not held to this.
 inline constexpr std::size_t max_estimated_sort_ranges = 1024;
 
+//! The equal shares, of the plan's rows that no worker has counted, that a worker still reading
+//! is sized for. An equal share cannot bound what one worker holds or receives, and sizing every
+//! worker for all of those rows gives each the ranges of the whole sort. A range is sized for
+//! half of cuDF's row limit (max_sort_rows_per_range), so a worker sized for two shares takes
+//! four before one of its ranges passes that limit.
+inline constexpr std::uint64_t uncounted_rows_margin = 2;
+
+//! Of @p uncounted rows, which only the @p reading workers that had not read all of their input
+//! can still read, what one of those workers is sized for: its equal share, rounded up, times
+//! uncounted_rows_margin, and no more than all of them.
+inline std::uint64_t uncounted_rows_share(std::uint64_t uncounted, std::size_t reading)
+{
+  auto const workers = std::max<std::uint64_t>(1, reading);
+  auto const share   = uncounted / workers + (uncounted % workers == 0 ? 0 : 1);
+  return share > uncounted / uncounted_rows_margin ? uncounted : share * uncounted_rows_margin;
+}
+
 //! Whether the sender of @p input had not read all of its input: what it expects in all is then
 //! the planner's estimate, which covers every worker.
 inline bool has_planner_estimate(exchange::input_estimate const& input)
@@ -80,6 +97,8 @@ struct sort_input_shares {
   __uint128_t counted_bytes = 0;
   //! Rows of the largest cluster plan left after subtracting only rows actually read.
   std::uint64_t unobserved_plan_rows = 0;
+  //! The workers that had not read all of their input. Only they can still read those rows.
+  std::size_t reading = 0;
   //! The most rows any estimate gives for all workers: a worker's own, or the plan's.
   __uint128_t most_rows = 0;
 };
@@ -158,12 +177,11 @@ inline sort_input_shares share_sort_input(std::span<exchange::input_estimate con
   std::uint64_t most_planned  = 0;
   std::size_t planners        = 0;
   __uint128_t observed_rows   = 0;
-  bool still_reading          = false;
   sort_input_shares shares;
   shares.unread_bytes_by_sender.resize(inputs.size());
   for (auto const& estimate : inputs) {
     observed_rows += estimate.observed_rows.value_or(estimate.local.rows);
-    still_reading |= has_planner_estimate(estimate) || estimate.observed_rows.has_value();
+    if (has_planner_estimate(estimate) || estimate.observed_rows.has_value()) { ++shares.reading; }
     bytes += estimate.local.bytes;
     rows += estimate.local.rows;
     if (estimate.planner.rows > 0) {
@@ -175,7 +193,7 @@ inline sort_input_shares share_sort_input(std::span<exchange::input_estimate con
     }
   }
   auto const plan = std::max(plan_rows, most_planned);
-  if (still_reading && plan > observed_rows) {
+  if (shares.reading > 0 && plan > observed_rows) {
     shares.unobserved_plan_rows = static_cast<std::uint64_t>(plan - observed_rows);
   }
   shares.counted_rows  = rows;
@@ -244,10 +262,12 @@ inline exchange::input_size own_sort_input(exchange::input_estimate const& own,
  * share of all of it. The count covers both, for the rows and for the bytes.
  *
  * What the rows alone need is kept before all else: a range above cuDF's row limit cannot be
- * merged. A worker still reading is sized for every row no worker has counted
- * from the cluster plan, as a sort in one process is, because an estimate of all workers
- * cannot bound the rows of one. For its bytes, which a range may exceed, it takes its expected
- * part (own_sort_input()).
+ * merged. Of the cluster plan's rows that no worker has counted, a worker still reading is sized
+ * for uncounted_rows_share(): twice its equal share among the workers still reading. An
+ * estimate of all workers cannot bound the rows of one, and sized for all of those rows every
+ * worker would keep the ranges of the whole sort. A worker that holds or receives more than four
+ * such shares has a range above the row limit. For its bytes, which a range may exceed, it takes
+ * its expected part (own_sort_input()).
  *
  * What the workers read, measured or projected from their own runs asks for its ranges in
  * full. What only a planner estimate promises asks for no more than
@@ -302,11 +322,15 @@ inline std::size_t size_own_sort_ranges(sort_input_shares const& shares,
     return std::max(counted, std::min(estimated, max_estimated_sort_ranges));
   };
 
-  // The rows: this worker's own, and an equal share of all of them.
-  auto const own_plan_rows = reading || own.observed_rows
-                               ? memory::saturating_add(own.observed_rows.value_or(own.local.rows),
-                                                        shares.unobserved_plan_rows)
-                               : own.local.rows;
+  // The rows: this worker's own, and an equal share of all of them. Its own, while it is still
+  // reading, are what its estimate expects or its part of the rows no worker has counted.
+  auto const own_plan_rows =
+    reading || own.observed_rows
+      ? std::max<std::uint64_t>(
+          own_sort_input(own, shares).rows,
+          memory::saturating_add(own.observed_rows.value_or(own.local.rows),
+                                 uncounted_rows_share(shares.unobserved_plan_rows, shares.reading)))
+      : own.local.rows;
   auto const needed =
     asked(std::max(by_rows(share_of(shares.counted_rows)), by_rows(own.local.rows)),
           std::max(by_rows(share_of(shares.most_rows)), by_rows(own_plan_rows)));

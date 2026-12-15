@@ -384,8 +384,13 @@ It is used three ways:
   the fraction it receives at each end of the interval.
 
   A sender with a local runtime projection reports its observed row count separately.
-  After subtracting observed rows from the largest cluster estimate, the unread rows could
-  all belong to the unfinished sender with the greatest share at a key. For bytes the
+  After subtracting observed rows from the largest cluster estimate, only the workers still
+  reading can read the rows that are left. Each of them is sized for twice its equal share of
+  those rows (`uncounted_rows_share()`): for its own input, and as the unfinished sender with
+  the greatest share at a key. An equal share cannot bound what one worker holds or receives,
+  and sized for all of those rows every worker would keep the ranges of the whole sort. A
+  partition is sized for half of cuDF's row limit, so a worker that holds or receives more than
+  four shares has a partition above that limit, which fails in the merge. For bytes the
   receiver carries each sender's contribution to the plan-adjusted byte total into the
   key interval receiving its data. A higher sender-specific projection also counts. It expresses
   both amounts in partitions at the applicable limit and cuts at equal intervals of that
