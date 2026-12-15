@@ -129,10 +129,11 @@ bool exchange_service::end_query(distributed_query_id query, std::exception_ptr 
   {
     std::lock_guard lock{_mutex};
     if (retired(query)) { return false; }
-    receivers = _registry.fail(execution_of(query), error);
+    receivers = _registry.fail(execution_of(query), error, [&] {
+      // Cleanup waits for senders blocked on room in the transport.
+      if (_transport) { _transport->cancel(query); }
+    });
     if (!receivers) { return false; }
-    // Senders of this query waiting for room in the transport stop waiting: cleanup waits for them.
-    if (_transport) { _transport->cancel(query); }
   }
   stream_registry::tell(*receivers, error);
   return true;
@@ -158,8 +159,12 @@ void exchange_service::shutdown()
   std::shared_ptr<transport> stopped;
   {
     std::lock_guard lock{_mutex};
-    _registry.shut_down(std::make_exception_ptr(
-      sirius::internal_exception("exchange: shut down with the Sirius context")));
+    auto error = _registry.failure();
+    if (!error) {
+      error = std::make_exception_ptr(
+        sirius::internal_exception("exchange: shut down with the Sirius context"));
+    }
+    _registry.shut_down(std::move(error));
     stopped = std::move(_transport);
   }
   // Outside the lock: the engine thread calls back into this service until it is joined. A

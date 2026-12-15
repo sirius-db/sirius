@@ -20,6 +20,8 @@
 #include "exchange/messages.hpp"
 #include "exchange/stream_key.hpp"
 
+#include <absl/functional/function_ref.h>
+
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -108,11 +110,15 @@ class stream_registry {
   // local execution coordinator).
 
   /// Fails @p execution with @p error: drops what its inboxes hold, and a receiver attached later
-  /// is told on attach. @return the receivers attached now, to tell(); none when it had already
-  /// failed, was forgotten, or was retired.
+  /// is told on attach. Calls @p cancel_senders under the lock on the first failure, before
+  /// allocating the receiver snapshot. It must not re-enter the registry or call receivers.
+  /// @return the receivers attached now, to tell(); none when it had already failed, was
+  /// forgotten, or was retired.
   /// @throws sirius::invalid_input_exception when @p error is null.
-  [[nodiscard]] std::optional<std::vector<receiver>> fail(execution_id execution,
-                                                          std::exception_ptr error);
+  [[nodiscard]] std::optional<std::vector<receiver>> fail(
+    execution_id execution,
+    std::exception_ptr error,
+    absl::FunctionRef<void()> cancel_senders = [] {});
   /// Fails every execution: accepts no new arrivals, and a receiver attached later is told the
   /// first failure on attach (after any events already held before the failure).
   /// @return every receiver attached now, to tell().

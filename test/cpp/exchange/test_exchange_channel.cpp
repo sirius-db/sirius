@@ -24,6 +24,7 @@
 #include "exchange/stream_key.hpp"
 #include "exchange/stream_registry.hpp"
 #include "sirius/exception.hpp"
+#include "utils/host_allocation_fault.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -594,6 +596,92 @@ TEST_CASE("a failed channel wakes a sender blocked waiting for transport room",
   CHECK_THAT(there_err->message,
              Catch::Matchers::ContainsSubstring("query 8 failed on worker 0: channel failure"));
   CHECK(here->snapshot().size() == 1);
+}
+
+TEST_CASE("abort wakes a blocked sender even if collecting receivers runs out of memory",
+          "[.][host_allocation_fault][exchange_allocation_fault]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  using namespace std::chrono_literals;
+  REQUIRE(fault::available());
+  services c(2, loopback_hub::options{}, /*host=*/nullptr, {.max_queued_bytes = 64 * KiB});
+
+  // Count through cancellation and a one-receiver snapshot, stopping before peer notification.
+  // With two receivers the same ordinal hits vector growth in either order: the first allocation
+  // if cancellation comes first, the second if cancellation was deferred until after the snapshot.
+  struct probe : recorder {
+    std::optional<fault> counter;
+    std::size_t ordinal = 0;
+    void on_error(std::exception_ptr) override
+    {
+      if (counter) { ordinal = counter->stop(); }
+    }
+  };
+  auto count = std::make_shared<probe>();
+  c[0].attach(make_stream_id(6, 1), count);
+  count->counter.emplace(fault::every_allocation_scope, 0);
+  c[0].abort(6, "failed");
+  c[0].detach(make_stream_id(6, 1));
+  count->counter.reset();
+  REQUIRE(count->ordinal > 0);
+
+  auto const stream = make_stream_id(8, 1);
+  c[0].attach(stream, std::make_shared<recorder>());
+  c[0].attach(make_stream_id(8, 2), std::make_shared<recorder>());
+  auto first  = gpu_batch(sample_table(30'000));
+  auto second = gpu_batch(sample_table(30'001));
+  std::future<void> blocked;
+  {
+    auto const hold = hold_gpu();
+    c[0].send(make_stream_id(7, 1), 1, std::move(first));
+    blocked = std::async(std::launch::async, [&] { c[0].send(stream, 1, std::move(second)); });
+    // Only the second sender can hold query 8. It has passed the early cancellation check
+    // and cannot queue its batch until query 7 gets its credits back.
+    auto const deadline = std::chrono::steady_clock::now() + 30s;
+    while (c[0].wait_sent(8, 0ms) && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE_FALSE(c[0].wait_sent(8, 0ms));
+    REQUIRE(blocked.wait_for(0ms) == std::future_status::timeout);
+    auto abort = [&] {
+      fault injection(fault::every_allocation_scope, count->ordinal);
+      c[0].abort(8, "failed");
+    };
+    REQUIRE_THROWS_AS(abort(), std::bad_alloc);
+    REQUIRE(blocked.wait_for(5s) == std::future_status::ready);
+    CHECK_THROWS_WITH(blocked.get(),
+                      Catch::Matchers::ContainsSubstring("query 8 failed on worker 0: failed"));
+    CHECK_FALSE(c[0].wait_sent(7, 0ms));
+  }
+  CHECK(c[0].wait_sent(7, 30s));
+}
+
+TEST_CASE("shutdown after transport failure needs no new shutdown exception",
+          "[.][host_allocation_fault][exchange_allocation_fault]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  services c(2, {.fail_after_writes = 0});
+  auto const stream = make_stream_id(1, 1);
+  auto probe        = std::make_shared<recorder>();
+  c[0].attach(stream, probe);
+  try {
+    c[0].send(stream, 1, key_batch(0));
+  } catch (sirius::internal_exception const&) {
+    // The engine can report the failed write before send() returns.
+  }
+  REQUIRE(probe->wait_for(1).front().what == recorder::kind::error);
+  {
+    fault injection(fault::every_allocation_scope, 1);
+    c[0].shutdown();
+    c[0].shutdown();
+    auto const allocations = injection.stop();
+    CHECK(allocations == 0);
+  }
+  auto late = std::make_shared<recorder>();
+  c[0].attach(stream, late);
+  CHECK_THAT(late->wait_for(1).front().message,
+             Catch::Matchers::ContainsSubstring("restart every worker"));
 }
 
 TEST_CASE("a channel over an exchange service refuses a stream it cannot carry",

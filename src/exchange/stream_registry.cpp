@@ -171,13 +171,15 @@ void stream_registry::end(stream_key const& key, input_estimate input)
 }
 
 std::optional<std::vector<stream_registry::receiver>> stream_registry::fail(
-  execution_id execution, std::exception_ptr error)
+  execution_id execution, std::exception_ptr error, absl::FunctionRef<void()> cancel_senders)
 {
   if (!error) { throw sirius::invalid_input_exception("exchange: null error"); }
   std::lock_guard lock{_mutex};
   if (ended_locked(execution) || !_failed.emplace(execution, std::move(error)).second) {
     return std::nullopt;
   }
+  // A retry will see the recorded failure even if growing the snapshot throws.
+  cancel_senders();
   std::vector<receiver> receivers;
   for (auto const& [key, r] : _receivers) {
     if (key.execution == execution) { receivers.emplace_back(key, r); }

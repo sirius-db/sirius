@@ -185,6 +185,7 @@ TEST_CASE("what arrives before a receiver attaches is replayed in order on attac
       inner->notify(peer, std::move(notification));
     }
     void poll(std::vector<fabric_notification>& out) override { inner->poll(out); }
+    void progress_shutdown() override { inner->progress_shutdown(); }
   };
 
   std::mutex notify_mu;
