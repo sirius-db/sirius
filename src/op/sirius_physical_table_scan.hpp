@@ -194,6 +194,8 @@ class sirius_physical_table_scan : public sirius_physical_operator {
   bool host_export_available            = true;
   std::optional<scan::pre_decline> pre_declined;
   std::optional<scan::iceberg_delete_inventory> delete_inventory;
+  //! Set by the plan gate when an Iceberg scan reads a row-lineage column.
+  std::optional<scan::bound_row_lineage> row_lineage;
 
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 

@@ -49,6 +49,7 @@ if(SIRIUS_BUILD_STATIC)
             sirius_plan_native
             simpatico
             simpatico_cache_identity
+            onpair_train
             duckdb_static
             core_functions_extension
             parquet_extension

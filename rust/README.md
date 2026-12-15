@@ -16,6 +16,8 @@ crates; the existing C++ bridge lives in `sirius-ffi`.
 
 CMake uses Corrosion to build `sirius-engine` as a single Rust static library
 for libsirius. It includes the Quent telemetry bridge and `sirius-substrait`.
+The `sirius-telemetry-browser` crate is not part of the engine; it just exposes
+the Sirius analyzer to a static Quent viewer.
 
 ## Plan construction
 
@@ -91,6 +93,12 @@ Use `sirius-ffi` for the existing execution API:
 ```rust
 use sirius_ffi::SiriusContext;
 ```
+
+`SiriusContext::fragment()` returns a `Fragment`, the binding of `sirius::ffi::Fragment`: one
+plan fragment of a multi-fragment query, with declared input and output streams, `relay_from`
+between fragments and an Arrow result. A fragment keeps its engine alive and can be moved to
+another thread. Calls into one engine currently run one at a time; that is a limitation of this
+version of the binding, not a guarantee of its API.
 
 The raw C++ bridge is available through
 `sirius_ffi::bridge` and re-exported from the `sirius-ffi` crate root, including

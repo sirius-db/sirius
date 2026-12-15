@@ -14,8 +14,7 @@
  * limitations under the License.
  */
 
-#include "cudf/ast_compat.hpp"
-
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/types.hpp>
@@ -52,7 +51,7 @@ struct clear_if_matched {
 }  // anonymous namespace
 
 std::unique_ptr<cudf::column> make_anti_join_mask(
-  rmm::device_uvector<cudf::size_type> const& build_indices,
+  cudf::device_span<cudf::size_type const> build_indices,
   cudf::size_type n_rows,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
@@ -69,7 +68,7 @@ std::unique_ptr<cudf::column> make_anti_join_mask(
   return bool_col;
 }
 
-void clear_matched_rows(rmm::device_uvector<cudf::size_type> const& build_indices,
+void clear_matched_rows(cudf::device_span<cudf::size_type const> build_indices,
                         cudf::mutable_column_view mask,
                         ::cuda::stream_ref stream)
 {

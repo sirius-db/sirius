@@ -138,6 +138,28 @@ pipelineable_operator_data::forward_with_read_only_locks(std::optional<std::size
   return output;
 }
 
+std::unique_ptr<pipelineable_operator_data>
+pipelineable_operator_data::forward_with_read_only_locks(
+  std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+  std::optional<std::size_t> position) const
+{
+  auto const forwarded = get_read_only_batches();
+  std::vector<::cucascade::read_only_data_batch> handles;
+  handles.reserve(batches.size());
+  for (auto const& batch : batches) {
+    auto const it = std::find(_data_batches.begin(), _data_batches.end(), batch);
+    if (it != _data_batches.end() &&
+        static_cast<std::size_t>(it - _data_batches.begin()) < forwarded.size()) {
+      handles.push_back(forwarded[it - _data_batches.begin()]);
+    } else {
+      handles.push_back(batch->to_read_only());
+    }
+  }
+  auto output = std::make_unique<pipelineable_operator_data>(std::move(batches), position);
+  output->_read_only_data_batches = std::move(handles);
+  return output;
+}
+
 void pipelineable_operator_data::prepare_for_processing(
   const ::cucascade::memory::memory_space* requested_memory_space, ::cuda::stream_ref stream)
 {

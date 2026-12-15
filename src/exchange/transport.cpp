@@ -16,6 +16,7 @@
 
 #include "exchange/transport.hpp"
 
+#include "data/batch_positions.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/messages.hpp"
 #include "helper/utils.hpp"
@@ -141,14 +142,15 @@ struct transport::engine {
 
   // ---- shared with senders, under transport::_mutex -----------------------------------------
 
-  /// A batch to send, or (no batch) the end of its stream after `batch` batches.
+  /// A batch to send under the number `batch`, or (no batch) the end of its stream after `batch`
+  /// batches.
   struct queued {
     stream_id stream;
     std::uint64_t batch;
     std::shared_ptr<outgoing_batch> out;
   };
   std::vector<std::deque<queued>> queues;
-  std::vector<std::map<stream_id, std::uint64_t>> sent;
+  std::vector<std::map<stream_id, batch_positions>> sent;
   std::size_t queued_bytes{0};
 
   // ---- engine thread only --------------------------------------------------------------------
@@ -542,6 +544,16 @@ struct transport::engine {
       }
       it = f.message.frames == 0 ? staged.erase(it) : std::next(it);
     }
+    progress |= finish_writes();
+    return released;
+  }
+
+  /// Forgets the posted writes that have ended and frees their send frames.
+  /// @return whether one ended.
+  /// @throws sirius::internal_exception when one failed.
+  bool finish_writes()
+  {
+    bool progress = false;
     for (auto it = writes.begin(); it != writes.end();) {
       switch (fab.status(it->id)) {
         case fabric::write_status::pending: ++it; break;
@@ -557,10 +569,25 @@ struct transport::engine {
           throw sirius::internal_exception("exchange: a write to a peer failed");
       }
     }
-    return released;
+    return progress;
   }
 
   // ---- both ----------------------------------------------------------------------------------
+
+  /// Tries to notify every peer of the failure and logs any error reported by the fabric.
+  void notify_failure(std::string const& what)
+  {
+    for (worker_t peer = 0; peer < fab.world_size(); ++peer) {
+      if (peer == fab.worker()) { continue; }
+      try {
+        fab.notify(peer, encode(error_message{what}));
+      } catch (std::exception const& ex) {
+        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure: {}", peer, ex.what());
+      } catch (...) {
+        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure", peer);
+      }
+    }
+  }
 
   void handle(worker_t from, message m)
   {
@@ -637,7 +664,8 @@ worker_t transport::world_size() const noexcept { return _engine->fab.world_size
 void transport::send(stream_id stream,
                      worker_t to,
                      std::shared_ptr<cucascade::data_batch> batch,
-                     bool wait_for_room)
+                     bool wait_for_room,
+                     std::optional<std::uint64_t> number)
 {
   auto& e = *_engine;
   if (to >= world_size()) {
@@ -651,16 +679,24 @@ void transport::send(stream_id stream,
     std::uint64_t index = 0;
     {
       std::lock_guard lock{_mutex};
-      index = e.sent[to][stream]++;
+      index = e.sent[to][stream].record(number);
     }
     e.cb.on_batch(stream, to, index, std::move(batch));
     return;
   }
   // Not on send_stream: planning reads string sizes back, which there would wait behind every
-  // frame the engine has staged. send_stream waits for the planning instead (the producer's
-  // writes and any unslice copy) before the engine stages from the batch.
+  // frame the engine has staged. The event orders staging after the producer's writes even
+  // when planning an unsliced fixed-width batch returns without waiting.
   ::cuda::stream_ref const plan_stream{e.gpu.acquire_stream()};
-  auto out = outgoing_batch::make(std::move(batch), plan_stream);
+  auto const query = query_of(stream);
+  auto out         = outgoing_batch::make(std::move(batch), plan_stream, [&] {
+    std::lock_guard lock{_mutex};
+    if (_error) { std::rethrow_exception(_error); }
+    if (_stop || _cancelled.contains(query)) { return false; }
+    auto const& streams = e.sent[to];
+    if (auto it = streams.find(stream); it != streams.end()) { it->second.check(number); }
+    return true;
+  });
   if (!out) { return; }
   cudaEvent_t planned{};
   RMM_CUDA_TRY(cudaEventCreateWithFlags(&planned, cudaEventDisableTiming));
@@ -670,7 +706,6 @@ void transport::send(stream_id stream,
   auto const bytes = out->stream_bytes();
   auto owned       = std::make_unique<outgoing_batch>(std::move(*out));
   // Counted before the deleter can run, on any path that drops the batch.
-  auto const query = query_of(stream);
   {
     std::lock_guard lock{_mutex};
     ++_held[query];
@@ -690,11 +725,18 @@ void transport::send(stream_id stream,
   // its own cleanup frees; nor once stopped, when nothing drains the queues. `held` is dropped
   // after `lock`, as below.
   if (_stop || _cancelled.contains(query)) { return; }
-  // A copy, not a move: if the push throws, `held` stays the last owner and is dropped after `lock`
-  // is released, since its deleter takes _mutex.
-  auto& next = e.sent[to][stream];
-  e.queues[to].push_back({stream, next, held});
-  ++next;
+  auto& positions = e.sent[to][stream];
+  auto& queue     = e.queues[to];
+  // Another sender may have claimed the number during preparation or the wait for room.
+  // Recheck and consume it only after reserving the slot, while the queue is still locked.
+  // Keep a copy of held until then, since its deleter also takes _mutex.
+  auto& slot = queue.emplace_back(stream, 0, held);
+  try {
+    slot.batch = positions.record(number);
+  } catch (...) {
+    queue.pop_back();
+    throw;
+  }
   e.queued_bytes += bytes;
 }
 
@@ -724,13 +766,14 @@ void transport::close(stream_id stream, worker_t to)
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
     // The count goes with the stream's end: nothing is sent on it after close().
-    auto const sent = e.sent[to].extract(stream);
+    auto& streams   = e.sent[to];
+    auto const sent = streams.find(stream);
     if (to != worker()) {
-      e.queues[to].push_back({stream, sent.empty() ? 0 : sent.mapped(), nullptr});
-      return;
+      e.queues[to].push_back({stream, sent == streams.end() ? 0 : sent->second.count(), nullptr});
     }
+    if (sent != streams.end()) { streams.erase(sent); }
   }
-  e.cb.on_end(stream, to);
+  if (to == worker()) { e.cb.on_end(stream, to); }
 }
 
 void transport::abort(distributed_query_id query, std::string what)
@@ -753,6 +796,15 @@ void transport::forget(distributed_query_id first, distributed_query_id last)
 {
   std::lock_guard lock{_mutex};
   _cancelled.erase(_cancelled.lower_bound(first), _cancelled.upper_bound(last));
+  // A failed query can retire without its sinks having closed every stream.
+  if (first >= distributed_query_limit) { return; }
+  auto const first_stream = make_stream_id(first, 0);
+  for (auto& streams : _engine->sent) {
+    auto it = streams.lower_bound(first_stream);
+    while (it != streams.end() && query_of(it->first) <= last) {
+      it = streams.erase(it);
+    }
+  }
 }
 
 void transport::run()
@@ -761,6 +813,7 @@ void transport::run()
   rmm::cuda_set_device_raii const device{rmm::cuda_device_id{e.device}};
   std::vector<fabric_notification> notes;
   auto last_progress = clock::now();
+  auto last_tick     = last_progress;
   try {
     while (true) {
       {
@@ -795,6 +848,10 @@ void transport::run()
         _room.notify_all();
       }
       auto const now = clock::now();
+      if (e.opts.on_tick && now - last_tick >= e.opts.tick_interval) {
+        last_tick = now;
+        e.opts.on_tick(now);
+      }
       if (progress) {
         last_progress = now;
         continue;
@@ -825,16 +882,7 @@ void transport::run()
       what = ex.what();
     } catch (...) {
     }
-    for (worker_t peer = 0; peer < e.fab.world_size(); ++peer) {
-      if (peer == e.fab.worker()) { continue; }
-      try {
-        e.fab.notify(peer, encode(error_message{what}));
-      } catch (std::exception const& ex) {
-        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure: {}", peer, ex.what());
-      } catch (...) {
-        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure", peer);
-      }
-    }
+    e.notify_failure(what);
     // Freed now, not at ~transport: wait_sent() lets their query release its memory once they
     // are gone, and a failed transport is kept until the context ends. send() and close() queue
     // nothing once _error is set.
@@ -890,6 +938,34 @@ void transport::run()
       SIRIUS_LOG_WARN("exchange: could not send worker {} an end or abort at shutdown", peer);
     }
   }
+  // wait_sent() can return before the final same-host copy completes. Polling its status
+  // sends the notification that tells the peer to read its mirror.
+  constexpr std::chrono::microseconds poll_interval{20};
+  auto const deadline = clock::now() + e.opts.stop_timeout;
+  std::string what    = "unknown error";
+  try {
+    while (!e.writes.empty()) {
+      // Read before the poll, so a write that ended in time is never counted as late.
+      auto const late = clock::now() >= deadline;
+      e.fab.progress_shutdown();
+      if (e.finish_writes()) { continue; }
+      if (late) {
+        throw sirius::internal_exception(
+          "exchange: {} writes to peers had not ended {} ms after the stop",
+          e.writes.size(),
+          e.opts.stop_timeout.count());
+      }
+      std::this_thread::sleep_for(poll_interval);
+    }
+    return;
+  } catch (std::exception const& ex) {
+    what = ex.what();
+  } catch (...) {
+  }
+  // A peer may already have an end promising the missing batch. If the error reaches it,
+  // it can fail before its stall timeout.
+  SIRIUS_LOG_WARN("exchange: writes to peers did not end at shutdown: {}", what);
+  e.notify_failure(what);
 }
 
 }  // namespace sirius::exchange

@@ -112,8 +112,8 @@ class distributed_session {
   void abort(std::uint64_t window, std::exception_ptr const& error) noexcept;
 
   /// Window @p window failed to begin with @p error: aborts its query on every worker, retires it
-  /// here and unties the window. The destructor of a scope that failed to begin does not run, so
-  /// nothing else would.
+  /// here and unties the window. The unwinding window also calls forget_window(), which only
+  /// removes the association. Abort peers and retire exchange state while the association exists.
   void fail_window_begin(std::uint64_t window, std::exception_ptr const& error) noexcept;
 
   /// Window @p window's query retires: waits (up to a minute) until the exchange holds none of

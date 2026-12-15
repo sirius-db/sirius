@@ -17,27 +17,84 @@ pub use bridge::{
 };
 
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use cxx::{Exception, UniquePtr, let_cxx_string};
 
+/// The C++ context of one engine.
+struct ContextPtr(UniquePtr<bridge::Context>);
+
+// SAFETY: the C++ `Context` has no thread affinity. Its header lets `build()`, `run()` and
+// `execute_substrait` be called from several threads, and lets the engine be torn down on the
+// thread that releases a result stream. Every use of this pointer goes through the lock of
+// its `Engine`, so one thread at a time is inside the C++ object.
+unsafe impl Send for ContextPtr {}
+
+/// The C++ fragment behind a [`Fragment`].
+struct FragmentPtr(UniquePtr<bridge::Fragment>);
+
+// SAFETY: the C++ `Fragment` has no thread affinity: `run()` and destruction may happen on a
+// thread other than `build()`'s. Every call into it, its destruction included, runs under the
+// lock of its `Engine`.
+unsafe impl Send for FragmentPtr {}
+
+/// One engine: the C++ context, and the lock that serializes every call into it and into the
+/// fragments made from it.
+///
+/// The C++ API documents concurrent callers only for `build()`, `run()` and
+/// `execute_substrait`, so one thread at a time enters the C++ objects of an engine. That is
+/// what makes [`Fragment`] `Send` and [`SiriusContext`] `Send + Sync`.
+///
+/// Invariant: no safe item returns a reference to, a `Pin` of, or a raw pointer to the guarded
+/// `bridge::Context` or `bridge::Fragment`, and every C++ entry of a guarded object, its
+/// destruction included, goes through this lock. The raw items re-exported from [`bridge`]
+/// reach only contexts the caller creates, which are not `Send`.
+struct Engine {
+    context: Mutex<ContextPtr>,
+}
+
+impl Engine {
+    fn shared(context: UniquePtr<bridge::Context>) -> Arc<Self> {
+        Arc::new(Self {
+            context: Mutex::new(ContextPtr(context)),
+        })
+    }
+
+    /// Enter the engine. A poisoned lock is entered anyway: it guards a pointer, and a panic
+    /// in Rust leaves no C++ invariant broken.
+    fn lock(&self) -> MutexGuard<'_, ContextPtr> {
+        self.context.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let mut context = self.lock();
+        context.0 = UniquePtr::null();
+    }
+}
+
 /// An initialized Sirius engine context.
 ///
-/// Constructing one brings up the engine (GPU resources included); dropping it
-/// tears the engine down. The `cxx::UniquePtr` owns the C++ object, so lifetime
-/// is pure RAII — there is no uninitialized or manually-freed state.
+/// Constructing one brings up the engine (GPU resources included). The engine is torn down
+/// when the context and every [`Fragment`] made from it have been dropped.
 ///
 /// Bring-up is fallible: GPU initialization or parsing a config file can fail,
 /// surfaced here as a [`cxx::Exception`].
 ///
 /// The engine keeps process-global GPU state, so it currently supports a single
 /// live context per process; constructing or holding more than one concurrently
-/// is unsupported and is not prevented by a runtime check.
+/// is unsupported and is not prevented by a runtime check. A fragment that outlives
+/// its context counts as a live context.
+///
+/// A context can be shared between threads. Calls into one engine, from the context or
+/// from its fragments, currently run one at a time: a call waits while another is in progress.
+/// That is a limitation of this version of the binding, not a guarantee of its API.
 pub struct SiriusContext {
-    // RAII handle owning the C++ engine context for its lifetime.
-    inner: UniquePtr<bridge::Context>,
+    engine: Arc<Engine>,
 }
 
 /// Fully materialized output of one Substrait execution.
@@ -53,7 +110,7 @@ impl SiriusContext {
     /// built-in defaults.
     pub fn new() -> Result<Self, Exception> {
         Ok(Self {
-            inner: bridge::make_context()?,
+            engine: Engine::shared(bridge::make_context()?),
         })
     }
 
@@ -64,7 +121,7 @@ impl SiriusContext {
         // one from the (lossy) UTF-8 form of the platform path.
         let_cxx_string!(config_path = path.to_string_lossy().as_ref());
         Ok(Self {
-            inner: bridge::make_context_from_config(&config_path)?,
+            engine: Engine::shared(bridge::make_context_from_config(&config_path)?),
         })
     }
 
@@ -93,31 +150,291 @@ impl SiriusContext {
         let mut stream = FFI_ArrowArrayStream::empty();
         let out_stream_addr = std::ptr::addr_of_mut!(stream) as usize;
         let_cxx_string!(plan = plan);
+        let mut context = self.engine.lock();
         // SAFETY: `out_stream_addr` is the address of `stream`, a live, writable
         // `FFI_ArrowArrayStream` owned by this stack frame for the call's duration.
         unsafe {
-            self.inner
+            context
+                .0
                 .pin_mut()
                 .execute_substrait(&plan, out_stream_addr)
                 .map_err(SiriusError::Engine)?;
         }
-        // Drain fully while `self` is alive (conversion dereferences the context).
-        let reader = RecordBatchStreamReader::try_new(stream).map_err(SiriusError::Arrow)?;
-        let schema = reader.schema();
-        let batches = reader
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(SiriusError::Arrow)?;
-        Ok(SubstraitResult { schema, batches })
+        // Drained under the engine's lock: the conversion dereferences the context.
+        collect_arrow_stream(stream)
+    }
+
+    /// Create a [`Fragment`] on this context's engine.
+    pub fn fragment(&self) -> Result<Fragment, SiriusError> {
+        let mut context = self.engine.lock();
+        // SAFETY: the fragment below holds a share of the engine, so the C++ context outlives
+        // the C++ fragment.
+        let inner =
+            unsafe { bridge::make_fragment(context.0.pin_mut()) }.map_err(SiriusError::Engine)?;
+        drop(context);
+        Ok(Fragment {
+            inner: FragmentPtr(inner),
+            engine: Arc::clone(&self.engine),
+        })
     }
 }
 
-/// Error returned by [`SiriusContext::execute_substrait`].
+/// Collect a result stream. Call it under the engine's lock.
+fn collect_arrow_stream(stream: FFI_ArrowArrayStream) -> Result<SubstraitResult, SiriusError> {
+    let reader = RecordBatchStreamReader::try_new(stream).map_err(SiriusError::Arrow)?;
+    let schema = reader.schema();
+    let batches = reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(SiriusError::Arrow)?;
+    Ok(SubstraitResult { schema, batches })
+}
+
+/// Name of the view a plan reads to consume input stream `stream_id`: [`Fragment::build`]
+/// creates it, and the plan names it where a file scan would otherwise appear.
+pub fn stream_view_name(stream_id: u64) -> String {
+    bridge::stream_view_name(stream_id)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// One plan fragment of a multi-fragment query, running on the engine of the
+/// [`SiriusContext`] it was made from.
+///
+/// A fragment is either intermediate (it declares output streams) or a result fragment (no
+/// output stream; it produces Arrow). Both kinds may declare input streams that other
+/// fragments feed. Usage order: declare inputs and outputs, [`build`](Self::build),
+/// [`relay_from`](Self::relay_from) every sender, [`run`](Self::run), then drain through
+/// another fragment's `relay_from` or through [`result_to_arrow`](Self::result_to_arrow).
+/// `sirius::ffi::Fragment` in `include/sirius/ffi.hpp` holds the contract of each call; a
+/// C++ exception is returned as an error.
+///
+/// A fragment keeps its engine alive, so it may outlive its [`SiriusContext`], and it can be
+/// moved to another thread. Calls into one engine currently run one at a time: a call, or the
+/// drop of a fragment, waits while another fragment of that engine runs. That is a limitation of
+/// this version of the binding, not a guarantee of its API.
+pub struct Fragment {
+    inner: FragmentPtr,
+    engine: Arc<Engine>,
+}
+
+impl Fragment {
+    /// Declare one column of input stream `stream_id`, in plan order. `ty` is a DuckDB type
+    /// name (`BIGINT`, `DECIMAL(15,2)`, `DATE`, …). Fails after `build`.
+    pub fn declare_input_column(
+        &mut self,
+        stream_id: u64,
+        name: &str,
+        ty: &str,
+    ) -> Result<(), SiriusError> {
+        let_cxx_string!(name = name);
+        let_cxx_string!(ty = ty);
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_input_column(stream_id, &name, &ty)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Declare a sender that must close input stream `stream_id` before it ends. With none
+    /// declared the stream expects the single sender 0. Fails after `build`.
+    pub fn declare_input_sender(
+        &mut self,
+        stream_id: u64,
+        sender_id: u32,
+    ) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_input_sender(stream_id, sender_id)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Declare the row count of input stream `stream_id`, summed over its senders, so the
+    /// optimizer can pick a join's build side. Fails after `build`.
+    pub fn declare_input_cardinality(
+        &mut self,
+        stream_id: u64,
+        rows: u64,
+    ) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_input_cardinality(stream_id, rows)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Declare an output stream. A fragment with no output stream is a result fragment; two
+    /// or more need a partitioning. Fails after `build` or on a duplicate id.
+    pub fn declare_output(&mut self, stream_id: u64) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_output(stream_id)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Every declared output receives the full fragment output.
+    pub fn declare_output_broadcast(&mut self) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_output_broadcast()
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Declare one hash-partition key column of a multi-output fragment. Call once per key,
+    /// in partition-expression order.
+    pub fn declare_output_hash_key(&mut self, column_index: u32) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_output_hash_key(column_index)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Lower and plan the protobuf-encoded `substrait::Plan` against the declared streams. A
+    /// failed build leaves the fragment unbuilt, so it may be called again.
+    pub fn build(&mut self, substrait_plan: &[u8]) -> Result<(), SiriusError> {
+        let_cxx_string!(plan = substrait_plan);
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .build(&plan)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Move every batch parked on `source`'s output stream `source_stream_id` into this
+    /// fragment's input stream `input_stream_id`, then close `sender_id` on it. Call it after
+    /// `source.run()` and before `self.run()`. Returns the number of batches moved.
+    ///
+    /// A source made from another context is refused with [`SiriusError::InvalidInput`]
+    /// before the engine is entered.
+    ///
+    /// The engine checks the fragments and the streams before it moves a batch, but not whether
+    /// this fragment's input has already ended. An ended input refuses the batch after it has
+    /// left `source`: the call returns an error and that batch is not returned to the source.
+    ///
+    /// A relay is not rolled back on error. Batches already accepted by this input stay there,
+    /// and retrying does not rewind the source. The source has still run and this fragment is
+    /// still built; an error does not guarantee that the sender was closed.
+    pub fn relay_from(
+        &mut self,
+        source: &mut Fragment,
+        source_stream_id: u64,
+        input_stream_id: u64,
+        sender_id: u32,
+    ) -> Result<usize, SiriusError> {
+        if !Arc::ptr_eq(&self.engine, &source.engine) {
+            return Err(SiriusError::InvalidInput(
+                "relay_from: the source fragment belongs to another context".to_owned(),
+            ));
+        }
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .relay_from(
+                source.inner.0.pin_mut(),
+                source_stream_id,
+                input_stream_id,
+                sender_id,
+            )
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Close sender `sender_id` on input stream `stream_id`: the end-of-stream of a sender
+    /// that is not relayed from a local fragment.
+    pub fn close_input(&mut self, stream_id: u64, sender_id: u32) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .close_input(stream_id, sender_id)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Execute the fragment and block until its pipelines finish. Every input must be closed
+    /// first. Runs once; after a failure, build a new fragment.
+    pub fn run(&mut self) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner.0.pin_mut().run().map_err(SiriusError::Engine)
+    }
+
+    /// The rows of a result fragment after a successful `run`, collected eagerly. Callable
+    /// once; fails on an intermediate fragment.
+    pub fn result_to_arrow(&mut self) -> Result<SubstraitResult, SiriusError> {
+        let mut stream = FFI_ArrowArrayStream::empty();
+        let out_stream_addr = std::ptr::addr_of_mut!(stream) as usize;
+        let _engine = self.engine.lock();
+        // SAFETY: `out_stream_addr` is the address of `stream`, a live, writable
+        // `FFI_ArrowArrayStream` owned by this stack frame for the call's duration.
+        unsafe {
+            self.inner
+                .0
+                .pin_mut()
+                .result_to_arrow(out_stream_addr)
+                .map_err(SiriusError::Engine)?;
+        }
+        // Drained under the engine's lock: the conversion dereferences the context.
+        collect_arrow_stream(stream)
+    }
+
+    /// Batches parked on output stream `stream_id`; 0 before `build`.
+    pub fn output_batch_count(&self, stream_id: u64) -> Result<usize, SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .output_batch_count(stream_id)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Rows parked on output stream `stream_id`, without draining it.
+    pub fn output_row_count(&self, stream_id: u64) -> Result<u64, SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .output_row_count(stream_id)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// DuckDB type names of the output columns of an intermediate fragment, in the form
+    /// `declare_input_column` accepts.
+    pub fn output_types(&self) -> Result<Vec<String>, SiriusError> {
+        let _engine = self.engine.lock();
+        let types = self.inner.0.output_types().map_err(SiriusError::Engine)?;
+        Ok(types
+            .iter()
+            .map(|ty| ty.to_string_lossy().into_owned())
+            .collect())
+    }
+}
+
+impl Drop for Fragment {
+    fn drop(&mut self) {
+        // The C++ fragment is destroyed under the engine's lock; this fragment's share of the
+        // engine is released after it.
+        let _engine = self.engine.lock();
+        self.inner.0 = UniquePtr::null();
+    }
+}
+
+/// Error of an execution through [`SiriusContext`] or [`Fragment`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SiriusError {
-    /// The engine failed to translate or execute the plan (a C++ exception).
+    /// A C++ exception reported by the engine.
     Engine(Exception),
     /// The Arrow result stream could not be consumed.
     Arrow(arrow_schema::ArrowError),
+    /// The call was refused by this wrapper before the engine was entered.
+    InvalidInput(String),
 }
 
 impl std::fmt::Display for SiriusError {
@@ -125,6 +442,7 @@ impl std::fmt::Display for SiriusError {
         match self {
             Self::Engine(err) => write!(f, "sirius engine error: {err}"),
             Self::Arrow(err) => write!(f, "arrow result error: {err}"),
+            Self::InvalidInput(message) => write!(f, "invalid input: {message}"),
         }
     }
 }
@@ -134,6 +452,7 @@ impl std::error::Error for SiriusError {
         match self {
             Self::Engine(err) => Some(err),
             Self::Arrow(err) => Some(err),
+            Self::InvalidInput(_) => None,
         }
     }
 }
@@ -201,6 +520,7 @@ mod tests {
                     input: Some(read),
                     names,
                 })),
+                ..Default::default()
             }],
             ..Default::default()
         }

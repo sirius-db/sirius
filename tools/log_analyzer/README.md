@@ -197,7 +197,7 @@ INSTALL, DROP, COPY, CALL, RESET, INSERT, …
 
 Current logs carry a correlation key on every execution-window line:
 `[window] begin/end instance=<ptr> connection=<N> window=<N> query=<N>
-outcome=<ok|unwind|cleanup_failed|begin_failed|->`, and the pool/SQL lines
+outcome=<ok|unwind|cleanup_failed|begin_failed|interrupted|unavailable|->`, and the pool/SQL lines
 inside a window repeat the same key. When `[window]` lines are present the
 segmenter pairs segments by `(instance, connection, window)` — the
 authoritative boundary — and joins the SQL by `(instance, connection, query)`.

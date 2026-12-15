@@ -11,7 +11,9 @@ The GPU scan path is a single unified source operator, `sirius_gpu_scan_operator
 | Parquet (local or object-store) | `parquet_gpu_ingestible` | `parquet_ingestible_table_info` | `cudf::io::read_parquet` over row-group slices |
 | DuckDB-native `.duckdb` tables | `duckdb_native_gpu_ingestible` | `duckdb_native_ingestible_table_info` | GPU decode of per-row-group storage segments |
 
-The pipeline converter rewrites a DuckDB table scan into a `GPU_SCAN` source: it lowers the bind data into the appropriate `ingestible_table_info`, calls the free `make_ingestible(...)` factory to build the `gpu_ingestible`, constructs the operator carrying it, and inserts it at `operators[0]` of the pipeline. When a dynamic-filter channel is wired to the scan, a `DYNAMIC_FILTER` operator sits directly above it (see [Dynamic Filters](dynamic-filters.md)). No separate metadata pipeline is created.
+The physical plan generator rewrites a supported `TABLE_SCAN` into a `GPU_SCAN` source (`certify_table_scan`): it lowers the bind data into the appropriate `ingestible_table_info`, calls the free `make_ingestible(...)` factory to build the `gpu_ingestible`, constructs the operator carrying it, and replaces the `TABLE_SCAN` in the plan tree, so the scan stays the source of its pipeline. When a dynamic-filter channel is wired to the scan, a `DYNAMIC_FILTER` operator sits directly above it (see [Dynamic Filters](dynamic-filters.md)). No separate metadata pipeline is created.
+
+A caller without a DuckDB binding builds the same Parquet source from an owned description: `planner::make_bound_parquet_scan` takes the files, their byte ranges, the declared columns and the output order, and returns the `GPU_SCAN` leaf. See [Bound Parquet scan](#bound-parquet-scan).
 
 Before a query runs, `sirius_scan_manager::prepare_for_query` walks the plan's `GPU_SCAN` operators. For each it either (a) matches a pinned-table cache entry and serves the scan from cached batches, or (b) builds a `split_provider` over the operator's ingestible. Scan workers prepare metadata while `preparation_coordinator` coalesces ready inputs, balances each batch onto a GPU, and publishes splits to each operator's `split_connector`.
 
@@ -30,7 +32,7 @@ See [Scan Contracts](scan-contracts-design.md) for the checks, fallback rules, a
 
 The single GPU scan source operator. It owns:
 
-- a `std::shared_ptr<gpu_ingestible>` — the installed per-format source, built by the pipeline converter and parked on the operator;
+- a `std::shared_ptr<gpu_ingestible>` — the installed per-format source, built by the physical plan generator and parked on the operator;
 - a `std::shared_ptr<split_connector>` — the blocking queue the scan manager pushes splits into.
 
         **Source interface.*
@@ -52,7 +54,7 @@ Before execution, a resident split is converted or decompressed to a plain GPU t
 
 `no_history_peak_memory_estimate()` uses the larger of stored and working-set bytes for resident inputs that need no carrier conversion. For a known conversion it adds the exact destination bytes to the working set. The named maximum carrier expansion (8) is used only when a converting destination cannot be sized. A resident input with a physical sidecar but no reported conversion reserves the working set plus stored bytes as a source-bounded floor. For fresh reads the estimate remains 8 times the projected-column estimate plus decoded filter-only column buffers. The projected-column estimate remains the execution-history basis, and history-based reservations are clamped to the known decoded column-buffer footprint. A resident split that can reach the resident Parquet checkpoint (`scan_operator_input::cached_checkpoint_possible`) reports a working set of twice its batch bytes, for the membership masks and one gather, whether or not decompression pushdown is enabled, unless its decode is forecast to compact. The splits of other ingestibles never reach it and keep their estimate; a split whose table a transfer will take may also report twice its batch bytes, because the estimate runs before `prepare_for_processing` (see [Memory Management](memory-management.md#integration)).
 
-> `sirius_physical_table_scan` (`TABLE_SCAN`) remains only as the plan-time carrier that `wrap_table_scan_source` consumes; the read path for parquet and DuckDB-native tables runs entirely through `GPU_SCAN`.
+> `sirius_physical_table_scan` (`TABLE_SCAN`) remains only as the plan-time carrier that `certify_table_scan` replaces; the read path for parquet and DuckDB-native tables runs entirely through `GPU_SCAN`.
 
 ## gpu_ingestible
 
@@ -101,7 +103,7 @@ Both paths pass `preparation_stop_token` to the task so it can distinguish norma
 
 Two polymorphic carriers separate per-table from per-split state (`gpu_ingestible_types.hpp`):
 
-- **`ingestible_table_info`** — built once by the pipeline converter from the DuckDB binding, parked on the operator. Exposes `column_names()` and `file_paths()` (used for pinned-cache matching). Implementations: `parquet_ingestible_table_info`, `duckdb_native_ingestible_table_info`.
+- **`ingestible_table_info`** — built once by the physical plan generator from the DuckDB binding, or by `make_bound_parquet_scan` from its description, and parked on the operator. Exposes `column_names()` and `file_paths()` (used for pinned-cache matching). Implementations: `parquet_ingestible_table_info`, `duckdb_native_ingestible_table_info`.
 - **`scan_info`** — one per emitted split. Carries the per-split read description and optional prefetch `fadvise_entries()` (acted on only when the bound datasource's context has an `fs_cache`; `fadvise` does nothing otherwise), projected-column estimate, and decoded column-buffer estimate. Implementations: `parquet_split_info` (the data-batch split), `parquet_file_scan_info` (the per-file metadata unit), `duckdb_native_scan_info`.
 
 ### `filtered_table` / `filter_state`
@@ -137,7 +139,7 @@ predicates already enforced by DuckDB's file selection remain omitted.
 
 ### Factories
 
-There is no factory class. Each implementation provides a free `make_ingestible(std::unique_ptr<...table_info>)` overload (defined in its `.cpp`); the pipeline converter calls the right overload by the concrete `table_info` type it built.
+There is no factory class. Each implementation provides a free `make_ingestible(std::unique_ptr<...table_info>)` overload (defined in its `.cpp`); the physical plan generator calls the right overload by the concrete `table_info` type it built.
 
 ### Parquet ingestible
 
@@ -153,6 +155,40 @@ Expression comparisons require the column reference on the left and the constant
 
 Plain Parquet virtual-only queries with no physical value dependency or potential dynamic filter can synthesize rows from footer counts without a data read. See [scan_plan](#scan_plan) for column layout and carrier selection.
 
+### Column names of a plain Parquet scan
+
+A plain Parquet scan without a declared schema or a field-ID mapping looks the statistics of its data columns up by name and, when it has a reader projection, names the columns to the reader. Without a reader projection, cuDF reads in file order; an explicit projection uses its column names, even if it includes every data column. A scan DuckDB bound uses the names DuckDB gave the columns; a pinned table keeps the file's own names. Two shapes of a file make a name select another field. A scan that reads a data column of such a file refuses the file with `parquet_type_unqualified` before its reader uses a statistic of the file or decodes a row; a statement is then replayed on the CPU where that is allowed, and a pin of decoded rows fails. A scan of virtual columns alone that makes its rows from the footer's counts reads no data column and is not refused.
+
+- **Root names that are equal when case is not compared.** DuckDB renames the later ones — `X` after `x` becomes `X_1` — and the file can hold another root of that name.
+- **A name the scan reads that is also the dotted path of a nested field**, such as `a.b` beside a struct `a` with a child `b`. The cuDF reader names nested fields by such paths and takes the first field whose path equals the name.
+
+A pin with `tier='parquet'` keeps a file's bytes, not decoded rows, and is not checked; a scan that reads those bytes is. A scan whose `schema` argument identifies its columns by name is not taken by the GPU path: the argument maps each column onto the file's column of that name, and the scan would read the files by the names the schema gives.
+
+These checks are about names, not about positions or field IDs. Without a reader projection cuDF decodes the columns in the file's order, and such a read is still refused for a file of one of the two shapes above. What is not checked is that the file holds the scan's columns in that order, nor, for a `schema` argument that identifies columns by field ID, that a name the scan reads belongs to the column with that ID.
+
+A bound Parquet scan declares the file's own names, and its declaration is checked instead.
+
+### Bound Parquet scan
+
+`planner::make_bound_parquet_scan` (`src/planner/bound_parquet_scan.hpp`) builds a `parquet_gpu_ingestible` scan from a `bound_parquet_scan` instead of a DuckDB table scan. It needs no `ClientContext`.
+
+| Part of the description | Meaning |
+|---|---|
+| `files` | Absolute local paths, each named once: all byte ranges of a file go into its one entry. A range `(start, length)` covers the bytes `[start, start + length)`; its length is positive, its end does not overflow, and the ranges of a file do not overlap. A file without ranges is read whole. A row group belongs to the range that contains its start offset. |
+| `columns` | The declared read schema: at least one column, each with a type and a non-empty top-level name that no other column has. BOOLEAN, the eight integer types, FLOAT, DOUBLE and VARCHAR are accepted. |
+| `output` | At least one position in `columns`, in output order; no position twice. |
+
+The caller supplies the plan's read-view registry, a scan node id that is unique in it, and the scan's provenance; `standalone_scan_contract_provenance()` gives the provenance of a plan built outside an execution window.
+
+- **Construction opens no file.** It validates the description, registers the scan's contract with a `supported` verdict and returns the leaf. A malformed description throws `sirius::invalid_input_exception`; a type or path outside the supported set throws `sirius::not_implemented_exception`. In both cases the registry is unchanged. A description without files returns a typed empty source and registers nothing.
+- **The declaration is checked at open.** Before a file contributes a split, every declared column must be exactly one top-level field of that name whose decoded type, logical annotation included, equals the declared type. This holds for columns that are not output, for a file without row groups, and for byte ranges that select no row group. A file that contradicts the declaration fails the scan with `parquet_type_unqualified`; a compatible file without selected rows reads as typed empty. The declared type must also be stored as the Parquet format stores it — its physical type, with that type's annotation or none — so a field of the Null logical type, or an `INT64` field annotated as a date, satisfies no declared type. A declared name that is also the dotted path of a nested field (a column `a.b` beside a struct `a` with a field `b`) is refused, whichever of the two comes first in the file.
+- **Columns are always resolved by name.** The scan never takes the file's own column order, so extra and reordered file columns do not change its output. Pandas metadata in the file does not add its index columns to the read.
+- **No rows come from a pinned table.** A pin is matched by file set and column names; it knows neither the scan's byte ranges nor a declared type.
+
+A byte range must lie inside its file: one that ends past the end of the file fails the scan when the file is opened. For a malformed column name, output entry, file path, or byte range, validation reports the entry's position without printing the file path.
+
+The contract rules of a bound scan are in [Scan Contracts](scan-contracts-design.md#verdict-at-planning).
+
 ### DuckDB-native ingestible
 
 `duckdb_native_gpu_ingestible` (`duckdb_native_gpu_ingestible.{
@@ -163,6 +199,23 @@ Plain Parquet virtual-only queries with no physical value dependency or potentia
 `iceberg_gpu_ingestible` composes `parquet_scan_core` and supplies schema mapping and delete preparation. Matching schemas retain the existing reader and pruning; eligible evolved files use `iceberg_flat_v1` mapping before deletion and residual filtering. Virtual-column scans use one cuDF read per split, separating reader indices from physical fields before mapping and output assembly.
 
 Positional deletes and deletion vectors identify original rows **within a data file**. On qualified virtual-column scans, safe reader comparisons or AST-capable dynamic filters can run before deletion using cuDF's original UINT64 row indices. Virtual columns reuse those indices; source indices are needed only for multiple sources, and paths remain per source. The GPU delete operation validates source/range bindings and releases hidden positions before gathering survivors. A filename-only query may need additional row indices for delete matching after reader filtering.
+
+**Position deletes.** A Parquet position delete or deletion vector applies to the data file it
+names when that file is a data file of the snapshot, its data sequence number is at most the
+delete's, and it is stored in the delete's partition: the same spec ID and the same partition
+tuple. Floating-point partition values compare by their bits, so `-0.0` and `0.0` are two
+partitions. A value compares across the types a promoted column leaves in older and newer
+manifests: an int as a long, a float as a double, a decimal as one of more digits and the same
+scale. The value of a `day` transform compares as its number of days since 1970-01-01,
+whether a manifest writes it as a date or as an int: the specification has readers accept both.
+An unpartitioned spec is one partition, so its deletes apply to its own data files only.
+A name that is no data file of the snapshot is ignored, whatever scanned path it fits by suffix,
+and a name that is one means that file, also after file pruning and when another data file has
+a matching path suffix. A name is a data file's when it equals the path the manifest writes for
+that file, character for character, as the specification compares them and DuckDB's reader does:
+a name that differs by a `file:` scheme names no data file. That path and a scanned path are
+then compared in one function (`names_data_file`), as the inventory lists data files, without a
+`file:` scheme.
 
 Without virtual columns, scans carrying deletes suppress reader filtering and use interval deletion before query predicates. They add no internal position columns, alternative position budget or position-filter snapshot. Scans without deletes retain their existing reader filtering. Bulk/hybrid, mapped, Hive and unsafe-type routes retain their existing restrictions. Virtual scans preserve unsafe-expression evaluation even with empty delete sets. Without reader selection, deletion uses the existing interval mapping and rejects filtered rows without positions. See [working-set accounting](memory-management.md#parquet-scan-working-sets).
 
@@ -186,7 +239,7 @@ execution      coalescer keeps data files with different applicable groups in se
                decode -> field mapping -> positional deletes -> equality deletes -> residual -> projection
 ```
 
-**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
+**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. Tuples compare across the types a promoted column or a `day` transform leaves in manifests, as they do for position deletes. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
 
 **Key bounds.** The planner can remove a delete file from a data file's list when their
 manifest ranges are disjoint for any equality key. NULL keys compare equal, so the null count
@@ -218,7 +271,7 @@ on their lists.
 **Allocation and lifetime.** Lowering builds the group tables once on each GPU the query can be admitted to, with a stream and allocator from that GPU's memory space. Those are the first `topology.gpus_per_query` of the configured GPUs, or all of them: admission takes that prefix and may shorten it further once the plan is complete, at which point the tables on the GPUs it leaves out are released. A scan's batches are spread over the admitted GPUs, and a batch must not depend on reaching another device's memory. The first of them reads and decodes the delete files, as a single GPU does. Each other one receives a group's distinct keys in one buffer, copied with `memory::enqueue_device_copy` (a peer copy where the pools allow it, host staging otherwise), and builds its own hash table over them, so the files are read and decoded once. A batch probes the tables of the device it runs on, and one that finds none there fails instead of passing through. The tables count against their space's capacity and remain resident until the scan is released. They have no build reservation or spill path. If a read or an allocation fails on any device during planning, Sirius releases the tables of every device and follows the query's fallback policy. Equality deletes use eager preparation, including when the same scan has deletion vectors.
 
 **Delete discovery** (`iceberg_metadata_reader.{
-  hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields it does not expose (`content_offset`, `content_size_in_bytes`, `referenced_data_file`), which a `read_avro` query over the containing manifest supplies. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
+  hpp, cpp}`) delegates manifest parsing to DuckDB's `iceberg` and `avro` extensions. `iceberg_metadata()` covers everything except the three V3 deletion-vector fields (`content_offset`, `content_size_in_bytes`, `referenced_data_file`) and the partition an entry is stored under. For a snapshot with position deletes, `iceberg_manifests()` supplies each manifest's spec ID from the manifest list, in the transaction that read the entries (a list that does not name a manifest of those entries is another table's and declines the scan), and `read_avro` queries supply the tuples on every statement: one per spec over the manifests that list a position delete (those that hold a deletion vector apart), and one per spec over the data manifests of a spec under which a position delete is stored with a partition tuple. Each manifest is given to `read_avro` as a file to open by its name (`{'filename': ...}`); given as a string, a name with `[`, `*` or `?` is a pattern and may open another file. A query binds its manifests by name to the union of their columns, so tuples of one spec that name different fields decline the scan and a field written in two types is read in one both cast to. DuckDB has no such type for a date and an int, the two ways a `day` value is written: that query fails, and each of its manifests is read by a query of its own, on a new connection. Results are memoized per query, keyed on transaction id plus table path plus snapshot, because one query reads delete data more than once — `iceberg_scan` is not serializable, so the plan is generated twice. `read_deletion_vector` (`puffin_reader.cpp`) validates the Puffin container's leading and trailing magic before seeking to a blob offset inside it, then checks the deletion-vector blob's own magic and CRC-32.
 
 Parquet position-delete files share `parquet_delete_reader` for local and remote reads. Remote reads retain the filesystem's access and consistency rules. Reading a fixed object version requires a caller-supplied identity check and backend enforcement.
 
@@ -257,6 +310,12 @@ failures, and typed planning refusals retain their own outcomes.
 
 The catalog lookup runs on a connection of its own. A catalog credential only the statement's transaction can see fails that lookup, which declines the scan.
 
+**Row lineage.** Iceberg V3 exposes `_row_id` and `_last_updated_sequence_number` as virtual columns
+on the GPU. The scan uses stored values when present. Otherwise, it derives `_row_id` from the
+file's first row ID plus the original row position and takes `_last_updated_sequence_number`
+from the file's data sequence number. Files without lineage return NULL for both columns.
+Filters on these columns run after the scan computes their values.
+
 Known unsupported bindings **decline at plan time** (`sirius_plan_get.cpp`); file-schema checks and admitted deletion-vector reads run during metadata preparation. Execution-time failures stop and drain the query before the [CPU replay policy](scan-contracts-design.md#cpu-replay-policy) is applied.
 
 Currently declined:
@@ -267,6 +326,10 @@ Currently declined:
 - **`allow_moved_paths = true`.** It rewrites every data-file path to `<table_path>/data/<name>`, while delete discovery calls `iceberg_metadata()` without the flag and keeps the manifests' original paths; the two would not match and the deletes would be dropped.
 - **Schema changes outside `iceberg_flat_v1`**, including nested transformations, date/timestamp or decimal evolution, files lacking complete field IDs, and missing columns whose partition-constant semantics cannot be proved. Existing matching-schema support for these types is unchanged.
 - **A deletion vector whose Puffin footer descriptor contradicts its manifest entry**, or whose decoded position count contradicts the entry's `record_count`.
+- **Unproven row lineage** (`iceberg_row_lineage`). The scan declines when required lineage
+  metadata is missing or inconsistent, or when it cannot read the stored lineage safely.
+- **Unproven position-delete applicability** (`iceberg_position_order`). The scan declines when
+  sequence, file identity, or partition metadata cannot establish which files a delete applies to.
 
 Any code opening its own `Connection` on this path must bracket it with `SiriusContext::InternalQueryGuard` on **that connection's** context — the bracket is per-connection, so a caller's guard does not cover a connection it opens.
 
@@ -609,7 +672,7 @@ Each string codec lives in its own translation unit under `src/cuda/scan/strings
 
 ### Validity and rowid
 
-Validity (null) masks decode from `UNCOMPRESSED`, `EMPTY` (all-null), and `CONSTANT` (all-valid) codecs on device. `ROARING`-compressed validity is host-decoded to a plain bitmap before the GPU sees it (DuckDB's roaring scan state drives the reads), then staged like any other host-produced segment. `CONSTANT` data segments likewise materialize their single value on the host. Synthetic `rowid` columns carry no on-disk storage; the decoder fills them from each row group's absolute first-row index.
+Validity (null) masks decode from `UNCOMPRESSED` and `CONSTANT` codecs on device. `CONSTANT` validity is uniform, all-valid or all-NULL, and the segment stats tell which (`constant_validity_is_all_null`). `EMPTY` validity means the data codec covers validity itself. `ROARING`-compressed validity is host-decoded to a plain bitmap before the GPU sees it (DuckDB's roaring scan state drives the reads), then staged like any other host-produced segment. `CONSTANT` data segments likewise materialize their single value on the host. Synthetic `rowid` columns carry no on-disk storage; the decoder fills them from each row group's absolute first-row index.
 
 ### Viability gate
 
@@ -657,8 +720,6 @@ When filter pushdown is enabled and the `gpu_expression_translator` successfully
 2. **Null-count pruning:** a second statistics pass prunes on `null_count`: an `IS NULL` predicate drops row groups with `null_count == 0`, and `IS NOT NULL` drops row groups where every row is null (`null_count == rg.num_rows`); an absent `null_count` stat keeps the row group. The predicates come straight from the `TableFilterSet` (not the converted AST — see the translation-path note below), only from conjunctive positions, and only for scalar leaf columns (nested/legacy-repeated schemas are skipped).
 
 3. **Reader-level filter pushdown:** the cuDF AST is set on `parquet_reader_options` via `set_filter()`, so cuDF applies the filter inside `read_parquet`. When the reader applies the row filter, `materialize_table` reports `ROW_FILTERED` (or `ROW_FILTERED_AND_PROJECTED` once hive partitions are assembled), so the scan operator skips a redundant post-decode filter.
-
-   Before cuDF 26.12, the reader's bloom filter probe is wrong for some column types (rapidsai/cudf#24319). The reader filter (`_reader_pushdown_expression`) therefore leaves out equalities on the types listed by `has_unreliable_bloom_filter_probe()`, and they are applied post-decode. From cuDF 26.12 the list is empty.
 
    `NOT IN` translates to inequalities joined by `NULL_LOGICAL_AND`, preserving SQL NULL semantics. It must not become `NOT` over an OR of equalities: the reader rewrites those equalities to Bloom membership probes, whose positive answers only mean a row group may contain a value. Negating those answers can discard mixed groups that also contain rows satisfying `NOT IN`.
 
@@ -714,7 +775,7 @@ own lane threads; see [Local cuFile Reads](#local-cufile-reads). The reactors of
 
 ### Sirius wiring
 
-- **Configuration.** `scan_manager_config` embeds cuCascade's config structs (`uring`, `rest`, `cufile`, `cache`, `object_store`); `to_io_config()` copies them and the reactor counts into the `cucascade::io::io_config` the registry is built from, maps `backend` (`native` / `cufile`) onto cuCascade's enum, and applies the cache mode. `uring_n_reactors` defaults to 4 and `uring.slices_per_pass` to 4 in both; `uring.n_max_concurrent_scans` is 0 in both, but `sirius_config` re-defaults it when it resolves a configuration: to the pipeline pool size for uring (an explicit 0 keeps the local readahead off) and to max(8, 2x the pool) for REST. `backend: kvikio` and the `scan_manager.kvikio` block are rejected with an error to use `native`, not loaded as aliases.
+- **Configuration.** `scan_manager_config` embeds cuCascade's config structs (`uring`, `rest`, `cufile`, `cache`, `object_store`); `to_io_config()` copies them and the reactor counts into the `cucascade::io::io_config` the registry is built from, maps `backend` (`native` / `cufile`) onto cuCascade's enum, and applies the cache mode. `uring.slices_per_pass` defaults to 4 in both Sirius's `scan_manager_config` and cuCascade's config. `uring_n_reactors` falls back to 4, but `sirius_config` replaces an unset count with the hardware-derived one above. `uring.n_max_concurrent_scans` is 0 in both as well, but `sirius_config` re-defaults it when it resolves a configuration: to the pipeline pool size for uring (an explicit 0 keeps the local readahead off) and to max(8, 2x the pool) for REST. `backend: kvikio` and the `scan_manager.kvikio` block are rejected with an error to use `native`, not loaded as aliases.
 - **Contexts.** The scan manager owns the registry. Its constructor builds and starts the default context — uring for `backend: native`, cuFile for `backend: cufile` — and throws if that fails. Contexts for other backends, such as REST for `s3://`, are built on first use (`ioctx_for_type` / `ioctx_for_path`), started, and then shared by every query and GPU. Each context gets its `fs_cache` when it is built (`init_cache_for`) when `cache.mode` is `cucs` and the backend can use one. cuFile cannot, so it does not run scan readahead even if `cache.mode: cucs` or a positive readahead budget is configured.
 - **Backend failures.** cuCascade's logging is compiled out and its registry reports a throwing factory only as a null context, so Sirius derives the likely cause itself (`explain_ioctx_failure`): for REST, the empty `object_store` fields (a WARN, since REST is then disabled by configuration); for uring, a missing HOST-tier memory space or an invalid `uring.*` setting; for optional cuFile contexts, build support and exposed `cufile.*` read settings. The mandatory local cuFile context instead uses the public config constructor directly, preserving its actual exception text rather than losing it in the registry's noexcept factory. A context built on first use whose factory fails is reported once and its backend then resolves to no context; a `start()` failure is logged and propagated, not cached; the next lookup rebuilds the context. For the default context the cause goes into the thrown exception; explicitly selecting cuFile does not silently switch to an unrelated backend after initialization failure. A requested `fs_cache` that cuCascade declined to build is reported with a WARN.
 - **Opening files.** Every Sirius open goes through `sirius::io::open_datasource(io_ctx, path[, hint])` (`src/io/path_utils.hpp`). It normalizes the path with Sirius's own `strip_file_scheme`, which parses a `file:` URI with DuckDB's `Path` (strips the scheme, folds `.`, `..` and empty segments, percent-decodes; any other path comes back byte-identical), and then calls `cucascade::io::open_datasource`. The `fs_cache` generations key on object identity, and the `metadata_store` keys on normalized path and parser profile while checking that identity, so normalization avoids path aliases in the metadata index. cuCascade's own `strip_file_scheme` strips the scheme and percent-decodes but does not fold segments.
@@ -942,7 +1003,7 @@ Header paths are relative to `cucascade/include/cucascade/`.
 
 ```mermaid
 graph TD
-    CONV[pipeline converter] -->|make_ingestible| ING["gpu_ingestible<br/>(Parquet / Iceberg / native tables)"]
+    CONV[physical plan generator] -->|make_ingestible| ING["gpu_ingestible<br/>(Parquet / Iceberg / native tables)"]
     ING -->|carried by| OP[sirius_gpu_scan_operator GPU_SCAN]
 
     SM[sirius_scan_manager.prepare_for_query] -->|cache miss| SP["split_provider<br/>(composes ingestible)"]
@@ -967,7 +1028,7 @@ graph TD
     EX -->|pipelineable_operator_data| NEXT[downstream pipeline]
 ```
 
-The converter builds a `gpu_ingestible` and parks it on the `GPU_SCAN` operator. At query prep the scan manager either serves the operator from a pinned cache (`cached_databatch_provider`) or builds a `split_provider` over the ingestible. The coordinator claims jobs from the provider and dispatches them to the declared execution domain. It coalesces returned inputs, selects a GPU and validates publication before pushing splits onto the operator's connector. Cached batches bypass preparation and use the same publication gate. The task creator turns each pulled split into a `gpu_pipeline_task` on the split's preferred GPU; `execute()` materializes, optionally post-filters/projects, and emits a `data_batch` to the downstream pipeline.
+The physical plan generator builds a `gpu_ingestible` and parks it on the `GPU_SCAN` operator. At query prep the scan manager either serves the operator from a pinned cache (`cached_databatch_provider`) or builds a `split_provider` over the ingestible. The coordinator claims jobs from the provider and dispatches them to the declared execution domain. It coalesces returned inputs, selects a GPU and validates publication before pushing splits onto the operator's connector. Cached batches bypass preparation and use the same publication gate. The task creator turns each pulled split into a `gpu_pipeline_task` on the split's preferred GPU; `execute()` materializes, optionally post-filters/projects, and emits a `data_batch` to the downstream pipeline.
 
 ## Shared materialization components
 

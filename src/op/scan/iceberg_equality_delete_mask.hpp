@@ -19,8 +19,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
@@ -39,7 +39,7 @@ namespace sirius::op::scan {
  * The entire operation runs on the GPU via thrust::transform.
  * No GPU-to-host data transfer is performed.
  *
- * @param build_indices  Device vector of build-side indices from
+ * @param build_indices  Device view of build-side indices from
  *                       cudf::distinct_hash_join::left_join().
  * @param n_rows         Number of rows to process (may be <= build_indices.size()).
  * @param stream         CUDA stream for the GPU operation.
@@ -48,14 +48,14 @@ namespace sirius::op::scan {
  * @return A BOOL8 column of length n_rows suitable for applying as a retention mask.
  */
 std::unique_ptr<cudf::column> make_anti_join_mask(
-  rmm::device_uvector<cudf::size_type> const& build_indices,
+  cudf::device_span<cudf::size_type const> build_indices,
   cudf::size_type n_rows,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /// Clears @p mask[i] where @p build_indices[i] names a match, in place: a row any probe deleted
 /// stays deleted. @p mask is a BOOL8 column no longer than @p build_indices.
-void clear_matched_rows(rmm::device_uvector<cudf::size_type> const& build_indices,
+void clear_matched_rows(cudf::device_span<cudf::size_type const> build_indices,
                         cudf::mutable_column_view mask,
                         ::cuda::stream_ref stream);
 

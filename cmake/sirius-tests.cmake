@@ -1,5 +1,9 @@
 find_package(Catch2 3 REQUIRED CONFIG)
 
+if(CMAKE_GENERATOR STREQUAL "Ninja")
+  add_subdirectory(test/cmake/duckdb_free)
+endif()
+
 # BFD scans archives in link order, exposing missing plan-builder linker roots.
 add_executable(c_substrait_consumer EXCLUDE_FROM_ALL
                test/cmake/installed_consumer/substrait.c)
@@ -148,7 +152,8 @@ if(SIRIUS_ENABLE_MELD_UNITS)
     sirius_unittest
     PRIVATE test/cpp/meld/test_meld_plan_writer.cpp
             test/cpp/meld/test_meld_unit.cpp
-            test/cpp/meld/test_meld_units_integration.cpp)
+            test/cpp/meld/test_meld_units_integration.cpp
+            test/cpp/meld/test_meld_units_tpch.cpp)
 endif()
 
 target_link_libraries(
@@ -682,8 +687,9 @@ set_target_properties(
              CXX_SCAN_FOR_MODULES OFF
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
 
-# The test defines the object-store C functions itself to record what the C++
-# wrappers pass; no production source may be linked.
+# The test defines the object-store C functions, and the few context and plan
+# functions the shared error conversion needs, to record what the C++ wrappers
+# pass; no production source may be linked.
 add_executable(sirius_object_store_cpp_abi_unittest
                test/cpp/object_store_scope/test_cpp_object_store_abi.cpp)
 target_compile_features(sirius_object_store_cpp_abi_unittest PRIVATE cxx_std_23)
@@ -696,9 +702,11 @@ set_target_properties(
                                       "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
 # The test replaces operator new, which the static ThreadSanitizer runtime of
 # Clang defines as well; link the shared runtime there.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _sirius_build_type)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-   AND CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+   AND "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_sirius_build_type}}" MATCHES
+       "-fsanitize=([^ ]*,)?thread")
   execute_process(
     COMMAND ${CMAKE_CXX_COMPILER} -print-runtime-dir
     OUTPUT_VARIABLE _sirius_clang_runtime_dir

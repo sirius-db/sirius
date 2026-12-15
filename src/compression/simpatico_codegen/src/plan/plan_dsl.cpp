@@ -217,6 +217,15 @@ bool parse_plan_dsl(std::string_view dsl, std::vector<plan_step>* out, std::stri
     }
 
     if (parts.size() == 3) {
+      // A terminal codec's metadata is saved from its leaf, and naming its outputs turns
+      // them into separate leaves, which a reloaded table then cannot decode.
+      if (is_terminal_compressor(step.compressor)) {
+        if (error_out) {
+          *error_out = "line " + std::to_string(line_num) + ": '" + step.compressor +
+                       "' ends a branch, so its outputs cannot be named";
+        }
+        return false;
+      }
       if (!parse_token_list(
             parts[2], "output", line_num, &step.output_names, &step.output_ranges, error_out)) {
         return false;

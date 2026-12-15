@@ -1,4 +1,5 @@
 /* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
+#include "cudf/column_data_buffer.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/row_lineage.hpp"
@@ -780,6 +781,8 @@ void append_lineage_virtual_columns(owning_table_view& table,
   using kind     = scan_plan::parquet_virtual_column_kind;
   bool need_rows = false, need_files = false;
   for (auto const& col : plan.virtual_columns) {
+    if (scan_plan::is_row_lineage(col.kind))
+      throw std::invalid_argument("virtual assembly does not produce Iceberg row lineage");
     need_rows |= col.kind == kind::FILE_ROW_NUMBER;
     need_files |= col.kind != kind::FILE_ROW_NUMBER;
     if (col.kind == kind::FILE_INDEX && file_indices.size() != lineage.domain()->files.size())
@@ -848,7 +851,7 @@ void append_lineage_virtual_columns(owning_table_view& table,
       using T      = typename Values::value_type;
       auto owner   = std::make_shared<Values const>(std::move(values));
       state->uploads.push_back(owner);
-      return rmm::device_buffer(owner->data(), owner->size() * sizeof(T), stream, mr);
+      return copy_column_data_buffer(owner->data(), owner->size() * sizeof(T), stream, mr);
     };
     for (auto const& col : plan.virtual_columns) {
       if (!count) {
@@ -899,7 +902,7 @@ void append_lineage_virtual_columns(owning_table_view& table,
         dictionary = cudf::make_strings_column(
           lineage.domain()->files.size(),
           std::move(offset_col),
-          upload(std::move(chars)),
+          strings_data_buffer(upload(std::move(chars))),
           0,
           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
       }
