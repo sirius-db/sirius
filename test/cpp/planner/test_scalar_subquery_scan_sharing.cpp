@@ -504,6 +504,35 @@ TEST_CASE_METHOD(scan_sharing_fixture,
             "(c_custkey > 100 AND c_nationkey = 1)"),
      false,
      1},
+    // Paired throwing conditions share when operands are in the same order.
+    {shared("make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'",
+            "avg(c_acctbal)",
+            "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10' AND "
+            "c_nationkey = 3"),
+     true,
+     std::nullopt},
+    {shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
+            "sum(c_custkey)",
+            "(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)"),
+     false,
+     1},
+    {shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
+            "sum(c_custkey)",
+            "(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)"),
+     false,
+     1},
+    // DuckDB splits top-level AND into separate predicates, so swapped top-level AND pairs as a
+    // set and shares.
+    {shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
+            "sum(c_custkey)",
+            "(CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1)"),
+     false,
+     1},
+    {shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
+            "sum(c_custkey)",
+            "(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))"),
+     false,
+     1},
     // A non-zero float constant is never declined, so matching conditions over it pair (`> 0`
     // binds a directly compared 0.0).
     {shared("c_acctbal::DOUBLE / '2.0'::DOUBLE > 0",
@@ -595,24 +624,14 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     shared(country,
            "avg(c_acctbal)",
            std::string{country} + " AND CAST(c_acctbal AS TINYINT) > c_nationkey"),
-    // A paired date expression that can throw.
-    shared("make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'",
-           "avg(c_acctbal)",
-           "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10' AND "
-           "c_nationkey = 3"),
-    // Paired OR and AND conditions that can throw, in both operand orders.
-    shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
-           "sum(c_custkey)",
-           "(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)"),
+    // Paired OR and nested AND conditions that can throw decline when operands are swapped (a
+    // top-level AND is split into separate predicates by DuckDB, so it has no conjunction order).
     shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
            "sum(c_custkey)",
            "(CAST(c_acctbal AS TINYINT) > c_custkey OR c_nationkey = 1)"),
-    shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
+    shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
            "sum(c_custkey)",
-           "(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)"),
-    shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
-           "sum(c_custkey)",
-           "(CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1)"),
+           "(c_nationkey = 2 OR (CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1))"),
     // Conditions that hold an ambiguous constant never pair. DuckDB's expression equality treats
     // 0.0 and -0.0 as equal, alone, inside a list or inside a lambda body, and any two NaNs, yet
     // dividing by 0.0 and by -0.0 gives infinities of opposite sign, and two NaNs may differ in

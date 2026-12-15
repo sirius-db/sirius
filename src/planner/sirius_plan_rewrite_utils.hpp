@@ -25,11 +25,9 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <optional>
-#include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace duckdb {
 class BoundAggregateExpression;
@@ -44,10 +42,9 @@ class LogicalGet;
  * - `reuse_delim_rows_for_subquery_aggregates`
  * - `rewrite_correlated_inequality_exists`
  * - `share_scans_with_scalar_subqueries`
- * use these helpers to re-address the columns an expression reads, match a subquery's conditions to
- * the outer query's, and materialize rows in a CTE that several readers scan. Like those rewrites,
- * every helper works on DuckDB's optimized, unresolved plan, where expressions read columns through
- * `ColumnBinding`s.
+ * use these helpers to re-address the columns an expression reads, combine conditions, and
+ * materialize rows in a CTE that several readers scan. Like those rewrites, every helper works on
+ * DuckDB's optimized, unresolved plan, where expressions read columns through `ColumnBinding`s.
  */
 namespace sirius::planner::rewrite {
 
@@ -118,22 +115,6 @@ concept column_rebinder =
  */
 [[nodiscard]] duckdb::BoundAggregateExpression const* plain_aggregate(
   duckdb::Expression const& expression);
-
-/**
- * @brief Pair each condition of one set with a distinct, same condition of another
- *
- * Conditions are the same when `flat::same_predicate` says so, so both sets must read the same
- * columns, such as the leaf columns of two flattened trees whose leaves read the same rows. A
- * condition holding an ambiguous constant pairs with none (see `flat::same_predicate`).
- *
- * @param subset   Conditions to pair
- * @param superset Conditions to pair them with
- * @return Per condition of `superset`, whether it was paired, so that the unpaired ones are the
- * conditions `superset` adds; or nothing when a condition of `subset` has no pair
- */
-[[nodiscard]] std::optional<std::vector<bool>> match_predicates(
-  std::span<duckdb::unique_ptr<duckdb::Expression> const> subset,
-  std::span<duckdb::unique_ptr<duckdb::Expression> const> superset);
 
 /**
  * @brief Build a scan of the CTE that materializes some rows

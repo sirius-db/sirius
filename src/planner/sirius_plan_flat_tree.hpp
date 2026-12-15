@@ -24,9 +24,11 @@
 
 #include <absl/functional/function_ref.h>
 
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <utility>
@@ -183,14 +185,17 @@ std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expres
 [[nodiscard]] bool visit_lambda_children(duckdb::Expression const& expression,
                                          absl::FunctionRef<bool(duckdb::Expression const&)> visit);
 
-/// Whether @p a and @p b are the same expression: equal (`Expression::Equals`) and holding no
-/// declined constant:
-///   - a float `-0.0`,
-///   - NaN,
-///   - a float `0.0` other than as a direct operand of a comparison,
-///   - an interval inside a nested constant,
-///   - (conservatively) any non-NULL VARIANT constant or nested constant whose type holds floats
-///     or intervals.
+/// Whether @p a and @p b are the same expression under the flat tree's three-part rule:
+///  1. Equal under DuckDB's expression equality (`Expression::Equals`).
+///  2. Neither holds a declined constant:
+///       - a float `-0.0`,
+///       - NaN,
+///       - a float `0.0` other than as a direct operand of a comparison,
+///       - an interval inside a nested constant,
+///       - (conservatively) any non-NULL VARIANT constant or nested constant whose type holds
+///         floats or intervals.
+///  3. If either can throw, they have their operands in the same order at every node whose DuckDB
+///     equality ignores child order (`BoundConjunctionExpression`).
 ///
 /// DuckDB's expression equality treats `0.0` and `-0.0` as equal, and any two NaNs, though dividing
 /// by `0.0` and by `-0.0` gives infinities of opposite sign, so the two expressions differ. Inside
@@ -199,13 +204,56 @@ std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expres
 /// non-comparison float-zero expressions are not newly paired across other `Expression::Equals`
 /// equivalences.
 ///
-/// Constants are found among the expression's children, inside lambda bodies and inside optional
-/// filter wrappers. A constant a function keeps only in other bind data, which DuckDB's equality
-/// compares by the function's own rules, goes unchecked.
+/// DuckDB's `BoundConjunctionExpression::Equals` also ignores the order of `AND` and `OR` operands.
+/// When an operand can throw, short-circuit evaluation makes `A OR B` and `B OR A` differ on which
+/// rows raise an error, so any condition with a throwing subexpression requires the same operand
+/// order everywhere.
+///
+/// Declined constants, throwability (`Expression::CanThrow`, which already checks bound lambda
+/// functions), and operand order are checked across the expression's children, inside lambda bodies
+/// and captures (`visit_lambda_children`), and inside optional filter wrappers. A constant or
+/// expression a function keeps only in other bind data, which DuckDB's equality compares by the
+/// function's own rules, goes unchecked.
 [[nodiscard]] bool same_expression(duckdb::Expression const& a, duckdb::Expression const& b);
 
-/// The same expression (`same_expression`), or the same comparison with its operands swapped.
-bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
+/// The same expression (`same_expression`), or the same comparison with its operands swapped (with
+/// the same declined-constant and throwing operand-order rules; a comparison evaluates both
+/// operands whatever their order).
+[[nodiscard]] bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
+
+/// A forward range whose elements dereference to a `duckdb::Expression` (owned `unique_ptr`s or
+/// borrowed pointers).
+template <class R>
+concept expression_pointer_range =
+  std::ranges::forward_range<R const> &&
+  requires(std::ranges::range_reference_t<R const> element) {
+    { *element } -> std::convertible_to<duckdb::Expression const&>;
+  };
+
+/// Pair each condition of @p subset with a distinct, same condition of @p superset under
+/// `same_predicate`. Both ranges must read the same columns, such as the canonical leaf columns of
+/// two flattened trees whose leaves read the same rows.
+///
+/// Returns, per condition of @p superset, whether it was paired (so the unpaired ones are the
+/// conditions @p superset adds), or `std::nullopt` when a condition of @p subset has no pair.
+[[nodiscard]] std::optional<std::vector<bool>> match_predicates(
+  expression_pointer_range auto const& subset, expression_pointer_range auto const& superset)
+{
+  std::vector<bool> paired(std::ranges::distance(superset), false);
+  for (auto const& predicate : subset) {
+    bool found    = false;
+    std::size_t i = 0;
+    for (auto const& candidate : superset) {
+      if (!paired[i] && same_predicate(*predicate, *candidate)) {
+        paired[i] = found = true;
+        break;
+      }
+      ++i;
+    }
+    if (!found) { return std::nullopt; }
+  }
+  return paired;
+}
 
 /// `x = y` between two plain columns.
 std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_equality(

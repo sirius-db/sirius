@@ -434,6 +434,43 @@ TEST_CASE_METHOD(
 }
 
 TEST_CASE_METHOD(delim_rewrites_fixture,
+                 "delim rewrites - an EXISTS declines a throwing condition with swapped operands",
+                 "[delim_cte_rewrites][plan]")
+{
+  auto const with_cond = [](std::string const& cond) {
+    return rows(
+      "sales sa, customers c, suppliers s", "c.c_nk = s.s_nk", "s.s_nk = n.nk", " AND " + cond);
+  };
+  auto const twin = [&](std::string const& sub_cond, std::string const& exists_cond) {
+    return twin_query("(SELECT sum(sa.amount)" + with_cond(sub_cond) + ")",
+                      "EXISTS (SELECT 1" + with_cond(exists_cond) + ")");
+  };
+
+  std::string const ab = "(sa.s_sk = 1 OR CAST(sa.amount AS TINYINT) > sa.s_ck)";
+  std::string const ba = "(CAST(sa.amount AS TINYINT) > sa.s_ck OR sa.s_sk = 1)";
+
+  // Same order: answered from the aggregate.
+  auto const same = bound(*con, twin(ab, ab), {.exists = true});
+  INFO(same.text);
+  CHECK(same.exists_answered == 1);
+
+  // Swapped order: kept as an EXISTS.
+  auto const before = bound(*con, twin(ab, ba), {});
+  auto const after  = bound(*con, twin(ab, ba), {.exists = true});
+  INFO(after.text);
+  CHECK(after.exists_answered == 0);
+  CHECK(after.mark_joins == before.mark_joins);
+  CHECK(after.sales_scans == before.sales_scans);
+
+  // Control: a non-throwing OR still pairs across operand order.
+  auto const safe =
+    bound(*con, twin("(sa.s_sk = 1 OR sa.amount > 5)", "(sa.amount > 5 OR sa.s_sk = 1)"),
+          {.exists = true});
+  INFO(safe.text);
+  CHECK(safe.exists_answered == 1);
+}
+
+TEST_CASE_METHOD(delim_rewrites_fixture,
                  "delim rewrites - an outer side without a row estimate keeps its EXISTS",
                  "[delim_cte_rewrites][plan]")
 {

@@ -39,6 +39,7 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -443,17 +444,8 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
     if (tested && key_of(*tested)) { continue; }
     sub_predicates.push_back(std::move(mapped));
   }
-  if (sub_predicates.size() != exists_predicates.size()) { return std::nullopt; }
-  std::vector<bool> matched(sub_predicates.size(), false);
-  for (auto const* predicate : exists_predicates) {
-    bool found = false;
-    for (std::size_t i = 0; i < sub_predicates.size() && !found; ++i) {
-      if (!matched[i] && flat::same_predicate(*predicate, *sub_predicates[i])) {
-        matched[i] = found = true;
-      }
-    }
-    if (!found) { return std::nullopt; }
-  }
+  auto const matched = flat::match_predicates(exists_predicates, sub_predicates);
+  if (!matched || !std::ranges::all_of(*matched, std::identity{})) { return std::nullopt; }
   // The subquery matches keys with `=`, which no NULL satisfies. A null-safe EXISTS agrees only
   // when its own side has no NULL key to match a NULL outer key with.
   for (std::size_t k = 0; k < keys; ++k) {

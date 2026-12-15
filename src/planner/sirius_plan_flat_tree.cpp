@@ -475,6 +475,33 @@ namespace {
   }
 }
 
+/// Visit every child expression that `ExpressionIterator::EnumerateChildren` skips but
+/// `Expression::Equals` still compares: lambda bodies/captures and optional-filter inner
+/// expressions. Stops early as soon as @p visit returns false.
+[[nodiscard]] bool visit_hidden_children(Expression const& expression,
+                                         absl::FunctionRef<bool(Expression const&)> visit)
+{
+  if (!visit_lambda_children(expression, visit)) { return false; }
+  // An optional filter keeps its condition in bind data, which DuckDB's equality compares.
+  if (auto const optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expression);
+      optional_child && !visit(*optional_child)) {
+    return false;
+  }
+  return true;
+}
+
+/// Visit every child expression that `Expression::Equals` inspects (hidden children plus
+/// `ExpressionIterator::EnumerateChildren`). Stops early as soon as @p visit returns false.
+[[nodiscard]] bool visit_all_children(Expression const& expression,
+                                      absl::FunctionRef<bool(Expression const&)> visit)
+{
+  if (!visit_hidden_children(expression, visit)) { return false; }
+  bool keep_going = true;
+  duckdb::ExpressionIterator::EnumerateChildren(
+    expression, [&](Expression const& child) { keep_going = keep_going && visit(child); });
+  return keep_going;
+}
+
 /// Whether @p expression holds a declined constant anywhere, lambda bodies included.
 [[nodiscard]] bool holds_declined_constant(Expression const& expression,
                                            bool directly_compared = false)
@@ -483,13 +510,8 @@ namespace {
     return is_declined_constant(expression.Cast<duckdb::BoundConstantExpression>().GetValue(),
                                 directly_compared);
   }
-  if (!visit_lambda_children(
+  if (!visit_hidden_children(
         expression, [](Expression const& child) { return !holds_declined_constant(child); })) {
-    return true;
-  }
-  // An optional filter keeps its condition in bind data, which DuckDB's equality compares.
-  if (auto const optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expression);
-      optional_child && holds_declined_constant(*optional_child)) {
     return true;
   }
   bool const compared = duckdb::BoundComparisonExpression::IsComparison(expression);
@@ -500,29 +522,97 @@ namespace {
   return found;
 }
 
-}  // namespace
-
-/// Equal and holding no declined constant (see the header).
-bool same_expression(Expression const& a, Expression const& b)
+/// Whether @p expression can throw when evaluated, including inside standalone
+/// `BoundLambdaExpression` nodes/captures and optional filter wrappers that `Expression::CanThrow`
+/// does not traverse.
+[[nodiscard]] bool can_throw_anywhere(Expression const& expression)
 {
-  return a.Equals(b) && !holds_declined_constant(a) && !holds_declined_constant(b);
+  // Call `Expression::CanThrow` once per root rather than on every enumerated child (which would
+  // be O(N^2) because `Expression::CanThrow` already walks `EnumerateChildren`), then scan for
+  // hidden subtrees it skips.
+  if (expression.CanThrow()) { return true; }
+  bool found       = false;
+  auto const check = [&](Expression const& child) {
+    if (can_throw_anywhere(child)) {
+      found = true;
+      return false;
+    }
+    return true;
+  };
+  auto const walk = [&](auto const& self, Expression const& node) -> void {
+    if (found || !visit_hidden_children(node, check)) { return; }
+    duckdb::ExpressionIterator::EnumerateChildren(
+      node, [&](Expression const& child) { self(self, child); });
+  };
+  walk(walk, expression);
+  return found;
 }
 
-/// Equal, or the same comparison with its operands swapped, and holding no declined constant.
+/// Whether @p a and @p b, already known to be equal (`Expression::Equals`), keep the same operand
+/// order at every node whose DuckDB equality ignores child order (`BoundConjunctionExpression`).
+[[nodiscard]] bool same_operand_order(Expression const& a, Expression const& b)
+{
+  if (a.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+    auto const& a_children = a.Cast<duckdb::BoundConjunctionExpression>().GetChildren();
+    auto const& b_children = b.Cast<duckdb::BoundConjunctionExpression>().GetChildren();
+    if (a_children.size() != b_children.size()) { return false; }
+    for (std::size_t i = 0; i < a_children.size(); ++i) {
+      if (!a_children[i]->Equals(*b_children[i]) ||
+          !same_operand_order(*a_children[i], *b_children[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::vector<Expression const*> a_children;
+  std::vector<Expression const*> b_children;
+  auto const collect = [](std::vector<Expression const*>& out) {
+    return [&](Expression const& child) {
+      out.push_back(&child);
+      return true;
+    };
+  };
+  (void)visit_all_children(a, collect(a_children));
+  (void)visit_all_children(b, collect(b_children));
+  if (a_children.size() != b_children.size()) { return false; }
+  for (std::size_t i = 0; i < a_children.size(); ++i) {
+    if (!same_operand_order(*a_children[i], *b_children[i])) { return false; }
+  }
+  return true;
+}
+
+}  // namespace
+
+/// Equal, holding no declined constant, and in the same operand order if either can throw (see the
+/// header).
+bool same_expression(Expression const& a, Expression const& b)
+{
+  if (!a.Equals(b) || holds_declined_constant(a) || holds_declined_constant(b)) { return false; }
+  return !(can_throw_anywhere(a) || can_throw_anywhere(b)) || same_operand_order(a, b);
+}
+
+/// The same expression, or the same comparison with its operands swapped (see the header).
 bool same_predicate(Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
-  bool structurally_same = a.Equals(b);
-  if (!structurally_same && BoundComparisonExpression::IsComparison(a) &&
-      BoundComparisonExpression::IsComparison(b) &&
-      b.GetExpressionType() == duckdb::FlipComparisonExpression(a.GetExpressionType())) {
-    auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
-    auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
-    structurally_same =
-      BoundComparisonExpression::Left(fa).Equals(BoundComparisonExpression::Right(fb)) &&
-      BoundComparisonExpression::Right(fa).Equals(BoundComparisonExpression::Left(fb));
+  if (same_expression(a, b)) { return true; }
+  if (!BoundComparisonExpression::IsComparison(a) || !BoundComparisonExpression::IsComparison(b) ||
+      b.GetExpressionType() != duckdb::FlipComparisonExpression(a.GetExpressionType())) {
+    return false;
   }
-  return structurally_same && !holds_declined_constant(a) && !holds_declined_constant(b);
+  auto const& fa      = a.Cast<duckdb::BoundFunctionExpression>();
+  auto const& fb      = b.Cast<duckdb::BoundFunctionExpression>();
+  auto const& a_left  = BoundComparisonExpression::Left(fa);
+  auto const& a_right = BoundComparisonExpression::Right(fa);
+  auto const& b_left  = BoundComparisonExpression::Left(fb);
+  auto const& b_right = BoundComparisonExpression::Right(fb);
+  if (!a_left.Equals(b_right) || !a_right.Equals(b_left) || holds_declined_constant(a) ||
+      holds_declined_constant(b)) {
+    return false;
+  }
+  return !(can_throw_anywhere(a) || can_throw_anywhere(b)) ||
+         (same_operand_order(a_left, b_right) && same_operand_order(a_right, b_left));
 }
 
 /// `x = y` between two plain columns.
@@ -611,17 +701,7 @@ equality_classes classes_of(std::span<std::pair<ColumnBinding, ColumnBinding> co
 /// list must be repeated as often in the other, which is stricter than needed but never wrong.
 bool same_multiset(std::span<Expression const* const> a, std::span<Expression const* const> b)
 {
-  if (a.size() != b.size()) { return false; }
-  std::vector<bool> used(b.size(), false);
-  return std::ranges::all_of(a, [&](Expression const* predicate) {
-    for (std::size_t i = 0; i < b.size(); ++i) {
-      if (!used[i] && same_predicate(*predicate, *b[i])) {
-        used[i] = true;
-        return true;
-      }
-    }
-    return false;
-  });
+  return a.size() == b.size() && match_predicates(a, b).has_value();
 }
 
 /// For each leaf of @p b, the one leaf of @p a reading the same rows, when that is a bijection of
