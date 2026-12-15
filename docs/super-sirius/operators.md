@@ -902,7 +902,10 @@ The path is never opened. The result is COPY's: one BIGINT row, the row count. W
 `gpu_execution = false`, or for a query Sirius does not plan, DuckDB's copy function for the
 format counts and drops the rows on the CPU. A COPY that fails while it runs on the GPU is not
 replayed there, whatever `enable_duckdb_fallback` says: the statement fails, as a Parquet export
-does, so a failed GPU run never returns DuckDB's count.
+does, so a failed GPU run never returns DuckDB's count. The rule follows the plan, not the
+statement type, so it also covers a discard COPY inside a `WITH` clause, where the statement is
+a SELECT. `gpu_execution()` never answers a statement that holds a discard COPY from DuckDB,
+whether its plan or its run failed: its only fallback reruns the SQL.
 
 - **Plan.** `query → DISCARD_SINK → UNGROUPED_AGGREGATE(SUM) → MERGE_AGGREGATE → PROJECTION`. The
   sink emits one row per task (the task's row count, at the input's position), so its declared
