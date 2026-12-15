@@ -183,7 +183,7 @@ TEST_CASE("prepare locks a batch in place when the input does not materialize on
   }
   // The stored locks keep the batch pinned after the transient copies above are gone.
   REQUIRE(batch->get_state() == cucascade::batch_state::read_only);
-  REQUIRE_FALSE(batch->try_to_mutable().has_value());
+  REQUIRE_FALSE(sirius::test::another_thread_can_lock_exclusively(batch));
 
   input.remove_read_only_lock();
   REQUIRE(batch->get_state() == cucascade::batch_state::idle);
@@ -229,10 +229,11 @@ TEST_CASE(
     REQUIRE(ro_batches[0].get_current_tier() == cucascade::memory::Tier::GPU);
     REQUIRE(ro_batches[0].get_memory_space()->get_id() == f.gpu1->get_id());
   }
-  REQUIRE_FALSE(batch->try_to_mutable().has_value());
+  REQUIRE_FALSE(sirius::test::another_thread_can_lock_exclusively(batch));
 
   input.remove_read_only_lock();
   REQUIRE(batch->get_state() == cucascade::batch_state::idle);
+  REQUIRE(batch->try_to_mutable().has_value());
 }
 
 TEST_CASE("prepare of an input that does not materialize on the GPU races a downgrade safely",
@@ -300,7 +301,7 @@ TEST_CASE("prepare of an input that does not materialize on the GPU races a down
     REQUIRE((on_gpu || locked_tier == cucascade::memory::Tier::HOST));
 
     // While the lock is held the batch cannot be taken exclusively, so a downgrade skips it.
-    REQUIRE_FALSE(batch->try_to_mutable().has_value());
+    REQUIRE_FALSE(sirius::test::another_thread_can_lock_exclusively(batch));
     const auto freed_while_locked = executor.request_free_memory_and_wait(free_everything);
     REQUIRE(freed_while_locked == 0);
     REQUIRE(input.get_read_only_batches().at(0).get_current_tier() == locked_tier);

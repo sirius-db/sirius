@@ -715,7 +715,8 @@ class lock_probing_operator_data : public sirius::op::pipelineable_operator_data
     bool locked_all = true;
     for (auto const& batch : get_data_batches()) {
       // Non-blocking, and released at once: a batch that is still locked must not hang the test.
-      locked_all = batch->try_to_mutable().has_value() && locked_all;
+      // Asked on another thread, since this one would hold the read lock in the failing case.
+      locked_all = sirius::test::another_thread_can_lock_exclusively(batch) && locked_all;
     }
     (locked_all ? _probe->shrinks_with_locks : _probe->shrinks_without_locks)
       .fetch_add(1, std::memory_order_relaxed);
@@ -785,7 +786,7 @@ class scripted_retry_task : public oom_test_task_base {
     if (input == nullptr || input->get_data_batches().empty()) { return; }
     for (auto const& batch : input->get_data_batches()) {
       if (batch->get_state() != cucascade::batch_state::read_only ||
-          batch->try_to_mutable().has_value()) {
+          sirius::test::another_thread_can_lock_exclusively(batch)) {
         return;
       }
     }
