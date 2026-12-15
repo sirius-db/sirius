@@ -1035,12 +1035,7 @@ struct rewriter {
           !source_counter.is_only_pair_of_source(*outer_scan, *sub_scan)) {
         continue;
       }
-      // Reject throwing subquery conditions and unpaired runtime filters before flattening or
-      // copying.
-      if (any_condition(*aggregate->children[0],
-                        [](Expression const& expr) { return expr.CanThrow(); })) {
-        continue;
-      }
+      // Reject unpaired runtime filters before flattening or copying.
       if (any_condition(*aggregate->children[0], reads_runtime_filter) &&
           !any_condition(*join.children[1 - side], reads_runtime_filter)) {
         continue;
@@ -1067,13 +1062,6 @@ struct rewriter {
       // safe while Sirius never reads them and its runtime filters enter only `__duckdb_delim_N`
       // CTEs.
       if (!optional_filters_covered(outer->tree, 0, sub->tree, 0)) { continue; }
-      // Re-check resolved predicates in case a filter reads a throwing projection expression.
-      // DuckDB pairs reordered AND/OR operands even when their short-circuit order determines
-      // whether a cast throws. An added condition can also lose its guard in an aggregate FILTER.
-      if (std::ranges::any_of(sub->tree.predicates,
-                              [](auto const& predicate) { return predicate->CanThrow(); })) {
-        continue;
-      }
       auto const paired = match_predicates(outer->tree.predicates, sub->tree.predicates);
       if (!paired) { continue; }
 
@@ -1082,8 +1070,10 @@ struct rewriter {
           result.added_conditions.push_back(std::move(sub->tree.predicates[i]));
         }
       }
+      // An added condition moved into an aggregate FILTER can lose an earlier filter's guard,
+      // and a runtime filter is a scan hint rather than a condition an aggregate can evaluate.
       if (std::ranges::any_of(result.added_conditions, [](auto const& added_condition) {
-            return reads_runtime_filter(*added_condition);
+            return added_condition->CanThrow() || reads_runtime_filter(*added_condition);
           })) {
         continue;
       }

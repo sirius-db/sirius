@@ -71,22 +71,6 @@ duckdb::BoundAggregateExpression const* plain_aggregate(Expression const& expres
   return &aggregate;
 }
 
-std::optional<std::vector<bool>> match_predicates(std::span<unique_ptr<Expression> const> subset,
-                                                  std::span<unique_ptr<Expression> const> superset)
-{
-  std::vector<bool> paired(superset.size(), false);
-  for (auto const& predicate : subset) {
-    bool found = false;
-    for (std::size_t i = 0; i < superset.size() && !found; ++i) {
-      if (!paired[i] && flat::same_predicate(*predicate, *superset[i])) {
-        paired[i] = found = true;
-      }
-    }
-    if (!found) { return std::nullopt; }
-  }
-  return paired;
-}
-
 unique_ptr<duckdb::LogicalCTERef> cte_scan(duckdb::TableIndex scan_index,
                                            duckdb::TableIndex cte_index,
                                            LogicalOperator const& rows,

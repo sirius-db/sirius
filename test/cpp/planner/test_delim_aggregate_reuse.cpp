@@ -542,6 +542,45 @@ TEST_CASE_METHOD(delim_reuse_fixture,
 }
 
 TEST_CASE_METHOD(delim_reuse_fixture,
+                 "delim reuse declines throwing conditions whose operands are swapped",
+                 "[delim_reuse][plan]")
+{
+  struct order_case {
+    char const* label;
+    char const* outer_cond;
+    char const* sub_cond;
+    std::size_t expected;
+  };
+  auto const tc = GENERATE(values<order_case>({
+    {"same-order throwing OR reuses",
+     "(l_suppkey = 1 OR CAST(l_quantity AS TINYINT) > l_partkey)",
+     "(l_suppkey = 1 OR CAST(l_quantity AS TINYINT) > l_partkey)",
+     1},
+    {"swapped throwing OR declines",
+     "(l_suppkey = 1 OR CAST(l_quantity AS TINYINT) > l_partkey)",
+     "(CAST(l_quantity AS TINYINT) > l_partkey OR l_suppkey = 1)",
+     0},
+    {"same-order throwing nested AND reuses",
+     "(l_suppkey = 2 OR (l_suppkey = 1 AND CAST(l_quantity AS TINYINT) > l_partkey))",
+     "(l_suppkey = 2 OR (l_suppkey = 1 AND CAST(l_quantity AS TINYINT) > l_partkey))",
+     1},
+    {"swapped throwing nested AND declines",
+     "(l_suppkey = 2 OR (l_suppkey = 1 AND CAST(l_quantity AS TINYINT) > l_partkey))",
+     "(l_suppkey = 2 OR (CAST(l_quantity AS TINYINT) > l_partkey AND l_suppkey = 1))",
+     0},
+    {"swapped non-throwing OR still reuses",
+     "(l_suppkey = 1 OR l_suppkey > 35)",
+     "(l_suppkey > 35 OR l_suppkey = 1)",
+     1},
+  }));
+  CAPTURE(tc.label, tc.outer_cond, tc.sub_cond);
+  auto const query = q17_shape(std::string{"AND "} + tc.outer_cond,
+                               "0.2 * avg(l_quantity)",
+                               std::string{"l_partkey = p_partkey AND "} + tc.sub_cond);
+  check_rewrites(query, tc.expected);
+}
+
+TEST_CASE_METHOD(delim_reuse_fixture,
                  "delim reuse declines lambdas whose captures hold an ambiguous constant",
                  "[delim_reuse][plan]")
 {

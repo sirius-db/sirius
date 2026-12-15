@@ -336,3 +336,17 @@ TEST_CASE_METHOD(ScanSharingFixture,
     CHECK(shares() == before);
   }
 }
+
+TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing shares a paired throwing condition in the same order",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  // Row (1, 1, 200.00) overflows TINYINT unless `keep = 1` short-circuits the OR first.
+  run_ok("CREATE TABLE p (k INTEGER, keep INTEGER, d DECIMAL(9, 2))");
+  run_ok("INSERT INTO p VALUES (1, 1, 200.00), (2, 0, 50.00), (3, 1, 10.00), (4, 0, 3.00)");
+  run_ok("CHECKPOINT");
+  compare_shared_and_not(
+    "SELECT k, (SELECT sum(k) FROM p WHERE (keep = 1 OR CAST(d AS TINYINT) > k) AND k > 1) AS s "
+    "FROM p WHERE keep = 1 OR CAST(d AS TINYINT) > k ORDER BY k",
+    sirius::test::scan_sharing_expectation::shared);
+}
