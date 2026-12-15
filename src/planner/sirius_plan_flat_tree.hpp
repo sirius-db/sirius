@@ -21,6 +21,8 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
+#include <absl/functional/function_ref.h>
+
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -115,6 +117,12 @@ bool same_source(duckdb::ClientContext& context,
 bool same_rows(duckdb::ClientContext& context, leaf const& a, leaf const& b);
 
 std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expression);
+
+/// Visit every expression attached to a lambda node that `ExpressionIterator::EnumerateChildren`
+/// skips: a `BoundLambdaExpression`'s body and captures, or a lambda function's bind-data body.
+/// Stops early and returns false as soon as @p visit returns false.
+[[nodiscard]] bool visit_lambda_children(duckdb::Expression const& expression,
+                                         absl::FunctionRef<bool(duckdb::Expression const&)> visit);
 
 /// Whether @p a and @p b are the same expression: equal (`Expression::Equals`) and holding no
 /// declined constant:

@@ -230,6 +230,36 @@ Because the merged plan reads one view fewer times than the original, `compare_r
 
 **Config:** `enable_exists_minmax_rewrite` (default `true`, see [Configuration](configuration.md)).
 
+### Scalar Subquery Sharing the Outer Scan
+
+**Motivation:** TPC-H q22 keeps the customers with one of seven phone country codes whose `c_acctbal` exceeds `(SELECT avg(c_acctbal) FROM customer WHERE c_acctbal > 0.00 AND <the same country codes>)`. The subquery's rows are a subset of the outer query's, yet the plan scans, decodes and filters `customer` twice.
+
+**Mechanism:** `share_scans_with_scalar_subqueries` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), before the other subquery rewrites. It matches an inner join or cross product of a table's rows and an uncorrelated scalar subquery over the same table:
+
+```
+JOIN                                   CTE R = FILTER(P) <- SCAN T
+ ├─ FILTER(P) <- SCAN T                 └─ JOIN
+ └─ AGGREGATE(avg(x))           ->          ├─ CTE_SCAN R
+     └─ FILTER(Q) <- SCAN T                 └─ AGGREGATE(avg(x) FILTER (WHERE conditions of Q not in P))
+                                                └─ CTE_SCAN R
+```
+
+When every condition of `P` is also one of `Q`, the subquery's rows are `R` narrowed by the conditions `Q` adds (its added conditions), so aggregating `R` with those as a `FILTER` clause gives the subquery's result. `R` also outputs every column the aggregate and its `FILTER` read. The CTE wraps the join, so the aggregate reads all of `R` before an operator above the join, such as q22's `NOT EXISTS` anti-join, removes rows. The aggregate keeps its table indexes and result types, so nothing above it changes. If the rewrite throws, the plan is copied again without it. `compare_read_views` accepts the result, which reads the view one time fewer, as it does for the rewrites above.
+
+**When it applies:**
+- Each side is one scan under filters and projections. The subquery then reads nothing of the outer query, and the outer side holds exactly `R`: an outer side that joins another table declines.
+- The outer query reads `T` nowhere else: a second scan of the same view anywhere in the plan outside the subquery, such as in another branch of a `UNION ALL` or another subquery, declines. A correct result does not need this: it keeps the rewrite from stacking with [Subquery Aggregate Reuse](#subquery-aggregate-reuse) on one table. The pass counts each view's scans once per query, before it rewrites anything.
+- Both scans read the same view of the same source (`flat::same_source`). Pushed-down scan filters count as conditions, so every condition of the outer side, pushed down or not, must be one of the subquery's (`match_predicates`). Hints (DuckDB's optional filters) stay on the scan instead: every hint of the outer scan must be one of the subquery scan's (`flat::optional_filters_covered`), since it may skip rows the subquery needs; a hint only the subquery's scan carries skips only rows the subquery does not need, so it is ignored. A pushed-down runtime filter (dynamic, optional or Bloom) among the subquery's added conditions declines: it is a hint for a scan, not a condition an aggregate can evaluate.
+- A condition that holds an ambiguous constant, such as `-0.0` or NaN, never pairs (`flat::same_predicate` gives the definition and the reason). Subquery aggregates from the delim CTE's rows and an EXISTS answered from an aggregate subquery pair conditions with the same check, so they decline on it too.
+- The aggregate is ungrouped, and each of its aggregates is a non-DISTINCT `AVG`, `SUM`, `MIN`, `MAX`, `COUNT` or `COUNT(*)` over a non-nested value, without its own `FILTER` or `ORDER BY`. DuckDB plans `AVG` of a DECIMAL as `sum_no_overflow` and `count_star`, which qualify as well.
+- When the subquery has an added condition, no aggregate argument can throw: the shared rows include rows the subquery never computed it on.
+- Every subquery condition must be non-throwing according to `Expression::CanThrow()`. DuckDB can pair `A OR B` with `B OR A` even when only one order evaluates a throwing cast. Sharing would discard the subquery's evaluation of that paired condition. An added condition moved into aggregate `FILTER` can also lose the protection of an earlier scan filter or a short-circuiting `AND` or `OR`.
+- The matcher traces the inputs of both sides' filters and the aggregate arguments down to the scans. It expands only the projections those expressions need. The CTE keeps the original outer projections, including any computed columns used only for output. Each candidate has a budget of 4,096 expression nodes for copying pushed conditions and hints, substituting expressions, and building aggregate filters. If a copy would exceed the budget, the matcher leaves the join unchanged.
+
+**Code path:** `src/planner/sirius_plan_scalar_subquery_scan_sharing.cpp` (`match_shareable_subquery` decides, `share_rows` builds the CTE), sharing `flat::flatten` for scan leaves and `flat::resolve` for expression substitution (`src/planner/sirius_plan_flat_tree.cpp`) and `match_predicates` (`src/planner/sirius_plan_rewrite_utils.cpp`) with the rewrites above; called from `src/transparent/sirius_optimizer_extension.cpp`, which plans without it if it throws.
+
+**Config:** `enable_scalar_subquery_scan_sharing` (default `true`, see [Configuration](configuration.md)).
+
 ### Partial Aggregate Below a Payload Join
 
 **Motivation:** TPC-H q10 sums `lineitem ⋈ orders` revenue and groups by seven keys, four of them `customer` strings. The join with `customer` repeats those strings for every matching lineitem row (0.7 GB becomes 9.7 GB at SF500), and every operator up to the group-by carries them. Summing each customer's rows first lets the join bring in each customer's strings once.

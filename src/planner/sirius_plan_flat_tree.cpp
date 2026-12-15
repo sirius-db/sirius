@@ -38,7 +38,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <concepts>
 #include <exception>
 #include <optional>
 #include <span>
@@ -385,13 +384,8 @@ std::vector<ColumnBinding> columns_read(Expression const& expression)
   return read;
 }
 
-namespace {
-
-/// Visit every expression attached to a lambda node that `ExpressionIterator::EnumerateChildren`
-/// skips: a `BoundLambdaExpression`'s body and captures, or a lambda function's bind-data body.
-/// Stops early and returns false as soon as @p visit returns false.
-template <std::predicate<Expression const&> Visit>
-[[nodiscard]] bool visit_lambda_children(Expression const& expression, Visit const& visit)
+bool visit_lambda_children(Expression const& expression,
+                           absl::FunctionRef<bool(Expression const&)> visit)
 {
   switch (expression.GetExpressionClass()) {
     case ExpressionClass::BOUND_LAMBDA: {
@@ -418,6 +412,8 @@ template <std::predicate<Expression const&> Visit>
     default: return true;
   }
 }
+
+namespace {
 
 /// Whether flat-tree equality declines @p value: either DuckDB's expression equality treats it as
 /// equal to a constant that behaves differently, or it is a positive floating-point zero outside a
