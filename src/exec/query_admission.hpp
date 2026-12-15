@@ -153,6 +153,7 @@ class query_admission {
       s->waiting.erase(it);
     };
     try {
+      bool checked_when_ready = false;
       for (;;) {
         if (s->current.closing) throw std::runtime_error("Sirius admission is closed");
         auto const& c = s->current;
@@ -177,13 +178,14 @@ class query_admission {
                       });
           }
         }
-        if (ready) break;
-        s->changed.wait_for(lock, std::chrono::milliseconds(20));
+        // A poll while blocked can miss cancellation just before a slot opens.
+        // Require eligibility both before and after the unlocked check.
+        if (ready && checked_when_ready) break;
+        if (!ready) s->changed.wait_for(lock, std::chrono::milliseconds(20));
         lock.unlock();
         check_cancel();
         lock.lock();
-        // Recheck closure and eligibility: other callers may have changed either
-        // while the cancellation callback ran.
+        checked_when_ready = ready;
       }
       const auto ticket = it->ticket;
       remove();

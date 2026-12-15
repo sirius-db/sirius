@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "exec/cancel_token.hpp"
 #include "exec/query_admission.hpp"
 
 #include <catch.hpp>
@@ -288,6 +289,30 @@ TEST_CASE("admission rechecks state after an unlocked cancellation callback", "[
   CHECK(calls >= 2);
   CHECK(monitor.snapshot().queued_queries == 0);
   CHECK(monitor.snapshot().active_queries == 1);
+}
+
+TEST_CASE("a query cancelled before capacity becomes available never acquires a permit",
+          "[query_admission]")
+{
+  query_admission monitor;
+  monitor.configure(1);
+  auto held = monitor.acquire(access_kind::query, [] {});
+  sirius::exec::cancel_token token;
+  auto copy         = token;
+  auto check_cancel = [&] {
+    if (token.cancelled()) throw std::runtime_error("cancelled");
+    if (monitor.snapshot().queued_queries == 1) {
+      // Cancel after the queued poll reads false, then free the slot before it relocks.
+      copy.cancel();
+      held.reset();
+    }
+  };
+
+  CHECK_THROWS_WITH(monitor.acquire(access_kind::query, check_cancel), "cancelled");
+  auto const counts = monitor.snapshot();
+  CHECK(counts.queued_queries == 0);
+  CHECK(counts.active_queries == 0);
+  CHECK(counts.completed_queries == 1);
 }
 
 TEST_CASE("unlocked admission callbacks clean up queued failures", "[query_admission]")
