@@ -60,7 +60,15 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
    * @brief Where the boundary task puts the partitions it chooses.
    *
    * The planner hands it to the operators that cut rows by it: SORT_PARTITION and, in a
-   * distributed sort, the range EXCHANGE_SINK. The accessors below read it.
+   * distributed sort, the range EXCHANGE_SINK. They read the layout, not this operator.
+   *
+   * Only tests call the accessors that forward to it: get_range_sample_stats(),
+   * get_input_batch_count(), get_partition_boundaries(), get_equal_key_fractions() and
+   * get_num_partitions(). They do not check that the layout is ready. Before it is, the
+   * statistics are defaults, there are no fractions, and get_partition_boundaries() must not be
+   * called: it has no rows to return, as with one partition. That holds between the two tasks of
+   * a cross-worker sort too: what the first task learned of the sample reaches the layout with
+   * the second.
    */
   [[nodiscard]] std::shared_ptr<sort_range_layout> const& range_layout() const noexcept
   {
@@ -221,7 +229,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Get the computed number of partitions
   size_t get_num_partitions() const { return _layout->num_partitions(); }
 
-  //! Whether boundaries have been computed
+  //! Whether the boundary work is done (BoundaryState::DONE). The layout is ready by then. What
+  //! waits for the boundaries reads the layout's ready(), not this: only tests call it.
   bool boundaries_computed() const
   {
     return _boundary_state.load(std::memory_order_acquire) == BoundaryState::DONE;
