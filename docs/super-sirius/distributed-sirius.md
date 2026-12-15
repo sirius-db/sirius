@@ -441,11 +441,12 @@ Running such an operator on each worker's share would return a wrong answer.
   to DuckDB are not checked: see [Limits](distributed-gateway.md#limits).
 - **Stream ids** come from the connection's distributed-query count, the same on every worker
   because every worker runs the same statements.
-- **Description check.** Before running, a worker that was given no description all-gathers a
-  hash of its plan description's bytes: the operator tree's fingerprint, the exchanges, the join
+- **Description check.** Before running, every worker all-gathers a hash of the bytes of the
+  plan description that it built: the operator tree's fingerprint, the exchanges, the join
   decisions, the sort sample sizes, and each scan's record. Every worker fails the query
-  if any differs. A worker that was given one by `sirius_worker_use_plan` builds it. It compares
-  only its scans with the description's, one by one in the order they are lowered: the record
+  if any differs, and none runs before every worker has built its plan. A worker that was given
+  a description by `sirius_worker_use_plan` builds that one and hashes it. Before that it
+  compares its scans with the description's, one by one in the order they are lowered: the record
   it made of a scan (the files, their sizes, the shards) must be the description's. It stops on
   a difference (see [Shared plan](distributed-gateway.md#shared-plan)).
 
@@ -601,8 +602,8 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   throws after the query was numbered, or whose statement is found interrupted once its plan is
   made. A statement that fails while it holds a gateway's number (see
   [Cancel](distributed-gateway.md#the-coordinator)) fails that query on every worker too, also before
-  the query is numbered here: a peer that follows a plan description waits for no comparison, so
-  it would wait for this worker's rows. Without a gateway's number, a failure before the query
+  the query is numbered here: a peer would wait for this worker in the description check.
+  Without a gateway's number, a failure before the query
   is numbered tells no peer.
   A statement that fails after it was planned and before its window is tied to its query is
   not aborted either, and its peers wait out their timeouts: one cancelled

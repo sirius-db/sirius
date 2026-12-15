@@ -21,6 +21,7 @@
 #include "exchange/distributed_session.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
+#include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_context.hpp"
 
@@ -334,20 +335,30 @@ TEST_CASE("a worker plans a query from the description it was given for the quer
   };
   std::string error;
 
-  SECTION("the plan is built from the description, and no worker's description is waited for")
+  SECTION("the plan is built from the description, once worker 1 has compared it too")
   {
     auto const description = described(sql);
     REQUIRE_FALSE(description.empty());
     use(description);
-    // Without the description this would wait for worker 1's, in the all-gather.
+    // Worker 1 was given the description as well. Each compares what it built with the other's
+    // before it runs.
+    std::string bytes;
+    for (std::size_t i = 0; i + 1 < description.size(); i += 2) {
+      bytes.push_back(static_cast<char>(std::stoi(description.substr(i, 2), nullptr, 16)));
+    }
+    auto peer       = std::async(std::launch::async, [&, given = sirius::planner::decode(bytes)] {
+      sirius::planner::require_same_description(given, *services[1], gpu, query);
+    });
     auto const plan = lowered(error);
+    peer.get();
     REQUIRE(error.empty());
     REQUIRE(plan);
     // One scan, gathered to worker 0.
     REQUIRE(plan->type == sirius::op::SiriusPhysicalOperatorType::EXCHANGE_SOURCE);
     CHECK(plan->children.at(0)->type == sirius::op::SiriusPhysicalOperatorType::EXCHANGE_SINK);
-    // Taken under the query's number.
-    CHECK_FALSE(ctx->distributed()->take_plan(query));
+    // Taken under the query's number, which is not planned again without it.
+    CHECK_THROWS_WITH(ctx->distributed()->take_plan(query),
+                      Catch::Matchers::ContainsSubstring("does not plan the query alone"));
   }
 
   SECTION("a description of a scan of other files is refused, and the other workers are told")
@@ -357,7 +368,7 @@ TEST_CASE("a worker plans a query from the description it was given for the quer
     CHECK_THAT(error,
                Catch::Matchers::ContainsSubstring(
                  "lists other files for a scan than the plan's description"));
-    // Worker 1 follows the description and waits for worker 0's rows; the abort ends the wait.
+    // Worker 1 follows the description and waits for worker 0; the abort ends the wait.
     auto const started = std::chrono::steady_clock::now();
     CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
                                                    sirius::exchange::make_stream_id(query, 1),

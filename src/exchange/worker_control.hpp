@@ -44,8 +44,8 @@ namespace sirius::exchange {
 ///   connection would plan it for its workers, in one BLOB (`planner::plan_description`). Nothing
 ///   runs, and no query is numbered;
 /// - `CALL sirius_worker_use_plan(K, description)`: keeps such a description for distributed
-///   query K. The planner of K then builds what it says and decides nothing: no all-gather of
-///   descriptions. A gateway describes a query on one worker and gives every worker the answer.
+///   query K. The planner of K then builds what it says and decides nothing, and never plans K
+///   without it. A gateway describes a query on one worker and gives every worker the answer.
 void register_worker_control_functions(duckdb::DatabaseInstance& instance);
 
 /// Records that this process's exchange connected to its peers, or that it was set up as a

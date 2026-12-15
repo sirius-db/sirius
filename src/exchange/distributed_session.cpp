@@ -279,15 +279,25 @@ void distributed_session::keep_plan(std::uint64_t query, std::string description
 {
   std::lock_guard lock{_mutex};
   _plan.emplace(query, std::move(description));
+  _given = query;
 }
 
 std::optional<std::string> distributed_session::take_plan(std::uint64_t query)
 {
   std::lock_guard lock{_mutex};
-  if (!_plan || _plan->first > query) { return std::nullopt; }
   std::optional<std::string> kept;
-  if (_plan->first == query) { kept = std::move(_plan->second); }
-  _plan.reset();
+  if (_plan && _plan->first <= query) {
+    if (_plan->first == query) { kept = std::move(_plan->second); }
+    _plan.reset();
+  }
+  // With the same decisions made alone the workers' descriptions would compare equal, and
+  // nothing would show that this worker did not follow the one it was given.
+  if (!kept && _given == query) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: the plan description that this worker was given for query {} is "
+      "gone, and it does not plan the query alone",
+      query);
+  }
   return kept;
 }
 

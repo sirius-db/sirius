@@ -1682,8 +1682,8 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
     }
   };
   bool const changes = q.planned ? !q.planned->read_only : changes_state(q.sql);
-  // One worker decides the plan of a read, and the others follow it: no worker waits for the
-  // others' decisions to compare them with its own.
+  // One worker decides the plan of a read, and the others build it: no worker decides a plan of
+  // its own, and they compare what they built before any of them runs.
   bool const shares = q.coordinated && !changes && is_select(q.sql) && !reads_only_catalog(q.sql) &&
                       workers_.size() > 1 && !q.settings.describe_sql.empty() &&
                       !q.settings.use_plan_sql.empty() && !q.settings.number_setting.empty();

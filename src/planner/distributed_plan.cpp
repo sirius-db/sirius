@@ -591,7 +591,8 @@ struct rewriter {
   }
 };
 
-/// Fails the query on every worker unless every worker holds the same description.
+}  // namespace
+
 void require_same_description(plan_description const& description,
                               exchange::exchange_service& service,
                               cucascade::memory::memory_space& gpu,
@@ -645,8 +646,6 @@ void require_same_description(plan_description const& description,
     }
   }
 }
-
-}  // namespace
 
 namespace {
 
@@ -953,16 +952,15 @@ std::optional<plan_description> prepare(duckdb::unique_ptr<op::sirius_physical_o
   return description;
 }
 
-/// Where the workers of a query talk before any row moves: those that made their own
-/// descriptions compare them. A worker that was given one has nothing to compare.
-void start(std::optional<plan_description> const& own,
+/// Where the workers of a query talk before any row moves: they compare the descriptions that
+/// they built, their own or the given one. No worker runs before every worker has built one.
+void start(plan_description const& built,
            exchange::exchange_service& service,
            cucascade::memory::memory_space& gpu,
            std::uint64_t query)
 {
-  if (!own) { return; }
   auto const started = std::chrono::steady_clock::now();
-  require_same_description(*own, service, gpu, query);
+  require_same_description(built, service, gpu, query);
   SIRIUS_LOG_INFO("distributed plan: query {} compared descriptions with {} workers in {} ms",
                   query,
                   service.world_size(),
@@ -983,15 +981,13 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      plan_description const* given)
 {
   try {
-    start(prepare(plan, service, gpu, query, lifecycle, sort_sample_bytes, scans, given),
-          *service,
-          gpu,
-          query);
+    auto const own = prepare(plan, service, gpu, query, lifecycle, sort_sample_bytes, scans, given);
+    start(own ? *own : *given, *service, gpu, query);
   } catch (...) {
-    // The query is numbered, so a peer that planned it may already wait for this worker, in the
-    // all-gather of descriptions or, with a description it was given, for this worker's rows, and
-    // nothing else tells it: no window runs a plan that failed here. This worker never runs the
-    // number, so it retires it too. Best effort: the failure itself goes on.
+    // The query is numbered, so a peer that planned it may already wait for this worker in the
+    // all-gather of descriptions, and nothing else tells it: no window runs a plan that failed
+    // here. This worker never runs the number, so it retires it too. Best effort: the failure
+    // itself goes on.
     std::string what = "unknown error";
     try {
       throw;

@@ -273,8 +273,11 @@ describe, so the describe is cancelled by number, as a run is.
 the query's number: `CALL sirius_worker_use_plan(K, description)` on the second sessions, before
 the gateway sends the number and the read. The worker refuses bytes that are not a description,
 and keeps a description for K. When it then plans query K, it builds what the description says:
-it decides nothing, and it does not wait for the other workers' descriptions to compare them
-with its own. That holds for the sizes too: a worker builds the Bloom filter and sort sample
+it decides nothing. Before it runs, it compares the description that it built with every other
+worker's, as workers that plan alone do (the description check in
+[distributed-sirius.md](distributed-sirius.md#the-plan-rewrite)): no worker moves a row of the
+query before every worker has built the plan. A worker that was given a description for K and no
+longer has it when it plans K fails the query: it does not plan K alone. That holds for the sizes too: a worker builds the Bloom filter and sort sample
 sizes that worker 0 chose from its own configuration, so every worker needs the same
 configuration (`scan_task_batch_size` sets the Bloom budget). `shared_plan` in `sirius_gateway_queries()` says whether every worker took the
 description for the last run.

@@ -55,6 +55,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -264,13 +265,15 @@ struct workers {
 
 /// Rewrites plans[r] as worker r of @p c, each on its own thread; returns each worker's error. The
 /// plans hold the workers' services: declare @p c before them, so it outlives them. @p scans, if
-/// given, holds each worker's records of its plan's scans.
+/// given, holds each worker's records of its plan's scans. With @p given every worker builds that
+/// description, as the workers of a gateway do.
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     workers& c,
                                     fixture& f,
                                     std::uint64_t query                             = 7,
                                     std::uint64_t sort_sample_bytes                 = 0,
-                                    std::vector<sirius::planner::plan_scans>* scans = nullptr)
+                                    std::vector<sirius::planner::plan_scans>* scans = nullptr,
+                                    sirius::planner::plan_description const* given  = nullptr)
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -284,7 +287,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                          query,
                                          c.lifecycle,
                                          sort_sample_bytes,
-                                         scans ? &scans->at(r) : nullptr);
+                                         scans ? &scans->at(r) : nullptr,
+                                         given);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -980,7 +984,7 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   CHECK(distribute(plans, c, f, 8) == std::vector<std::string>(2));
 }
 
-TEST_CASE("a worker builds another worker's description without comparing plans with peers",
+TEST_CASE("the workers build one worker's description, and compare it before any of them runs",
           "[exchange][planner]")
 {
   fixture f;
@@ -999,11 +1003,11 @@ TEST_CASE("a worker builds another worker's description without comparing plans 
   // Its bytes are what a gateway carries to the other workers.
   auto const given = sirius::planner::decode(sirius::planner::encode(description));
 
-  // Worker 1 alone builds it. Without a description it would wait here for worker 0's, in the
-  // all-gather: with one it waits for nobody.
-  auto built = f.lowered(sql);
-  sirius::planner::distribute_plan(built, c.all[1].service, f.gpu(), 7, c.lifecycle, 0, {}, &given);
-  auto* join = find(*built, T::HASH_JOIN);
+  // Every worker builds it, and decides nothing.
+  auto builders = plan_on_every_worker(f, sql, 3);
+  REQUIRE(distribute(builders, c, f, 7, 0, nullptr, &given) == std::vector<std::string>(3));
+  auto& built = builders[1];
+  auto* join  = find(*built, T::HASH_JOIN);
   REQUIRE(join);
   auto [probe, build] = join_sides(*join);
   for (auto* side : {probe, build}) {
@@ -1022,8 +1026,8 @@ TEST_CASE("a worker builds another worker's description without comparing plans 
                         other, c.all[1].service, f.gpu(), 9, c.lifecycle, 0, {}, &given),
                       Catch::Matchers::ContainsSubstring("made for another plan"));
     CHECK(find(*other, T::EXCHANGE_SINK) == nullptr);
-    // The workers that build the description wait for this worker's rows, in no all-gather: the
-    // abort tells them. It stays recorded on a worker that runs the query, so a receiver attached
+    // The workers that build the description wait for this worker in the comparison: the abort
+    // tells them. It stays recorded on a worker that runs the query, so a receiver attached
     // after it arrived is failed at once.
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
     for (worker_t const r : {worker_t{0}, worker_t{2}}) {
@@ -1070,6 +1074,64 @@ TEST_CASE("a worker builds another worker's description without comparing plans 
         again, c.all[1].service, f.gpu(), 9, c.lifecycle, 0, {}, &other_key),
       Catch::Matchers::ContainsSubstring("exchange 0 of the plan's description is not the one"));
   }
+}
+
+TEST_CASE("no worker has built a given description until every worker has", "[exchange][planner]")
+{
+  fixture f;
+  workers c(3, f.gpu());
+  auto const sql = "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k";
+  auto described = f.lowered(sql);
+  auto const given =
+    sirius::planner::decode(sirius::planner::encode(sirius::planner::describe_plan(described, 3)));
+  auto plans = plan_on_every_worker(f, sql, 3);
+  // Worker r builds @p description for @p query; what it threw, or nothing.
+  auto const build = [&](worker_t r, std::uint64_t query, auto const& description) {
+    return std::async(std::launch::async, [&, r, query] {
+      try {
+        sirius::planner::distribute_plan(
+          plans[r], c.all[r].service, f.gpu(), query, c.lifecycle, 0, {}, &description);
+      } catch (std::exception const& e) {
+        return std::string{e.what()};
+      }
+      return std::string{};
+    });
+  };
+  // Workers 0 and 1 have built the description. They do not return, so they do not run: worker
+  // 2 has not built it yet.
+  auto first  = build(0, 7, given);
+  auto second = build(1, 7, given);
+  CHECK(first.wait_for(std::chrono::milliseconds{300}) == std::future_status::timeout);
+  CHECK(second.wait_for(std::chrono::milliseconds{300}) == std::future_status::timeout);
+
+  SECTION("once the last worker has built it, every worker goes on")
+  {
+    CHECK(build(2, 7, given).get().empty());
+    CHECK(first.get().empty());
+    CHECK(second.get().empty());
+  }
+
+  SECTION("a worker that built another description fails the query on every worker")
+  {
+    // What one worker decides for two workers: the build is broadcast.
+    auto for_two       = f.lowered(sql);
+    auto const another = sirius::planner::describe_plan(for_two, 2);
+    REQUIRE(another.joins.at(0).broadcast);
+    for (auto const& error : {build(2, 7, another).get(), first.get(), second.get()}) {
+      CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
+    }
+  }
+
+  SECTION("a cancel of the query ends the wait")
+  {
+    c.all[2].service->abort(7, "cancelled by the gateway");
+    CHECK_THAT(first.get(), Catch::Matchers::ContainsSubstring("cancelled by the gateway"));
+    CHECK_THAT(second.get(), Catch::Matchers::ContainsSubstring("cancelled by the gateway"));
+  }
+
+  // The next query plans on every worker.
+  auto next = plan_on_every_worker(f, "SELECT k FROM big", 3);
+  CHECK(distribute(next, c, f, 8) == std::vector<std::string>(3));
 }
 
 TEST_CASE("distribute_plan fails on every worker when the workers planned differently",

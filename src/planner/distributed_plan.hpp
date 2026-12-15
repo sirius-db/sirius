@@ -181,22 +181,36 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                       exec::query_lifecycle_registry& lifecycle);
 
 /**
+ * @brief Fails @p query on every worker unless every worker built the same description.
+ *
+ * Every worker of @p service calls it before it runs the query, with the description that it
+ * built: its own, or the one it was given. It blocks until every worker has called it, in an
+ * all-gather of a hash of the descriptions' bytes on the query's last stream id.
+ *
+ * @throws sirius::invalid_input_exception when another worker's description differs, on every
+ *         worker; the exchange's error if the query was aborted meanwhile.
+ */
+void require_same_description(plan_description const& description,
+                              exchange::exchange_service& service,
+                              cucascade::memory::memory_space& gpu,
+                              std::uint64_t query);
+
+/**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
  * @p service, each over its own shard of the scanned files. It prepares the plan, which talks to
  * no other worker: describe_plan unless a description is given, then instantiate_plan. Then it
- * starts it: the workers that made their own descriptions compare them.
+ * starts it: the workers compare the descriptions that they built, their own or the given one.
  *
  * Exchanges go where the single-process plan already partitions; "The plan rewrite" in
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
  *
- * Every worker must plan the same query: without a given description, this blocks before it
- * returns until every worker of @p service has planned it, comparing the bytes of their
- * descriptions in an all-gather.
+ * Every worker must build the same plan: this blocks before it returns until every worker of
+ * @p service has built one, comparing the bytes of their descriptions in an all-gather. So no
+ * worker moves a row of the query before every worker is ready to run it.
  *
  * Whatever it throws, it first aborts @p query on every worker and retires it on this one: the
- * query is numbered by then, and the other workers would wait for this one, in the all-gather
- * or, with a description they were given, for its rows.
+ * query is numbered by then, and the other workers would wait for this one in the all-gather.
  *
  * @param query This query's number, the same on every worker: its exchanges' stream ids.
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
@@ -204,8 +218,8 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
  *        compare, or the count of the given records that the scans took. Null is a plan of no
  *        scans.
  * @param given A description that another worker made of this plan, or null. With one, this
- *        worker builds it and decides nothing: no all-gather. Its scans have taken their
- *        records of it by then (plan_scans::bind).
+ *        worker builds it and decides nothing, and the all-gather compares it. Its scans have
+ *        taken their records of it by then (plan_scans::bind).
  * @param sort_sample_bytes Input a sort whose rows are range-exchanged sees before its
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not

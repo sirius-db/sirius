@@ -444,9 +444,9 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
         *info, std::move(resolved_file_paths), op_params, listed_bytes, scans.get());
     } catch (sirius::invalid_input_exception const& e) {
       // This worker's file list is not the one of the plan's description, or a file cannot be
-      // sized. The other workers may already wait for this worker, in the all-gather of
-      // descriptions or, with a description they were given, for its rows; and this worker
-      // never numbers the query, so nothing else would tell them. Not while the plan is only
+      // sized. The other workers may already wait for this worker in the all-gather of
+      // descriptions, and this worker never numbers the query, so nothing else would tell
+      // them. Not while the plan is only
       // described: no peer was sent the number, and the abort would fail the read that the
       // gateway then runs under it.
       auto const sirius_ctx =

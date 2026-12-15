@@ -118,12 +118,15 @@ TEST_CASE("a distributed session keeps a plan description for the query of its n
   session.keep_plan(7, "seven");
   CHECK_FALSE(session.take_plan(5));
   CHECK(session.take_plan(7) == std::optional<std::string>{"seven"});
-  // Taken once: a statement that runs again is numbered again, and described again.
-  CHECK_FALSE(session.take_plan(7));
+  // Taken once: a statement that runs again is numbered again, and described again. The query
+  // that it was kept for is not planned without it.
+  CHECK_THROWS_WITH(session.take_plan(7),
+                    Catch::Matchers::ContainsSubstring("does not plan the query alone"));
   // A gateway's numbers only rise: a query of a higher number drops what was kept for a lower.
   session.keep_plan(8, "eight");
   CHECK_FALSE(session.take_plan(9));
-  CHECK_FALSE(session.take_plan(8));
+  CHECK_THROWS_WITH(session.take_plan(8),
+                    Catch::Matchers::ContainsSubstring("does not plan the query alone"));
 }
 
 TEST_CASE("a statement holds its connection's number once, from its start to its end",

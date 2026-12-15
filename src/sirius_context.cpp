@@ -410,7 +410,7 @@ void SiriusContext::QueryEnd(ClientContext& context, optional_ptr<ErrorData> err
 {
   // A statement that fails while it holds a gateway's number fails that query on every worker.
   // It may have failed before its query was numbered here (a bind error on this worker only),
-  // and a peer that follows a plan description would wait for this worker's rows. Before the
+  // and a peer would wait for this worker in the all-gather of descriptions. Before the
   // statement ends, while it holds the number; a no-op for a query that already ended.
   if (error && error->HasError() && !is_internal_query_active(context)) {
     try {
@@ -2568,7 +2568,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       conn_state.get());
     if (context.IsInterrupted()) {
       // The plan never runs. Its query, if numbered, fails on every worker and retires here, as
-      // when distribute_plan throws: a peer would wait for this worker's rows.
+      // when distribute_plan throws: a peer would wait for this worker.
       auto* session = validated.distributed_query != 0 ? distributed() : nullptr;
       if (auto const service = session ? session->service() : nullptr) {
         try {

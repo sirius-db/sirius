@@ -155,6 +155,8 @@ class distributed_session {
 
   /// The description kept for @p query, taken out; none if none was kept. One kept for a lower
   /// number is dropped: a gateway's numbers only rise.
+  /// @throws sirius::invalid_input_exception if one was kept for @p query and is gone: a worker
+  ///         that was given a plan for a query does not plan that query alone.
   [[nodiscard]] std::optional<std::string> take_plan(std::uint64_t query);
 
   /// Stops the exchange; later queries find none. For SiriusContext::terminate().
@@ -179,6 +181,8 @@ class distributed_session {
   std::uint64_t _spent = 0;
   /// The plan description kept, with its query's number.
   std::optional<std::pair<std::uint64_t, std::string>> _plan;
+  /// The last query that a description was kept for; it outlives the description.
+  std::uint64_t _given = 0;
 };
 
 }  // namespace sirius::exchange
