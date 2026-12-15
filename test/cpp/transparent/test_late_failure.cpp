@@ -283,6 +283,16 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "late failure safety refusals and explicit fresh transaction exception",
                  "[integration][transparent][late_failure]")
 {
+  // Check the SQL projection with real refusals. A constant zero would pass every
+  // GPU SQL file that checks only that the counter did not move.
+  auto refusal_count = [&] {
+    run_ok("SET gpu_execution=false");
+    auto result = con->Query("SELECT late_failure_no_replay FROM sirius_execution_stats()");
+    run_ok("SET gpu_execution=true");
+    REQUIRE_FALSE(result->HasError());
+    return result->Collection().GetValue(0, 0).GetValue<uint64_t>();
+  };
+  auto expected_refusals = refusal_count();
   sirius::test::scratch_dir directory("late_refusal");
   run_ok("SET gpu_execution=false");
   run_ok("COPY (SELECT i::INTEGER x FROM range(128) t(i)) TO " +
@@ -312,6 +322,9 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
             before.late_failure_no_replay[static_cast<size_t>(condition)] + !fresh_transaction);
       CHECK(after.runtime_fallbacks == before.runtime_fallbacks + fresh_transaction);
       run_ok("SET sirius_test_" + option + "=false");
+      expected_refusals += !fresh_transaction;
+      auto const actual_refusals = refusal_count();
+      CHECK(actual_refusals == expected_refusals);
     }
   }
 }

@@ -32,7 +32,7 @@ CHECKPOINT;
 # counts a fallback. So a test reads the counters into a table (CREATE TABLE AS is not a GPU statement)
 # or with gpu_execution = false.
 
-# ---- one row, one UBIGINT column for each scalar counter of the context, and failed_compiles
+# ---- one row, one UBIGINT per projected counter, including replay refusals and failed compiles
 statement ok
 SET gpu_execution = false;
 
@@ -44,7 +44,7 @@ SELECT count(*) FROM sirius_execution_stats();
 query I
 SELECT count(*) FROM (DESCRIBE SELECT * FROM sirius_execution_stats()) WHERE column_type = 'UBIGINT';
 ----
-17
+18
 
 # The process-wide count of kernels that NVRTC rejected, which the C++ tests read through
 # compile_failure_listener. No statement of this file compiles a kernel that fails.
@@ -121,11 +121,11 @@ SELECT a.fallbacks - b.fallbacks, a.executions - b.executions, a.runtime_fallbac
 # What this file must do to the execution counters, counted from its statements: 1
 # GPU executions with 1 rebinds, 1 plan-time fallbacks and 0 replays on the CPU. A statement
 # that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
-# the mismatch counters do not move, and no NVRTC compile failed.
+# no mismatch or replay refusal occurs, and no NVRTC compile failed.
 statement ok
 SET gpu_execution = false;
 
-query IIIIIIIIIIII
-SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay, s.failed_compiles - b.failed_compiles FROM sirius_execution_stats() s, stats_at_start b;
+query IIIIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay, s.late_failure_no_replay - b.late_failure_no_replay, s.failed_compiles - b.failed_compiles FROM sirius_execution_stats() s, stats_at_start b;
 ----
-1	1	1	0	0	0	0	0	0	0	0	0
+1	1	1	0	0	0	0	0	0	0	0	0	0

@@ -132,6 +132,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1732,7 +1733,7 @@ void SiriusRegistration::ResetSiriusCacheFunction(ClientContext& context,
   data.finished = true;
 }
 
-// sirius_execution_stats(): the scalar counters of SiriusContext::transparent_execution_stats as
+// sirius_execution_stats(): the execution counters of SiriusContext::transparent_execution_stats as
 // one row, so that a SQL test can assert what the C++ tests read through the context. Test only:
 // registered with SIRIUS_ENABLE_TEST_OPTIONS=1.
 struct execution_stats_column {
@@ -1780,6 +1781,10 @@ static unique_ptr<FunctionData> ExecutionStatsBind(ClientContext& context,
     return_types.emplace_back(LogicalType::UBIGINT);
     names.emplace_back(column.name);
   }
+  // The C++ path checks require every refusal counter to stay unchanged. They only
+  // increase, so one delta on their sum checks all the reasons in SQL.
+  return_types.emplace_back(LogicalType::UBIGINT);
+  names.emplace_back("late_failure_no_replay");
   // Process-wide, not a counter of the context: what compile_failure_listener of the C++ tests
   // reads, so that a SQL test can tell a kernel that NVRTC rejected from a statement that fails.
   return_types.emplace_back(LogicalType::UBIGINT);
@@ -1803,6 +1808,9 @@ static void ExecutionStatsFunction(ClientContext& context,
   for (auto const& column : execution_stats_columns) {
     output.data[column_index++].Append(Value::UBIGINT(stats.*column.counter));
   }
+  auto const& refusals = stats.late_failure_no_replay;
+  output.data[column_index++].Append(
+    Value::UBIGINT(std::accumulate(refusals.begin(), refusals.end(), uint64_t{0})));
   output.data[column_index++].Append(
     Value::UBIGINT(::codegen::jit::compile_stats().failed_compiles));
   output.CheckCardinality(1);
