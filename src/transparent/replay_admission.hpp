@@ -59,10 +59,11 @@ enum class late_failure_cause : uint8_t {
   other,
   resource,
   object_changed,
-  allocation_failure
+  allocation_failure,
+  cancelled
 };
 inline constexpr std::size_t late_failure_cause_count =
-  static_cast<std::size_t>(late_failure_cause::allocation_failure) + 1;
+  static_cast<std::size_t>(late_failure_cause::cancelled) + 1;
 // One bounded, best-effort decision record, including policy/cleanup early exits.
 struct late_failure_trace {
   ~late_failure_trace() noexcept;

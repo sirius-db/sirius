@@ -201,6 +201,8 @@ sirius_status sirius_context_prepare_with(const sirius_context* context,
         engine->throw_runtime_unavailable();
       }
       auto root = bind_node(*plan->root);
+      for (const auto& field : plan->root->schema->fields)
+        arrow_format(field.type);
       if (options->source_check != SIRIUS_SOURCE_CHECK_AT_OPEN) {
         verify_sources(*root, engine->get_scan_manager(), options->source_check);
       }

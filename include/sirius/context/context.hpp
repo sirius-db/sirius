@@ -26,9 +26,9 @@ namespace sirius {
  * Only one active Sirius engine is supported per process, including engines
  * managed by other Sirius integrations. Callers must ensure engine lifetimes do not
  * overlap. Before creating another engine, destroy the Context and all of its
- * PreparedPlan, Execution, BatchReader, and RecordBatch objects that still own their
- * handles or data, including readers at end of output. If ownership of a RecordBatch
- * was transferred to an Arrow consumer, the consumer must release the ArrowArray.
+ * PreparedPlan, Execution, and BatchReader objects that still own their handles,
+ * including readers at end of output. Exported RecordBatch objects and Arrow arrays
+ * own independent host memory.
  * Multiple configurations may exist independently of the active context.
  * Destruction does not reset all process-wide settings: changing
  * `sirius.executor.downgrade.copy_chunk_bytes` after a successful creation is unsupported.
