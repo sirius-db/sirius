@@ -70,6 +70,8 @@ struct exchange_spec {
   /// that position, since tasks finish, and so send, in any order; output without one is sent in
   /// send order. A sink sees positions on all of its input or on none of it.
   bool ordered = false;
+
+  bool operator==(exchange_spec const&) const = default;
 };
 
 /**
