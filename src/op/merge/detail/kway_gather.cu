@@ -84,11 +84,12 @@ struct source_valid_fn {
 template <typename Storage>
 struct copy_fixed_fn {
   gather_map map;
-  Storage const* const* sources;  ///< Per window: the first value of the (sliced) column.
+  void const* const* sources;  ///< Per window: the first value of the (sliced) column.
 
   __device__ Storage operator()(cudf::size_type j) const
   {
-    return sources[map.input[j]][map.row[j]];
+    auto const* source = static_cast<Storage const*>(sources[map.input[j]]);
+    return source[map.row[j]];
   }
 };
 
@@ -102,6 +103,27 @@ struct string_source {
   {
     return large ? static_cast<std::int64_t const*>(offsets)[row]
                  : static_cast<std::int64_t>(static_cast<std::int32_t const*>(offsets)[row]);
+  }
+};
+
+struct column_staging {
+  std::vector<cudf::bitmask_type const*> masks;
+  std::vector<cudf::size_type> mask_offsets;
+  std::vector<void const*> fixed_sources;
+  std::vector<string_source> string_sources;
+};
+
+/// CUDA can read the host descriptors after their asynchronous uploads return.
+/// Keep the source arrays alive through the gather's existing read-back wait.
+struct gather_staging {
+  std::vector<column_staging> columns;
+  ::cuda::stream_ref stream;
+  bool uploads_complete{false};
+
+  ~gather_staging()
+  {
+    // On an exception before the read-back, drain the queued copies before freeing their sources.
+    if (!uploads_complete) { (void)cudaStreamSynchronize(stream.get()); }
   }
 };
 
@@ -181,12 +203,15 @@ gathered_validity gather_validity(std::span<const cudf::table_view> windows,
                                   gather_map map,
                                   cudf::size_type rows,
                                   cudf::size_type* valid_count,
+                                  column_staging& staging,
                                   ::cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
-  std::vector<cudf::bitmask_type const*> masks(windows.size());
-  std::vector<cudf::size_type> mask_offsets(windows.size());
+  auto& masks        = staging.masks;
+  auto& mask_offsets = staging.mask_offsets;
+  masks.resize(windows.size());
+  mask_offsets.resize(windows.size());
   bool nullable = false;
   for (std::size_t i = 0; i < windows.size(); ++i) {
     auto const& col = windows[i].column(column);
@@ -220,11 +245,13 @@ rmm::device_buffer gather_fixed_values(std::span<const cudf::table_view> windows
                                        cudf::size_type column,
                                        gather_map map,
                                        cudf::size_type rows,
+                                       column_staging& staging,
                                        ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
-  std::vector<Storage const*> sources(windows.size());
+  auto& sources      = staging.fixed_sources;
+  sources.resize(windows.size());
   for (std::size_t i = 0; i < windows.size(); ++i) {
     auto const& col = windows[i].column(column);
     // data<T>() only accepts the column's own representation; the copy goes by width.
@@ -246,15 +273,22 @@ rmm::device_buffer gather_fixed_width(std::span<const cudf::table_view> windows,
                                       cudf::size_type column,
                                       gather_map map,
                                       cudf::size_type rows,
+                                      column_staging& staging,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   switch (cudf::size_of(windows.front().column(column).type())) {
-    case 1: return gather_fixed_values<std::uint8_t>(windows, column, map, rows, stream, mr);
-    case 2: return gather_fixed_values<std::uint16_t>(windows, column, map, rows, stream, mr);
-    case 4: return gather_fixed_values<std::uint32_t>(windows, column, map, rows, stream, mr);
-    case 8: return gather_fixed_values<std::uint64_t>(windows, column, map, rows, stream, mr);
-    case 16: return gather_fixed_values<unsigned __int128>(windows, column, map, rows, stream, mr);
+    case 1:
+      return gather_fixed_values<std::uint8_t>(windows, column, map, rows, staging, stream, mr);
+    case 2:
+      return gather_fixed_values<std::uint16_t>(windows, column, map, rows, staging, stream, mr);
+    case 4:
+      return gather_fixed_values<std::uint32_t>(windows, column, map, rows, staging, stream, mr);
+    case 8:
+      return gather_fixed_values<std::uint64_t>(windows, column, map, rows, staging, stream, mr);
+    case 16:
+      return gather_fixed_values<unsigned __int128>(
+        windows, column, map, rows, staging, stream, mr);
     default:
       throw std::invalid_argument("gather_kway: unsupported fixed-width size in column " +
                                   std::to_string(column));
@@ -287,11 +321,13 @@ pending_column start_strings(std::span<const cudf::table_view> windows,
                              cudf::size_type rows,
                              cudf::size_type* valid_count,
                              std::int64_t* chars_bytes,
+                             column_staging& staging,
                              ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
-  std::vector<string_source> sources(windows.size());
+  auto& sources      = staging.string_sources;
+  sources.resize(windows.size());
   for (std::size_t i = 0; i < windows.size(); ++i) {
     auto const& col = windows[i].column(column);
     // A 0-row strings column may have no children; the map cannot reference it.
@@ -308,7 +344,7 @@ pending_column start_strings(std::span<const cudf::table_view> windows,
     sources[i]         = string_source{strings.chars_begin(stream), first, large};
   }
   pending_column pending{
-    gather_validity(windows, column, map, rows, valid_count, stream, mr),
+    gather_validity(windows, column, map, rows, valid_count, staging, stream, mr),
     rmm::device_buffer{},
     cudf::detail::make_device_uvector_async(sources, stream, temp_mr),
     cudf::make_numeric_column(
@@ -507,25 +543,28 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
 
   std::vector<pending_column> pending;
   pending.reserve(num_columns);
+  gather_staging staging{std::vector<column_staging>(num_columns), stream};
   for (std::size_t c = 0, s = 0; c < num_columns; ++c) {
     auto const column = static_cast<cudf::size_type>(c);
+    auto& host        = staging.columns[c];
     if (is_string(c)) {
       pending.push_back(start_strings(
-        windows, column, map, rows, d_valid_count + c, d_chars_bytes + s++, stream, mr));
+        windows, column, map, rows, d_valid_count + c, d_chars_bytes + s++, host, stream, mr));
     } else {
       // The values before the validity, so a rejected width throws before anything else.
-      auto values = gather_fixed_width(windows, column, map, rows, stream, mr);
-      pending.push_back(
-        pending_column{gather_validity(windows, column, map, rows, d_valid_count + c, stream, mr),
-                       std::move(values),
-                       std::nullopt,
-                       nullptr});
+      auto values = gather_fixed_width(windows, column, map, rows, host, stream, mr);
+      pending.push_back(pending_column{
+        gather_validity(windows, column, map, rows, d_valid_count + c, host, stream, mr),
+        std::move(values),
+        std::nullopt,
+        nullptr});
     }
   }
 
   // The one wait every call makes.
   auto const host_totals = cudf::detail::make_pinned_vector_async(totals, stream);
   stream.sync();
+  staging.uploads_complete = true;
   std::vector<cudf::size_type> counts(num_counts);
   std::memcpy(
     counts.data(), host_totals.data() + num_strings, num_counts * sizeof(cudf::size_type));

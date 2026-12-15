@@ -33,6 +33,7 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
+#include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
@@ -814,5 +815,37 @@ TEST_CASE("gather_kway copies the caller's read-back to the host", "[kway_gather
     CHECK_THROWS_AS(
       gather_kway(windows, input, row, test_stream(), test_mr(), {source, destination}),
       std::invalid_argument);
+  }
+}
+
+TEST_CASE("gather_kway keeps its host arrays until a busy stream has read them", "[kway_gather]")
+{
+  std::mt19937 rng{20261215};
+  std::vector<std::unique_ptr<cudf::table>> tables;
+  for (std::size_t i = 0; i < 6; ++i) {
+    tables.push_back(
+      make_mixed_window(200 + rng() % 200, std::vector<bool>(kMixedColumns, true), rng));
+  }
+  auto const windows  = views_of(tables);
+  auto const map      = random_map(windows, 4000, rng);
+  auto const expected = reference_gather(windows, map);
+  auto const input    = to_device(map.input);
+  auto const row      = to_device(map.row);
+
+  // gather_kway uploads small host arrays per column (value pointers, mask pointers and offsets,
+  // string descriptors) with asynchronous copies, and such a copy reads its source when the
+  // stream reaches it. The fills queued first keep the stream busy until gather_kway waits, so an
+  // array that did not live until that wait is read after it was freed.
+  rmm::cuda_stream owner;
+  auto const stream = ::cuda::stream_ref{owner.value()};
+  rmm::device_buffer busy(std::size_t{256} << 20, stream, test_mr());
+  for (int trial = 0; trial < 5; ++trial) {
+    INFO("trial " << trial);
+    for (int fill = 0; fill < 8; ++fill) {
+      REQUIRE(cudaMemsetAsync(busy.data(), fill, busy.size(), stream.get()) == cudaSuccess);
+    }
+    auto const actual = gather_kway(windows, input, row, stream, test_mr());
+    // Everything queued on the stream has run when gather_kway returns.
+    require_equivalent(actual->view(), expected->view());
   }
 }
