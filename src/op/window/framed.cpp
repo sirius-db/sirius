@@ -624,9 +624,14 @@ std::unique_ptr<cudf::table> evaluate_active_framed_window(framed_window_plan co
   std::vector<std::unique_ptr<cudf::column>> results(plan.requests.size());
   auto const evaluate_frames = [&](cudf::table_view input, bool use_carry) {
     auto values = detail::prepare_window_values(plan, input, stream, mr);
+    if (use_carry) { evaluate_window_carry_scans(plan, input, values, results, stream, mr); }
     frame_runner runner(plan, input, values, results, stream, mr);
     for (auto const& frame : plan.frames) {
       if (use_carry != (carries && can_use_window_carry(frame))) { continue; }
+      if (use_carry && (std::holds_alternative<frame_current_row>(frame.definition.start) ||
+                        std::holds_alternative<frame_current_row>(frame.definition.end))) {
+        continue;  // The segmented scan already evaluated this frame.
+      }
       runner.run(frame);
       if (use_carry || (cursor_offset == 0 && cursor_rows == num_rows)) { continue; }
       for (auto const request : frame.requests) {

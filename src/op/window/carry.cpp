@@ -23,10 +23,11 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/filling.hpp>
+#include <cudf/groupby.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/search.hpp>
 #include <cudf/unary.hpp>
 
 #include <algorithm>
@@ -111,6 +112,42 @@ window_carry_state reduce_fragment(framed_window_plan const& plan,
     result.push_back(extract_window_scalar(*scalar, stream));
   }
   return result;
+}
+
+std::unique_ptr<cudf::groupby_scan_aggregation> make_scan(aggregation kind)
+{
+  using scan = cudf::groupby_scan_aggregation;
+  switch (kind) {
+    case aggregation::sum: return cudf::make_sum_aggregation<scan>();
+    case aggregation::count_all:
+      return cudf::make_count_aggregation<scan>(cudf::null_policy::INCLUDE);
+    case aggregation::count_valid:
+      return cudf::make_count_aggregation<scan>(cudf::null_policy::EXCLUDE);
+    case aggregation::min: return cudf::make_min_aggregation<scan>();
+    case aggregation::max: return cudf::make_max_aggregation<scan>();
+  }
+  throw std::logic_error("Unknown window carry scan aggregation");
+}
+
+std::unique_ptr<cudf::column> peer_indices(framed_window_plan const& plan,
+                                           cudf::table_view input,
+                                           bool reverse,
+                                           ::cuda::stream_ref stream,
+                                           rmm::device_async_resource_ref mr)
+{
+  window_key_spec const spec{plan.group_columns, plan.order};
+  auto const full_keys = input.select(spec.columns());
+  std::vector<cudf::order> directions;
+  std::vector<cudf::null_order> nulls;
+  for (std::size_t k = 0; k < spec.size(); ++k) {
+    directions.push_back(spec.direction_at(k));
+    nulls.push_back(spec.nulls_at(k));
+  }
+  if (reverse) { return cudf::lower_bound(full_keys, full_keys, directions, nulls, stream, mr); }
+  auto upper = cudf::upper_bound(full_keys, full_keys, directions, nulls, stream, mr);
+  cudf::numeric_scalar<cudf::size_type> const one(1, true, stream, mr);
+  return cudf::binary_operation(
+    upper->view(), one, cudf::binary_operator::SUB, upper->type(), stream, mr);
 }
 
 }  // namespace
@@ -237,6 +274,111 @@ std::vector<window_group_carries> scan_window_group_carries(
     }
   }
   return results;
+}
+
+void evaluate_window_carry_scans(framed_window_plan const& plan,
+                                 cudf::table_view active_input,
+                                 detail::prepared_window_values const& values,
+                                 std::vector<std::unique_ptr<cudf::column>>& results,
+                                 ::cuda::stream_ref stream,
+                                 rmm::device_async_resource_ref mr)
+{
+  struct member {
+    std::size_t request;
+    bool peers;
+  };
+  for (bool reverse : {false, true}) {
+    std::vector<member> members;
+    for (auto const& frame : plan.frames) {
+      auto const& finite = reverse ? frame.definition.start : frame.definition.end;
+      if (!can_use_window_carry(frame) || !std::holds_alternative<frame_current_row>(finite)) {
+        continue;
+      }
+      for (auto const request : frame.requests) {
+        if (detail::runs(plan, values, request)) {
+          members.push_back({request, frame.definition.unit == frame_unit::range});
+        }
+      }
+    }
+    if (members.empty()) { continue; }
+
+    auto keys = active_input.select(plan.group_columns);
+    std::unique_ptr<cudf::column> global;
+    std::unique_ptr<cudf::table> reversed_keys;
+    if (plan.group_columns.empty()) {
+      cudf::numeric_scalar<bool> const constant(false, true, stream, mr);
+      global = cudf::make_column_from_scalar(constant, active_input.num_rows(), stream, mr);
+      keys   = cudf::table_view({global->view()});
+    } else if (reverse) {
+      reversed_keys = cudf::reverse(keys, stream, mr);
+      keys          = reversed_keys->view();
+    }
+    auto const count = keys.num_columns();
+    cudf::groupby::groupby groups(
+      keys,
+      cudf::null_policy::INCLUDE,
+      cudf::sorted::YES,
+      std::vector<cudf::order>(count, reverse ? cudf::order::DESCENDING : cudf::order::ASCENDING),
+      std::vector<cudf::null_order>(count, cudf::null_order::BEFORE));
+
+    std::vector<std::unique_ptr<cudf::column>> reversed_values;
+    std::vector<cudf::groupby::scan_request> requests;
+    for (auto const& m : members) {
+      auto const& request = plan.requests[m.request];
+      auto column         = *values.views[request.values];
+      if (reverse) {
+        reversed_values.push_back(cudf::reverse(column, stream, mr));
+        column = reversed_values.back()->view();
+      }
+      cudf::groupby::scan_request scan;
+      scan.values = column;
+      scan.aggregations.push_back(make_scan(request.kind));
+      requests.push_back(std::move(scan));
+    }
+    auto [labels, scans] = groups.scan(requests, stream, mr);
+    labels.reset();
+
+    // Null input rows in SUM/MIN/MAX have null scan output. Within each partition
+    // fill them with the scan result at the last valid argument.
+    std::vector<std::size_t> fill_indices;
+    std::vector<cudf::column_view> fill_columns;
+    for (std::size_t i = 0; i < scans.size(); ++i) {
+      auto const kind    = plan.requests[members[i].request].kind;
+      auto const& column = scans[i].results.front();
+      if (kind != aggregation::count_all && kind != aggregation::count_valid &&
+          column->has_nulls()) {
+        fill_indices.push_back(i);
+        fill_columns.push_back(column->view());
+      }
+    }
+    if (!fill_columns.empty()) {
+      auto [fill_keys, filled] = groups.replace_nulls(
+        cudf::table_view(fill_columns),
+        std::vector<cudf::replace_policy>(fill_columns.size(), cudf::replace_policy::PRECEDING),
+        stream,
+        mr);
+      auto columns = filled->release();
+      for (std::size_t i = 0; i < columns.size(); ++i) {
+        scans[fill_indices[i]].results.front() = std::move(columns[i]);
+      }
+    }
+
+    std::unique_ptr<cudf::column> peers;
+    for (std::size_t i = 0; i < scans.size(); ++i) {
+      auto column = std::move(scans[i].results.front());
+      if (reverse) { column = cudf::reverse(column->view(), stream, mr); }
+      if (members[i].peers) {
+        if (!peers) { peers = peer_indices(plan, active_input, reverse, stream, mr); }
+        auto gathered = cudf::gather(cudf::table_view({column->view()}),
+                                     peers->view(),
+                                     cudf::out_of_bounds_policy::DONT_CHECK,
+                                     stream,
+                                     mr);
+        column        = std::move(gathered->release().front());
+      }
+      results[members[i].request] = std::move(column);
+    }
+  }
 }
 
 void apply_window_group_carries(framed_window_plan const& plan,

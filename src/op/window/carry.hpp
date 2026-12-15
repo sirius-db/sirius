@@ -62,6 +62,14 @@ std::vector<window_group_carries> scan_window_group_carries(
   framed_window_plan const& plan,
   std::span<window_range_descriptor const> ranges);
 
+/// Evaluate the local part of one-sided current-row frames using segmented scans.
+void evaluate_window_carry_scans(framed_window_plan const& plan,
+                                 cudf::table_view active_input,
+                                 detail::prepared_window_values const& values,
+                                 std::vector<std::unique_ptr<cudf::column>>& results,
+                                 ::cuda::stream_ref stream,
+                                 rmm::device_async_resource_ref mr);
+
 void apply_window_group_carries(framed_window_plan const& plan,
                                 window_range_descriptor const& range,
                                 window_group_carries const& carries,
