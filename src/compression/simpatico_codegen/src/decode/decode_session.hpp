@@ -43,7 +43,7 @@ struct value_result {
 };
 struct predicate_result {
   decode_predicate predicate;
-  /// Also write selection bits; this requires a null-free predicate result.
+  /// Also write selection bits; a null row writes 0.
   std::optional<mask_destination> ballot;
 };
 
@@ -83,6 +83,8 @@ struct column_decode_request {
 
 /**
  * @brief A membership probe over the plan's decoded key column.
+ *
+ * The keys carry the plan's validity, so the probe decides a null row by its own NULL policy.
  *
  * `prior_mask_words` is handed to `probe` as its optional prior keep mask, letting rows it already
  * excludes skip the lookup; it must be written by work ordered before the request on its stream,
@@ -301,8 +303,9 @@ mask_source_status decode_one(mask_decode_request const& request,
 mask_source_status decode_request(mask_decode_request const& request, decode_frame& frame);
 
 /**
- * @brief Thrown when selected values or predicate ballots contain nulls. Row selection has no null
- * model, so a caller may decline the selection instead of failing.
+ * @brief Thrown when a selection over a nullable column does not set
+ * decode_selection::caller_reattaches_validity: the decode cannot align the stored bitmask with
+ * selected rows, so a caller may decline the selection instead of failing.
  */
 class unsupported_nullable_selection final : public std::invalid_argument {
  public:
