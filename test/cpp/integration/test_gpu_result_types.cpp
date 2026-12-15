@@ -558,20 +558,53 @@ TEST_CASE_METHOD(ResultTypesFixture,
 }
 
 TEST_CASE_METHOD(ResultTypesFixture,
-                 "result types - aggregates over all-NULL Parquet columns",
+                 "result types - native scans preserve all-NULL scalar and array types",
                  "[integration][gpu_execution][result_types]")
 {
-  // Keep the scan and the physical types of parquet_nulls.test. Each aggregate prints NULL.
+  // The labels in allnull_scan.test and array.test see the same NULL for every logical type.
+  run_ok(
+    "CREATE TABLE ans (id INTEGER, n_int INTEGER, n_big BIGINT, n_dbl DOUBLE, "
+    "n_dec DECIMAL(10,2), n_date DATE, part INTEGER);");
+  run_ok(
+    "INSERT INTO ans SELECT i, NULL, NULL, NULL, NULL, NULL, "
+    "CASE WHEN i % 2 = 0 THEN i END FROM range(1, 9) t(i);");
+  run_ok("CREATE TABLE ans_str AS SELECT i::INTEGER id, NULL::VARCHAR s FROM range(1, 9) t(i);");
+  run_ok(
+    "CREATE TABLE arr_allnull AS SELECT i::INTEGER id, NULL::INTEGER[3] a FROM range(3000) t(i);");
+  run_ok(
+    "CREATE TABLE arr_nullelems AS SELECT i::INTEGER id, [NULL, NULL, NULL]::INTEGER[3] a "
+    "FROM range(3000) t(i);");
+  run_ok("CHECKPOINT;");
+  require_cpu_result_types(*this, "SELECT id, n_int, n_big, n_dbl, n_dec, n_date FROM ans");
+  require_cpu_result_types(*this, "SELECT id, s FROM ans_str");
+  require_cpu_result_types(*this, "SELECT id, a FROM arr_allnull ORDER BY id");
+  require_cpu_result_types(*this, "SELECT id, a FROM arr_nullelems ORDER BY id");
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - projections and aggregates over all-NULL Parquet columns",
+                 "[integration][gpu_execution][result_types]")
+{
+  // Keep the scan and the physical types of parquet_nulls.test.
   sirius::test::scratch_dir directory("result_types");
   auto const file = directory.file_literal("nulls.parquet");
   run_ok("SET gpu_execution = false;");
   run_ok(
-    "COPY (SELECT i::INTEGER id, NULL::INTEGER n_int, NULL::DECIMAL(9,2) n_dec32, "
-    "NULL::DECIMAL(18,2) n_dec64, NULL::DATE n_date, NULL::TIMESTAMP n_ts "
+    "COPY (SELECT i::INTEGER id, NULL::INTEGER n_int, NULL::BIGINT n_big, NULL::DOUBLE n_dbl, "
+    "NULL::FLOAT n_flt, NULL::DECIMAL(9,2) n_dec32, NULL::DECIMAL(18,2) n_dec64, "
+    "NULL::DATE n_date, NULL::TIMESTAMP n_ts, NULL::BOOLEAN n_bool, NULL::VARCHAR n_str "
     "FROM range(1, 17) t(i)) TO " +
     file + " (FORMAT PARQUET);");
   run_ok("SET gpu_execution = true;");
   auto const scan = " FROM read_parquet(" + file + ")";
+  require_cpu_result_types(*this,
+                           "SELECT id, n_int, n_big, n_dbl, n_flt, n_dec32, n_dec64, n_date, "
+                           "n_ts, n_bool, n_str" +
+                             scan);
+  // Reading only one leaf exercises column pruning. Both decimal widths print sixteen NULLs.
+  for (auto const* column : {"n_int", "n_str", "n_dec32", "n_dec64", "n_bool", "n_ts"}) {
+    require_cpu_result_types(*this, std::string("SELECT ") + column + scan);
+  }
   require_cpu_result_types(*this, "SELECT SUM(n_int), MIN(n_int), MAX(n_int)" + scan);
   auto const decimal =
     require_cpu_result_types(*this, "SELECT SUM(n_dec32), MIN(n_dec32), MAX(n_dec32)" + scan);
