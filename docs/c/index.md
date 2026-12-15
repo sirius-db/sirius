@@ -131,9 +131,12 @@ consumes a registry yet.
 
 Use sirius_context_create() with a built configuration and release the result
 with sirius_context_destroy(). Hardware discovery and resource allocation happen
-at creation. Only one active engine context per process is supported; callers
-must enforce that restriction. See sirius_context for process-wide settings and
-lifetime constraints.
+at creation. Only one active Sirius engine per process is supported, including
+other Sirius integrations. Before creating another engine, destroy the context and
+all of its prepared plans, executions, and batch readers, including readers that
+have reached end of output. Release each exported ArrowArray batch through its
+release callback. The last owner shuts down the engine on the releasing thread.
+See sirius_context for other process-wide settings.
 
 ## Physical plan construction
 
@@ -225,7 +228,8 @@ Start returns one reader for the materialized host result across the admitted GP
 `sirius_batch_reader_get_schema()` to export the schema and `sirius_batch_reader_next()` to
 read one batch after retirement. A successful read with a NULL release callback marks the
 end of output. Release each exported Arrow schema and batch through its release callback.
-They can outlive both handles.
+Both can outlive the reader and execution handles. An exported batch retains the
+engine until released.
 
 `sirius_batch_reader_destroy()` frees unread batches and stops output conversion while the
 query continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.

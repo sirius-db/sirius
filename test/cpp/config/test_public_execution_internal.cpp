@@ -10,6 +10,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <sirius-c/arrow.h>
 #include <sirius-c/context/config_builder.h>
 
 #include <algorithm>
@@ -351,6 +352,7 @@ TEST_CASE("public execution reports a malformed Parquet footer as a source misma
   const auto status           = sirius_prepared_plan_start(&slot, &started, &reader, nullptr);
   owned_prepared.reset(slot);
   auto execution = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
   REQUIRE(status == SIRIUS_SUCCESS);
 
   started = execution.release();
@@ -365,7 +367,7 @@ TEST_CASE("public execution reports a malformed Parquet footer as a source misma
     std::string_view::npos);
 }
 
-TEST_CASE("public wait preserves a worker allocation failure",
+TEST_CASE("public host output reports allocation failure to the reader and execution",
           "[public_context][isolated_context][start]")
 {
   auto context  = make_c_context();
@@ -378,17 +380,29 @@ TEST_CASE("public wait preserves a worker allocation failure",
   const auto status =
     sirius::c_api::start_observing_batches(&slot, &started, &reader, nullptr, observe);
   prepared.reset(slot);
-  auto execution = own<sirius_execution_destroy>(started);
+  auto execution    = own<sirius_execution_destroy>(started);
+  auto owned_reader = own<sirius_batch_reader_destroy>(reader);
   REQUIRE(status == SIRIUS_SUCCESS);
+
+  ArrowArray batch{};
+  sirius_error* reader_error = nullptr;
+  const auto read_status     = sirius_batch_reader_next(reader, &batch, &reader_error);
+  auto owned_reader_error    = own<sirius_error_destroy>(reader_error);
+  if (batch.release) batch.release(&batch);
+  CHECK(read_status == SIRIUS_ALLOCATION_FAILURE);
 
   started = execution.release();
   sirius_execution_report report{1, 1};
-  sirius_error* error = nullptr;
-  const auto result   = sirius_execution_wait(&started, &report, &error);
+  sirius_error* wait_error = nullptr;
+  const auto wait_status   = sirius_execution_wait(&started, &report, &wait_error);
   execution.reset(started);
-  auto diagnostic = own<sirius_error_destroy>(error);
-  CHECK(result == SIRIUS_ALLOCATION_FAILURE);
+  auto owned_wait_error = own<sirius_error_destroy>(wait_error);
+  CHECK(wait_status == SIRIUS_ALLOCATION_FAILURE);
   CHECK(started == nullptr);
   CHECK(report.rows == 0);
   CHECK(report.batches == 0);
+  REQUIRE(reader_error != nullptr);
+  REQUIRE(wait_error != nullptr);
+  CHECK(std::string_view(sirius_error_message(reader_error)) ==
+        std::string_view(sirius_error_message(wait_error)));
 }

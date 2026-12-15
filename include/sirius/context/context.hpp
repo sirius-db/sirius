@@ -21,15 +21,14 @@ namespace sirius {
  * @brief Own the resources of an initialized Sirius engine.
  *
  * Construction resolves configuration against available hardware and starts the
- * engine. The engine shuts down when its last owner, this context or a prepared plan,
- * is destroyed. There is no partially initialized
- * public state and no explicit initialization or shutdown operation.
+ * engine. Releasing the last engine owner shuts down the engine on the releasing thread.
  *
  * Only one active Sirius engine is supported per process, including engines
- * managed by other Sirius integrations. This restriction is not enforced: callers
- * must ensure engine lifetimes do not overlap. An engine lives until its Context and
- * every PreparedPlan made from it are destroyed. Constructing another
- * context may succeed, but shared runtime resources can interfere with each other.
+ * managed by other Sirius integrations. Callers must ensure engine lifetimes do not
+ * overlap. Before creating another engine, destroy the Context and all of its
+ * PreparedPlan, Execution, BatchReader, and RecordBatch objects that still own their
+ * handles or data, including readers at end of output. If ownership of a RecordBatch
+ * was transferred to an Arrow consumer, the consumer must release the ArrowArray.
  * Multiple configurations may exist independently of the active context.
  * Destruction does not reset all process-wide settings: changing
  * `sirius.executor.downgrade.copy_chunk_bytes` after a successful creation is unsupported.
@@ -91,7 +90,6 @@ class Context {
   }
 
   /// Release this handle's engine reference without throwing.
-  /// Prepared plans retain the engine until the last owner releases it.
   /// An unrecoverable failure to stop workers or destroy resources terminates the process.
   ///
   /// @code{.cpp}
