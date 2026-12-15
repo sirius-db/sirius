@@ -140,9 +140,9 @@ Sirius GPU execution failed
 
 # ... and with the fallback on DuckDB runs the statement again: the error is the error of the CPU run,
 # with exactly one GPU execution and one runtime fallback (the C++ test's CPU Replay path: no
-# plan-time fallback). Both runs are held to the whole first line of the message (the
-# runner matches one line). The counters are read with gpu_execution off, so that the read itself is
-# not a GPU statement.
+# plan-time fallback). Both runs are held to the whole text of the error: its message, and the LINE
+# part with the caret line by their shape. The counters are read with gpu_execution off, so that
+# the read itself is not a GPU statement.
 statement ok
 SET enable_duckdb_fallback = true;
 
