@@ -17,7 +17,7 @@
 #pragma once
 
 #include "compression/simpatico_compressed_representation.hpp"
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
 
 #include <cuda/stream>

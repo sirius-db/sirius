@@ -66,6 +66,7 @@ set(TEST_SOURCES
     test/cpp/data/test_chunked_spill_copy.cpp
     test/cpp/data/test_convertible_data_batch.cpp
     test/cpp/data/test_spill_converter_ordering.cpp
+    test/cpp/data/test_spill_io_stats.cpp
     test/cpp/data/test_data_repository_manager_registry.cpp
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
@@ -74,7 +75,6 @@ set(TEST_SOURCES
     test/cpp/downgrade/test_downgrade_executor.cpp
     test/cpp/downgrade/test_downgrade_lifecycle.cpp
     test/cpp/downgrade/test_fs_cache_reclaim.cpp
-    test/cpp/downgrade/test_spill_io_stats.cpp
     test/cpp/downgrade/test_spill_policy.cpp
     test/cpp/exchange/test_distributed_session.cpp
     test/cpp/exchange/test_exchange_batch_io.cpp

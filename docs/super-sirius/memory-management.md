@@ -229,7 +229,7 @@ The builtin cucascade fast converter submits an entire batch's GPU→HOST copies
 
 ### Spill Compression
 
-**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`, `src/downgrade/spill_io_stats.hpp`
+**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`, `src/data/spill_io_stats.hpp`
 
 With `compression.enable_spill_compression` on, `convertible_data_batch::convert` first offers a GPU batch of at least `spill_min_batch_bytes` to the Simpatico converters when it moves to the HOST or DISK tier, and falls back to the uncompressed converters when they decline or fail, so the feature can only change how a batch is stored, never whether it spills:
 
@@ -253,7 +253,7 @@ The compressed host representation decodes with the converter `pin_table` alread
 
 **Counters.** The downgrade executor's request lines count the bytes a downgrade frees in the
 tier it relieves, which for a batch stored compressed is not what reaches the host pool or the
-disk. `sirius::spill::io_stats` (`src/downgrade/spill_io_stats.hpp`) counts both directions in
+disk. `sirius::spill::io_stats` (`src/data/spill_io_stats.hpp`) counts both directions in
 stored bytes: batches moved to host and to disk (source and stored bytes, so a compressed file
 counts as its file size, and the time the stores took), GPU batches stored compressed (input
 and output bytes), batches that qualified and were stored uncompressed (no headroom, a busy

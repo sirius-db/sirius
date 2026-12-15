@@ -18,7 +18,7 @@
 
 #include "cuda/device_copy_batch.hpp"
 #include "data/data_batch_utils.hpp"
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/data_batch_probe.hpp"
 

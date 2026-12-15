@@ -19,7 +19,7 @@
 // would, copied into its landing, and sealed.
 
 #include "catch.hpp"
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/exchange_test_utils.hpp"
 #include "sirius/exception.hpp"

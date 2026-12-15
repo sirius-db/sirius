@@ -15,7 +15,7 @@
  */
 
 #include "catch.hpp"
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 
 #include <atomic>
 #include <cstdint>

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 
 #include <format>
 

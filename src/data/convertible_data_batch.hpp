@@ -21,7 +21,7 @@
 #include "compression/spill_compression.hpp"
 #include "data/convertible_data.hpp"
 #include "data/sirius_converter_registry.hpp"
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 #include "log/logging.hpp"
 
 #include <cuda/stream>

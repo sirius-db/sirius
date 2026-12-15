@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "downgrade/spill_io_stats.hpp"
+#include "data/spill_io_stats.hpp"
 
 #include <cudf/column/column_view.hpp>
 
