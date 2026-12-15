@@ -327,10 +327,17 @@ jobs:
           fi
           # In a log folder of its own: the logs of the suite above are uploaded below. With
           # --failure-summary and no console reporter, which is the case that returned 0.
+          # A file in that folder must survive: the runner only adds a folder there.
+          mkdir -p "$RUNNER_TEMP/empty-selection-logs/shard-0"
+          touch "$RUNNER_TEMP/empty-selection-logs/shard-0/keep"
           if python3 scripts/run_unit_tests.py --require-gpus 2 --steps shards \
               --log-dir "$RUNNER_TEMP/empty-selection-logs" \
               --failure-summary "$RUNNER_TEMP/empty-selection-summary.md" -- '[no_such_tag]'; then
             echo "::error::run_unit_tests.py passed with a filter that matches no test case"
+            exit 1
+          fi
+          if [ ! -f "$RUNNER_TEMP/empty-selection-logs/shard-0/keep" ]; then
+            echo "::error::run_unit_tests.py deleted a file in its --log-dir"
             exit 1
           fi
 
