@@ -5532,26 +5532,7 @@ TEST_CASE("S3 Iceberg catalog table runs on the GPU with catalog-vended credenti
     auto const after_replaced  = stats();
     REQUIRE(replaced);
     REQUIRE(replaced->HasError());
-    // An Iceberg build that accepts expected_table_uuid on iceberg_metadata() refuses the lookup
-    // itself; with any other, Sirius's comparison does. Both say "Table UUID mismatch", and
-    // Sirius's also says what the name now resolves to.
-    // A catalog function over nested columns: not a query for the GPU.
-    set_gpu_execution(con, false);
-    auto const uuid_probe = require_query_ok(
-      con,
-      "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'iceberg_metadata' AND "
-      "list_contains(parameters, 'expected_table_uuid')");
-    set_gpu_execution(con, true);
-    bool const extension_checks_uuid = uuid_probe->Fetch()->GetValue(0, 0).GetValue<int64_t>() > 0;
-    auto const mismatch              = replaced->GetError();
-    CAPTURE(extension_checks_uuid, mismatch);
-    CHECK(mismatch.find("Table UUID mismatch") != std::string::npos);
-    if (!extension_checks_uuid) {
-      CHECK(mismatch.find("now resolves to table 00000000-0000-4000-8000-0000000000ff") !=
-            std::string::npos);
-      CHECK(mismatch.find("would be read from another table") != std::string::npos);
-      CHECK(mismatch.find("could not read this table's metadata") == std::string::npos);
-    }
+    CHECK(replaced->GetError().find("Table UUID mismatch") != std::string::npos);
     CHECK(after_replaced.semantic_declines[unverified] ==
           before_replaced.semantic_declines[unverified] + 1);
     CHECK(after_replaced.executions == before_replaced.executions);
@@ -5576,11 +5557,8 @@ TEST_CASE("S3 Iceberg catalog table runs on the GPU with catalog-vended credenti
     REQUIRE(dropped->HasError());
     auto const unknown = dropped->GetError();
     CAPTURE(unknown);
-    if (!extension_checks_uuid) {
-      CHECK(unknown.find("could not identify the table") != std::string::npos);
-      CHECK(unknown.find("Table UUID mismatch") == std::string::npos);
-      CHECK(unknown.find("another table") == std::string::npos);
-    }
+    CHECK(unknown.find("could not read this table's metadata") != std::string::npos);
+    CHECK(unknown.find("Table UUID mismatch") == std::string::npos);
     CHECK(after_dropped.semantic_declines[unverified] ==
           before_dropped.semantic_declines[unverified] + 1);
     CHECK(after_dropped.executions == before_dropped.executions);
@@ -5726,9 +5704,8 @@ TEST_CASE("S3 Iceberg catalog table runs on the GPU with catalog-vended credenti
   by_path_plan.reset();
   con.Rollback();
 
-  // A table whose only snapshot is retained and not current. Read by version, the statement
-  // binds that snapshot; the delete lookup resolves the name without a version and binds none.
-  // The lookup still learns which table it reached, so the scan is not refused.
+  // The table has no current snapshot. The delete lookup passes both the retained snapshot
+  // ID selected by AT (VERSION ...) and the bound table UUID to iceberg_metadata().
   catalog.put("ns", "detached", metadata("detached.metadata.json"));
   auto const mismatches_before =
     stats()
