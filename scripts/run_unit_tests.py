@@ -148,32 +148,23 @@ class Launcher:
 _launcher = Launcher()
 
 
-def split_option(options: list[str], name: str) -> tuple[str | None, list[str]]:
-    """The last value of option `name`, and the options without it.
+def split_option(options: list[str], name: str) -> tuple[list[str], list[str]]:
+    """All values of option `name`, and the options without it.
 
     Catch2 ends an option at its first space, colon or equals sign (catch_clara.cpp), and
-    otherwise takes the next argument as its value.
+    otherwise takes the next argument as its value. Count even a missing value so Catch2
+    can reject it instead of the wrapper supplying a default.
     """
-    value, rest, skip = None, [], False
-    for i, option in enumerate(options):
-        if skip:
-            skip = False
-        elif option == name and i + 1 < len(options):
-            value, skip = options[i + 1], True
-        elif option[: len(name) + 1] in (name + " ", name + ":", name + "="):
-            value = option[len(name) + 1 :]
+    values, rest = [], []
+    args = iter(options)
+    for option in args:
+        if option == name:
+            values.append(next(args, ""))
+        elif option.startswith((name + " ", name + ":", name + "=")):
+            values.append(option[len(name) + 1 :])
         else:
             rest.append(option)
-    return value, rest
-
-
-def is_number(text: str | None) -> bool:
-    """Whether Catch2 reads `text` as a seed: a number in base 8, 10 or 16."""
-    try:
-        int(text or "", 0)
-    except ValueError:
-        return False
-    return True
+    return values, rest
 
 
 def visible_gpus() -> list[str]:
@@ -339,25 +330,25 @@ def main() -> int:
                 summary.write(f"## C++ unit test setup failed\n\n{error}\n")
         return 1
 
-    defaults = [
-        *(
-            ["--order", "decl"]
-            if split_option(args.catch2_args, "--order")[0] is None
-            else []
-        ),
-        *(
-            ["--durations", "yes"]
-            if split_option(args.catch2_args, "--durations")[0] is None
-            else []
-        ),
-    ]
-    # Catch2 cuts the shards out of the shuffled list, so the processes of a step must
-    # shuffle with one seed. They start at different times: "time" is not one seed.
     catch2_args = list(args.catch2_args)
-    order, _ = split_option(catch2_args, "--order")
-    seed, without_seed = split_option(catch2_args, "--rng-seed")
-    # Catch2 takes every prefix of "random" as that order.
-    if order and "random".startswith(order.lower()) and not is_number(seed):
+    orders, _ = split_option(catch2_args, "--order")
+    durations, _ = split_option(catch2_args, "--durations")
+    defaults = []
+    if not orders:
+        defaults += ["--order", "decl"]
+    if not durations:
+        defaults += ["--durations", "yes"]
+
+    # Shards must slice the same permutation, even if they start in different seconds.
+    # Only replace a single dynamic seed. Leave numeric seeds (including octal), invalid
+    # arguments and duplicate options to Catch2. Every prefix of "random" is accepted.
+    seeds, without_seed = split_option(catch2_args, "--rng-seed")
+    order = orders[0] if len(orders) == 1 else ""
+    if (
+        order
+        and "random".startswith(order.lower())
+        and seeds in ([], ["time"], ["random-device"])
+    ):
         catch2_args = without_seed
         seed = str(random.SystemRandom().randrange(1, 2**32))
         print(f"Random order: --rng-seed {seed} for every process", flush=True)

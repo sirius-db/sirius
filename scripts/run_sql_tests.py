@@ -13,8 +13,8 @@ needs no compile step.
 Without arguments the files run in several runner processes at a time, two on
 each visible GPU, and the output of a process is printed when it ends.
 
-Arguments after -- go unchanged to one runner process, with --warn NoTests unless
-they hold a --warn, so that a name or pattern that matches no file fails. One file:
+Arguments after -- go unchanged to one runner process. Invalid filters and patterns
+that match no file fail with any warning option or reporter. One file:
 
     scripts/run_sql_tests.py -- test/sql/gpu/cte.test
 """
@@ -23,9 +23,9 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -40,32 +40,42 @@ _launcher = Launcher()
 
 
 def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
-    """Run one runner process and fail unless every selected file ran.
-
-    The runner exits with 0 when a file skips itself. `expected` is the number of files
-    that the script selected itself; for the caller's arguments the summary is not read,
-    because a reporter option changes it.
-    """
-    proc = _launcher.popen(
-        cmd, cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-    )
-    if proc is None:
-        return 130
-    text = proc.communicate()[0].decode(errors="replace")
-    sys.stdout.write(text)
-    sys.stdout.flush()
-    if proc.returncode:
-        return proc.returncode
-    # DuckDB prints the skip list itself, so a reporter option does not hide it.
-    failed = (
-        "Skipped tests for the following reasons" in text or "Invalid Filter:" in text
-    )
-    if expected is not None:
-        ran = re.search(
-            r"All tests passed \(\d+ assertions? in (\d+) test cases?\)", text
+    """Require every selector to match and every selected file to run."""
+    # The listener in sirius-duckdb/test writes the case count and any selector errors
+    # to a private file. It runs with every reporter and never needs a discovery run.
+    with tempfile.TemporaryDirectory(prefix="sirius-sql-") as tmp:
+        report = Path(tmp) / "selection"
+        proc = _launcher.popen(
+            cmd,
+            cwd=REPO_ROOT,
+            env={**env, "SIRIUS_SQL_TEST_REPORT": str(report)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
-        failed = failed or not ran or int(ran.group(1)) != expected
-    if failed:
+        if proc is None:
+            return 130
+        text = proc.communicate()[0].decode(errors="replace")
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        if proc.returncode:
+            return proc.returncode
+        if not report.is_file():
+            # Catch handles informational options before starting a test run.
+            if cmd[-1] in ("--help", "-h", "-?", "--libidentify"):
+                return 0
+            print("error: missing SQL test report, rebuild with make", file=sys.stderr)
+            return 1
+        count, _, errors = report.read_text(errors="replace").partition("\n")
+    if errors:
+        print(f"Sirius SQL selection error: {errors}", end="", file=sys.stderr)
+        return 2
+    # DuckDB prints the skip list itself, including skips inside a file.
+    ran = int(count) if count.isdecimal() else 0
+    if (
+        "Skipped tests for the following reasons" in text
+        or ran == 0
+        or (expected is not None and ran != expected)
+    ):
         print("error: not every selected test file ran", file=sys.stderr)
         return 1
     return 0
@@ -124,12 +134,6 @@ def run_tests() -> int:
     # "Unable to connect" in its text.
     cmd += ["--skip-error-messages", ""]
     if args.runner_args:
-        # The runner then exits with 2 when a name or pattern matches no file. It takes
-        # one --warn, so a caller's own --warn replaces it.
-        if not any(
-            re.match(r"(--warn|-[A-Za-z]*w)([ :=]|$)", a) for a in args.runner_args
-        ):
-            cmd += ["--warn", "NoTests"]
         selections = [(cmd + args.runner_args, env, None)]
     else:
         files = sorted(
