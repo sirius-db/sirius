@@ -966,12 +966,13 @@ TEST_CASE("pin_table compression - decode-time join filter on a nullable key pre
   }
   CHECK(sirius::test::get_dynamic_filter_stats_snapshot(con).membership_filters_built >
         before.membership_filters_built);
-  // The nullable key chunks must not decline the decode: at least one carried a join filter.
+  // The nullable key chunks must not decline the decode. With no range or equality, a decode
+  // applies only when a join probe was accepted, since one that declines every probe is refused.
   auto const records = logs.records();
   CHECK(std::any_of(records.begin(), records.end(), [](auto const& r) {
     return r.message.find("decode APPLIED") != std::string::npos &&
-           r.message.find("join_filters=0") == std::string::npos &&
-           r.message.find("join_filters=") != std::string::npos;
+           r.message.find("ranges=0 equalities=0 join_filters=") != std::string::npos &&
+           r.message.find("join_filters=0") == std::string::npos;
   }));
 
   run_ok(con, "CALL unpin_table('t_nullfk');", "unpin nullfk");

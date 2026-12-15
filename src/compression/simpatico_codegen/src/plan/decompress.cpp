@@ -1307,6 +1307,10 @@ void validate_request(column_decode_request const& request)
     throw unsupported_nullable_selection("decode: selection on a null-masked column unsupported");
   if (predicate && !predicate->predicate.active())
     throw std::invalid_argument("decode: empty predicate request");
+  // A selected predicate's flags are in survivor order, but the stored bitmask describes every
+  // row, so the ballot cannot drop null rows.
+  if (predicate && predicate->ballot && request.selection && !tree->get().validity.empty())
+    throw unsupported_nullable_selection("decode: selected ballot on a null-masked column");
   if (predicate && request.selection &&
       request.selection->get().route != sirius::codegen::decode_route::dict_codes &&
       request.selection->get().route != sirius::codegen::decode_route::full) {
@@ -1747,7 +1751,9 @@ mask_source_status decode_request(mask_decode_request const& request, decode_fra
                                key_view.offset(),
                                key_children};
   auto const flags = source.probe(key_view, source.prior_mask_words, frame.stream(), frame.mr());
-  if (source.decoded_keys != nullptr) { *source.decoded_keys = std::move(keys); }
+  if (source.decoded_keys != nullptr) {
+    *source.decoded_keys = restore_type(std::move(keys), source.stored_type);
+  }
   if (!flags) {
     auto const bytes = static_cast<std::size_t>(
                          sirius::codegen::selection_mask::AllocWordsFor(destination.num_rows)) *

@@ -324,7 +324,10 @@ std::unique_ptr<cudf::table> decode_table_columns_keeping(
     if (takes_kept(i)) continue;
     rest.push_back(selected[i]);
     if (!predicates.empty()) rest_predicates.push_back(predicates[i]);
-    if (!output_types.empty()) rest_types.push_back(output_types[i]);
+    // The scan supplies types for its delivered prefix only; trailing filter-only columns have
+    // none.
+    if (!output_types.empty())
+      rest_types.push_back(i < output_types.size() ? output_types[i] : std::nullopt);
   }
   std::vector<std::unique_ptr<cudf::column>> decoded;
   if (!rest.empty()) {

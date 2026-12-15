@@ -28,6 +28,13 @@ struct mask_destination {
 };
 
 /**
+ * @brief Retag a decoded column with its stored logical type when only the interpretation of
+ * identical bits differs, for example the INT64 storage of a DECIMAL64 column. No bytes change.
+ */
+std::unique_ptr<cudf::column> restore_type(std::unique_ptr<cudf::column> column,
+                                           cudf::data_type stored);
+
+/**
  * @brief The result of a column_decode_request is either a value_result or a predicate_result.
  *
  * A value_result represents a column of the requested type, optionally restored from a stored type.
