@@ -20,6 +20,7 @@
 
 #include <cudf/cudf_utils.hpp>
 #include <cudf/hashing.hpp>
+#include <cudf/strings/utilities.hpp>
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
@@ -100,8 +101,9 @@ class gpu_partition_impl {
    *
    * @param inputs The batches to partition, all on @p memory_space; at least one.
    * @param max_string_chars The characters the STRING columns of one output may hold when it
-   * takes rows of several inputs: by default what a strings column addresses with 32-bit offsets.
-   * A dictionary carrier decoded by the concatenation is not counted.
+   * takes rows of several inputs: by default one less than the size at which cuDF gives a strings
+   * column 64-bit offsets, or refuses it where large strings are off. A dictionary carrier decoded
+   * by the concatenation is not counted.
    * @return The output batches in partition order.
    */
   static std::vector<partitioned_batch> hash_partition(
@@ -113,7 +115,8 @@ class gpu_partition_impl {
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info = {},
     uint32_t seed                                         = cudf::DEFAULT_HASH_SEED,
-    std::size_t max_string_chars = std::numeric_limits<cudf::size_type>::max());
+    std::size_t max_string_chars =
+      static_cast<std::size_t>(cudf::strings::get_offset64_threshold() - 1));
 
   /// Overload without cast types (all keys hashed as-is). Kept for backward compatibility.
   static std::vector<std::shared_ptr<cucascade::data_batch>> hash_partition(

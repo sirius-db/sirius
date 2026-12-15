@@ -427,8 +427,8 @@ std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
       }
       auto const view_rows  = static_cast<std::size_t>(view.num_rows());
       auto const view_chars = measure_chars ? string_chars(view, stream) : std::size_t{0};
-      // A destination with more rows than one cuDF column holds, or more characters than a strings
-      // column addresses with 32-bit offsets, gets them in several batches.
+      // A destination with more rows than one cuDF column holds, or with characters up to the
+      // size where cuDF gives a strings column 64-bit offsets, gets them in several batches.
       if (!match->rows.empty() &&
           (view_rows > row_limit - match->num_rows ||
            view_chars > max_string_chars - std::min(match->chars, max_string_chars))) {

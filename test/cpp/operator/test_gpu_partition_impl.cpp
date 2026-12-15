@@ -25,13 +25,16 @@
 #include "utils/utils.hpp"
 
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/strings/utilities.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -520,6 +523,69 @@ TEST_CASE("Hash partition of several batches counts the characters of each desti
     CHECK(cut[partition] ==
           (chars == larger ? std::vector<std::size_t>{chars / 2, chars / 2} : whole[partition]));
   }
+}
+
+TEST_CASE("Hash partition of several batches keeps an output under cuDF's 64-bit offsets threshold",
+          "[operator][hash_partition]")
+{
+  // cuDF reads the threshold from the environment at every call.
+  struct threshold_guard {
+    char const* const name = "LIBCUDF_LARGE_STRINGS_THRESHOLD";
+    std::optional<std::string> before;
+    threshold_guard()
+    {
+      if (auto const* value = std::getenv(name)) { before = value; }
+      setenv(name, "1024", 1);
+    }
+    ~threshold_guard()
+    {
+      if (before) {
+        setenv(name, before->c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  } const guard;
+  REQUIRE(cudf::strings::get_offset64_threshold() == 1024);
+
+  auto* mem_space   = get_shared_mem_space();
+  auto const stream = cudf::get_default_stream();
+  // A batch of [key = 0, text]: every row belongs to one partition.
+  auto const batch_of = [&](std::vector<std::string> texts) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<int64_t>>(std::vector<int64_t>(texts.size(), 0)));
+    columns.push_back(
+      vector_to_cudf_column<gpu_type_traits<sirius::test::operator_utils::string_tag>>(texts));
+    return sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                   *mem_space,
+                                   stream,
+                                   sirius::telemetry::batch_telemetry_info{});
+  };
+  // The characters of each output that has rows, with the default limit.
+  auto const output_chars = [&](std::size_t second_batch_chars) {
+    auto const first  = batch_of(std::vector<std::string>(6, std::string(100, 'a')));
+    auto const second = batch_of({std::string(second_batch_chars, 'b')});
+    std::vector<cucascade::read_only_data_batch> locked;
+    locked.push_back(first->to_read_only());
+    locked.push_back(second->to_read_only());
+    std::vector<std::size_t> chars;
+    for (auto const& output :
+         gpu_partition_impl::hash_partition(locked, {0}, {}, 2, stream, *mem_space)) {
+      auto const view = sirius::get_cudf_table_view(*output.batch);
+      if (view.num_rows() == 0) { continue; }
+      auto const text = cudf::strings_column_view(view.column(1));
+      // No output passed to 64-bit offsets.
+      CHECK(text.offsets().type().id() == cudf::type_id::INT32);
+      chars.push_back(static_cast<std::size_t>(text.chars_size(stream)));
+    }
+    return chars;
+  };
+  using chars = std::vector<std::size_t>;
+  // One character under the threshold: one batch.
+  CHECK(output_chars(423) == chars{1023});
+  // At the threshold cuDF already gives 64-bit offsets: the second input starts another batch.
+  CHECK(output_chars(424) == chars{600, 424});
 }
 
 TEST_CASE("Hash partition of a batch with no rows", "[operator][hash_partition]")
