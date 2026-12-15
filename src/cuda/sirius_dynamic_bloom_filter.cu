@@ -712,8 +712,14 @@ struct accumulated_bloom_builder::impl {
       init.reset();
       if (!arrays.empty()) {
         // The lease that paid for the arrays has ended, and this thread may be running a task that
-        // never held them: credit their frees to no reservation.
-        auto const release = sirius::memory::held_gpu_memory::uncharged(*space, stream_ref());
+        // never held them: credit their frees to no reservation. A thread with no reservation
+        // attached credits none as it is, and the scope is not taken there: it would add the
+        // thread's tracker entry, a host allocation this destructor could not survive failing.
+        auto const* const allocator = space->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+        auto const release =
+          allocator != nullptr && allocator->is_stream_tracked(stream_ref())
+            ? std::optional{sirius::memory::held_gpu_memory::uncharged(*space, stream_ref())}
+            : std::nullopt;
         arrays.clear();
       }
       stream.reset();
