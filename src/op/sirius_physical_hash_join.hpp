@@ -47,6 +47,7 @@
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -884,6 +885,19 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
                            cudf::device_span<cudf::size_type const> matched,
                            cucascade::memory::memory_space* space,
                            ::cuda::stream_ref stream);
+
+  /// Zero-row tables with the columns the batches of the probe side and of the build side arrive
+  /// with, each taken from the first batch of its side a pair task joins. A last step pads the
+  /// other side's columns from one: the operator's types do not say what a LIST column holds.
+  std::array<std::shared_ptr<const cudf::table>, 2> _side_schema;
+  std::mutex _side_schema_mutex;
+
+  /// Keeps the columns of @p batch, a batch of @p side, as that side's schema, unless one is kept.
+  void remember_side_schema(join::join_side side, cudf::table_view const& batch);
+
+  /// The schema kept for @p side. A last step runs after a pair task of its batch, which keeps
+  /// both; were none kept, this makes one from the child's types, as far as they describe it.
+  [[nodiscard]] std::shared_ptr<const cudf::table> side_schema(join::join_side side);
 };
 
 }  // namespace op

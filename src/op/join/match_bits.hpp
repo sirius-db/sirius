@@ -20,6 +20,7 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cuda/stream_ref>
 
@@ -76,5 +77,23 @@ struct match_bits {
 void mark_row_bits(cudf::device_span<match_word> bits,
                    cudf::device_span<cudf::size_type const> indices,
                    ::cuda::stream_ref stream);
+
+/**
+ * @brief The indices of the rows whose bit in @p bits is unset, in ascending order
+ *
+ * Reads the bits, so no task may be setting them: a batch's last step calls it once every pair
+ * task of the batch has returned.
+ *
+ * @param bits One bit per row of a batch.
+ * @param rows Rows the bits cover.
+ * @param stream CUDA stream the kernels run on.
+ * @param mr Resource the indices are allocated from.
+ * @return The row indices, usable as a gather map into the batch.
+ */
+[[nodiscard]] rmm::device_uvector<cudf::size_type> unset_row_indices(
+  cudf::device_span<match_word const> bits,
+  cudf::size_type rows,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op::join

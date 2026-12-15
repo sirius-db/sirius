@@ -16,9 +16,13 @@
 
 #include "op/join/match_bits.hpp"
 
+#include <cudf/null_mask.hpp>
+
 #include <rmm/exec_policy.hpp>
 
+#include <thrust/copy.h>
 #include <thrust/for_each.h>
+#include <thrust/iterator/counting_iterator.h>
 
 #include <type_traits>
 
@@ -41,6 +45,28 @@ void mark_row_bits(cudf::device_span<match_word> bits,
                      atomicOr(bits + index / match_word_bits,
                               match_word{1} << (index % match_word_bits));
                    });
+}
+
+rmm::device_uvector<cudf::size_type> unset_row_indices(cudf::device_span<match_word const> bits,
+                                                       cudf::size_type rows,
+                                                       ::cuda::stream_ref stream,
+                                                       rmm::device_async_resource_ref mr)
+{
+  // cudf::null_count counts the unset bits of a range.
+  auto const unset = cudf::null_count(bits.data(), 0, rows, stream);
+  rmm::device_uvector<cudf::size_type> indices(static_cast<std::size_t>(unset), stream, mr);
+  if (unset > 0) {
+    thrust::copy_if(
+      rmm::exec_policy_nosync(stream),
+      thrust::counting_iterator<cudf::size_type>(0),
+      thrust::counting_iterator<cudf::size_type>(rows),
+      indices.begin(),
+      [words = bits.data()] __device__(cudf::size_type row) {
+        auto const index = static_cast<unsigned int>(row);
+        return (words[index / match_word_bits] & (match_word{1} << (index % match_word_bits))) == 0;
+      });
+  }
+  return indices;
 }
 
 }  // namespace sirius::op::join

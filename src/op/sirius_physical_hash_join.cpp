@@ -18,6 +18,7 @@
 
 #include "creator/task_creator.hpp"
 #include "cudf/binaryop.hpp"
+#include "cudf/column/column_factories.hpp"
 #include "cudf/copying.hpp"
 #include "cudf/join/distinct_hash_join.hpp"
 #include "cudf/join/filtered_join.hpp"
@@ -26,6 +27,7 @@
 #include "cudf/join/mixed_join.hpp"
 #include "cudf/null_mask.hpp"
 #include "cudf/reduction/distinct_count.hpp"
+#include "cudf/scalar/scalar.hpp"
 #include "cudf/stream_compaction.hpp"
 #include "cudf/table/table_view.hpp"
 #include "cudf/transform.hpp"
@@ -2837,52 +2839,39 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_kept_build(
                      *input_batches[0].get_memory_space());
 }
 
-/// The rows of @p table that @p bits, which hold one bit per row of the table, mark as unmatched.
-static std::unique_ptr<cudf::table> unmatched_rows(cudf::table_view const& table,
-                                                   join::match_bits const& bits,
-                                                   ::cuda::stream_ref stream)
+void sirius_physical_hash_join::remember_side_schema(join::join_side side,
+                                                     cudf::table_view const& batch)
 {
-  auto const matched = cudf::mask_to_bools(
-    static_cast<cudf::bitmask_type const*>(bits.words->data()), 0, table.num_rows(), stream);
-  auto const unmatched = cudf::unary_operation(matched->view(), cudf::unary_operator::NOT, stream);
-  return sirius::apply_retention_mask(
-    table, unmatched->view(), stream, cudf::get_current_device_resource_ref());
-}
-
-/// @p rows all-NULL rows of the columns @p col_idxs of @p child's output. Gathering from an empty
-/// table of that schema makes them, as every index is out of bounds there. The schema is the one
-/// the child's batches arrive with, so these columns agree with the ones the pair tasks return.
-static std::vector<std::unique_ptr<cudf::column>> null_columns_of(
-  sirius_physical_operator const& child,
-  std::vector<cudf::size_type> const& col_idxs,
-  cudf::size_type rows,
-  ::cuda::stream_ref stream)
-{
-  auto const empty = child.has_physical_overrides()
-                       ? sirius::make_empty_table(child.get_physical_types())
-                       : sirius::make_empty_table(child.get_types());
-  rmm::device_uvector<cudf::size_type> out_of_bounds(static_cast<std::size_t>(rows), stream);
-  if (!out_of_bounds.is_empty()) {
-    RMM_CUDA_TRY(cudaMemsetAsync(
-      out_of_bounds.data(), 0, out_of_bounds.size() * sizeof(cudf::size_type), stream.get()));
+  std::scoped_lock lock(_side_schema_mutex);
+  auto& kept = _side_schema[static_cast<std::size_t>(side)];
+  if (kept) { return; }
+  // The batch's columns as they are, but for a dictionary carrier, which becomes a column of its
+  // keys' type as in sirius::make_empty_table: a carrier is a hint any batch may drop, and an
+  // empty dictionary has no keys child for consumers to read.
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.reserve(static_cast<std::size_t>(batch.num_columns()));
+  for (auto const& column : batch) {
+    if (column.type().id() != cudf::type_id::DICTIONARY32) {
+      columns.push_back(cudf::empty_like(column));
+    } else if (column.num_children() == 2) {
+      columns.push_back(cudf::empty_like(column.child(1)));
+    } else {
+      columns.push_back(cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING}));
+    }
   }
-  return cudf::gather(empty->view().select(col_idxs),
-                      as_gather_map(out_of_bounds),
-                      cudf::out_of_bounds_policy::NULLIFY,
-                      stream)
-    ->release();
+  kept = std::make_shared<const cudf::table>(std::move(columns));
 }
 
-/// A task output of one batch that holds @p table.
-static std::unique_ptr<operator_data> single_batch_output(
-  std::unique_ptr<cudf::table> table,
-  cucascade::memory::memory_space& memory_space,
-  ::cuda::stream_ref stream,
-  telemetry::batch_telemetry_info const& telemetry_info)
+std::shared_ptr<const cudf::table> sirius_physical_hash_join::side_schema(join::join_side side)
 {
-  return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{
-      make_data_batch(std::move(table), memory_space, stream, telemetry_info)});
+  std::scoped_lock lock(_side_schema_mutex);
+  auto& kept = _side_schema[static_cast<std::size_t>(side)];
+  if (!kept) {
+    auto const& child = *children[side == join::join_side::probe ? 0 : 1];
+    kept = child.has_physical_overrides() ? sirius::make_empty_table(child.get_physical_types())
+                                          : sirius::make_empty_table(child.get_types());
+  }
+  return kept;
 }
 
 void sirius_physical_hash_join::record_matched_rows(
@@ -2952,6 +2941,9 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_match_pair(
   bool const build_recorded = records_build_matches();
   auto const batch_ids      = task.original_batch_ids();
   auto const build_id       = batch_ids.back();
+  // The last steps of a join that pads take the other side's columns from these (side_schema).
+  bool const pads = !is_anti && !is_right_anti;
+  if (pads) { remember_side_schema(join::join_side::build, right_full); }
 
   // With several probe batches, the table over the build batch is built once and probed with
   // each of them. With one, cudf::inner_join builds on the smaller of the two batches.
@@ -2971,6 +2963,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_match_pair(
   std::vector<std::shared_ptr<::cucascade::data_batch>> output_batches;
   for (std::size_t i = 0; i < num_probes; ++i) {
     auto const left_full = get_cudf_table_view(input_batches[i]);
+    if (pads) { remember_side_schema(join::join_side::probe, left_full); }
     auto left_keys_result =
       prepare_join_keys(input_batches[i], left_key_col_indices, _hash_key_types, stream);
     cudf::table_view const left_keys = left_keys_result.keys;
@@ -3112,31 +3105,43 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute_last_step(
       std::to_string(this->get_operator_id()));
   }
 
-  // The batch's own columns, for the rows no batch of the other side matched.
-  auto const& own_cols = is_build ? rhs_output_columns.col_idxs : lhs_output_columns.col_idxs;
-  auto own             = unmatched_rows(full.select(own_cols), *bits, stream)->release();
-  std::vector<std::unique_ptr<cudf::column>> out_cols;
-  if (join_type == duckdb::JoinType::ANTI || join_type == duckdb::JoinType::RIGHT_ANTI) {
-    out_cols = std::move(own);
-  } else {
-    // LEFT, RIGHT and FULL OUTER: the other side's columns of an unmatched row are NULL. The
-    // probe side's columns come first, as in the batches the pair tasks return.
-    // The unmatched rows are counted from the bits: the join may output no column of this side.
-    auto const& other_cols = is_build ? lhs_output_columns.col_idxs : rhs_output_columns.col_idxs;
-    auto const unmatched   = cudf::null_count(
-      static_cast<cudf::bitmask_type const*>(bits->words->data()), 0, full.num_rows(), stream);
-    auto nulls   = null_columns_of(*children[is_build ? 0 : 1], other_cols, unmatched, stream);
-    auto& first  = is_build ? nulls : own;
-    auto& second = is_build ? own : nulls;
-    out_cols     = std::move(first);
-    for (auto& col : second) {
-      out_cols.push_back(std::move(col));
-    }
+  // The rows no batch of the other side matched go out through the path the matches take, which
+  // gathers them in batches of at most `_hash_partition_bytes`. The probe side's columns come
+  // first, as in the batches the pair tasks return.
+  auto const own_rows         = join::unset_row_indices({bits->words->data(), bits->words->size()},
+                                                full.num_rows(),
+                                                stream,
+                                                cudf::get_current_device_resource_ref());
+  cudf::column_view const own = as_gather_map({own_rows.data(), own_rows.size()});
+  // LEFT, RIGHT and FULL OUTER: the other side's columns of an unmatched row are NULL. They are
+  // gathered from a zero-row table with that side's columns, where every index is out of bounds.
+  // The table comes from a batch of that side, so a LIST column keeps its element type, also in
+  // the batch of a side with no unmatched row. The map has a row per unmatched row whatever
+  // columns the join outputs, so the rows are counted even when it outputs none of this side.
+  bool const pads =
+    join_type != duckdb::JoinType::ANTI && join_type != duckdb::JoinType::RIGHT_ANTI;
+  std::shared_ptr<const cudf::table> other_schema;
+  std::unique_ptr<cudf::column> other_map;
+  std::optional<cudf::column_view> other;
+  if (pads) {
+    other_schema = side_schema(is_build ? join::join_side::probe : join::join_side::build);
+    other_map    = cudf::make_column_from_scalar(
+      cudf::numeric_scalar<cudf::size_type>(0, true, stream), own.size(), stream);
+    other = other_map->view();
   }
-  auto output = single_batch_output(std::make_unique<cudf::table>(std::move(out_cols)),
-                                    *input_batches[0].get_memory_space(),
-                                    stream,
-                                    batch_telemetry());
+  cudf::table_view const other_full        = pads ? other_schema->view() : cudf::table_view{};
+  cudf::column_view const* const other_ptr = other ? &*other : nullptr;
+  auto output                              = gather_join_output_from_maps(join_type,
+                                             is_build ? other_full : full,
+                                             is_build ? full : other_full,
+                                             lhs_output_columns.col_idxs,
+                                             rhs_output_columns.col_idxs,
+                                             is_build ? other_ptr : &own,
+                                             is_build ? &own : other_ptr,
+                                             *input_batches[0].get_memory_space(),
+                                             stream,
+                                             batch_telemetry(),
+                                             _hash_partition_bytes);
   // Dropped last, so a retry of this task still finds the bits. The pair tasks that made them
   // have ended: free them without crediting this task.
   stream.sync();

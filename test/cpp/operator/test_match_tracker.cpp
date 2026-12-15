@@ -22,6 +22,7 @@
 #include "op/join/match_tracker.hpp"
 
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>
@@ -269,4 +270,65 @@ TEST_CASE("mark_row_bits sets the bit of every named row, from several streams a
   }
   // Bits past the last row stay zero, and no bit of a marked row was lost.
   CHECK(wrong == 0);
+}
+
+TEST_CASE("unset_row_indices lists the rows no bit marks, in ascending order",
+          "[match_tracker][match_bits]")
+{
+  // Not a multiple of the word size: the unset bits past the last row are not rows.
+  constexpr std::size_t rows      = 1000;
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
+  auto const mr                   = cudf::get_current_device_resource_ref();
+  rmm::device_uvector<match_word> bits(match_words(rows), stream);
+  REQUIRE(cudaMemsetAsync(bits.data(), 0, bits.size() * sizeof(match_word), stream.get()) ==
+          cudaSuccess);
+  auto const unset_rows = [&](std::size_t covered) {
+    auto const indices = sirius::op::join::unset_row_indices(
+      {bits.data(), bits.size()}, static_cast<cudf::size_type>(covered), stream, mr);
+    stream.sync();
+    std::vector<cudf::size_type> host(indices.size());
+    if (!host.empty()) {
+      REQUIRE(cudaMemcpy(host.data(),
+                         indices.data(),
+                         host.size() * sizeof(cudf::size_type),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+    }
+    return host;
+  };
+
+  // No bit is set: every row, and none of a batch without rows.
+  std::vector<cudf::size_type> all_rows(rows);
+  for (std::size_t row = 0; row < rows; ++row) {
+    all_rows[row] = static_cast<cudf::size_type>(row);
+  }
+  CHECK(unset_rows(rows) == all_rows);
+  CHECK(unset_rows(0).empty());
+
+  // Every third row is marked.
+  std::vector<cudf::size_type> marked;
+  std::vector<cudf::size_type> expected;
+  for (std::size_t row = 0; row < rows; ++row) {
+    (row % 3 == 0 ? marked : expected).push_back(static_cast<cudf::size_type>(row));
+  }
+  rmm::device_uvector<cudf::size_type> indices(marked.size(), stream);
+  REQUIRE(cudaMemcpyAsync(indices.data(),
+                          marked.data(),
+                          marked.size() * sizeof(cudf::size_type),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  sirius::op::join::mark_row_bits(
+    {bits.data(), bits.size()}, {indices.data(), indices.size()}, stream);
+  stream.sync();
+  CHECK(unset_rows(rows) == expected);
+
+  // Every row is marked: no row is left.
+  rmm::device_uvector<cudf::size_type> every(rows, stream);
+  REQUIRE(cudaMemcpyAsync(every.data(),
+                          all_rows.data(),
+                          all_rows.size() * sizeof(cudf::size_type),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  sirius::op::join::mark_row_bits({bits.data(), bits.size()}, {every.data(), every.size()}, stream);
+  stream.sync();
+  CHECK(unset_rows(rows).empty());
 }

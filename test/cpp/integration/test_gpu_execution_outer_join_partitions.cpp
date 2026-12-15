@@ -470,6 +470,49 @@ TEST_CASE_METHOD(PartitionedOuterJoinFixture,
   compare_recorded_build(select + "build_dup b ON p.k = b.k AND p.id < b.id", "RIGHT_ANTI", 1);
 }
 
+// A list column of the padded side is NULL in an unmatched row, and keeps its element type in the
+// batch of a side with no unmatched row. The operator's types do not carry the element type, so
+// the padding takes it from a batch of that side. The tables are Parquet files: a list column of
+// a native table does not reach the GPU.
+TEST_CASE_METHOD(PartitionedOuterJoinFixture,
+                 "gpu_execution joins that preserve a side pad a list column of the other side",
+                 "[integration][gpu_execution][join][outer_join][partition]")
+{
+  auto const dir = std::filesystem::temp_directory_path() /
+                   ("sirius_outer_join_list_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  absl::Cleanup remove_dir = [&dir] {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  };
+  auto const left  = (dir / "left.parquet").string();
+  auto const right = (dir / "right.parquet").string();
+  {
+    sirius::test::scoped_sirius_setting on_cpu(*con, "gpu_execution", false);
+    // Keys 1 to 3 and 2 to 5: each side has rows the other does not match.
+    run_ok(
+      "COPY (SELECT i::INTEGER AS k, ['left' || i, 'x'] AS payload FROM range(1, 4) t(i)) "
+      "TO '" +
+      left + "' (FORMAT PARQUET)");
+    run_ok(
+      "COPY (SELECT i::INTEGER AS k, ['right' || i] AS payload FROM range(2, 6) t(i)) "
+      "TO '" +
+      right + "' (FORMAT PARQUET)");
+  }
+  disabled_optimizer_guard keep_sides(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  partitioned_join_settings settings(*con, /*several_build_batches=*/true);
+  auto const query = [](std::string const& join, std::string const& a, std::string const& b) {
+    return "SELECT l.k, l.payload, r.k, r.payload FROM read_parquet('" + a + "') l " + join +
+           " JOIN read_parquet('" + b + "') r ON l.k = r.k";
+  };
+
+  // Every key matches: each side's last step returns no row, with the columns of both sides.
+  compare_gpu_vs_cpu(query("FULL OUTER", left, left));
+  compare_gpu_vs_cpu(query("FULL OUTER", left, right));
+  compare_gpu_vs_cpu(query("LEFT", left, right));
+  compare_gpu_vs_cpu(query("RIGHT", left, right));
+}
+
 // On two GPUs each partition is pinned to one of them, so the pairs and the last step of a
 // recorded batch run on the GPU of its partition, where the batch's matched bits are.
 TEST_CASE(
