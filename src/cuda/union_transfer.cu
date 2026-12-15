@@ -17,6 +17,15 @@
 /**
  * @file union_transfer.cu
  * @brief Implements @c sirius::op::detail::unite for multi-GPU array bitwise-OR exchange.
+ *
+ * Internal structure:
+ * - @c validate checks structural, alignment, and size invariants of @c union_request.
+ * - @c union_run builds a @c union_plan, acquires per-GPU @c device_workspace allocations and
+ *   pinned host blocks, and submits Stage 1 (reduce-scatter), Stage 2 (cross-island host
+ *   exchange), and Stage 3 (all-gather) using @c or_chunk_slots on the GPU and @c or_host_spans
+ *   on the degraded host-combine path.
+ * - @c join_on_failure_on_devices host-synchronizes every stream touched by @c union_run if
+ *   submission or completion fails.
  */
 
 #include "cuda/device_copy_batch.hpp"
@@ -101,7 +110,10 @@ __global__ void or_chunk_slots(uint4* __restrict__ destination,
 /**
  * @brief Launches @c or_chunk_slots over one chunk of 16-byte words
  *
- * @pre @p bytes and @p slot_bytes are multiples of `sizeof(uint4)`.
+ * @pre @p bytes and @p slot_bytes are multiples of `sizeof(uint4)`
+ *
+ * @throw accumulation_cuda_error if a pending CUDA error exists or launching @c or_chunk_slots
+ *                                fails
  *
  * @param[in,out] chunk      The chunk owner's destination chunk, which receives the union
  * @param[in]     scratch    First source slot; slot `i` starts at `i * slot_bytes` bytes
@@ -153,7 +165,7 @@ void enqueue_or_chunk(std::byte* chunk,
  * Processes data in 16 KiB L1-resident tiles so every input pass stays in L1 cache and writes
  * @p output once.
  *
- * @pre `!inputs.empty()` and every span in @p inputs has size `output.size()`.
+ * @pre `!inputs.empty()` and every span in @p inputs has size `output.size()`
  *
  * @param[in]  inputs Equal-sized host input byte spans to combine
  * @param[out] output Destination host byte span receiving the bitwise OR
@@ -240,11 +252,24 @@ struct device_workspace {
   std::optional<scoped_replica_reservation> scratch_lease;  ///< Absent for root
   std::unique_ptr<rmm::device_buffer> scratch;  ///< Shared by Stage 1 and Stage 2 GPU-OR
 
+  /**
+   * @brief Constructs an empty workspace bound to CUDA device @p gpu
+   *
+   * @param[in] gpu CUDA device ID that owns all streams and scratch stored in this workspace
+   */
   explicit device_workspace(int gpu) noexcept : device{gpu} {}
 
   device_workspace(device_workspace const&)            = delete;
   device_workspace& operator=(device_workspace const&) = delete;
 
+  /**
+   * @brief Transfers ownership of streams and scratch from @p other and disengages @p other
+   *
+   * Resets all optionals in @p other so @c ~device_workspace skips switching CUDA devices for the
+   * moved-from instance.
+   *
+   * @param[in,out] other Source @c device_workspace whose resources are moved out
+   */
   device_workspace(device_workspace&& other) noexcept
     : device{other.device},
       ingress_lease{std::move(other.ingress_lease)},
@@ -263,6 +288,10 @@ struct device_workspace {
 
   device_workspace& operator=(device_workspace&&) noexcept = delete;
 
+  /**
+   * @brief Frees @c scratch before detaching @c scratch_lease and releasing streams with @c device
+   *        selected via @c scoped_device_noexcept
+   */
   ~device_workspace() noexcept
   {
     if (!scratch && !scratch_lease && !upload && !download && !ingress_lease) { return; }
@@ -347,6 +376,18 @@ struct member_state {
   std::size_t down_count = 0;  ///< Monotonic download turn counter indexing @c down_done
   std::size_t up_count   = 0;  ///< Monotonic upload turn counter indexing @c up_done
 
+  /**
+   * @brief Initializes a @c member_state with its transfer roles and an empty @c device_workspace
+   *
+   * @param[in] member_device       CUDA device ID owning this member's resources
+   * @param[in] member_index        Member index in @c union_request::members
+   * @param[in] owned               Number of global chunks owned by this member
+   * @param[in] stage1_sources      Stage 1 contributing peers ORed through
+   *                                @c device_workspace::scratch
+   * @param[in] single_source       Stage 1 direct peer when this island has one contributor, or
+   *                                @c std::nullopt
+   * @param[in] stage2_remote_slots Number of Stage 2 remote contributing islands ORed on GPU
+   */
   member_state(int member_device,
                std::uint8_t member_index,
                std::size_t owned,
@@ -393,7 +434,9 @@ struct island_state {
    * @return True if this island has at least two members and receives or contributes data
    */
   [[nodiscard]] bool needs_allgather(bool crosses_host) const noexcept
-  { return members.size() >= 2 && (crosses_host || contributes); }
+  {
+    return members.size() >= 2 && (crosses_host || contributes);
+  }
 
   /**
    * @brief Returns the member that owns global chunk @p sequence
@@ -404,7 +447,9 @@ struct island_state {
    * @return Mutable reference to the owning @c member_state
    */
   [[nodiscard]] member_state& owner_of(std::size_t sequence) noexcept
-  { return members[sequence % members.size()]; }
+  {
+    return members[sequence % members.size()];
+  }
 
   /**
    * @brief Returns the member that owns global chunk @p sequence
@@ -415,7 +460,9 @@ struct island_state {
    * @return Const reference to the owning @c member_state
    */
   [[nodiscard]] member_state const& owner_of(std::size_t sequence) const noexcept
-  { return members[sequence % members.size()]; }
+  {
+    return members[sequence % members.size()];
+  }
 };
 
 /**
@@ -439,7 +486,8 @@ struct completion_target {
 };
 
 /**
- * @brief Execution state and three-stage submission sequence for one @c unite call
+ * @brief Execution state and three-stage submission sequence for one @c sirius::op::detail::unite
+ *        call
  *
  * Ordering rules across global chunk index `s`, per-owner turn `k`, `buf = k % 2`, and
  * `win = s % _window`:
@@ -454,7 +502,7 @@ struct completion_target {
  *     `u_p.s2_merged[buf]` and each `_last_down.at(r, win)`, then ORs them into `u_p`'s chunk on
  *     `u_p`'s stream after `_last_up.at(p, win)` and (when `I_p` contributes)
  *     `_last_down.at(p, win)`.
- *   - Degraded host-OR path (`_host_combine`): the calling thread synchronizes
+ *   - Degraded host-OR path (@c _host_combine): the calling thread synchronizes
  *     `_last_down.at(q, win)` and (for `s >= _window`) `_last_up.at(p, win)`, ORs slots
  *     `0 .. _inputs - 1` into slot @c _inputs, and uploads slot @c _inputs into `u_p`'s chunk on
  *     `u_p.ws.upload`.
@@ -469,7 +517,9 @@ class union_run {
    * @param[in] request Borrowed union request describing members, islands, shapes, and streams
    */
   explicit union_run(union_request const& request) : _request{request}
-  { _report.device_scratch_bytes.assign(request.members.size(), 0); }
+  {
+    _report.device_scratch_bytes.assign(request.members.size(), 0);
+  }
 
   /**
    * @brief Plans transfer roles and acquires all workspace without submitting GPU work
@@ -553,8 +603,8 @@ class union_run {
   [[nodiscard]] std::span<device_stream const> streams() const noexcept { return _joined; }
 
   /**
-   * @brief Submits Stage 1 (reduce-scatter), Stage 2 (cross-island exchange), and Stage 3
-   *        (all-gather)
+   * @brief Submits @c submit_stage1, @c submit_stage2 (when @c _crosses_host is @c true), and
+   *        @c submit_stage3
    */
   void submit()
   {
@@ -655,7 +705,9 @@ class union_run {
    */
   [[nodiscard]] static bool island_uploads(union_plan const& plan,
                                            union_plan::island const& roles) noexcept
-  { return plan.crosses_host() && (plan.inputs() >= 2 || !roles.contributes()); }
+  {
+    return plan.crosses_host() && (plan.inputs() >= 2 || !roles.contributes());
+  }
 
   /**
    * @brief Computes how many remote contributing islands chunk owners of @p roles OR on GPU
@@ -715,7 +767,9 @@ class union_run {
    * @return CUDA device ID for @p member
    */
   [[nodiscard]] int device_of(std::size_t member) const
-  { return _request.members[member].space->get_device_id(); }
+  {
+    return _request.members[member].space->get_device_id();
+  }
 
   /**
    * @brief Returns the device pointer to @p piece inside @p member's array
@@ -725,7 +779,9 @@ class union_run {
    * @return Pointer to the first byte of @p piece on @p member's GPU
    */
   [[nodiscard]] std::byte* chunk_of(std::size_t member, chunk const& piece) const noexcept
-  { return _request.members[member].arrays[piece.array] + piece.offset; }
+  {
+    return _request.members[member].arrays[piece.array] + piece.offset;
+  }
 
   /**
    * @brief Returns the caller-provided CUDA stream of @p member
@@ -734,13 +790,15 @@ class union_run {
    * @return Raw @c cudaStream_t handle of @p member
    */
   [[nodiscard]] cudaStream_t stream_of(std::size_t member) const noexcept
-  { return _request.members[member].stream.get(); }
+  {
+    return _request.members[member].stream.get();
+  }
 
   /**
    * @brief Allocates `min(2, m.owned_chunks) * slots * _slot_bytes` of scratch on @p m's GPU
    *
-   * Also acquires @p m's ingress stream (when @p m has Stage 1 sources) or upload stream (when
-   * allocating Stage-2-only scratch for a non-root member).
+   * Also acquires @c device_workspace::ingress (when @p m has Stage 1 sources) or
+   * @c device_workspace::upload (when allocating Stage-2-only scratch for a non-root member).
    *
    * @param[in,out] m     Member state receiving the scratch allocation and charge
    * @param[in]     slots Number of source slots per double buffer
@@ -882,11 +940,11 @@ class union_run {
   }
 
   /**
-   * @brief Switches Stage 2 onto calling-thread host ORs and shrinks Stage-2-only device scratch
+   * @brief Enables @c _host_combine for Stage 2 and shrinks Stage-2-only device scratch
    *
    * Releases Stage-2-only scratch held on already-built non-root islands in @p built_non_root. If
    * re-acquiring smaller Stage 1 scratch fails under contention, splits the affected island in
-   * @p plan into zero-scratch single-member islands.
+   * @p plan via @c union_plan::split into zero-scratch single-member islands.
    *
    * @param[in,out] plan           Active @c union_plan, updated if an already-built island splits
    * @param[in,out] built_non_root Already-built non-root islands whose scratch may be shrunk
@@ -1177,7 +1235,9 @@ class union_run {
    * @return Index of the first pinned block in @c _window_blocks for (@p position, @p slot)
    */
   [[nodiscard]] std::size_t first_block(std::size_t position, std::size_t slot) const noexcept
-  { return (position * _window_slots + slot) * _slot_blocks; }
+  {
+    return (position * _window_slots + slot) * _slot_blocks;
+  }
 
   /**
    * @brief Submits one batched copy between device memory and the pinned blocks of a host slot
@@ -1251,6 +1311,10 @@ class union_run {
 
   /**
    * @brief Enqueues downloads of chunk @p sequence from every contributing island's chunk owner
+   *
+   * Records each download completion event into @c _last_down. When @p reuse_wait is
+   * @c window_reuse_wait::REMOTE_UPLOADS, waits on prior remote upload events in @c _last_up before
+   * reusing the window slot.
    *
    * @param[in] sequence   Global chunk sequence index to download
    * @param[in] reuse_wait Whether each download waits on remote upload events before reusing the
@@ -1428,8 +1492,8 @@ class union_run {
           check_cuda(cudaStreamWaitEvent(ustream, owner_p.s2_merged[buf].get(), 0),
                      "cudaStreamWaitEvent(stage2 scratch reuse)");
         }
-        auto* const slots    = static_cast<std::byte*>(owner_p.ws.scratch->data()) +
-                               buf * owner_p.remote_slots * _slot_bytes;
+        auto* const slots = static_cast<std::byte*>(owner_p.ws.scratch->data()) +
+                            buf * owner_p.remote_slots * _slot_bytes;
         std::size_t slot_idx = 0;
         for (std::size_t r = 0; r < _islands.size(); ++r) {
           if (r == p || !_islands[r].input) { continue; }
@@ -1463,6 +1527,11 @@ class union_run {
 
   /**
    * @brief Submits Stage 2: cross-island exchange through pinned host memory
+   *
+   * Enforces an island-wide Stage 1 barrier via @c member_state::stage1_done, dispatches to
+   * @c submit_stage2_host_combine or @c submit_stage2_gpu_combine, and bridges
+   * @c member_state::download_settled and @c member_state::upload_settled back onto each member's
+   * caller stream.
    */
   void submit_stage2()
   {
@@ -1524,6 +1593,9 @@ class union_run {
 
   /**
    * @brief Submits Stage 3: intra-island all-gather from each chunk's owner to its island peers
+   *
+   * Records @c member_state::settled on each chunk owner before peer copies and skips copying into
+   * @c _sole_contributor, which already holds the completed union.
    */
   void submit_stage3()
   {

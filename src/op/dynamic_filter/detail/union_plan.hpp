@@ -16,23 +16,41 @@
 
 /**
  * @file union_plan.hpp
- * @brief Who owns which chunks and exchanges data when `unite` makes equally shaped arrays on
- * several GPUs equal to their bitwise OR.
+ * @brief Plans island membership, chunk ownership, and peer-transfer order for
+ *        @c sirius::op::detail::unite.
  *
- * Vocabulary:
- * - A member is one GPU's copy of the arrays, named by its index in the request.
- * - An island is a set of members that can copy directly between each other (see
- *   `sirius::memory::peer_islands`).
- * - Inside an island of `M` members, global chunk `s` is owned by `members[s % M]`: that member
- *   reduces the island's partial copies of chunk `s`, exchanges chunk `s` across islands through
- *   pinned host memory when there are several islands, and serves chunk `s` to the island's other
- *   members.
- * - A member contributes if its arrays may hold set bits; the arrays of the others are all zero.
- *   An island contributes if any member does, and its chunk owners are then inputs of the host
- *   stage.
+ * Module interactions:
+ * - @c sirius::memory::peer_islands computes the peer-accessible island identifiers passed via
+ *   @c union_request::island_ids.
+ * - @c sirius::op::detail::unite (declared in @c union_transfer.hpp) calls @c union_plan::make
+ *   during workspace preparation to group members into @c union_plan::island entries, determine
+ *   chunk ownership (@c union_plan::island::owner, @c union_plan::island::owned_chunks) and
+ *   intra-island peer-copy order (@c union_plan::island::sources_for), and decide whether any
+ *   transfers or a cross-island pinned host memory exchange are needed
+ *   (@c union_plan::moves_nothing, @c union_plan::crosses_host, @c union_plan::inputs,
+ *   @c union_plan::sole_contributor).
+ * - When a GPU in a multi-member island refuses device scratch during preparation,
+ *   @c sirius::op::detail::unite calls @c union_plan::split to replace that island with
+ *   single-member islands so those GPUs exchange chunks through pinned host memory instead of
+ *   intra-island peer reduction.
  *
- * A plan only assigns roles and chunk ownership. It is plain host data without any GPU state, fixed
- * before the first transfer is submitted.
+ * Vocabulary (following the Sirius glossary):
+ * - **Member**: One GPU's copy of the equally shaped byte arrays, identified by its 0-based index
+ *   in @c union_request::members.
+ * - **Island**: A set of members whose GPU memory pools grant each other direct peer access in both
+ *   directions (as computed by @c sirius::memory::peer_islands or any finer grouping), allowing
+ *   direct device-to-device copies without passing through host memory.
+ * - **Chunk owner**: Inside an island of `M` members, global chunk `s` (numbered across all arrays
+ *   in @c union_request::shapes) is owned by `members[s % M]`. That member combines the island's
+ *   partial copies of chunk `s` via bitwise OR, exchanges chunk `s` across islands through pinned
+ *   host memory when multiple islands participate, and copies the finished chunk `s` to the other
+ *   members of its island.
+ * - **Contributor**: A member whose input arrays may hold set bits; arrays of non-contributing
+ *   members are guaranteed to be all zero. An island contributes if any of its members contributes,
+ *   and its chunk owners then supply inputs to the cross-island pinned host memory stage.
+ *
+ * A @c union_plan only records roles and chunk ownership as plain host data without any GPU state,
+ * fixed before the first transfer is submitted.
  */
 
 #pragma once
@@ -46,33 +64,63 @@
 namespace sirius::op::detail {
 
 /**
- * @brief The roles and chunk ownership of every member in one `unite` call.
+ * @brief Island groupings, roles, and chunk ownership for every member in one
+ *        @c sirius::op::detail::unite call
  */
 struct union_plan {
   /**
-   * @brief One island's members and contributors.
+   * @brief Member ordering, contributor set, and chunk-ownership rules for one peer-accessible
+   *        island
    */
   struct island {
-    /// Every member of the island: the root first in its island, else the first contributing member
-    /// (or the first member when none contributes), followed by the rest in member order
+    /**
+     * @brief Member indices belonging to this island
+     *
+     * In the root member's island, the root member appears first. In every other island, the
+     * lowest-indexed contributing member appears first (or the lowest-indexed member when no member
+     * in the island contributes). All remaining members of the island follow in ascending
+     * member-index order.
+     */
     std::vector<std::uint8_t> members;
-    /// Contributing members of this island, in member order
+
+    /**
+     * @brief Contributing member indices in this island, in ascending member-index order
+     */
     std::vector<std::uint8_t> contributors;
 
+    /**
+     * @brief Reports whether any member of this island contributes non-zero data
+     *
+     * @return True if @c contributors is non-empty, false otherwise
+     */
     [[nodiscard]] bool contributes() const noexcept { return !contributors.empty(); }
 
     /**
-     * @brief The member of this island that owns global chunk @p chunk_index.
+     * @brief Returns the member of this island that owns global chunk @p chunk_index
      *
-     * @pre `!members.empty()` (guaranteed for every island built by `make` or `split`)
+     * Ownership cycles across @c members as `members[chunk_index % members.size()]`.
+     *
+     * @pre `!members.empty()` (guaranteed for every @c island built by @c union_plan::make or
+     *      @c union_plan::split)
+     *
+     * @param[in] chunk_index 0-based global chunk index across all arrays in
+     *                        @c union_request::shapes
+     * @return Member index owning global chunk @p chunk_index within this island
      */
     [[nodiscard]] std::uint8_t owner(std::size_t chunk_index) const noexcept
     {
       return members[chunk_index % members.size()];
     }
 
-    /// Number of chunks owned by `members[position]` out of @p total_chunks; 0 if @p position is
-    /// not a member position or is at least @p total_chunks.
+    /**
+     * @brief Computes how many chunks out of @p total_chunks are owned by `members[position]`
+     *
+     * @param[in] position     0-based position within @c members
+     * @param[in] total_chunks Total number of global chunks across all arrays in
+     *                         @c union_request::shapes
+     * @return Number of chunks owned by `members[position]`, or `0` if @p position is not a valid
+     *         index into @c members or is at least @p total_chunks
+     */
     [[nodiscard]] std::size_t owned_chunks(std::size_t position,
                                            std::size_t total_chunks) const noexcept
     {
@@ -81,52 +129,113 @@ struct union_plan {
                : 1 + (total_chunks - 1 - position) / members.size();
     }
 
-    /// Contributing members of this island other than @p member, ordered so that at every transfer
-    /// step across the island's chunk owners, contributing owners pull from distinct sources and
-    /// total pulls across all owners are balanced within one across contributors (forming a
-    /// conflict-free ring when every member contributes).
+    /**
+     * @brief Returns the contributing peers from which @p member pulls during intra-island
+     *        reduce-scatter
+     *
+     * Lists every entry in @c contributors other than @p member. When @p member belongs to
+     * @c members, the returned list follows a rotated ring order derived from @c members so that
+     * across all chunk owners in this island:
+     * - At every peer-copy step, contributing owners pull from distinct contributors.
+     * - Across all owners (contributing and non-contributing), simultaneous pulls per contributor
+     *   in each step differ by at most one (forming a conflict-free ring when every member
+     *   contributes).
+     *
+     * If @p member is not in @c members, returns @c contributors excluding @p member in
+     * @c contributors order.
+     *
+     * @param[in] member Member index of the destination chunk owner
+     * @return Ordered member indices of contributing peers in this island other than @p member
+     */
     [[nodiscard]] std::vector<std::uint8_t> sources_for(std::uint8_t member) const;
   };
 
-  std::vector<island> islands;  ///< The root's island first, the rest by their first member
+  /**
+   * @brief Partition of all members into peer-accessible islands
+   *
+   * The island containing the root member is at index 0. All remaining islands follow in ascending
+   * order of their lowest-indexed member.
+   */
+  std::vector<island> islands;
 
   /**
-   * @brief Assigns the islands and member ordering.
+   * @brief Builds a @c union_plan assigning islands and per-island member ordering
    *
-   * The root comes first in its island. Any other island begins with its first contributing member,
-   * or with its first member when none contributes, so that a single-chunk array in a contributing
-   * island is owned by a GPU that already holds set bits.
+   * Places the island containing @p root first in @c islands with @p root at index 0 of its
+   * @c island::members. Every other island begins with its lowest-indexed contributing member (or
+   * its lowest-indexed member when no member in that island contributes), so that a single-chunk
+   * array in a contributing island is owned by a GPU that already holds set bits. Remaining
+   * islands follow in ascending order of their lowest-indexed member, and remaining members inside
+   * each island follow in ascending member-index order.
    *
-   * @throw std::invalid_argument if the spans differ in size, are empty, hold more than 255
-   * members, or @p root is not a member
-   * @param island_ids One island id per member; members with equal ids form an island
-   * @param contributed Whether each member contributes
-   * @param root The member whose island comes first and which comes first in that island
+   * @throw std::invalid_argument if @p island_ids and @p contributed differ in size, are empty,
+   *                              hold more than 255 members, or @p root is not less than
+   *                              `island_ids.size()`
+   *
+   * @param[in] island_ids  One island identifier per member (for example, from
+   *                        @c sirius::memory::peer_islands); members with equal identifiers form
+   *                        one @c island
+   * @param[in] contributed Whether each member's arrays may hold set bits
+   * @param[in] root        Member index whose island comes first in @c islands and which comes
+   *                        first in that island's @c island::members
+   * @return Constructed @c union_plan covering every member
    */
   [[nodiscard]] static union_plan make(std::span<std::uint8_t const> island_ids,
                                        std::span<bool const> contributed,
                                        std::size_t root);
 
   /**
-   * @brief This plan with island @p index replaced by one single-member island per member, in
-   * `islands[index].members` order, so that none of them merges intra-island. The other islands
-   * are unchanged.
+   * @brief Returns a copy of this plan with island @p index split into single-member islands
+   *
+   * Replaces `islands[index]` with one single-member @c island per entry in
+   * `islands[index].members`, preserving that member order and each member's contribution status.
+   * All other entries in @c islands remain unchanged. @c sirius::op::detail::unite uses this when
+   * a GPU in a multi-member island refuses device scratch so none of that island's members
+   * performs intra-island peer reduction and they instead exchange chunks through pinned host
+   * memory.
    *
    * @pre `index < islands.size()`
+   *
+   * @param[in] index 0-based position of the @c island in @c islands to split
+   * @return New @c union_plan with `islands[index]` replaced by single-member islands
    */
   [[nodiscard]] union_plan split(std::size_t index) const;
 
-  /// Number of contributing islands: the inputs of the host stage
+  /**
+   * @brief Counts how many islands contribute non-zero data
+   *
+   * Each contributing island supplies one input slot to the cross-island pinned host memory stage
+   * of @c sirius::op::detail::unite.
+   *
+   * @return Number of entries in @c islands for which @c island::contributes returns @c true
+   */
   [[nodiscard]] std::size_t inputs() const noexcept;
 
-  /// Whether chunk owners exchange data through the host: several islands and something to move
+  /**
+   * @brief Reports whether chunk owners must exchange data through pinned host memory
+   *
+   * @return True if @c islands contains at least two islands and @c inputs is at least one, false
+   *         otherwise
+   */
   [[nodiscard]] bool crosses_host() const noexcept;
 
-  /// Whether no data moves at all: nothing was contributed, or there is one member
+  /**
+   * @brief Reports whether @c sirius::op::detail::unite has no data to transfer
+   *
+   * @return True if no member contributes (`inputs() == 0`) or there is a single member in a single
+   *         island, false otherwise
+   */
   [[nodiscard]] bool moves_nothing() const noexcept;
 
-  /// The unique contributing member across every island, or `std::nullopt` when zero or several
-  /// members contribute
+  /**
+   * @brief Returns the unique contributing member across all islands, if exactly one exists
+   *
+   * When a single member contributes globally, its arrays already hold the final bitwise-OR union,
+   * allowing @c sirius::op::detail::unite to skip copying completed chunks back to that member.
+   *
+   * @return Member index of the sole contributor across @c islands, or @c std::nullopt when zero or
+   *         multiple members contribute
+   */
   [[nodiscard]] std::optional<std::uint8_t> sole_contributor() const noexcept;
 };
 
