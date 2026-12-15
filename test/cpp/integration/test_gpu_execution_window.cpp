@@ -571,6 +571,9 @@ TEST_CASE_METHOD(WindowFixture,
   REQUIRE(std::filesystem::exists(database));
   run_ok("ATTACH IF NOT EXISTS '" + database.string() + "' AS tpcds (READ_ONLY)");
   run_ok("USE tpcds");
+  // The fixture cuts the hash partitions of its small table to 1 KiB. A hash join also cuts its
+  // output to that size, so these queries would run on batches of a few rows.
+  run_ok("RESET hash_partition_bytes");
 
   std::ifstream file(root / "data/tpcds_queries" / (std::to_string(number) + ".sql"));
   REQUIRE(file.good());
