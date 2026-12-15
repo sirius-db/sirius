@@ -179,39 +179,101 @@ foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
 
-foreach col i8 i16 i32 i64
-
-# cuDF wraps abs of a signed minimum, so the GPU fails while it runs the statement and DuckDB runs it
-# again (the session defaults of the C++ test: GPU on and fallback on). The error is the error of the
-# CPU run, with exactly one GPU execution and one runtime fallback. The counters are read with
-# gpu_execution off, so that the read itself is not a GPU statement.
-# The C++ test requires the error text of the replay to equal the error text of the CPU run. A
-# <REGEX>: line has to match the whole error text, so the two blocks below require DuckDB's
-# "Overflow on abs" error (AbsOperator) with nothing that Sirius adds around it. The value in the
-# text is the minimum of the column's type. The runner does not put a loop variable into this line,
-# so the pattern lists the four minima; each column has one, so the two runs give the same text.
+# The runner does not expand loop variables in error patterns. Give each width its own
+# expected operand and use that exact message for both the CPU and the GPU replay.
 statement ok
 SET gpu_execution = false;
-
-statement error
-SELECT abs({col}) FROM abs_min;
-----
-<REGEX>:Out of Range Error: Overflow on abs\(-(128|32768|2147483648|9223372036854775808)\)\s*
-
-statement ok
-CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
-
-statement ok
-SET gpu_execution = true;
 
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
 # path: cpu_replay
 statement error
-SELECT abs({col}) FROM abs_min;
+SELECT abs(i8) FROM abs_min;
 ----
-<REGEX>:Out of Range Error: Overflow on abs\(-(128|32768|2147483648|9223372036854775808)\)\s*
+<REGEX>:Out of Range Error: Overflow on abs\(-128\)\s*
+
+endloop
+
+statement ok
+SET gpu_execution = false;
+
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+1	0	1	1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# path: cpu_replay
+statement error
+SELECT abs(i16) FROM abs_min;
+----
+<REGEX>:Out of Range Error: Overflow on abs\(-32768\)\s*
+
+endloop
+
+statement ok
+SET gpu_execution = false;
+
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+1	0	1	1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# path: cpu_replay
+statement error
+SELECT abs(i32) FROM abs_min;
+----
+<REGEX>:Out of Range Error: Overflow on abs\(-2147483648\)\s*
+
+endloop
+
+statement ok
+SET gpu_execution = false;
+
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+1	0	1	1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# path: cpu_replay
+statement error
+SELECT abs(i64) FROM abs_min;
+----
+<REGEX>:Out of Range Error: Overflow on abs\(-9223372036854775808\)\s*
+
+endloop
 
 statement ok
 SET gpu_execution = false;
@@ -223,6 +285,8 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 
 statement ok
 SET enable_duckdb_fallback = false;
+
+foreach col i8 i16 i32 i64
 
 foreach gpu false true
 
