@@ -669,6 +669,9 @@ TEST_CASE("spill compression: the spill counters report stored bytes and reloads
   CHECK(after.compressed_batches - before.compressed_batches == 1);
   CHECK(after.compressed_input_bytes - before.compressed_input_bytes == device_bytes);
   CHECK(after.compressed_output_bytes - before.compressed_output_bytes == host_bytes);
+  // One store, compressed: its time is the host tier's and the compressed part's alike.
+  CHECK(after.to_host_micros - before.to_host_micros ==
+        after.compress_micros - before.compress_micros);
   // The encode ran under its reservation and reported what it allocated.
   CHECK(after.encodes - before.encodes == 1);
   CHECK(after.encode_reserved_bytes > before.encode_reserved_bytes);
@@ -727,6 +730,10 @@ TEST_CASE("spill compression: the spill counters report stored bytes and reloads
     CHECK(after.compressed_batches == before.compressed_batches);
     CHECK(after.to_host_stored_bytes - before.to_host_stored_bytes ==
           raw->to_read_only().get_data()->get_size_in_bytes());
+    // The uncompressed store is timed too, and its time holds the attempt that was given up.
+    CHECK(after.compress_micros == before.compress_micros);
+    CHECK(after.to_host_micros - before.to_host_micros >=
+          after.fallback_micros - before.fallback_micros);
   }
 }
 

@@ -45,10 +45,12 @@ void io_stats::record_store(cucascade::memory::Tier target,
     add(_c.to_host_batches, 1);
     add(_c.to_host_source_bytes, source_bytes);
     add(_c.to_host_stored_bytes, stored_bytes);
+    add(_c.to_host_micros, micros);
   } else if (target == cucascade::memory::Tier::DISK) {
     add(_c.to_disk_batches, 1);
     add(_c.to_disk_source_bytes, source_bytes);
     add(_c.to_disk_stored_bytes, stored_bytes);
+    add(_c.to_disk_micros, micros);
   } else {
     return;
   }
@@ -121,9 +123,11 @@ io_totals io_stats::read() noexcept
   t.to_host_batches                   = value(_c.to_host_batches);
   t.to_host_source_bytes              = value(_c.to_host_source_bytes);
   t.to_host_stored_bytes              = value(_c.to_host_stored_bytes);
+  t.to_host_micros                    = value(_c.to_host_micros);
   t.to_disk_batches                   = value(_c.to_disk_batches);
   t.to_disk_source_bytes              = value(_c.to_disk_source_bytes);
   t.to_disk_stored_bytes              = value(_c.to_disk_stored_bytes);
+  t.to_disk_micros                    = value(_c.to_disk_micros);
   t.compressed_batches                = value(_c.compressed_batches);
   t.compressed_input_bytes            = value(_c.compressed_input_bytes);
   t.compressed_output_bytes           = value(_c.compressed_output_bytes);
@@ -161,9 +165,9 @@ io_totals io_stats::take() noexcept { return read<true>(); }
 std::string format_io_totals(const io_totals& t)
 {
   return std::format(
-    "to_host_batches={} to_host_source_bytes={} to_host_stored_bytes={} to_disk_batches={} "
-    "to_disk_source_bytes={} to_disk_stored_bytes={} compressed_batches={} "
-    "compressed_input_bytes={} compressed_output_bytes={} compress_micros={} "
+    "to_host_batches={} to_host_source_bytes={} to_host_stored_bytes={} to_host_micros={} "
+    "to_disk_batches={} to_disk_source_bytes={} to_disk_stored_bytes={} to_disk_micros={} "
+    "compressed_batches={} compressed_input_bytes={} compressed_output_bytes={} compress_micros={} "
     "declined_no_headroom={} declined_small_saving={} encode_failed={} "
     "uncompressed_fallback_bytes={} fallback_micros={} encodes={} encode_reserved_bytes={} "
     "encode_peak_bytes={} encodes_over_reservation={} from_host_batches={} "
@@ -175,9 +179,11 @@ std::string format_io_totals(const io_totals& t)
     t.to_host_batches,
     t.to_host_source_bytes,
     t.to_host_stored_bytes,
+    t.to_host_micros,
     t.to_disk_batches,
     t.to_disk_source_bytes,
     t.to_disk_stored_bytes,
+    t.to_disk_micros,
     t.compressed_batches,
     t.compressed_input_bytes,
     t.compressed_output_bytes,

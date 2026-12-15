@@ -38,18 +38,21 @@ struct io_totals {
   [[nodiscard]] bool operator==(io_totals const&) const = default;
 
   // Batches moved down a tier. "stored" is what the target tier holds (the file size for the
-  // disk tier), "source" what the batch occupied in the tier it left.
+  // disk tier), "source" what the batch occupied in the tier it left. "micros" is the wall time
+  // of the conversions, with an attempt at compression that was given up.
   std::uint64_t to_host_batches{0};
   std::uint64_t to_host_source_bytes{0};
   std::uint64_t to_host_stored_bytes{0};
+  std::uint64_t to_host_micros{0};
   std::uint64_t to_disk_batches{0};
   std::uint64_t to_disk_source_bytes{0};
   std::uint64_t to_disk_stored_bytes{0};
+  std::uint64_t to_disk_micros{0};
   // GPU batches stored compressed: their device size and their compressed size.
   std::uint64_t compressed_batches{0};
   std::uint64_t compressed_input_bytes{0};
   std::uint64_t compressed_output_bytes{0};
-  std::uint64_t compress_micros{0};  ///< wall time of those conversions, encode and store
+  std::uint64_t compress_micros{0};  ///< their part of to_host_micros and to_disk_micros
   // Batches that qualified for compression and were stored uncompressed.
   std::uint64_t declined_no_headroom{0};
   std::uint64_t declined_small_saving{0};
@@ -105,9 +108,9 @@ class io_stats {
  public:
   [[nodiscard]] static io_stats& get() noexcept;
 
-  /// A batch moved to @p target (HOST or DISK): it occupied @p source_bytes where it was and
-  /// occupies @p stored_bytes there. @p compressed_from_gpu marks a GPU batch stored compressed,
-  /// which took @p micros to encode and store.
+  /// A batch moved to @p target (HOST or DISK) in @p micros: it occupied @p source_bytes where
+  /// it was and occupies @p stored_bytes there. @p compressed_from_gpu marks a GPU batch stored
+  /// compressed, whose @p micros are the encode and the store.
   void record_store(cucascade::memory::Tier target,
                     std::size_t source_bytes,
                     std::size_t stored_bytes,
@@ -143,9 +146,11 @@ class io_stats {
     std::atomic<std::uint64_t> to_host_batches{0};
     std::atomic<std::uint64_t> to_host_source_bytes{0};
     std::atomic<std::uint64_t> to_host_stored_bytes{0};
+    std::atomic<std::uint64_t> to_host_micros{0};
     std::atomic<std::uint64_t> to_disk_batches{0};
     std::atomic<std::uint64_t> to_disk_source_bytes{0};
     std::atomic<std::uint64_t> to_disk_stored_bytes{0};
+    std::atomic<std::uint64_t> to_disk_micros{0};
     std::atomic<std::uint64_t> compressed_batches{0};
     std::atomic<std::uint64_t> compressed_input_bytes{0};
     std::atomic<std::uint64_t> compressed_output_bytes{0};

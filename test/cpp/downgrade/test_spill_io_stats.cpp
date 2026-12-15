@@ -28,10 +28,10 @@ TEST_CASE("spill io stats count stores by target tier in stored bytes", "[spill_
 {
   auto& stats       = io_stats::get();
   auto const before = stats.snapshot();
-  stats.record_store(Tier::HOST, 1000, 250, true);
-  stats.record_store(Tier::DISK, 250, 300, false);  // a compressed host batch written out
-  stats.record_store(Tier::DISK, 4000, 4000, false);
-  stats.record_store(Tier::GPU, 77, 77, true);  // not a spill: ignored
+  stats.record_store(Tier::HOST, 1000, 250, true, 40);
+  stats.record_store(Tier::DISK, 250, 300, false, 7);  // a compressed host batch written out
+  stats.record_store(Tier::DISK, 4000, 4000, false, 5);
+  stats.record_store(Tier::GPU, 77, 77, true, 9);  // not a spill: ignored
   auto const after = stats.snapshot();
 
   CHECK(after.to_host_batches - before.to_host_batches == 1);
@@ -43,6 +43,10 @@ TEST_CASE("spill io stats count stores by target tier in stored bytes", "[spill_
   CHECK(after.compressed_batches - before.compressed_batches == 1);
   CHECK(after.compressed_input_bytes - before.compressed_input_bytes == 1000);
   CHECK(after.compressed_output_bytes - before.compressed_output_bytes == 250);
+  // Every store is timed; only the compressed one is in compress_micros as well.
+  CHECK(after.to_host_micros - before.to_host_micros == 40);
+  CHECK(after.to_disk_micros - before.to_disk_micros == 12);
+  CHECK(after.compress_micros - before.compress_micros == 40);
 }
 
 TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stats]")
