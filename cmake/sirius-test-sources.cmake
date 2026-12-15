@@ -55,6 +55,7 @@ set(TEST_SOURCES
     test/cpp/config/test_topology_config.cpp
     test/cpp/creator/test_task_creator_query_state.cpp
     test/cpp/creator/test_task_creator_schedule_validation.cpp
+    test/cpp/memory/test_peer_islands.cpp
     test/cpp/memory/test_pool_peer_access.cpp
     test/cpp/memory/test_device_transfer.cpp
     test/cpp/memory/test_held_gpu_state_accounting.cpp
