@@ -23,6 +23,7 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
 
 #include <cuda/stream>
 
@@ -198,6 +199,71 @@ TEST_CASE("held_gpu_memory keeps held memory out of the tasks that allocate and 
     }
     CHECK(allocator->get_total_allocated_bytes() == 4 * mib);
     allocator->reset_stream_reservation(stream_ref);
+    CHECK(allocator->get_total_allocated_bytes() == 0);
+  }
+}
+
+TEST_CASE("an exact lease takes the charge and refuses what it was not sized for",
+          "[memory][held_gpu_state]")
+{
+  using namespace cucascade::memory;
+  using sirius::memory::held_gpu_memory;
+  constexpr std::size_t mib = 1U << 20;
+
+  int device = -1;
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  gpu_memory_space_config config;
+  config.device_id              = device;
+  config.memory_capacity        = 64 * mib;
+  config.per_stream_reservation = false;  // per thread, as Sirius runs
+  memory_space space{config};
+  auto* allocator = space.get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  rmm::cuda_stream stream;
+  ::cuda::stream_ref const stream_ref{stream};
+  std::optional<rmm::device_buffer> kept;
+
+  SECTION("a zero-byte lease and one the space cannot reserve are refused")
+  {
+    CHECK_FALSE(held_gpu_memory::try_charge_exact(space, 0, stream_ref));
+    CHECK_FALSE(held_gpu_memory::try_charge_exact(space, 128 * mib, stream_ref));
+    CHECK(allocator->get_total_allocated_bytes() == 0);
+  }
+
+  SECTION("on a thread that runs no task, the thread is left with no reservation")
+  {
+    {
+      auto const hold = held_gpu_memory::try_charge_exact(space, mib, stream_ref);
+      REQUIRE(hold);
+      kept.emplace(mib, stream_ref, space.get_default_allocator());
+    }
+    CHECK_FALSE(allocator->is_stream_tracked(stream_ref));
+    CHECK(allocator->get_total_allocated_bytes() == mib);
+    kept.reset();
+    CHECK(allocator->get_total_allocated_bytes() == 0);
+  }
+
+  SECTION("inside a task, the lease is charged, the task is not, and the lease cannot be passed")
+  {
+    REQUIRE(allocator->attach_reservation_to_tracker(stream_ref, space.make_reservation(2 * mib)));
+    {
+      auto const hold = held_gpu_memory::try_charge_exact(space, mib, stream_ref);
+      REQUIRE(hold);
+      kept.emplace(mib, stream_ref, space.get_default_allocator());
+      // The lease is full. `try_charge` would make this allocation; an exact lease refuses it,
+      // although the task's own reservation has room.
+      CHECK_THROWS_AS(rmm::device_buffer(1, stream_ref, space.get_default_allocator()),
+                      rmm::out_of_memory);
+    }
+    CHECK(allocator->get_allocated_bytes(stream_ref) == 0);
+    CHECK(allocator->get_peak_allocated_bytes(stream_ref) == 0);
+    CHECK(allocator->get_total_allocated_bytes() == 3 * mib);
+    allocator->reset_stream_reservation(stream_ref);
+    CHECK(allocator->get_total_allocated_bytes() == mib);
+    {
+      auto const release = held_gpu_memory::uncharged(space, stream_ref);
+      kept.reset();
+    }
     CHECK(allocator->get_total_allocated_bytes() == 0);
   }
 }
