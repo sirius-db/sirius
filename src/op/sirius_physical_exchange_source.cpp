@@ -51,10 +51,15 @@ struct sirius_physical_exchange_source::state {
   /// cleared at its end, while a peer may still be sending: an arrival adds to `repo` only under
   /// a work lease of that lifecycle, which the clearing waits for.
   pipeline_wake_target wake;
-  /// Batches that arrived before `repo` was bound, moved to it then: unordered in arrival order,
-  /// ordered by (sender, batch number).
-  /// TODO(#2376): until then they are outside any repository and cannot spill.
+  /// Unordered: the batches that arrived while `repo` was not bound, in arrival order. Binding
+  /// moves them to `repo` and this stays empty from then on. Without a lifecycle nothing binds,
+  /// and every arrival waits here.
+  /// TODO(#2376): a batch here is outside any repository and cannot spill.
   std::deque<std::shared_ptr<cucascade::data_batch>> queue;
+  /// Ordered: the batches that arrived while `repo` was not bound, by (sender, batch number).
+  /// Binding moves them to `repo` and this stays empty from then on. Without a lifecycle nothing
+  /// binds, and every arrival waits here until the release.
+  /// TODO(#2376): a batch here is outside any repository and cannot spill.
   std::map<std::pair<exchange::worker_t, std::uint64_t>, std::shared_ptr<cucascade::data_batch>>
     held;
   std::set<exchange::worker_t> ended;
@@ -84,8 +89,13 @@ struct sirius_physical_exchange_source::state {
   /// Under mutex. A task can take a batch now: ordered, only once every sender has ended.
   [[nodiscard]] bool releasable() const { return !empty() && (!ordered || all_ended()); }
 
+  /// Under mutex. Arrivals wait in `queue` or `held` for bind_repository() to move them to a
+  /// port's repository: there is a lifecycle, and no repository is bound yet.
+  [[nodiscard]] bool bind_pending() const { return repo == nullptr && wake.lifecycle != nullptr; }
+
   /// Under mutex. Keeps an ordered gather's batch until every sender has ended.
-  /// @return false when @p from already sent a batch numbered @p number.
+  /// @return false when @p from already sent a batch numbered @p number. A second guard: the
+  ///         sender's transport refuses to send a number twice (batch_positions).
   [[nodiscard]] bool hold(exchange::worker_t from,
                           std::uint64_t number,
                           std::shared_ptr<cucascade::data_batch> data)
@@ -157,10 +167,12 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
         if (!s->hold(from, batch, std::move(data))) {
           s->error = std::make_exception_ptr(sirius::internal_exception(
             "exchange source: worker {} sent two batches numbered {}", from, batch));
-        } else if (s->repo != nullptr || s->wake.lifecycle == nullptr) {
+        } else if (!s->bind_pending()) {
+          // Nothing takes the batch before the last sender's end, which schedules the source.
           return;
         }
-        // Else scheduled, so the task creator's next hint moves what is held to the repository.
+        // Scheduled for the error, or because the batch is in `held`: the task creator's next
+        // call then moves it to the repository of a port wired since.
       } else if (s->repo != nullptr) {
         auto const lease = s->wake.lifecycle->try_acquire_work(s->wake.query_id);
         if (!lease) { return; }  // the query is ending, and nothing will take this batch
@@ -281,7 +293,7 @@ void sirius_physical_exchange_source::bind_repository()
 {
   // A peer may send as soon as the plan is built. The ports are wired after that and before the
   // pipeline is set, so set_pipeline() binds; the task creator's calls bind a port wired later.
-  if (_state->repo != nullptr || _state->wake.lifecycle == nullptr) { return; }
+  if (!_state->bind_pending()) { return; }
   auto pipeline = _state->wake.pipeline.lock();
   if (!pipeline) { return; }
   for (auto const& p : get_ports()) {
