@@ -862,6 +862,14 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
   for (auto const& m : all) {
     CHECK(decode(encode(m)) == m);
   }
+  // An estimate says which of the three it is: all of the input, a projection of which the
+  // sender had read some rows, or the rows read with the planner's estimate for every worker.
+  CHECK(input_estimate{{9, 1}}.source() == input_source::measured);
+  CHECK(input_estimate{{9, 1}, {}, 0}.source() == input_source::projected);
+  CHECK(input_estimate{{9, 1}, {13, 17}}.source() == input_source::planner);
+  CHECK_FALSE(input_estimate{{9, 1}}.still_reading());
+  CHECK(input_estimate{{9, 1}, {}, 0}.still_reading());
+  CHECK(input_estimate{{9, 1}, {13, 17}}.still_reading());
   CHECK_THROWS_AS(decode(""), sirius::invalid_input_exception);
   CHECK_THROWS_AS(decode(std::string(1, '\x09')), sirius::invalid_input_exception);
   auto truncated = encode(end_message{1, 2});
@@ -889,6 +897,13 @@ TEST_CASE("exchange messages round-trip and refuse malformed bytes", "[exchange]
   auto ended = encode(end_message{7, 12});
   ended.push_back('\0');
   CHECK_THROWS_AS(decode(ended), sirius::invalid_input_exception);
+  // An end with an estimate closes with a byte that says whether observed rows follow: 1
+  // without the rows, and a value that is neither 0 nor 1.
+  auto promised   = encode(end_message{7, 12, {{15, 3}, {}}});
+  promised.back() = '\x01';
+  CHECK_THROWS_AS(decode(promised), sirius::invalid_input_exception);
+  promised.back() = '\x02';
+  CHECK_THROWS_AS(decode(promised), sirius::invalid_input_exception);
   // The kind and 7 of the query's 8 bytes.
   auto const aborted = encode(abort_message{3, ""}).substr(0, 8);
   CHECK_THROWS_AS(decode(aborted), sirius::invalid_input_exception);

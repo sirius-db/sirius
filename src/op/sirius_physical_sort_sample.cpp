@@ -553,7 +553,8 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
       sizing.est_source            = "projected";
       sizing.estimated_total_bytes = std::max(summary.projection->bytes, summary.bytes);
     } else if (summary.rows > 0 && estimated_cardinality > 0) {
-      sizing.est_source = "planner";
+      sizing.est_source   = "planner";
+      sizing.from_planner = true;
       auto const scaled =
         std::ceil(static_cast<long double>(summary.bytes) * estimated_cardinality / summary.rows);
       auto const limit = static_cast<long double>(std::numeric_limits<std::size_t>::max());
@@ -662,8 +663,7 @@ void sirius_physical_sort_sample::share_sample(sample_summary const& summary,
                            .target_range_bytes    = sizing.target_range_bytes};
   exchange::input_estimate input;
   exchange::input_size const estimate{sizing.estimated_total_bytes, sizing.estimated_total_rows};
-  if (sizing.est_source == "planner" ||
-      (summary.projection && summary.projection->planner_derived)) {
+  if (sizing.from_planner || (summary.projection && summary.projection->planner_derived)) {
     input.local   = {summary.bytes, summary.rows};
     input.planner = estimate;
   } else {

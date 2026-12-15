@@ -119,7 +119,7 @@ merge_load sender_load(exchange::input_estimate const& input,
                        std::size_t target)
 {
   constexpr long double row_budget = max_sort_rows_per_range;
-  bool const reading               = has_planner_estimate(input) || input.observed_rows;
+  bool const reading               = input.still_reading();
   auto const bytes = [&](long double amount) { return target == 0 ? 0.L : amount / target; };
   // Use this sender's contribution to the cluster estimate wherever its keys go. Its own
   // projection can be higher when the senders disagree about the cluster cardinality.
@@ -183,7 +183,7 @@ std::vector<double> partition_ranks(std::vector<weighted_interval>& intervals,
   include([](auto const& load) { return load.local_bytes; }, byte_cap);
   // Only the extra weight needed at an under-covered key spends the planner allowance.
   // Row cuts can exceed the sample's byte cap, including when measured bytes filled it.
-  auto const planner_limit = total + max_estimated_sort_ranges;
+  auto const planner_limit = estimated_sort_range_limit(total);
   include([](auto const& load) { return load.observed_rows + load.unread_rows; }, planner_limit);
   include([](auto const& load) { return load.expected_bytes; },
           std::min<long double>(byte_cap, planner_limit));
@@ -328,7 +328,7 @@ sample_all_gather_boundaries::range_counts sample_all_gather_boundaries::count_r
   auto const byte_cap = std::max<std::size_t>(2, sample_rows / _service->world_size());
   auto upper          = all.local_rows;
   upper += additional_load(upper, all.local_bytes, byte_cap);
-  auto const planner_limit = upper + max_estimated_sort_ranges;
+  auto const planner_limit = estimated_sort_range_limit(upper);
   upper += additional_load(upper, possible_unread, planner_limit);
   upper += additional_load(
     upper, all.expected_bytes - all.local_bytes, std::min<long double>(byte_cap, planner_limit));
@@ -351,7 +351,7 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
   // the partition keys, a prefix of its sort keys. A distributed window needs both corrections
   // for its sort before distribute_plan() places it.
   auto summary_parts = request.num_parts;
-  if (request.split_equal_keys && has_planner_estimate(request.input)) {
+  if (request.split_equal_keys && request.input.source() == exchange::input_source::planner) {
     auto const world = _service->world_size();
     summary_parts    = choose_sort_range_count(
       std::max<std::size_t>(request.input.local.bytes,

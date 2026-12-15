@@ -2140,29 +2140,36 @@ TEST_CASE("sort sizing holds a worker's ranges to its part of the sample and kee
     CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 8'192, 8, plan) == 3);
     CHECK(size_own_sort_ranges(estimates, estimates[1], 1, 0, 8'192, 8, plan) == 1);
   }
-  // Rows that only an estimate promises ask for no more than max_estimated_sort_ranges ranges.
-  // DuckDB can estimate the largest uint64_t for a join. Two workers each project 4,096 rows
-  // under such a plan, with a part of 1,024 or of 256 sample rows.
+  // Rows that only an estimate promises add no more than max_estimated_sort_ranges ranges to
+  // those the workers counted, here the one range of the rows read. DuckDB can estimate the
+  // largest uint64_t for a join. Two workers each project 4,096 rows under such a plan, with a
+  // part of 1,024 or of 256 sample rows.
   {
     constexpr auto plan = std::numeric_limits<std::uint64_t>::max();
     std::vector<input_estimate> const estimates(
       2, input_estimate{{8 * 1'024, 1'024}, {8 * 4'096, 4'096}});
     CHECK(sirius::op::max_estimated_sort_ranges == 1'024);
-    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 2'048, 2, plan) == 1'024);
-    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 64 * MiB, 512, 2, plan) == 1'024);
+    // The same rule for a worker's count and for the weights of its merge cuts.
+    CHECK(sirius::op::estimated_sort_range_limit(std::size_t{17}) == 17 + 1'024);
+    CHECK(sirius::op::estimated_sort_range_limit(17.5L) == 17.5L + 1'024);
+    constexpr auto most = std::numeric_limits<std::size_t>::max();
+    CHECK(sirius::op::estimated_sort_range_limit(most) == most);
+    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 2'048, 2, plan) == 1 + 1'024);
+    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 64 * MiB, 512, 2, plan) == 1 + 1'024);
     // Without that plan the 4,096 rows need one range.
     CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 2'048, 2) == 1);
   }
   // A sample with more rows than that does not lift it. Under a plan of 2^43 rows an equal share
   // needs 4,097 ranges for the row limit, and a worker's part of the sample is 4,128 rows. With
-  // no byte target, and with one of 64 GiB that asks for 512 ranges, the worker keeps 1,024.
+  // no byte target, and with one of 64 GiB that asks for 512 ranges, the worker keeps the one
+  // range of the rows read and 1,024 more.
   {
     constexpr std::uint64_t plan = std::uint64_t{1} << 43;
     std::vector<input_estimate> const estimates(
       2, input_estimate{{8 * 1'024, 1'024}, {8 * 4'096, 4'096}});
-    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 8'256, 2, plan) == 1'024);
+    CHECK(size_own_sort_ranges(estimates, estimates[0], 1, 0, 8'256, 2, plan) == 1 + 1'024);
     CHECK(size_own_sort_ranges(estimates, estimates[0], 1, std::size_t{1} << 36, 8'256, 2, plan) ==
-          1'024);
+          1 + 1'024);
     // Rows the workers measured are not held to it. Two workers measured 2^41 rows each, which
     // need 2,049 ranges.
     constexpr std::uint64_t rows = std::uint64_t{1} << 41;

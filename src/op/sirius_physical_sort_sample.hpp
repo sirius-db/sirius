@@ -369,6 +369,9 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::size_t target_range_bytes    = 0;
     std::size_t estimated_total_bytes = 0;
     std::string_view est_source       = "observed";
+    //! Whether the estimate is the planner's cardinality, which covers every worker of a
+    //! distributed sort, scaled by the rows read.
+    bool from_planner = false;
   };
   //! The number of ranges for the input @p summary describes.
   [[nodiscard]] range_sizing size_ranges(sample_summary const& summary,
