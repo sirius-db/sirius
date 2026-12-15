@@ -93,8 +93,8 @@ unique_ptr<Expression> throwing_conj(ExpressionType type,
                                      unique_ptr<Expression> b_col,
                                      bool swapped)
 {
-  return ordered_conj(type, eq_const(std::move(a_col), 1), throwing_cmp(std::move(b_col), 0),
-                      swapped);
+  return ordered_conj(
+    type, eq_const(std::move(a_col), 1), throwing_cmp(std::move(b_col), 0), swapped);
 }
 
 unique_ptr<Expression> throwing_conj(ExpressionType type, bool swapped)
@@ -306,17 +306,20 @@ TEST_CASE("flat same_predicate still pairs a swapped comparison with a throwing 
   CHECK(flat::same_predicate(*fx_lt_y, *y_gt_fx));
 
   // A swapped comparison still enforces operand order inside a throwing conjunction operand.
-  auto const or_eq_b = BoundComparisonExpression::Create(
-    ExpressionType::COMPARE_EQUAL, throwing_conj(ExpressionType::CONJUNCTION_OR, false),
-    bool_col(0, 2));
-  auto const b_eq_swapped_or = BoundComparisonExpression::Create(
-    ExpressionType::COMPARE_EQUAL, bool_col(0, 2),
-    throwing_conj(ExpressionType::CONJUNCTION_OR, true));
+  auto const or_eq_b =
+    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+                                      throwing_conj(ExpressionType::CONJUNCTION_OR, false),
+                                      bool_col(0, 2));
+  auto const b_eq_swapped_or =
+    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+                                      bool_col(0, 2),
+                                      throwing_conj(ExpressionType::CONJUNCTION_OR, true));
   CHECK_FALSE(flat::same_predicate(*or_eq_b, *b_eq_swapped_or));
 
-  auto const b_eq_same_or = BoundComparisonExpression::Create(
-    ExpressionType::COMPARE_EQUAL, bool_col(0, 2),
-    throwing_conj(ExpressionType::CONJUNCTION_OR, false));
+  auto const b_eq_same_or =
+    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+                                      bool_col(0, 2),
+                                      throwing_conj(ExpressionType::CONJUNCTION_OR, false));
   CHECK(flat::same_predicate(*or_eq_b, *b_eq_same_or));
 }
 

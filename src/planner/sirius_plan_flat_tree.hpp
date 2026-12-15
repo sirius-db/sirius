@@ -227,8 +227,7 @@ std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expres
 /// borrowed pointers).
 template <class R>
 concept expression_pointer_range =
-  std::ranges::forward_range<R const> &&
-  requires(std::ranges::range_reference_t<R const> element) {
+  std::ranges::forward_range<R const> && requires(std::ranges::range_reference_t<R const> element) {
     { *element } -> std::convertible_to<duckdb::Expression const&>;
   };
 

@@ -496,9 +496,9 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   CHECK(after.sales_scans == before.sales_scans);
 
   // Control: a non-throwing OR still pairs across operand order.
-  auto const safe =
-    bound(*con, twin("(sa.s_sk = 1 OR sa.amount > 5)", "(sa.amount > 5 OR sa.s_sk = 1)"),
-          {.exists = true});
+  auto const safe = bound(*con,
+                          twin("(sa.s_sk = 1 OR sa.amount > 5)", "(sa.amount > 5 OR sa.s_sk = 1)"),
+                          {.exists = true});
   INFO(safe.text);
   CHECK(safe.exists_answered == 1);
 }
