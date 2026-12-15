@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <random>
@@ -278,6 +279,53 @@ TEST_CASE("the bounded half search returns the pairs under each row's bound", "[
     check_single(300, 1500, d, true, false, 21 + static_cast<uint32_t>(d));
   }
   check_single(17, 129, 960, true, false, 9);
+}
+
+TEST_CASE("a bounded search too large for its buffer counts its pairs and keeps what fits", "[vss]")
+{
+  // Every pair passes an infinite bound: 40 x 300 of them, into a buffer of 64 with 5 slots held.
+  int64_t const m = 40, n = 300, d = 32, id_base = 1000;
+  std::size_t const capacity = 64, held = 5;
+  std::mt19937 gen(31);
+  auto const p = make_side(m, d, false, gen);
+  auto const x = make_side(n, d, false, gen);
+  std::vector<int64_t> rows(m);
+  std::iota(rows.begin(), rows.end(), 0);
+  auto const mr = cudf::get_current_device_resource_ref();
+  bound_candidates out(static_cast<int64_t>(capacity), stream(), mr);
+  auto const before = static_cast<unsigned long long>(held);
+  REQUIRE(cudaMemcpyAsync(
+            out.count.data(), &before, sizeof(before), cudaMemcpyHostToDevice, stream().get()) ==
+          cudaSuccess);
+  auto const d_rows  = to_device(rows);
+  auto const d_bound = to_device(std::vector<float>(m, std::numeric_limits<float>::infinity()));
+  auto const dx = to_device(x.i8), dp = to_device(p.i8);
+  auto const dxs = to_device(x.sq_i8), dps = to_device(p.sq_i8);
+  sirius::vss::bound_filter_int8(dx.data(),
+                                 dxs.data(),
+                                 n,
+                                 id_base,
+                                 nullptr,
+                                 dp.data(),
+                                 dps.data(),
+                                 d_rows.data(),
+                                 m,
+                                 d,
+                                 d_bound.data(),
+                                 out,
+                                 stream());
+  REQUIRE(to_host(out.count, 1)[0] == held + static_cast<unsigned long long>(m * n));
+  auto const got_rows = to_host(out.rows, capacity);
+  auto const got_ids  = to_host(out.ids, capacity);
+  auto const got_d    = to_host(out.distances, capacity);
+  for (std::size_t i = held; i < capacity; ++i) {
+    REQUIRE(got_rows[i] >= 0);
+    REQUIRE(got_rows[i] < m);
+    REQUIRE(got_ids[i] >= id_base);
+    REQUIRE(got_ids[i] < id_base + n);
+    REQUIRE(got_d[i] >= 0.f);
+    REQUIRE(std::isfinite(got_d[i]));
+  }
 }
 
 TEST_CASE("a grouped bounded search answers each slice as a search of its own", "[vss]")

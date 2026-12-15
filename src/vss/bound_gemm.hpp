@@ -26,10 +26,11 @@
 #include <cstdint>
 #include <vector>
 
-// A GEMM whose epilogue keeps only the pairs under a per-row bound. A ranked search that writes
-// every score and then selects from them moves m x n x 12 bytes for m x k answers; with a bound
-// that already sits near each row's k-th distance, almost every score is rejected inside the SM
-// and the search becomes bound by the tensor cores instead of by memory.
+// A GEMM whose epilogue keeps only the pairs under a per-row bound, run by cuVS's sparse epsilon
+// neighborhood. A ranked search that writes every score and then selects from them moves
+// m x n x 12 bytes for m x k answers; with a bound that already sits near each row's k-th
+// distance, almost every score is rejected and one bit per pair is all the GEMM writes. cuVS
+// appends the pairs that pass straight into the candidate buffer, and counts the ones past its end.
 namespace sirius::vss {
 
 /// (probe row, corpus id, squared distance) triples appended by the bound-filtered search.
@@ -42,6 +43,10 @@ struct bound_candidates {
   /// Pairs that passed, including any that did not fit: count > capacity() means the buffer
   /// overflowed and the triples past capacity() were dropped.
   rmm::device_uvector<unsigned long long> count;
+  /// Scratch of the search: where cuVS writes each pair's probe-row position before the pair is
+  /// finished into a triple, and the count as it stood when the slice being searched began.
+  rmm::device_uvector<int64_t> pair_rows;
+  rmm::device_uvector<unsigned long long> mark;
 
   int64_t capacity() const { return static_cast<int64_t>(rows.size()); }
 };
@@ -56,6 +61,9 @@ bool bound_filter_int8_supports(int64_t dim);
  * @p probe and @p probe_sq are the whole probe side in the same encoding, read through @p rows
  * (m probe rows). Dots are exact int32, so the distances are exact. A passing pair is appended
  * as (rows[i], id, distance) with id = id_map[j] when @p id_map is given, else id_base + j.
+ * The search is cuVS's sparse epsilon neighborhood, whose scratch comes from the current device
+ * resource. cuVS forms its own norms to decide what passes; @p x_sq and @p probe_sq give each kept
+ * pair's distance.
  */
 void bound_filter_int8(int8_t const* x,
                        int32_t const* x_sq,
@@ -84,10 +92,8 @@ struct bound_slice {
 };
 
 /**
- * @brief bound_filter_int8 (or, with @p f16, bound_filter_f16 with no slack) over many slices in
- * a handful of launches -- one per kernel shape -- instead of one per slice: a batch of few probe
- * rows spread over many clusters makes thousands of slices, each too small to amortize a launch.
- * Every slice's buffers must stay valid until the launches complete.
+ * @brief bound_filter_int8 (or, with @p f16, bound_filter_f16 with no slack) over many slices,
+ * one cuVS search per slice. Every slice's buffers must stay valid until the searches complete.
  */
 void bound_filter_group(std::vector<bound_slice> const& slices,
                         bool f16,
@@ -114,7 +120,8 @@ struct float16_slack {
  * A pair passes when its distance, computed from the half rows, is <= bound[row] plus
  * slack.a |q| x_max + slack.b (|q| + x_max)^2 + slack.c (|q| + x_max). Callers pass a bound that
  * already covers the rounding (float16_bound_limit) and a zero slack; what passes are the
- * candidates exact_distances re-scores. Ids are id_base + j (layout rows).
+ * candidates exact_distances re-scores. Ids are id_base + j (layout rows). As in
+ * bound_filter_int8, cuVS decides what passes from norms of its own.
  */
 void bound_filter_f16(std::uint16_t const* x,
                       float const* x_sq,
