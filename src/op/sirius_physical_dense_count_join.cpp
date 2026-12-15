@@ -37,6 +37,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <rmm/aligned.hpp>
 
@@ -167,9 +168,9 @@ std::unique_ptr<cudf::table> sparse_merge_partials(
   return std::move(partials.front());
 }
 
-cudf::column_view gather_map_view(rmm::device_uvector<cudf::size_type> const& indices)
+cudf::column_view gather_map_view(cudf::device_span<cudf::size_type const> indices)
 {
-  return cudf::column_view(cudf::device_span<cudf::size_type const>(indices));
+  return cudf::column_view(indices);
 }
 
 // Moving the elements leaves both source vectors at their original size, so the constructor can

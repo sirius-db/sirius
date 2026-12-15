@@ -660,10 +660,8 @@ TEST_CASE("hybrid scan bulk materialize applies the reader filter like read_parq
       {path.string(), path.string()}, {"l_orderkey", "l_quantity"}, filter.expression);
 
     auto source = cudf::io::datasource::create(path.string());
-    auto footer = read_parquet_footer(*source);
-    std::vector<cudf::host_span<std::uint8_t const>> footers(
-      2, cudf::host_span<std::uint8_t const>(footer->data(), footer->size()));
-    cudf::io::parquet::experimental::hybrid_scan_multifile reader{footers, options};
+    std::vector<cudf::io::parquet::FileMetaData> metadata(2, read_metadata(path));
+    cudf::io::parquet::experimental::hybrid_scan_multifile reader{std::move(metadata), options};
 
     auto const row_groups     = reader.all_row_groups(options);
     auto const [ranges, srcs] = reader.all_column_chunks_byte_ranges(row_groups, options);

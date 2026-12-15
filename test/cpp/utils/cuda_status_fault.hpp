@@ -38,8 +38,9 @@ namespace sirius::test {
 // A launch_kernel fault also records successful launches.
 class scoped_cuda_status_fault {
  public:
-  // acquire_stream targets the next pool acquisition on any thread, allowing
-  // a prefetch worker to observe a typed failure without poisoning the device.
+  // acquire_stream targets the next pool acquisition on any thread, after @p skip acquisitions
+  // that succeed, allowing a prefetch worker to observe a typed failure without poisoning the
+  // device.
   // launch_kernel fails cuLaunchKernel with the driver result of the same value as the status.
   // synchronize_stream reports its failure after the stream's work retires, while
   // synchronize_stream_unjoined fails without waiting and leaves that work pending. copy_batch

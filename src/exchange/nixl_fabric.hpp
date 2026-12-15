@@ -126,6 +126,7 @@ class nixl_fabric : public fabric {
   [[nodiscard]] write_status status(std::uint64_t id) override;
   void notify(worker_t peer, std::string notification) override;
   void poll(std::vector<fabric_notification>& out) override;
+  void progress_shutdown() override;
 
   /// Whether writes to @p peer go through its host mirror (mapped here, or over TCP lanes)
   /// rather than straight into its receive ring.

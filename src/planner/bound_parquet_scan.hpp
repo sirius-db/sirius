@@ -37,6 +37,7 @@ namespace sirius::planner {
 struct bound_parquet_column {
   std::string name;  ///< Top-level column name in the files.
   sirius::logical_type type;
+  bool nullable = true;  ///< Required columns must be REQUIRED in the footer.
 };
 
 struct bound_parquet_file {
@@ -58,6 +59,11 @@ struct bound_parquet_scan {
   std::vector<bound_parquet_column> columns;  ///< The read schema, in declared order.
   std::vector<std::size_t> output;            ///< Positions in @ref columns, in output order.
 };
+
+/// Check the description's columns, output positions, paths and ranges without file I/O.
+/// Throws invalid_input_exception for malformed descriptions and not_implemented_exception
+/// for unsupported types or paths. No scan registry or planning provenance is needed.
+void validate_bound_parquet_scan(bound_parquet_scan const& scan);
 
 /// What the plan under construction lends to its scans.
 struct bound_scan_planning {
