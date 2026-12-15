@@ -193,9 +193,10 @@ plus the failed request. The next attempt reserves at least the floor.
 
 `operator_data::shrink_for_retry()` lets a task input reduce its own working set instead. The GPU
 pipeline executor's reschedule path calls it on the input that will be retried, when the task ran
-out of GPU memory. It is not called for a CUDA launch failure, nor when preparing the input ran
-out of pinned HOST staging (`host_staging_reschedule_exception`): the task's GPU memory was not
-short then, and its floor is left alone too.
+out of GPU memory. It is not called for a CUDA launch failure, nor when a copy from another GPU
+ran out of pinned HOST staging (`host_staging_reschedule_exception`, from prepare, an operator or
+a restore of deferred columns): the task's GPU memory was not short then, and its floor is left
+alone too.
 
 - A pipelineable input's read-only locks are released before the call, so an override may lock,
   spill or drop its batches.
