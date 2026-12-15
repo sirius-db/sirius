@@ -29,7 +29,6 @@
 #include <cerrno>
 #include <exception>
 #include <mutex>
-#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -37,30 +36,27 @@ namespace sirius::op::scan {
 namespace {
 constexpr char const* kReadAheadStopKey = "sirius_parquet_delete_read_stopped";
 
-std::optional<std::string> duckdb_error_extra(
-  std::exception_ptr const& error,
-  char const* key,
-  std::optional<duckdb::ExceptionType> required_type = {}) noexcept
+enum class delete_read_error { non_retryable, descriptor_exhausted, stopped };
+
+delete_read_error classify_delete_read_error(std::exception_ptr const& error)
 {
   try {
     if (error) std::rethrow_exception(error);
+  } catch (parquet_delete_read_stopped const&) {
+    return delete_read_error::stopped;
   } catch (duckdb::Exception const& ex) {
-    try {
-      duckdb::ErrorData data(ex);
-      if (required_type && data.Type() != *required_type) return std::nullopt;
-      for (auto const& [k, v] : data.ExtraInfo()) {
-        if (k == key) return v;
-      }
-    } catch (...) {
+    // ScanReadAhead may rethrow a typed stop as a base Exception with its marker intact.
+    // Let failures parsing the metadata propagate to the caller.
+    duckdb::ErrorData data(ex);
+    for (auto const& [key, value] : data.ExtraInfo()) {
+      if (key == kReadAheadStopKey && value == "1") return delete_read_error::stopped;
+      if (data.Type() == duckdb::ExceptionType::IO && key == "errno" &&
+          (value == std::to_string(EMFILE) || value == std::to_string(ENFILE)))
+        return delete_read_error::descriptor_exhausted;
     }
   } catch (...) {
   }
-  return std::nullopt;
-}
-
-bool is_cooperative_stop(std::exception_ptr const& error) noexcept
-{
-  return duckdb_error_extra(error, kReadAheadStopKey) == "1";
+  return delete_read_error::non_retryable;
 }
 
 // Keep original exceptions across ErrorData, ordered: non-retryable > EMFILE/ENFILE > stop.
@@ -74,11 +70,19 @@ struct delete_read_failure {
   void capture()
   {
     auto current = std::current_exception();
+    auto kind    = delete_read_error::non_retryable;
+    try {
+      kind = classify_delete_read_error(current);
+    } catch (...) {
+      // Keep the classification failure itself so the outer retry loop cannot
+      // reclassify the original exception and reopen this file.
+      current = std::current_exception();
+    }
     {
       std::lock_guard lock(mutex);
-      auto& slot = is_cooperative_stop(current)             ? stop_error
-                   : is_descriptor_exhausted_error(current) ? descriptor_error
-                                                            : error;
+      auto& slot = kind == delete_read_error::stopped                ? stop_error
+                   : kind == delete_read_error::descriptor_exhausted ? descriptor_error
+                                                                     : error;
       if (!slot) slot = std::move(current);
     }
     failed.store(true, std::memory_order_release);
@@ -274,11 +278,11 @@ parquet_delete_read_stopped::parquet_delete_read_stopped(std::string const& mess
 
 bool is_descriptor_exhausted_error(std::exception_ptr const& error) noexcept
 {
-  auto const err = duckdb_error_extra(error, "errno", duckdb::ExceptionType::IO);
-  if (!err) return false;
-  static auto const emfile = std::to_string(EMFILE);
-  static auto const enfile = std::to_string(ENFILE);
-  return *err == emfile || *err == enfile;
+  try {
+    return classify_delete_read_error(error) == delete_read_error::descriptor_exhausted;
+  } catch (...) {
+    return false;
+  }
 }
 
 void read_parquet_delete_batches(duckdb::ClientContext& context,

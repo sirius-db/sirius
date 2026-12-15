@@ -1477,7 +1477,7 @@ TEST_CASE("Parquet delete allocation and OOM regressions", "[parquet_delete_read
 #endif
   f.set({"threads=1"});
 
-  // Non-DuckDB consumer bad_alloc must not allocate in noexcept stop/errno classification.
+  // Classifying a non-DuckDB consumer bad_alloc must not allocate.
   f.write(12);
   bool caught_oom = false;
 #if SIRIUS_DELETE_ALLOC_PRELOAD
@@ -1498,6 +1498,45 @@ TEST_CASE("Parquet delete allocation and OOM regressions", "[parquet_delete_read
   oom_fault.reset();
 #endif
   REQUIRE(caught_oom);
+
+#if SIRIUS_DELETE_ALLOC_PRELOAD
+  // Arm only after constructing the exception, so the fault targets classification.
+  auto read_with_fault = [&](std::exception_ptr const& cause) {
+    try {
+      f.read({}, position_projection, [&](duckdb::DataChunk&) {
+        oom_fault.emplace(fault::every_allocation_scope, 1);
+        std::rethrow_exception(cause);
+      });
+    } catch (...) {
+      // Disarm before Catch2 can allocate while checking the result.
+      if (oom_fault) (void)oom_fault->stop();
+      throw;
+    }
+  };
+
+  auto const stop = std::make_exception_ptr(parquet_delete_read_stopped("typed stop under OOM"));
+  REQUIRE_THROWS_AS(read_with_fault(stop), parquet_delete_read_stopped);
+  REQUIRE(oom_fault.has_value());
+  REQUIRE_FALSE(oom_fault->fired());
+  oom_fault.reset();
+
+  for (int code : {EMFILE, ENFILE, EIO}) {
+    auto const io_error = std::make_exception_ptr(
+      duckdb::IOException({{"errno", std::to_string(code)}}, "preconstructed DuckDB IO error"));
+    REQUIRE_THROWS_AS(read_with_fault(io_error), std::bad_alloc);
+    REQUIRE(oom_fault.has_value());
+    REQUIRE(oom_fault->fired());
+    oom_fault.reset();
+
+    // The outer retry decision must also fail closed if it cannot parse the error.
+    REQUIRE(is_descriptor_exhausted_error(io_error) == (code != EIO));
+    fault lookup(fault::every_allocation_scope, 1);
+    auto const retry = is_descriptor_exhausted_error(io_error);
+    (void)lookup.stop();
+    REQUIRE(lookup.fired());
+    REQUIRE_FALSE(retry);
+  }
+#endif
 
   // Single-run append moves without allocating a second buffer; two-run append is the control.
   constexpr std::size_t large_count                  = 262144;
