@@ -1017,9 +1017,9 @@ TEST_CASE("an ordered gather's batches spill while they wait, and come out in Du
     });
   CHECK(released_on_host == static_cast<std::ptrdiff_t>(waiting.size()));
   // A task prepares its input on its GPU before it runs: that brings them back.
-  auto stream = utils::default_stream();
-  input.prepare_for_processing(env().gpu, stream);
-  stream.sync();
+  auto cuda_stream = utils::default_stream();
+  input.prepare_for_processing(env().gpu, cuda_stream);
+  cuda_stream.sync();
   key_value_rows got;
   for (auto const& batch : input.get_data_batches()) {
     auto const rows = rows_of(*batch);
