@@ -13,7 +13,8 @@ needs no compile step.
 Without arguments the files run in several runner processes at a time, two on
 each visible GPU, and the output of a process is printed when it ends.
 
-Arguments after -- go to one runner process, for example one file:
+Arguments after -- go unchanged to one runner process, with --warn NoTests unless
+they hold a --warn, so that a name or pattern that matches no file fails. One file:
 
     scripts/run_sql_tests.py -- test/sql/gpu/cte.test
 """
@@ -21,7 +22,6 @@ Arguments after -- go to one runner process, for example one file:
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import os
 import re
 import subprocess
@@ -39,82 +39,40 @@ TIMEOUT_MIN = 20
 _launcher = Launcher()
 
 
-def selected_names(cmd: list[str], env: dict[str, str]) -> list[str] | str:
-    """The names of the tests that the runner's arguments select, or its error text."""
-    result = subprocess.run(
-        cmd + ["--list-test-names-only"],
-        cwd=REPO_ROOT,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    if "Error(s) in input" in result.stdout:
-        return result.stdout.strip()
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
-
-
-def selector_error(runner_args: list[str], names: list[str]) -> str | None:
-    """Why the arguments do not select what they name, or None.
-
-    The runner runs what it can parse of a test specification and returns 0: a name that
-    matches no file is dropped, and so is the rest of a malformed specification. So every
-    part of an argument that looks like a selector must be a name the runner listed, a
-    pattern that matches one, or a [tag].
-    """
-    if not names:
-        return "the arguments select no test"
-    for arg in runner_args:
-        if arg.startswith("-"):
-            continue
-        for part in arg.split(","):
-            looks_like_selector = (
-                part.startswith("test/")
-                or ".test" in part
-                or any(c in part for c in "[]*")
-            )
-            if not looks_like_selector:
-                continue  # the value of an option
-            if re.fullmatch(r"~?(\[[^\[\]]+\])+", part):
-                continue
-            if "[" in part or "]" in part:
-                return f"'{part}' is not a test name or a [tag]"
-            if not fnmatch.filter(names, part):
-                return f"'{part}' matches no test"
-    return None
-
-
 def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
     """Run one runner process and fail unless every selected file ran.
 
-    The runner exits with 0 when a file skips itself.
+    The runner exits with 0 when a file skips itself. `expected` is the number of files
+    that the script selected itself; for the caller's arguments the summary is not read,
+    because a reporter option changes it.
     """
     proc = _launcher.popen(
         cmd, cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
     if proc is None:
         return 130
-    try:
-        text = proc.communicate()[0].decode(errors="replace")
-    except KeyboardInterrupt:
-        # Only the main thread gets here: the run of one process. Ctrl-C does not reach
-        # the test in timeout's process group, but timeout passes SIGTERM on to it.
-        _launcher.cancel()
-        proc.wait()
-        raise
+    text = proc.communicate()[0].decode(errors="replace")
     sys.stdout.write(text)
     sys.stdout.flush()
     if proc.returncode:
         return proc.returncode
-    ran = re.search(r"All tests passed \(\d+ assertions? in (\d+) test cases?\)", text)
-    skipped = "Skipped tests for the following reasons" in text
-    if skipped or not ran or (expected is not None and int(ran.group(1)) != expected):
+    # DuckDB prints the skip list itself, so a reporter option does not hide it.
+    failed = (
+        "Skipped tests for the following reasons" in text or "Invalid Filter:" in text
+    )
+    if expected is not None:
+        ran = re.search(
+            r"All tests passed \(\d+ assertions? in (\d+) test cases?\)", text
+        )
+        failed = failed or not ran or int(ran.group(1)) != expected
+    if failed:
         print("error: not every selected test file ran", file=sys.stderr)
         return 1
     return 0
 
 
 def run_tests() -> int:
+    interrupted = _launcher.cancel_on_sigint()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -166,48 +124,40 @@ def run_tests() -> int:
     # "Unable to connect" in its text.
     cmd += ["--skip-error-messages", ""]
     if args.runner_args:
-        for arg in args.runner_args:
-            option = re.split("[=:]", arg)[0]
-            if option in ("-o", "--out", "-r", "--reporter"):
-                print(
-                    f"error: {option} is not supported: the script reads the summary"
-                    " of the runner from its output",
-                    file=sys.stderr,
+        # The runner then exits with 2 when a name or pattern matches no file. It takes
+        # one --warn, so a caller's own --warn replaces it.
+        if not any(
+            re.match(r"(--warn|-[A-Za-z]*w)([ :=]|$)", a) for a in args.runner_args
+        ):
+            cmd += ["--warn", "NoTests"]
+        selections = [(cmd + args.runner_args, env, None)]
+    else:
+        files = sorted(
+            str(path.relative_to(REPO_ROOT))
+            for path in (REPO_ROOT / "test/sql/gpu").glob("*.test")
+        )
+        gpus = visible_gpus() or [""]
+        jobs = min(args.jobs or PROCESSES_PER_GPU * len(gpus), len(files))
+        selections = []
+        for index in range(jobs):
+            # A comma joins test names with "or" in the runner's test specification.
+            selected = files[index::jobs]
+            gpu = gpus[index % len(gpus)]
+            selections.append(
+                (
+                    cmd + [",".join(selected)],
+                    {**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else env,
+                    len(selected),
                 )
-                return 2
-        names = selected_names(cmd[2:] + args.runner_args, env)
-        error = (
-            names if isinstance(names, str) else selector_error(args.runner_args, names)
-        )
-        if error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
-        return run_files(cmd + args.runner_args, env, len(names))
+            )
 
-    files = sorted(
-        str(path.relative_to(REPO_ROOT))
-        for path in (REPO_ROOT / "test/sql/gpu").glob("*.test")
-    )
-    gpus = visible_gpus() or [""]
-    jobs = min(args.jobs or PROCESSES_PER_GPU * len(gpus), len(files))
-
-    def run(index: int) -> int:
-        # A comma joins test names with "or" in the runner's test specification.
-        selected = files[index::jobs]
-        gpu = gpus[index % len(gpus)]
-        return run_files(
-            cmd + [",".join(selected)],
-            {**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else env,
-            len(selected),
-        )
-
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        try:
-            codes = list(pool.map(run, range(jobs)))
-        except KeyboardInterrupt:
-            # Before the pool waits for its threads: they read from the processes.
-            _launcher.cancel()
-            raise
+    with ThreadPoolExecutor(max_workers=len(selections)) as pool:
+        codes = list(pool.map(lambda selection: run_files(*selection), selections))
+    if interrupted.is_set():
+        print("Interrupted", file=sys.stderr)
+        return 130
+    if args.runner_args:
+        return codes[0]
     print(f"{len(files)} files in {jobs} processes: exit codes {codes}")
     return 1 if any(codes) else 0
 
