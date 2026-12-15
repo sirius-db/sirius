@@ -25,6 +25,7 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
+#include "planner/sirius_plan_scalar_subquery_scan_sharing.hpp"
 #include "planner/subquery_aggregate_reuse.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
@@ -517,13 +518,22 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     conn_state->set_captured_original_views(
       sirius::op::scan::capture_bound_read_views(*captured, context));
 
+    std::size_t scan_shares       = 0;
     std::size_t exists_rewrites   = 0;
     std::size_t shared_joins      = 0;
     std::size_t reused_aggregates = 0;
     std::size_t pushed_aggregates = 0;
     using plan_ptr                = duckdb::unique_ptr<duckdb::LogicalOperator>;
     using step                    = optimizer_pass_step<plan_ptr>;
-    std::array<step, 8> const steps{{
+    std::array<step, 9> const steps{{
+      {"scalar subquery scan sharing",
+       plan_optimization_enabled(context,
+                                 &sirius::operator_params::enable_scalar_subquery_scan_sharing),
+       &scan_shares,
+       [&](plan_ptr& p) {
+         return sirius::planner::share_scans_with_scalar_subqueries(
+           context, input.optimizer.binder, p);
+       }},
       {"delim aggregate reuse",
        plan_optimization_enabled(context, &sirius::operator_params::enable_delim_aggregate_reuse),
        nullptr,
@@ -606,6 +616,7 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
                         sirius::sanitized_message(e));
       });
     // Recorded once the plan is final, so the counts describe the plan that is captured.
+    ctx->record_scalar_subquery_scan_shares(scan_shares);
     ctx->record_exists_minmax_rewrites(exists_rewrites);
     ctx->record_equal_join_shares(shared_joins);
     ctx->record_subquery_aggregate_reuses(reused_aggregates);

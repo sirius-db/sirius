@@ -43,6 +43,7 @@ class LogicalGet;
  * The following:
  * - `reuse_delim_rows_for_subquery_aggregates`
  * - `rewrite_correlated_inequality_exists`
+ * - `share_scans_with_scalar_subqueries`
  * use these helpers to re-address the columns an expression reads, match a subquery's conditions to
  * the outer query's, and materialize rows in a CTE that several readers scan. Like those rewrites,
  * every helper works on DuckDB's optimized, unresolved plan, where expressions read columns through
