@@ -103,6 +103,15 @@ bool is_wide_integer_sum(sirius::aggregate_id id, sirius::logical_type const& in
   }
 }
 
+bool sums_decimal128_input(sirius::ast::aggregate const& aggregate)
+{
+  auto const id = aggregate.function();
+  if (id != sirius::aggregate_id::sum && id != sirius::aggregate_id::avg) { return false; }
+  if (aggregate.arguments().empty()) { return false; }
+  auto const input = sirius::get_cudf_type(aggregate.arguments()[0]->return_type());
+  return input && input->id() == cudf::type_id::DECIMAL128;
+}
+
 grouped_aggregate_layout::grouped_aggregate_layout(std::size_t num_keys,
                                                    std::size_t num_partials,
                                                    std::span<aggregate_slot const> slots)
@@ -149,9 +158,6 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
     auto const fid       = aggr.function();
     auto const& children = aggr.arguments();
     bool const wide = !children.empty() && is_wide_integer_sum(fid, children[0]->return_type());
-    bool const sums_hugeint =
-      (fid == sirius::aggregate_id::sum || fid == sirius::aggregate_id::avg) && !children.empty() &&
-      children[0]->return_type().id() == sirius::type_id::HUGEINT;
 
     if (fid == sirius::aggregate_id::stddev_samp && aggr.distinct()) {
       throw_unsupported_aggregate(fid, "with DISTINCT");
@@ -177,10 +183,10 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
       result.cudf_aggregate_idx.push_back(col_idx);
       result.cudf_aggregate_struct_col_indices.push_back({});
       result.aggregate_slots.push_back(
-        avg_slot{.sum_idx             = sum_position,
-                 .output_type         = sirius::require_cudf_type(aggr.return_type()),
-                 .is_wide_integer_sum = wide,
-                 .sums_hugeint_input  = sums_hugeint});
+        avg_slot{.sum_idx               = sum_position,
+                 .output_type           = sirius::require_cudf_type(aggr.return_type()),
+                 .is_wide_integer_sum   = wide,
+                 .sums_decimal128_input = sums_decimal128_input(aggr)});
       auto sum_type = children[0]->return_type();
       switch (sum_type.id()) {
         case sirius::type_id::TINYINT:
@@ -299,10 +305,10 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
       result.local_types.push_back(sirius::logical_type::make(sirius::type_id::STRUCT));
     } else {
       result.aggregate_slots.push_back(
-        plain_slot{.partial_idx         = current_position,
-                   .is_wide_integer_sum = wide,
-                   .returns_hugeint     = aggr.return_type().id() == sirius::type_id::HUGEINT,
-                   .sums_hugeint_input  = sums_hugeint});
+        plain_slot{.partial_idx           = current_position,
+                   .is_wide_integer_sum   = wide,
+                   .returns_hugeint       = aggr.return_type().id() == sirius::type_id::HUGEINT,
+                   .sums_decimal128_input = sums_decimal128_input(aggr)});
       result.local_types.push_back(aggr.return_type());
     }
   }
