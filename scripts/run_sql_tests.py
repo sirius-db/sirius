@@ -21,22 +21,67 @@ Arguments after -- go to one runner process, for example one file:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
 import re
 import subprocess
 import sys
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run_unit_tests import visible_gpus
+from run_unit_tests import Launcher, visible_gpus
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROCESSES_PER_GPU = 2
 TIMEOUT_MIN = 20
 
-_procs_lock = threading.Lock()
-_procs: list[subprocess.Popen] = []
+# Starts a process and records it under one lock, so cancel() reaches every one.
+_launcher = Launcher()
+
+
+def selected_names(cmd: list[str], env: dict[str, str]) -> list[str] | str:
+    """The names of the tests that the runner's arguments select, or its error text."""
+    result = subprocess.run(
+        cmd + ["--list-test-names-only"],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if "Error(s) in input" in result.stdout:
+        return result.stdout.strip()
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def selector_error(runner_args: list[str], names: list[str]) -> str | None:
+    """Why the arguments do not select what they name, or None.
+
+    The runner runs what it can parse of a test specification and returns 0: a name that
+    matches no file is dropped, and so is the rest of a malformed specification. So every
+    part of an argument that looks like a selector must be a name the runner listed, a
+    pattern that matches one, or a [tag].
+    """
+    if not names:
+        return "the arguments select no test"
+    for arg in runner_args:
+        if arg.startswith("-"):
+            continue
+        for part in arg.split(","):
+            looks_like_selector = (
+                part.startswith("test/")
+                or ".test" in part
+                or any(c in part for c in "[]*")
+            )
+            if not looks_like_selector:
+                continue  # the value of an option
+            if re.fullmatch(r"~?(\[[^\[\]]+\])+", part):
+                continue
+            if "[" in part or "]" in part:
+                return f"'{part}' is not a test name or a [tag]"
+            if not fnmatch.filter(names, part):
+                return f"'{part}' matches no test"
+    return None
 
 
 def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
@@ -44,12 +89,19 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
 
     The runner exits with 0 when a file skips itself.
     """
-    proc = subprocess.Popen(
+    proc = _launcher.popen(
         cmd, cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
-    with _procs_lock:
-        _procs.append(proc)
-    text = proc.communicate()[0].decode(errors="replace")
+    if proc is None:
+        return 130
+    try:
+        text = proc.communicate()[0].decode(errors="replace")
+    except KeyboardInterrupt:
+        # Only the main thread gets here: the run of one process. Ctrl-C does not reach
+        # the test in timeout's process group, but timeout passes SIGTERM on to it.
+        _launcher.cancel()
+        proc.wait()
+        raise
     sys.stdout.write(text)
     sys.stdout.flush()
     if proc.returncode:
@@ -62,7 +114,7 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
     return 0
 
 
-def main() -> int:
+def run_tests() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -111,10 +163,17 @@ def main() -> int:
 
     cmd = ["timeout", f"{TIMEOUT_MIN}m", str(runner), "--test-dir", str(REPO_ROOT)]
     # By default the runner skips the rest of a file after an error with "HTTP" or
-    # "Unable to connect" in its text. With NoTests it fails when a selector matches no file.
-    cmd += ["--skip-error-messages", "", "--warn", "NoTests"]
+    # "Unable to connect" in its text.
+    cmd += ["--skip-error-messages", ""]
     if args.runner_args:
-        return run_files(cmd + args.runner_args, env, None)
+        names = selected_names(cmd[2:] + args.runner_args, env)
+        error = (
+            names if isinstance(names, str) else selector_error(args.runner_args, names)
+        )
+        if error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        return run_files(cmd + args.runner_args, env, len(names))
 
     files = sorted(
         str(path.relative_to(REPO_ROOT))
@@ -137,15 +196,19 @@ def main() -> int:
         try:
             codes = list(pool.map(run, range(jobs)))
         except KeyboardInterrupt:
-            # Ctrl-C does not reach the tests in timeout's process group, but timeout
-            # passes SIGTERM on to them.
-            with _procs_lock:
-                for proc in _procs:
-                    proc.terminate()
-            print("Interrupted", file=sys.stderr)
-            return 130
+            # Before the pool waits for its threads: they read from the processes.
+            _launcher.cancel()
+            raise
     print(f"{len(files)} files in {jobs} processes: exit codes {codes}")
     return 1 if any(codes) else 0
+
+
+def main() -> int:
+    try:
+        return run_tests()
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
