@@ -111,6 +111,8 @@ std::string SiriusPhysicalOperatorToString(SiriusPhysicalOperatorType type)
     case SiriusPhysicalOperatorType::SORT_PARTITION: return "SORT_PARTITION";
     case SiriusPhysicalOperatorType::SORT_SAMPLE: return "SORT_SAMPLE";
     case SiriusPhysicalOperatorType::SORT_KEY_SAMPLE: return "SORT_KEY_SAMPLE";
+    case SiriusPhysicalOperatorType::WINDOW_INDEX: return "WINDOW_INDEX";
+    case SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE: return "WINDOW_GHOST_SLICE";
     case SiriusPhysicalOperatorType::GPU_VALUES: return "GPU_VALUES";
     case SiriusPhysicalOperatorType::GPU_SCAN: return "GPU_SCAN";
     case SiriusPhysicalOperatorType::DYNAMIC_FILTER: return "DYNAMIC_FILTER";

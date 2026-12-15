@@ -128,33 +128,6 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
   }
 }
 
-void sirius_physical_exchange_sink::set_range_boundaries(
-  std::shared_ptr<cudf::table const> boundaries, std::vector<double> equal_key_fractions)
-{
-  auto const workers = static_cast<cudf::size_type>(_service->world_size());
-  if (!boundaries || boundaries->num_rows() != workers - 1 ||
-      boundaries->num_columns() != static_cast<cudf::size_type>(_spec.key_columns.size())) {
-    throw sirius::invalid_input_exception(
-      "exchange sink: range boundaries must be {} rows of the {} key columns",
-      workers - 1,
-      _spec.key_columns.size());
-  }
-  bool const fractions_fit =
-    equal_key_fractions.empty() ||
-    (equal_key_fractions.size() == static_cast<std::size_t>(workers - 1) &&
-     std::all_of(equal_key_fractions.begin(), equal_key_fractions.end(), [](double fraction) {
-       return fraction >= 0 && fraction < 1;
-     }));
-  if (!fractions_fit) {
-    throw sirius::invalid_input_exception(
-      "exchange sink: equal-key fractions must be one in [0, 1) for each of the {} boundaries",
-      workers - 1);
-  }
-  std::lock_guard lock{_boundaries_mutex};
-  _boundaries         = std::move(boundaries);
-  _boundary_fractions = std::move(equal_key_fractions);
-}
-
 std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
@@ -278,15 +251,27 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
   // higher worker, as SORT_PARTITION splits, and each run stays sorted. With equal-key fractions
   // the cut moves into the rows equal to the boundary, again as SORT_PARTITION splits: those rows
   // are equal on every key, so the run on either side stays sorted.
-  std::shared_ptr<cudf::table const> boundaries;
-  std::vector<double> fractions;
-  {
-    std::lock_guard lock{_boundaries_mutex};
-    boundaries = _boundaries;
-    fractions  = _boundary_fractions;
-  }
+  auto const [boundaries, fractions] =
+    _range_layout ? _range_layout->exchange() : sort_range_layout::exchange_cuts{};
   if (!boundaries) {
     throw sirius::internal_exception("exchange sink: range routing before its boundaries are set");
+  }
+  if (boundaries->num_rows() != static_cast<cudf::size_type>(workers) - 1 ||
+      boundaries->num_columns() != static_cast<cudf::size_type>(_spec.key_columns.size())) {
+    throw sirius::invalid_input_exception(
+      "exchange sink: range boundaries must be {} rows of the {} key columns",
+      workers - 1,
+      _spec.key_columns.size());
+  }
+  bool const fractions_fit =
+    fractions.empty() || (fractions.size() == static_cast<std::size_t>(workers) - 1 &&
+                          std::all_of(fractions.begin(), fractions.end(), [](double fraction) {
+                            return fraction >= 0 && fraction < 1;
+                          }));
+  if (!fractions_fit) {
+    throw sirius::invalid_input_exception(
+      "exchange sink: equal-key fractions must be one in [0, 1) for each of the {} boundaries",
+      workers - 1);
   }
   auto const table  = get_cudf_table_view(batch);
   auto const keys   = table.select(_spec.key_columns);

@@ -686,9 +686,11 @@ TEST_CASE("a refused direct scratch allocation uses the smaller bounded HOST wor
   fixture.contribute(second);
   fixture.contribute(first);
   // The refusing test policy admits one chunk; the two-key merge requires two.
-  auto refusing_task = op::detail::scoped_replica_reservation::try_acquire(
-    fixture.gpu(0), acc::bloom_geometry(8000).chunk_bytes, fixture.publication_stream(0));
-  REQUIRE(refusing_task);
+  std::optional<acc::task_reservation> refusing_task{std::in_place,
+                                                     fixture.gpu(0),
+                                                     acc::bloom_geometry(8000).chunk_bytes,
+                                                     fixture.publication_stream(0),
+                                                     acc::task_reservation::beyond::REFUSED};
   fixture.publish(0, first->get_batch_id());
   REQUIRE(cudaStreamQuery(fixture.publication_stream(0).get()) == cudaSuccess);
   refusing_task.reset();
@@ -794,9 +796,8 @@ TEST_CASE("a tracked task thread publishes without releasing partial storage",
   fixture.contribute(first);
   // Stand in for the final contributor's task: a reservation attached to this thread.
   auto const stream = fixture.task_stream(0);
-  auto refusing_task =
-    op::detail::scoped_replica_reservation::try_acquire(fixture.gpu(0), mib, stream);
-  REQUIRE(refusing_task);
+  std::optional<acc::task_reservation> refusing_task{
+    std::in_place, fixture.gpu(0), mib, stream, acc::task_reservation::beyond::REFUSED};
   auto& allocator = fixture.allocator(0);
   REQUIRE(allocator.is_stream_tracked(stream));
   auto const tracked = allocator.get_allocated_bytes(stream);
@@ -828,9 +829,8 @@ TEST_CASE("a tracked task thread charges the merge scratch to its own reservatio
   auto const scratch = acc::merge_scratch_bytes(acc::bloom_geometry(8000));
 
   auto const stream = fixture.task_stream(0);
-  auto refusing_task =
-    op::detail::scoped_replica_reservation::try_acquire(fixture.gpu(0), mib, stream);
-  REQUIRE(refusing_task);
+  std::optional<acc::task_reservation> refusing_task{
+    std::in_place, fixture.gpu(0), mib, stream, acc::task_reservation::beyond::REFUSED};
   auto& allocator = fixture.allocator(0);
   auto const peak = allocator.get_peak_allocated_bytes(stream);
   auto const live = allocator.get_allocated_bytes(stream);
@@ -890,9 +890,8 @@ TEST_CASE(
     "under a limit policy that refuses the excess the publication is skipped before anything is "
     "enqueued")
   {
-    auto refusing_task =
-      op::detail::scoped_replica_reservation::try_acquire(fixture.gpu(0), mib, stream);
-    REQUIRE(refusing_task);
+    acc::task_reservation const refusing_task{
+      fixture.gpu(0), mib, stream, acc::task_reservation::beyond::REFUSED};
     auto const peak = allocator.get_peak_allocated_bytes(stream);
     auto const live = allocator.get_allocated_bytes(stream);
     fixture.contribute(second);
@@ -1186,9 +1185,8 @@ TEST_CASE("a tracked thread never releases partial storage", "[dynamic_filter][m
 
   // Stand in for a task: a reservation attached to this thread (and to the task stream).
   auto const stream = fixture.task_stream(0);
-  auto refusing_task =
-    op::detail::scoped_replica_reservation::try_acquire(fixture.gpu(0), mib, stream);
-  REQUIRE(refusing_task);
+  std::optional<acc::task_reservation> refusing_task{
+    std::in_place, fixture.gpu(0), mib, stream, acc::task_reservation::beyond::REFUSED};
   auto& allocator    = fixture.allocator(0);
   auto const tracked = allocator.get_allocated_bytes(stream);
   fixture.session->decline_accumulation();
@@ -1201,6 +1199,33 @@ TEST_CASE("a tracked thread never releases partial storage", "[dynamic_filter][m
   fixture.session->release_retired_storage();
   REQUIRE(fixture.allocated_bytes() == baseline);
   REQUIRE(fixture.stats.snapshot().accumulations_skipped_inventory == 1);
+}
+
+TEST_CASE("begin on a task thread leases the partials without charging the task",
+          "[dynamic_filter][multi_partition]")
+{
+  acc::fixture fixture;
+  auto const first    = fixture.make_batch(0, 0, 300);
+  auto const second   = fixture.make_batch(0, 900, 300);
+  auto const baseline = fixture.allocated_bytes();
+
+  // Stand in for a task: a reservation attached to this thread, with no room past its megabyte.
+  auto const stream = fixture.task_stream(0);
+  std::optional<acc::task_reservation> task{
+    std::in_place, fixture.gpu(0), mib, stream, acc::task_reservation::beyond::REFUSED};
+  auto& allocator = fixture.allocator(0);
+  REQUIRE(fixture.begin({first, second}));
+  // The partials are in the GPU's total, on top of the task's megabyte, and the task holds none.
+  REQUIRE(fixture.allocated_bytes()[0] > baseline[0] + mib);
+  REQUIRE(allocator.get_allocated_bytes(stream) == 0);
+  REQUIRE(allocator.get_peak_allocated_bytes(stream) == 0);
+  REQUIRE(allocator.is_stream_tracked(stream));
+
+  fixture.session->decline_accumulation();
+  task.reset();
+  fixture.session->finish_input();
+  fixture.session->release_retired_storage();
+  REQUIRE(fixture.allocated_bytes() == baseline);
 }
 
 TEST_CASE("a refused partial lease on a later GPU rolls back every partial",
@@ -1224,6 +1249,50 @@ TEST_CASE("a refused partial lease on a later GPU rolls back every partial",
   fixture.session->finish_input();
   REQUIRE(fixture.channel->snapshot().terminal());
   REQUIRE(fixture.channel->snapshot().empty());
+}
+
+// On a task's thread the lease of the first GPU's partials has ended, and the task's reservation
+// is attached again, by the time a later GPU refuses its lease. The rollback then frees partials
+// the task never held: their bytes leave the GPU's total at once, and the task is credited with
+// none of them.
+TEST_CASE("a rollback on a task thread does not credit the task with the freed partials",
+          "[dynamic_filter][multi_partition][mgpu][multi_gpu]")
+{
+  if (!sirius::test::has_gpus(2)) { return; }
+  acc::fixture fixture({.devices = 2});
+  if (!acc::has_pool_access(fixture.spaces)) { return; }
+  auto const first    = fixture.make_batch(0, 0, 300'000);
+  auto const second   = fixture.make_batch(1, 900'000, 300'000);
+  auto const baseline = fixture.allocated_bytes();
+
+  // Stand in for a task on GPU 0: a reservation attached to this thread, with an allocation of
+  // its own, so that a free credited to it shows.
+  rmm::cuda_set_device_raii const device{rmm::cuda_device_id{fixture.gpu(0).get_device_id()}};
+  auto const stream = fixture.task_stream(0);
+  std::optional<acc::task_reservation> task{
+    std::in_place, fixture.gpu(0), mib, stream, acc::task_reservation::beyond::REFUSED};
+  auto& allocator = fixture.allocator(0);
+  std::optional<rmm::device_buffer> held{
+    std::in_place, mib / 2, stream, fixture.gpu(0).get_default_allocator()};
+  auto const held_by_task = allocator.get_allocated_bytes(stream);
+  REQUIRE(held_by_task >= mib / 2);
+
+  auto blocker =
+    fixture.gpu(1).make_reservation_or_null(fixture.reservable(1) - partial_bytes(600'000, 2) + 1);
+  REQUIRE(blocker);
+  REQUIRE_FALSE(fixture.begin({first, second}));
+  blocker.reset();
+
+  REQUIRE(allocator.is_stream_tracked(stream));
+  REQUIRE(allocator.get_allocated_bytes(stream) == held_by_task);
+  REQUIRE(fixture.allocated_bytes()[0] == baseline[0] + mib);
+  REQUIRE(fixture.allocated_bytes()[1] == baseline[1]);
+
+  held.reset();
+  task.reset();
+  REQUIRE(fixture.allocated_bytes() == baseline);
+  require_no_tracker(fixture);
+  fixture.session->finish_input();
 }
 
 TEST_CASE("a publication root without a partial declines and settles",

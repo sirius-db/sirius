@@ -1383,20 +1383,26 @@ SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDI
 
 endloop
 
-# ---- case: framed SQL windows never split a partition between sort ranges
+# ---- case: framed SQL windows span sort ranges across groups, peers and unpartitioned inputs
 
-# Tiny ranges cut the input into many, so a partition split between two would give wrong running totals.
-
+# Tiny ranges force partitions and peer runs across range cuts. The C++ test checks the boundaries.
 statement ok
 SET max_sort_partition_bytes=1024
 
 statement ok
 SET sort_sample_bytes=1024
 
-# DuckDB's plan of each query has a window operator.
 statement ok
 SET gpu_execution = false;
 
+# Build temporal keys on the CPU, including infinities and NULLs, then persist them for the native scan.
+statement ok
+CREATE TABLE wt AS SELECT id, p, v, CASE WHEN q IS NULL THEN NULL WHEN id%11=0 THEN DATE 'infinity' WHEN id%13=0 THEN DATE '-infinity' ELSE DATE '2000-01-01' + q END dt, CASE WHEN id%9=0 THEN NULL WHEN id%11=0 THEN TIMESTAMP 'infinity' WHEN id%13=0 THEN TIMESTAMP '-infinity' ELSE TIMESTAMP '2020-01-01 00:00:00' + to_seconds(id * 10) END ts FROM w
+
+statement ok
+CHECKPOINT
+
+# DuckDB's plan of each query has a window operator.
 query II
 EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id%101 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING),count(*) OVER (PARTITION BY id%101 ORDER BY id) FROM w
 ----
@@ -1414,6 +1420,36 @@ physical_plan	<REGEX>:.*(WINDOW|Window).*
 
 query II
 EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id<10,id
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (ORDER BY id),sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING),sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING),avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST),min(v) OVER (ORDER BY q NULLS LAST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST RANGE BETWEEN 5 PRECEDING AND 2 PRECEDING),count(*) OVER (PARTITION BY p ORDER BY q ASC NULLS LAST RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 4 PRECEDING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 1.50 PRECEDING AND 0.75 FOLLOWING),avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY dt DESC RANGE BETWEEN INTERVAL 4 DAY PRECEDING AND INTERVAL 1 DAY PRECEDING),count(*) OVER (ORDER BY dt RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING),count(*) OVER (ORDER BY dt ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING),sum(v) OVER (ORDER BY dt DESC NULLS LAST RANGE BETWEEN 2 FOLLOWING AND 1 FOLLOWING),count(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 50 SECOND PRECEDING AND INTERVAL 20 SECOND PRECEDING),count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 10 SECOND FOLLOWING AND INTERVAL 20 SECOND FOLLOWING) FROM wt
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 30 PRECEDING),sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW),sum(v) OVER (ORDER BY id ROWS BETWEEN 30 FOLLOWING AND 40 FOLLOWING) FROM w
 ----
 physical_plan	<REGEX>:.*(WINDOW|Window).*
 
@@ -1438,6 +1474,32 @@ query II rowsort frsplit_4
 SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id<10,id
 ----
 
+# C++ tolerance 1e-6 for avg(v), rounded to 6 decimals.
+query IIIIII rowsort frsplit_5
+SELECT id,sum(v) OVER (ORDER BY id),sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING),sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING),round(avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 6),max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query IIII rowsort frsplit_6
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST),min(v) OVER (ORDER BY q NULLS LAST RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w
+----
+
+query IIIII rowsort frsplit_7
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY q DESC NULLS LAST RANGE BETWEEN 5 PRECEDING AND 2 PRECEDING),count(*) OVER (PARTITION BY p ORDER BY q ASC NULLS LAST RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY q ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 4 PRECEDING) FROM w
+----
+
+# C++ tolerance 1e-6 for avg(v), rounded to 6 decimals.
+query III rowsort frsplit_8
+SELECT id,sum(v) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 1.50 PRECEDING AND 0.75 FOLLOWING),round(avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING), 6) FROM w
+----
+
+query IIIIIIII rowsort frsplit_9
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY dt DESC RANGE BETWEEN INTERVAL 4 DAY PRECEDING AND INTERVAL 1 DAY PRECEDING),count(*) OVER (ORDER BY dt RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING),count(*) OVER (ORDER BY dt ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING),sum(v) OVER (ORDER BY dt DESC NULLS LAST RANGE BETWEEN 2 FOLLOWING AND 1 FOLLOWING),count(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 50 SECOND PRECEDING AND INTERVAL 20 SECOND PRECEDING),count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 10 SECOND FOLLOWING AND INTERVAL 20 SECOND FOLLOWING) FROM wt
+----
+
+query IIII rowsort frsplit_10
+SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 30 PRECEDING),sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW),sum(v) OVER (ORDER BY id ROWS BETWEEN 30 FOLLOWING AND 40 FOLLOWING) FROM w
+----
+
 endloop
 
 statement ok
@@ -1445,6 +1507,64 @@ RESET max_sort_partition_bytes
 
 statement ok
 RESET sort_sample_bytes
+
+# ---- case: unpartitioned windows and constant RANGE offsets execute on the GPU
+
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (ORDER BY id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort frgpu_1
+SELECT id,sum(v) OVER (ORDER BY id) FROM w
+----
+
+query II rowsort frgpu_2
+SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+# C++ tolerance 1e-6 for avg(v), rounded to 6 decimals.
+query II rowsort frgpu_3
+SELECT id,round(avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 6) FROM w
+----
+
+query II rowsort frgpu_4
+SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+----
+
+query II rowsort frgpu_5
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+
+endloop
 
 # ---- case: unsupported SQL window semantics retain CPU fallback
 
@@ -1454,7 +1574,7 @@ statement ok
 SET gpu_execution = true;
 
 statement error
-SELECT id,sum(v) OVER (ORDER BY id) FROM w
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW) FROM w
 ----
 GPU plan generation failed
 
@@ -1464,8 +1584,8 @@ SET enable_duckdb_fallback = true;
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
 
-query II rowsort fb_1
-SELECT id,sum(v) OVER (ORDER BY id) FROM w
+query II rowsort fb_dynamic_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW) FROM w
 ----
 
 statement ok
@@ -1477,8 +1597,8 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 ----
 0	1	0	0
 
-query II rowsort fb_1
-SELECT id,sum(v) OVER (ORDER BY id) FROM w
+query II rowsort fb_dynamic_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW) FROM w
 ----
 
 statement ok
@@ -1488,7 +1608,7 @@ statement ok
 SET gpu_execution = true;
 
 statement error
-SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' + to_days(q) RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) FROM w
 ----
 GPU plan generation failed
 
@@ -1498,8 +1618,8 @@ SET enable_duckdb_fallback = true;
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
 
-query II rowsort fb_2
-SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+query II rowsort fb_month_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' + to_days(q) RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) FROM w
 ----
 
 statement ok
@@ -1511,8 +1631,8 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 ----
 0	1	0	0
 
-query II rowsort fb_2
-SELECT id,sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+query II rowsort fb_month_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' + to_days(q) RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW) FROM w
 ----
 
 statement ok
@@ -1522,7 +1642,7 @@ statement ok
 SET gpu_execution = true;
 
 statement error
-SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM w
 ----
 GPU plan generation failed
 
@@ -1532,8 +1652,8 @@ SET enable_duckdb_fallback = true;
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
 
-query II rowsort fb_3
-SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
+query II rowsort fb_float_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM w
 ----
 
 statement ok
@@ -1545,76 +1665,8 @@ SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s
 ----
 0	1	0	0
 
-query II rowsort fb_3
-SELECT id,avg(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
-----
-
-statement ok
-SET enable_duckdb_fallback = false;
-
-statement ok
-SET gpu_execution = true;
-
-statement error
-SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
-----
-GPU plan generation failed
-
-statement ok
-SET enable_duckdb_fallback = true;
-
-statement ok
-CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
-
-query II rowsort fb_4
-SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
-----
-
-statement ok
-SET gpu_execution = false;
-
-# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
-query IIII
-SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
-----
-0	1	0	0
-
-query II rowsort fb_4
-SELECT id,max(s) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w
-----
-
-statement ok
-SET enable_duckdb_fallback = false;
-
-statement ok
-SET gpu_execution = true;
-
-statement error
-SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
-----
-GPU plan generation failed
-
-statement ok
-SET enable_duckdb_fallback = true;
-
-statement ok
-CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
-
-query II rowsort fb_range
-SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
-----
-
-statement ok
-SET gpu_execution = false;
-
-# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
-query IIII
-SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
-----
-0	1	0	0
-
-query II rowsort fb_range
-SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+query II rowsort fb_float_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM w
 ----
 
 statement ok
@@ -2022,8 +2074,8 @@ SET disabled_optimizers = getvariable('original_optimizers');
 statement ok
 RESET hash_partition_bytes;
 
-# What this file must do to the execution counters, counted from its statements: 144
-# GPU executions with 144 rebinds, 9 plan-time fallbacks and 1 replays on the CPU. A statement
+# What this file must do to the execution counters, counted from its statements: 155
+# GPU executions with 155 rebinds, 7 plan-time fallbacks and 1 replay on the CPU. A statement
 # that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
 # no mismatch or replay refusal occurs, and no NVRTC compile failed.
 statement ok
@@ -2032,4 +2084,4 @@ SET gpu_execution = false;
 query IIIIIIIIIIIII
 SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay, s.late_failure_no_replay - b.late_failure_no_replay, s.failed_compiles - b.failed_compiles FROM sirius_execution_stats() s, stats_at_start b;
 ----
-144	144	9	1	0	0	0	0	0	0	0	0	0
+155	155	7	1	0	0	0	0	0	0	0	0	0
