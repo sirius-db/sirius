@@ -320,7 +320,7 @@ jobs:
           SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
         run: |
           python3 scripts/run_sql_tests.py
-          python3 test/scripts/test_runner_selection.py -v
+          python3 test/scripts/gpu_runner_selection.py -v
 
       - name: Run Rust bindings tests
         run: |
