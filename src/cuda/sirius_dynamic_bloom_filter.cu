@@ -710,7 +710,12 @@ struct accumulated_bloom_builder::impl {
         }
       }
       init.reset();
-      arrays.clear();
+      if (!arrays.empty()) {
+        // The lease that paid for the arrays has ended, and this thread may be running a task that
+        // never held them: credit their frees to no reservation.
+        auto const release = sirius::memory::held_gpu_memory::uncharged(*space, stream_ref());
+        arrays.clear();
+      }
       stream.reset();
     }
 

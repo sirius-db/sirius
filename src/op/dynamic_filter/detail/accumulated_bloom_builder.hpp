@@ -184,7 +184,8 @@ class accumulated_bloom_builder final {
    *
    * Each GPU's arrays are allocated on a new exclusive stream of that GPU, under their own lease
    * of the exact allocation charge (`memory::held_gpu_memory::try_charge_exact`). The lease, not
-   * a task the calling thread may be running, is charged for them.
+   * a task the calling thread may be running, is charged for them, and such a task is credited
+   * with nothing when they are freed, as after a creation that fails part-way.
    *
    * @param keys The active keys, in publication order
    * @param geometry The shared array geometry

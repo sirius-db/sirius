@@ -1251,6 +1251,50 @@ TEST_CASE("a refused partial lease on a later GPU rolls back every partial",
   REQUIRE(fixture.channel->snapshot().empty());
 }
 
+// On a task's thread the lease of the first GPU's partials has ended, and the task's reservation
+// is attached again, by the time a later GPU refuses its lease. The rollback then frees partials
+// the task never held: their bytes leave the GPU's total at once, and the task is credited with
+// none of them.
+TEST_CASE("a rollback on a task thread does not credit the task with the freed partials",
+          "[dynamic_filter][multi_partition][mgpu][multi_gpu]")
+{
+  if (!sirius::test::has_gpus(2)) { return; }
+  acc::fixture fixture({.devices = 2});
+  if (!acc::has_pool_access(fixture.spaces)) { return; }
+  auto const first    = fixture.make_batch(0, 0, 300'000);
+  auto const second   = fixture.make_batch(1, 900'000, 300'000);
+  auto const baseline = fixture.allocated_bytes();
+
+  // Stand in for a task on GPU 0: a reservation attached to this thread, with an allocation of
+  // its own, so that a free credited to it shows.
+  rmm::cuda_set_device_raii const device{rmm::cuda_device_id{fixture.gpu(0).get_device_id()}};
+  auto const stream = fixture.task_stream(0);
+  std::optional<acc::task_reservation> task{
+    std::in_place, fixture.gpu(0), mib, stream, acc::task_reservation::beyond::REFUSED};
+  auto& allocator = fixture.allocator(0);
+  std::optional<rmm::device_buffer> held{
+    std::in_place, mib / 2, stream, fixture.gpu(0).get_default_allocator()};
+  auto const held_by_task = allocator.get_allocated_bytes(stream);
+  REQUIRE(held_by_task >= mib / 2);
+
+  auto blocker =
+    fixture.gpu(1).make_reservation_or_null(fixture.reservable(1) - partial_bytes(600'000, 2) + 1);
+  REQUIRE(blocker);
+  REQUIRE_FALSE(fixture.begin({first, second}));
+  blocker.reset();
+
+  REQUIRE(allocator.is_stream_tracked(stream));
+  REQUIRE(allocator.get_allocated_bytes(stream) == held_by_task);
+  REQUIRE(fixture.allocated_bytes()[0] == baseline[0] + mib);
+  REQUIRE(fixture.allocated_bytes()[1] == baseline[1]);
+
+  held.reset();
+  task.reset();
+  REQUIRE(fixture.allocated_bytes() == baseline);
+  require_no_tracker(fixture);
+  fixture.session->finish_input();
+}
+
 TEST_CASE("a publication root without a partial declines and settles",
           "[dynamic_filter][multi_partition][mgpu][multi_gpu]")
 {
