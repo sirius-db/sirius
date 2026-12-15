@@ -25,7 +25,6 @@
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
-#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -34,7 +33,6 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb_table_identity.hpp"
@@ -45,6 +43,7 @@
 #include "planner/scan_source_names.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
+#include "planner/sirius_plan_rewrite_utils.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 
@@ -53,7 +52,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <string>
+#include <string_view>
 #include <vector>
 
 namespace sirius::planner {
@@ -69,6 +68,7 @@ using duckdb::LogicalOperatorType;
 using duckdb::LogicalType;
 using duckdb::ProjectionIndex;
 using duckdb::unique_ptr;
+using namespace sirius::planner::rewrite;  // NOLINT(google-build-using-namespace)
 
 unique_ptr<Expression> column(LogicalType const& type, ColumnBinding binding)
 {
@@ -84,6 +84,9 @@ ColumnBinding binding_of(Expression const& expression)
 {
   return expression.Cast<duckdb::BoundColumnRefExpression>().Binding();
 }
+
+/// Column names of the outer rows' CTE, and the CTE's own name, are this followed by a number.
+constexpr std::string_view rows_prefix = "__sirius_exists_rows_";
 
 /// The pieces of a correlated `EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)` as DuckDB
 /// decorrelated it. Either comparison may also be its null-safe form (`IS [NOT] DISTINCT FROM`).
@@ -230,31 +233,11 @@ unique_ptr<Expression> unary(ExpressionType type, unique_ptr<Expression> operand
   return result;
 }
 
-unique_ptr<Expression> both(ExpressionType type, unique_ptr<Expression> a, unique_ptr<Expression> b)
-{
-  if (!a) { return b; }
-  return duckdb::make_uniq<duckdb::BoundConjunctionExpression>(type, std::move(a), std::move(b));
-}
-
 unique_ptr<Expression> compare(ExpressionType type,
                                unique_ptr<Expression> a,
                                unique_ptr<Expression> b)
 {
   return duckdb::BoundComparisonExpression::Create(type, std::move(a), std::move(b));
-}
-
-/// A read of the CTE @p cte_index, which holds the rows of @p outer.
-unique_ptr<duckdb::LogicalCTERef> read_rows(duckdb::TableIndex scan_index,
-                                            duckdb::TableIndex cte_index,
-                                            LogicalOperator const& outer)
-{
-  duckdb::vector<duckdb::Identifier> names;
-  for (std::size_t i = 0; i < outer.types.size(); ++i) {
-    names.emplace_back("__sirius_exists_rows_" + std::to_string(i));
-  }
-  auto scan = duckdb::make_uniq<duckdb::LogicalCTERef>(scan_index, cte_index, outer.types, names);
-  scan->SetEstimatedCardinality(outer.estimated_cardinality);
-  return scan;
 }
 
 /// The replacement of the matched nodes, and the bindings it gives the outer rows' columns.
@@ -321,7 +304,7 @@ rewritten build(duckdb::ClientContext& context,
   distinct->group_stats.resize(1);
   distinct->distinct_validity = duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES;
   distinct->SetEstimatedCardinality(outer_estimate);
-  distinct->children.push_back(read_rows(keys_index, cte_index, *outer));
+  distinct->children.push_back(cte_scan(keys_index, cte_index, *outer, rows_prefix));
 
   auto joined = duckdb::make_uniq<duckdb::LogicalComparisonJoin>(duckdb::JoinType::SEMI);
   joined->conditions.emplace_back(
@@ -342,9 +325,9 @@ rewritten build(duckdb::ClientContext& context,
     auto const& type = types.back();
     if (sub.value_null_safe) {
       auto seen = duckdb::make_uniq<duckdb::BoundCaseExpression>(
-        both(ExpressionType::CONJUNCTION_AND,
-             sub.predicate ? sub.predicate->Copy() : nullptr,
-             unary(ExpressionType::OPERATOR_IS_NULL, sub.value->Copy())),
+        combine_conditions(ExpressionType::CONJUNCTION_AND,
+                           sub.predicate ? sub.predicate->Copy() : nullptr,
+                           unary(ExpressionType::OPERATOR_IS_NULL, sub.value->Copy())),
         duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::INTEGER(1)),
         duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::INTEGER(0)));
       aggregates.push_back(
@@ -372,7 +355,7 @@ rewritten build(duckdb::ClientContext& context,
                                 column(key_type, ColumnBinding(group_index, ProjectionIndex(0))),
                                 ExpressionType::COMPARE_NOT_DISTINCT_FROM);
   left->SetEstimatedCardinality(outer_estimate);
-  left->children.push_back(read_rows(rows_index, cte_index, *outer));
+  left->children.push_back(cte_scan(rows_index, cte_index, *outer, rows_prefix));
   left->children.push_back(std::move(grouped));
 
   unique_ptr<Expression> predicate;
@@ -386,44 +369,38 @@ rewritten build(duckdb::ClientContext& context,
     auto const differs  = [&](std::size_t offset) {
       return compare(ExpressionType::COMPARE_NOTEQUAL, aggregate(offset, types[i]), outer_x());
     };
-    auto condition = both(ExpressionType::CONJUNCTION_OR, differs(extremum), differs(extremum + 1));
+    auto condition =
+      combine_conditions(ExpressionType::CONJUNCTION_OR, differs(extremum), differs(extremum + 1));
     if (sub.value_null_safe) {
       auto null_seen =
         compare(ExpressionType::COMPARE_EQUAL,
                 aggregate(0, LogicalType::INTEGER),
                 duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::INTEGER(1)));
-      condition = both(
+      condition = combine_conditions(
         ExpressionType::CONJUNCTION_OR,
-        both(ExpressionType::CONJUNCTION_AND,
-             unary(ExpressionType::OPERATOR_IS_NULL, outer_x()),
-             unary(ExpressionType::OPERATOR_IS_NOT_NULL, aggregate(1, types[i]))),
-        both(ExpressionType::CONJUNCTION_AND,
-             unary(ExpressionType::OPERATOR_IS_NOT_NULL, outer_x()),
-             both(ExpressionType::CONJUNCTION_OR, std::move(null_seen), std::move(condition))));
+        combine_conditions(ExpressionType::CONJUNCTION_AND,
+                           unary(ExpressionType::OPERATOR_IS_NULL, outer_x()),
+                           unary(ExpressionType::OPERATOR_IS_NOT_NULL, aggregate(1, types[i]))),
+        combine_conditions(
+          ExpressionType::CONJUNCTION_AND,
+          unary(ExpressionType::OPERATOR_IS_NOT_NULL, outer_x()),
+          combine_conditions(
+            ExpressionType::CONJUNCTION_OR, std::move(null_seen), std::move(condition))));
     }
     if (sub.negated) {
-      condition = both(ExpressionType::CONJUNCTION_OR,
-                       unary(ExpressionType::OPERATOR_IS_NULL, condition->Copy()),
-                       unary(ExpressionType::OPERATOR_NOT, condition->Copy()));
+      condition = combine_conditions(ExpressionType::CONJUNCTION_OR,
+                                     unary(ExpressionType::OPERATOR_IS_NULL, condition->Copy()),
+                                     unary(ExpressionType::OPERATOR_NOT, condition->Copy()));
     }
-    predicate = both(ExpressionType::CONJUNCTION_AND, std::move(predicate), std::move(condition));
+    predicate = combine_conditions(
+      ExpressionType::CONJUNCTION_AND, std::move(predicate), std::move(condition));
   }
   auto filter            = duckdb::make_uniq<duckdb::LogicalFilter>(std::move(predicate));
   filter->projection_map = std::move(output);
   filter->SetEstimatedCardinality(output_estimate);
   filter->children.push_back(std::move(left));
 
-  auto const column_count = outer->types.size();
-  auto cte                = duckdb::make_uniq<duckdb::LogicalMaterializedCTE>(
-    duckdb::Identifier("__sirius_exists_rows_" + std::to_string(cte_index.index)),
-    cte_index,
-    column_count,
-    std::move(outer),
-    std::move(filter),
-    duckdb::CTEMaterialize::CTE_MATERIALIZE_ALWAYS);
-  cte->SetEstimatedCardinality(output_estimate);
-  result.node = std::move(cte);
-  result.node->ResolveOperatorTypes();
+  result.node = materialize(rows_prefix, cte_index, std::move(outer), std::move(filter));
   return result;
 }
 
@@ -474,16 +451,12 @@ std::optional<peeled_scan> peel_scan(unique_ptr<LogicalOperator>& root)
       break;
     }
   }
-  bool resolved = true;
   for (auto& predicate : scan.predicates) {
-    duckdb::ExpressionIterator::VisitExpressionClassMutable(
-      predicate, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& leaf) {
-        auto const below = see_through(scan.projections, binding_of(*leaf));
-        resolved         = resolved && below;
-        if (below) { leaf = column(leaf->GetReturnType(), *below); }
-      });
+    predicate = rebind_columns(std::move(predicate), [&](ColumnBinding binding) {
+      return see_through(scan.projections, binding);
+    });
+    if (!predicate) { return std::nullopt; }
   }
-  if (!resolved) { return std::nullopt; }
   if ((*owner)->type != LogicalOperatorType::LOGICAL_GET || !(*owner)->children.empty()) {
     return std::nullopt;
   }
@@ -499,23 +472,6 @@ std::optional<peeled_scan> peel_scan(unique_ptr<LogicalOperator>& root)
     scan.predicates.push_back(entry.Filter().ToExpression(*tested));
   }
   return scan;
-}
-
-/// The slot of @p get that outputs base column @p base, reading it if the scan does not already.
-duckdb::idx_t widen(duckdb::LogicalGet& get, duckdb::idx_t base)
-{
-  auto& ids          = get.GetMutableColumnIds();
-  duckdb::idx_t slot = 0;
-  while (slot < ids.size() && base_column(get, slot) != base) {
-    ++slot;
-  }
-  if (slot == ids.size()) { ids.push_back(duckdb::ColumnIndex(base)); }
-  auto& projected = get.projection_ids;
-  if (!projected.empty() &&
-      std::find(projected.begin(), projected.end(), ProjectionIndex(slot)) == projected.end()) {
-    projected.push_back(ProjectionIndex(slot));
-  }
-  return slot;
 }
 
 /// Whether @p get is served from a table pinned in GPU memory that holds every column it reads.
@@ -567,13 +523,10 @@ unique_ptr<Expression> move_onto(unique_ptr<Expression> expression,
                                  duckdb::LogicalGet const& from,
                                  duckdb::LogicalGet& to)
 {
-  duckdb::ExpressionIterator::VisitExpressionClassMutable(
-    expression, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& leaf) {
-      auto const base = *base_column(from, binding_of(*leaf).column_index);
-      leaf            = column(leaf->GetReturnType(),
-                    ColumnBinding(to.table_index, ProjectionIndex(widen(to, base))));
-    });
-  return expression;
+  return rebind_columns(std::move(expression), [&](ColumnBinding binding) {
+    auto const base = *base_column(from, binding.column_index);
+    return ColumnBinding(to.table_index, ProjectionIndex(ensure_scan_column(to, base)));
+  });
 }
 
 /// Rewrite a chain of two or more matched joins (innermost first) over the same scan, one level
@@ -658,7 +611,8 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
   // The shared scan's pushed-down filters have become its subquery's predicate, so it must return
   // every row.
   shared.table_filters.ClearFilters();
-  ColumnBinding const shared_key(shared.table_index, ProjectionIndex(widen(shared, key_base)));
+  ColumnBinding const shared_key(shared.table_index,
+                                 ProjectionIndex(ensure_scan_column(shared, key_base)));
   // A NULL key forms a group when any subquery compares keys null-safely; the others skip it.
   bool const key_null_safe =
     std::ranges::any_of(chain, [](auto const& match) { return match.key_null_safe; });
@@ -670,15 +624,15 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
                  chain[i].negated,
                  chain[i].value_null_safe};
     for (auto& predicate : scans[i].predicates) {
-      sub.predicate = both(ExpressionType::CONJUNCTION_AND,
-                           std::move(sub.predicate),
-                           move_onto(std::move(predicate), *scans[i].get, shared));
+      sub.predicate = combine_conditions(ExpressionType::CONJUNCTION_AND,
+                                         std::move(sub.predicate),
+                                         move_onto(std::move(predicate), *scans[i].get, shared));
     }
     if (key_null_safe && !chain[i].key_null_safe) {
-      sub.predicate =
-        both(ExpressionType::CONJUNCTION_AND,
-             std::move(sub.predicate),
-             unary(ExpressionType::OPERATOR_IS_NOT_NULL, column(innermost.key_type, shared_key)));
+      sub.predicate = combine_conditions(
+        ExpressionType::CONJUNCTION_AND,
+        std::move(sub.predicate),
+        unary(ExpressionType::OPERATOR_IS_NOT_NULL, column(innermost.key_type, shared_key)));
     }
     subqueries.push_back(std::move(sub));
   }

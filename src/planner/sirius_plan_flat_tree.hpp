@@ -94,7 +94,8 @@ duckdb::unique_ptr<duckdb::Expression> resolve(duckdb::Expression const& express
 /// A plain GROUP BY of its one group.
 bool grouped_by_its_group(duckdb::LogicalAggregate const& aggregate);
 
-/// The plain base-table column behind slot @p slot of the column ids of @p get.
+/// The plain base-table column behind slot @p slot of the column ids of @p get, or nothing for a
+/// virtual, nested or out-of-range column.
 std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot);
 
 /// Flatten @p op into @p tree. Operators other than inner joins, cross products, filters,
