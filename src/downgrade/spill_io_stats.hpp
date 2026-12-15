@@ -35,6 +35,8 @@ enum class encode_outcome : std::uint8_t {
 
 /// A copy of the counters of io_stats.
 struct io_totals {
+  [[nodiscard]] bool operator==(io_totals const&) const = default;
+
   // Batches moved down a tier. "stored" is what the target tier holds (the file size for the
   // disk tier), "source" what the batch occupied in the tier it left.
   std::uint64_t to_host_batches{0};
@@ -85,12 +87,13 @@ struct io_totals {
  * The downgrade executor's request lines count the bytes a downgrade frees in the tier it
  * relieves, which for a compressed batch is not what reaches the host pool or the disk, and
  * nothing else counts a batch that is converted back to the GPU. These counters record both
- * sides in stored bytes. SiriusContext logs them as one line at the end of every query and
- * resets them.
+ * sides in stored bytes. SiriusContext takes them at the end of every execution window (a query,
+ * a pin_table, a streaming fragment), which sets them back to zero, and logs them as one
+ * [spill_io] line when any of them is not zero.
  *
- * The counters belong to the process, not to a query: a line holds what moved since the line
- * before it. With one query at a time that is the query's own traffic; with queries running at
- * the same time it is whatever any of them moved.
+ * The counters belong to the process, not to a query: a line holds what moved since the window
+ * end before it. With one query at a time that is the query's own traffic; with queries running
+ * at the same time it is whatever any of them moved.
  *
  * Counted are the conversions of convertible_data_batch::convert, which the downgrade
  * executor runs, and the conversion to the GPU in lock_and_prepare_batch.

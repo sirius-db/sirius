@@ -666,13 +666,16 @@ std::size_t SiriusContext::run_mandatory_cleanup(sirius::query_id_t query_id,
   // Finish physical retirement, then retain checkpoint keys if a reader failed to close.
   if (completion) completion->throw_if_preparation_cleanup_failed();
   auto const keys_released = release_query_state(query_id, inject_failure);
+  // What spilling stored and read back since the window before, in stored bytes (see
+  // spill::io_stats). Taken outside the log call, which a build can compile out, so the counters
+  // are reset at every window end.
+  auto const spill_io = sirius::spill::io_stats::get().take();
   try {
     log_pool_stats(end_tag);
-    // What spilling stored and read back since the line before, in stored bytes (see
-    // spill::io_stats).
-    SIRIUS_LOG_INFO("[spill_io] {} {}",
-                    end_tag,
-                    sirius::spill::format_io_totals(sirius::spill::io_stats::get().take()));
+    // A window in which nothing moved prints no line.
+    if (spill_io != sirius::spill::io_totals{}) {
+      SIRIUS_LOG_INFO("[spill_io] {} {}", end_tag, sirius::spill::format_io_totals(spill_io));
+    }
   } catch (...) {
   }
   return keys_released;
