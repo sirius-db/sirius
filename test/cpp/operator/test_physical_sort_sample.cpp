@@ -1032,7 +1032,6 @@ TEST_CASE("a distributed sort shares observed rows separately from a projected t
   prepare(*task, *space);
   (void)sample.execute(*task, cudf::get_default_stream());
 
-  CHECK(sample.get_range_sample_stats().est_source == "projected");
   if (scan.local) {
     CHECK(hook->input.local == sirius::exchange::input_size{16'384, 4'096});
     CHECK(hook->input.observed_rows == 256);
@@ -1044,6 +1043,13 @@ TEST_CASE("a distributed sort shares observed rows separately from a projected t
   }
   // The plan's own rows go with it, as the planner gave them.
   CHECK(hook->plan_rows == 1'000);
+
+  // The task that makes the boundaries puts what the first learned of the sample in the layout.
+  auto boundaries = sample.get_next_task_input_data();
+  REQUIRE(boundaries != nullptr);
+  prepare(*boundaries, *space);
+  (void)sample.execute(*boundaries, cudf::get_default_stream());
+  CHECK(sample.get_range_sample_stats().est_source == "projected");
 }
 
 TEST_CASE("sirius_physical_sort_sample records key-row stride", "[physical_sort_sample]")
@@ -1809,7 +1815,7 @@ TEST_CASE("sirius_physical_sort_partition cuts on a boundary key held once as on
     copy_orders(orders),
     {0},
     0);
-  partition_op.set_sample_op(&sample);
+  partition_op.set_range_layout(sample.range_layout());
   auto output        = partition_op.execute(pipelineable_operator_data({batch}), stream);
   auto const& slices = dynamic_cast<const sort_partition_output&>(*output);
   std::map<std::size_t, std::size_t> rows_of_range;

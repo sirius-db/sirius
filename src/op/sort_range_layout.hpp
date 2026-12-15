@@ -41,10 +41,10 @@ namespace sirius::op {
  * so.
  *
  * The boundary task sets the exchange boundaries first, when the sort has them, and the partitions
- * last. From then on ready() is true, and the partition count, the equal-key fractions, the
- * boundary rows, the statistics and the exchange boundaries do not change. Two things still do:
- * the input batch count rises as SORT_SAMPLE takes the remaining batches, and
- * release_partition_boundaries() frees the boundary keys.
+ * last. From then on ready() is true, and the partition count, the equal-key fractions, which
+ * row each boundary reads its key from, the statistics and the exchange boundaries do not change.
+ * Two things still do: the input batch count rises as SORT_SAMPLE takes the remaining batches,
+ * and release_partition_boundaries() frees the boundary rows.
  */
 class sort_range_layout {
  public:
