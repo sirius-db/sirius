@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 namespace {
 bool has_window(std::string const& plan)
@@ -593,7 +594,7 @@ TEST_CASE_METHOD(
         if (expect_peer_straddle) { CHECK(peer_straddled); }
       },
       scope.query_id());
-    scope.finish();
+    std::move(scope).finish();
   };
   check_straddle("SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST) FROM w",
                  /*expect_peer_straddle=*/true);
