@@ -437,14 +437,27 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
 
     auto array = std::move(**next).release();
     REQUIRE(array.release);
+    auto release_array = [](ArrowArray* value) {
+      if (value->release) value->release(value);
+    };
+    std::unique_ptr<ArrowArray, decltype(release_array)> array_owner(&array, release_array);
     REQUIRE(array.n_children == 1);
     REQUIRE(array.length == 1);
-    const auto& column = *array.children[0];
+    auto column                = *array.children[0];
+    array.children[0]->release = nullptr;
+    std::unique_ptr<ArrowArray, decltype(release_array)> column_owner(&column, release_array);
+    array_owner.reset();
+
+    auto field                         = *output_schema.children[0];
+    output_schema.children[0]->release = nullptr;
+    std::unique_ptr<ArrowSchema, decltype(release_schema)> field_owner(&field, release_schema);
+    schema_owner.reset();
+
+    // Moved-out children own what they need after parent release and engine shutdown.
+    auto replacement = sirius::Context::create(*config);
+    REQUIRE(replacement);
     CHECK(static_cast<const int64_t*>(column.buffers[1])[column.offset] == 2);
-    array.release(&array);
-    CHECK(array.release == nullptr);
-    CHECK(std::string_view(output_schema.children[0]->name) == "count");
-    CHECK(sirius::Context::create(*config));
+    CHECK(std::string_view(field.name) == "count");
   }
 
   SECTION("missing source fails with the same error in the reader and wait")
@@ -537,6 +550,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto report = std::move(started->execution).wait();
     REQUIRE(report);
     CHECK(report->rows == 0);
+    CHECK(report->batches == 0);
   }
 
   SECTION("dropping the execution leaves the reader safe to use")

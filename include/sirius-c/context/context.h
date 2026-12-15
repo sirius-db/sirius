@@ -12,9 +12,9 @@ extern "C" {
  * Only one active Sirius engine context per process is supported, including
  * other Sirius integrations. Callers must ensure engine lifetimes do not overlap.
  * Before creating another engine, destroy this context and all of its prepared plans,
- * executions, and batch readers, including readers that reached end of output. Release
- * all exported ArrowArray batches through their release callbacks. Releasing the last
- * owner shuts down the engine on the releasing thread. Multiple configurations may coexist.
+ * executions, and batch readers, including readers that reached end of output.
+ * Exported Arrow batches own independent host memory. Releasing the last engine owner
+ * shuts it down on the releasing thread. Multiple configurations may coexist.
  * Do not destroy a context concurrently with its use. Forking with an active
  * engine is unsupported.
  *

@@ -45,6 +45,7 @@ add_library(
   sirius_public_api_test OBJECT
   test/cpp/config/test_context_config.cpp
   test/cpp/config/test_public_context.cpp
+  test/cpp/config/public_arrow_reader.c
   test/cpp/object_store_scope/test_cpp_object_store.cpp
   test/cpp/plan/test_cpp_substrait.cpp
   test/cpp/plan/substrait.c)

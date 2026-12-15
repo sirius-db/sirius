@@ -134,9 +134,9 @@ with sirius_context_destroy(). Hardware discovery and resource allocation happen
 at creation. Only one active Sirius engine per process is supported, including
 other Sirius integrations. Before creating another engine, destroy the context and
 all of its prepared plans, executions, and batch readers, including readers that
-have reached end of output. Release each exported ArrowArray batch through its
-release callback. The last owner shuts down the engine on the releasing thread.
-See sirius_context for other process-wide settings.
+have reached end of output. The last owner shuts down the engine on the releasing thread.
+Exported Arrow batches own independent host memory. See sirius_context for other
+process-wide settings.
 
 ## Physical plan construction
 
@@ -224,12 +224,15 @@ query failures are returned by `sirius_execution_wait()`, which consumes the exe
 returns row and batch counts on success. The execution retains the engine after its context
 handle is destroyed.
 
-Start returns one reader for the materialized host result across the admitted GPUs. Use
-`sirius_batch_reader_get_schema()` to export the schema and `sirius_batch_reader_next()` to
-read one batch after retirement. A successful read with a NULL release callback marks the
-end of output. Release each exported Arrow schema and batch through its release callback.
-Both can outlive the reader and execution handles. An exported batch retains the
-engine until released.
+Pass a reader output slot to receive the local plan's host result across the admitted
+GPUs, or pass NULL to run without materializing results. Use `sirius_batch_reader_get_schema()`
+to export the schema and `sirius_batch_reader_next()` to read one batch. This version
+buffers the full result and reads wait for retirement. A successful read with a NULL
+release callback marks end of output. On cancellation, the reader and wait return
+`SIRIUS_CANCELLED` when cancellation was the terminal cause.
+
+Exported Arrow schemas and batches can outlive the engine. Release each through its
+release callback.
 
 `sirius_batch_reader_destroy()` frees unread batches and stops output conversion while the
 query continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
