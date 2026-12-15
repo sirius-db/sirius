@@ -18,8 +18,8 @@
 #include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "scan/test_utils.hpp"
-#include "sirius_config.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_config.hpp"
 #include "sirius_extension.hpp"
 #include "telemetry/nvtx_injection.hpp"
 #include "telemetry/telemetry_context.hpp"
@@ -401,7 +401,7 @@ struct telemetry_dir {
   telemetry_config config;
 };
 
-constexpr uint32_t TEST_WORKER_INDEX = 3;
+constexpr char const* TEST_WORKER_TAG = "node-a";
 
 }  // namespace
 
@@ -432,7 +432,7 @@ TEST_CASE("gateway binding parents the Worker on the gateway's Engine",
   {
     auto context = telemetry_context::create(
       make_quent_context(dir.config), dir.config, nullptr, engine_binding::gateway);
-    context->bind_engine(gateway_engine, TEST_WORKER_INDEX);
+    context->bind_engine(gateway_engine, TEST_WORKER_TAG);
 
     CHECK(context->engine_id() == gateway_engine);
     // The default group of untagged queries lands under the gateway's Engine.
@@ -441,7 +441,8 @@ TEST_CASE("gateway binding parents the Worker on the gateway's Engine",
 
   // No Engine of its own: the gateway declares it.
   CHECK(read_all_telemetry_lines(dir.path, "Engine").empty());
-  CHECK(any_line_with_all(read_all_telemetry_lines(dir.path, "Worker"), {gateway_id, "worker-3"}));
+  CHECK(
+    any_line_with_all(read_all_telemetry_lines(dir.path, "Worker"), {gateway_id, TEST_WORKER_TAG}));
   CHECK(
     any_line_with_all(read_all_telemetry_lines(dir.path, "QueryGroup"), {group_id, gateway_id}));
 }
@@ -462,7 +463,7 @@ TEST_CASE("an unbound gateway worker falls back to its own Engine",
     local_id                = uuid_str(local_engine.raw());
 
     // A later gateway bind only warns: the first bind wins.
-    context->bind_engine(quent::engine::EngineId{quent::now_v7()}, TEST_WORKER_INDEX);
+    context->bind_engine(quent::engine::EngineId{quent::now_v7()}, TEST_WORKER_TAG);
     CHECK(context->engine_id() == local_engine);
   }
 
@@ -476,7 +477,7 @@ TEST_CASE("a local worker refuses a gateway Engine", "[telemetry_context][engine
   auto context = telemetry_context::create(
     make_quent_context(dir.config), dir.config, nullptr, engine_binding::local);
 
-  CHECK_THROWS_AS(context->bind_engine(quent::engine::EngineId{quent::now_v7()}, TEST_WORKER_INDEX),
+  CHECK_THROWS_AS(context->bind_engine(quent::engine::EngineId{quent::now_v7()}, TEST_WORKER_TAG),
                   sirius::invalid_input_exception);
 }
 
@@ -514,11 +515,18 @@ TEST_CASE("telemetry UUID settings validate their input", "[telemetry_context][e
     CHECK(con.Query("SET sirius_telemetry_query_uuid = 'not-a-uuid'")->HasError());
   }
 
-  SECTION("sirius_telemetry_engine_id is refused under local binding")
+  SECTION("sirius_telemetry_worker_tag takes text, not NULL")
   {
-    CHECK(con.Query("SET sirius_telemetry_engine_id = 'not-a-uuid'")->HasError());
+    CHECK_FALSE(con.Query("SET sirius_telemetry_worker_tag = 'worker_2'")->HasError());
+    CHECK_FALSE(con.Query("SET sirius_telemetry_worker_tag = ''")->HasError());
+    CHECK(con.Query("SET sirius_telemetry_worker_tag = NULL")->HasError());
+  }
 
-    auto const refused = con.Query("SET sirius_telemetry_engine_id = " + valid);
+  SECTION("sirius_telemetry_engine_uuid is refused under local binding")
+  {
+    CHECK(con.Query("SET sirius_telemetry_engine_uuid = 'not-a-uuid'")->HasError());
+
+    auto const refused = con.Query("SET sirius_telemetry_engine_uuid = " + valid);
     REQUIRE(refused->HasError());
     CHECK(refused->GetError().find("this process owns its telemetry Engine") != std::string::npos);
   }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "gateway_telemetry.hpp"
 
 #include <sys/types.h>
 
@@ -164,6 +165,8 @@ class gateway_state {
                   std::string const& init_sql);
   uint64_t waiting();
   std::vector<log_entry> ddl_log();
+  [[nodiscard]] std::vector<std::string> worker_connect_sql(start_options const& options,
+                                                            std::string const& name) const;
 
  private:
   class turn;
@@ -220,10 +223,12 @@ class gateway_state {
   /// Under state_mutex_: the registered worker named @p name, or null.
   worker_spec* find_registered(std::string const& name);
   void stop_locked();
-  /// @param replay Whether @p sql comes from the DDL log, so is neither logged nor recovered.
+  /// Redacted statements execute unchanged. Replay must never append to the DDL log.
+  enum class statement_source { client, redacted, replay };
   std::shared_ptr<worker_result> run_locked(duckdb::ClientContext& context,
                                             std::string const& sql,
-                                            bool replay);
+                                            statement_source source,
+                                            gateway_query& query_trace);
   /// Runs @p statements on every worker, each worker's in order, workers in parallel. If @p context
   /// is interrupted or the timeout passes, no worker starts another statement, and quack_cancel is
   /// sent every 100 ms to each worker still running; a worker still running after the grace period
@@ -246,6 +251,7 @@ class gateway_state {
   void auto_start_locked(duckdb::ClientContext& context);
 
   duckdb::DatabaseInstance& db_;
+  std::shared_ptr<const telemetry_context> telemetry_ = telemetry_context::create();
 
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;

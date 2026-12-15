@@ -42,6 +42,7 @@ namespace {
 constexpr char const* ENGINE_BINDING_ENV_NAME     = "SIRIUS_TELEMETRY_ENGINE_BINDING";
 constexpr std::string_view LOCAL_ENGINE_BINDING   = "local";
 constexpr std::string_view GATEWAY_ENGINE_BINDING = "gateway";
+constexpr char const* DEFAULT_WORKER_TAG          = "worker";
 
 }  // namespace
 
@@ -214,11 +215,21 @@ const quent::engine::EngineId telemetry_context::engine_id() const
     // declare a local engine
     auto engine_handle = context_.engine_observer()->handle();
     engine_handle.init({.label = engine_name_});
+    auto engine_id = engine_handle.id();
     worker_handle_.init({
-      .parent_engine_id = engine_handle.id(),
+      .parent_engine_id = engine_id,
       .process_id       = std::format("{}", getpid()),
-      .tag              = "worker",
+      .tag              = DEFAULT_WORKER_TAG,
     });
+
+    if (this->binding_ == engine_binding::gateway) {
+      SIRIUS_LOG_WARN(
+        "This worker was supposed to be bound to a gateway, a but query arrived before that "
+        "binding happened. Declaring and using a local engine now (id={:016x}{:016x}). Subsequent "
+        "bind calls will be ignored.",
+        engine_id.raw().high_bits,
+        engine_id.raw().low_bits);
+    }
 
     engine_info_.emplace(std::move(engine_handle));
   });
@@ -245,7 +256,7 @@ const quent::query_group::QueryGroupId telemetry_context::default_query_group_id
 }
 
 void telemetry_context::bind_engine(quent::engine::EngineId gateway_engine_id,
-                                    uint32_t exchange_worker_id) const
+                                    std::string const& worker_tag) const
 {
   // Local binding: this process owns its Engine; a gateway may not take it over.
   if (binding_ == engine_binding::local) {
@@ -254,11 +265,11 @@ void telemetry_context::bind_engine(quent::engine::EngineId gateway_engine_id,
                                   LOCAL_ENGINE_BINDING);
   }
 
-  std::call_once(engine_flag_, [gateway_engine_id, exchange_worker_id, this] {
+  std::call_once(engine_flag_, [gateway_engine_id, &worker_tag, this] {
     worker_handle_.init({
       .parent_engine_id = gateway_engine_id,
       .process_id       = std::format("{}", getpid()),
-      .tag              = std::format("worker-{}", exchange_worker_id),
+      .tag              = worker_tag.empty() ? std::string(DEFAULT_WORKER_TAG) : worker_tag,
     });
     engine_info_.emplace(gateway_engine_id);
   });

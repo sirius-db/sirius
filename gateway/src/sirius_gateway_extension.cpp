@@ -338,8 +338,7 @@ unique_ptr<FunctionData> test_signal_bind(ClientContext&,
   return status_rows(gateway_of(input), types, names);
 }
 
-/// Test hook: sirius_gateway_test_worker_setup(peers, worker) returns the session setup SQL that
-/// sirius_gateway_start would give that worker under the current settings. Starts nothing.
+/// Show connection SQL for a worker name or exchange setup SQL for peers and a worker index.
 unique_ptr<FunctionData> test_worker_setup_bind(ClientContext& context,
                                                 TableFunctionBindInput& input,
                                                 vector<LogicalType>& types,
@@ -350,8 +349,10 @@ unique_ptr<FunctionData> test_worker_setup_bind(ClientContext& context,
   names          = {"step", "sql"};
   types          = {LogicalType::UBIGINT, LogicalType::VARCHAR};
   auto data      = make_uniq<rows_data>();
-  auto const sql = sirius_gateway::worker_setup_sql(
-    options, input.inputs[0].ToString(), input.inputs[1].GetValue<uint32_t>());
+  auto const sql = input.inputs.size() == 1
+                     ? gateway_of(input).worker_connect_sql(options, input.inputs[0].ToString())
+                     : sirius_gateway::worker_setup_sql(
+                         options, input.inputs[0].ToString(), input.inputs[1].GetValue<uint32_t>());
   for (idx_t i = 0; i < sql.size(); ++i) {
     data->rows.push_back({Value::UBIGINT(i + 1), Value(sql[i])});
   }
@@ -467,6 +468,10 @@ void LoadInternal(ExtensionLoader& loader)
                               {LogicalType::INTEGER, LogicalType::INTEGER},
                               scan_rows,
                               test_signal_bind));
+  loader.RegisterFunction(add("sirius_gateway_test_worker_connect",
+                              {LogicalType::VARCHAR},
+                              scan_rows,
+                              test_worker_setup_bind));
   loader.RegisterFunction(add("sirius_gateway_test_worker_setup",
                               {LogicalType::VARCHAR, LogicalType::INTEGER},
                               scan_rows,

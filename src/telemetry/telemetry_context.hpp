@@ -103,7 +103,7 @@ class telemetry_context {
   [[nodiscard]] const std::shared_ptr<const memory_context>& get_memory_context() const
   { return memory_context_; }
 
-  void bind_engine(quent::engine::EngineId gateway_engine_id, uint32_t exchange_worker_id) const;
+  void bind_engine(quent::engine::EngineId gateway_engine_id, std::string const& worker_tag) const;
 
  private:
   telemetry_context(quent::Context&& context,

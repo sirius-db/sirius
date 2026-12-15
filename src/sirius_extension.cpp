@@ -2982,30 +2982,38 @@ static void SetExchangeWorker(ClientContext& context, SetScope scope, Value& par
 }
 
 /// Binds this worker's telemetry to the gateway's Engine, e.g.
-/// SET sirius_telemetry_engine_id = '01a25f68-abd9-7075-b3fe-3b99361ff238'. Empty does nothing.
-/// Set after sirius_exchange_worker: the worker's position becomes its telemetry tag.
-static void SetTelemetryEngineId(ClientContext& context, SetScope scope, Value& parameter)
+/// SET sirius_telemetry_engine_uuid = '01a25f68-abd9-7075-b3fe-3b99361ff238'. Empty does nothing.
+/// Set after sirius_telemetry_worker_tag, before the worker's first query: a query before the
+/// bind gives the worker its own Engine for good.
+static void SetTelemetryEngineUuid(ClientContext& context, SetScope scope, Value& parameter)
 {
-  refuse_null("sirius_telemetry_engine_id", parameter);
+  refuse_null("sirius_telemetry_engine_uuid", parameter);
   auto const text = StringValue::Get(parameter);
   if (text.empty()) { return; }
 
   auto const id = sirius::telemetry::parse_uuid(text);
-  if (!id) { throw InvalidInputException("sirius_telemetry_engine_id '%s' is not a UUID", text); }
+  if (!id) { throw InvalidInputException("sirius_telemetry_engine_uuid '%s' is not a UUID", text); }
 
   auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
   auto telemetry  = sirius_ctx ? sirius_ctx->get_telemetry_context() : nullptr;
   if (!telemetry) {
-    throw InvalidInputException("sirius_telemetry_engine_id: Sirius is not initialized");
+    throw InvalidInputException("sirius_telemetry_engine_uuid: Sirius is not initialized");
   }
 
   // Refused under local binding; surface that as a SET error, not an internal one.
-  auto const worker = get_operator_params(context, scope)->exchange_worker;
+  auto const& tag = get_operator_params(context, scope)->telemetry_worker_tag;
   try {
-    telemetry->bind_engine(quent::engine::EngineId{*id}, worker);
+    telemetry->bind_engine(quent::engine::EngineId{*id}, tag);
   } catch (sirius::invalid_input_exception const& e) {
     throw InvalidInputException(e.what());
   }
+}
+
+/// This worker's telemetry tag, e.g. SET sirius_telemetry_worker_tag = 'worker_2'.
+static void SetTelemetryWorkerTag(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_telemetry_worker_tag", parameter);
+  get_operator_params(context, scope)->telemetry_worker_tag = StringValue::Get(parameter);
 }
 
 static void SetDistributedQueryId(ClientContext& context, SetScope scope, Value& parameter)
@@ -4281,13 +4289,21 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetDistributedQueryId);
   add_sirius_option(config,
                     option_visibility::distributed,
-                    "sirius_telemetry_engine_id",
+                    "sirius_telemetry_worker_tag",
+                    "Distributed execution: this worker's telemetry tag, set by a gateway "
+                    "before sirius_telemetry_engine_uuid; empty: 'worker'",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetTelemetryWorkerTag);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_telemetry_engine_uuid",
                     "Distributed execution: UUID of the gateway's telemetry Engine, set by a "
-                    "gateway after sirius_exchange_worker; refused unless "
+                    "gateway before the worker's first query; refused unless "
                     "SIRIUS_TELEMETRY_ENGINE_BINDING=gateway",
                     LogicalType::VARCHAR,
                     Value(""),
-                    SetTelemetryEngineId);
+                    SetTelemetryEngineUuid);
   add_sirius_option(config,
                     option_visibility::distributed,
                     "sirius_telemetry_query_uuid",

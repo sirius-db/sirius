@@ -99,29 +99,8 @@ bool changes_state(std::string const& sql)
   });
 }
 
-/// The number of statements in @p sql; 0 for a text that does not parse, which every worker
-/// refuses.
-duckdb::idx_t statement_count(std::string const& sql)
+bool holds_credentials(duckdb::Parser const& parser)
 {
-  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
-  try {
-    parser.ParseQuery(sql);
-  } catch (std::exception&) {
-    return 0;
-  }
-  return parser.statements.size();
-}
-
-/// Whether @p sql carries credentials (CREATE SECRET, a secret-like setting, an ATTACH token),
-/// which the gateway keeps out of the DDL log file.
-bool holds_credentials(std::string const& sql)
-{
-  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
-  try {
-    parser.ParseQuery(sql);
-  } catch (std::exception&) {
-    return false;
-  }
   auto const secret_like = [](std::string name) {
     name = duckdb::StringUtil::Lower(name);
     return std::any_of(std::begin(credential_words), std::end(credential_words), [&](auto word) {
@@ -153,6 +132,26 @@ bool holds_credentials(std::string const& sql)
   });
 }
 
+/// Reject multiple statements. Return whether the SQL can appear in telemetry and the DDL log.
+/// Workers report parse errors, so hide any text the gateway cannot inspect.
+bool validate_statement(std::string const& sql)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+
+  // Workers commit each statement separately. A partial commit could split the cluster.
+  if (auto const count = parser.statements.size(); count > 1) {
+    throw InvalidInputException(
+      "sirius_gateway_run takes one statement, and this text holds %d: call it once for each",
+      count);
+  }
+  return !parser.statements.empty() && !holds_credentials(parser);
+}
+
 /// Creates @p dir for this user alone, or takes one that is there when this user owns it: its
 /// files hold the workers' tokens and the SQL they replay, and whoever owns the directory can
 /// replace them.
@@ -181,7 +180,8 @@ std::filesystem::path ddl_file(ClientContext& context)
   return dir.empty() ? std::filesystem::path{} : std::filesystem::path{dir} / "ddl.sql";
 }
 
-constexpr std::string_view entry_mark = "-- entry ";
+constexpr std::string_view entry_mark     = "-- entry ";
+constexpr std::string_view REDACTED_LABEL = "[redacted]";
 
 /// Replaces @p file with @p log, less the entries that carry credentials: written to a new
 /// file, mode 600, then renamed, so a crash leaves the old log or the new one.
@@ -609,16 +609,19 @@ void gateway_state::restart(ClientContext& context)
 
 std::shared_ptr<worker_result> gateway_state::run(ClientContext& context, std::string const& sql)
 {
-  // A worker commits each statement of a text on its own. If a later one failed, the earlier ones
-  // would stay on the workers, not always the same ones on each, and nothing would log them.
-  if (auto const count = statement_count(sql); count > 1) {
-    throw InvalidInputException(
-      "sirius_gateway_run takes one statement, and this text holds %d: call it once for each",
-      count);
-  }
+  auto const source =
+    validate_statement(sql) ? statement_source::client : statement_source::redacted;
+
+  // Include both worker availability and FIFO admission in the Query's initial state.
+  auto query_trace = telemetry_->begin_query(
+    context, source == statement_source::client ? std::string_view(sql) : REDACTED_LABEL);
   wait_for_workers(context, sql);
   turn t{*this, context};
-  return run_locked(context, sql, false);
+
+  // Worker errors and result collection can still fail after fan_out returns.
+  auto result = run_locked(context, sql, source, query_trace);
+  query_trace.finished(query_outcome::success);
+  return result;
 }
 
 void gateway_state::wait_for_workers(ClientContext& context, std::string const& sql)
@@ -869,6 +872,19 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
   }
 }
 
+std::vector<std::string> gateway_state::worker_connect_sql(start_options const& options,
+                                                           std::string const& name) const
+{
+  constexpr auto probe = "SELECT 1";
+  auto const id        = telemetry_->engine_id();
+  if (options.sirius_extension.empty() || id.empty()) { return {probe}; }
+
+  // Binding reads the tag. Probing first would give the worker its own Engine.
+  return {"SET sirius_telemetry_worker_tag = " + duckdb::Value(name).ToSQLString(),
+          "SET sirius_telemetry_engine_uuid = " + duckdb::Value(id).ToSQLString(),
+          probe};
+}
+
 void gateway_state::connect_worker(worker& r,
                                    start_options const& options,
                                    std::chrono::seconds patience,
@@ -892,7 +908,8 @@ void gateway_state::connect_worker(worker& r,
     }
   }
   attach += ")";
-  auto const deadline = steady_clock::now() + patience;
+  auto const connect_sql = worker_connect_sql(options, r.name);
+  auto const deadline    = steady_clock::now() + patience;
   std::string exit_error;
   for (;;) {
     {
@@ -906,7 +923,10 @@ void gateway_state::connect_worker(worker& r,
     auto attached = admin.Query(attach);
     auto result =
       attached->HasError() ? std::move(attached) : channel->Query("CONNECT " + r.catalog);
-    if (!result->HasError()) { result = channel->Query("SELECT 1"); }
+    for (auto const& sql : connect_sql) {
+      if (result->HasError()) { break; }
+      result = channel->Query(sql);
+    }
     // A registered worker's exchange peers are fixed once it joins. While it still runs the
     // process the gateway last saw, and that process has joined, ask it to exit; its launcher
     // starts a new one. A process that never joined serves as it is.
@@ -1115,7 +1135,11 @@ void gateway_state::recover_locked(ClientContext& context)
   std::string skipped;
   for (std::size_t i = 0; i < log.size(); ++i) {
     try {
-      run_locked(context, log[i].sql, true);
+      // In-memory logs retain credentials for replay. Only the trace label is redacted.
+      auto query_trace =
+        telemetry_->begin_replay(log[i].secret ? REDACTED_LABEL : std::string_view(log[i].sql));
+      run_locked(context, log[i].sql, statement_source::replay, query_trace);
+      query_trace.finished(query_outcome::success);
       kept.push_back(log[i]);
     } catch (std::exception& e) {
       auto const error = duckdb::ErrorData(e).RawMessage();
@@ -1179,12 +1203,17 @@ void gateway_state::auto_start_locked(ClientContext& context)
 
 std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
                                                          std::string const& sql,
-                                                         bool replay)
+                                                         statement_source source,
+                                                         gateway_query& query_trace)
 {
-  bool touches = false;
+  bool const replay = source == statement_source::replay;
+  bool touches      = false;
   if (workers_.empty() && !replay && reads_only_catalog(sql, &touches) && touches) {
     // No workers run: the gateway answers a client's ATTACH from its own catalog, so that a node
     // can attach to register its worker, and attaching starts no workers.
+
+    // Local catalog reads bypass distributed query ID assignment.
+    query_trace.running();
     Connection local{db_};
     auto read = local.Query(sql);
     if (read->HasError()) { read->ThrowError(); }
@@ -1258,6 +1287,8 @@ std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
       gateway.running_query_id_ = 0;
     }
   } clear_running{*this};
+  // Recovery is complete and this statement now owns the distributed query ID.
+  query_trace.running();
 
   // Catalog reads run on DuckDB alone: Sirius cannot plan some of them, and with fallback off
   // that would fail every client's ATTACH. The workers' catalogs are the same, so worker 0's answer
@@ -1266,7 +1297,13 @@ std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
   auto const id_setting =
     setting(context, "sirius_gateway_query_id_setting", "sirius_distributed_query_id");
   std::vector<std::vector<std::string>> statements(workers_.size());
+  auto const uuid = query_trace.uuid();
   for (auto& sql_of_worker : statements) {
+    if (!uuid.empty() && !options_.sirius_extension.empty()) {
+      // All Sirius workers parent their WorkerQuery to the same gateway Query.
+      sql_of_worker.push_back("SET sirius_telemetry_query_uuid = " +
+                              duckdb::Value(uuid).ToSQLString());
+    }
     if (!id_setting.empty()) {
       sql_of_worker.push_back("SET " + id_setting + " = " + std::to_string(query));
     }
@@ -1357,7 +1394,7 @@ std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
     throw IOException("%sthe workers disagree (%s)", prefix, failed_workers);
   }
   bool const logged = !replay && changes_state(sql);
-  bool const secret = logged && holds_credentials(sql);
+  bool const secret = source == statement_source::redacted;
   auto const file   = ddl_file(context);
   std::vector<log_entry> log;
   {

@@ -292,6 +292,21 @@ SET sirius_exchange_worker = 1;
 set on every worker by the gateway
 
 statement error con2
+SET sirius_telemetry_worker_tag = 'other';
+----
+sirius_telemetry_worker_tag is set on every worker by the gateway
+
+statement error con2
+SET SIRIUS_TELEMETRY_ENGINE_UUID = '';
+----
+sirius_telemetry_engine_uuid is set on every worker by the gateway
+
+statement error con2
+RESET sirius_telemetry_query_uuid;
+----
+sirius_telemetry_query_uuid is set on every worker by the gateway
+
+statement error con2
 SET gpu_execution = false;
 ----
 set on every worker by the gateway

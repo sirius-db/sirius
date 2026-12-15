@@ -309,6 +309,10 @@ struct operator_params {
   /// Validated when set. Empty: the worker creates its own Query.
   std::string telemetry_query_uuid;
 
+  /// Set by a gateway before sirius_telemetry_engine_uuid: this worker's telemetry tag / its gateway
+  /// name, e.g. "worker_2". Empty: "worker".
+  std::string telemetry_worker_tag;
+
   /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
 
