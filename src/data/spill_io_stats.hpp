@@ -77,8 +77,8 @@ struct io_totals {
   std::uint64_t exchange_to_host_batches{0};
   std::uint64_t exchange_to_host_stored_bytes{0};
   // Whole batches converted back to the GPU tier: the bytes read from the tier they were in
-  // and the device bytes they decoded to. Every host or disk batch an operator input brings to
-  // the GPU is counted, whatever put it there.
+  // and the device bytes they decoded to. Every host or disk batch that lock_and_prepare_batch
+  // or an all-gather brings to the GPU is counted, whatever put it there.
   std::uint64_t from_host_batches{0};
   std::uint64_t from_host_stored_bytes{0};
   std::uint64_t from_host_device_bytes{0};
@@ -113,8 +113,11 @@ struct io_totals {
  * under its own instance= key, so a line of one instance holds the traffic of the others.
  *
  * Counted are the conversions of convertible_data_batch::convert, which the downgrade
- * executor runs, the conversion to the GPU in lock_and_prepare_batch, and the batches the
- * exchange lands in host memory.
+ * executor runs, the conversion to the GPU in lock_and_prepare_batch, the batches the exchange
+ * lands in host memory, and the copies to the GPU an all-gather makes of the tables it holds
+ * off the GPU. Not counted are the conversions to the GPU that a scan makes of its own input
+ * and that the memory prefetcher makes ahead of a scan: a batch they bring back is missing on
+ * the read side.
  *
  * The read side is not limited to what the write side stored. from_host_* holds the batches
  * of to_host_* and exchange_to_host_* that were read back, and also host batches that nothing
