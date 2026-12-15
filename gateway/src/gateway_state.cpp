@@ -559,8 +559,8 @@ gateway_state::turn::turn(gateway_state& gateway, ClientContext& context) : gate
   ticket_ = gateway_.next_ticket_++;
   gateway_.queue_.push_back(ticket_);
   while (gateway_.queue_.front() != ticket_) {
-    // A console statement with two passed-on reads: the first holds the turn until the
-    // statement ends, so the second would wait for the statement timeout.
+    // A console statement whose second passed-on read starts while its first still holds the
+    // turn: the second would wait for the statement timeout.
     if (gateway_.turn_holder_ == &context) {
       leave();
       throw duckdb::InvalidInputException(

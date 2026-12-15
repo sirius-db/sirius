@@ -103,7 +103,9 @@ void shadow_catalog::apply(std::string const& sql)
     while (statement->type == duckdb::StatementType::EXPLAIN_STATEMENT) {
       auto& explain = statement->Cast<duckdb::ExplainStatement>();
       if (explain.explain_type != duckdb::ExplainType::EXPLAIN_ANALYZE) { break; }
-      statement = std::move(explain.stmt);
+      // The wrapper owns `explain.stmt`: the inner statement leaves it before the wrapper goes.
+      auto inner = std::move(explain.stmt);
+      statement  = std::move(inner);
     }
     // If a definition cannot be made here (a view over a table), what the copy has under that
     // name is dropped: an old definition must not stand in for the new one. So is a value that

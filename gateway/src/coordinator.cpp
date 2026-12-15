@@ -185,7 +185,7 @@ class coordinator::accepted final : public statement, private chunk_sink {
       if (!rows_) {
         finish(failure::statement_error);
         throw duckdb::IOException(
-          "query %d: worker 0's result cannot be read: %s", q_.number, unread_);
+          "query %d: worker 0's result cannot be read: %s", q_.number, stream_open_error_);
       }
       if (rows_->ColumnCount() != types_.size()) {
         auto const columns = rows_->ColumnCount();
@@ -319,7 +319,7 @@ class coordinator::accepted final : public statement, private chunk_sink {
     try {
       rows_ = std::make_shared<stream>(duckdb::unique_ptr<duckdb::QueryResult>(result.release()));
     } catch (std::exception& e) {
-      unread_ = duckdb::ErrorData(e).RawMessage();
+      stream_open_error_ = duckdb::ErrorData(e).RawMessage();
     }
   }
   bool closed() override { return client_->IsInterrupted(); }
@@ -442,9 +442,9 @@ class coordinator::accepted final : public statement, private chunk_sink {
   /// Set if the monitor ended the result: what the next read of it throws.
   std::optional<duckdb::ErrorData> stopped_;
   std::unique_ptr<gateway_state::turn> turn_;
-  /// Worker 0's result while it is read; `unread_` says why it could not be opened.
+  /// Worker 0's result while it is read; `stream_open_error_` says why it could not be opened.
   std::shared_ptr<stream> rows_;
-  std::string unread_;
+  std::string stream_open_error_;
 };
 
 bind_result coordinator::bind(std::string const& sql, log_position& stood)

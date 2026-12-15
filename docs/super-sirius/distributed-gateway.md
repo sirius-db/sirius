@@ -520,9 +520,10 @@ when they are used, so a change applies from the next statement.
 - **A read that is passed on holds the turn** until the client has read it or stopped, or the
   statement timeout ends it. The monitor ends it after its round of health calls, so a worker
   that newly gives no answer delays that end by about 2 s (4 s for a registered worker). On the
-  console, a statement with two passed-on reads fails, whatever its plan: the first read holds
-  the turn until the statement ends, so the second could wait for the statement timeout. Run
-  them as two statements.
+  console, a statement with two passed-on reads fails if its second read starts while the first
+  still holds the turn, as in a `UNION ALL` of the two: the second could wait for the statement
+  timeout. A plan that reads the first to its end before it starts the second, such as a hash
+  join of the two, runs. Run them as two statements.
 - **Shared worker sessions:** a client's `SET` reaches every client's statements, and is logged and
   replayed. `CREATE TABLE` and `INSERT` give one copy of the rows per worker. `now()` and `random()`
   evaluate on each worker. A `ROLLBACK` does not undo what ran on the workers.

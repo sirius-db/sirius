@@ -65,6 +65,20 @@ SELECT count(*) FROM sirius_gateway_log() WHERE sql LIKE 'EXPLAIN%';
 ----
 0
 
+# An EXPLAIN ANALYZE runs its statement on the workers, so the copy takes the definition under it.
+statement ok
+FROM sirius_gateway_run('EXPLAIN ANALYZE CREATE VIEW analyzed AS SELECT 7 AS s');
+
+query I
+FROM sirius_gateway_run('SELECT s FROM analyzed');
+----
+7
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT s FROM analyzed';
+----
+done	NULL
+
 # A variable that cannot be set in the copy, here from a table, does not keep its older value
 # there: the gateway does not know it, and the client gets the workers' value with its own type.
 statement ok

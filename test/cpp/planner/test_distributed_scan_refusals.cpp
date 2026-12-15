@@ -289,7 +289,7 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
     CHECK_THROWS_WITH(decode(later), Catch::Matchers::ContainsSubstring("layout 3"));
   }
 
-  SECTION("a value that encode cannot write is refused")
+  SECTION("decode refuses invalid enum values and inconsistent scan records")
   {
     // Numbers of 8 bytes: the layout, the fingerprint and the count of exchanges come first.
     auto const refused = [](plan_description const& of, std::size_t number, char value) {

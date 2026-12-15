@@ -980,7 +980,7 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   CHECK(distribute(plans, c, f, 8) == std::vector<std::string>(2));
 }
 
-TEST_CASE("a worker builds the description that another worker made, and compares nothing",
+TEST_CASE("a worker builds another worker's description without comparing plans with peers",
           "[exchange][planner]")
 {
   fixture f;
