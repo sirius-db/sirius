@@ -10,6 +10,12 @@ on the GPU — no special syntax needed.
 **The default branch is `main`** — branch and open PRs against it. If your local clone or a
 stack still references `dev`, see `CONTRIBUTING.md`'s "Migrating your local clone" section.
 
+Before substantial implementation, search for an existing issue and record the proposed approach
+there, following [Issue before PR](CONTRIBUTING.md#issue-before-pr). Open or identify the issue
+before opening any non-exempt PR, including a draft. Link every implementing PR (including each
+PR in a stack); use `Refs #NNN` for partial work and `Closes #NNN` only when it completes the issue.
+For an exempt human-authored PR, explain the applicable exception in its description.
+
 Before opening a PR, read `CONTRIBUTING.md`'s "PR branching strategy" section to determine which
 of the three approved paths applies — most work is **Self-contained** (push to a personal fork,
 not `origin`); dependent changes use **Stacked PRs**; CI/critical changes that need same-repo
@@ -63,8 +69,11 @@ interception before a bounded run. CLI details live in [test/fuzz/README.md](tes
 
 **Super Sirius** is the live engine: namespace `sirius`, source under `src/op/` (operators),
 `src/planner/` (plan builders + `sirius_physical_plan_generator.cpp`), `src/pipeline/`,
-`src/cuda/` (GPU kernels). **Read `docs/super-sirius/` before modifying Super Sirius code** —
-see its [README](docs/super-sirius/README.md) for reading order.
+`src/cuda/` (GPU kernels). **Before modifying Super Sirius code, read
+[architecture-overview.md](docs/super-sirius/architecture-overview.md), then the doc for the
+subsystem you are changing** — the [docs README](docs/super-sirius/README.md) maps areas to
+docs. The docs carry contracts and rationale; code details in them can lag, so check those
+against the source.
 
 The I/O layer (`cucascade::io`: local io_uring, native HTTP/1.1 REST over io_uring with kTLS
 or user-space TLS, the pinned `fs_cache`, `cucascade::io::datasource`) comes from the cuCascade submodule, linked as

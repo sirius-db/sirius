@@ -38,7 +38,9 @@ scan can decode in place. It samples up to 65,536 values. Integer-valued columns
 between bitpacking and delta-bitpacking, and delta-bitpacking needs over 10% estimated size
 savings. Delta-RLE-bitpacking, which every scan decodes in full, is chosen only when it saves
 at least a quarter of the column's uncompressed size more than the better of those two. A
-sorted key whose differences already pack to almost nothing does not qualify. Strings with
+sorted key whose differences already pack to almost nothing does not qualify. Each bitpack in
+the chosen plan folds a common per-chunk divisor into its stream (`bitpack_gcd`) when the
+sample estimates that saves over 5%. Strings with
 at least 4,096 rows use a dictionary with bitpacked indices when at most 10% of the sample is
 distinct. Otherwise they keep their characters as is beside delta-bitpacked offsets, which a
 filtered scan gathers for surviving rows only. Other eligible fixed-width columns use
@@ -69,17 +71,6 @@ compressed bytes together with the decoded output. When that pinned host memory 
 task is retried without growing its GPU reservation (see
 [Pipeline Execution](pipeline-execution.md#reschedule-handling-oom-and-cuda-launch-failures)).
 
-## Decode-time equality pushdown
-
-A string equality filter over a compressed pinned column can be evaluated *inside* the
-decode instead of re-expressed as a post-decode comparison. At `prepare_for_query`, the
-scan manager derives a `sirius::decode_equality_pushdown` from the query's pushed-down
-filters and attaches it to the entry's scan (`set_equality_pushdown()`); the converter
-translates it into a `simpatico::decode_predicate`, so the decoder emits the match result
-directly. Interfaces: `src/compression/compressed_representation.hpp`
-(`decode_equality_pushdown`), `src/compression/compression_converters.cpp` (predicate
-translation), threaded through `sirius_scan_manager::prepare_for_query`.
-
 The `pin_table_compression` setting defaults to true; an explicit `compression` argument
 always wins. Chunks below 1 MiB remain raw by default. After encoding, compression is
 kept by default only when header plus payload is at most 75% of the original device footprint.
@@ -98,10 +89,13 @@ replaces that entry instead of attempting a column merge. GPU pins containing co
 chunks also replace the previous entry on re-pin: pin the full intended column set in one
 call, or opt out of compression when incremental column merging is required.
 
-The current late-materialization installer declines compressed origins because their
-null counts cannot be checked without decoding. Those queries use ordinary decoding and
-materialization instead. Use `compression => false` when evaluating raw-pin deferral;
-compression does not imply that late materialization will be admitted.
+Late materialization accepts compressed origins. A deferred column is decoded when it is
+materialized, in full for a dense batch. For a selective one, a plan with random access
+decodes only the surviving rows. Plans without it, such as dictionary and `str_split`, compact
+through a selection mask when fewer than 35% of rows survive, and decode in full otherwise.
+Every route restores the column's nulls. When more than one GPU is in use, a pin holding
+compressed chunks is not deferred, because a compressed chunk decodes only on the GPU that
+holds it. Such queries decode and materialize those columns as usual.
 
 ## Which tier to compress on (GB300, TPC-H SF1000, 22-query hot suite)
 
@@ -141,16 +135,24 @@ Rules of thumb:
   snappy, 2.6x @ 260 GB/s) is right for a **host** pin (fewer bytes over the link) but
   wrong for a **GPU** pin — there is no link to save, so use `input -> identity` and let
   the column sit raw on the GPU.
+- For text, OnPair on `str_split.chars` (`str_split.chars -> onpair`) beats snappy on both
+  axes: on TPC-H SF1000 `l_comment` 5.1x @ 890 GB/s against snappy + ANS 2.5x @ 126 GB/s, and
+  `o_comment` 5.8x @ 935 GB/s. `onpair_strings` parses each string on its own, so no token
+  spans two strings; its ratio is within 1% of `onpair` on long text, and it lets the decode
+  answer equality and IN from the codes (see below). OnPair trains its dictionary on the host
+  and caches it for later batches the dictionary still fits. A chunk holds at most 4 GiB of
+  chars, the limit of its u32 output offsets.
 - `ans` materializes byte channels as cudf columns and fails above 2 GiB per batch; use
   nvcomp-backed codecs (snappy) or identity for large text columns. Pin batches are
   `scan_task_batch_size` of the *pinned subset*, so a narrow pin concentrates a column's
   chars in each batch.
 
-All newly written `.hpln` files use version 14, with either nvCOMP 5 or 6. Version 13
-introduced five-word bitpack decode guards; version 14 additionally records a payload-format
-identifier in each ANS and Cascaded leaf's metadata. These identifiers distinguish pre-v6
-and v6 nvCOMP payloads independently of future file-layout versions. Incompatible codec
-metadata and older file versions are rejected before fetching or decoding payloads.
+Newly written `.hpln` files carry one version (`kVersion` in
+`src/compression/simpatico_codegen/src/api/compressed_table_io.cpp`, whose comment logs each
+version's change) with either nvCOMP 5 or 6. ANS and Cascaded leaves record their nvCOMP
+payload format, so codec compatibility is checked independently of the file layout. A file
+whose version is not exactly `kVersion`, or whose codec metadata is incompatible, is rejected
+before its payloads are fetched or decoded.
 
 With nvCOMP 6, `nvcomp_cascaded` plans remain unavailable because the old configurable Cascaded
 options were removed. Its metadata field reserves the distinction needed to support the new
@@ -191,7 +193,8 @@ follows from the compressor at its root:
 | `bitpack` (leaf) | evaluates ranges into a selection mask; rejected rows are never unpacked |
 | `delta -> bitpack` | the chunk is still reconstructed (a prefix sum is sequential), but only survivors are STORED — saves the full-width write and the downstream compaction |
 | `dictionary` with bitpack codes | answers string equality/IN off the key set, and gathers only surviving keys. Wins 2.1-2.6x at EVERY selectivity, since it skips the string materialization round trip |
-| `str_split` | reconstructs offsets under the mask and gathers only the survivors' chars |
+| `str_split` | reconstructs offsets under the mask and gathers only the survivors' chars; with OnPair chars it decodes only the batches of 192 codes the survivors reach into |
+| `str_split` with `onpair_strings` chars | also answers string equality/IN from the codes and offsets without decoding the chars |
 | anything else (`identity`, entropy-coded, ...) | decodes full width and is compacted by a gather, which is admitted only when few rows survive |
 
 So a plan chosen purely for ratio can cost row-skipping. `input -> identity` is the right GPU-tier
@@ -268,7 +271,7 @@ SIRIUS_PRE_SQL="SET pin_table_compression = true; SET pin_table_input_compressio
 SIRIUS_PIN_TIER_LINEITEM=gpu SIRIUS_PIN_TIER_ORDERS=gpu \
 SIRIUS_PIN_TIER_PART=gpu SIRIUS_PIN_TIER_CUSTOMER=gpu SIRIUS_PIN_TIER_SUPPLIER=gpu \
 SIRIUS_PIN_TIER_NATION=gpu SIRIUS_PIN_TIER_REGION=gpu \
-python test/tpch_performance/performance_test.py --engine gpu --mode grouped \
+python test/performance/performance_test.py --engine gpu --mode grouped \
   --iterations 3 --pin host --input /data/tpch_parquet_sf1000 --data-source parquet
 ```
 

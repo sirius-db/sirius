@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 
 namespace sirius::io::parquet_helpers {
 
@@ -73,5 +75,25 @@ std::vector<std::size_t> top_level_schema_indices(cudf::io::parquet::FileMetaDat
 schema_info extract_top_level_scalar_schema(
   cudf::io::parquet::FileMetaData const&,
   std::span<uint8_t const> original_logical_annotations = {});
+// Root children in schema order, as extract_schema enumerates them. No type is mapped.
+std::vector<std::size_t> root_children(cudf::io::parquet::FileMetaData const&);
+// Of @p names, those that are also the dotted path of a field below a root child, such as
+// `a.b` for the child `b` of a root `a`. The cuDF reader names nested fields that way when it
+// selects columns by name, so it cannot tell such a field from a root child of that name.
+// Walks the nested fields once, however many names there are, and not at all for no name.
+std::unordered_set<std::string_view> nested_field_paths_among(
+  cudf::io::parquet::FileMetaData const&, std::unordered_set<std::string_view> const& names);
+// Whether @p name is such a path.
+bool names_nested_field(cudf::io::parquet::FileMetaData const&, std::string_view name);
+// The decoded type of one root child, as extract_schema(meta, true, ...) maps it; throws as
+// extract_schema does for a subtree it cannot map.
+duckdb::LogicalType root_child_decoded_type(
+  cudf::io::parquet::FileMetaData const&,
+  std::size_t schema_index,
+  std::span<uint8_t const> original_logical_annotations = {});
+
+// Whether a leaf decodes as a signed 64-bit integer: an INT64 whose annotations, if it has
+// any, say so.
+bool is_signed_int64(cudf::io::parquet::SchemaElement const&);
 
 }  // namespace sirius::io::parquet_helpers

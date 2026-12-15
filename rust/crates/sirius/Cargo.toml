@@ -13,7 +13,12 @@ publish = false
 static = ["sirius-sys/static"]
 
 [dependencies]
-sirius-sys.workspace = true
+sirius-plan-builder.workspace = true
+sirius-sys = { workspace = true, features = ["substrait-import"] }
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [dev-dependencies]
+sirius-sys = { workspace = true, features = ["miri-test-backend"] }
 tempfile = "3"

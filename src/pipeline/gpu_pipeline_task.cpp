@@ -31,9 +31,12 @@
 #include "telemetry/nvtx.hpp"
 #include "telemetry/telemetry_context.hpp"
 
+#include <cudf/utilities/error.hpp>
+
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/error.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -79,7 +82,12 @@ void validate_operator_output_types(const op::operator_data* data,
   for (size_t batch_index = 0; batch_index < batches.size(); batch_index++) {
     const auto& batch = batches[batch_index];
     if (!batch) { continue; }
-    cudf::table_view tbl = get_cudf_table_view(*batch);
+    // A scan feeding a Meld unit hands it batches still compressed, which have no table to check.
+    auto ro = batch->to_read_only();
+    if (dynamic_cast<cucascade::gpu_table_representation const*>(ro.get_data()) == nullptr) {
+      continue;
+    }
+    cudf::table_view tbl = get_cudf_table_view(ro);
     if (static_cast<size_t>(tbl.num_columns()) != expected_types.size()) {
       SIRIUS_LOG_WARN(
         "gpu_pipeline_task: operator '{}' (id={}) output batch {} column count mismatch: got "
@@ -140,11 +148,14 @@ void log_operator_data(const op::sirius_physical_operator& op,
     const auto& batches = p_data->get_read_only_batches();
     num_batches         = batches.size();
     for (auto const& batch : batches) {
-      if (batch.get_data()) {
-        auto view = get_cudf_table_view(batch);
-        batch_rows += std::to_string(view.num_rows()) + "  ";
-        total_bytes = memory::saturating_add(total_bytes, batch.get_data()->get_size_in_bytes());
+      auto const* data = batch.get_data();
+      if (!data) { continue; }
+      if (auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(data)) {
+        batch_rows += std::to_string(table->get_table_view().num_rows()) + "  ";
+      } else {
+        batch_rows += "compressed  ";
       }
+      total_bytes = memory::saturating_add(total_bytes, data->get_size_in_bytes());
     }
   } else {
     SIRIUS_LOG_TRACE(
@@ -182,7 +193,9 @@ void log_operator_data(const op::sirius_physical_operator& op,
 /// or the batches are not the ones the directive was installed for. A port can
 /// receive batches from more than one producer, so a decline is ordinary — and
 /// declining is the only safe answer, since materializing against a stranger's
-/// batch reads arbitrary rows of the pinned table.
+/// batch reads arbitrary rows of the pinned table. A batch that carries the
+/// deferral's rowid and placeholders and still does not match throws instead:
+/// declining it would hand the rowids on as values.
 ///
 /// Restoration changes column values, never rows or their order, so the result is built by
 /// `with_batches_preserving_rows`: it keeps the input's dynamic type and everything that type
@@ -205,6 +218,7 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   std::size_t matching = 0;
   for (auto const& batch : batches) {
     views.push_back(batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view());
+    late_mat::check_port_batch_is_not_orphaned(directive, views.back(), op.get_operator_id());
     matching += late_mat::port_directive_matches(directive, views.back()) ? 1 : 0;
   }
   if (matching == 0) { return nullptr; }
@@ -306,6 +320,22 @@ std::unique_ptr<op::operator_data> run_one_operator(
                     op.get_name(),
                     op.get_operator_id(),
                     ex.what());
+    // libcudf 26.12 hands CUB its temporary memory resource through the env API, and CUB's
+    // temporary-storage allocation catches every exception from that resource and returns
+    // cudaErrorMemoryAllocation. cuDF rethrows that as a plain cudf::cuda_error, so an allocation
+    // refused by the task adaptor no longer arrives as rmm::out_of_memory and skips the OOM
+    // reschedule below. Translate it back. The refused size and error kind are lost with the
+    // original exception, so the retry runs without a requested-bytes hint.
+    if (auto const* cuda_err = dynamic_cast<cudf::cuda_error const*>(&ex);
+        cuda_err != nullptr && cuda_err->error_code() == cudaErrorMemoryAllocation) {
+      SIRIUS_LOG_WARN(
+        "Pipeline {}: {} (id={}) failed a libcudf temporary allocation as a cuda_error; "
+        "retrying it as an out-of-memory",
+        pipeline->get_pipeline_id(),
+        op.get_name(),
+        op.get_operator_id());
+      throw rmm::out_of_memory(ex.what());
+    }
     throw;
   } catch (...) {
     synchronize_after_exception(stream, pipeline);
@@ -610,11 +640,11 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         static_cast<double>(reservation_bytes) / (1024.0 * 1024.0),
         get_task_id());
 
-      auto input_basis = _local_state->cast<gpu_pipeline_task_local_state>()
-                           .get_reservation_size_info()
-                           ->input_basis;
-      auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
-      global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+      auto const& res_info = local_state.get_reservation_size_info();
+      if (!res_info->exclude_from_history) {
+        auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
+        global.get_memory_history().record_on_failure(res_info->input_basis, peak_bytes);
+      }
 
       throw oom_reschedule_exception(
         std::move(operator_input_output_data),
@@ -806,9 +836,11 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     // cross-GPU clones — prepare's allocations are almost entirely those), consistent with
     // the success and compute-OOM record paths; the estimator re-adds
     // bytes_to_materialize_input on top of the history-based estimate.
-    peak_bytes   = peak_bytes > bytes_to_materialize ? peak_bytes - bytes_to_materialize : 0;
-    auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
-    global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+    peak_bytes = peak_bytes > bytes_to_materialize ? peak_bytes - bytes_to_materialize : 0;
+    if (!res_info->exclude_from_history) {
+      auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
+      global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+    }
 
     SIRIUS_LOG_ERROR("Pipeline {}: OOM preparing batches for processing",
                      pipeline->get_pipeline_id());
@@ -880,8 +912,10 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
           peak_bytes,
           static_cast<double>(peak_bytes) / (1024.0 * 1024.0),
           get_task_id());
-        auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
-        global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+        if (!local_state.get_reservation_size_info()->exclude_from_history) {
+          auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
+          global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+        }
         throw oom_reschedule_exception(
           std::move(output_data), operators.size(), "OOM restoring a deferral at the sink");
       }
@@ -916,7 +950,11 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       // the original input and remains ratio-eligible. Mid-pipeline retries use intermediate input
       // units and must not affect the aggregate ratio.
       bool const ratio_eligible = local_state._start_operator_index == 0;
-      global.get_memory_history().record({input_basis, peak_bytes, output_bytes, ratio_eligible});
+      // An input that excludes its task from the history keeps the peak out of later estimates.
+      // Its output still counts.
+      bool const peak_eligible = !local_state.get_reservation_size_info()->exclude_from_history;
+      global.get_memory_history().record(
+        {input_basis, peak_bytes, output_bytes, ratio_eligible, peak_eligible});
       SIRIUS_LOG_TRACE(
         "[GPU:{}] Pipeline {}: memory history record - task={}, input_basis={}, output_bytes={}, "
         "reservation_bytes={}, peak_bytes={}, peak_bytes_to_materialize_input={}",
@@ -963,7 +1001,12 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   auto& gs                         = _global_state->cast<gpu_pipeline_task_global_state>();
   std::size_t input_basis          = ls.get_task_consumption_basis();
   std::size_t bytes_to_materialize = ls.get_estimated_bytes_to_materialize_input(target_space);
-  auto peak_opt                    = gs.get_memory_history().estimate_peak_memory(input_basis);
+  // An input that excludes its task from the history is sized by the operators each time.
+  const bool exclude_from_history = ls._input_data && ls._input_data->exclude_from_memory_history();
+  std::optional<std::size_t> peak_opt;
+  if (!exclude_from_history) {
+    peak_opt = gs.get_memory_history().estimate_peak_memory(input_basis);
+  }
   const auto input_type =
     ls._input_data ? ls._input_data->get_type() : op::operator_data_type::BASE;
   const bool input_resident = ls._input_data && ls._input_data->is_resident();
@@ -1003,6 +1046,7 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.bytes_to_materialize_input = bytes_to_materialize;
   info.retry_reservation_floor    = ls.get_retry_reservation_floor();
   info.had_history                = peak_opt.has_value();
+  info.exclude_from_history       = exclude_from_history;
 
   if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;

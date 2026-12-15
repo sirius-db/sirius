@@ -212,6 +212,8 @@ enum class verdict_reason : uint16_t {
   iceberg_equality_budget,           // delete set above the plan-time budget
   iceberg_equality_remote,           // a remote delete file has no backend that reads it
   iceberg_equality_file_format,      // a delete file is not Parquet
+  iceberg_row_lineage,               // row lineage is read and a data file's is not proved
+  iceberg_position_order,            // a position delete cannot be ordered against a data file
   provider_admission_refused
 };
 
@@ -243,8 +245,13 @@ struct physical_check_counters {
   std::atomic<uint64_t> arrow_batches_imported{0}, arrow_rows_imported{0};
   std::atomic<uint64_t> arrow_schema_drift_refusals{0};
   std::atomic<uint64_t> iceberg_manifest_walks{0};
+  // Manifests delete discovery reads again: each that lists a position delete, and each data
+  // manifest of a spec under which a position delete is stored with a partition tuple.
   std::atomic<uint64_t> iceberg_dv_manifest_reads{0};
   std::atomic<uint64_t> iceberg_delete_payload_loads{0};
+  // Data-file entries whose key bounds an equality-delete plan kept, whether or not its read of
+  // them then completed.
+  std::atomic<uint64_t> iceberg_key_bounds_entries_read{0};
   std::atomic<uint64_t> iceberg_delete_reader_io_failures{0};
   std::atomic<uint64_t> iceberg_delete_identity_failures{0};
   std::atomic<uint64_t> descriptor_mismatches{0};
@@ -274,6 +281,9 @@ struct physical_check_counters {
   std::function<void(std::string const&)> s3_config_installed_for_testing;
   // Before an equality-delete file is opened.
   std::function<void(std::string const&)> iceberg_equality_open_for_testing;
+  // Before an equality-delete plan fetches a chunk of data-file key bounds, with the number of
+  // chunks it has fetched. Throwing fails that fetch.
+  std::function<void(std::size_t)> iceberg_key_bounds_fetch_for_testing;
   std::function<void(scan_contract_id, bool)> iceberg_preparation_route_for_testing;
   std::function<void(std::string_view, scan_manager::admission_decision const&)>
     iceberg_statement_route_for_testing;
@@ -338,6 +348,10 @@ struct physical_check_counters {
     std::lock_guard lock(units_mutex);
     ++native_decoder_calls[group];
   }
+  // Parquet row groups whose footer bounds were compared with a dynamic filter's key range, and
+  // those of them left out of a read.
+  std::atomic<uint64_t> key_range_row_groups_tested{0};
+  std::atomic<uint64_t> key_range_row_groups_skipped{0};
   std::atomic<uint64_t> checks{0};
   std::array<std::atomic<uint64_t>,
              static_cast<std::size_t>(verdict_reason::provider_admission_refused) + 1>
@@ -479,13 +493,17 @@ struct iceberg_equality_delete_file {
   std::vector<int32_t> equality_ids;
   int64_t record_count       = 0;
   int64_t file_size_in_bytes = 0;
+  // Files with the same scope apply, by data sequence number and partition, to the same data
+  // files. Key bounds do not enter it, so files that share keys and scope share a delete group.
+  uint32_t scope = 0;
 };
 
 // Which equality-delete files apply to which data file, by data sequence number and partition.
 struct iceberg_equality_plan {
   std::vector<iceberg_equality_delete_file> files;
   // Every data file of the snapshot, keyed as the manifest wrote its path, to the sorted indices
-  // of the `files` that apply. A scanned file absent from this map must be refused.
+  // of the `files` that apply and whose recorded key bounds do not rule out a match. A scanned
+  // file absent from this map must be refused.
   std::unordered_map<std::string, std::vector<uint32_t>> by_data_file;
   struct key {
     std::size_t primary_index;  // Index into the bound schema (P-space).
@@ -510,13 +528,29 @@ struct iceberg_delete_inventory {
   std::vector<entry> entries;
   // Present only when the snapshot has live equality deletes and they were planned.
   std::optional<iceberg_equality_plan> equality;
+  /// The partition spec the manifest list names for each manifest, when the snapshot has live
+  /// position deletes.
+  std::unordered_map<std::string, int32_t> manifest_specs;
   /// What iceberg_metadata() read these entries by: a path, or a quoted catalog table name.
   std::string table;
 };
 
+/// What an Iceberg V3 data file's manifest entry gives rows that store no lineage of their own.
+struct file_row_lineage {
+  int64_t first_row_id;     ///< `_row_id` of the file's first row
+  int64_t sequence_number;  ///< the file's data sequence number
+  bool operator==(file_row_lineage const&) const = default;
+};
+
+/// Row lineage of the files of a scan's bound file list, by the path each has there. A file
+/// without a first row id has no row lineage and maps to nullopt.
+using bound_row_lineage = std::unordered_map<std::string, std::optional<file_row_lineage>>;
+
 struct pre_capture_result {
   std::optional<pre_decline> decline;
   std::optional<iceberg_delete_inventory> inventory;
+  // Set by the plan gate for an Iceberg scan that reads a row-lineage column.
+  std::optional<bound_row_lineage> row_lineage;
   certification_cost cost;
 };
 

@@ -208,6 +208,8 @@ class SIRIUS_FFI_EXPORT Fragment {
 
   /// Declare the row count of input stream `stream_id`, summed over its senders, so the
   /// optimizer can pick a join's build side. Undeclared streams plan as 1 row. Last call wins.
+  /// GPU admission (`admission_bytes_per_gpu`) does not need the count: run() takes closed
+  /// inputs only, and admission sizes a closed input from the batches it holds.
   /// @throws after build().
   void declare_input_cardinality(std::uint64_t stream_id, std::uint64_t rows);
 

@@ -1,8 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "dependencies": [
+    "nvptxcompiler"
+  ],
   "description": "NVIDIA JIT linker static redistributable.",
   "license": "LicenseRef-Proprietary",
   "name": "nvjitlink",
+  "port-version": 1,
   "supports": "linux",
   "version": "13.5.37"
 }

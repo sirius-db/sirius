@@ -24,6 +24,7 @@
 
 // standard library
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace sirius::ast {
@@ -86,6 +87,8 @@ class aggregate {
   [[nodiscard]] std::vector<order_modifier> const& order() const noexcept { return order_; }
 
   [[nodiscard]] std::size_t cudf_ast_op_count() const;
+  /// Display text shaped like DuckDB's Expression::ToString.
+  [[nodiscard]] std::string to_string() const;
 
  private:
   sirius::aggregate_id function_;

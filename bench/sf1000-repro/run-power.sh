@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # TPC-H OFFICIAL power + throughput run (RF1/RF2 refresh functions) with the
-# same performance stack as run.sh: optional patched libcudf, ast_jit, fused scan-filter
-# + late materialization gates, and Simpatico-compressed pins with automatically
-# selected plans. Reports Power@Size / Throughput@Size / QphH@Size.
+# same performance stack as run.sh: optional patched libcudf, the same SIRIUS_PRE_SQL engine
+# settings (nvrtc_jit, dictionary carrier, Simpatico-compressed pins with automatically selected
+# plans), and the default-on fused scan-filter + late materialization gates.
+# Reports Power@Size / Throughput@Size / QphH@Size.
 #
-# Measured 2026-08-11 on pmgb300ws-0163 (GB300), SF1000, 7 streams, exit 0,
-# validation PASS after RF1 and RF2, zero CPU fallbacks:
-#   Power@Size      = 7,165,616   (stream 0: 11.00 s; RF1 10.75 s, RF2 4.67 s)
-#   Throughput@Size = 4,951,261   (7 streams + refresh stream, 111.97 s interval)
-#   QphH@Size       = 5,956,411
-#   clean pass 10.42 s / post-RF1 11.00 s / post-RF2 11.41 s
-#   (suite delta overhead ~0.6 s, delete-mask overhead ~0.4 s)
+# Measured 2026-12-07 on Workstation19 (GB300), SF1000, 7 streams, sirius f213cd7d6, exit 0,
+# validation PASS after RF1 and RF2:
+#   Power@Size      = 14,164,454  (stream 0: 7.15 s; RF1 0.47 s, RF2 0.14 s)
+#   Throughput@Size = 11,791,005  (7 streams + refresh stream, 47.02 s interval)
+#   QphH@Size       = 12,923,357  (ast_jit instead of nvrtc_jit: 12,074,831)
+#   clean pass 5.77 s / post-RF1 7.15 s / post-RF2 7.53 s
 #
 # Differences from run.sh (the query-only reproduction):
 #   - Input is a file-backed .duckdb with native TPC-H tables, NOT parquet.
@@ -77,10 +77,13 @@ if [ "$QUENT" = "1" ]; then
   echo "quent     : $QUENT_DIR"
 fi
 
-# ast_jit: -4.17% suite for zero code. Compression settings ride the runner's
-# own --pin-compression flag, not PRE_SQL.
+# The same engine settings as run.sh (see its comments), minus parquet_metadata_cache, which
+# only applies to Parquet input. pin_table_compression is already the engine default; the runner
+# leaves it alone, so replacing this keeps compression on unless the replacement turns it off.
 # Overridable from the environment (diagnosis runs append e.g. a log-level SET).
-export SIRIUS_PRE_SQL="${SIRIUS_PRE_SQL:-SET expression_evaluator_strategy = 'ast_jit'}"
+export SIRIUS_PRE_SQL="${SIRIUS_PRE_SQL:-SET pin_table_compression = true; \
+SET expression_evaluator_strategy = 'nvrtc_jit'; \
+SET enable_dictionary_carrier = true}"
 
 # Fused decode-time filtering and late materialization default on, as in run.sh
 # (see docs/super-sirius/late-materialization.md). Late-mat is inert on
@@ -176,9 +179,9 @@ fi
 # `|| RC=$?` keeps a failed run from tripping `set -e` before the rollback
 # below finishes — a crashed run is exactly the one whose scratch must be restored.
 RC=0
-"${LAUNCHER[@]}" python3 test/tpch_performance/tpch_power_throughput.py \
+"${LAUNCHER[@]}" python3 test/performance/tpch_power_throughput.py \
   --sf "$SF" --input "$DB" --refresh-dir "$REFRESH" \
-  --mode "$MODE" --pin gpu --pin-compression \
+  --mode "$MODE" --pin gpu \
   --pin-layout "$LAYOUT" \
   --config "$CFG" \
   --warmup-pass "${EXTRA_ARGS[@]}" "$@" || RC=$?

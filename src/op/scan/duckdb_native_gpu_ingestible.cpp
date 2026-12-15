@@ -507,7 +507,7 @@ filtered_table duckdb_native_gpu_ingestible::materialize_metadata_to_table(
   ::cucascade::memory::memory_space const& mem_space,
   ::cuda::stream_ref stream,
   bool /*like_swar_fastpath*/,
-  std::shared_ptr<const like_multiliteral_cache> /*like_cache*/,
+  std::shared_ptr<const expression_query_caches> /*expression_caches*/,
   expression_query_policy /*policy*/,
   scan_execution_context /*execution*/)
 {
@@ -595,7 +595,7 @@ std::unique_ptr<cudf::table> duckdb_native_gpu_ingestible::post_filter_and_proje
   ::cucascade::memory::memory_space const& mem_space,
   ::cuda::stream_ref stream,
   bool like_swar_fastpath,
-  std::shared_ptr<const like_multiliteral_cache> like_cache,
+  std::shared_ptr<const expression_query_caches> expression_caches,
   std::unique_ptr<cudf::column>* /*survivors*/,
   std::span<std::size_t const> elided,
   expression_query_policy policy)
@@ -612,13 +612,13 @@ std::unique_ptr<cudf::table> duckdb_native_gpu_ingestible::post_filter_and_proje
   owning_table_view final_table;
   if (_filter_expression && input.state != filter_state::ROW_FILTERED) {
     auto sirius_filter_ast = sirius::ast::from_duckdb(*_filter_expression);
-    sirius::expression_evaluator exec(sirius_filter_ast.get(),
+    sirius::expression_evaluator exec(sirius::filter_set_predicate{sirius_filter_ast.get()},
                                       mr_ref,
                                       stream,
                                       policy,
                                       sirius::expression_evaluator::default_min_ast_size,
                                       like_swar_fastpath,
-                                      std::move(like_cache));
+                                      std::move(expression_caches));
     if (projection_required) {
       // Fold the projection into the filter gather so pure-filter columns are never materialized.
       std::vector<cudf::size_type> output_indices(output_arity);

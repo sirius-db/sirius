@@ -32,6 +32,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace sirius::op {
 
@@ -119,6 +120,77 @@ void divide_unscaled(cudf::column_view const& sum,
                     unscaled_average<Rep>{*sum_device, *count_device, power_of_ten});
 }
 
+__device__ int bit_width(__uint128_t value)
+{
+  auto const high = static_cast<uint64_t>(value >> 64);
+  return high == 0 ? 64 - __clzll(static_cast<uint64_t>(value)) : 128 - __clzll(high);
+}
+
+__device__ __uint128_t round_integer(__uint128_t value, int precision)
+{
+  int const shift = bit_width(value) - precision;
+  if (shift <= 0) { return value; }
+  auto const high    = value >> shift;
+  auto const low     = value - (high << shift);
+  auto const halfway = __uint128_t{1} << (shift - 1);
+  return (high + (low > halfway || (low == halfway && (high & 1)))) << shift;
+}
+
+struct list_average {
+  __int128_t const* sums;
+  int64_t const* counts;
+  double scale;
+  uint64_t scale_significand;
+  int scale_exponent;
+  int precision;
+
+  __device__ double operator()(cudf::size_type i) const
+  {
+    auto const sum   = sums[i];
+    auto const count = counts[i];
+    if (count == 0 || sum == 0) { return 0; }
+    if (precision == 53) {
+      // DuckDB casts the two words of a HUGEINT separately when DOUBLE is used.
+      auto const lower = static_cast<uint64_t>(sum);
+      auto const upper = static_cast<int64_t>(sum >> 64);
+      double const numerator =
+        upper == -1 ? __dadd_rn(-static_cast<double>(~lower), -1.0)
+                    : __dadd_rn(static_cast<double>(lower), ldexp(static_cast<double>(upper), 64));
+      return __ddiv_rn(numerator, __dmul_rn(static_cast<double>(count), scale));
+    }
+
+    // Reproduce the LONG DOUBLE casts and multiplication before dividing. For precision
+    // 64 or greater DuckDB's cast of each 64-bit HUGEINT word is exact.
+    auto numerator = round_integer(
+      sum < 0 ? -static_cast<__uint128_t>(sum) : static_cast<__uint128_t>(sum), precision);
+    auto divisor = round_integer(static_cast<__uint128_t>(count) * scale_significand, precision);
+    int exponent = bit_width(numerator) - bit_width(divisor);
+    if (exponent < 0) { numerator <<= -exponent; }
+    if (exponent > 0) { divisor <<= exponent; }
+    if (numerator < divisor) {
+      numerator <<= 1;
+      --exponent;
+    }
+
+    // Generate the quotient bits with an exact remainder so ties round to even.
+    __uint128_t quotient = 1;
+    auto remainder       = numerator - divisor;
+    for (int bit = 1; bit < precision; ++bit) {
+      remainder <<= 1;
+      quotient <<= 1;
+      if (remainder >= divisor) {
+        remainder -= divisor;
+        ++quotient;
+      }
+    }
+    remainder <<= 1;
+    quotient += remainder > divisor || (remainder == divisor && (quotient & 1));
+    double const result = ldexp(static_cast<double>(round_integer(quotient, 53)),
+                                exponent - (precision - 1) - scale_exponent);
+    return sum < 0 ? -result : result;
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<cudf::column> average_as_double(cudf::column_view const& sum,
@@ -164,6 +236,29 @@ std::unique_ptr<cudf::column> average_as_double(cudf::column_view const& sum,
       throw sirius::internal_exception("average_as_double: unexpected sum type {}",
                                        cudf::type_to_name(sum.type()));
   }
+  return result;
+}
+
+std::unique_ptr<cudf::column> list_average_as_double(cudf::column_view const& sum,
+                                                     cudf::column_view const& count,
+                                                     bool use_double,
+                                                     ::cuda::stream_ref stream,
+                                                     rmm::device_async_resource_ref mr)
+{
+  auto [mask, null_count] = cudf::bitmask_and(cudf::table_view{{sum, count}}, stream, mr);
+  auto result             = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::FLOAT64}, sum.size(), std::move(mask), null_count, stream, mr);
+  auto const scale = duckdb_power_of_ten(-sum.type().scale());
+  int exponent;
+  auto const significand = static_cast<uint64_t>(std::ldexp(std::frexp(scale, &exponent), 53));
+  int const precision    = use_double ? 53 : std::numeric_limits<long double>::digits;
+  thrust::transform(
+    rmm::exec_policy_nosync(stream),
+    thrust::make_counting_iterator<cudf::size_type>(0),
+    thrust::make_counting_iterator<cudf::size_type>(sum.size()),
+    result->mutable_view().data<double>(),
+    list_average{
+      sum.data<__int128_t>(), count.data<int64_t>(), scale, significand, exponent - 53, precision});
   return result;
 }
 

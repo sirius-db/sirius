@@ -26,6 +26,7 @@
 // standard library
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace sirius {
 
@@ -62,6 +63,21 @@ duckdb::ExpressionType to_duckdb(comparison_type c)
   }
   throw std::runtime_error("sirius::to_duckdb: unrecognized comparison_type " +
                            std::to_string(static_cast<int>(c)));
+}
+
+std::string_view to_string(comparison_type c)
+{
+  switch (c) {
+    case comparison_type::equal: return "=";
+    case comparison_type::not_equal: return "!=";
+    case comparison_type::lt: return "<";
+    case comparison_type::le: return "<=";
+    case comparison_type::gt: return ">";
+    case comparison_type::ge: return ">=";
+    case comparison_type::distinct_from: return "IS DISTINCT FROM";
+    case comparison_type::not_distinct_from: return "IS NOT DISTINCT FROM";
+  }
+  return "?";
 }
 
 namespace {

@@ -34,7 +34,7 @@ endif()
 option(SIRIUS_BUILD_TESTS "Build Sirius C++ tests" OFF)
 option(
   SIRIUS_DISTRIBUTION_DEFAULTS
-  "Default to DuckDB logging and no Quent telemetry, for released extensions"
+  "Default to DuckDB logging, no Quent telemetry and no distributed settings, for released extensions"
   OFF)
 option(
   SIRIUS_DEVELOPER_MODE
@@ -56,9 +56,12 @@ include(cmake/sirius-dependencies.cmake)
 add_library(sirius_objects OBJECT)
 add_subdirectory(src)
 
+include(cmake/sirius-nvrtc-device-runtime.cmake)
 include(cmake/sirius-substrait.cmake)
 
 include(cmake/sirius-targets.cmake)
+
+include(cmake/sirius-third-party.cmake)
 
 include(cmake/sirius-install.cmake)
 

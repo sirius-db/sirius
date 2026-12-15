@@ -31,20 +31,20 @@
 #include <vector>
 
 /// What exchange tests send through a transport, and the checks on what arrived. Batches are
-/// derived from (sender, receiver, stream, index), so a rank can check what it received from a
+/// derived from (sender, receiver, stream, index), so a worker can check what it received from a
 /// peer in another process.
 namespace sirius::test::exchange_utils {
 
-using sirius::exchange::rank_t;
 using sirius::exchange::stream_id;
 using sirius::exchange::transport;
+using sirius::exchange::worker_t;
 
-/// What one rank received.
+/// What one worker received.
 struct received {
   std::mutex mutex;
   std::condition_variable changed;
-  std::map<std::pair<rank_t, stream_id>, std::vector<table_digest>> batches;
-  std::set<std::pair<rank_t, stream_id>> ended;
+  std::map<std::pair<worker_t, stream_id>, std::vector<table_digest>> batches;
+  std::set<std::pair<worker_t, stream_id>> ended;
   std::exception_ptr error;
 
   template <typename Predicate>
@@ -60,7 +60,7 @@ inline transport::callbacks recording(received& got)
 {
   auto* g = &got;
   return {[g](stream_id stream,
-              rank_t from,
+              worker_t from,
               std::uint64_t /*batch*/,
               std::shared_ptr<cucascade::data_batch> batch) {
             auto d = digest(batch);
@@ -68,7 +68,7 @@ inline transport::callbacks recording(received& got)
             g->batches[{from, stream}].push_back(std::move(d));
             g->changed.notify_all();
           },
-          [g](stream_id stream, rank_t from) {
+          [g](stream_id stream, worker_t from) {
             std::lock_guard lock{g->mutex};
             REQUIRE(g->ended.insert({from, stream}).second);
             g->changed.notify_all();
@@ -78,7 +78,7 @@ inline transport::callbacks recording(received& got)
             g->error = error;
             g->changed.notify_all();
           },
-          [g](std::uint64_t, rank_t, std::string what) {
+          [g](std::uint64_t, worker_t, std::string what) {
             std::lock_guard lock{g->mutex};
             g->error = std::make_exception_ptr(std::runtime_error(what));
             g->changed.notify_all();
@@ -86,50 +86,50 @@ inline transport::callbacks recording(received& got)
 }
 
 /// Batch @p i from @p from to @p to on @p stream. Its first key encodes all four, so a batch on
-/// the wrong stream, or from or to the wrong rank, matches nothing expected there.
+/// the wrong stream, or from or to the wrong worker, matches nothing expected there.
 inline std::shared_ptr<cucascade::data_batch> exchange_batch(
-  rank_t from, rank_t to, stream_id stream, int i, std::size_t rows)
+  worker_t from, worker_t to, stream_id stream, int i, std::size_t rows)
 {
   REQUIRE(stream < (stream_id{1} << 32));
   REQUIRE((from < 1024 && to < 1024 && i >= 0 && i < 1024));
   auto const tag = ((stream * 1024 + from) * 1024 + to) * 1024 + static_cast<stream_id>(i);
-  return gpu_batch(
-    sample_table(rows + 97 * (from + to + static_cast<rank_t>(i)), static_cast<std::int64_t>(tag)));
+  return gpu_batch(sample_table(rows + 97 * (from + to + static_cast<worker_t>(i)),
+                                static_cast<std::int64_t>(tag)));
 }
 
-/// Sends @p per_stream batches of about @p rows rows on each stream from @p t to every rank,
+/// Sends @p per_stream batches of about @p rows rows on each stream from @p t to every worker,
 /// itself included, then closes every stream.
 inline void send_all(transport& t,
                      std::vector<stream_id> const& streams,
                      int per_stream,
                      std::size_t rows)
 {
-  for (rank_t to = 0; to < t.world_size(); ++to) {
+  for (worker_t to = 0; to < t.world_size(); ++to) {
     for (auto const stream : streams) {
       for (int i = 0; i < per_stream; ++i) {
-        t.send(stream, to, exchange_batch(t.rank(), to, stream, i, rows));
+        t.send(stream, to, exchange_batch(t.worker(), to, stream, i, rows));
       }
     }
   }
-  for (rank_t to = 0; to < t.world_size(); ++to) {
+  for (worker_t to = 0; to < t.world_size(); ++to) {
     for (auto const stream : streams) {
       t.close(stream, to);
     }
   }
 }
 
-/// Waits until rank @p to has every end, then checks it received exactly what send_all() sent it,
+/// Waits until worker @p to has every end, then checks it received exactly what send_all() sent it,
 /// on the stream and from the sender it was sent on and from.
 inline void check_all(received& got,
-                      rank_t to,
-                      rank_t world,
+                      worker_t to,
+                      worker_t world,
                       std::vector<stream_id> const& streams,
                       int per_stream,
                       std::size_t rows)
 {
   REQUIRE(got.wait_for([&] {
     if (got.error) { return true; }
-    for (rank_t from = 0; from < world; ++from) {
+    for (worker_t from = 0; from < world; ++from) {
       for (auto const stream : streams) {
         if (!got.ended.contains({from, stream})) { return false; }
       }
@@ -141,7 +141,7 @@ inline void check_all(received& got,
   auto const by_hashes = [](table_digest const& a, table_digest const& b) {
     return a.row_hashes < b.row_hashes;
   };
-  for (rank_t from = 0; from < world; ++from) {
+  for (worker_t from = 0; from < world; ++from) {
     for (auto const stream : streams) {
       std::vector<table_digest> want;
       for (int i = 0; i < per_stream; ++i) {

@@ -19,19 +19,23 @@
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/table_filter_test_utils.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/main/settings.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/planner.hpp>
 
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace duckdb;
@@ -39,13 +43,12 @@ using T = sirius::op::SiriusPhysicalOperatorType;
 
 namespace {
 
-/// Parse and optimize @p query, apply the rewrite when @p rewrite is set, then resolve it and hand
-/// the logical plan to @p consume inside a transaction. Returns the number of aggregates rewritten.
-template <class Consume>
-std::size_t with_resolved_plan(Connection& con,
-                               std::string const& query,
-                               bool rewrite,
-                               Consume&& consume)
+/// Parse and optimize @p query and let @p prepare edit the optimized plan. Then, with @p rewrite
+/// set, apply the rewrite; resolve the plan and hand it to @p consume inside a transaction. Returns
+/// the number of aggregates rewritten.
+template <class Prepare, class Consume>
+std::size_t with_resolved_plan(
+  Connection& con, std::string const& query, bool rewrite, Prepare&& prepare, Consume&& consume)
 {
   std::size_t rewrites = 0;
   auto& context        = *con.context;
@@ -67,6 +70,7 @@ std::size_t with_resolved_plan(Connection& con,
     auto plan = std::move(planner.plan);
     Optimizer optimizer(*planner.binder, context);
     plan = optimizer.Optimize(std::move(plan));
+    prepare(*plan);
     if (rewrite) {
       rewrites =
         sirius::planner::reuse_delim_rows_for_subquery_aggregates(context, *planner.binder, plan);
@@ -140,7 +144,15 @@ struct delim_reuse_fixture {
 
   std::size_t rewrites(std::string const& query)
   {
-    return with_resolved_plan(*con, query, true, [](ClientContext&, auto&) {});
+    return rewrites(query, [](LogicalOperator&) {});
+  }
+
+  /// The aggregates rewritten in @p query's plan once @p prepare has edited it.
+  template <class Prepare>
+  std::size_t rewrites(std::string const& query, Prepare&& prepare)
+  {
+    return with_resolved_plan(
+      *con, query, true, std::forward<Prepare>(prepare), [](ClientContext&, auto&) {});
   }
 
   /// Scans in @p query's physical plan, with and without the rewrite.
@@ -148,12 +160,17 @@ struct delim_reuse_fixture {
   {
     std::size_t rewritten = 0, original = 0;
     for (bool const rewrite : {true, false}) {
-      with_resolved_plan(*con, query, rewrite, [&](ClientContext& context, auto& plan) {
-        sirius::planner::sirius_physical_plan_generator gen(context);
-        auto physical = gen.create_plan(std::move(plan));
-        REQUIRE(physical);
-        (rewrite ? rewritten : original) = count(physical.get(), T::GPU_SCAN);
-      });
+      with_resolved_plan(
+        *con,
+        query,
+        rewrite,
+        [](LogicalOperator&) {},
+        [&](ClientContext& context, auto& plan) {
+          sirius::planner::sirius_physical_plan_generator gen(context);
+          auto physical = gen.create_plan(std::move(plan));
+          REQUIRE(physical);
+          (rewrite ? rewritten : original) = count(physical.get(), T::GPU_SCAN);
+        });
     }
     return {rewritten, original};
   }
@@ -186,6 +203,53 @@ std::string q2_shape(std::string const& subquery_tables = "partsupp, supplier, n
          "AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EUROPE' "
          "AND ps_supplycost = (SELECT min(ps_supplycost) FROM " +
          subquery_tables + " WHERE p_partkey = ps_partkey AND " + subquery_filter + ")";
+}
+
+void collect_lineitem_scans(LogicalOperator& op, std::vector<LogicalGet*>& found)
+{
+  if (op.type == LogicalOperatorType::LOGICAL_GET) {
+    auto& get = op.Cast<LogicalGet>();
+    if (auto const table = get.GetTable(); table && table->name == "lineitem") {
+      found.push_back(&get);
+    }
+  }
+  for (auto& child : op.children) {
+    collect_lineitem_scans(*child, found);
+  }
+}
+
+LogicalOperator* find_materialized_cte(LogicalOperator& op)
+{
+  if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) { return &op; }
+  for (auto& child : op.children) {
+    if (auto* found = find_materialized_cte(*child)) { return found; }
+  }
+  return nullptr;
+}
+
+/// The two `lineitem` scans of a q17-shaped plan.
+struct lineitem_scans {
+  LogicalGet* outer_rows;  ///< In the delim CTE's definition: the outer rows'
+  LogicalGet* subquery;    ///< In the CTE's consumer: the subquery aggregate's
+};
+
+lineitem_scans find_lineitem_scans(LogicalOperator& plan)
+{
+  auto* const cte = find_materialized_cte(plan);
+  REQUIRE(cte != nullptr);
+  std::vector<LogicalGet*> outer_rows;
+  std::vector<LogicalGet*> subquery;
+  collect_lineitem_scans(*cte->children[0], outer_rows);
+  collect_lineitem_scans(*cte->children[1], subquery);
+  REQUIRE(outer_rows.size() == 1);
+  REQUIRE(subquery.size() == 1);
+  return {outer_rows[0], subquery[0]};
+}
+
+/// The optional filter `l_partkey IN (1, 2)`, as DuckDB adds one to prune a scan.
+void add_optional_partkey_filter(LogicalGet& get)
+{
+  sirius::test::add_optional_in_filter(get, "l_partkey", {Value::BIGINT(1), Value::BIGINT(2)});
 }
 
 }  // namespace
@@ -267,4 +331,39 @@ TEST_CASE_METHOD(delim_reuse_fixture,
   // MIN and MAX do not sum, so any width is reused.
   CHECK(rewrites("SELECT a.k, a.d38, r_name, (SELECT max(b.d38) FROM widths b WHERE b.k = a.k) "
                  "FROM widths a, region WHERE r_regionkey < 2") == 1);
+}
+
+TEST_CASE_METHOD(delim_reuse_fixture,
+                 "delim reuse declines outer rows with an optional filter the subquery lacks",
+                 "[delim_reuse][plan]")
+{
+  // The outer rows supply the subquery aggregate's rows. An optional filter on their scan may have
+  // removed rows its own branch does not need but the subquery does.
+  SECTION("only the outer rows' scan carries it")
+  {
+    CHECK(rewrites(q17_shape(), [](LogicalOperator& plan) {
+            auto const scans = find_lineitem_scans(plan);
+            add_optional_partkey_filter(*scans.outer_rows);
+            REQUIRE(sirius::test::has_optional_filter(*scans.outer_rows));
+            REQUIRE_FALSE(sirius::test::has_optional_filter(*scans.subquery));
+          }) == 0);
+  }
+  // Rows the subquery's own optional filter may remove are rows it does not need.
+  SECTION("only the subquery's scan carries it")
+  {
+    CHECK(rewrites(q17_shape(), [](LogicalOperator& plan) {
+            auto const scans = find_lineitem_scans(plan);
+            add_optional_partkey_filter(*scans.subquery);
+            REQUIRE_FALSE(sirius::test::has_optional_filter(*scans.outer_rows));
+            REQUIRE(sirius::test::has_optional_filter(*scans.subquery));
+          }) == 1);
+  }
+  SECTION("both scans carry it")
+  {
+    CHECK(rewrites(q17_shape(), [](LogicalOperator& plan) {
+            auto const scans = find_lineitem_scans(plan);
+            add_optional_partkey_filter(*scans.outer_rows);
+            add_optional_partkey_filter(*scans.subquery);
+          }) == 1);
+  }
 }

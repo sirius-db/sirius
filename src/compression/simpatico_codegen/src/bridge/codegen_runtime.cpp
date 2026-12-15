@@ -191,10 +191,7 @@ std::shared_ptr<jit::CompiledKernel const> compile_rendered(const std::string& s
   }
   jit::CompileOptions opts;
   opts.arch_cc = jit::arch_cc_for_current_device();
-  auto kernel  = jit::KernelCache::instance().get_or_compile_plain(source, entry_symbol, opts);
-  if (!kernel || !kernel->kern)
-    throw std::runtime_error("simpatico::codegen: null compiled kernel");
-  return kernel;
+  return jit::KernelCache::instance().get_or_compile_plain(source, entry_symbol, opts);
 }
 
 // CUDA consumes the argument values during this call. The frame keeps the loaded module until the
@@ -281,7 +278,7 @@ std::unique_ptr<cudf::column> compact_bitpack_packed(cudf::column const& chunk_c
 
   const std::size_t guard_bytes = kBitpackGuardWords * sizeof(std::uint32_t);
 
-  rmm::device_buffer dense(live + guard_bytes, stream, mr);
+  auto dense = simpatico::make_column_data_buffer(live + guard_bytes, stream, mr);
   if (live > 0) {
     const cudf::size_type num_chunks = chunk_count.size();
     const void* cc_p                 = chunk_count.view().head<void>();
@@ -329,7 +326,8 @@ std::unique_ptr<cudf::column> compact_bitpack_packed(cudf::column const& chunk_c
 
   // Zero the guard words so the decode over-read returns deterministic
   // (masked-out) zeros rather than uninitialised memory.
-  cudaMemsetAsync(static_cast<std::uint8_t*>(dense.data()) + live, 0, guard_bytes, stream.get());
+  cudaMemsetAsync(
+    reinterpret_cast<std::uint8_t*>(dense.data()) + live, 0, guard_bytes, stream.get());
 
   // packed is uint32 words; UINT32 (size = words) keeps a >2GB dense buffer
   // under cudf's 2^31-element cap.  The column size includes the guard words
@@ -887,7 +885,7 @@ void shadow_meld_decode(simpatico::meld::DecodeKernel const& decoder,
     throw std::runtime_error("simpatico decode: shadow mismatch at row " +
                              std::to_string(record->first) + " of " + std::to_string(num_rows) +
                              ": nvrtc " + hex(record->nvrtc) + ", meld " + hex(record->meld) +
-                             "; scheme:\n" + kernel->rendered_source);
+                             "; scheme:\n" + kernel->module().rendered_source());
   });
   simpatico::throw_if_cuda_error(
     cudaMemcpyAsync(
@@ -1295,7 +1293,7 @@ void launch_masked_char_copy(void const* chars,
 //   2. ``cje::render`` walks the tree and emits the kernel +
 //      ``EncodeBufferSpec`` list in DFS-preorder node_id order.
 //   3. ``cje::compile_plain_kernel`` via the kernel cache.
-//   4. ``rmm::device_buffer`` per EncodeBufferSpec; pointers passed to
+//   4. column-data buffer per EncodeBufferSpec; pointers passed to
 //      ``cuLaunchKernel`` in walker-mandated order.
 //   5. Per-node post-processing:
 //        * Rle  : device-side inclusive scan of rle_runs_offsets
@@ -1303,7 +1301,7 @@ void launch_masked_char_copy(void const* chars,
 //        * Bp   : DtoH live_words[N] sum on host → live_packed_bytes
 //                 for the sparse rep ctor.
 //   6. Construct the appropriate rep per node at its DSL path, move
-//      ownership of the rmm::device_buffers into the cudf::columns.
+//      ownership of the buffers into the cudf::columns.
 //      Bitpack reps are born sparse (OverAllocate) then eagerly
 //      compacted in place, so the writer / tail codecs see dense bytes.
 //      A measurable() region is instead rendered in measure and pack modes
@@ -1434,14 +1432,15 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
 {
   const auto nc = static_cast<std::size_t>(num_chunks);
 
-  std::vector<rmm::device_buffer> bufs;
+  std::vector<simpatico::column_data_buffer> bufs;
   bufs.reserve(measure.buffers.size());
   for (auto const& buffer : measure.buffers) {
     if (buffer.field == "packed" || buffer.field == "data") {
-      bufs.emplace_back();
+      bufs.push_back(simpatico::make_column_data_buffer(0, stream, mr));
       continue;
     }
-    bufs.emplace_back(buffer.length * buffer.elem_size, stream, mr);
+    bufs.push_back(
+      simpatico::make_column_data_buffer(buffer.length * buffer.elem_size, stream, mr));
     if (buffer.field == "lw_shards") {
       cudaMemsetAsync(bufs.back().data(), 0, bufs.back().size(), stream.get());
     }
@@ -1484,7 +1483,11 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
     std::size_t live_bytes{0};
     bool has_divisors{false};
     rmm::device_buffer offsets;
-    rmm::device_buffer dense;
+    simpatico::column_data_buffer dense;
+    packed_output(::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+      : dense(simpatico::make_column_data_buffer(0, stream, mr))
+    {
+    }
   };
   std::map<std::int32_t, packed_output> outputs;
   for (std::size_t i = 0; i < measure.buffers.size(); ++i) {
@@ -1498,7 +1501,7 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
                          -1,
                          "cpp encode: measure lw_shards DtoH failed");
     cudaStreamSynchronize(stream.get());
-    auto& out        = outputs[measure.buffers[i].node_id];
+    auto& out        = outputs.try_emplace(measure.buffers[i].node_id, stream, mr).first->second;
     out.has_divisors = shards[cc::kBitpackDivisorFlagWord] != 0;
     for (std::size_t sh = 0; sh < cc::kBitpackLiveWordShards; ++sh)
       out.live_bytes += static_cast<std::size_t>(shards[sh * cc::kBitpackLiveWordShardStride]) *
@@ -1531,8 +1534,8 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
       return -1;
     }
     // Its words are OR-ed in, so the output starts zeroed (guard words included).
-    out.dense =
-      rmm::device_buffer(out.live_bytes + kBitpackGuardWords * sizeof(std::uint32_t), stream, mr);
+    out.dense = simpatico::make_column_data_buffer(
+      out.live_bytes + kBitpackGuardWords * sizeof(std::uint32_t), stream, mr);
     cudaMemsetAsync(out.dense.data(), 0, out.dense.size(), stream.get());
   }
   // Rle's run counts and each Raw leaf's chunk lengths become the exclusive-prefix offsets
@@ -1561,14 +1564,18 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
   // Per Raw leaf: its dense output, sized from the total its scanned offsets end in.
   struct raw_output {
     std::size_t rows{0};
-    rmm::device_buffer data;
+    simpatico::column_data_buffer data;
+    raw_output(::cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+      : data(simpatico::make_column_data_buffer(0, stream, mr))
+    {
+    }
   };
   std::map<std::int32_t, raw_output> raw_outputs;
   for (std::size_t i = 0; i < measure.buffers.size(); ++i) {
     if (measure.buffers[i].field != "offsets") continue;
     std::int32_t total = 0;
     SIMPATICO_CUDA_CHECK(cudaMemcpyAsync(&total,
-                                         static_cast<std::int32_t const*>(bufs[i].data()) + nc,
+                                         reinterpret_cast<std::int32_t const*>(bufs[i].data()) + nc,
                                          sizeof(std::int32_t),
                                          cudaMemcpyDeviceToHost,
                                          stream.get()),
@@ -1576,9 +1583,9 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
                          "cpp encode: raw offsets total DtoH failed");
     cudaStreamSynchronize(stream.get());
     auto const node_id = measure.buffers[i].node_id;
-    auto& out          = raw_outputs[node_id];
+    auto& out          = raw_outputs.try_emplace(node_id, stream, mr).first->second;
     out.rows           = static_cast<std::size_t>(total);
-    out.data           = rmm::device_buffer(
+    out.data           = simpatico::make_column_data_buffer(
       out.rows * measure.buffers[find_buffer_idx(measure.buffers, node_id, "data")].elem_size,
       stream,
       mr);
@@ -1654,7 +1661,7 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
             0));
         auto const i_divs = find_buffer_idx(measure.buffers, node_id, "chunk_divisors");
-        if (!out.has_divisors) { bufs[i_divs] = rmm::device_buffer(0, stream, mr); }
+        if (!out.has_divisors) { bufs[i_divs] = simpatico::make_column_data_buffer(0, stream, mr); }
         rep->buffers.emplace_back("chunk_divisors",
                                   meta(i_divs, min_type, out.has_divisors ? nc : 0));
         rep->word_offsets = std::move(out.offsets);
@@ -1776,18 +1783,18 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
     auto kernel =
       compile_rendered(spec.source, spec.entry_symbol, "CODEGEN_JIT_DUMP_ENCODE_SOURCE");
 
-    // Allocate one rmm::device_buffer per EncodeBufferSpec.  Buffers are moved
+    // Allocate one column-data buffer per EncodeBufferSpec. Buffers are moved
     // into cudf::columns during rep construction below — the vector
     // serves as the kernel-arg backing storage in the meantime.
     // ``stream`` is always supplied by the caller (encode_fused_subtree →
     // CompressWalk stream); no default-stream fallback.
 
-    std::vector<rmm::device_buffer> bufs;
+    std::vector<simpatico::column_data_buffer> bufs;
     bufs.reserve(spec.buffers.size());
     std::vector<CUdeviceptr> dev_ptrs(spec.buffers.size(), 0);
     for (std::size_t i = 0; i < spec.buffers.size(); ++i) {
       const std::size_t bytes = spec.buffers[i].length * spec.buffers[i].elem_size;
-      bufs.emplace_back(bytes, stream, mr);
+      bufs.push_back(simpatico::make_column_data_buffer(bytes, stream, mr));
       dev_ptrs[i] = reinterpret_cast<CUdeviceptr>(bufs.back().data());
     }
 
@@ -1919,7 +1926,7 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
             std::move(bufs[i_min]),
             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
             0);
-          if (!has_divisors) { bufs[i_divs] = rmm::device_buffer(0, stream, mr); }
+          if (!has_divisors) { bufs[i_divs] = simpatico::make_column_data_buffer(0, stream, mr); }
           auto divs_col = std::make_unique<cudf::column>(
             bp_elem_type,
             static_cast<cudf::size_type>(has_divisors ? num_chunks : 0),
@@ -2207,7 +2214,7 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
               cudaStreamSynchronize(stream.get());
             }
 
-            rmm::device_buffer compact_buf(
+            auto compact_buf = simpatico::make_column_data_buffer(
               static_cast<std::size_t>(total_runs) * static_cast<std::size_t>(elem_size),
               stream,
               mr);
@@ -2240,7 +2247,7 @@ static int launch_encode_fused_tree_impl(const simpatico::CodegenHead& head,
 
             const std::size_t offs_bytes =
               static_cast<std::size_t>(num_chunks + 1) * sizeof(std::int32_t);
-            rmm::device_buffer offs_buf(offs_bytes, stream, mr);
+            auto offs_buf = simpatico::make_column_data_buffer(offs_bytes, stream, mr);
             SIMPATICO_CUDA_CHECK(cudaMemcpyAsync(offs_buf.data(),
                                                  reinterpret_cast<const void*>(dev_ptrs[i_rle_off]),
                                                  offs_bytes,

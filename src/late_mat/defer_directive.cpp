@@ -62,17 +62,33 @@ bool deferred_scan_output::defers(std::size_t position) const noexcept
          output_positions.end();
 }
 
-bool port_materialize_directive::matches(std::vector<cudf::data_type> const& schema) const
+bool port_materialize_directive::carries_substitutions(
+  std::vector<cudf::data_type> const& schema) const
 {
   if (empty() || schema.size() != expected_schema.size()) { return false; }
+  auto const substituted = [&](std::vector<std::size_t> const& positions) {
+    return std::all_of(positions.begin(), positions.end(), [&](std::size_t position) {
+      return position < schema.size() && schema[position] == expected_schema[position];
+    });
+  };
+  return substituted(output_positions) &&
+         std::all_of(riders.begin(), riders.end(), [&](rider_bundle const& rider) {
+           return substituted(rider.output_positions);
+         });
+}
+
+bool port_materialize_directive::matches(std::vector<cudf::data_type> const& schema) const
+{
+  if (!carries_substitutions(schema)) { return false; }
   // A dictionary carrier is a hint: a batch may bring a carried column as its STRING values.
-  return std::equal(schema.begin(),
-                    schema.end(),
-                    expected_schema.begin(),
-                    [](auto const& actual, auto const& want) {
-                      return actual == want || (want.id() == cudf::type_id::DICTIONARY32 &&
-                                                actual.id() == cudf::type_id::STRING);
-                    });
+  return std::equal(
+    schema.begin(),
+    schema.end(),
+    expected_schema.begin(),
+    [](auto const& actual, auto const& want) {
+      return actual == want || sirius::can_restore_to(actual, want) ||
+             (want.id() == cudf::type_id::DICTIONARY32 && actual.id() == cudf::type_id::STRING);
+    });
 }
 
 bool port_materialize_directive::valid() const

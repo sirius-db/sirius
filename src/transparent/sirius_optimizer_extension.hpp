@@ -19,6 +19,13 @@
 #include <duckdb/optimizer/optimizer_extension.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 
+#include <concepts>
+#include <cstddef>
+#include <exception>
+#include <functional>
+#include <span>
+#include <vector>
+
 namespace sirius::transparent {
 
 /// \brief Pre-optimization hook that classifies the query before optimization can remove scans.
@@ -65,5 +72,51 @@ bool copy_cardinality_estimates(duckdb::LogicalOperator const& from, duckdb::Log
 /// \param context  DuckDB client context for \c LogicalOperator::Copy.
 [[nodiscard]] duckdb::unique_ptr<duckdb::LogicalOperator> copy_logical_plan(
   duckdb::LogicalOperator const& plan, duckdb::ClientContext& context);
+
+/// \brief One optional logical-plan rewrite pass in \c sirius_optimizer_hook.
+template <typename Plan>
+struct optimizer_pass_step {
+  char const* name  = "";
+  bool enabled      = false;
+  std::size_t* stat = nullptr;
+  std::function<std::size_t(Plan&)> run;
+};
+
+/// \brief Run enabled \p steps in place on a single initial copy from \p make_copy.
+///
+/// On the normal (non-throwing) path \p make_copy is called once. If step \c i throws
+/// \c std::exception, it is marked failed, \p on_step_failure is invoked, \c copy is reset via
+/// \p make_copy, and enabled non-failed steps \c < i are replayed before continuing with step
+/// \c i + 1.
+template <typename Plan, typename MakeCopy, typename OnFailure>
+  requires std::invocable<MakeCopy&> && std::same_as<std::invoke_result_t<MakeCopy&>, Plan> &&
+           std::invocable<OnFailure&, char const*, std::exception const&>
+[[nodiscard]] Plan run_optimizer_passes(std::span<optimizer_pass_step<Plan> const> steps,
+                                        MakeCopy&& make_copy,
+                                        OnFailure&& on_step_failure)
+{
+  auto copy = make_copy();
+  std::vector<bool> failed(steps.size(), false);
+  for (std::size_t i = 0; i < steps.size();) {
+    auto const& step = steps[i];
+    if (!step.enabled || failed[i]) {
+      if (step.stat != nullptr) { *step.stat = 0; }
+      ++i;
+      continue;
+    }
+    try {
+      auto const count = step.run(copy);
+      if (step.stat != nullptr) { *step.stat = count; }
+      ++i;
+    } catch (std::exception const& e) {
+      on_step_failure(step.name, e);
+      failed[i] = true;
+      if (step.stat != nullptr) { *step.stat = 0; }
+      copy = make_copy();
+      i    = 0;
+    }
+  }
+  return copy;
+}
 
 }  // namespace sirius::transparent

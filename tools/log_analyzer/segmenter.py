@@ -50,7 +50,7 @@ class QuerySegment:
     window_id: Optional[int] = None
     query_id: Optional[int] = None
     outcome: Optional[str] = (
-        None  # window-end outcome (ok / unwind / cleanup_failed / begin_failed)
+        None  # Value of the closing [window] record's outcome field
     )
 
 

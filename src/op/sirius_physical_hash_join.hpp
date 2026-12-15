@@ -43,6 +43,8 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cucascade/memory/memory_space.hpp>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -208,6 +210,10 @@ struct correlated_mark_build {
   /// groups_mutex.
   std::unique_ptr<cudf::filtered_join> groups;
   std::mutex groups_mutex;
+  /// The GPU space that allocates the filters, and that `groups` is leased from, when a slot keeps
+  /// this build across tasks (see memory/held_gpu_memory.hpp); null for a STANDARD task's build,
+  /// which its task owns.
+  cucascade::memory::memory_space* kept_space = nullptr;
 };
 
 class sirius_physical_hash_join : public sirius_physical_partition_consumer_operator {
@@ -406,11 +412,12 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// operator stays nonempty until every slot has issued its emit task.
   [[nodiscard]] bool all_ports_empty() override;
 
-  /// STANDARD / MIXED_JOIN only. Re-poll both input ports for newly-arrived batch IDs, extend
-  /// `_cross`, enforce the non-INNER whole-side invariant (the must-be-whole side stays a single
-  /// concat-folded batch), and free every fully-consumed batch from its repository. Must be called
-  /// with op_state_mutex held. Returns the (probe_finished, build_finished) producer state so the
-  /// caller can reuse it without re-querying.
+  /// STANDARD / MIXED_JOIN only. Re-poll both input ports for newly-arrived batch IDs and each
+  /// side's per-partition completion, extend `_cross`, enforce the non-INNER whole-side invariant
+  /// (the must-be-whole side stays a single concat-folded batch), and free every fully-consumed
+  /// batch from its repository. Must be called with op_state_mutex held. Returns the
+  /// (probe_finished, build_finished) producer state so the caller can reuse it without
+  /// re-querying.
   std::pair<bool, bool> refresh_cross_schedule();
 
   /// Snapshot each partition's build state and per-partition data availability for the BUILD_PROBE
@@ -560,6 +567,9 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     std::vector<std::unique_ptr<cudf::column>>
       built_table_cast_columns;  // scope holder for columns cast for the build table's lifetime
     int device_id = -1;          // GPU this slot's table was built on; guards teardown frees
+    // GPU space the slot's kept memory was allocated in. Its tables are leased from it, and its
+    // kept memory is freed through it uncharged (see memory/held_gpu_memory.hpp).
+    cucascade::memory::memory_space* kept_space = nullptr;
     // Kept-build joins: one byte per build row, set once any probe row matches it.
     std::unique_ptr<rmm::device_uvector<std::uint8_t>> kept_matched;
     // Kept-build joins: the prepared kept keys, over build_table and built_table_cast_columns.

@@ -274,12 +274,13 @@ std::vector<descent_step> descent_steps(sirius::op::sirius_physical_operator con
     case SiriusPhysicalOperatorType::MERGE_AGGREGATE:
     case SiriusPhysicalOperatorType::SORT_PARTITION:
     case SiriusPhysicalOperatorType::SORT_SAMPLE:
+    case SiriusPhysicalOperatorType::SORT_KEY_SAMPLE:
     case SiriusPhysicalOperatorType::GPU_VALUES:
     case SiriusPhysicalOperatorType::GPU_SCAN:
     case SiriusPhysicalOperatorType::STREAMING_SOURCE:
     case SiriusPhysicalOperatorType::STREAMING_SINK:
-    // Below a hash or range exchange, this rank's build holds only its share of the keys: a filter
-    // there would drop rows other ranks' builds match.
+    // Below a hash or range exchange, this worker's build holds only its share of the keys: a
+    // filter there would drop rows other workers' builds match.
     case SiriusPhysicalOperatorType::EXCHANGE_SINK:
     case SiriusPhysicalOperatorType::EXCHANGE_SOURCE: return {};
   }

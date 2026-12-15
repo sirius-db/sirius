@@ -116,12 +116,11 @@ inline std::vector<char> column_row_validity(cudf::column_view const& column,
   std::vector<char> validity(static_cast<std::size_t>(column.size()), 1);
   if (!column.nullable() || validity.empty()) { return validity; }
   auto const mask  = cudf::copy_bitmask(column, stream, cudf::get_current_device_resource_ref());
-  auto const words = copy_device_values(mask.data(), mask.size(), stream);
+  auto const words = copy_device_values<cudf::bitmask_type>(
+    mask.data(), static_cast<std::size_t>(cudf::num_bitmask_words(column.size())), stream);
+  constexpr std::size_t bits = sizeof(cudf::bitmask_type) * 8;
   for (std::size_t row = 0; row < validity.size(); ++row) {
-    cudf::bitmask_type word = 0;
-    std::memcpy(
-      &word, words.data() + (row / (sizeof(cudf::bitmask_type) * 8)) * sizeof(word), sizeof(word));
-    validity[row] = static_cast<char>((word >> (row % (sizeof(cudf::bitmask_type) * 8))) & 1U);
+    validity[row] = static_cast<char>((words[row / bits] >> (row % bits)) & 1U);
   }
   return validity;
 }

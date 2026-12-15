@@ -101,6 +101,16 @@ std::string expression_text(const sirius_expression& expression,
   definitions += label + " = " + value + "\n";
   return label;
 }
+
+const char* field_type_name(sirius_data_type type)
+{
+  switch (type) {
+    case SIRIUS_TYPE_BOOLEAN: return "Boolean";
+    case SIRIUS_TYPE_INT64: return "Int64";
+    default: throw plan_input_error("Unsupported field type");
+  }
+}
+
 std::string describe(const sirius_plan_node& root)
 {
   std::string result;
@@ -137,8 +147,7 @@ std::string describe(const sirius_plan_node& root)
   for (size_t i = 0; i < root.schema->fields.size(); ++i) {
     const auto& field = root.schema->fields[i];
     if (i) { result += ", "; }
-    result += quoted(field.name) + ": " + (field.type == SIRIUS_TYPE_INT64 ? "Int64" : "Boolean") +
-              (field.nullable ? "?" : "");
+    result += quoted(field.name) + ": " + field_type_name(field.type) + (field.nullable ? "?" : "");
   }
   return definitions + result + '\n';
 }
@@ -180,8 +189,7 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       auto name = bytes(fields[i].name, fields[i].name_size);
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
-      require(fields[i].type == SIRIUS_TYPE_BOOLEAN || fields[i].type == SIRIUS_TYPE_INT64,
-              "Unsupported field type");
+      field_type_name(fields[i].type);
       require(fields[i].nullable <= 1, "Nullability must be 0 or 1");
       result.push_back({std::move(name), fields[i].type, fields[i].nullable != 0});
     }
@@ -327,17 +335,11 @@ const char* sirius_plan_describe(const sirius_plan* plan) noexcept
 {
   return plan ? plan->description.c_str() : "";
 }
-void sirius_schema_retain(sirius_schema* value) noexcept { retain(value); }
-void sirius_schema_release(sirius_schema* value) noexcept { release<sirius_schema>{}(value); }
-void sirius_expression_retain(sirius_expression* value) noexcept { retain(value); }
-void sirius_expression_release(sirius_expression* value) noexcept
-{
-  release<sirius_expression>{}(value);
-}
-void sirius_plan_node_retain(sirius_plan_node* value) noexcept { retain(value); }
-void sirius_plan_node_release(sirius_plan_node* value) noexcept
-{
-  release<sirius_plan_node>{}(value);
-}
-void sirius_plan_retain(sirius_plan* value) noexcept { retain(value); }
-void sirius_plan_release(sirius_plan* value) noexcept { release<sirius_plan>{}(value); }
+void sirius_schema_retain(sirius_schema* value) noexcept { sirius::c_api::retain(value); }
+void sirius_schema_release(sirius_schema* value) noexcept { sirius::c_api::release(value); }
+void sirius_expression_retain(sirius_expression* value) noexcept { sirius::c_api::retain(value); }
+void sirius_expression_release(sirius_expression* value) noexcept { sirius::c_api::release(value); }
+void sirius_plan_node_retain(sirius_plan_node* value) noexcept { sirius::c_api::retain(value); }
+void sirius_plan_node_release(sirius_plan_node* value) noexcept { sirius::c_api::release(value); }
+void sirius_plan_retain(sirius_plan* value) noexcept { sirius::c_api::retain(value); }
+void sirius_plan_release(sirius_plan* value) noexcept { sirius::c_api::release(value); }

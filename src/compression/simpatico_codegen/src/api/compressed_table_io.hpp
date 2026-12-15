@@ -10,7 +10,7 @@
 // File layout:
 //   [Binary header]
 //     "HPLN" (4 bytes)
-//     version (uint8)                     [14 for all codecs and nvCOMP builds]
+//     version (uint8)                     [17 for all codecs and nvCOMP builds]
 //     num_cols (uint16 LE)
 //     per column:
 //       name_len (uint16 LE) + name bytes   [0 = no name]
@@ -34,8 +34,11 @@
 //         kind (uint8)                      [OpId]
 //         type_tag (uint8)                  [decoded element type]
 //         meta_kind (uint8)  0=none 1=alp_rd 2=ans 3=bitcomp 4=cascaded 5=snappy 6=lz4 7=deflate
+//                            8=onpair
 //         meta bytes (variable per meta_kind; see push_meta)
 //           ANS and Cascaded end with payload_format (uint8): 5=pre-v6, 6=v6
+//           OnPair: uncompressed size, original type id and decimal scale, code count, code
+//           width, plane width, string_aligned
 //         num_bufs (uint8)
 //         per buffer:
 //           name (str16) + buf_type_tag (uint8) + size_bytes (uint64 LE) + payload_offset (uint64
@@ -87,8 +90,8 @@ struct payload_buffer_ref {
   const void* device_ptr   = nullptr;  ///< source device bytes
   std::uint64_t size_bytes = 0;
   /// Bytes the leaf column occupies once reconstructed (decoded element count times
-  /// element width, plus bitpack gather slop) — always >= size_bytes. A caller that
-  /// places reconstructed leaves in its own contiguous slab must reserve this many
+  /// element width, plus bitpack gather slop and allocator alignment padding) — always
+  /// >= size_bytes. A caller placing reconstructed leaves in its own slab must reserve this many
   /// bytes per leaf, not size_bytes: a decode kernel reads/writes the full column,
   /// so a slice sized only to the compressed bytes would run past its end.
   std::uint64_t alloc_bytes = 0;

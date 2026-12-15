@@ -21,6 +21,7 @@
 
 // standard library
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace sirius::ast {
@@ -47,6 +48,8 @@ struct in_list {
   }
 
   std::size_t cudf_ast_op_count() const;
+  /// Display text shaped like DuckDB's Expression::ToString.
+  [[nodiscard]] std::string to_string() const;
 };
 
 }  // namespace sirius::ast

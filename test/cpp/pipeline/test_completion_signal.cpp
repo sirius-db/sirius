@@ -241,7 +241,7 @@ class registered_creator final : public sirius::creator::task_creator {
     auto state                = get_query_task_global_state(pipeline->get_query_id());
     state->completion_handler = completion;
     auto global               = std::make_shared<sirius::pipeline::gpu_pipeline_task_global_state>(
-      pipeline, sirius::test::make_test_telemetry_context());
+      pipeline, state->telemetry_context);
     global->set_completion_handler(completion);
     state->global_states.emplace(pipeline->get_source()->get_operator_id(), std::move(global));
     pipeline->set_task_creator(this);
@@ -256,12 +256,10 @@ TEST_CASE("Task creation waiting on input allows completion and rechecks closure
 {
   auto const return_input = GENERATE(true, false);
   CAPTURE(return_input);
-  duckdb::DuckDB db(nullptr);
-  duckdb::Connection con(db);
-  auto memory = sirius::test::operator_utils::initialize_memory_manager();
+  auto telemetry = sirius::test::make_test_telemetry_context();
+  auto memory    = sirius::test::operator_utils::initialize_memory_manager();
   sirius::exec::query_lifecycle_registry lifecycle;
-  sirius::pipeline::task_scheduler scheduler(
-    lifecycle, {.num_threads = 1}, *memory, sirius::test::make_test_telemetry_context());
+  sirius::pipeline::task_scheduler scheduler(lifecycle, {.num_threads = 1}, *memory, telemetry);
   waiting_source source(return_input);
   auto sink     = make_sink(SiriusPhysicalOperatorType::RESULT_COLLECTOR);
   auto pipeline = make_finishable_pipeline(sink);
@@ -275,7 +273,7 @@ TEST_CASE("Task creation waiting on input allows completion and rechecks closure
   auto finished      = handler->get_awaitable();
   registered_creator creator(lifecycle, {.thread_pool = {.num_threads = 1}}, *memory);
   lifecycle.open_query(query_id);
-  creator.set_client_context(query_id, *con.context);
+  creator.register_query(query_id, telemetry);
   creator.set_task_scheduler(scheduler);
   creator.register_pipeline(pipeline, handler);
   auto entered = source.entered.get_future();

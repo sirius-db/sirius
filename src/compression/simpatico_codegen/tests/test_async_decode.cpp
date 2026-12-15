@@ -1515,13 +1515,13 @@ void test_dictionary_width_large_keys(rmm::device_async_resource_ref mr)
                                    cudaMemcpyHostToDevice,
                                    stream.value()));
       }
-      rmm::device_buffer keys_chars(chars.size(), stream, mr);
+      auto keys_chars = simpatico::make_column_data_buffer(chars.size(), stream, mr);
       cuda_check(cudaMemcpyAsync(
         keys_chars.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice, stream.value()));
       auto keys =
         cudf::make_strings_column(key_count,
                                   std::move(keys_offsets),
-                                  std::move(keys_chars),
+                                  simpatico::strings_data_buffer(std::move(keys_chars)),
                                   0,
                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
       auto indices = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},

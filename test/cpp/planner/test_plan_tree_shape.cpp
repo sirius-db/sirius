@@ -43,9 +43,13 @@
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
+#include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_sort_key_sample.hpp"
+#include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
+#include "op/sirius_physical_window.hpp"
 #include "pipeline/sirius_pipeline_converter.hpp"  // IWYU pragma: keep
 #include "planner/delim_cte_proof.hpp"
 #include "planner/gpu_admission.hpp"
@@ -54,6 +58,7 @@
 #include "sirius/exception.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
+#include "utils/log_test_utils.hpp"
 #include "utils/pipeline_conversion_test_utils.hpp"
 #include "utils/scoped_sirius_setting.hpp"
 #include "utils/sirius_test_env.hpp"
@@ -146,15 +151,18 @@ class scoped_temp_db_path {
 /// test instead of silently skipping it. `also_disabled` adds case-specific optimizer exclusions.
 /// As in production, the generator gets the CTE reader proofs that Sirius's optimizer hooks
 /// captured with the plan, unless `with_cte_reader_proofs` is false. `inspect_logical`, when set,
-/// sees the optimized logical plan the generator receives.
+/// sees the optimized logical plan the generator receives. `before_planning`, when set, runs on the
+/// generator and that plan just before planning starts.
 duckdb::unique_ptr<sirius_physical_operator> generate_sirius_plan(
   Connection& con,
   const std::string& query,
-  const std::vector<OptimizerType>& also_disabled                    = {},
-  bool pre_resolve                                                   = true,
-  std::string* logical_plan_text                                     = nullptr,
-  bool with_cte_reader_proofs                                        = true,
-  std::function<void(LogicalOperator const&)> const& inspect_logical = {})
+  const std::vector<OptimizerType>& also_disabled                      = {},
+  bool pre_resolve                                                     = true,
+  std::string* logical_plan_text                                       = nullptr,
+  bool with_cte_reader_proofs                                          = true,
+  std::function<void(LogicalOperator const&)> const& inspect_logical   = {},
+  std::function<void(sirius::planner::sirius_physical_plan_generator&,
+                     duckdb::LogicalOperator&)> const& before_planning = {})
 {
   auto& context = *con.context;
 
@@ -207,6 +215,7 @@ duckdb::unique_ptr<sirius_physical_operator> generate_sirius_plan(
     if (inspect_logical) { inspect_logical(*plan); }
     sirius::planner::sirius_physical_plan_generator gen(context);
     if (with_cte_reader_proofs) { gen.cte_reader_proofs = std::move(cte_reader_proofs); }
+    if (before_planning) { before_planning(gen, *plan); }
     result = gen.create_plan(std::move(plan));
   } catch (...) {
     con.Query("ROLLBACK");
@@ -378,6 +387,37 @@ class dynamic_filter_switch_guard {
   bool _original = true;
 };
 
+/// Sets `admission_bytes_per_gpu` in the engine configuration for a scope.
+class admission_target_guard {
+ public:
+  admission_target_guard(Connection& con, uint64_t bytes_per_gpu)
+    : _state(con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state"))
+  {
+    REQUIRE(_state != nullptr);
+    auto& params                   = _state->get_config().get_operator_params();
+    _original                      = params.admission_bytes_per_gpu;
+    params.admission_bytes_per_gpu = bytes_per_gpu;
+  }
+
+  ~admission_target_guard()
+  {
+    _state->get_config().get_operator_params().admission_bytes_per_gpu = _original;
+  }
+
+  admission_target_guard(const admission_target_guard&)            = delete;
+  admission_target_guard& operator=(const admission_target_guard&) = delete;
+
+  /// The engine's operator parameters with the target set.
+  [[nodiscard]] sirius::operator_params params() const
+  {
+    return _state->get_config().get_operator_params();
+  }
+
+ private:
+  duckdb::shared_ptr<duckdb::SiriusContext> _state;
+  uint64_t _original = 0;
+};
+
 struct plan_tree_shape_fixture {
   plan_tree_shape_fixture()
   {
@@ -416,6 +456,59 @@ struct plan_tree_shape_fixture {
 };
 
 }  // namespace
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - admission sizes a scan from the hint the generator stamps",
+                 "[plan_tree_shape][gpu_admission][isolated_context]")
+{
+  constexpr uint64_t rows = 20000;
+  // `name` is 12 bytes and `note` 400: neither is the 32 bytes assumed for a string column.
+  REQUIRE_FALSE(
+    con->Query("CREATE TABLE admission_wide (id BIGINT, name VARCHAR, flag INTEGER, note VARCHAR)")
+      ->HasError());
+  REQUIRE_FALSE(con
+                  ->Query("INSERT INTO admission_wide SELECT range, repeat('n', 12), range % 7, "
+                          "repeat('x', 400) FROM range(20000)")
+                  ->HasError());
+
+  // The fixture has one GPU, where the generator collects hints only when DEBUG logging is on.
+  sirius::test::scoped_recording_log_sink debug_log("debug");
+  admission_target_guard target(*con, 4ULL << 20);
+
+  // The output is not in the table's column order, and `note` is read only for the filter.
+  auto plan = generate_sirius_plan(
+    *con, "SELECT name, id FROM admission_wide WHERE note = '" + std::string(400, 'x') + "'");
+  INFO(tree_to_string(plan.get()));
+  auto gpu_scans = collect(plan.get(), SiriusPhysicalOperatorType::GPU_SCAN);
+  REQUIRE(gpu_scans.size() == 1);
+  auto* scan = dynamic_cast<sirius::op::scan::sirius_gpu_scan_operator*>(gpu_scans.front());
+  REQUIRE(scan != nullptr);
+
+  auto const hint = scan->admission_hint();
+  CHECK(hint.unfiltered_rows == std::optional<uint64_t>{rows});
+  // Each output column has the width of its own table column: the string's 12 bytes and an
+  // offset, and nothing for the BIGINT.
+  REQUIRE(scan->types.size() == 2);
+  REQUIRE(hint.column_widths.size() == 2);
+  for (std::size_t i = 0; i < scan->types.size(); ++i) {
+    if (scan->types[i].is_varchar()) {
+      CHECK(hint.column_widths[i] == std::optional<uint64_t>{12 + 4});
+    } else {
+      CHECK_FALSE(hint.column_widths[i].has_value());
+    }
+  }
+  REQUIRE(hint.filter_only_columns.size() == 1);
+  CHECK(hint.filter_only_columns[0].type.is_varchar());
+  CHECK(hint.filter_only_columns[0].width == std::optional<uint64_t>{400 + 4});
+
+  // With the hint: 20000 rows of 8 + 16 + 404 bytes, 8.2 MiB, which is three GPUs at 4 MiB each.
+  const std::vector<int> candidates{0, 1, 2, 3};
+  auto const params = target.params();
+  CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0, 1, 2});
+  // Without it: the planner's filtered rows of 8 + 32 bytes, under 1 MiB, which is one GPU.
+  scan->set_admission_hint({});
+  CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0});
+}
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - scan leaves are replaced by GPU_SCAN",
@@ -704,6 +797,105 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(build_subtree->children[0]->type == SiriusPhysicalOperatorType::GPU_SCAN);
 
     require_parent_links(plan.get(), /*expected_parent=*/nullptr);
+  }
+
+  auto unbound_expected_targets = [&] {
+    auto state = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    REQUIRE(state != nullptr);
+    return state->get_dynamic_filter_stats().snapshot().expected_targets_unbound;
+  };
+  auto require_single_scan_target = [](sirius_physical_operator* join) {
+    auto const& targets =
+      join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan().probe_targets();
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].route_class == sirius::op::dynamic_filter_route_class::scan);
+  };
+
+  SECTION("filter on, filtered outer build: the inner join publishes too")
+  {
+    // The outer join filters small_right, the inner join's unfiltered build side. That expected
+    // filter is the inner join's evidence, so it filters big_left in turn.
+    const std::string filtered_build_query =
+      "SELECT * FROM big_left l JOIN small_right r ON l.id = r.rid "
+      "JOIN small_c c ON r.other = c.ckey WHERE c.cother >= 0";
+
+    dynamic_filter_switch_guard switch_on(*con, /*enabled=*/true);
+    auto const unbound_before = unbound_expected_targets();
+    auto plan                 = generate_sirius_plan(*con, filtered_build_query, keep_shape);
+    INFO(tree_to_string(plan.get()));
+
+    auto* inner = require_nested_join(plan.get());
+    require_single_scan_target(inner);
+    // Only the join that depends on the expected filter is told to check that it arrived.
+    auto joins = collect(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    for (auto* join : joins) {
+      auto const& keys =
+        join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan().admitted_keys();
+      REQUIRE_FALSE(keys.empty());
+      // The inner join's build is checked against small_right's row count; the outer's is not.
+      CHECK((keys[0].expected_reduced_scan_rows != 0) == (join == inner));
+    }
+    auto* probe_subtree =
+      require_join_child_wrap(inner->children[0].get(), inner, /*is_build=*/false);
+    REQUIRE(probe_subtree->type == SiriusPhysicalOperatorType::DYNAMIC_FILTER);
+    CHECK(probe_subtree->children[0]->type == SiriusPhysicalOperatorType::GPU_SCAN);
+    CHECK(unbound_expected_targets() == unbound_before);
+  }
+
+  SECTION("filter on, a prediction no join confirms is counted")
+  {
+    // Stand in for a join above that predicts a filter on small_right and then binds none: the
+    // join below wires on that prediction alone, and planning reports the scan as unconfirmed.
+    auto expect_filter_on_every_scan = [](sirius::planner::sirius_physical_plan_generator& gen,
+                                          duckdb::LogicalOperator& plan) {
+      std::function<void(duckdb::LogicalOperator&)> visit = [&](duckdb::LogicalOperator& op) {
+        if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+          gen.expected_filter_targets.push_back(&op.Cast<duckdb::LogicalGet>());
+        }
+        for (auto& child : op.children) {
+          visit(*child);
+        }
+      };
+      visit(plan);
+    };
+    dynamic_filter_switch_guard switch_on(*con, /*enabled=*/true);
+    auto const unbound_before = unbound_expected_targets();
+    auto plan                 = generate_sirius_plan(*con,
+                                     "SELECT * FROM big_left l JOIN small_right r ON l.id = r.rid",
+                                     keep_shape,
+                                     /*pre_resolve=*/true,
+                                     /*logical_plan_text=*/nullptr,
+                                     /*with_cte_reader_proofs=*/true,
+                                     /*inspect_logical=*/{},
+                                     expect_filter_on_every_scan);
+    INFO(tree_to_string(plan.get()));
+
+    auto joins = collect(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(joins.size() == 1);
+    require_single_scan_target(joins[0]);
+    CHECK(unbound_expected_targets() == unbound_before + 1);
+  }
+
+  SECTION("filter on, three joins: every level publishes")
+  {
+    con->Query("CREATE TABLE small_d (dkey INTEGER, dother INTEGER)");
+    con->Query("INSERT INTO small_d VALUES (0, 0), (1, 1)");
+    const std::string chain_query =
+      "SELECT * FROM big_left l JOIN small_right r ON l.id = r.rid "
+      "JOIN small_c c ON r.other = c.ckey JOIN small_d d ON c.cother = d.dkey "
+      "WHERE d.dother >= 0";
+
+    dynamic_filter_switch_guard switch_on(*con, /*enabled=*/true);
+    auto const unbound_before = unbound_expected_targets();
+    auto plan                 = generate_sirius_plan(*con, chain_query, keep_shape);
+    INFO(tree_to_string(plan.get()));
+
+    auto joins = collect(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(joins.size() == 3);
+    for (auto* join : joins) {
+      require_single_scan_target(join);
+    }
+    CHECK(unbound_expected_targets() == unbound_before);
   }
 }
 
@@ -3294,7 +3486,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - order-by and top-n wrap to their merge chains",
                  "[plan_tree_shape][isolated_context]")
 {
-  SECTION("order-by becomes MERGE_SORT -> SORT_PARTITION -> SORT_SAMPLE -> ORDER_BY")
+  SECTION(
+    "order-by becomes MERGE_SORT -> SORT_PARTITION -> SORT_SAMPLE -> SORT_KEY_SAMPLE -> "
+    "ORDER_BY")
   {
     auto plan = generate_sirius_plan(*con, "SELECT * FROM big_left ORDER BY val");
     INFO(tree_to_string(plan.get()));
@@ -3307,8 +3501,21 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     REQUIRE(sort_partition->children.size() == 1);
     auto* sort_sample = sort_partition->children[0].get();
     REQUIRE(sort_sample->type == SiriusPhysicalOperatorType::SORT_SAMPLE);
+    CHECK(sort_sample->Cast<sirius::op::sirius_physical_sort_sample>().split_equal_keys() ==
+          sirius::op::split_equal_keys::yes);
     REQUIRE(sort_sample->children.size() == 1);
-    CHECK(sort_sample->children[0]->type == SiriusPhysicalOperatorType::ORDER_BY);
+    auto* key_sample = sort_sample->children[0].get();
+    REQUIRE(key_sample->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
+    REQUIRE(key_sample->children.size() == 1);
+    REQUIRE(key_sample->children[0]->type == SiriusPhysicalOperatorType::ORDER_BY);
+    // The key rows are kept where the sample operator reads them.
+    CHECK(key_sample->Cast<sirius::op::sirius_physical_sort_key_sample>().key_sample() ==
+          sort_sample->Cast<sirius::op::sirius_physical_sort_sample>().key_sample());
+    // SORT_KEY_SAMPLE ends the sorting pipeline and ORDER_BY runs inside it.
+    CHECK(key_sample->is_sink());
+    CHECK(key_sample->is_source());
+    CHECK_FALSE(key_sample->children[0]->is_sink());
+    CHECK_FALSE(key_sample->children[0]->is_source());
   }
 
   SECTION("top-n becomes MERGE_TOP_N -> TOP_N")
@@ -3999,4 +4206,89 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     REQUIRE(boundary->type == SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
     CHECK(limit->input_barrier_for(*boundary) == sirius::op::MemoryBarrierType::FULL);
   }
+}
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - a framed window reads a sort cut on its partition keys",
+                 "[plan_tree_shape][isolated_context]")
+{
+  auto plan =
+    generate_sirius_plan(*con,
+                         "SELECT id, sum(val) OVER (PARTITION BY id % 3 ORDER BY val DESC "
+                         "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM big_left",
+                         {OptimizerType::WINDOW_SELF_JOIN});
+  INFO(tree_to_string(plan.get()));
+
+  auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
+  REQUIRE(window_op != nullptr);
+  auto& window = window_op->Cast<sirius::op::sirius_physical_window>();
+  CHECK(window.input_exchange() == sirius::op::window_exchange::sorted);
+  REQUIRE(window.partition_columns().size() == 1);
+  auto const partition_slot = static_cast<duckdb::idx_t>(window.partition_columns()[0]);
+  REQUIRE(window.order().columns.size() == 1);
+  auto const order_slot = static_cast<duckdb::idx_t>(window.order().columns[0]);
+
+  REQUIRE(window.children.size() == 1);
+  auto* merge = window.children[0].get();
+  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
+  // MERGE_SORT ends the merge pipeline, so WINDOW sources its own and streams merged ranges.
+  CHECK(merge->is_sink());
+  CHECK_FALSE(window.is_sink());
+  CHECK(window.input_barrier_for(*merge) == sirius::op::MemoryBarrierType::PIPELINE);
+  auto* partition = merge->children[0].get();
+  REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
+  auto& sample = partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
+  CHECK(sample.boundary_key_count() == 1);
+  // A partition must stay whole in one range.
+  CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::no);
+  REQUIRE(sample.children[0]->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
+  auto& local_sort = sample.children[0]->children[0]->Cast<sirius::op::sirius_physical_order>();
+  REQUIRE(local_sort.orders.size() == 2);
+  auto slot_of = [](duckdb::BoundOrderByNode const& node) {
+    return node.expression->Cast<duckdb::BoundReferenceExpression>().Index();
+  };
+  CHECK(slot_of(local_sort.orders[0]) == partition_slot);
+  CHECK(local_sort.orders[0].type == duckdb::OrderType::ASCENDING);
+  CHECK(local_sort.orders[0].null_order == duckdb::OrderByNullType::NULLS_FIRST);
+  CHECK(slot_of(local_sort.orders[1]) == order_slot);
+  CHECK(local_sort.orders[1].type == duckdb::OrderType::DESCENDING);
+  CHECK(local_sort.orders[1].null_order == duckdb::OrderByNullType::NULLS_LAST);
+  CHECK(local_sort.children[0]->type == SiriusPhysicalOperatorType::PROJECTION);
+}
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - a framed window and an outer order-by each choose their split",
+                 "[plan_tree_shape][isolated_context]")
+{
+  auto plan =
+    generate_sirius_plan(*con,
+                         "SELECT id, sum(val) OVER (PARTITION BY id % 3 ORDER BY val "
+                         "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS s FROM big_left "
+                         "ORDER BY id % 3, val",
+                         {OptimizerType::WINDOW_SELF_JOIN});
+  INFO(tree_to_string(plan.get()));
+
+  auto sample_of =
+    [](sirius::op::sirius_physical_operator* merge) -> sirius::op::sirius_physical_sort_sample& {
+    REQUIRE(merge != nullptr);
+    REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
+    auto* partition = merge->children[0].get();
+    REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
+    return partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
+  };
+
+  // The outer ORDER BY may split rows equal on its full key and cuts on every key.
+  auto* outer_merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_SORT);
+  auto& outer       = sample_of(outer_merge);
+  CHECK(outer.split_equal_keys() == sirius::op::split_equal_keys::yes);
+  CHECK(outer.boundary_key_count() == outer.orders.size());
+
+  // The sort under the window keeps each partition whole and cuts on the partition key.
+  auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
+  REQUIRE(window_op != nullptr);
+  REQUIRE(window_op->children.size() == 1);
+  auto& inner = sample_of(window_op->children[0].get());
+  CHECK(&inner != &outer);
+  CHECK(inner.split_equal_keys() == sirius::op::split_equal_keys::no);
+  CHECK(inner.boundary_key_count() == 1);
 }

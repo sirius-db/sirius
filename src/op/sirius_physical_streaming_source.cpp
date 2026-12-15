@@ -17,13 +17,18 @@
 #include "op/sirius_physical_streaming_source.hpp"
 
 #include "creator/task_creator.hpp"
+#include "data/data_batch_utils.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 #include "transparent/read_view_registry.hpp"
 
 #include <cucascade/data/data_batch.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -55,6 +60,24 @@ scan::bound_table_scan const& sirius_physical_streaming_source::scan_contract() 
     throw sirius::internal_exception("streaming source has no bound scan contract");
   }
   return scan::contract_of(*_read_views, _contract_id);
+}
+
+std::optional<std::uint64_t> sirius_physical_streaming_source::closed_input_bytes() const
+{
+  // A terminal stream refuses every later push, so the queue can only shrink from here, and
+  // only a consumer shrinks it.
+  if (!_input->terminal()) { return std::nullopt; }
+  auto const& repository = *_input->repository();
+  std::size_t total      = 0;
+  for (std::size_t partition = 0; partition < repository.num_partitions(); ++partition) {
+    for (auto const batch_id : repository.get_batch_ids(partition)) {
+      // Null when a consumer popped the batch since the ids were listed.
+      auto const batch = repository.get_data_batch_by_id(batch_id, partition);
+      if (!batch) { continue; }
+      total = memory::saturating_add(total, sirius::get_batch_rows_and_bytes(*batch).bytes);
+    }
+  }
+  return std::uint64_t{total};
 }
 
 void sirius_physical_streaming_source::set_pipeline(

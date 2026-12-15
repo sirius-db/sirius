@@ -397,8 +397,10 @@ std::optional<exists_edit> match_exists_twin(duckdb::ClientContext& context,
   std::size_t paired = 0;
   for (std::size_t i = 0; i < sub.leaves.size(); ++i) {
     if (i == keys_leaf) { continue; }
+    // The aggregate's rows answer the EXISTS, so they may not lacky any the EXISTS needs.
     if (paired >= exists.leaves.size() ||
-        !flat::same_rows(context, sub.leaves[i], exists.leaves[paired])) {
+        !flat::same_rows(context, sub.leaves[i], exists.leaves[paired]) ||
+        !flat::optional_filters_covered(sub, i, exists, paired)) {
       return std::nullopt;
     }
     image[i] = paired++;

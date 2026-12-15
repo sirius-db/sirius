@@ -1,0 +1,13 @@
+[package]
+name = "sirius-plan-builder"
+version.workspace = true
+edition.workspace = true
+description = "Safe Rust bindings for constructing and inspecting Sirius plans."
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+sirius-sys.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

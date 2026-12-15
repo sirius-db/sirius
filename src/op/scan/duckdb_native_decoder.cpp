@@ -19,6 +19,7 @@
 #include "cuda/scan/gpu_decode_strings.cuh"
 #include "cuda/scan/gpu_native_decode.cuh"
 #include "cudf/cudf_utils.hpp"
+#include "helper/numeric_narrowing.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/scan/duckdb_block_layout.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
@@ -241,13 +242,6 @@ pinned_segment_bytes make_all_null_validity_bytes(duckdb::idx_t row_count)
 {
   pinned_segment_bytes out;
   out.owned_bytes.assign((static_cast<std::size_t>(row_count) + 7) / 8, 0x00);
-  if (row_count % 8 != 0) {
-    // The GPU overlays validity runs by whole-byte copy onto an all-valid
-    // mask, so the padding bits of a trailing partial byte must stay 1 or
-    // they would null the next segment's leading rows. Every other validity
-    // source (DuckDB buffers, the ROARING decode above) keeps them set.
-    out.owned_bytes.back() = static_cast<uint8_t>(0xFFu << (row_count % 8));
-  }
   out.host_ptr = out.owned_bytes.data();
   out.bytes    = out.owned_bytes.size();
   return out;
@@ -1148,8 +1142,17 @@ std::unique_ptr<cudf::table> decode_duckdb_native_split(
 
   std::vector<std::unique_ptr<cudf::column>> vc_cols;
   vc_cols.reserve(vc_inputs.size());
-  for (auto const& vc : vc_inputs) {
-    vc_cols.push_back(::sirius::cuda::scan::gpu_decode_strings_column(vc, stream, mr_ref));
+  for (std::size_t vi = 0; vi < vc_inputs.size(); ++vi) {
+    auto const ci = vc_to_final_idx[vi];
+    if (ci < scan_info.dictionary_projected.size() && scan_info.dictionary_projected[ci]) {
+      if (auto dictionary = ::sirius::cuda::scan::gpu_decode_strings_dictionary_column(
+            vc_inputs[vi], ::sirius::dictionary_carrier_max_keys_bytes, stream, mr_ref)) {
+        vc_cols.push_back(std::move(dictionary));
+        continue;
+      }
+    }
+    vc_cols.push_back(
+      ::sirius::cuda::scan::gpu_decode_strings_column(vc_inputs[vi], stream, mr_ref));
   }
 
   // Decode ARRAY child data as fixed-width columns, then wrap into LIST with offsets

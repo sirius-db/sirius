@@ -22,6 +22,8 @@
 // standard library
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace duckdb {
@@ -67,6 +69,10 @@ struct join_condition {
   std::unique_ptr<sirius::ast::node> left;
   std::unique_ptr<sirius::ast::node> right;
   comparison_type comparison{comparison_type::equal};
+
+  /// `<left> <op> <right>` with DuckDB's operator spelling; a null side shows as `?`. Not DuckDB's
+  /// join `Conditions` text, which names each side by its expression's GetName().
+  [[nodiscard]] std::string to_string() const;
 };
 
 //===----------------------------------------------------------------------===//
@@ -83,6 +89,12 @@ comparison_type from_duckdb(duckdb::ExpressionType t);
  * @brief Maps a sirius::comparison_type back to the corresponding duckdb::ExpressionType.
  */
 duckdb::ExpressionType to_duckdb(comparison_type c);
+
+/**
+ * @brief SQL spelling of a comparison operator ("=", "<=", "IS DISTINCT FROM", ...), as DuckDB's
+ *        ExpressionTypeToOperator.
+ */
+std::string_view to_string(comparison_type c);
 
 /**
  * @brief Wraps a vector of duckdb::JoinCondition into sirius::join_condition.

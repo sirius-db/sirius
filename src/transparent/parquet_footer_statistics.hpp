@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <duckdb/function/function.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 
@@ -24,11 +25,17 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
 class LogicalGet;
 }  // namespace duckdb
+
+namespace duckdb_parquet {
+class FileMetaData;
+}  // namespace duckdb_parquet
 
 namespace sirius::transparent {
 
@@ -54,9 +61,14 @@ namespace sirius::transparent {
 ///
 /// Must run before DuckDB's optimizer, from the pre-optimizer hook.
 ///
+/// \p gpu_candidate is false for a plan the caller already knows DuckDB will run. Its scans get
+/// the same statistics and row counts, but not the string sizes GPU admission reads
+/// (parquet_scan_string_sizes), which cost a search of every file's size list per column.
+///
 /// \return The number of scans given statistics.
 std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
-                                          duckdb::LogicalOperator& plan);
+                                          duckdb::LogicalOperator& plan,
+                                          bool gpu_candidate = true);
 
 /// The most footers add_parquet_footer_statistics may read for one scan; a negative limit is none.
 struct footer_read_limits {
@@ -82,6 +94,13 @@ struct footer_read_limits {
 /// are dropped lazily.
 [[nodiscard]] std::optional<std::size_t> parquet_scan_row_count(duckdb::LogicalGet const& get);
 
+/// \brief The same count for a scan that is no longer a LogicalGet: \p function_name and
+/// \p bind_data are the function name and the bind data of the LogicalGet the scan was planned
+/// from. The bind data must be that LogicalGet's own object, not a copy of it: the count is found
+/// through its file list.
+[[nodiscard]] std::optional<std::size_t> parquet_scan_row_count(
+  std::string_view function_name, duckdb::FunctionData const* bind_data);
+
 /// \brief How many values lie from the smallest to the largest that column \p column holds across
 /// all files of \p get (max - min + 1), or nullopt when the footers give it no integer range.
 /// \p get is a Parquet scan add_parquet_footer_statistics covered, a one-file scan too, and
@@ -93,11 +112,37 @@ struct footer_read_limits {
 [[nodiscard]] std::optional<std::uint64_t> parquet_scan_value_span(duckdb::LogicalGet const& get,
                                                                    std::size_t column);
 
-/// \brief Make the row count of every Parquet scan in \p plan unknown, and its value spans.
+/// \brief What Parquet footers state about the decoded size of one string column.
+struct string_size {
+  /// Decoded bytes of the column's strings, offsets excluded, in the rows counted below
+  /// (`unencoded_byte_array_data_bytes`; encoded sizes do not describe decoded strings).
+  std::uint64_t bytes = 0;
+  /// Rows of the row groups that state the column's decoded size; 0 when none does.
+  std::uint64_t rows = 0;
+
+  [[nodiscard]] bool operator==(string_size const&) const = default;
+};
+
+/// \brief The decoded string sizes the footers of a Parquet scan state, indexed by the scan's
+/// bound column (`MultiFileBindData::names`) and summed over all its files. A file or row group
+/// that states no size for a column adds nothing to it, so `rows` can be less than the scan's row
+/// count; GPU admission prices the remaining rows at the configured average. A file adds to a
+/// column only where the file itself holds a top-level `VARCHAR` of that name. The scan can read
+/// the column as another type, bound from another file, so a reader checks the scan's type too
+/// (planner::footer_string_width). Empty when no column has a size, the scan has no row count, GPU
+/// admission was not sizing queries when the scan was planned
+/// (planner::admission_estimate_needed), or the plan was already left to DuckDB. The arguments
+/// are those of parquet_scan_row_count, and the sizes are kept, copied and forgotten with the row
+/// count.
+[[nodiscard]] std::vector<string_size> parquet_scan_string_sizes(
+  std::string_view function_name, duckdb::FunctionData const* bind_data);
+
+/// \brief Make the row count of every Parquet scan in \p plan unknown, and its value spans and
+/// string sizes.
 void forget_parquet_scan_row_counts(duckdb::LogicalOperator const& plan);
 
 /// \brief Give \p to, the copy of the scan \p from in a copy of its plan, the row count of \p from
-/// and its value spans.
+/// and its value spans and string sizes.
 void copy_parquet_scan_row_count(duckdb::LogicalGet const& from, duckdb::LogicalGet const& to);
 
 /// \brief Read the footer statistics of \p paths into the cache add_parquet_footer_statistics uses,
@@ -126,9 +171,9 @@ struct cache_capacities {
 };
 /// No capacity limit.
 inline constexpr std::size_t unbounded = std::numeric_limits<std::size_t>::max();
-/// No limit on per-file statistics or on the files merged statistics refer to. An evicted
-/// per-file record is a miss at the next planning: its footer is read again, or it counts against
-/// a read limit. Merged statistics evicted for their references are merged again.
+/// Per-file records and the total number of file IDs in merged entries have no capacity limit.
+/// Evicting a per-file record can turn a hit into a miss. Evicting only a merge can require
+/// remerging retained records, not rereading their footers.
 inline constexpr cache_capacities default_cache_capacities{unbounded, 128, unbounded};
 /// The most sets of scan paths whose merged statistics are kept.
 inline constexpr std::size_t merged_statistics_cache_capacity = default_cache_capacities.merges;
@@ -154,6 +199,19 @@ std::uint64_t inspected_file_count();
 cache_capacities set_cache_capacities_for_testing(cache_capacities replacement);
 /// For tests: drop every cached statistic, merged statistic and row count.
 void clear_caches_for_testing();
+/// The decoded string size one file's footer states for each of its columns, by leaf.
+/// \p column_types are the types the Parquet reader gives the file's own columns. A column has
+/// rows only when the reader reads it as `VARCHAR` and its leaf is a top-level byte array, and
+/// only for the row groups that state its decoded size. So a byte array the reader decodes into
+/// something else (a `DECIMAL`, a `BLOB`, the one-level `repeated binary` list) has none, and
+/// neither has the leaf of a `LIST<VARCHAR>` or of a STRUCT field. Empty when the file has no row
+/// group or not one leaf per column, as with a STRUCT of several fields: the leaves then cannot
+/// be matched to columns by position.
+std::vector<string_size> parquet_string_sizes(duckdb_parquet::FileMetaData const& metadata,
+                                              std::vector<duckdb::LogicalType> const& column_types);
+/// One column's size over several files: the sum of what each states. Nothing (zero rows) when
+/// the sum overflows.
+string_size combined_string_size(std::vector<string_size> const& files);
 }  // namespace detail
 
 }  // namespace sirius::transparent

@@ -15,6 +15,7 @@
  */
 
 #include <catch.hpp>
+#include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
@@ -39,63 +40,55 @@ TEST_CASE_METHOD(DecimalIntegerCastFixture,
                  "decimal integer casts match DuckDB across strategies and destinations",
                  "[integration][gpu_execution][decimal_integer_cast]")
 {
+  auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
+  CAPTURE(strategy);
   create_cast_table(*this);
-  for (auto const* strategy : {"materialize", "ast_interpret", "ast_jit"}) {
-    run_ok("SET expression_evaluator_strategy = '" + std::string(strategy) + "';");
-    for (auto const* column : {"d9", "d18"}) {
-      for (auto const* target : {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}) {
-        compare_gpu_vs_cpu("SELECT id, CAST(" + std::string(column) + " AS " + target +
-                           ") FROM dec_cast;");
-      }
-      for (auto const* target : {"UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"}) {
-        compare_gpu_vs_cpu("SELECT id, TRY_CAST(" + std::string(column) + " AS " + target +
-                           ") FROM dec_cast;");
-      }
+  sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
+  for (auto const* column : {"d9", "d18"}) {
+    for (auto const* target : {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}) {
+      compare_gpu_vs_cpu("SELECT id, CAST(" + std::string(column) + " AS " + target +
+                         ") FROM dec_cast;");
     }
-    compare_gpu_vs_cpu("SELECT id, d18::BIGINT + 10 FROM dec_cast WHERE d9::INTEGER > 0;");
-    compare_gpu_vs_cpu("SELECT d18::INTEGER k, SUM(d9::BIGINT) FROM dec_cast GROUP BY k;");
-    compare_gpu_vs_cpu(
-      "SELECT a.id,b.id FROM dec_cast a JOIN dec_cast b ON a.d18::BIGINT IS NOT DISTINCT FROM "
-      "b.d9::BIGINT;");
+    for (auto const* target : {"UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"}) {
+      compare_gpu_vs_cpu("SELECT id, TRY_CAST(" + std::string(column) + " AS " + target +
+                         ") FROM dec_cast;");
+    }
   }
+  compare_gpu_vs_cpu("SELECT id, d18::BIGINT + 10 FROM dec_cast WHERE d9::INTEGER > 0;");
+  compare_gpu_vs_cpu("SELECT d18::INTEGER k, SUM(d9::BIGINT) FROM dec_cast GROUP BY k;");
+  compare_gpu_vs_cpu(
+    "SELECT a.id,b.id FROM dec_cast a JOIN dec_cast b ON a.d18::BIGINT IS NOT DISTINCT FROM "
+    "b.d9::BIGINT;");
 }
 
 TEST_CASE_METHOD(DecimalIntegerCastFixture,
                  "decimal integer casts check overflow after rounding",
                  "[integration][gpu_execution][decimal_integer_cast]")
 {
+  auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
+  CAPTURE(strategy);
   run_ok(
     "CREATE TABLE dec_bounds AS SELECT id, v::DECIMAL(18,2) AS v FROM "
     "(VALUES (1,127.49), (2,127.50), (3,-128.49), (4,-128.50), (5,255.49), (6,255.50), "
     "(7,-0.49), (8,-0.50), (9,NULL)) t(id,v);");
   run_ok("CHECKPOINT;");
-  for (auto const* strategy : {"materialize", "ast_interpret", "ast_jit"}) {
-    run_ok("SET expression_evaluator_strategy = '" + std::string(strategy) + "';");
-    compare_gpu_vs_cpu(
-      "SELECT id, TRY_CAST(v AS TINYINT), TRY_CAST(v AS UTINYINT) FROM dec_bounds;");
-    run_ok("SET enable_duckdb_fallback = true;");
-    auto const query = "SELECT CAST(v AS TINYINT) FROM dec_bounds;";
-    run_ok("SET gpu_execution = false;");
-    auto cpu = con->Query(query);
-    REQUIRE(cpu->HasError());
-    run_ok("SET gpu_execution = true;");
-    auto const before = sirius::test::get_transparent_execution_stats(*con);
-    auto gpu          = con->Query(query);
-    auto const after  = sirius::test::get_transparent_execution_stats(*con);
-    REQUIRE(gpu->HasError());
-    REQUIRE(gpu->GetError() == cpu->GetError());
-    REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks + 1);
-    // The cast's invalid rows select ELSE, so the GPU casts only the rows that fit.
-    compare_gpu_vs_cpu(
-      "SELECT CASE WHEN v BETWEEN -128.49 AND 127.49 THEN CAST(v AS TINYINT) ELSE 0::TINYINT END "
-      "FROM dec_bounds;");
-  }
+  sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
+  compare_gpu_vs_cpu("SELECT id, TRY_CAST(v AS TINYINT), TRY_CAST(v AS UTINYINT) FROM dec_bounds;");
+  run_ok("SET enable_duckdb_fallback = true;");
+  expect_error_matches_cpu("SELECT CAST(v AS TINYINT) FROM dec_bounds;",
+                           sirius::test::execution_path::cpu_replay);
+  // The cast's invalid rows select ELSE, so the GPU casts only the rows that fit.
+  compare_gpu_vs_cpu(
+    "SELECT CASE WHEN v BETWEEN -128.49 AND 127.49 THEN CAST(v AS TINYINT) ELSE 0::TINYINT END "
+    "FROM dec_bounds;");
 }
 
 TEST_CASE_METHOD(DecimalIntegerCastFixture,
                  "decimal128 integer casts retain precision past BIGINT",
                  "[integration][gpu_execution][parquet][decimal_integer_cast]")
 {
+  auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
+  CAPTURE(strategy);
   sirius::test::scratch_dir scratch{"decimal_integer_cast"};
   auto const path = scratch.file_literal("decimal_cast.parquet");
   run_ok(
@@ -106,11 +99,10 @@ TEST_CASE_METHOD(DecimalIntegerCastFixture,
     "TO " +
     path + " (FORMAT PARQUET);");
   auto const source = "read_parquet(" + path + ")";
-  for (auto const* strategy : {"materialize", "ast_interpret", "ast_jit"}) {
-    run_ok("SET expression_evaluator_strategy = '" + std::string(strategy) + "';");
-    compare_gpu_vs_cpu(
-      "SELECT id, v::HUGEINT, TRY_CAST(v AS BIGINT), TRY_CAST(v AS UBIGINT) FROM " + source);
-    run_ok("SET enable_duckdb_fallback = true;");
-    expect_runtime_fallback_matches_cpu("SELECT id, TRY_CAST(v AS UHUGEINT) FROM " + source);
-  }
+  sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
+  compare_gpu_vs_cpu("SELECT id, v::HUGEINT, TRY_CAST(v AS BIGINT), TRY_CAST(v AS UBIGINT) FROM " +
+                     source);
+  run_ok("SET enable_duckdb_fallback = true;");
+  expect_result_matches_cpu("SELECT id, TRY_CAST(v AS UHUGEINT) FROM " + source,
+                            sirius::test::execution_path::cpu_replay);
 }

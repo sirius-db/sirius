@@ -54,9 +54,7 @@ void sirius_physical_cte::build_pipelines(pipeline::sirius_pipeline& current,
   child_meta_pipeline.build(*children[0]);
 
   for (auto& cte_scan : cte_scans) {
-    state.cte_dependencies.insert(duckdb::make_pair(
-      cte_scan,
-      duckdb::reference<pipeline::sirius_pipeline>(*child_meta_pipeline.get_base_pipeline())));
+    state.cte_dependencies.emplace(cte_scan, *child_meta_pipeline.get_base_pipeline());
   }
 
   children[1]->build_pipelines(current, meta_pipeline);

@@ -100,7 +100,6 @@ sirius_physical_grouped_aggregate_merge::sirius_physical_grouped_aggregate_merge
                                             grouped_aggregate->has_count_distinct,
                                             grouped_aggregate->estimated_cardinality)
 {
-  child_op              = grouped_aggregate;
   _hash_partition_bytes = hash_partition_bytes;
   num_grouping_set_columns =
     grouped_aggregate->num_output_group_columns() - grouped_aggregate->group_idx.size();

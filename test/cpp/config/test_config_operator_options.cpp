@@ -76,6 +76,7 @@ TEST_CASE("absent operator options take operator_params' defaults", "[config][co
   REQUIRE(op.late_materialization_min_boundaries.get() == 4);
   REQUIRE(op.fused_scan_max_selectivity.get() == 0.35);
   REQUIRE(op.max_sort_partition_bytes.get() == 0_B);
+  REQUIRE(op.sort_sample_bytes.get() == 0_B);
   REQUIRE(op.max_broadcast_join_size.get() == 256_MiB);
   REQUIRE(op.mark_join_build_switch_ratio.get() == 8.0);
   REQUIRE(op.dynamic_filter_domain_coverage_threshold.get() == 0.9);
@@ -87,7 +88,6 @@ TEST_CASE("absent operator options take operator_params' defaults", "[config][co
                              &op.hash_partition_bytes,
                              &op.concat_batch_bytes,
                              &op.cross_join_task_bytes,
-                             &op.sort_sample_bytes,
                              &op.max_build_hash_table_bytes,
                              &op.max_build_probe_resident_bytes}) {
     INFO(option->key());
@@ -231,7 +231,7 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.hash_partition_bytes, false);
   check(op.concat_batch_bytes, false);
   check(op.cross_join_task_bytes, false);
-  check(op.sort_sample_bytes, false);
+  check(op.sort_sample_bytes, true);
   check(op.max_build_hash_table_bytes, false);
   check(op.max_build_probe_resident_bytes, false);
   check(op.max_broadcast_join_size, true);
@@ -239,6 +239,7 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.enable_dynamic_filter, true);
   check(op.enable_dynamic_filter_multi_partition, true);
   check(op.enable_dynamic_zone_map_filter, true);
+  check(op.enable_dynamic_filter_row_group_pruning, true);
   check(op.dynamic_filter_domain_coverage_threshold, true);
   check(op.dynamic_filter_inlist_max_l2_fraction, true);
   check(op.dynamic_filter_keep_threshold, true);
@@ -248,6 +249,8 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.enable_dictionary_carrier, true);
   check(op.enable_dense_count_join, true);
   check(op.enable_delim_aggregate_reuse, true);
+  check(op.enable_equal_join_sharing, true);
+  check(op.enable_subquery_aggregate_reuse, true);
   check(op.pin_table_prove_unique_keys, true);
   check(op.pin_table_unique_exact_max_bytes, true);
   check(op.enable_exists_minmax_rewrite, true);

@@ -25,7 +25,7 @@ namespace sirius {
 /**
  * @brief Identifies one execution window, i.e. one query, within a SiriusContext.
  *
- * Minted once when the window opens (`SiriusContext::StandaloneQueryScope`) and used as THE
+ * Minted by the shared window registration during `AdmittedQuery::open` and used as the
  * query identity everywhere downstream: which data repository manager the query owns, which
  * repositories its cleanup drops, its task scheduling priority, and its log/telemetry
  * correlation key.

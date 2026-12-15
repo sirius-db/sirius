@@ -21,6 +21,7 @@
 
 // standard library
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace sirius::ast {
@@ -74,6 +75,8 @@ class case_expr {
   bool eager = false;
 
   std::size_t cudf_ast_op_count() const;
+  /// Display text shaped like DuckDB's Expression::ToString.
+  [[nodiscard]] std::string to_string() const;
 
  private:
   sirius::logical_type return_type_;

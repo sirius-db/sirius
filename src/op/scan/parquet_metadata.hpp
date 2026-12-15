@@ -54,12 +54,14 @@ class parquet_metadata final : public cucascade::io::io_object_metadata,
                    std::vector<uint8_t> original_schema              = {},
                    std::string arrow_schema                          = {},
                    std::vector<uint8_t> original_logical_annotations = {},
-                   std::string built_for_identity                    = {})
+                   std::string built_for_identity                    = {},
+                   std::vector<uint8_t> original_required_fields     = {})
     : encryption_evidence(encryption),
       original_schema(std::move(original_schema)),
       arrow_schema(std::move(arrow_schema)),
       original_logical_annotations(std::move(original_logical_annotations)),
       built_for_identity(std::move(built_for_identity)),
+      original_required_fields(std::move(original_required_fields)),
       _file_metadata(std::move(file_metadata)),
       _footer_byte_len(footer_byte_len)
   {
@@ -83,6 +85,8 @@ class parquet_metadata final : public cucascade::io::io_object_metadata,
   std::vector<uint8_t> const original_logical_annotations;
   // Captured by the producer before reading the footer; never re-labelled on a cache hit.
   std::string const built_for_identity;
+  // One byte per raw SchemaElement, before cuDF normalizes field repetition.
+  std::vector<uint8_t> const original_required_fields;
 
  private:
   std::shared_ptr<cudf::io::parquet::FileMetaData const> _file_metadata;

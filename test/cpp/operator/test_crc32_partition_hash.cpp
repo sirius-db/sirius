@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "op/partition/crc32_partition_hash.hpp"
 
 #include <cudf/column/column.hpp>
@@ -154,7 +155,8 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& value
              offsets.size() * sizeof(cudf::size_type),
              cudaMemcpyHostToDevice);
 
-  rmm::device_buffer chars_buf(static_cast<std::size_t>(total), test_stream(), test_mr());
+  auto chars_buf =
+    sirius::make_column_data_buffer(static_cast<std::size_t>(total), test_stream(), test_mr());
   if (total > 0) {
     cudaMemcpy(chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice);
   }
@@ -164,8 +166,11 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& value
   cudf::size_type null_count = 0;
   if (!valid.empty()) { null_mask = make_mask(valid, null_count); }
 
-  return cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), null_count, std::move(null_mask));
+  return cudf::make_strings_column(n,
+                                   std::move(offsets_col),
+                                   sirius::strings_data_buffer(std::move(chars_buf)),
+                                   null_count,
+                                   std::move(null_mask));
 }
 
 std::vector<uint32_t> run_gpu(cudf::table_view const& keys,

@@ -169,3 +169,29 @@ TEST_CASE("registry: clear drops every manager", "[repository_registry]")
   // After clear the ids are free again, so teardown followed by reuse is legal.
   CHECK_NOTHROW(registry.create_for_query(kQueryA));
 }
+
+TEST_CASE("registry: a spill order lives and dies with its query's manager",
+          "[repository_registry]")
+{
+  data_repository_manager_registry registry;
+  auto const order = std::make_shared<const data_repository_manager_registry::spill_order_fn>(
+    [](std::vector<data_repository_manager_registry::repository_type*>&) {});
+
+  // No manager: nothing to order, so the order is dropped.
+  registry.set_spill_order(kQueryA, order);
+  CHECK(registry.get_spill_order(kQueryA) == nullptr);
+
+  registry.create_for_query(kQueryA);
+  CHECK(registry.get_spill_order(kQueryA) == nullptr);
+  registry.set_spill_order(kQueryA, order);
+  CHECK(registry.get_spill_order(kQueryA) == order);
+
+  registry.erase(kQueryA);
+  CHECK(registry.get_spill_order(kQueryA) == nullptr);
+  registry.create_for_query(kQueryA);
+  CHECK(registry.get_spill_order(kQueryA) == nullptr);
+
+  registry.set_spill_order(kQueryA, order);
+  registry.clear();
+  CHECK(registry.get_spill_order(kQueryA) == nullptr);
+}

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "description": "NVIDIA PTX compiler static redistributable, which static NVRTC and static nvJitLink link.",
+  "license": "LicenseRef-Proprietary",
+  "name": "nvptxcompiler",
+  "supports": "linux",
+  "version": "13.5.37"
+}

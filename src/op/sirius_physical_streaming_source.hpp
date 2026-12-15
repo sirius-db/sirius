@@ -22,6 +22,7 @@
 
 #include <cucascade/data/data_repository.hpp>
 
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -49,6 +50,29 @@ class sirius_physical_streaming_source : public sirius_physical_operator {
     std::set<exec::sender_id_t> expected_senders,
     std::shared_ptr<sirius::transparent::read_view_registry> read_views = nullptr,
     scan::scan_contract_id contract_id                                  = 0);
+
+  /// The row count the fragment declared for this stream, summed over its senders
+  /// (`exec::stream_input_binding::estimated_rows`), or nullopt when it declared none. Set once
+  /// by the plan generator and read by GPU admission (planner/gpu_admission.hpp), which sizes
+  /// the stream from it only while the stream is still open (see closed_input_bytes).
+  /// `estimated_cardinality` cannot stand in: DuckDB plans an undeclared stream as one row, so
+  /// it does not say whether a count was declared.
+  void set_declared_rows(std::optional<std::uint64_t> rows) noexcept { _declared_rows = rows; }
+  [[nodiscard]] std::optional<std::uint64_t> declared_rows() const noexcept
+  {
+    return _declared_rows;
+  }
+
+  /// The decoded bytes of the batches queued on this stream, once no more can arrive: every
+  /// expected sender has closed it, or an error ended it. nullopt while a sender is still open.
+  /// Each batch reports its own size (`get_uncompressed_data_size_in_bytes()`), in whichever
+  /// memory tier it is, so this is the stream's real size and not an estimate. Saturates.
+  ///
+  /// GPU admission sizes a closed stream from this. A fragment's streams are all closed by
+  /// then: `exec::streaming_fragment::run()` refuses to start while an input is open. Reads
+  /// the queue without popping it; takes a read lock on each batch in turn, which waits while
+  /// another thread holds that batch exclusively (a spill to another tier).
+  [[nodiscard]] std::optional<std::uint64_t> closed_input_bytes() const;
 
   [[nodiscard]] scan::bound_table_scan const& scan_contract() const;
   [[nodiscard]] scan::scan_contract_id contract_id() const noexcept { return _contract_id; }
@@ -113,6 +137,7 @@ class sirius_physical_streaming_source : public sirius_physical_operator {
   std::shared_ptr<exec::batch_stream> _input;
   std::shared_ptr<sirius::transparent::read_view_registry> _read_views;
   scan::scan_contract_id _contract_id = 0;
+  std::optional<std::uint64_t> _declared_rows;
 };
 
 }  // namespace sirius::op

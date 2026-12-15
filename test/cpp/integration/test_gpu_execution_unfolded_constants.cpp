@@ -19,6 +19,7 @@
 // operands are all constants. These tests check that such calls run on the GPU and match the CPU.
 
 #include <catch.hpp>
+#include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
 #include <algorithm>
@@ -45,14 +46,11 @@ class UnfoldedConstantsFixture : public sirius::test::GpuExecutionFixture {
     run_ok("CHECKPOINT;");
   }
 
-  /// Requires that DuckDB's optimized plan no longer contains the coalesce, so @p query reaches the
+  /// Requires that DuckDB's physical plan no longer contains the coalesce, so @p query reaches the
   /// GPU with an all-constant call.
   void require_coalesce_removed(std::string const& query)
   {
-    auto result = con->Query("EXPLAIN " + query);
-    REQUIRE(result);
-    REQUIRE_FALSE(result->HasError());
-    auto plan = result->ToString();
+    auto plan = cpu_plan_text(query);
     std::transform(plan.begin(), plan.end(), plan.begin(), [](unsigned char c) {
       return static_cast<char>(std::tolower(c));
     });
@@ -63,12 +61,11 @@ class UnfoldedConstantsFixture : public sirius::test::GpuExecutionFixture {
   {
     CAPTURE(query);
     require_coalesce_removed(query);
-    for (auto const* strategy : {"materialize", "ast_interpret", "ast_jit"}) {
+    for (auto const strategy : sirius::all_expression_evaluator_strategies) {
       CAPTURE(strategy);
-      run_ok(std::string("SET expression_evaluator_strategy = '") + strategy + "';");
+      sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
       compare_gpu_vs_cpu(query);
     }
-    run_ok("SET expression_evaluator_strategy = 'ast_interpret';");
   }
 };
 
@@ -78,6 +75,8 @@ TEST_CASE_METHOD(UnfoldedConstantsFixture,
                  "date part of a constant left by coalesce simplification",
                  "[integration][gpu_execution][unfolded_constants]")
 {
+  // The unoptimized plan still contains COALESCE when EXPLAIN shows all plans.
+  run_ok("SET explain_output = 'all';");
   // Fuzz finding 010-gpu_error-5f584789. Without `i` the scan projects no columns.
   compare_all_strategies(
     "SELECT month(coalesce(DATE '2020-02-01', CASE WHEN s LIKE '%a%' THEN DATE '2000-12-05'"

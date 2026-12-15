@@ -44,6 +44,9 @@
 #include "cuda/scan/gpu_decode_bitpacking.cuh"
 #include "cuda/scan/gpu_decode_rle.cuh"
 #include "cuda/scan/gpu_native_decode.cuh"
+#include "cuda/scan/validity_overlay.cuh"
+#include "cudf/bitmask_buffer.hpp"
+#include "cudf/column_data_buffer.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
@@ -387,102 +390,12 @@ void dispatch_data_run(gpu_codec_run const& run,
 }
 
 //===----------------------------------------------------------------------===//
-// Validity decode.
-//
-// Only UNCOMPRESSED is supported here. DuckDB does encode validity with
-// other codecs (e.g. ROARING bitmaps), but those are decoded host-side
-// upstream and arrive at this dispatcher as plain validity bytes.
-//===----------------------------------------------------------------------===//
-
-void dispatch_validity_run(gpu_codec_run const& run,
-                           uint8_t* d_mask,
-                           ::cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr)
-{
-  if (run.codec != duckdb::CompressionType::COMPRESSION_UNCOMPRESSED) {
-    throw std::runtime_error("gpu_decode_table: viability invariant violated — validity codec " +
-                             std::to_string(static_cast<int>(run.codec)) + " not implemented");
-  }
-
-  std::vector<void const*> h_src;
-  std::vector<void*> h_dst;
-  std::vector<size_t> h_sizes;
-  h_src.reserve(run.segments.size());
-  h_dst.reserve(run.segments.size());
-  h_sizes.reserve(run.segments.size());
-  for (auto const& seg : run.segments) {
-    if (seg.row_count == 0) continue;
-    if (seg.row_offset % 8 != 0) {
-      throw std::runtime_error("gpu_decode_table: validity row_offset (" +
-                               std::to_string(seg.row_offset) + ") not byte-aligned");
-    }
-    auto const bytes = ::cuda::ceil_div(seg.row_count, 8);
-    if (seg.bytes_size < bytes) {
-      throw std::runtime_error("gpu_decode_table: validity segment bytes_size (" +
-                               std::to_string(seg.bytes_size) + ") < required " +
-                               std::to_string(bytes));
-    }
-    h_src.push_back(static_cast<void const*>(seg.d_bytes));
-    h_dst.push_back(static_cast<void*>(d_mask + seg.row_offset / 8));
-    h_sizes.push_back(bytes);
-  }
-
-  auto const n_live_segments = h_src.size();
-  //===----------0 live segments----------===//
-  if (n_live_segments == 0) return;
-
-  //===----------1 live segment----------===//
-  if (n_live_segments == 1) {
-    RMM_CUDA_TRY(
-      cudaMemcpyAsync(h_dst[0], h_src[0], h_sizes[0], cudaMemcpyDeviceToDevice, stream.get()));
-    return;
-  }
-
-  //===---------->1 live segments----------===//
-  rmm::device_uvector<void const*> d_src(n_live_segments, stream, mr);
-  rmm::device_uvector<void*> d_dst(n_live_segments, stream, mr);
-  rmm::device_uvector<size_t> d_sizes(n_live_segments, stream, mr);
-  RMM_CUDA_TRY(cudaMemcpyAsync(d_src.data(),
-                               h_src.data(),
-                               n_live_segments * sizeof(void const*),
-                               cudaMemcpyHostToDevice,
-                               stream.get()));
-  RMM_CUDA_TRY(cudaMemcpyAsync(d_dst.data(),
-                               h_dst.data(),
-                               n_live_segments * sizeof(void*),
-                               cudaMemcpyHostToDevice,
-                               stream.get()));
-  RMM_CUDA_TRY(cudaMemcpyAsync(d_sizes.data(),
-                               h_sizes.data(),
-                               n_live_segments * sizeof(size_t),
-                               cudaMemcpyHostToDevice,
-                               stream.get()));
-
-  size_t tmp_bytes = 0;
-  RMM_CUDA_TRY(cub::DeviceMemcpy::Batched(nullptr,
-                                          tmp_bytes,
-                                          d_src.data(),
-                                          d_dst.data(),
-                                          d_sizes.data(),
-                                          static_cast<int64_t>(n_live_segments),
-                                          stream.get()));
-  rmm::device_buffer d_tmp(tmp_bytes, stream, mr);
-  RMM_CUDA_TRY(cub::DeviceMemcpy::Batched(d_tmp.data(),
-                                          tmp_bytes,
-                                          d_src.data(),
-                                          d_dst.data(),
-                                          d_sizes.data(),
-                                          static_cast<int64_t>(n_live_segments),
-                                          stream.get()));
-}
-
-//===----------------------------------------------------------------------===//
 // Per-column decode helpers.
 //===----------------------------------------------------------------------===//
 
 /// Allocates the column's data buffer, validates type metadata, and runs
 /// every codec_run in `col.data` into the buffer.
-rmm::device_buffer decode_column_data(gpu_column_decode_input const& col,
+column_data_buffer decode_column_data(gpu_column_decode_input const& col,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
@@ -502,8 +415,8 @@ rmm::device_buffer decode_column_data(gpu_column_decode_input const& col,
   auto type_size = static_cast<uint32_t>(cudf::size_of(col.out_type));
   validate_segment_bounds(col.data, col.total_rows, "data");
 
-  rmm::device_buffer data_buf(size_t{col.total_rows} * type_size, stream, mr);
-  auto* d_output = static_cast<uint8_t*>(data_buf.data());
+  auto data_buf  = make_column_data_buffer(size_t{col.total_rows} * type_size, stream, mr);
+  auto* d_output = reinterpret_cast<uint8_t*>(data_buf.data());
   for (auto const& run : col.data) {
     dispatch_data_run(run, d_output, col.out_type, type_size, stream, mr);
   }
@@ -528,12 +441,17 @@ auto decode_column_validity(gpu_column_decode_input const& col,
 
   // create_null_mask gives us a buffer pre-filled with all-1s, sized to
   // cudf's bitmask layout (Arrow-compatible 64-byte padding). Validity
-  // segments overwrite specific byte ranges below; rows no segment covers
+  // segments overwrite their own row ranges below; rows no segment covers
   // remain implicitly valid.
   auto null_mask = cudf::create_null_mask(
     static_cast<cudf::size_type>(col.total_rows), cudf::mask_state::ALL_VALID, stream, mr);
   for (auto const& run : col.validity) {
-    dispatch_validity_run(run, reinterpret_cast<uint8_t*>(null_mask.data()), stream, mr);
+    overlay_validity_run(run,
+                         static_cast<cudf::bitmask_type*>(null_mask.data()),
+                         col.total_rows,
+                         "gpu_decode_table",
+                         stream,
+                         mr);
   }
   return null_mask;
 }
@@ -570,8 +488,8 @@ std::unique_ptr<cudf::table> gpu_decode_table(std::vector<gpu_column_decode_inpu
                              ") > cudf::size_type max");
   }
 
-  std::vector<rmm::device_buffer> data_bufs;
-  std::vector<decltype(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED))> null_masks;
+  std::vector<column_data_buffer> data_bufs;
+  std::vector<sirius::bitmask_buffer> null_masks;
   data_bufs.reserve(num_cols);
   null_masks.reserve(num_cols);
   for (size_t ci = 0; ci < num_cols; ++ci) {

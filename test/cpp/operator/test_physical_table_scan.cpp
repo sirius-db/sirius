@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "filter_set_test_utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "operator_test_utils.hpp"
@@ -525,4 +526,68 @@ TEST_CASE("sirius_physical_table_scan fails closed for an untranslatable pushed-
   CHECK_THROWS_WITH(
     table_scan.execute(pipelineable_operator_data(inputs), cudf::get_default_stream()),
     Catch::Matchers::ContainsSubstring("cannot evaluate pushed-down predicate"));
+}
+
+TEST_CASE(
+  "sirius_physical_table_scan raises for an overflow in a pushed-down filter only on a "
+  "row that no other filter excludes",
+  "[physical_table_scan][table_filter][nvrtc_jit][sql_errors][filter_set]")
+{
+  auto memory_manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space         = memory_manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+
+  // The filter of column 0 overflows on row 1, and comes first in the scan's predicate.
+  auto const excluded = GENERATE(true, false);
+  CAPTURE(excluded);
+  std::vector<int64_t> cast_values{100, beyond_integer, 7};
+  std::vector<int32_t> small_values{1, excluded ? 5 : 1, 1};
+  auto input_batch = make_two_column_batch<int64_t, int32_t>(
+    *space, cast_values, small_values, cudf::type_id::INT32, std::nullopt);
+
+  auto table_filters = duckdb::make_uniq<duckdb::TableFilterSet>();
+  table_filters->SetFilterByColumnIndex(
+    duckdb::ProjectionIndex(0),
+    duckdb::make_uniq<duckdb::ExpressionFilter>(narrowing_cast_is_100(0)));
+  table_filters->SetFilterByColumnIndex(duckdb::ProjectionIndex(1),
+                                        duckdb::make_uniq<duckdb::ExpressionFilter>(is_below_2(0)));
+  duckdb::vector<duckdb::LogicalType> types{duckdb::LogicalType::BIGINT,
+                                            duckdb::LogicalType::INTEGER};
+  duckdb::vector<duckdb::ColumnIndex> column_ids{duckdb::ColumnIndex(0), duckdb::ColumnIndex(1)};
+  duckdb::vector<duckdb::idx_t> projection_ids{0, 1};
+  duckdb::vector<std::string> names{"cast_col", "small_col"};
+  duckdb::vector<duckdb::Value> parameters;
+  duckdb::virtual_column_map_t virtual_columns;
+  duckdb::TableFunction table_function("test_scan", {}, nullptr, nullptr);
+
+  sirius_physical_table_scan table_scan(sirius::from_duckdb_vec(types),
+                                        duckdb::BoundTableFunction(table_function),
+                                        nullptr,
+                                        sirius::from_duckdb_vec(types),
+                                        std::move(column_ids),
+                                        std::move(projection_ids),
+                                        std::move(names),
+                                        std::move(table_filters),
+                                        cast_values.size(),
+                                        duckdb::ExtraOperatorInfo(),
+                                        std::move(parameters),
+                                        std::move(virtual_columns),
+                                        /*projected_output_count=*/types.size());
+  table_scan.set_pipeline(make_nvrtc_jit_pipeline());
+  std::vector<std::shared_ptr<cucascade::data_batch>> inputs{input_batch};
+
+  if (excluded) {
+    auto outputs =
+      table_scan.execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
+    auto const& batches =
+      dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches();
+    REQUIRE(batches.size() == 1);
+    auto out_view = sirius::get_cudf_table_view(*batches[0]);
+    CHECK(copy_column_to_host<int64_t>(out_view.column(0)) == std::vector<int64_t>{100});
+    CHECK(copy_column_to_host<int32_t>(out_view.column(1)) == std::vector<int32_t>{1});
+  } else {
+    CHECK_THROWS_WITH(
+      table_scan.execute(pipelineable_operator_data(inputs), cudf::get_default_stream()),
+      Catch::Matchers::ContainsSubstring(narrowing_cast_site));
+  }
 }

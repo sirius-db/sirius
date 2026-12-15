@@ -38,9 +38,12 @@
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/storage_manager.hpp"
+#include "exchange/distributed_session.hpp"
+#include "exchange/exchange_service.hpp"
 #include "expression/ast/utils.hpp"
 #include "expression/function_id.hpp"
 #include "helper/type_conversions.hpp"
+#include "io/path_utils.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "log/logging.hpp"
 #include "memory/runtime_stream_pool.hpp"
@@ -69,6 +72,7 @@
 #include "op/sirius_physical_passthrough_sink.hpp"
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_result_collector.hpp"
+#include "op/sirius_physical_sort_key_sample.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
@@ -81,9 +85,11 @@
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
+#include "planner/gpu_scan_leaf.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
+#include "planner/sirius_plan_sort_exchange.hpp"
 #include "planner/sirius_plan_window.hpp"
 #include "planner/substrait_scan_ranges.hpp"
 #include "scan_manager/preparation_ledger.hpp"
@@ -153,28 +159,65 @@ std::vector<std::string> resolve_parquet_scan_file_paths(
   return {};
 }
 
+bool is_iceberg_row_lineage_column(duckdb::column_t id, duckdb::TableColumn const& column)
+{
+  // The extension gives `_row_id` the row-id column id and the other an id of its own.
+  return column.type == duckdb::LogicalType::BIGINT &&
+         column.name.GetIdentifierName() ==
+           (id == duckdb::COLUMN_IDENTIFIER_ROW_ID ? "_row_id" : "_last_updated_sequence_number");
+}
+
+op::scan::bound_row_lineage bound_file_row_lineage(duckdb::FunctionData const* bind_data)
+{
+  using lineage     = std::optional<op::scan::file_row_lineage>;
+  auto const* bound = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data);
+  if (bound == nullptr || !bound->file_list)
+    throw std::invalid_argument("the scan has no bound file list");
+  op::scan::bound_row_lineage by_path;
+  for (auto const& file : bound->file_list->GetAllFiles()) {
+    auto const fail = [&](char const* what) {
+      throw std::invalid_argument("data file '" + file.path + "' " + what);
+    };
+    // Absent or NULL reads as "not set"; anything but a non-negative integer proves nothing.
+    auto const number = [&](char const* key) -> std::optional<int64_t> {
+      auto const found = file.extended_info->options.find(key);
+      if (found == file.extended_info->options.end() || found->second.IsNull()) return std::nullopt;
+      auto const value = found->second.type().IsIntegral()
+                           ? found->second.DefaultTryCastAs(duckdb::LogicalType::BIGINT)
+                           : std::nullopt;
+      if (!value || value->GetValue<int64_t>() < 0)
+        fail("has a row-lineage property that is not a non-negative integer");
+      return value->GetValue<int64_t>();
+    };
+    if (!file.extended_info) fail("has no Iceberg file properties");
+    // 0 is the extension's mode for a committed file: a stored value, else an inherited one.
+    if (number("row_lineage_mode") != 0) fail("does not read committed row lineage");
+    lineage entry;
+    if (auto const first_row_id = number("first_row_id")) {
+      auto const sequence_number = number("sequence_number");
+      if (!sequence_number) fail("has a first row id and no data sequence number");
+      entry = op::scan::file_row_lineage{*first_row_id, *sequence_number};
+    }
+    if (auto const [seen, inserted] = by_path.emplace(file.path, entry);
+        !inserted && seen->second != entry)
+      fail("is listed with two row lineages");
+  }
+  return by_path;
+}
+
 namespace {
 std::atomic<uint64_t> next_standalone_plan_generation{1};
 
-std::string_view bare_path(std::string_view path)
-{
-  return path.starts_with("file://") ? path.substr(7) : path;
-}
-
+// @p selected_paths without a `file:` scheme: stripped by the caller once, which
+// names_data_file() would otherwise do for every descriptor and path.
 bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry const& descriptor,
-                                      std::vector<std::string> const& selected_paths)
+                                      std::vector<std::string> const& selected_paths,
+                                      std::unordered_set<std::string> const& exact_data_files)
 {
-  auto const target = bare_path(descriptor.referenced_data_file);
-  for (auto const& selected : selected_paths) {
-    auto const path = bare_path(selected);
-    if (target == path) return true;
-    auto const longer  = target.size() >= path.size() ? target : path;
-    auto const shorter = target.size() >= path.size() ? path : target;
-    if (!shorter.empty() && longer.ends_with(shorter) && longer.size() > shorter.size() &&
-        longer[longer.size() - shorter.size() - 1] == '/')
-      return true;
-  }
-  return false;
+  auto const target = sirius::io::strip_file_scheme(descriptor.referenced_data_file);
+  return std::ranges::any_of(selected_paths, [&](auto const& selected) {
+    return sirius::op::scan::names_data_file(target, selected, exact_data_files);
+  });
 }
 
 uint64_t reserve_standalone_plan_generation()
@@ -250,17 +293,19 @@ void attach_byte_ranges(sirius::op::scan::parquet_ingestible_table_info& info,
   // whole-file read.
   static constexpr std::pair<std::uint64_t, std::uint64_t> kOwnsNothing{
     std::numeric_limits<std::uint64_t>::max(), 0};
-  info.resolved_file_ranges.assign(info.resolved_file_paths.size(), {});
+  std::vector<std::vector<sirius::planner::scan_byte_range>> splits(
+    info.resolved_file_paths.size());
   std::set<std::string> claimed;
   for (std::size_t i = 0; i < info.resolved_file_paths.size(); ++i) {
     auto const& path = info.resolved_file_paths[i];
     if (!ranges.has(path)) { continue; }
     if (claimed.insert(path).second) {
-      info.resolved_file_ranges[i] = ranges.claim(path);
+      splits[i] = ranges.claim(path);
     } else {
-      info.resolved_file_ranges[i] = {kOwnsNothing};
+      splits[i] = {kOwnsNothing};
     }
   }
+  info.set_splits(std::move(info.resolved_file_paths), std::move(splits));
 }
 
 //! Fill the parquet bind data from a TABLE_SCAN. Split out from
@@ -285,6 +330,12 @@ void populate_parquet_schema(sirius::op::scan::parquet_ingestible_table_info& ou
       kind = sirius::op::scan::scan_plan::parquet_virtual_column_kind::FILE_INDEX;
     } else if (column_id == duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
       kind = sirius::op::scan::scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
+    } else if (scan_op.function.GetName() == "iceberg_scan" &&
+               is_iceberg_row_lineage_column(column_id, column)) {
+      kind =
+        column_id == duckdb::COLUMN_IDENTIFIER_ROW_ID
+          ? sirius::op::scan::scan_plan::parquet_virtual_column_kind::ROW_ID
+          : sirius::op::scan::scan_plan::parquet_virtual_column_kind::LAST_UPDATED_SEQUENCE_NUMBER;
     }
     info->virtual_columns.push_back(sirius::op::scan::bound_virtual_column{
       column_id, column.name.GetIdentifierName(), sirius::from_duckdb(column.type), kind});
@@ -335,6 +386,27 @@ void populate_parquet_schema(sirius::op::scan::parquet_ingestible_table_info& ou
   }
 }
 
+//! The size the bound file list holds for each of @p paths: a glob lists a file with the size
+//! its directory entry had. Empty when the list is not @p paths, file by file; nullopt for a
+//! file listed without a size.
+std::vector<std::optional<std::uint64_t>> listed_file_bytes(duckdb::FunctionData const* bind_data,
+                                                            std::vector<std::string> const& paths)
+{
+  auto const* multi_file_bind = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data);
+  if (multi_file_bind == nullptr || !multi_file_bind->file_list) { return {}; }
+  auto const files = multi_file_bind->file_list->GetAllFiles();
+  if (files.size() != paths.size()) { return {}; }
+  std::vector<std::optional<std::uint64_t>> bytes(files.size());
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    if (files[i].path != paths[i]) { return {}; }
+    duckdb::idx_t size = 0;
+    if (files[i].extended_info && files[i].extended_info->TryGetOption("file_size", size)) {
+      bytes[i] = size;
+    }
+  }
+  return bytes;
+}
+
 void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info& out,
                                  sirius::op::sirius_physical_table_scan& scan_op,
                                  const sirius::operator_params& op_params,
@@ -361,7 +433,35 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    assign_files_to_rank(*info, std::move(resolved_file_paths), op_params);
+    auto listed_bytes = op_params.distributed()
+                          ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
+                          : std::vector<std::optional<std::uint64_t>>{};
+    auto const scans  = op_params.distributed()
+                          ? context.registered_state->Get<plan_scans>(plan_scans::kStateKey)
+                          : nullptr;
+    try {
+      assign_files_to_worker(
+        *info, std::move(resolved_file_paths), op_params, listed_bytes, scans.get());
+    } catch (sirius::invalid_input_exception const& e) {
+      // This worker's file list is not the one of the plan's description, or a file cannot be
+      // sized. The other workers may already wait for this worker in the all-gather of
+      // descriptions, and this worker never numbers the query, so nothing else would tell
+      // them. Not while the plan is only
+      // described: no peer was sent the number, and the abort would fail the read that the
+      // gateway then runs under it.
+      auto const sirius_ctx =
+        op_params.distributed_query_id != 0 && !(scans && scans->describing)
+          ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+          : nullptr;
+      if (sirius_ctx) {
+        try {
+          sirius_ctx->get_exchange_service(op_params)->abort(op_params.distributed_query_id,
+                                                             e.what());
+        } catch (...) {  // best effort: the failure itself goes on
+        }
+      }
+      throw;
+    }
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
@@ -445,6 +545,23 @@ void widen_scan_for_equality_keys(sirius::op::scan::parquet_ingestible_table_inf
 }
 
 namespace {
+
+//! Runs @p read, which reads a scan's position deletes. One whose data files cannot be decided
+//! declines the scan under its own reason.
+template <typename Read>
+auto reading_position_deletes(duckdb::SiriusContext& sirius_ctx,
+                              sirius::op::scan::scan_contract_id contract,
+                              Read const& read)
+{
+  using namespace sirius::op::scan;
+  try {
+    return read();
+  } catch (position_order_error const& error) {
+    sirius_ctx.record_semantic_decline(verdict_reason::iceberg_position_order);
+    throw scan_verdict_declined(std::string("iceberg_scan declines the GPU path: ") + error.what(),
+                                {{contract, verdict_reason::iceberg_position_order}});
+  }
+}
 
 //! Load a scan's delete payload. Equality-delete tables are built here, at plan time, once for
 //! each GPU the query can be admitted to: on its device, from its memory space, on one of its
@@ -532,6 +649,31 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
   if (scan_op.prepared_iceberg_info) return std::move(scan_op.prepared_iceberg_info);
   auto info = std::make_unique<sirius::op::scan::iceberg_ingestible_table_info>();
   populate_parquet_table_info(*info, scan_op, op_params, context);
+  bool const reads_row_lineage =
+    std::any_of(info->column_ids.begin(), info->column_ids.end(), [&](auto const& id) {
+      return id.HasPrimaryIndex() &&
+             std::any_of(
+               info->virtual_columns.begin(), info->virtual_columns.end(), [&](auto const& v) {
+                 return v.column_id == id.GetPrimaryIndex() && v.kind &&
+                        sirius::op::scan::scan_plan::is_row_lineage(*v.kind);
+               });
+    });
+  if (reads_row_lineage) {
+    // The plan gate read the lineage of every bound file; this scan takes its own files'.
+    if (!scan_op.row_lineage) {
+      throw duckdb::InternalException(
+        "iceberg_scan reached lowering without the row lineage it reads");
+    }
+    auto const lineage = std::move(*scan_op.row_lineage);
+    scan_op.row_lineage.reset();
+    info->resolved_file_lineage.reserve(info->resolved_file_paths.size());
+    for (auto const& path : info->resolved_file_paths) {
+      auto const found = lineage.find(path);
+      if (found == lineage.end())
+        throw std::invalid_argument("data file '" + path + "' is not in the bound file list");
+      info->resolved_file_lineage.push_back(found->second);
+    }
+  }
   if (iceberg_table_schema_has_field_ids(scan_op.bind_data.get())) {
     auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(scan_op.bind_data.get());
     D_ASSERT(bind != nullptr);
@@ -607,8 +749,10 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
   if (info->field_mapping_requirements)
     info->files_without_partition_values =
       sirius::op::scan::iceberg_files_without_partition_values(context, inventory);
-  auto discovery =
-    sirius::op::scan::discover_from_manifests(context, info->table_path, std::move(inventory));
+  auto discovery = reading_position_deletes(*sirius_ctx, scan_op.contract_id, [&] {
+    return sirius::op::scan::discover_from_manifests(
+      context, info->table_path, std::move(inventory));
+  });
   // Deletion vectors and equality-delete files are opened by path after this. Install the
   // credential this statement resolves for them now, as for the data files. A caller that
   // takes the discovery prunes the vectors to the files it scans first and installs theirs
@@ -623,10 +767,13 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
       plan_s3_config(*info, file.file_path, context, *sirius_ctx);
     }
   }
-  if (supplied_discovery)
+  if (supplied_discovery) {
     *supplied_discovery = std::move(discovery);
-  else
-    info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *info, discovery);
+  } else {
+    info->delete_data = reading_position_deletes(*sirius_ctx, scan_op.contract_id, [&] {
+      return load_scan_delete_payload(context, *sirius_ctx, *info, discovery);
+    });
+  }
   auto const delete_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - delete_started)
                                 .count();
@@ -711,9 +858,15 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     // descriptors that belong to the final file list so unsupported sidecars cannot reject or
     // later get opened by an otherwise valid plan.
     auto& descriptors = c.discovery->deletion_vector_entries;
-    std::erase_if(descriptors, [&](auto const& dv) {
-      return !descriptor_targets_selected_file(dv, c.info->resolved_file_paths);
-    });
+    if (!descriptors.empty()) {
+      std::vector<std::string> selected;
+      selected.reserve(c.info->resolved_file_paths.size());
+      for (auto const& path : c.info->resolved_file_paths)
+        selected.push_back(sirius::io::strip_file_scheme(path));
+      std::erase_if(descriptors, [&](auto const& dv) {
+        return !descriptor_targets_selected_file(dv, selected, c.discovery->exact_data_files);
+      });
+    }
     uint64_t total = 0;
     for (auto const& dv : descriptors) {
       // Only the vectors that survived the pruning are opened, so only they get a credential.
@@ -900,7 +1053,9 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     if (!c.info->deferred) {
       duckdb::SiriusContext::InternalQueryGuard guard(context);
       auto started        = std::chrono::steady_clock::now();
-      c.info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
+      c.info->delete_data = reading_position_deletes(*sirius_ctx, c.scan->contract_id, [&] {
+        return load_scan_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
+      });
       auto us             = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - started)
                   .count();
@@ -969,6 +1124,7 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
       t = scan_op.returned_types.at(col_idx.GetPrimaryIndex());
     }
     info->projected_types.push_back(t);
+    info->dictionary_projected.push_back(scan_op.carries_source_dictionary(k));
   }
 
   // Filters drive row-group pruning in the metadata walk and post-decode filtering.
@@ -981,6 +1137,33 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
   return info;
 }
 
+gpu_scan_leaf_spec leaf_spec_of(const sirius::op::sirius_physical_table_scan& scan)
+{
+  gpu_scan_leaf_spec spec;
+  spec.types                 = scan.types;
+  spec.duckdb_types          = scan.duckdb_types;
+  spec.estimated_cardinality = scan.estimated_cardinality;
+  spec.contract_id           = scan.contract_id;
+  spec.read_views            = scan.read_views;
+  spec.dynamic_filters       = scan.sirius_dynamic_filters;
+  if (scan.has_physical_overrides()) { spec.physical_types = scan.get_physical_types(); }
+  spec.host_export_available = scan.host_export_available;
+  return spec;
+}
+
+void add_admission_hint(gpu_scan_leaf_spec& spec,
+                        const sirius::op::sirius_physical_table_scan& scan,
+                        const sirius::operator_params& op_params,
+                        duckdb::ClientContext& context)
+{
+  // Admission runs after SQL lowering, so collect any needed row-count and string-width
+  // information while the table function and bind data are available.
+  if (sirius::planner::admission_estimate_needed(context)) {
+    spec.admission_hint = sirius::planner::derive_scan_admission_hint(
+      context, scan, op_params.avg_variable_column_bytes);
+  }
+}
+
 /**
  * @brief Builds a GPU scan, wrapping it when registered dynamic-filter producers exist
  *
@@ -989,12 +1172,12 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
  */
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
   std::shared_ptr<sirius::op::scan::gpu_ingestible> ingestible,
-  const sirius::op::sirius_physical_table_scan& scan,
+  const gpu_scan_leaf_spec& spec,
   const sirius::operator_params& op_params,
   sirius::op::scan::dynamic_filter_apply_mode mode,
   duckdb::SiriusContext* sirius_ctx)
 {
-  auto dynamic_filters = scan.sirius_dynamic_filters;
+  auto dynamic_filters = spec.dynamic_filters;
   if (dynamic_filters && !dynamic_filters->has_producers()) dynamic_filters.reset();
   auto consumer =
     dynamic_filters
@@ -1002,58 +1185,62 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
           dynamic_filters,
           mode,
           op_params.dynamic_filter_keep_threshold,
-          ingestible ? sirius::op::scan::scan_decode_bindings(*ingestible, scan.types.size())
+          ingestible ? sirius::op::scan::scan_decode_bindings(*ingestible, spec.types.size())
                      : std::vector<sirius::op::scan::binding>{},
           sirius_ctx ? &sirius_ctx->get_dynamic_filter_stats() : nullptr)
       : nullptr;
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator> leaf =
-    duckdb::make_uniq<sirius::op::scan::sirius_gpu_scan_operator>(scan.types,
-                                                                  scan.estimated_cardinality,
+  auto gpu_scan =
+    duckdb::make_uniq<sirius::op::scan::sirius_gpu_scan_operator>(spec.types,
+                                                                  spec.estimated_cardinality,
                                                                   std::move(ingestible),
-                                                                  scan.contract_id,
+                                                                  spec.contract_id,
                                                                   sirius_ctx,
-                                                                  scan.read_views,
+                                                                  spec.read_views,
                                                                   consumer);
+  if (spec.admission_hint) { gpu_scan->set_admission_hint(*spec.admission_hint); }
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> leaf = std::move(gpu_scan);
   // Preserve propagated carriers; dynamic-filter targets are already native.
-  if (scan.has_physical_overrides()) { leaf->set_physical_types(scan.get_physical_types()); }
+  if (spec.physical_types) { leaf->set_physical_types(*spec.physical_types); }
 
   if (dynamic_filters) {
     auto dynamic_filter_op = duckdb::make_uniq<sirius::op::scan::sirius_physical_dynamic_filter>(
-      scan.types, scan.estimated_cardinality, std::move(consumer));
-    if (scan.has_physical_overrides()) {
-      dynamic_filter_op->set_physical_types(scan.get_physical_types());
-    }
+      spec.types, spec.estimated_cardinality, std::move(consumer));
+    if (spec.physical_types) { dynamic_filter_op->set_physical_types(*spec.physical_types); }
     dynamic_filter_op->children.push_back(std::move(leaf));
     leaf = std::move(dynamic_filter_op);
   }
   return leaf;
 }
 
+//! A scan source once its contract is bound: its ingestible, or the typed empty source that
+//! replaces a Parquet scan whose file selection is empty.
+struct prepared_scan_source {
+  std::shared_ptr<sirius::op::scan::gpu_ingestible> ingestible;
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> empty_source;
+};
+
 template <typename InfoT>
-duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_gpu_scan_leaf(
-  std::unique_ptr<InfoT> info,
-  const sirius::op::sirius_physical_table_scan& scan,
-  const sirius::operator_params& op_params,
-  sirius::op::scan::dynamic_filter_apply_mode mode,
-  duckdb::SiriusContext* sirius_ctx)
+prepared_scan_source prepare_scan_source(std::unique_ptr<InfoT> info,
+                                         const gpu_scan_leaf_spec& spec)
 {
-  auto dynamic_filters = scan.sirius_dynamic_filters;
+  auto dynamic_filters = spec.dynamic_filters;
   if (dynamic_filters && !dynamic_filters->has_producers()) { dynamic_filters.reset(); }
   // Parquet also prunes with its own snapshot of the channel.
   if constexpr (requires { info->sirius_dynamic_filters; }) {
     info->sirius_dynamic_filters = dynamic_filters;
   }
-  info->contract_id = scan.contract_id;
-  info->profiles    = scan.read_views->profiles;
-  info->injections  = scan.read_views->injections;
+  info->contract_id = spec.contract_id;
+  info->profiles    = spec.read_views->profiles;
+  info->injections  = spec.read_views->injections;
   if constexpr (std::is_base_of_v<op::scan::parquet_ingestible_table_info, InfoT>) {
-    info->physical_contract          = scan.read_views->entry(scan.contract_id).contract;
+    info->physical_contract          = spec.read_views->entry(spec.contract_id).contract;
     info->physical_contract.profiles = info->profiles;
-    info->physical_contract.host_export_available = scan.host_export_available;
+    info->physical_contract.host_export_available = spec.host_export_available;
     info->bound_types      = info->physical_contract.view->identity->bound_types;
-    info->semantic_columns = scan.read_views->entry(scan.contract_id).eligibility.semantic_columns;
+    info->semantic_columns = spec.read_views->entry(spec.contract_id).eligibility.semantic_columns;
   }
 
+  prepared_scan_source prepared;
   auto ingestible = sirius::op::scan::make_ingestible(std::move(info));
   if constexpr (std::is_same_v<InfoT, op::scan::parquet_ingestible_table_info>) {
     if (ingestible->source_selection_empty()) {
@@ -1064,16 +1251,34 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_gpu_scan_leaf(
       // The exact DuckDB schema retains LIST/STRUCT child metadata that the
       // flat Sirius types omit. An owned empty collection carries it without IO.
       auto schema = duckdb::make_uniq<duckdb::ColumnDataCollection>(
-        duckdb::Allocator::DefaultAllocator(), scan.duckdb_types);
+        duckdb::Allocator::DefaultAllocator(), spec.duckdb_types);
       auto empty = duckdb::make_uniq<op::sirius_physical_gpu_values>(
-        scan.types,
+        spec.types,
         0,
         duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection>(std::move(schema)));
-      if (scan.has_physical_overrides()) { empty->set_physical_types(scan.get_physical_types()); }
-      return empty;
+      if (spec.physical_types) { empty->set_physical_types(*spec.physical_types); }
+      prepared.empty_source = std::move(empty);
+      return prepared;
     }
   }
-  return assemble_gpu_scan_leaf(std::move(ingestible), scan, op_params, mode, sirius_ctx);
+  prepared.ingestible = std::move(ingestible);
+  return prepared;
+}
+
+template <typename InfoT>
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_gpu_scan_leaf(
+  std::unique_ptr<InfoT> info,
+  const sirius::op::sirius_physical_table_scan& scan,
+  const sirius::operator_params& op_params,
+  sirius::op::scan::dynamic_filter_apply_mode mode,
+  duckdb::SiriusContext* sirius_ctx,
+  duckdb::ClientContext& context)
+{
+  auto spec     = leaf_spec_of(scan);
+  auto prepared = prepare_scan_source(std::move(info), spec);
+  if (prepared.empty_source) { return std::move(prepared.empty_source); }
+  add_admission_hint(spec, scan, op_params, context);
+  return assemble_gpu_scan_leaf(std::move(prepared.ingestible), spec, op_params, mode, sirius_ctx);
 }
 
 // A leaf reference uses reader input identity, never the post-projection output index.
@@ -1654,67 +1859,22 @@ void wrap_top_n(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot)
   });
 }
 
-//! Replace an ORDER_BY slot with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY →
-//! original_input`. Destructive: ORDER_BY's
-//! `projections`/`types` are overwritten with the identity over the input's types so every
-//! column stays visible to SORT_SAMPLE / SORT_PARTITION; a non-identity original projection is
-//! restored on MERGE_SORT via `set_final_projections`. SORT_SAMPLE is a non-sink, so it lands
-//! in `operators[]` of the SORT_PARTITION pipeline (3-pipeline shape, matching legacy).
+//! Replace an ORDER_BY slot with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE →
+//! ORDER_BY → original_input`, built by `build_sort_exchange` with every sort key used for the
+//! range boundaries.
 void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
                    const sirius::operator_params& op_params)
 {
   wrap_above(slot, [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> order_op) {
-    auto* order_ptr = &order_op->Cast<sirius::op::sirius_physical_order>();
-    if (order_ptr->children.empty()) {
+    if (order_op->children.empty()) {
       throw std::runtime_error(
         "[sirius_physical_plan_generator::wrap_order_by] ORDER_BY has no child input");
     }
-
-    auto original_projections = order_ptr->projections;
-    auto const& child_types   = order_ptr->children[0]->types;
-
-    duckdb::vector<std::size_t> identity_proj;
-    identity_proj.reserve(child_types.size());
-    for (std::size_t col_idx = 0; col_idx < child_types.size(); col_idx++) {
-      identity_proj.push_back(col_idx);
-    }
-    order_ptr->projections = std::move(identity_proj);
-    order_ptr->types       = child_types;
-
-    auto sample = duckdb::make_uniq<sirius::op::sirius_physical_sort_sample>(
-      order_ptr,
-      op_params.sort_sample_bytes,
-      op_params.max_sort_partition_bytes,
-      op_params.max_sort_partition_memory_fraction);
-    auto* sample_ptr = sample.get();
-    sample->children.push_back(std::move(order_op));
-
-    auto partition = duckdb::make_uniq<sirius::op::sirius_physical_sort_partition>(order_ptr);
-    partition->set_sample_op(sample_ptr);
-    partition->children.push_back(std::move(sample));
-
-    auto merge = duckdb::make_uniq<sirius::op::sirius_physical_merge_sort>(order_ptr);
-
-    bool is_identity = (original_projections.size() == order_ptr->types.size());
-    if (is_identity) {
-      for (std::size_t i = 0; i < original_projections.size(); i++) {
-        if (original_projections[i] != i) {
-          is_identity = false;
-          break;
-        }
-      }
-    }
-    if (!is_identity) {
-      duckdb::vector<sirius::logical_type> output_types;
-      output_types.reserve(original_projections.size());
-      for (auto idx : original_projections) {
-        output_types.push_back(order_ptr->types[idx]);
-      }
-      merge->set_final_projections(std::move(original_projections), std::move(output_types));
-    }
-
-    merge->children.push_back(std::move(partition));
-    return merge;
+    // Rows equal on the full sort key are interchangeable, so they may be split across ranges.
+    return sirius::planner::build_sort_exchange(
+      duckdb::unique_ptr_cast<sirius::op::sirius_physical_operator,
+                              sirius::op::sirius_physical_order>(std::move(order_op)),
+      sirius::planner::sort_exchange_options::from(op_params, sirius::op::split_equal_keys::yes));
   });
 }
 
@@ -1967,6 +2127,8 @@ void insert_gpu_pipeline_operators_recursive(
 
   switch (slot->type) {
     case sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN:
+      // Lowering a scan lists and sizes its files: a cancel takes effect between two scans.
+      if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
       lower_table_scan(slot, op_params, context);
       break;
     case sirius::op::SiriusPhysicalOperatorType::COLUMN_DATA_SCAN:
@@ -1981,10 +2143,21 @@ void insert_gpu_pipeline_operators_recursive(
       auto const& window = slot->Cast<sirius::op::sirius_physical_window>();
       std::vector<duckdb::idx_t> keys(window.partition_columns().begin(),
                                       window.partition_columns().end());
-      slot->children[0] = build_window_exchange(std::move(slot->children[0]),
-                                                keys,
-                                                slot->estimated_cardinality,
-                                                op_params.hash_partition_bytes);
+      if (window.input_exchange() == sirius::op::window_exchange::sorted) {
+        slot->children[0] = sirius::planner::build_window_sort_exchange(
+          std::move(slot->children[0]),
+          keys,
+          window.order(),
+          slot->estimated_cardinality,
+          // A window partition must stay whole in one range.
+          sirius::planner::sort_exchange_options::from(op_params,
+                                                       sirius::op::split_equal_keys::no));
+      } else {
+        slot->children[0] = build_window_exchange(std::move(slot->children[0]),
+                                                  keys,
+                                                  slot->estimated_cardinality,
+                                                  op_params.hash_partition_bytes);
+      }
       break;
     }
     case sirius::op::SiriusPhysicalOperatorType::HASH_GROUP_BY:
@@ -2063,6 +2236,23 @@ bool physical_sidecars_enabled(duckdb::ClientContext& context)
 
 }  // namespace
 
+scan_contract_provenance standalone_scan_contract_provenance()
+{
+  return scan_contract_provenance{std::nullopt, reserve_standalone_plan_generation()};
+}
+
+duckdb::unique_ptr<op::sirius_physical_operator> assemble_parquet_scan_leaf(
+  std::unique_ptr<op::scan::parquet_ingestible_table_info> info,
+  gpu_scan_leaf_spec const& spec,
+  operator_params const& op_params,
+  op::scan::dynamic_filter_apply_mode mode,
+  duckdb::SiriusContext* sirius_ctx)
+{
+  auto prepared = prepare_scan_source(std::move(info), spec);
+  if (prepared.empty_source) { return std::move(prepared.empty_source); }
+  return assemble_gpu_scan_leaf(std::move(prepared.ingestible), spec, op_params, mode, sirius_ctx);
+}
+
 duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
   std::shared_ptr<op::scan::gpu_ingestible> ingestible,
   op::sirius_physical_table_scan const& scan,
@@ -2072,7 +2262,9 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
 {
   if (!ingestible) throw std::logic_error("prepared scan has no materializer");
   auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  return assemble_gpu_scan_leaf(std::move(ingestible), scan, params, mode, runtime.get());
+  auto spec    = leaf_spec_of(scan);
+  add_admission_hint(spec, scan, params, context);
+  return assemble_gpu_scan_leaf(std::move(ingestible), spec, params, mode, runtime.get());
 }
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_native_scan(
@@ -2088,7 +2280,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_native_scan(
                                  scan,
                                  op_params,
                                  mode,
-                                 sirius_ctx.get());
+                                 sirius_ctx.get(),
+                                 context);
   if (sirius_ctx) { sirius_ctx->observe_native_checkpoint_for_testing(context, "native_leaf"); }
   return leaf;
 }
@@ -2112,7 +2305,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_parquet_scan(
         sirius::planner::scan_byte_ranges_state::kStateKey)) {
     attach_byte_ranges(*table_info, *byte_ranges);
   }
-  return make_gpu_scan_leaf(std::move(table_info), scan, op_params, mode, sirius_ctx.get());
+  return make_gpu_scan_leaf(
+    std::move(table_info), scan, op_params, mode, sirius_ctx.get(), context);
 }
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_iceberg_scan(
@@ -2128,7 +2322,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_iceberg_scan(
   // Iceberg resolves manifests into parquet data files. Some files may not be opened during
   // binding, so install each path's credential snapshot before the ingestible opens them later.
   install_parquet_s3_configs(*table_info, context, sirius_ctx.get());
-  return make_gpu_scan_leaf(std::move(table_info), scan, op_params, mode, sirius_ctx.get());
+  return make_gpu_scan_leaf(
+    std::move(table_info), scan, op_params, mode, sirius_ctx.get(), context);
 }
 
 void sirius_physical_plan_generator::reject_nested_column_operation(duckdb::Expression const& expr,
@@ -2299,11 +2494,12 @@ namespace {
 
 //! Whether a sink's input semantics permit merge fusion.
 //!
-//! Only sinks with special multi-input wiring are excluded. Everything else -- including
-//! total-input structural sinks such as ORDER_BY, TOP_N, and an outer GROUP BY -- is fusable:
-//! those sinks already buffer their full input, so folding the merge into their pipeline does
-//! not change when they observe complete data, it only removes a task launch and a repository
-//! round-trip.
+//! Only sinks with special multi-input wiring are excluded. Everything else is fusable.
+//! Total-input structural sinks such as TOP_N and an outer GROUP BY buffer their full input
+//! anyway, so folding the merge into their pipeline does not change when they observe complete
+//! data. SORT_KEY_SAMPLE, the sink of an ORDER BY's first pipeline, passes each batch through
+//! and needs no complete input. In both cases fusion only removes a task launch and a
+//! repository round-trip.
 bool terminal_sink_supports_fusion(const sirius::op::sirius_physical_operator& sink)
 {
   using T = sirius::op::SiriusPhysicalOperatorType;
@@ -2337,6 +2533,11 @@ bool merge_downstream_is_streaming_dead_end(const sirius::op::sirius_physical_op
 void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
   duckdb::ClientContext& context, sirius::op::sirius_physical_operator& op)
 {
+  mark_fusable_merge_pipelines(op, merge_fusion_enabled(context));
+}
+
+bool sirius_physical_plan_generator::merge_fusion_enabled(duckdb::ClientContext& context)
+{
   // Merge fusion is the engine-owned production policy. Unit tests can expose a guarded setting
   // to exercise the unfused reference path without making that implementation detail a user knob.
   duckdb::Value setting;
@@ -2344,7 +2545,7 @@ void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
   if (context.TryGetCurrentSetting("fuse_merge_pipelines", setting) && !setting.IsNull()) {
     fusion_enabled = setting.GetValue<bool>();
   }
-  mark_fusable_merge_pipelines(op, fusion_enabled);
+  return fusion_enabled;
 }
 
 void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
@@ -2416,6 +2617,35 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (contract_provenance.injections.pause_after_certify_ms)
     std::this_thread::sleep_for(
       std::chrono::milliseconds{contract_provenance.injections.pause_after_certify_ms});
+  // A description that another worker made of this query (sirius_worker_use_plan): this worker
+  // then builds what it says. A worker that only describes numbers no query.
+  std::optional<plan_description> given;
+  if (op_params.distributed() && !describe_into && op_params.distributed_query_id != 0 &&
+      sirius_ctx) {
+    if (auto* session = sirius_ctx->distributed()) {
+      if (auto const bytes = session->take_plan(op_params.distributed_query_id)) {
+        given = decode(*bytes);
+      }
+    }
+  }
+  // The scans' records, while the scans are lowered.
+  struct scan_lists {
+    duckdb::ClientContext& context;
+    duckdb::shared_ptr<plan_scans> state;
+    scan_lists(duckdb::ClientContext& c, bool distributed) : context(c)
+    {
+      if (!distributed) { return; }
+      state = duckdb::make_shared_ptr<plan_scans>();
+      context.registered_state->Remove(plan_scans::kStateKey);
+      context.registered_state->Insert(plan_scans::kStateKey, state);
+    }
+    ~scan_lists()
+    {
+      if (state) { context.registered_state->Remove(plan_scans::kStateKey); }
+    }
+  } lists{context, op_params.distributed()};
+  if (lists.state && given) { lists.state->given = &given->scans; }
+  if (lists.state) { lists.state->describing = describe_into != nullptr; }
   prepare_scan_statement(*plan, op_params, context);
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);
@@ -2423,17 +2653,33 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
   if (op_params.distributed()) {
-    // The scans above took this rank's share; without the exchanges each rank's answer is partial.
+    // The scans above took this worker's share; without the exchanges each worker's answer is
+    // partial.
     if (!sirius_ctx) {
       throw sirius::internal_exception(
         "distributed execution: sirius_exchange_peers set on a connection without Sirius state");
     }
+    // The last point where a cancel leaves nothing behind: no description is made yet, and no
+    // query numbered for the other workers to wait on.
+    if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
+    if (describe_into) {
+      // sirius_worker_describe: the decisions only. No query is numbered, and the plan is left
+      // without its exchanges, for the caller to drop.
+      *describe_into = describe_plan(
+        plan, op_params.exchange_peers.size(), op_params.distributed_sort_sample_bytes());
+      describe_into->scans = std::move(lists.state->made);
+      return;
+    }
     auto* gpu = sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
-    sirius::planner::distribute_plan(plan,
-                                     sirius_ctx->get_exchange_service(op_params),
-                                     *gpu,
-                                     sirius_ctx->next_distributed_query(context),
-                                     sirius_ctx->get_query_lifecycle_registry());
+    sirius::planner::distribute_plan(
+      plan,
+      sirius_ctx->get_exchange_service(op_params),
+      *gpu,
+      sirius_ctx->next_distributed_query(context, op_params.distributed_query_id),
+      sirius_ctx->get_query_lifecycle_registry(),
+      op_params.distributed_sort_sample_bytes(),
+      lists.state.get(),
+      given ? &*given : nullptr);
   }
 }
 
@@ -2523,6 +2769,28 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
     preserve_first_pre_decline();
     throw;
   }
+
+  // Every scan a join relied on must have had a dynamic filter bound to it by a join above.
+  std::uint64_t unconfirmed = 0;
+  for (auto const& relied : relied_filter_targets) {
+    if (relied.second.confirmed) { continue; }
+    ++unconfirmed;
+    SIRIUS_LOG_INFO(
+      "[sirius_physical_plan_generator] Scan {} was counted as dynamic-filter build evidence, but "
+      "no join bound a filter to it.",
+      relied.second.name);
+  }
+  if (unconfirmed > 0) {
+    auto sirius_ctx = context.registered_state
+                        ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                        : nullptr;
+    if (sirius_ctx) {
+      sirius_ctx->get_dynamic_filter_stats().expected_targets_unbound.fetch_add(
+        unconfirmed, std::memory_order_relaxed);
+    }
+  }
+  relied_filter_targets.clear();
+  planned_scan_sources.clear();
 
   plan = fold_adjacent_projections(std::move(plan));
   if (physical_sidecars_enabled(context)) {

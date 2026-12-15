@@ -23,6 +23,7 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace sirius {
@@ -94,21 +95,10 @@ void sirius_pipeline::reset()
     std::lock_guard<std::mutex> guard(op.lock);
     // if (!op.op_state) { op.op_state = op.get_global_operator_state(get_client_context()); }
   }
-  reset_source(false);
-  // we no longer reset source here because this function is no longer guaranteed to be called by
-  // the main thread source reset needs to be called by the main thread because resetting a source
-  // may call into clients like R
-  initialized = true;
-}
-
-void sirius_pipeline::reset_source(bool force)
-{
   if (source && !source->is_source()) {
     throw internal_exception("Source of pipeline does not have is_source set");
   }
-  if (force || !source_state) {
-    // source_state = source->get_global_source_state(get_client_context());
-  }
+  initialized = true;
 }
 
 void sirius_pipeline::is_ready()
@@ -171,11 +161,7 @@ std::vector<sirius_pipeline*> sirius_pipeline::get_parents() const
   return result;
 }
 
-void sirius_pipeline::clear_source()
-{
-  source_state.reset();
-  batch_indexes.clear();
-}
+void sirius_pipeline::clear_source() { batch_indexes.clear(); }
 
 std::size_t sirius_pipeline::register_new_batch_index()
 {

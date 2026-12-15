@@ -136,16 +136,8 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
   auto position = pipelineable_input.get_position();
   {
     std::lock_guard<std::mutex> guard(lock);
-    if (position && input_batches.size() != 1) {
-      throw internal_exception("Positioned result requires one output batch");
-    }
-    if (_positioned && *_positioned != position.has_value()) {
-      throw internal_exception("Cannot mix positioned and unpositioned query results");
-    }
-    _positioned = position.has_value();
-    if (position && !_seen_positions.insert(*position).second) {
-      throw internal_exception("Duplicate query result position");
-    }
+    batch_positions::check_batch_count(position, input_batches.size());
+    _positions.record(position);
   }
 
   auto sink_single_batch = [this, position, stream](

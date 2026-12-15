@@ -5,6 +5,7 @@
 
 #include "api/compressed_table_io.hpp"
 
+#include "codegen/device_buffer.hpp"
 #include "codegen/plan/operator_registry.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
@@ -17,6 +18,8 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/aligned.hpp>
+
 #include <cuda_runtime.h>
 
 #include <array>
@@ -24,10 +27,13 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -89,6 +95,7 @@ struct Reader {
 // ---------------------------------------------------------------------------
 // leaf_meta_v ↔ binary encoding
 // meta_kind tags: 0=none 1=alp_rd 2=ans 3=bitcomp 4=cascaded 5=snappy 6=lz4 7=deflate
+// 8=onpair
 // ---------------------------------------------------------------------------
 enum : std::uint8_t {
   META_NONE     = 0,
@@ -99,6 +106,7 @@ enum : std::uint8_t {
   META_SNAPPY   = 5,
   META_LZ4      = 6,
   META_DEFLATE  = 7,
+  META_ONPAIR   = 8,
 };
 
 static void push_meta(std::vector<std::uint8_t>& v, leaf_meta_v const& m)
@@ -152,6 +160,17 @@ static void push_meta(std::vector<std::uint8_t>& v, leaf_meta_v const& m)
       push_le(v, META_DEFLATE);
       push_le(v, d.uncompressed_size);
       push_le(v, d.original_type_id);
+    }
+    void operator()(leaf_meta::onpair const& o)
+    {
+      push_le(v, META_ONPAIR);
+      push_le(v, o.uncompressed_size);
+      push_le(v, o.original_type_id);
+      push_le(v, o.original_scale);
+      push_le(v, o.n_tokens);
+      push_le(v, o.code_bits);
+      push_le(v, o.w);
+      push_le(v, o.string_aligned);
     }
   };
   std::visit(Visitor{v}, m);
@@ -216,6 +235,15 @@ static bool read_meta(Reader& r, leaf_meta_v& out)
       out = leaf_meta::deflate{us, ti};
       return true;
     }
+    case META_ONPAIR: {
+      leaf_meta::onpair o;
+      if (!r.read_le(o.uncompressed_size) || !r.read_le(o.original_type_id) ||
+          !r.read_le(o.original_scale) || !r.read_le(o.n_tokens) || !r.read_le(o.code_bits) ||
+          !r.read_le(o.w) || !r.read_le(o.string_aligned))
+        return false;
+      out = o;
+      return true;
+    }
     default: return false;
   }
 }
@@ -230,17 +258,23 @@ static bool read_meta(Reader& r, leaf_meta_v& out)
 using leaf_buffer_fill =
   std::function<void(std::size_t i, void* dst_device, std::size_t size, ::cuda::stream_ref)>;
 
-// Bytes make_col allocates from leaf_mr for one enumerated buffer: the leaf column
-// is sized to the DECODED element count (num_rows) times the element width — NOT the
-// compressed byte count. Every buffer that a decode kernel over-reads carries the
-// reachable tail inside its own num_rows, so this stays a plain product. Must stay in
-// lockstep with make_col below; build_compressed_table_header records this so a slab
-// caller reserves the right slice size (a decode kernel reaches the whole column).
-static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
+// Logical bytes of one reconstructed leaf channel, including any decode guard words.
+static std::uint64_t leaf_data_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
 {
   cudf::data_type const dt = tag_to_dtype(type_tag);
   auto const width         = static_cast<std::uint64_t>(cudf::size_of(dt));
   return num_rows * width;
+}
+
+// CUDA byte buffers round allocation requests up to their requested alignment.
+static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
+{
+  auto const bytes = leaf_data_bytes(type_tag, num_rows);
+  if constexpr (std::is_same_v<column_data_buffer, rmm::device_buffer>) {
+    return bytes;
+  } else {
+    return rmm::align_up(bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  }
 }
 
 static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
@@ -258,15 +292,19 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
   // from the i-th payload buffer. Any codec decode scratch allocated below the
   // leaf level goes through @p mr instead, so leaf placement stays exact.
   auto make_col = [&](std::size_t i) -> std::unique_ptr<cudf::column> {
-    auto const& bd     = bufs[i];
-    cudf::data_type dt = tag_to_dtype(bd.type_tag);
-    // Fixed-width, not numeric: an identity leaf keeps its column's type, which may
-    // be a decimal or chrono type that make_numeric_column rejects.
-    auto col = cudf::make_fixed_width_column(dt,
-                                             static_cast<cudf::size_type>(bd.num_rows),
-                                             cudf::mask_state::UNALLOCATED,
-                                             stream,
-                                             leaf_mr);
+    auto const& bd = bufs[i];
+    if (bd.num_rows > static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max())) {
+      throw std::invalid_argument("read: leaf row count exceeds the column size limit");
+    }
+    auto const num_rows = static_cast<cudf::size_type>(bd.num_rows);
+    cudf::data_type dt  = tag_to_dtype(bd.type_tag);
+    // Decode kernels vector-load even byte-typed leaves; retain their allocation alignment.
+    auto col = std::make_unique<cudf::column>(
+      dt,
+      num_rows,
+      make_column_data_buffer(leaf_data_bytes(bd.type_tag, bd.num_rows), stream, leaf_mr),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, leaf_mr),
+      0);
     if (bd.size_bytes > 0) {
       fill(i, col->mutable_view().head<void>(), static_cast<std::size_t>(bd.size_bytes), stream);
     }
@@ -348,7 +386,11 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 //     divisor), decoded as chunk_min + divisor * residual. Buffers bind by name, so a
 //     v15 reader would load the channel, never apply it, and silently decode wrong
 //     values; the exact version match is what makes it reject the payload instead.
-static constexpr std::uint8_t kVersion = 16;
+//
+// 17: an OnPair leaf (META_ONPAIR) records its uncompressed size, original type and
+//     decimal scale, code count and width, dictionary plane layout and whether it is
+//     string-aligned.
+static constexpr std::uint8_t kVersion = 17;
 
 // Per-column validity record, written right after num_rows:
 //
@@ -628,7 +670,8 @@ static std::int64_t constant_key_width_from_offsets(std::span<std::int32_t const
 // self-stored representation, or from a terminal identity INT32 `keys_offsets` leaf whose offsets
 // are read back on `stream`, the stream the leaf fetches were enqueued on (one staged read per such
 // column, host memory only). INT64 offsets and a consumed `keys_offsets` stay unknown. Returns an
-// error message, or empty on success.
+// error message, or empty on success; a readback that finds the device out of memory throws
+// rmm::out_of_memory.
 static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::stream_ref stream)
 {
   for (auto& node : tree.nodes) {
@@ -654,6 +697,10 @@ static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::str
     try {
       read_device_bytes_completed(
         host.data(), offsets.data<std::int32_t>(), count * sizeof(std::int32_t), stream);
+    } catch (std::bad_alloc const&) {
+      // A full device (rmm::out_of_memory) is the caller's to retry: as a message it would lose
+      // its type.
+      throw;
     } catch (std::exception const& error) {
       return std::string("dictionary key width readback: ") + error.what();
     }
