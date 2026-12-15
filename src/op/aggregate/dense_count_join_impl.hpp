@@ -135,7 +135,8 @@ class dense_count_state {
   /**
    * @param window_bytes Histogram bytes one accumulation pass may touch once a side carries at
    *        least eight rows per slot; a larger histogram is accumulated in that many windows, one
-   *        pass over the side's keys each. Defaults to the device's L2 size; 0 disables windows.
+   *        pass over the side's keys each, unless that takes more than eight passes. Defaults to
+   *        the device's L2 size; 0 disables windows.
    */
   dense_count_state(dense_count_layout const& layout,
                     ::cuda::stream_ref stream,

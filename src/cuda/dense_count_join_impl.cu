@@ -63,6 +63,11 @@ constexpr std::size_t k_max_privatized_smem_bytes = 48 * 1024;
 // accumulation is a scatter with no contention to hide, which changes both whether privatization
 // pays for itself and how the grid should be sized.
 constexpr int64_t k_contended_rows_per_slot = 8;
+// Most L2-sized windows worth a pass over the keys each; a histogram needing more takes one pass.
+// Every pass rereads the keys, so the gain shrinks with each one: over 1.48B rows into a 600 MB
+// histogram on a GB300, 5 passes took 34.3 ms, 8 took 43.3 ms and 10 took 52.0 ms against 59.8 ms
+// in one pass. A GPU with less HBM bandwidth per L2 byte breaks even sooner.
+constexpr std::size_t k_max_accumulation_passes = 8;
 
 // Attribute of the current device, cached per thread; 0 when the query fails.
 template <cudaDeviceAttr Attr>
@@ -721,7 +726,8 @@ std::size_t dense_count_state::accumulation_passes(int64_t rows) const noexcept
   auto const window_slots = _window_bytes / _layout.slot_bytes();
   auto const contended    = rows >= k_contended_rows_per_slot * static_cast<int64_t>(slots);
   if (!contended || window_slots == 0 || slots <= window_slots) { return 1; }
-  return sirius::utils::ceil_div<std::size_t>(slots, window_slots);
+  auto const passes = sirius::utils::ceil_div<std::size_t>(slots, window_slots);
+  return passes <= k_max_accumulation_passes ? passes : 1;
 }
 
 void dense_count_state::accumulate_preserved(std::vector<cudf::column_view> const& keys,

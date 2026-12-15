@@ -569,10 +569,12 @@ TEST_CASE("dense_count_join accumulates a histogram larger than its window in wi
   auto* space = get_default_gpu_space();
   REQUIRE(space);
 
-  // Above the shared-memory gate, so the windowed path is the global-memory kernel. 4 KiB windows
-  // hold 1024 uint32 slots and 512 uint64 slots; the last window is partial.
+  // Above the shared-memory gate, so the windowed path is the global-memory kernel. Windows of
+  // 3072 slots split the domain into 7 passes, the last one partial.
   constexpr int32_t slots            = 20000;
-  constexpr std::size_t window_bytes = 4096;
+  constexpr std::size_t window_slots = 3072;
+  constexpr std::size_t window_bytes = window_slots * sizeof(uint32_t);
+  constexpr std::size_t wide_window  = window_slots * sizeof(uint64_t);
   auto preserved                     = std::vector<int32_t>{};
   for (int32_t k = 0; k < slots; k += 3) {
     preserved.push_back(k);
@@ -591,19 +593,25 @@ TEST_CASE("dense_count_join accumulates a histogram larger than its window in wi
   SECTION("uint32 slots, one batch")
   {
     CHECK(run_dense_count_state(
-            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), window_bytes, 1, 20) ==
+            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), window_bytes, 1, 7) ==
           expected);
   }
   SECTION("uint32 slots, windows enclosing several batches")
   {
     CHECK(run_dense_count_state(
-            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), window_bytes, 5, 20) ==
+            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), window_bytes, 5, 7) ==
           expected);
   }
   SECTION("uint64 slots")
   {
     CHECK(run_dense_count_state(
-            *space, preserved, counted, 0, slots - 1, sizeof(uint64_t), window_bytes, 3, 40) ==
+            *space, preserved, counted, 0, slots - 1, sizeof(uint64_t), wide_window, 3, 7) ==
+          expected);
+  }
+  SECTION("more windows than the pass cap take one pass")
+  {
+    CHECK(run_dense_count_state(
+            *space, preserved, counted, 0, slots - 1, sizeof(uint32_t), std::size_t{4096}, 1, 1) ==
           expected);
   }
   SECTION("windows disabled")
