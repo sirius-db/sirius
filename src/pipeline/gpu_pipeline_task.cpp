@@ -606,6 +606,26 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         operators.size(),
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
+    } catch (const memory::host_staging_out_of_memory& oom) {
+      // A copy from another GPU ran out of pinned HOST staging, in the operator or in the restore
+      // of its deferred columns. As in prepare, the task's GPU memory was not short: the retry
+      // floor and the memory history stay as they are, and the exception's type tells the
+      // executor not to ask the input to shrink.
+      SIRIUS_LOG_WARN(
+        "Pipeline {}: HOST staging exhausted at operator {} (id={}, index {}/{}), rescheduling "
+        "task {}: {}",
+        pipeline->get_pipeline_id(),
+        op.get_name(),
+        op.get_operator_id(),
+        i,
+        operators.size(),
+        get_task_id(),
+        oom.what());
+      throw host_staging_reschedule_exception(std::move(operator_input_output_data),
+                                              i,
+                                              "HOST staging exhausted at operator " +
+                                                op.get_name() + " (index " + std::to_string(i) +
+                                                "): " + oom.what());
     } catch (const rmm::out_of_memory& oom) {
       auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
       // Subtract the peak allocated bytes to the input data to get the peak allocated bytes for the
@@ -904,6 +924,19 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       // reschedule window therefore closes before sink() is entered; an OOM there propagates.
       try {
         materialized = materialize_sink_input(*output_data, stream);
+      } catch (const memory::host_staging_out_of_memory& oom) {
+        // As in the operator loop: no GPU memory was short, so the retry floor and the memory
+        // history stay as they are.
+        SIRIUS_LOG_WARN(
+          "Pipeline {}: HOST staging exhausted restoring a deferral at the sink, rescheduling "
+          "task {}: {}",
+          pipeline->get_pipeline_id(),
+          get_task_id(),
+          oom.what());
+        throw host_staging_reschedule_exception(
+          std::move(output_data),
+          operators.size(),
+          std::string("HOST staging exhausted restoring a deferral at the sink: ") + oom.what());
       } catch (const rmm::out_of_memory& oom) {
         auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
         auto const bytes_to_materialize_input =

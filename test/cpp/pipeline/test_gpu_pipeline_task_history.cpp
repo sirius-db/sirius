@@ -177,6 +177,29 @@ class prepare_oom_input : public sirius::op::operator_data {
   bool host_staging_;
 };
 
+/// Input whose row-preserving replacement fails. That is the last step of a deferred-column
+/// restore, so the failure leaves the restore as one of its own allocations or copies would: a
+/// shortage of pinned HOST staging with @p host_staging, of GPU memory otherwise.
+class restore_oom_input : public sirius::op::pipelineable_operator_data {
+ public:
+  restore_oom_input(std::vector<std::shared_ptr<cucascade::data_batch>> batches, bool host_staging)
+    : pipelineable_operator_data(std::move(batches)), host_staging_(host_staging)
+  {
+  }
+
+  [[nodiscard]] std::unique_ptr<sirius::op::pipelineable_operator_data>
+  with_batches_preserving_rows(std::vector<std::shared_ptr<cucascade::data_batch>>) const override
+  {
+    if (host_staging_) {
+      throw sirius::memory::host_staging_out_of_memory("injected HOST staging OOM");
+    }
+    throw rmm::out_of_memory("injected restore OOM");
+  }
+
+ private:
+  bool host_staging_;
+};
+
 // Minimal idata_representation stub that reports different compressed vs uncompressed
 // sizes without requiring the full compressed_host_representation infrastructure.
 // Used to test the peak_materialization_bytes logic in get_estimated_bytes_to_materialize_input.
@@ -1640,6 +1663,89 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
   } else {
     CHECK(local->get_retry_reservation_floor() >= 2 * reservation_bytes);
     CHECK(global->get_memory_history().size() == history_before + 1);
+  }
+}
+
+// The restore of deferred columns copies from another GPU through the same pinned HOST staging.
+// It runs before the operator that reads the columns and before the sink, and a shortage there is
+// handled as in prepare: retried, with the retry floor and the memory history left alone.
+TEST_CASE("gpu_pipeline_task restore HOST staging OOM retries without growing the GPU reservation",
+          "[gpu_pipeline_task][late_mat][prepare_oom_resume]")
+{
+  constexpr std::size_t kPinRows         = 16;
+  constexpr std::size_t kBatchRows       = 8;
+  constexpr std::size_t kReservationSize = 1ULL * 1024 * 1024;
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  auto const host_staging = GENERATE(true, false);
+  auto const at_sink      = GENERATE(false, true);
+  CAPTURE(host_staging, at_sink);
+
+  rmm::cuda_stream stream;
+  deferral_test_pin pin(kPinRows, stream);
+  auto ctx = create_pipeline_context();
+  REQUIRE(sirius::planner::install_deferral(
+    *ctx.stub_source,
+    *ctx.stub_op,
+    sirius::late_mat::make_defer_pair(
+      deferred_schema(), {0, 1}, deferred_schema(), {0, 1}, {pin.origin(0), pin.origin(1)})));
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto* const global = global_state.get();
+
+  // The task starts at the operator that restores, or at the sink sentinel, where only the
+  // sink-side restore runs.
+  auto const operators   = ctx.pipeline->get_operators();
+  std::size_t port_index = operators.size();
+  for (std::size_t i = 0; i < operators.size(); ++i) {
+    if (&operators[i].get() == ctx.stub_op.get()) { port_index = i; }
+  }
+  REQUIRE(port_index < operators.size());
+  auto const start_index = at_sink ? operators.size() : port_index;
+
+  auto input = std::make_unique<restore_oom_input>(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{
+      make_riding_batch(kBatchRows, kPinRows, f.gpu_space, stream)},
+    host_staging);
+  auto* const installed = input.get();
+  auto state = std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input),
+                                                                                 start_index);
+  auto* const local = state.get();
+  auto task         = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+    /*task_id=*/1,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::move(state),
+    std::move(global_state));
+
+  auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+  auto reservation = f.manager->request_reservation(
+    cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, kReservationSize);
+  REQUIRE(reservation != nullptr);
+  auto const reservation_bytes = reservation->size();
+  local->set_reservation(std::move(reservation), info);
+  auto const history_before = global->get_memory_history().size();
+
+  try {
+    advance_to_reserving(*task);
+    task->execute(stream);
+    FAIL("a failed restore must reschedule the task");
+  } catch (sirius::pipeline::oom_reschedule_exception& ex) {
+    CHECK(ex.get_resume_operator_index() == start_index);
+    CHECK((dynamic_cast<sirius::pipeline::host_staging_reschedule_exception*>(&ex) != nullptr) ==
+          host_staging);
+    CHECK(ex.release_intermediate_data().get() == installed);
+  }
+  if (host_staging) {
+    CHECK(local->get_retry_reservation_floor() == 0);
+    CHECK(global->get_memory_history().size() == history_before);
+  } else {
+    // A GPU OOM is recorded at both places; only the operator loop raises the floor.
+    CHECK(global->get_memory_history().size() == history_before + 1);
+    if (!at_sink) { CHECK(local->get_retry_reservation_floor() >= 2 * reservation_bytes); }
   }
 }
 

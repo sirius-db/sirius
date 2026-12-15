@@ -67,7 +67,8 @@ class oom_reschedule_exception : public task_reschedule_exception {
 };
 
 /**
- * @brief Reschedule request from a task whose input preparation ran out of pinned HOST staging.
+ * @brief Reschedule request from a task in which a copy from another GPU ran out of pinned HOST
+ * staging: while it prepared its input, in an operator, or in a restore of deferred columns.
  *
  * The task's GPU memory was not short: the retry keeps its reservation floor, and the executor does
  * not ask the input to shrink (operator_data::shrink_for_retry()). The retry limit and its failure
