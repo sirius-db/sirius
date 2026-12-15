@@ -417,7 +417,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
 
 #if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_INFO
 TEST_CASE("local execution honors the per-query GPU cap at admission",
-          "[public_context][isolated_context][start][multi_gpu]")
+          "[isolated_context][start][multi_gpu]")
 {
   int devices = 0;
   REQUIRE(cudaGetDeviceCount(&devices) == cudaSuccess);
