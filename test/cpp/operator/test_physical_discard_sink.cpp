@@ -698,6 +698,9 @@ TEST_CASE("sirius_physical_discard_sink counts a task whose batches all spilled,
   auto const& task_input = dynamic_cast<const pipelineable_operator_data&>(*input);
   CHECK_FALSE(task_input.materializes_on_gpu());
   CHECK(task_input.get_position() == std::optional<std::size_t>{6});
+  // A row-preserving replacement of the sink's own input type is read the same way.
+  CHECK_FALSE(
+    task_input.with_batches_preserving_rows(task_input.get_data_batches())->materializes_on_gpu());
 
   // What the task does: prepare for its GPU memory space, then run.
   input->prepare_for_processing(fixture.gpu0, stream);

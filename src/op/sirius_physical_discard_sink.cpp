@@ -84,7 +84,6 @@ class discard_sink_input final : public pipelineable_operator_data {
   {
     auto replacement = std::make_unique<discard_sink_input>(std::move(batches), get_position());
     replacement->adopt_row_identity(*this);
-    replacement->set_materialize_on_gpu(materializes_on_gpu());
     replacement->_task_space = _task_space;
     return replacement;
   }

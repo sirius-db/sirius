@@ -451,9 +451,9 @@ class pipelineable_operator_data : public operator_data {
    * @brief Takes the row identity of @p source, whose batches this payload's batches replace
    * position by position.
    *
-   * Copies the preferred device and records, for each position whose batch ID differs, the original
-   * ID @p source reports for that position. Used by every `with_batches_preserving_rows`
-   * implementation.
+   * Copies the preferred device and the materialize flag, and records, for each position whose
+   * batch ID differs, the original ID @p source reports for that position. Used by every
+   * `with_batches_preserving_rows` implementation, which therefore sets neither itself.
    *
    * @throws std::invalid_argument if the two payloads do not hold non-null batches at the same
    * positions
