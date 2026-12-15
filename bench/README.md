@@ -31,6 +31,9 @@ For **standalone DuckDB CPU experiments and CPU references**, keep it ON:
 `SET enable_external_file_cache = true;`. Keep Parquet metadata cache settings
 as previously specified; disabling external file cache does not disable metadata
 cache. Apply the same policy when using a separately pinned engine checkout.
+This includes comparisons on latest main and spill-compression studies. When
+adapting an older runner or copying a historical session, explicitly apply and
+verify this policy instead of inheriting its saved cache-ON setting.
 
 This policy applies to new runs. Historical saved timings, measured source
 capsules and traces remain unchanged; earlier G7e spill-ablation results used

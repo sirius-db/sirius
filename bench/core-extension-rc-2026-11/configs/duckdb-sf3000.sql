@@ -1,3 +1,4 @@
+SET enable_external_file_cache = true;
 SET threads = 96;
 SET httpfs_client_implementation = 'curl';
 SET async_threads = 256;

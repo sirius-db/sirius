@@ -27,8 +27,16 @@ independently necessary.
 
 ## Sirius settings
 
+For every new Sirius run, set `SET enable_external_file_cache = false;`
+immediately after loading Sirius, before registering input or running queries.
+This also applies to defaults, scales without extra SQL, and separately pinned
+engine checkouts. Read back `SELECT current_setting('enable_external_file_cache');`
+and save the value with the run.
+
 Apply the YAML at startup and the SQL after loading Sirius. Paths are relative
-to this directory. Defaults omit both the YAML and the extra SQL.
+to this directory. Defaults omit the YAML and extra tuning SQL, but still apply
+the cache setting above. The Sirius SQL presets also explicitly disable the
+external file cache. Historical measurements retain their recorded settings.
 
 | Instance | Scale | Startup YAML | Session SQL |
 | --- | --- | --- | --- |
@@ -97,6 +105,11 @@ where defaults beat the optional tuning recipe.
 | SF3K | Native Release / 64 KiB | [duckdb-sf3000.sql](configs/duckdb-sf3000.sql) |
 | SF10K | Native Release / 64 KiB | [duckdb-sf10000.sql](configs/duckdb-sf10000.sql) |
 
+For standalone DuckDB, including the untuned SF1K case, explicitly set
+`SET enable_external_file_cache = true;` before reading input. The DuckDB SQL
+presets enable it. Keep the existing Parquet metadata-cache settings for both
+engines.
+
 The native build adds `-DNATIVE_ARCH=ON` to this Release configuration. Build on
 Graviton5; omit that flag for the generic build:
 
@@ -123,6 +136,7 @@ apply the selected SQL before enabling `.timer on`. For example:
 ```sql
 LOAD httpfs;
 LOAD parquet;
+SET enable_external_file_cache = true;
 CREATE VIEW lineitem AS SELECT * FROM read_parquet('s3://YOUR-BUCKET/tpch_sf10000/lineitem/*.parquet');
 -- Create the other seven TPC-H table views in the same way.
 .read /absolute/path/to/configs/duckdb-sf10000.sql
