@@ -60,6 +60,18 @@ query II nosort sorted
 SELECT k, v FROM fact WHERE g = 3 ORDER BY d DESC, k;
 ----
 
+# The same read with the coordinator off: each worker plans alone and the workers compare their
+# plans. The answer is the same.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query II nosort sorted
+FROM sirius_gateway_run('SELECT k, v FROM fact WHERE g = 3 ORDER BY d DESC, k');
+----
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
 # Every worker took worker 0's description for the run.
 query TT
 SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;

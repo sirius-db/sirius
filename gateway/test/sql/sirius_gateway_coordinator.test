@@ -1180,6 +1180,49 @@ this worker has no plan for its query
 statement ok
 SET GLOBAL sirius_gateway_worker_use_plan_sql = 'CALL sirius_worker_use_plan({query}, {description})';
 
+# The settings that take the coordinator's features out, one read at each step: all of the
+# coordinator; then its shared plan, its retry and its health rounds (which are off in this file
+# already); then nothing. A read that fails only with the coordinator on is run at these steps,
+# and the first one that fails names the feature. Here each gives the same answer.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query I
+FROM sirius_gateway_run('SELECT s + 1001 FROM seven');
+----
+1008
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = '';
+
+statement ok
+SET sirius_gateway_read_retries = 0;
+
+query I
+FROM sirius_gateway_run('SELECT s + 1001 FROM seven');
+----
+1008
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'auto';
+
+statement ok
+SET sirius_gateway_read_retries = 1;
+
+query I
+FROM sirius_gateway_run('SELECT s + 1001 FROM seven');
+----
+1008
+
+# The run with the coordinator off left no record.
+query II
+SELECT count(*), count(*) FILTER (WHERE phase = 'done') FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 1001 FROM seven';
+----
+2	2
+
 query I
 SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
 ----

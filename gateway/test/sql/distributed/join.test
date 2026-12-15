@@ -69,6 +69,18 @@ query III rowsort dim
 SELECT region, count(*), sum(v) FROM fact JOIN dim USING (d) GROUP BY region;
 ----
 
+# The same read with the coordinator off: each worker plans alone and the workers compare their
+# plans. The answer is the same.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query III rowsort dim
+FROM sirius_gateway_run('SELECT region, count(*), sum(v) FROM fact JOIN dim USING (d) GROUP BY region');
+----
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
 # Every worker took worker 0's description for the run.
 query TT
 SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
