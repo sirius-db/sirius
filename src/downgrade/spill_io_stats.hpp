@@ -29,6 +29,7 @@ namespace sirius::spill {
 /// Why a batch that qualified for spill compression was stored uncompressed.
 enum class encode_outcome : std::uint8_t {
   no_headroom,   ///< the encoder's GPU headroom could not be reserved
+  tracker_busy,  ///< the headroom was reserved, but the tracker already held a reservation
   small_saving,  ///< the compressed form saved too little, or no column compresses
   failed,        ///< the encode threw (out of device memory, in practice)
 };
@@ -55,6 +56,7 @@ struct io_totals {
   std::uint64_t compress_micros{0};  ///< their part of to_host_micros and to_disk_micros
   // Batches that qualified for compression and were stored uncompressed.
   std::uint64_t declined_no_headroom{0};
+  std::uint64_t declined_tracker_busy{0};
   std::uint64_t declined_small_saving{0};
   std::uint64_t encode_failed{0};
   std::uint64_t uncompressed_fallback_bytes{0};
@@ -170,6 +172,7 @@ class io_stats {
     std::atomic<std::uint64_t> compressed_output_bytes{0};
     std::atomic<std::uint64_t> compress_micros{0};
     std::atomic<std::uint64_t> declined_no_headroom{0};
+    std::atomic<std::uint64_t> declined_tracker_busy{0};
     std::atomic<std::uint64_t> declined_small_saving{0};
     std::atomic<std::uint64_t> encode_failed{0};
     std::atomic<std::uint64_t> uncompressed_fallback_bytes{0};

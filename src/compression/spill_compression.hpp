@@ -104,8 +104,8 @@ void apply_spill_compression_config(compression_config const& config);
 /// encode headroom). The caller spills the batch uncompressed instead.
 class spill_compression_declined : public std::runtime_error {
  public:
-  explicit spill_compression_declined(
-    std::string const& what, spill::encode_outcome outcome = spill::encode_outcome::small_saving)
+  /// Every decline states its @p outcome: the spill counters count it under that reason.
+  spill_compression_declined(std::string const& what, spill::encode_outcome outcome)
     : std::runtime_error(what), _outcome(outcome)
   {
   }

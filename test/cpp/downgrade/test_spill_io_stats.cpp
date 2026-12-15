@@ -55,6 +55,7 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   auto const before = stats.snapshot();
   stats.record_uncompressed_fallback(encode_outcome::no_headroom, 10);
   stats.record_uncompressed_fallback(encode_outcome::no_headroom, 20);
+  stats.record_uncompressed_fallback(encode_outcome::tracker_busy, 50);
   stats.record_uncompressed_fallback(encode_outcome::small_saving, 30);
   stats.record_uncompressed_fallback(encode_outcome::failed, 40);
   stats.record_encode(100, 60);
@@ -68,9 +69,10 @@ TEST_CASE("spill io stats count encodes, fallbacks and reloads", "[spill_io_stat
   auto const after = stats.snapshot();
 
   CHECK(after.declined_no_headroom - before.declined_no_headroom == 2);
+  CHECK(after.declined_tracker_busy - before.declined_tracker_busy == 1);
   CHECK(after.declined_small_saving - before.declined_small_saving == 1);
   CHECK(after.encode_failed - before.encode_failed == 1);
-  CHECK(after.uncompressed_fallback_bytes - before.uncompressed_fallback_bytes == 100);
+  CHECK(after.uncompressed_fallback_bytes - before.uncompressed_fallback_bytes == 150);
   CHECK(after.encodes - before.encodes == 2);
   CHECK(after.encode_reserved_bytes - before.encode_reserved_bytes == 200);
   CHECK(after.encode_peak_bytes - before.encode_peak_bytes == 190);

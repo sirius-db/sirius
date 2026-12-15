@@ -436,7 +436,7 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
     }
     if (!gpu_mr->attach_reservation_to_tracker(stream, std::move(reservation))) {
       throw spill_compression_declined("the allocation tracker already holds a reservation",
-                                       spill::encode_outcome::no_headroom);
+                                       spill::encode_outcome::tracker_busy);
     }
     reserved       = true;
     reserved_bytes = bytes;
@@ -457,7 +457,10 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
     plan += column_plan;
   }
   // Storing every column as is saves nothing, and the encode would still copy the batch.
-  if (all_stored) { throw spill_compression_declined("no column of the batch compresses"); }
+  if (all_stored) {
+    throw spill_compression_declined("no column of the batch compresses",
+                                     spill::encode_outcome::small_saving);
+  }
 
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
   if (per_thread) {
@@ -478,7 +481,8 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   if (static_cast<double>(compressed_bytes) >
       settings.max_compressed_fraction * static_cast<double>(out.uncompressed_bytes)) {
     throw spill_compression_declined("compressed " + std::to_string(compressed_bytes) +
-                                     " bytes of " + std::to_string(out.uncompressed_bytes));
+                                       " bytes of " + std::to_string(out.uncompressed_bytes),
+                                     spill::encode_outcome::small_saving);
   }
   SIRIUS_LOG_DEBUG("[spill_compression] compressed {} bytes to {} ({} rows, {} columns)",
                    out.uncompressed_bytes,

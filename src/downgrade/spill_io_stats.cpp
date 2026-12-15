@@ -68,6 +68,7 @@ void io_stats::record_uncompressed_fallback(encode_outcome outcome,
 {
   switch (outcome) {
     case encode_outcome::no_headroom: add(_c.declined_no_headroom, 1); break;
+    case encode_outcome::tracker_busy: add(_c.declined_tracker_busy, 1); break;
     case encode_outcome::small_saving: add(_c.declined_small_saving, 1); break;
     case encode_outcome::failed: add(_c.encode_failed, 1); break;
   }
@@ -139,6 +140,7 @@ io_totals io_stats::read() noexcept
   t.compressed_output_bytes           = value(_c.compressed_output_bytes);
   t.compress_micros                   = value(_c.compress_micros);
   t.declined_no_headroom              = value(_c.declined_no_headroom);
+  t.declined_tracker_busy             = value(_c.declined_tracker_busy);
   t.declined_small_saving             = value(_c.declined_small_saving);
   t.encode_failed                     = value(_c.encode_failed);
   t.uncompressed_fallback_bytes       = value(_c.uncompressed_fallback_bytes);
@@ -176,7 +178,7 @@ std::string format_io_totals(const io_totals& t)
     "to_host_batches={} to_host_source_bytes={} to_host_stored_bytes={} to_host_micros={} "
     "to_disk_batches={} to_disk_source_bytes={} to_disk_stored_bytes={} to_disk_micros={} "
     "compressed_batches={} compressed_input_bytes={} compressed_output_bytes={} compress_micros={} "
-    "declined_no_headroom={} declined_small_saving={} encode_failed={} "
+    "declined_no_headroom={} declined_tracker_busy={} declined_small_saving={} encode_failed={} "
     "uncompressed_fallback_bytes={} fallback_micros={} encodes={} encode_reserved_bytes={} "
     "encode_peak_bytes={} encodes_over_reservation={} exchange_to_host_batches={} "
     "exchange_to_host_stored_bytes={} from_host_batches={} "
@@ -198,6 +200,7 @@ std::string format_io_totals(const io_totals& t)
     t.compressed_output_bytes,
     t.compress_micros,
     t.declined_no_headroom,
+    t.declined_tracker_busy,
     t.declined_small_saving,
     t.encode_failed,
     t.uncompressed_fallback_bytes,
