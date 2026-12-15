@@ -105,9 +105,9 @@ struct merge_load {
   {
     local_rows += source.local_rows * fraction;
     observed_rows += source.observed_rows * fraction;
-    // Any one unfinished sender could hold more than its equal share of the rows still missing
-    // from the cluster plan (uncounted_rows_share()).
-    unread_rows = std::max(unread_rows, source.unread_rows * fraction);
+    // sender_load() has already divided the unread rows among unfinished senders.
+    // Pool their contributions before spreading a key's weight over all its occurrences.
+    unread_rows += source.unread_rows * fraction;
     local_bytes += source.local_bytes * fraction;
     expected_bytes += source.expected_bytes * fraction;
   }
@@ -314,11 +314,8 @@ sample_all_gather_boundaries::range_counts sample_all_gather_boundaries::count_r
   auto const own = size_own_sort_ranges(
     shares, _input, _num_parts, _target_range_bytes, sample_rows, _service->world_size());
   merge_load all;
-  long double possible_unread = 0;
   for (std::size_t sender = 0; sender < inputs.size(); ++sender) {
-    auto const load = sender_load(inputs[sender], shares, sender, _target_range_bytes);
-    all.add(load, 1);
-    possible_unread += load.unread_rows;
+    all.add(sender_load(inputs[sender], shares, sender, _target_range_bytes), 1);
   }
   if (std::max({all.local_rows, all.observed_rows + all.unread_rows, all.expected_bytes}) <= 1) {
     return {own, 1, std::move(shares)};
@@ -329,7 +326,7 @@ sample_all_gather_boundaries::range_counts sample_all_gather_boundaries::count_r
   auto upper          = all.local_rows;
   upper += additional_load(upper, all.local_bytes, byte_cap);
   auto const planner_limit = estimated_sort_range_limit(upper);
-  upper += additional_load(upper, possible_unread, planner_limit);
+  upper += additional_load(upper, all.unread_rows, planner_limit);
   upper += additional_load(
     upper, all.expected_bytes - all.local_bytes, std::min<long double>(byte_cap, planner_limit));
   return {own, range_count(upper), std::move(shares)};

@@ -2974,6 +2974,67 @@ TEST_CASE("a plan estimate of the largest uint64_t asks for a bounded number of 
   }
 }
 
+TEST_CASE("a key shared by unfinished senders keeps its share of merge cuts",
+          "[exchange][collectives]")
+{
+  // Eight identical input sizes. Worker 0 receives 1,024 sample rows, each representing
+  // the same number of input rows. Give the first 512 positions one shared key (64 copies
+  // per sender) or distinct keys. Both layouts should produce the same merge sizes.
+  bool const shared        = GENERATE(false, true);
+  std::uint64_t const plan = GENERATE(32'000'000'000ULL, 48'000'000'000ULL);
+  CAPTURE(shared, plan);
+  constexpr worker_t world     = 8;
+  constexpr int sampled        = 1'024;
+  std::uint64_t const per_key  = plan / world / sampled;
+  constexpr std::size_t target = std::size_t{32} << 30;
+  constexpr auto bytes         = sampled * sizeof(std::int64_t);
+  constexpr int copies         = 64 * world;
+  workers c(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  std::vector<std::int64_t> exchange_cuts;
+  for (worker_t r = 0; r < world; ++r) {
+    std::vector<std::int64_t> keys(sampled);
+    for (int i = 0; i < sampled; ++i) {
+      auto const rank = static_cast<std::int64_t>(i) * world + r;
+      keys[i]         = shared ? std::max<std::int64_t>(0, rank - copies + 1) : rank;
+    }
+    auto table = batch_of(keys);
+    auto view  = table->to_read_only();
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      65,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [&](auto cuts, auto) { exchange_cuts = keys_of(*cuts); }));
+    auto const local = sirius::op::choose_sort_range_count(8 * plan, plan, target, sampled);
+    hooks[r]->share({sirius::get_cudf_table_view(view),
+                     bytes,
+                     bytes,
+                     local,
+                     {},
+                     true,
+                     {{bytes, sampled}, {8 * plan, plan}},
+                     target,
+                     plan},
+                    utils::default_stream());
+  }
+  wait_until([&] { return hooks[0]->ready(); });
+  auto const made = hooks[0]->make(utils::default_stream());
+  int const past  = shared ? sampled - copies + 1 : sampled;
+  REQUIRE(exchange_cuts.size() == world - 1);
+  REQUIRE(exchange_cuts.front() == past);
+  auto const largest = largest_merge_size(made, past, [&](double key) {
+    double const rank = shared ? std::min(key, 1.0) * copies + std::max(0.0, key - 1) : key;
+    return std::llround(rank * per_key);
+  });
+  CAPTURE(made.num_partitions, largest);
+  // Twice the receiver's share of the unread rows needs 8 or 12 partitions. With equal
+  // weights each holds 500 million rows. A cut on a singleton can snap back one sample row.
+  CHECK(made.num_partitions == plan / world / 500'000'000);
+  CHECK(largest <= 500'000'000 + per_key);
+}
+
 TEST_CASE("workers whose estimates differ keep the row limit under both key layouts",
           "[exchange][collectives]")
 {

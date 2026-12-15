@@ -384,14 +384,18 @@ It is used three ways:
   the fraction it receives at each end of the interval.
 
   A sender with a local runtime projection reports its observed row count separately.
-  After subtracting observed rows from the largest cluster estimate, only the workers still
-  reading can read the rows that are left. Each of them is sized for twice its equal share of
-  those rows (`uncounted_rows_share()`): for its own input, and as the unfinished sender with
-  the greatest share at a key. An equal share cannot bound what one worker holds or receives,
-  and sized for all of those rows every worker would keep the ranges of the whole sort. A
-  partition is sized for half of cuDF's row limit, so a worker that holds or receives more than
-  four shares has a partition above that limit, which fails in the merge. For bytes the
-  receiver carries each sender's contribution to the plan-adjusted byte total into the
+  The receiver subtracts the rows already read from the largest cluster estimate. Each
+  unfinished sender gets twice its equal share of the remaining rows, capped at the remaining
+  total (`uncounted_rows_share()`). For each key, the receiver adds the contributions from all
+  unfinished senders before dividing the weight among the key's occurrences. With eight
+  equally sized inputs and samples, a key sampled 64 times on each sender gets the same
+  weight as 512 distinct sample rows together.
+
+  The two-share margin avoids sizing every worker for the whole sort. The row budget per
+  partition is half of cuDF's row limit. A receiver that gets more than four shares can
+  still exceed that limit and fail in the merge.
+
+  For bytes, the receiver carries each sender's contribution to the plan-adjusted total into the
   key interval receiving its data. A higher sender-specific projection also counts. It expresses
   both amounts in partitions at the applicable limit and cuts at equal intervals of that
   accumulated weight. Thus a dense set of keys can receive several cuts even if it occupies
