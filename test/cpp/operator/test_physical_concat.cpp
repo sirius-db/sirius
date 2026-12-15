@@ -1650,16 +1650,23 @@ TEST_CASE("distributed kept joins check the worker's measured share before foldi
   }
   bind_partition_inputs(join, build, probe, &build_concat, false, &probe_concat);
   bool const fits = scenario == "fits";
+  // Build completion may be the last scheduling request. A READY hint followed by a
+  // null claim would strand the probe producer, so check the very first hint.
+  auto hint = build.get_next_task_hint();
+  REQUIRE(hint);
   if (!fits) {
+    REQUIRE(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    REQUIRE(hint->producer == producer.upstream_producer.get());
     auto const batches = build_repo.total_size();
     REQUIRE(build.get_next_task_input_data() == nullptr);
     REQUIRE(build_repo.total_size() == batches);
-    auto const hint = build.get_next_task_hint();
-    REQUIRE(hint);
-    CHECK(hint->producer == producer.upstream_producer.get());
     probe_repo.add_data_batch(make_int32_batch(*space, 9), 0);
     producer.pipeline->set_finished(true);
+    hint = probe.get_next_task_hint();
+    REQUIRE(hint);
   }
+  REQUIRE(hint->hint == TaskCreationHint::READY);
+  REQUIRE(hint->producer == &build);
   REQUIRE(build.get_next_task_input_data() != nullptr);
   CHECK(join.kept_build_streaming() == fits);
   CHECK(join.is_build_probe_mode() == fits);

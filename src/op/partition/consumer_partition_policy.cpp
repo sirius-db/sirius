@@ -125,7 +125,8 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
                                              {partition_mode::local, join.placement()}};
       }
       return hash_layouts(2, join);
-    });
+    },
+    /*may_defer=*/kept_probe_concat != nullptr);
 }
 
 void bind_partition_inputs(sirius_physical_nested_loop_join& join,
