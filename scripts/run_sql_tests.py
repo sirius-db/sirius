@@ -166,6 +166,15 @@ def run_tests() -> int:
     # "Unable to connect" in its text.
     cmd += ["--skip-error-messages", ""]
     if args.runner_args:
+        for arg in args.runner_args:
+            option = re.split("[=:]", arg)[0]
+            if option in ("-o", "--out", "-r", "--reporter"):
+                print(
+                    f"error: {option} is not supported: the script reads the summary"
+                    " of the runner from its output",
+                    file=sys.stderr,
+                )
+                return 2
         names = selected_names(cmd[2:] + args.runner_args, env)
         error = (
             names if isinstance(names, str) else selector_error(args.runner_args, names)
