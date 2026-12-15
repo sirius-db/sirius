@@ -31,6 +31,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
@@ -291,14 +292,18 @@ partitioned_table partition_rows(const cucascade::read_only_data_batch& input,
   return result;
 }
 
-/// The characters in the STRING columns of @p view, read from their offsets on @p stream.
+/// The characters in the STRING columns of @p view, which has rows and can be a slice: the
+/// difference between the offsets at its two ends, read on @p stream. chars_size() would give the
+/// characters of the whole column a slice was cut from.
 std::size_t string_chars(cudf::table_view const& view, ::cuda::stream_ref stream)
 {
   std::size_t chars = 0;
   for (auto const& column : view) {
-    if (column.type().id() == cudf::type_id::STRING) {
-      chars += static_cast<std::size_t>(cudf::strings_column_view(column).chars_size(stream));
-    }
+    if (column.type().id() != cudf::type_id::STRING) { continue; }
+    auto const offsets = cudf::strings_column_view(column).offsets();
+    chars += static_cast<std::size_t>(
+      cudf::strings::detail::get_offset_value(offsets, column.offset() + column.size(), stream) -
+      cudf::strings::detail::get_offset_value(offsets, column.offset(), stream));
   }
   return chars;
 }
