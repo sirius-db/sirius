@@ -136,6 +136,14 @@ class RunnerSelection(unittest.TestCase):
         )
         self.assertIn("Skipped tests for the following reasons", output)
 
+    def test_file_without_an_assertion_fails(self):
+        case = "test/sql/gpu/no_assertion.test"
+        path = self.logs / case
+        path.parent.mkdir(parents=True)
+        path.write_text("skipif duckdb\nquery I\nSELECT 1\n----\n1\n")
+        output = self.run_runner("sql", "--", "--test-dir", self.logs, case, status=1)
+        self.assertIn(f"Sirius SQL test error: no assertions in {case}", output)
+
     def test_valid_options_and_input_file(self):
         cases = self.logs / "cases.txt"
         cases.write_text(CTE + "\n")

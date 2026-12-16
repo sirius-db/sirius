@@ -67,14 +67,20 @@ def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
                 return 0
             print("error: missing SQL test report, rebuild with make", file=sys.stderr)
             return 1
-        count, _, errors = report.read_text(errors="replace").partition("\n")
-    if errors:
-        print(f"Sirius SQL test error: {errors}", end="", file=sys.stderr)
+        count, *lines = report.read_text(errors="replace").splitlines()
+    empty = [line for line in lines if line.startswith("no assertions in ")]
+    selection = [line for line in lines if line not in empty]
+    for line in selection:
+        print(f"Sirius SQL selection error: {line}", file=sys.stderr)
+    if selection:
         return 2
+    for line in empty:
+        print(f"Sirius SQL test error: {line}", file=sys.stderr)
     # DuckDB prints the skip list itself, including skips inside a file.
     ran = int(count) if count.isdecimal() else 0
     if (
-        b"Skipped tests for the following reasons" in stderr
+        empty
+        or b"Skipped tests for the following reasons" in stderr
         or ran == 0
         or (expected is not None and ran != expected)
     ):
