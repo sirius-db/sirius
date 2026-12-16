@@ -303,9 +303,10 @@ class dynamic_filter_consumer {
   /**
    * @brief Selects the appropriate filter bindings for decoding.
    *
-   * Steps are ordered by measured keep ratio. Filters with equal or unknown ratios follow the
-   * `sirius::membership_probe` static signal (small IN-list, hash IN-list, then Bloom; fewer build
-   * keys first), then snapshot order.
+   * Measured probes come first, ordered by increasing keep ratio. Unmeasured probes follow in
+   * order of increasing estimated keep ratio when all have a publisher estimate. Ties and
+   * missing estimates fall back to kind (small IN-list, hash IN-list, then Bloom), fewer build
+   * keys, then snapshot order.
    *
    * Before the consumer has measured whether its filters are selective, it optimistically selects
    * them and asks the decode to measure them (`decode_selection::measure`). The selection is empty
