@@ -608,6 +608,11 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     per_partition_build_state& slot,
     std::vector<::cucascade::read_only_data_batch> const& input_batches,
     ::cuda::stream_ref stream);
+  /// A zero-row table with the probe side's columns, from which the emit task gathers the NULL
+  /// probe columns of the unmatched build rows. The first caller sets it: a probe task from its
+  /// batch (@p seen), which keeps the children of nested columns; an emit task that runs before any
+  /// probe batch arrived (nullptr) from the probe child's types, which carry no children.
+  cudf::table_view probe_schema(cudf::table_view const* seen);
   /// Adds the pairs of one probe batch to per-build-row match counts.
   void count_probe_matches(rmm::device_uvector<std::int64_t>& counts,
                            cudf::table_view const& probe_view,
@@ -750,6 +755,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   std::unique_ptr<operator_data> next_kept_build_emit_task();
   bool _right_may_stream = false;
   std::optional<build_count_spec> _build_counts;
+  std::once_flag _probe_schema_once;
+  std::unique_ptr<cudf::table> _probe_schema;
 };
 
 }  // namespace op

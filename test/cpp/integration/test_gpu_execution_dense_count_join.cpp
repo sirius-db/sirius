@@ -17,6 +17,7 @@
 #include <catch.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 
 #include <optional>
@@ -414,4 +415,26 @@ TEST_CASE_METHOD(DenseCountJoinFixture,
   {
     compare_counts("null_ord", "(SELECT * FROM null_cust WHERE c_id < 0) c");
   }
+}
+
+TEST_CASE_METHOD(DenseCountJoinFixture,
+                 "gpu_execution dense count-join: a streamed RIGHT join with a nested probe "
+                 "payload",
+                 "[integration][gpu_execution][dense_count_join]")
+{
+  // The probe carries a LIST or a STRUCT column. Customers 5 to 8 and the NULL keys match no
+  // order, so the emit task NULL-extends that column.
+  sirius::test::scratch_dir scratch{"streamed_right_nested"};
+  auto const orders = scratch.file_literal("nest_ord.parquet");
+  run_ok(
+    "COPY (SELECT (i % 5)::INTEGER o_cust, [i, i + 1]::INTEGER[] o_list, "
+    "{'a': i, 'b': 'x' || i} o_rec FROM range(20) r(i)) TO " +
+    orders + " (FORMAT PARQUET);");
+  sirius::test::scoped_sirius_setting unfused{*con, "enable_dense_count_join", false};
+  std::string const column = GENERATE("o_list", "o_rec");
+  bool const streamed      = GENERATE(true, false);
+  sirius::test::scoped_sirius_setting streaming{*con, "stream_right_joins", streamed};
+  CAPTURE(streamed);
+  compare_gpu_vs_cpu("SELECT c_id, " + column + " FROM read_parquet(" + orders +
+                     ") RIGHT JOIN cust ON o_cust = c_id");
 }

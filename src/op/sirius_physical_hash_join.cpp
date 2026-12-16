@@ -1466,25 +1466,9 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::get_next_task_input_da
           "to emit the unmatched rows of partition " +
           std::to_string(*p) + " in operator " + std::to_string(this->get_operator_id()));
       }
-      cucascade::memory::memory_space* ms = nullptr;
-      {
-        auto build_ro = build->to_read_only();
-        ms            = build_ro.get_memory_space();
-      }
-      if (!ms) {
-        throw std::runtime_error(
-          "In sirius_physical_hash_join:get_next_task_input_data_for_build_probe: build batch has "
-          "no memory space in operator " +
-          std::to_string(this->get_operator_id()));
-      }
-      rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{ms->get_device_id()}};
-      auto const& probe_child = *children[0];
-      auto empty_probe        = probe_child.has_physical_overrides()
-                                  ? sirius::make_empty_table(probe_child.get_physical_types())
-                                  : sirius::make_empty_table(probe_child.get_types());
+      // The build batch alone, as for a kept-build emit task: it may have spilled while it waited,
+      // and only task preparation brings it back to the partition's GPU.
       std::vector<std::shared_ptr<cucascade::data_batch>> input_batch;
-      input_batch.push_back(make_data_batch(
-        std::move(empty_probe), *ms, cudf::get_default_stream(), batch_telemetry()));
       input_batch.push_back(std::move(build));
       return std::make_unique<partitioned_operator_data>(std::move(input_batch), *p, *placement);
     }
@@ -2986,6 +2970,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
             // Marks can be set twice; counts are added at the end of the task (see below).
             if (slot.build_matched) {
               mark_build_matches(*slot.build_matched, *right_indices, stream);
+              // The emit task gathers its NULL probe columns from this schema.
+              (void)probe_schema(&left_full);
             }
             streamed_right_probe = &slot;
           } else {
@@ -3407,6 +3393,28 @@ std::unique_ptr<cudf::table> sirius_physical_hash_join::build_count_table(
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
+cudf::table_view sirius_physical_hash_join::probe_schema(cudf::table_view const* seen)
+{
+  std::call_once(_probe_schema_once, [&] {
+    if (seen == nullptr) {
+      auto const& probe_child = *children[0];
+      _probe_schema           = probe_child.has_physical_overrides()
+                                  ? sirius::make_empty_table(probe_child.get_physical_types())
+                                  : sirius::make_empty_table(probe_child.get_types());
+      return;
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    for (auto const& column : *seen) {
+      // A dictionary carrier becomes STRING, as in make_empty_table.
+      columns.push_back(column.type().id() == cudf::type_id::DICTIONARY32
+                          ? cudf::make_empty_column(cudf::type_id::STRING)
+                          : cudf::empty_like(column));
+    }
+    _probe_schema = std::make_unique<cudf::table>(std::move(columns));
+  });
+  return _probe_schema->view();
+}
+
 void sirius_physical_hash_join::release_streamed_slot(per_partition_build_state& slot,
                                                       ::cuda::stream_ref stream)
 {
@@ -3430,16 +3438,15 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::emit_unmatched_build_r
   std::vector<::cucascade::read_only_data_batch> const& input_batches,
   ::cuda::stream_ref stream)
 {
-  if (input_batches.size() != 2) {
+  if (input_batches.size() != 1) {
     throw std::runtime_error(
-      "In sirius_physical_hash_join::emit_unmatched_build_rows: expected an empty probe and the "
-      "build batch, got " +
+      "In sirius_physical_hash_join::emit_unmatched_build_rows: expected the build batch alone, "
+      "got " +
       std::to_string(input_batches.size()) + " batches in operator " +
       std::to_string(this->get_operator_id()));
   }
-  auto const probe_view = get_cudf_table_view(input_batches[0]);
-  auto const build_view = get_cudf_table_view(input_batches[1]);
-  auto& space           = *input_batches[1].get_memory_space();
+  auto const build_view = get_cudf_table_view(input_batches[0]);
+  auto& space           = *input_batches[0].get_memory_space();
   std::unique_ptr<operator_data> output;
   if (_build_counts) {
     auto const rows = static_cast<std::size_t>(build_view.num_rows());
@@ -3463,7 +3470,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::emit_unmatched_build_r
     auto const probe_map  = as_gather_map(*probe_rows);
     auto const build_map  = as_gather_map(*build_rows);
     output                = gather_join_output_from_maps(duckdb::JoinType::RIGHT,
-                                          probe_view,
+                                          probe_schema(nullptr),
                                           build_view,
                                           lhs_output_columns.col_idxs,
                                           rhs_output_columns.col_idxs,

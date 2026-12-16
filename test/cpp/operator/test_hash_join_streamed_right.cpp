@@ -18,8 +18,11 @@
 // pipeline executor drive it: every probe row is matched or counted once and every build row
 // comes out once, whichever task fails an allocation and runs again.
 
+#include "data/sirius_converter_registry.hpp"
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "operator_test_utils.hpp"
 #include "utils/scan_resource_test_utils.hpp"
+#include "utils/scoped_temp_directory.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <cudf/utilities/error.hpp>
@@ -28,7 +31,10 @@
 #include <rmm/error.hpp>
 
 #include <catch.hpp>
+#include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_repository_manager.hpp>
+#include <cucascade/data/disk_data_representation.hpp>
+#include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <helper/type_conversions.hpp>
@@ -694,5 +700,71 @@ TEST_CASE("hash_join streamed RIGHT: a build attempt that runs out of memory kee
     INFO("allocation " << fail_at << ": " << held << " bytes held, " << built << " when built");
     // Nothing while the build has to run again, all of it once only the probe has to.
     CHECK((held == 0 || held == built));
+  }
+}
+
+TEST_CASE("hash_join streamed RIGHT: a build that spilled before its emit task is created",
+          "[hash_join][streamed_right]")
+{
+  auto const tier = GENERATE(Tier::HOST, Tier::DISK);
+  auto const spec = GENERATE(std::optional<count_spec>{count_spec{0, std::nullopt, 1}},
+                             std::optional<count_spec>{});
+  // The id of a spill space names a NUMA node (-1: none known) or a disk, never a CUDA device.
+  int const host_id = -1;
+  int const disk_id = 5;
+  sirius::test::scoped_temp_directory temporary;
+  cucascade::memory::reservation_manager_configurator builder;
+  builder.set_number_of_gpus(1)
+    .set_gpu_usage_limit(std::size_t{256} << 20)
+    .set_per_numa_region_capacity(std::size_t{64} << 20)
+    .use_gpu_id_as_host_id()
+    .set_disk_mounting_point(disk_id, std::size_t{64} << 20, temporary.directory);
+  auto configs = builder.build();
+  for (auto& config : configs) {
+    if (auto* host = std::get_if<host_memory_space_config>(&config)) { host->numa_id = host_id; }
+  }
+  sirius::memory::sirius_memory_reservation_manager manager(std::move(configs));
+  sirius::test::operator_utils::ensure_converter_registry();
+  auto* gpu  = manager.get_memory_space(Tier::GPU, 0);
+  auto* host = manager.get_memory_space(Tier::HOST, host_id);
+  REQUIRE(gpu != nullptr);
+  REQUIRE(host != nullptr);
+
+  // No probe batch arrives, so the build waits in the repository, where the downgrade executor
+  // may spill it.
+  auto build        = make_batch({k_build}, *gpu);
+  auto const stream = default_stream();
+  stream.sync();
+  {
+    auto& registry          = sirius::converter_registry::get();
+    auto const spill_stream = gpu->acquire_stream();
+    auto spilled            = build->to_mutable();
+    spilled.convert_to<cucascade::host_data_representation>(registry, host, spill_stream);
+    if (tier == Tier::DISK) {
+      auto* disk = manager.get_memory_space(Tier::DISK, disk_id);
+      REQUIRE(disk != nullptr);
+      spilled.convert_to<cucascade::disk_data_representation>(registry, disk, spill_stream);
+    }
+  }
+  REQUIRE(build->to_read_only().get_current_tier() == tier);
+
+  auto h = make_harness(spec);
+  size_as_build_probe(*h, 1);
+  h->hash_join->push_data_batch_partitioned("build", std::move(build), 0);
+  h->build_src_pipeline->finished = true;
+  h->probe_src_pipeline->finished = true;
+
+  auto tasks = create_tasks(*h);
+  REQUIRE(tasks.size() == 1);
+  tasks[0]->prepare_for_processing(gpu, stream);
+  collected out;
+  out.add(*h->hash_join->execute(*tasks[0], stream), spec.has_value());
+  require_finished(*h);
+  std::ranges::sort(out.counts);
+  std::ranges::sort(out.rows);
+  if (spec) {
+    CHECK(out.counts == expected_counts(k_build, {}, *spec));
+  } else {
+    CHECK(out.rows == expected_rows(k_build, {}));
   }
 }
