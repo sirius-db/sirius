@@ -133,7 +133,7 @@ Use sirius_context_create() with a built configuration and release the result
 with sirius_context_destroy(). Hardware discovery and resource allocation happen
 at creation. Only one active Sirius engine per process is supported, including
 other Sirius integrations. Before creating another engine, destroy the context and
-all of its prepared plans, executions, and batch readers, including readers that
+all of its prepared plans, executions, and Arrow streams, including streams that
 have reached end of output. The last owner shuts down the engine on the releasing thread.
 Exported Arrow batches own independent host memory. See sirius_context for other
 process-wide settings.
@@ -224,19 +224,39 @@ query failures are returned by `sirius_execution_wait()`, which consumes the exe
 returns row and batch counts on success. The execution retains the engine after its context
 handle is destroyed.
 
-Pass a reader output slot to receive the local plan's host result across the admitted
-GPUs, or pass NULL to run without materializing results. Use `sirius_batch_reader_get_schema()`
-to export the schema and `sirius_batch_reader_next()` to read one batch. This version
-buffers the full result and reads wait for retirement. A successful read with a NULL
-release callback marks end of output. On cancellation, the reader and wait return
-`SIRIUS_CANCELLED` when cancellation was the terminal cause.
+Pass a pointer to a caller-owned [ArrowArrayStream](https://arrow.apache.org/docs/format/CStreamInterface.html)
+to receive the host result across the admitted GPUs, or pass NULL to skip materialization.
+The schema is available immediately. Reads wait for execution to finish and return
+buffered batches. A successful read with a NULL array release callback marks end of output.
 
-Exported Arrow schemas and batches can outlive the engine. Release each through its
-release callback.
+```c
+struct ArrowArrayStream stream = {0};
+sirius_execution *execution = NULL;
+sirius_status status = sirius_prepared_plan_start(&prepared, &execution, &stream, NULL);
+if (status == SIRIUS_SUCCESS) {
+  struct ArrowArray batch = {0};
+  int rc;
+  while ((rc = stream.get_next(&stream, &batch)) == 0 && batch.release) {
+    /* Consume the batch here. */
+    batch.release(&batch);
+  }
+  if (rc != 0) {
+    const char *message = stream.get_last_error(&stream);
+    if (message) fprintf(stderr, "%s\n", message);
+  }
+  stream.release(&stream);
+  sirius_execution_report report;
+  status = sirius_execution_wait(&execution, &report, NULL);
+}
+```
 
-`sirius_batch_reader_destroy()` frees unread batches and stops output conversion while the
-query continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
-The host result is buffered in memory until read or released.
+Stream callbacks return errno codes. For example, cancellation yields `ECANCELED`
+and wait returns `SIRIUS_CANCELLED`. Copy any diagnostic before the next stream operation.
+Release schemas obtained with `stream.get_schema` and batches independently. Both can
+outlive the stream and engine.
+
+Releasing the stream discards unread batches and skips new conversions. An in-flight
+conversion can still finish or fail. The query continues. `sirius_execution_destroy()` requests cancellation and waits for retirement.
 
 ## Ownership and errors
 

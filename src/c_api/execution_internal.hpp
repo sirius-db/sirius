@@ -23,7 +23,7 @@ using batch_observer =
 /// Start through the public execution path, optionally observing batches at the terminal operator.
 sirius_status start_observing_batches(sirius_prepared_plan** prepared,
                                       sirius_execution** out_execution,
-                                      sirius_batch_reader** out_reader,
+                                      ArrowArrayStream* out_stream,
                                       sirius_error** error,
                                       batch_observer observe,
                                       host_buffer_allocator allocate = {}) noexcept;

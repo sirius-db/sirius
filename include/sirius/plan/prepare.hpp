@@ -119,13 +119,13 @@ class PreparedPlan {
   {
     auto* prepared              = handle_.release();
     sirius_execution* execution = nullptr;
-    sirius_batch_reader* reader = nullptr;
-    sirius_error* error         = nullptr;
-    const auto status = sirius_prepared_plan_start(&prepared, &execution, &reader, &error);
+    ArrowArrayStream stream{};
+    sirius_error* error = nullptr;
+    const auto status   = sirius_prepared_plan_start(&prepared, &execution, &stream, &error);
     handle_.reset(prepared);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
     StartedExecution started{Execution(execution), {}};
-    OutputReader output{"result", BatchReader(reader)};
+    OutputReader output{"result", BatchReader(stream)};
     try {
       started.outputs.push_back(std::move(output));
     } catch (const std::bad_alloc&) {

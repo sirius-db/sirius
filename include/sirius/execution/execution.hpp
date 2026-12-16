@@ -7,6 +7,7 @@
 #include <sirius-c/execution/execution.h>
 #include <sirius/error.hpp>
 
+#include <cerrno>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -90,43 +91,67 @@ class RecordBatch {
 /// A reader retains the engine until destroyed, including after end of output.
 class BatchReader {
  public:
-  BatchReader(BatchReader&&) noexcept            = default;
-  BatchReader& operator=(BatchReader&&) noexcept = default;
+  BatchReader(BatchReader&& other) noexcept : stream_(other.release()) {}
+  BatchReader& operator=(BatchReader&& other) noexcept
+  {
+    if (this != &other) {
+      if (stream_.release) stream_.release(&stream_);
+      stream_ = other.release();
+    }
+    return *this;
+  }
 
-  /// Drop unread batches and stop output materialization. The execution continues.
-  ~BatchReader() = default;
+  /// Drop unread batches and skip new conversions. In-flight work can still finish or fail.
+  ~BatchReader()
+  {
+    if (stream_.release) stream_.release(&stream_);
+  }
+
+  /// Transfer ownership to an Arrow consumer, which must release the stream.
+  /// The stream retains the engine until released, even after end of output.
+  [[nodiscard]] ArrowArrayStream release() noexcept { return std::exchange(stream_, {}); }
 
   /// Export an owned Arrow schema. Release it through out.release.
   [[nodiscard]] std::expected<void, Error> get_schema(ArrowSchema& out) const noexcept
   {
-    sirius_error* error = nullptr;
-    const auto status   = sirius_batch_reader_get_schema(handle_.get(), &out, &error);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
+    out = {};
+    if (!stream_.release) return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    if (int rc = stream_.get_schema(&stream_, &out)) return std::unexpected(error(rc));
     return {};
   }
 
-  /// Return the next batch, or an empty optional at end of output. In this version,
-  /// results are materialized and reads wait for retirement.
+  /// Wait for retirement and return a batch, or an empty optional at end of output.
   [[nodiscard]] std::expected<std::optional<RecordBatch>, Error> next() noexcept
   {
+    if (!stream_.release) return std::unexpected(Error{ErrorCode::invalid_argument, {}});
     ArrowArray array{};
-    sirius_error* error = nullptr;
-    const auto status   = sirius_batch_reader_next(handle_.get(), &array, &error);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
+    if (int rc = stream_.get_next(&stream_, &array)) return std::unexpected(error(rc));
     if (!array.release) return std::nullopt;
     return RecordBatch(array);
   }
 
  private:
-  explicit BatchReader(sirius_batch_reader* handle) noexcept : handle_(handle) {}
+  explicit BatchReader(ArrowArrayStream stream) noexcept : stream_(stream) {}
 
-  struct Release {
-    void operator()(sirius_batch_reader* handle) const noexcept
-    {
-      sirius_batch_reader_destroy(handle);
+  Error error(int rc) const noexcept
+  {
+    auto code = ErrorCode::internal_error;
+    switch (rc) {
+      case ECANCELED: code = ErrorCode::cancelled; break;
+      case ENOMEM: code = ErrorCode::allocation_failure; break;
+      case EIO: code = ErrorCode::source_mismatch; break;
+      case EINVAL: code = ErrorCode::invalid_argument; break;
     }
-  };
-  std::unique_ptr<sirius_batch_reader, Release> handle_;
+    const char* message = stream_.get_last_error(&stream_);
+    try {
+      return {code, message ? message : ""};
+    } catch (...) {
+      return {code, {}};
+    }
+  }
+
+  // Arrow schema access can update the stream diagnostic without advancing the reader.
+  mutable ArrowArrayStream stream_;
   friend class PreparedPlan;
 };
 

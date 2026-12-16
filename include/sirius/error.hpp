@@ -108,7 +108,6 @@ struct Error {
   friend class Context;
   friend class PreparedPlan;
   friend class Execution;
-  friend class BatchReader;
   friend class ObjectStoreConfigBuilder;
   friend class ObjectStoreRegistry;
 };
