@@ -351,19 +351,76 @@ It is used three ways:
   that fraction of a batch's rows equal to an exchange boundary to the lower worker
   (`set_exchange_boundaries()`), so each worker's range of the global sample is its equal share of
   it, and may start or end inside the rows of one key, or inside one sample row. Every cut is
-  placed by its rank in the sample, not at the sample row its boundary was picked from: an
-  exchange boundary at i / workers of the sample, a worker's own boundaries evenly between the two
-  ends of its range. When the sample has fewer rows than there are workers, several boundaries
-  are one row, and their ranks still give every worker an equal share; a worker whose range
-  starts inside a row counts only its part of that row. A key the sample holds once is cut before
-  its first row, with no fraction, when each part of the range has `fine_rows_per_range` sample
-  rows: a batch is then not searched a second time for the rows equal to it.
+  placed within its key's run in the sample. The exchange puts boundary i at i / workers
+  of the sample. Several exchange boundaries can fall within one key, and the receiver
+  counts only the fraction of that key routed to it. For a finely sampled exchange, a
+  boundary on a singleton key can snap to the beginning of that key's run.
   An equal share of the sample is an equal share of the rows when the workers read about the same
   amount. A summary is not sized by what its worker read: it has 1024 rows once the worker's
   sample reached `sort_sample_bytes`, or 32 for each range the worker asked for if that is more.
   So a sample row of a worker that read more stands for more of the input.
   Rows equal on every sort key can go to either side of a boundary, so the result is still
   sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY` planner turns on.
+
+  For a sort that splits equal keys, each sender includes the bytes and rows its input
+  represents in the sample stream's end marker. Each receiver sizes merge partitions for
+  its expected share of those totals using its own byte target, even when its scan was empty.
+  It also keeps at least the partition count for its own input because disjoint key
+  ranges can send all of that input back to it. Query-wide planner estimates, including scan
+  projections derived from planner cardinality, count once across workers. The planner
+  estimates of the workers still reading need not agree, since a scan projection carries the
+  ratio each worker measured below the sort. What the estimates expect together is their
+  mean. The rows of it beyond those the workers counted are shared among the workers still
+  reading in proportion to their own estimates, and each share is taken at that worker's own
+  row width. So one sender with wide rows does not size every receiver, and a sender with
+  narrow rows, which has read more of them when a sample is cut off by bytes, does not hide
+  it. Where a worker's own estimate is above that mean, the difference counts as that
+  worker's own rows too: a worker that holds most of the rows looks the same as one whose
+  filter passes more of them, and the exchange can send it all of its rows back. An equal
+  share is taken of that mean, or of the plan's own rows if those are more: every worker
+  knows them from its plan (`request::plan_rows`), and a projection can be low on every
+  worker but one. The plan's rows do not change what a worker's own estimate adds to its
+  own input.
+
+  A receiver sizes and places its merge cuts using the sender summaries whenever the cluster
+  could exceed the row limit or its byte target. Within its key interval, it finds each
+  key's occurrences on every sender. Each occurrence represents an equal share of that
+  sender's rows and bytes. The receiver pools the contributions for equal keys and counts
+  the fraction it receives at each end of the interval.
+
+  A sender with a local runtime projection reports its observed row count separately.
+  The receiver subtracts the rows already read from the largest cluster estimate. Each
+  unfinished sender gets twice its equal share of the remaining rows, capped at the remaining
+  total (`uncounted_rows_share()`). For each key, the receiver adds the contributions from all
+  unfinished senders before dividing the weight among the key's occurrences. With eight
+  equally sized inputs and samples, a key sampled 64 times on each sender gets the same
+  weight as 512 distinct sample rows together.
+
+  The two-share margin avoids sizing every worker for the whole sort. The row budget per
+  partition is half of cuDF's row limit. A receiver that gets more than four shares can
+  still exceed that limit and fail in the merge.
+
+  For bytes, the receiver carries each sender's contribution to the plan-adjusted total into the
+  key interval receiving its data. A higher sender-specific projection also counts. It expresses
+  both amounts in partitions at the applicable limit and cuts at equal intervals of that
+  accumulated weight. Thus a dense set of keys can receive several cuts even if it occupies
+  only a small fraction of the sample. The row and byte constraints can dominate at different
+  keys. The cuts first account for each sender's measured or locally projected rows and
+  bytes. The planner can add up to `max_estimated_sort_ranges` partitions for load those
+  cuts do not cover. Estimated rows get that allowance first, even if measured bytes
+  already filled the receiver's sample-based byte cap. Estimated bytes can use the rest
+  up to the byte cap. Beyond the rows, a worker keeps at most one
+  partition for each row of its part of the global sample, as a sort without the split
+  does, and two when its part is shorter than that
+  (`size_own_sort_ranges()`). A sampled key can therefore be the key of several boundaries,
+  which differ in their fractions. Such a key is held once: the boundaries name its row
+  (`sort_boundaries::rows`), and SORT_PARTITION searches each batch for the distinct keys
+  only.
+
+  Every distributed `ORDER BY` splits equal keys (`wrap_order_by()`). Framed windows normally
+  split on the full key, but can also keep equal keys together by cutting on the partition
+  keys alone. In either mode, `distribute_plan()` rejects `WINDOW` before visiting its sort.
+  Only sorts that split equal keys reach the distributed boundary hook.
 
   The boundary work is two tasks, and neither takes a batch:
 

@@ -59,13 +59,15 @@ class pending_all_gather {
    * constructor. Once it has passed with a worker missing, the gather is complete() with
    * all_gather()'s timeout error, and a worker that ends later does not make it good. No thread
    * waits for that: the transport's engine thread watches the clock.
+   * @param input Sizes represented by this contribution, delivered even with an empty table.
    * @throws the exchange's error; the stream is then left detached.
    */
   pending_all_gather(exchange_service& service,
                      stream_id stream,
                      std::shared_ptr<cucascade::data_batch> mine,
                      std::function<void()> on_complete = {},
-                     std::chrono::milliseconds timeout = no_timeout);
+                     std::chrono::milliseconds timeout = no_timeout,
+                     input_estimate input              = {});
   ~pending_all_gather();
   pending_all_gather(pending_all_gather const&)            = delete;
   pending_all_gather& operator=(pending_all_gather const&) = delete;
@@ -82,6 +84,9 @@ class pending_all_gather {
 
   /// What made the gather fail; null while it has not.
   [[nodiscard]] std::exception_ptr error() const;
+
+  /// Input estimates contributed with each sender's end marker, in worker order.
+  [[nodiscard]] std::vector<input_estimate> input_estimates() const;
 
   /// The tables kept so far.
   struct held_tables {
