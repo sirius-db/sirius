@@ -21,6 +21,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/atomic>
 #include <thrust/copy.h>
 #include <thrust/fill.h>
 #include <thrust/for_each.h>
@@ -37,7 +38,11 @@ struct mark_row {
   cudf::size_type num_rows;
   __device__ void operator()(cudf::size_type row) const
   {
-    if (row >= 0 && row < num_rows) { matched[row] = 1; }
+    if (row < 0 || row >= num_rows) { return; }
+    // Probe tasks of one partition mark the same row on different streams, and one probe batch can
+    // match it more than once: an atomic store, so that these equal writes are not a data race.
+    cuda::atomic_ref<std::uint8_t, cuda::thread_scope_device>{matched[row]}.store(
+      1, cuda::memory_order_relaxed);
   }
 };
 
