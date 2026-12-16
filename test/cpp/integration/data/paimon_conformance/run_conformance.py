@@ -181,11 +181,12 @@ def normalize(value, type_name):
     if type_name.startswith("DECIMAL("):
         # Decimal also accepts digit tuples, whitespace and embedded underscores.
         # DuckDB JSON returns exact numbers or a plain fixed-point string.
-        if type(value) not in (int, Decimal) and not (
-            isinstance(value, str) and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value)
-        ):
+        if type(value) not in (int, Decimal, str):
             raise ValueError("Expected an exact decimal result")
+        # Preserve InvalidOperation for malformed numbers in case reports.
         result = Decimal(value)
+        if isinstance(value, str) and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value):
+            raise ValueError("Expected an exact decimal result")
         if not result.is_finite():
             raise ValueError("Non-finite decimal reference")
         return result
@@ -284,16 +285,14 @@ def run_cases(args, corpus, spec, cases, manifest, extension, cli, run_dir, repo
     config = run_dir / "sirius.yaml"
     # Four default I/O reactors reserve 64 MiB each. Leave host-memory headroom
     # for query metadata and results instead of forcing unrelated OOM fallbacks.
-    config.write_text(
-        """sirius:
+    config.write_text("""sirius:
   topology: {num_gpus: 1}
   memory:
     gpu: {usage_limit_bytes: 1Gi}
     host: {capacity_bytes: 1Gi, initial_number_pools: 1, pool_size: 16, block_size: 1Mi}
     disk: {capacity_bytes: 1Gi, downgrade_root_dirs: "./spill"}
   telemetry: {enable_quent: false}
-"""
-    )
+""")
 
     def command(sql, mode, label, item, *, rejection=False):
         env = os.environ.copy()
