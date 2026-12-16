@@ -16,7 +16,7 @@ extern "C" {
  */
 typedef struct sirius_execution sirius_execution;
 
-/** Counts of rows and nonempty batches produced by a successful execution.
+/** Counts of rows and nonempty batches in the single logical result across admitted GPUs.
  * Counts are available even when the caller skips or drops the host stream.
  */
 typedef struct sirius_execution_report {

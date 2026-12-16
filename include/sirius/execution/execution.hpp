@@ -12,14 +12,11 @@
 #include <expected>
 #include <memory>
 #include <optional>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace sirius {
 
-/// Counts of rows and batches that reached the end of a successful execution.
-/// Counts of rows and nonempty result batches from a successful execution.
+/// Counts of rows and nonempty batches in the single result of a successful execution.
 struct ExecutionReport {
   std::uint64_t rows;
   std::uint64_t batches;
@@ -155,14 +152,10 @@ class BatchReader {
   friend class PreparedPlan;
 };
 
-struct OutputReader {
-  std::string_view name;
-  BatchReader reader;
-};
-
 struct StartedExecution {
   Execution execution;
-  std::vector<OutputReader> outputs;
+  /// The host result reader, when provided. A result with zero rows still has a reader.
+  std::optional<BatchReader> output;
 };
 
 }  // namespace sirius

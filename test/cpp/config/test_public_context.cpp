@@ -1,6 +1,5 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
-#include "utils/host_allocation_fault.hpp"
 #include "utils/log_test_utils.hpp"
 
 #include <cudf/utilities/memory_resource.hpp>
@@ -406,9 +405,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto started = std::move(prepared).start();
     INFO((started ? "" : started.error().message));
     REQUIRE(started);
-    REQUIRE(started->outputs.size() == 1);
-    CHECK(started->outputs.front().name == "result");
-    auto& reader = started->outputs.front().reader;
+    REQUIRE(started->output);
+    auto& reader = *started->output;
 
     ArrowSchema output_schema{};
     REQUIRE(std::as_const(reader).get_schema(output_schema));
@@ -440,7 +438,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
       REQUIRE(end);
       CHECK_FALSE(end->has_value());
     }
-    started->outputs.clear();
+    started->output.reset();
 
     auto array = std::move(**next).release();
     REQUIRE(array.release);
@@ -473,8 +471,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto missing = prepare(fixture.parent_path() / "missing.parquet", false);
     auto started = std::move(missing).start();
     REQUIRE(started);
-    REQUIRE(started->outputs.size() == 1);
-    auto& reader = started->outputs.front().reader;
+    REQUIRE(started->output);
+    auto& reader = *started->output;
     auto read    = reader.next();
     REQUIRE_FALSE(read);
     auto result = std::move(started->execution).wait();
@@ -501,7 +499,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto scan    = prepare(fixture, false);
     auto started = std::move(scan).start();
     REQUIRE(started);
-    auto& reader = started->outputs.front().reader;
+    REQUIRE(started->output);
+    auto& reader = *started->output;
     auto stream  = reader.release();
     REQUIRE(stream.release);
     std::unique_ptr<ArrowArrayStream, decltype(stream.release)> owner(&stream, stream.release);
@@ -510,7 +509,7 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     schema.private_data = &stream;
     CHECK_FALSE(std::as_const(reader).get_schema(schema));
     CHECK(schema.private_data == nullptr);
-    started->outputs.clear();
+    started->output.reset();
     REQUIRE(std::move(started->execution).wait());
     ArrowArray array{};
     REQUIRE(stream.get_next(&stream, &array) == 0);
@@ -526,8 +525,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto scan    = prepare(fixture, false);
     auto started = std::move(scan).start();
     REQUIRE(started);
-    REQUIRE(started->outputs.size() == 1);
-    started->outputs.clear();
+    REQUIRE(started->output);
+    started->output.reset();
     auto report = std::move(started->execution).wait();
     INFO((report ? "" : report.error().message));
     REQUIRE(report);
@@ -571,7 +570,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     REQUIRE(prepared);
     auto started = std::move(*prepared).start();
     REQUIRE(started);
-    auto& reader = started->outputs.front().reader;
+    REQUIRE(started->output);
+    auto& reader = *started->output;
     ArrowSchema output_schema{};
     REQUIRE(reader.get_schema(output_schema));
     REQUIRE(output_schema.n_children == 1);
@@ -591,7 +591,8 @@ TEST_CASE("public start executes a prepared Parquet scan and filters",
     auto prepared = prepare(fixture, false);
     auto started  = std::move(prepared).start();
     REQUIRE(started);
-    auto reader = std::move(started->outputs.front().reader);
+    REQUIRE(started->output);
+    auto reader = std::move(*started->output);
     context->reset();
     std::thread([execution = std::move(started->execution)] {}).join();
     // A cancellation can race with completion. Both a finished result and an error
@@ -630,8 +631,8 @@ TEST_CASE("public host Arrow output preserves values and nulls",
   REQUIRE(prepared);
   auto started = std::move(*prepared).start();
   REQUIRE(started);
-  REQUIRE(started->outputs.size() == 1);
-  auto& reader = started->outputs.front().reader;
+  REQUIRE(started->output);
+  auto& reader = *started->output;
 
   const auto bit = [](const void* buffer, int64_t index) {
     return (static_cast<const uint8_t*>(buffer)[index / 8] >> (index % 8)) & 1;
@@ -704,7 +705,7 @@ TEST_CASE("local execution honors the per-query GPU cap at admission",
   CHECK(std::ranges::none_of(logs.records(), allocation));
   auto started = std::move(*prepared).start();
   REQUIRE(started);
-  REQUIRE(started->outputs.size() == 1);
+  REQUIRE(started->output);
   auto report = std::move(started->execution).wait();
   REQUIRE(report);
   CHECK(report->rows == 3);
@@ -716,43 +717,3 @@ TEST_CASE("local execution honors the per-query GPU cap at admission",
                                      : "[gpu_alloc] query allocated 2 GPU(s)"));
 }
 #endif
-
-TEST_CASE("public C++ start reserves output storage before submission",
-          "[.][public_execution_allocation_fault][isolated_context]")
-{
-  using fault = sirius::test::scoped_host_allocation_fault;
-  if (!fault::available()) SKIP("requires the host allocation fault helper");
-
-  auto config = sirius::ContextConfigBuilder{}.build();
-  REQUIRE(config);
-  auto context = sirius::Context::create(*config);
-  REQUIRE(context);
-  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
-                       "integration/data/iceberg_eq_seq_number/data/data1.parquet";
-  const sirius::Field fields[] = {{"count", sirius::DataType::int64, true}};
-  auto schema                  = sirius::Schema::create(fields);
-  REQUIRE(schema);
-  auto scan = sirius::PlanNode::scan_parquet(fixture.native(), *schema);
-  REQUIRE(scan);
-  auto plan = sirius::Plan::from_root(*scan);
-  REQUIRE(plan);
-  auto prepared = plan->prepare(**context, sirius::Bindings::local());
-  REQUIRE(prepared);
-
-  fault inject(fault::every_allocation_scope, 1);
-  auto failed            = std::move(*prepared).start();
-  const auto hit         = inject.fired();
-  const auto allocations = inject.stop();
-  CHECK(hit);
-  CHECK(allocations == 1);
-  REQUIRE_FALSE(failed);
-  CHECK(failed.error().code == sirius::ErrorCode::allocation_failure);
-
-  // The same prepared handle remains usable because submission was never attempted.
-  auto started = std::move(*prepared).start();
-  REQUIRE(started);
-  REQUIRE(started->outputs.size() == 1);
-  auto report = std::move(started->execution).wait();
-  REQUIRE(report);
-  CHECK(report->rows == 3);
-}
