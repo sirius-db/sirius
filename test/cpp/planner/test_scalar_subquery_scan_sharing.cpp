@@ -523,11 +523,26 @@ TEST_CASE_METHOD(scan_sharing_fixture,
             "(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)"),
      false,
      1},
-    // DuckDB splits top-level AND into separate predicates, so swapped top-level AND pairs as a
-    // set and shares.
+    // DuckDB pushes `c_nationkey = 1` into both scans' table filters, so both sides evaluate it
+    // before the throwing filter in the same order and share.
     {shared("(c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey)",
             "sum(c_custkey)",
             "(CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1)"),
+     false,
+     1},
+    // Multiple filter predicates in the same order around a throwing predicate share.
+    {shared("c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0",
+            "sum(c_custkey)",
+            "c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0"),
+     false,
+     1},
+    // A non-conjunction throwing projection substituted into the first CASE WHEN still evaluates
+    // eagerly on every row and shares.
+    {"SELECT c_custkey, "
+     "(SELECT sum(CASE WHEN v AND c_nationkey = 1 THEN 1 WHEN v THEN 2 ELSE 0 END) "
+     " FROM (SELECT c_nationkey, CAST(c_acctbal AS TINYINT) > 0 AS v "
+     "       FROM customer WHERE c_custkey % 2 = 1) t) "
+     "FROM customer WHERE c_custkey % 2 = 1",
      false,
      1},
     {shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
@@ -626,14 +641,26 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     shared(country,
            "avg(c_acctbal)",
            std::string{country} + " AND CAST(c_acctbal AS TINYINT) > c_nationkey"),
-    // Paired OR and nested AND conditions that can throw decline when operands are swapped (a
-    // top-level AND is split into separate predicates by DuckDB, so it has no conjunction order).
+    // Paired OR and nested AND conditions that can throw decline when operands are swapped.
     shared("(c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > c_custkey)",
            "sum(c_custkey)",
            "(CAST(c_acctbal AS TINYINT) > c_custkey OR c_nationkey = 1)"),
     shared("(c_nationkey = 2 OR (c_nationkey = 1 AND CAST(c_acctbal AS TINYINT) > c_custkey))",
            "sum(c_custkey)",
            "(c_nationkey = 2 OR (CAST(c_acctbal AS TINYINT) > c_custkey AND c_nationkey = 1))"),
+    // Separate filter predicates whose relative order around a throwing predicate differs decline
+    // in either direction: the outer filter would guard the cast before it runs, suppressing the
+    // subquery's error (or vice versa).
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(c_custkey) FROM customer "
+                " WHERE CAST(c_acctbal AS TINYINT) > 0 AND c_custkey % 2 = 0) "
+                "FROM customer "
+                "WHERE c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0"},
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(c_custkey) FROM customer "
+                " WHERE c_custkey % 2 = 0 AND CAST(c_acctbal AS TINYINT) > 0) "
+                "FROM customer "
+                "WHERE CAST(c_acctbal AS TINYINT) > 0 AND c_custkey % 2 = 0"},
     // A throwing projection below a subquery filter runs before the filter; resolving it into a
     // paired OR condition would move it behind a short-circuit guard and suppress its error.
     std::string{"SELECT c_custkey, "
@@ -651,6 +678,20 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                 " FROM (SELECT c_custkey, c_nationkey, CAST(c_acctbal AS TINYINT) AS v "
                 "       FROM customer) a) "
                 "FROM customer"},
+    // Inlining a throwing OR/AND projection into the first CASE WHEN turns eager projection
+    // evaluation into short-circuit predicate evaluation and suppresses errors.
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(CASE WHEN v AND c_nationkey = 1 THEN 1 WHEN v THEN 2 ELSE 0 END) "
+                " FROM (SELECT c_nationkey, c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > 0 AS v "
+                "       FROM customer WHERE c_custkey % 2 = 1) t) "
+                "FROM customer WHERE c_custkey % 2 = 1"},
+    std::string{"SELECT c_custkey, "
+                "(SELECT sum(CASE WHEN v AND c_nationkey = 1 THEN 1 WHEN v THEN 2 ELSE 0 END) "
+                " FROM (SELECT c_nationkey, w AND c_custkey > 0 AS v "
+                "       FROM (SELECT c_custkey, c_nationkey, "
+                "                    c_nationkey = 1 OR CAST(c_acctbal AS TINYINT) > 0 AS w "
+                "             FROM customer WHERE c_custkey % 2 = 1) t1) t2) "
+                "FROM customer WHERE c_custkey % 2 = 1"},
     // Conditions that hold an ambiguous constant never pair. DuckDB's expression equality treats
     // 0.0 and -0.0 as equal, alone, inside a list or inside a lambda body, and any two NaNs, yet
     // dividing by 0.0 and by -0.0 gives infinities of opposite sign, and two NaNs may differ in
