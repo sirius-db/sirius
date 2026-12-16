@@ -21,6 +21,7 @@
 // generated value. The public entry point, generate_batch, is declared in generator_batch.hpp.
 
 #include "cudf/bitmask_buffer.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "op/scan/generator/generator_batch.hpp"
 #include "op/scan/generator/generator_spec.hpp"
 
@@ -28,7 +29,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
@@ -117,9 +117,9 @@ inline void check_column(const column_spec& column)
 /// One column's draw, in the vector of its type; the other two vectors are empty. An INTEGER
 /// column is drawn already narrowed, so it never holds 8 bytes per row.
 struct drawn_column {
-  rmm::device_uvector<std::int64_t> ints;    // int64 / varchar (the key before formatting)
-  rmm::device_uvector<std::int32_t> ints32;  // int32
-  rmm::device_uvector<double> doubles;       // float64
+  typed_column_buffer<std::int64_t> ints;    // int64 / varchar (the key before formatting)
+  typed_column_buffer<std::int32_t> ints32;  // int32
+  typed_column_buffer<double> doubles;       // float64
   sirius::bitmask_buffer null_mask;          // empty when null_fraction == 0
   cudf::size_type null_count{0};
 };

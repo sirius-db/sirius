@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "op/merge/bounded_kway_merge.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 #include "operator/merge/merge_test_utils.hpp"
@@ -34,7 +35,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -369,14 +369,15 @@ std::unique_ptr<cudf::column> storage_column(cudf::data_type type,
   for (const auto v : values) {
     typed.push_back(static_cast<T>(v));
   }
-  return std::make_unique<cudf::column>(type,
-                                        static_cast<cudf::size_type>(typed.size()),
-                                        rmm::device_buffer(typed.data(),
-                                                           typed.size() * sizeof(T),
-                                                           cudf::get_default_stream(),
-                                                           cudf::get_current_device_resource_ref()),
-                                        sirius::test::merge_utils::no_null_mask(),
-                                        0);
+  return std::make_unique<cudf::column>(
+    type,
+    static_cast<cudf::size_type>(typed.size()),
+    sirius::copy_column_data_buffer(typed.data(),
+                                    typed.size() * sizeof(T),
+                                    cudf::get_default_stream(),
+                                    cudf::get_current_device_resource_ref()),
+    sirius::test::merge_utils::no_null_mask(),
+    0);
 }
 
 /// A key column of @p type: integer-backed types take @p ints, floating-point types @p doubles.

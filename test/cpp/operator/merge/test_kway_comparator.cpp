@@ -16,6 +16,7 @@
 
 #include "catch.hpp"
 #include "cudf/bitmask_buffer.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 #include "operator/merge/merge_test_utils.hpp"
 
@@ -121,12 +122,12 @@ __int128 widen_decimal128(int64_t v)
 }
 
 template <typename T>
-rmm::device_buffer to_device_buffer(const std::vector<T>& host)
+sirius::column_data_buffer to_device_buffer(const std::vector<T>& host)
 {
-  return rmm::device_buffer(host.data(),
-                            host.size() * sizeof(T),
-                            cudf::get_default_stream(),
-                            cudf::get_current_device_resource_ref());
+  return sirius::copy_column_data_buffer(host.data(),
+                                         host.size() * sizeof(T),
+                                         cudf::get_default_stream(),
+                                         cudf::get_current_device_resource_ref());
 }
 
 template <typename T>
@@ -232,8 +233,11 @@ std::unique_ptr<cudf::column> make_column(const host_column& col)
                                                         to_device_buffer(offsets),
                                                         sirius::test::merge_utils::no_null_mask(),
                                                         0);
-      return cudf::make_strings_column(
-        size, std::move(offsets_col), to_device_buffer(chars), null_count, std::move(mask));
+      return cudf::make_strings_column(size,
+                                       std::move(offsets_col),
+                                       sirius::strings_data_buffer(to_device_buffer(chars)),
+                                       null_count,
+                                       std::move(mask));
     }
   }
   throw std::logic_error("unknown kind");
