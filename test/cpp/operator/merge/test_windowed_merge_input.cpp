@@ -309,6 +309,88 @@ TEST_CASE("a windowed merge task reserves at least its working set when the hist
   REQUIRE(estimate.reservation_size == working_set);
 }
 
+TEST_CASE("windowed_merge_input charges the batches its task converts from another GPU",
+          "[windowed_merge_input]")
+{
+  const window_config cfg{.window_rows = 4096, .output_target_bytes = 32 * kMiB};
+  const auto base = expected_estimate(cfg);
+
+  auto input = make_input(cfg);
+  // No batch on a GPU: the estimate is the same on every device.
+  REQUIRE(input.get_estimated_size_in_bytes() == base);
+  REQUIRE(input.get_estimated_size_in_bytes(0) == base);
+
+  // Run 0 has a batch on each of two GPUs, run 1 on GPU 1 only, run 2 none.
+  input.set_gpu_batches({{.run = 0, .device_id = 0, .bytes = 5 * kMiB},
+                         {.run = 0, .device_id = 1, .bytes = 2 * kMiB},
+                         {.run = 1, .device_id = 1, .bytes = 7 * kMiB}});
+  // GPU 0 converts what is on GPU 1 and the reverse; a third GPU the largest batch of each run.
+  CHECK(input.get_estimated_size_in_bytes(0) == base + 2 * kMiB + 7 * kMiB);
+  CHECK(input.get_estimated_size_in_bytes(1) == base + 5 * kMiB);
+  CHECK(input.get_estimated_size_in_bytes(2) == base + 5 * kMiB + 7 * kMiB);
+  CHECK(input.get_estimated_working_set_size_in_bytes(0) == base + 9 * kMiB);
+
+  // Without a device: the GPU the task was sent to, and before that one that holds no batch.
+  CHECK(input.get_estimated_size_in_bytes() == base + 12 * kMiB);
+  input.set_preferred_device_id(1);
+  CHECK(input.get_estimated_size_in_bytes() == base + 5 * kMiB);
+  CHECK(input.get_estimated_working_set_size_in_bytes() == base + 5 * kMiB);
+
+  // A retry with smaller windows still converts the same batches.
+  REQUIRE(input.shrink_for_retry());
+  const auto shrunk = expected_estimate(input.config());
+  REQUIRE(shrunk < base);
+  CHECK(input.get_estimated_size_in_bytes(0) == shrunk + 9 * kMiB);
+  CHECK(input.get_estimated_size_in_bytes(1) == shrunk + 5 * kMiB);
+
+  // A batch of a run the task does not read is not charged.
+  input.set_gpu_batches({{.run = 3, .device_id = 0, .bytes = kMiB}});
+  CHECK(input.get_estimated_size_in_bytes(1) == shrunk);
+}
+
+TEST_CASE("a windowed merge task reserves for the batches the GPU that runs it converts",
+          "[windowed_merge_input]")
+{
+  tiered_memory_fixture f;
+  REQUIRE(f.setup());
+  const auto here  = f.gpu0->get_device_id();
+  const auto other = here + 1;
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(build_ctx);
+  source_operator source;
+  sirius::pipeline::sirius_pipeline_build_state build_state;
+  build_state.set_pipeline_source(*pipeline, source);
+  build_state.add_pipeline_operator(*pipeline, source);
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    pipeline, sirius::test::make_test_telemetry_context());
+
+  auto input = std::make_unique<windowed_merge_input>(
+    make_input({.window_rows = 65536, .output_target_bytes = 64 * kMiB}));
+  // The operator sent the task to the GPU that holds the larger batch.
+  input->set_gpu_batches({{.run = 0, .device_id = here, .bytes = 24 * kMiB},
+                          {.run = 1, .device_id = other, .bytes = 40 * kMiB}});
+  input->set_preferred_device_id(other);
+  const auto on_other = input->get_estimated_working_set_size_in_bytes();
+  const auto on_here  = input->get_estimated_working_set_size_in_bytes(here);
+  REQUIRE(on_here == on_other + 16 * kMiB);
+  // The history says a task of this pipeline peaks far below its estimate.
+  global_state->get_memory_history().record({on_other, on_other / 100, on_other / 100});
+
+  auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+    1,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input)),
+    std::move(global_state));
+  // The executor of this GPU got the task all the same, and converts the 40 MiB batch.
+  const auto reserved_here = task->get_estimated_reservation_size_info(f.gpu0);
+  REQUIRE(reserved_here.had_history);
+  CHECK(reserved_here.peak_memory_estimate == on_here);
+  CHECK(reserved_here.reservation_size == on_here);
+  // Without a memory space the estimate is the one of the GPU the task was sent to.
+  CHECK(task->get_estimated_reservation_size_info(nullptr).reservation_size == on_other);
+}
+
 TEST_CASE("windowed_merge_input charges no window buffer for the runs sliced in place but one",
           "[windowed_merge_input]")
 {
