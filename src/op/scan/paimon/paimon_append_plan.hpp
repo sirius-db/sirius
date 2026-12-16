@@ -79,7 +79,7 @@ struct paimon_append_plan {
   decision admission;
 };
 
-// CPU preparation lane only. The caller authenticates the binding, retains local
+// CPU preparation lane only. The caller authenticates an unevolved schema-0 binding, retains local
 // storage and keeps this result through the last consumer. I/O errors (including
 // expiration) are hard failures. Cancellation throws operation_canceled.
 std::shared_ptr<paimon_append_plan const> plan_paimon_append(

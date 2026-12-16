@@ -151,6 +151,13 @@ std::vector<paimon_plan_field> bind_fields(paimon_read_metadata const& m,
   return result;
 }
 
+// The pinned Avro reader translates bad_alloc into Invalid with only what().
+// Require both the local refusal flag and this marker before reclassifying it.
+struct pool_exhausted final : std::bad_alloc {
+  static constexpr auto marker = "[sirius-paimon-planning-pool]";
+  char const* what() const noexcept override { return marker; }
+};
+
 // Keep the original reservation alive across all SDK borrowers. Reallocation
 // admits both live buffers before copying and freeing the original.
 class planning_pool final : public paimon::MemoryPool {
@@ -164,7 +171,7 @@ class planning_pool final : public paimon::MemoryPool {
     std::lock_guard lock(mutex_);
     if (bytes > limit_ - inner_->CurrentUsage()) {
       refused = true;
-      throw std::bad_alloc();
+      throw pool_exhausted{};
     }
     return inner_->Malloc(bytes, alignment);
   }
@@ -247,9 +254,18 @@ class planning_filesystem final : public paimon::FileSystem {
     if (name == table_ / "snapshot" / "LATEST" || name == table_ / "snapshot" / "EARLIEST")
       return Status::IOError("No hints in a bound scan");
     if (error_) return *error_;
-    auto result = admit(name);
-    if (!result.ok()) error_ = result.status();
-    return result;
+    try {
+      auto result = admit(name);
+      if (!result.ok()) error_ = result.status();
+      return result;
+    } catch (paimon_planning_error const& e) {
+      // The caller's binding was checked before planning. Malformed metadata
+      // on disk is a read failure, never a reason to replay the query.
+      error_ = Status::IOError(e.what());
+    } catch (pool_exhausted const&) {
+      error_ = pool_limit();
+    }
+    return *error_;
   }
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(
     paimon::FileStatus const& file) const override
@@ -274,9 +290,12 @@ class planning_filesystem final : public paimon::FileSystem {
     path file;
     if (dir == table_ / "snapshot")
       file = table_ / "snapshot" / ("snapshot-" + std::to_string(snapshot_));
-    else if (dir == table_ / "schema")
+    else if (dir == table_ / "schema") {
+      PAIMON_ASSIGN_OR_RAISE(auto evolved,
+                             local_->Exists((table_ / "schema" / "schema-1").string()));
+      if (evolved) return unexpected();
       file = table_ / "schema" / "schema-0";
-    else
+    } else
       return unexpected();
     PAIMON_ASSIGN_OR_RAISE(auto status, local_->GetFileStatus(file.string()));
     out->emplace_back(status.GetPath(), status.IsDir());
@@ -295,8 +314,19 @@ class planning_filesystem final : public paimon::FileSystem {
   Status Rename(std::string const&, std::string const&) const override { return unexpected(); }
   Status Delete(std::string const&, bool) const override { return unexpected(); }
 
-  void check() const
+  // The SDK collects manifest futures in submission order. Its first failure
+  // can precede a later filesystem refusal, even on an inline executor.
+  void check(Status const& status) const
   {
+    if (!status.ok() && status.IsCancelled())
+      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    if (!status.ok() && !(error_ && status.Equals(*error_))) {
+      if (pool_->refused && (status.IsOutOfMemory() ||
+                             (status.IsInvalid() &&
+                              status.message().find(pool_exhausted::marker) != std::string::npos)))
+        throw paimon_planning_error(paimon_refusal::limit, pool_limit().ToString());
+      throw std::runtime_error(status.ToString());
+    }
     if (error_) {
       if (error_->IsCancelled())
         throw std::system_error(std::make_error_code(std::errc::operation_canceled));
@@ -308,7 +338,10 @@ class planning_filesystem final : public paimon::FileSystem {
     if (pool_->refused)
       throw paimon_planning_error(paimon_refusal::limit, "Paimon max_pool_bytes exceeded");
   }
-  void verify() const { require(opened_[0] && opened_[1], "SDK bypassed bound manifest lists"); }
+  void verify() const
+  {
+    require(verified_schema_ && opened_[0] && opened_[1], "SDK bypassed admitted metadata");
+  }
 
  private:
   Status unexpected() const
@@ -316,9 +349,11 @@ class planning_filesystem final : public paimon::FileSystem {
     if (!error_) error_ = Status::NotImplemented("Unexpected operation in bound Paimon planning");
     return *error_;
   }
+  static Status pool_limit() { return Status::CapacityError("Paimon max_pool_bytes exceeded"); }
   Status before_io() const
   {
     if (error_) return *error_;
+    if (pool_->refused) return pool_limit();
     if (stop_.stop_requested()) return Status::Cancelled("Paimon planning stopped");
     return Status::OK();
   }
@@ -406,6 +441,7 @@ class planning_filesystem final : public paimon::FileSystem {
            {"id", "version", "fields", "primaryKeys", "partitionKeys", "options", "highestFieldId"})
         if (!yyjson_equals(yyjson_obj_get(a, key), yyjson_obj_get(b, key)))
           return Status::IOError("Bound Paimon schema mismatch");
+      verified_schema_ = true;
     } else if (snapshot) {
       PAIMON_RETURN_NOT_OK(snapshot_lists(*bytes));
     } else {
@@ -431,6 +467,7 @@ class planning_filesystem final : public paimon::FileSystem {
   paimon_planning_limits limits_;
   std::shared_ptr<planning_pool> pool_;
   token stop_;
+  mutable bool verified_schema_ = false;
   mutable std::optional<Status> error_;
   mutable std::array<std::string, 2> lists_;
   mutable std::array<bool, 2> opened_{};
@@ -440,8 +477,7 @@ class planning_filesystem final : public paimon::FileSystem {
 template <class T>
 T checked(paimon::Result<T> result, planning_filesystem const& fs)
 {
-  fs.check();
-  if (!result.ok()) throw std::runtime_error(result.status().ToString());
+  fs.check(result.status());
   return std::move(result).value();
 }
 }  // namespace
@@ -496,9 +532,8 @@ std::shared_ptr<paimon_append_plan const> plan_paimon_append(paimon_read_metadat
     owner->scan  = checked(paimon::TableScan::Create(std::move(context)), *fs);
     check_stop(stop);
     owner->plan = checked(owner->scan->CreatePlan(), *fs);
-  } catch (...) {
-    fs->check();
-    throw;
+  } catch (pool_exhausted const&) {
+    throw paimon_planning_error(paimon_refusal::limit, "Paimon max_pool_bytes exceeded");
   }
   check_stop(stop);
   if (!owner->plan || owner->plan->SnapshotId() != m.snapshot_id)

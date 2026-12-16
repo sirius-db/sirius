@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "catch.hpp"
 #include "op/scan/paimon/paimon_append_plan.hpp"
+#include "utils/scoped_temp_directory.hpp"
 
 #include <dlfcn.h>
 #include <paimon/fs/file_system_factory.h>
@@ -164,7 +165,7 @@ TEST_CASE("Paimon enforces cumulative manifest limits before decoding admitted b
     REQUIRE(p.retained.expired());
     ++*limit;
   }
-  l.max_pool_bytes = 128;
+  l.max_pool_bytes = 4096;
   refuses(paimon_refusal::limit, [&] { p.run(); });
   REQUIRE(p.retained.expired());
   l.max_pool_bytes = 8 << 20;
@@ -204,3 +205,60 @@ TEST_CASE("Paimon retains the reservation through the last consumer and releases
   REQUIRE(p.run()->snapshot_id == 2);
 }
 }  // namespace
+
+TEST_CASE("Paimon preserves corrupt input failures through later refusals and reopens",
+          "[paimon_append_plan]")
+{
+  sirius::test::scoped_temp_directory temp;
+  planner p;
+  auto copy = fs::path(temp.directory) / "test.db" / "append_basic";
+  fs::create_directories(copy);
+  fs::copy(p.root, copy, fs::copy_options::recursive);
+  p.metadata.path   = copy.string();
+  auto hard_failure = [&]() -> std::string {
+    try {
+      p.run();
+    } catch (paimon_planning_error const& e) {
+      FAIL("routing refusal replaced I/O failure: " << e.what());
+    } catch (std::runtime_error const& e) {
+      REQUIRE(p.retained.expired());
+      return e.what();
+    }
+    FAIL("invalid plan accepted");
+  };
+  SECTION("evolved table")
+  {
+    fs::copy_file(copy / "schema/schema-0", copy / "schema/schema-1");
+    refuses(paimon_refusal::unsupported, [&] { p.run(); });
+    REQUIRE(p.retained.expired());
+  }
+  SECTION("truncated snapshot")
+  {
+    std::ofstream(copy / "snapshot/snapshot-2") << "{";
+    auto failure = hard_failure();
+    REQUIRE_FALSE(failure.empty());
+  }
+  SECTION("truncated stored schema")
+  {
+    std::ofstream(copy / "schema/schema-0") << "{";
+    auto failure = hard_failure();
+    REQUIRE_FALSE(failure.empty());
+  }
+  SECTION("first list cannot decode and the second exceeds the byte limit")
+  {
+    auto file = copy / "manifest/manifest-list-5a10e6e2-e185-4a19-81c4-a73cd717c9e9-0";
+    std::ifstream in(file, std::ios::binary);
+    std::string data{std::istreambuf_iterator<char>(in), {}};
+    auto pos = data.find("ManifestFileMeta");
+    REQUIRE(pos != std::string::npos);
+    data[pos] = '!';  // Invalid Avro name. Container framing and counts remain intact.
+    std::ofstream(file, std::ios::binary) << data;
+    auto first                      = hard_failure();
+    p.env.limits.max_manifest_bytes = data.size();
+    auto second                     = hard_failure();
+    REQUIRE(second == first);
+  }
+  p.metadata.path                 = p.root.string();
+  p.env.limits.max_manifest_bytes = 16384;
+  REQUIRE(p.run()->snapshot_id == 2);
+}
