@@ -315,6 +315,108 @@ TEST_CASE("a query cancelled before capacity becomes available never acquires a 
   CHECK(counts.completed_queries == 1);
 }
 
+TEST_CASE("exclusive maintenance invalidates a query's unlocked cancellation check",
+          "[query_admission]")
+{
+  query_admission monitor;
+  monitor.configure(1);
+  sirius::exec::cancel_token token;
+  auto copy                    = token;
+  auto const maintenance_first = GENERATE(false, true);
+  bool injected                = false;
+  auto check_cancel            = [&] {
+    bool const inject = !injected && monitor.snapshot().queued_queries == 1;
+    query_admission::permit maintenance;
+    if (inject && maintenance_first) maintenance = monitor.acquire(access_kind::maintenance, [] {});
+    if (token.cancelled()) throw std::runtime_error("cancelled");
+    if (!inject) return;
+    injected = true;
+    if (!maintenance_first) maintenance = monitor.acquire(access_kind::maintenance, [] {});
+    // Cancel during exclusive access, then release it before the query relocks.
+    copy.cancel();
+  };
+
+  CHECK_THROWS_WITH(monitor.acquire(access_kind::query, check_cancel), "cancelled");
+  auto const counts = monitor.snapshot();
+  CHECK(counts.queued_queries == 0);
+  CHECK(counts.active_queries == 0);
+  CHECK(counts.completed_queries == 0);
+  CHECK(counts.maintenance_waiters == 0);
+  CHECK_FALSE(counts.maintenance_active);
+}
+
+TEST_CASE("cancelled maintenance can let a writer pass a query during its cancellation check",
+          "[query_admission]")
+{
+  query_admission monitor;
+  monitor.configure(1);
+  auto writer = monitor.acquire(access_kind::writer, [] {});
+  sirius::exec::cancel_token token;
+  auto check_maintenance = [&] {
+    if (!monitor.snapshot().maintenance_waiters) return;
+    // Only the writer can take the slot while maintenance waits for it.
+    auto continuation = monitor.acquire(access_kind::query, [] {}, &writer);
+    token.cancel();
+    throw std::runtime_error("maintenance cancelled");
+  };
+  auto check_query = [&] {
+    if (token.cancelled()) throw std::runtime_error("query cancelled");
+    if (monitor.snapshot().queued_queries == 1) {
+      REQUIRE_THROWS_WITH(monitor.acquire(access_kind::maintenance, check_maintenance),
+                          "maintenance cancelled");
+    }
+  };
+
+  CHECK_THROWS_WITH(monitor.acquire(access_kind::query, check_query), "query cancelled");
+  auto const counts = monitor.snapshot();
+  CHECK(counts.queued_queries == 0);
+  CHECK(counts.active_queries == 0);
+  CHECK(counts.completed_queries == 1);
+  CHECK(counts.maintenance_waiters == 0);
+  CHECK_FALSE(counts.maintenance_active);
+}
+
+TEST_CASE("leaving the maintenance queue invalidates a writer continuation's cancellation check",
+          "[query_admission]")
+{
+  query_admission monitor;
+  monitor.configure(1);
+  auto writer = monitor.acquire(access_kind::writer, [] {});
+  sirius::exec::cancel_token maintenance_token, continuation_token;
+  auto maintenance = std::async(std::launch::async, [&] {
+    return monitor.acquire(access_kind::maintenance, [&] {
+      if (maintenance_token.cancelled()) throw std::runtime_error("maintenance cancelled");
+    });
+  });
+  if (!await([&] { return monitor.snapshot().maintenance_waiters == 1; })) monitor.close();
+  auto earlier = std::async(std::launch::async, [&] {
+    auto query = monitor.acquire(access_kind::query, [] {});
+    continuation_token.cancel();
+  });
+  if (!await([&] { return monitor.snapshot().queued_queries == 1; })) monitor.close();
+
+  auto check_continuation = [&] {
+    if (continuation_token.cancelled()) throw std::runtime_error("continuation cancelled");
+    if (monitor.snapshot().queued_queries != 2) return;
+    // Only the last waiter leaving changes priority here. Let the earlier query
+    // take the slot, cancel this continuation and release the slot before relocking.
+    maintenance_token.cancel();
+    if (earlier.wait_for(2s) != std::future_status::ready) monitor.close();
+  };
+  CHECK_THROWS_WITH(monitor.acquire(access_kind::query, check_continuation, &writer),
+                    "continuation cancelled");
+  if (maintenance.wait_for(2s) != std::future_status::ready) monitor.close();
+  CHECK_THROWS_WITH(maintenance.get(), "maintenance cancelled");
+  earlier.get();
+  auto const counts = monitor.snapshot();
+  CHECK(counts.queued_queries == 0);
+  CHECK(counts.active_queries == 0);
+  CHECK(counts.completed_queries == 1);
+  CHECK(counts.maintenance_waiters == 0);
+  CHECK_FALSE(counts.maintenance_active);
+  CHECK(counts.writers == 1);
+}
+
 TEST_CASE("unlocked admission callbacks clean up queued failures", "[query_admission]")
 {
   query_admission monitor;
