@@ -20,7 +20,6 @@
 #include "compressed_representation.hpp"
 #include "compressed_scan.hpp"
 #include "cuda/device_health.hpp"
-#include "cuda/device_scatter_copy.hpp"
 #include "device_compressed_blob.hpp"
 #include "exec/thread_pool.hpp"
 #include "spill_compression.hpp"
@@ -365,6 +364,7 @@ class decode_worker_resource {
                                std::size_t bytes,
                                std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
+    if (bytes == 0) { return nullptr; }
     void* ptr = nullptr;
     allocate_on_caller([&] { ptr = upstream_.allocate(stream, bytes, alignment); });
     return ptr;
@@ -375,12 +375,14 @@ class decode_worker_resource {
                   std::size_t bytes,
                   std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
+    if (ptr == nullptr) { return; }
     free_on_caller([&] { upstream_.deallocate(stream, ptr, bytes, alignment); });
   }
 
   [[nodiscard]] void* allocate_sync(std::size_t bytes,
                                     std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
+    if (bytes == 0) { return nullptr; }
     void* ptr = nullptr;
     allocate_on_caller([&] { ptr = upstream_.allocate_sync(bytes, alignment); });
     return ptr;
@@ -390,6 +392,7 @@ class decode_worker_resource {
                        std::size_t bytes,
                        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
+    if (ptr == nullptr) { return; }
     free_on_caller([&] { upstream_.deallocate_sync(ptr, bytes, alignment); });
   }
 
@@ -450,18 +453,20 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   const cucascade::memory::memory_space& space,
   ::cuda::stream_ref stream,
   simpatico::payload_flush_fn const& flush = {},
-  std::size_t payload_bytes                = 0)
+  std::size_t payload_bytes                = 0,
+  simpatico::resident_payload resident     = {})
 {
   auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
   if (!gpu_mr) {
     throw std::logic_error("reconstruct_and_decompress_to_gpu: missing GPU allocator");
   }
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
-  // A full read's leaves, which take about its payload's bytes, share one allocation.
-  // Decode borrows the leaves, so none outlives the table, which goes before the slab.
+  // A full read's leaves, which take about its payload's bytes, share one allocation, unless they
+  // are built over @p resident. Decode borrows the leaves, so none outlives the table, which goes
+  // before the slab.
   std::optional<leaf_slab> slab;
   std::optional<leaf_slab_resource> leaf_mr;
-  if (payload_bytes > 0 && !selected_indices.has_value()) {
+  if (payload_bytes > 0 && !selected_indices.has_value() && resident.data == nullptr) {
     slab.emplace(payload_bytes, stream, mr);
     leaf_mr.emplace(*slab, mr);
   }
@@ -482,7 +487,8 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
           mr,
           &read_error,
           leaf_mr ? std::optional{rmm::device_async_resource_ref{*leaf_mr}} : std::nullopt,
-          flush);
+          flush,
+          resident);
   if (!read_error.empty()) {
     throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
   }
@@ -506,29 +512,24 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
                                stream);
 }
 
-/// The pinned payload of @p blob in device memory, copied a pinned block at a time, so that each
-/// leaf is then placed by a device-to-device scatter rather than a copy call of its own.
+/// The pinned payload of @p blob in device memory, copied a pinned block at a time, for the reader
+/// to build the leaves over in place. A leaf's decode may read up to an allocation's alignment past
+/// its bytes, so the copy has that much slack after the payload's last byte.
 rmm::device_buffer upload_payload(pinned_compressed_blob const& blob,
                                   ::cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
-  rmm::device_buffer image(blob.payload_bytes, stream, mr);
+  rmm::device_buffer image(blob.payload_bytes + rmm::CUDA_ALLOCATION_ALIGNMENT, stream, mr);
   cuda::device_copy_batch copies;
   add_pinned_payload_to_device(copies, blob, 0, image.data(), blob.payload_bytes);
   CUDF_CUDA_TRY(copies.enqueue(stream));
   return image;
 }
 
-void add_from_payload(cuda::device_scatter_copy& copies,
-                      rmm::device_buffer const& image,
-                      std::uint64_t offset,
-                      void* dst,
-                      std::size_t size)
+simpatico::resident_payload resident_in(rmm::device_buffer& image,
+                                        pinned_compressed_blob const& blob)
 {
-  if (offset > image.size() || size > image.size() - offset) {
-    throw std::out_of_range("payload has no bytes at offset " + std::to_string(offset));
-  }
-  copies.add(dst, static_cast<std::byte const*>(image.data()) + offset, size);
+  return {image.data(), blob.payload_bytes};
 }
 
 /// Fetches and decodes every column of the full batch @p rep, each on a decode worker's stream, so
@@ -543,11 +544,11 @@ std::unique_ptr<cudf::table> decompress_host_columns_on_workers(
 {
   auto const n  = rep.column_names().size();
   auto const mr = rmm::device_async_resource_ref{decode_worker_resource::of(gpu_mr)};
-  leaf_slab slab(rep.get_size_in_bytes(), stream, rmm::device_async_resource_ref{gpu_mr});
-  leaf_slab_resource leaf_mr(slab, mr);
-  auto const& blob      = rep.blob();
-  auto const image      = upload_payload(blob, stream, rmm::device_async_resource_ref{gpu_mr});
-  auto const slab_ready = stream.record_event();
+  auto const& blob = rep.blob();
+  // The leaves are built over the uploaded payload, so none outlives the table, which goes first.
+  auto image                = upload_payload(blob, stream, rmm::device_async_resource_ref{gpu_mr});
+  auto const resident       = resident_in(image, blob);
+  auto const payload_ready  = stream.record_event();
   auto const header     = rep.header();
   std::string parse_error;
   auto parsed = simpatico::parse_compressed_columns(header, &parse_error);
@@ -568,26 +569,19 @@ std::unique_ptr<cudf::table> decompress_host_columns_on_workers(
         try {
           rmm::cuda_set_device_raii const on_device{rmm::cuda_device_id{space.get_device_id()}};
           lane = ::cuda::stream_ref{simpatico::thread_device_stream_pool(1).streams.front()};
-          lane->wait(slab_ready);
-          cuda::device_scatter_copy copies;
+          lane->wait(payload_ready);
+          cuda::device_copy_batch copies;
           simpatico::payload_fetch_fn const fetch =
             [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
-              add_from_payload(copies, image, off, dst, sz);
+              add_pinned_payload_to_device(copies, blob, off, dst, sz);
             };
           simpatico::payload_flush_fn const flush = [&](::cuda::stream_ref s) {
-            copies.enqueue(s);
+            CUDF_CUDA_TRY(copies.enqueue(s));
             copies.clear();
           };
           std::string read_error;
-          auto const column =
-            simpatico::read_parsed_compressed_column(parsed,
-                                                     i,
-                                                     fetch,
-                                                     *lane,
-                                                     mr,
-                                                     &read_error,
-                                                     flush,
-                                                     rmm::device_async_resource_ref{leaf_mr});
+          auto const column = simpatico::read_parsed_compressed_column(
+            parsed, i, fetch, *lane, mr, &read_error, flush, std::nullopt, resident);
           if (!read_error.empty()) {
             throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
           }
@@ -599,7 +593,7 @@ std::unique_ptr<cudf::table> decompress_host_columns_on_workers(
                         .front());
         } catch (...) {
           errors[i] = std::current_exception();
-          // Copies into the slab may still be queued.
+          // Copies and reads of the payload may still be queued.
           if (lane) { (void)cudaStreamSynchronize(lane->get()); }
         }
         t_caller_allocations = nullptr;
@@ -655,26 +649,21 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   // device memory (block-aware, since the payload is a multi-block allocation), as
   // one batch of copies per flush.
   auto const& blob = rep.blob();
-  // A full read takes every leaf, so it uploads the whole payload and scatters the leaves from it.
+  // A full read takes every leaf, so it uploads the whole payload and reads the leaves in place.
   std::optional<rmm::device_buffer> image;
+  simpatico::resident_payload resident;
   if (gpu_mr != nullptr && !rep.selected_indices().has_value()) {
     image.emplace(upload_payload(blob, stream, rmm::device_async_resource_ref{*gpu_mr}));
+    resident = resident_in(*image, blob);
   }
   cuda::device_copy_batch copies;
-  cuda::device_scatter_copy scatter;
   simpatico::payload_fetch_fn fetch =
     [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
-      if (image) {
-        add_from_payload(scatter, *image, off, dst, sz);
-      } else {
-        add_pinned_payload_to_device(copies, blob, off, dst, sz);
-      }
+      add_pinned_payload_to_device(copies, blob, off, dst, sz);
     };
   simpatico::payload_flush_fn flush = [&](::cuda::stream_ref s) {
     CUDF_CUDA_TRY(copies.enqueue(s));
     copies.clear();
-    scatter.enqueue(s);
-    scatter.clear();
   };
 
   return reconstruct_and_decompress_to_gpu(rep.header(),
@@ -685,7 +674,8 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
                                            space,
                                            stream,
                                            flush,
-                                           rep.get_size_in_bytes());
+                                           rep.get_size_in_bytes(),
+                                           resident);
 }
 
 // compressed_device_representation held by another GPU → GPU.

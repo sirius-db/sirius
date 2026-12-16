@@ -1464,18 +1464,30 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
     std::vector<cucascade::io::write_slice> host_slices{{0, header, encoded.header.data()}};
     std::vector<cucascade::io::write_slice> device_slices;
     device_slices.reserve(encoded.buffers.size());
+    // The payload aligns its buffers, so the gaps between them are never written, and the file
+    // reaches its full size only through the zeros written after the last buffer.
+    std::size_t written = header;
+    std::size_t end     = header;
     for (auto const& buffer : encoded.buffers) {
       if (buffer.size_bytes > 0 && buffer.device_ptr != nullptr) {
-        device_slices.emplace_back(header + static_cast<std::size_t>(buffer.offset),
-                                   static_cast<std::size_t>(buffer.size_bytes),
-                                   static_cast<std::uint8_t const*>(buffer.device_ptr));
+        auto const offset = header + static_cast<std::size_t>(buffer.offset);
+        auto const size   = static_cast<std::size_t>(buffer.size_bytes);
+        device_slices.emplace_back(
+          offset, size, static_cast<std::uint8_t const*>(buffer.device_ptr));
+        written += size;
+        end = std::max(end, offset + size);
       }
+    }
+    std::vector<std::uint8_t> const tail(bytes > end ? bytes - end : 0, 0);
+    if (!tail.empty()) {
+      host_slices.emplace_back(end, tail.size(), tail.data());
+      written += tail.size();
     }
     auto object =
       ctx->open_io_object_for_write(file.path(), compression::detail::spill_open_options(bytes));
     compression::detail::spill_request request{
       ctx->mixed_writev_async(*object, host_slices, device_slices, stream)};
-    compression::detail::check_spill_bytes(request.get(), bytes);
+    compression::detail::check_spill_bytes(request.get(), written);
     // Completion is host-observed and drains device transfers before encoded buffers die.
   } catch (std::exception const& e) {
     if (!encoded.released) { throw; }

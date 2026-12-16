@@ -155,6 +155,19 @@ using payload_fetch_fn = std::function<void(
 /// it returns.
 using payload_flush_fn = std::function<void(::cuda::stream_ref stream)>;
 
+/// The writer starts every payload buffer at a multiple of this, and pads each column's payload
+/// to one.
+inline constexpr std::size_t payload_buffer_alignment = 16;
+
+/// The whole payload already in device memory, each byte at its logical offset. A reader given
+/// one builds every leaf whose bytes it holds over them in place, without allocating or fetching;
+/// only the others go through the payload_fetch_fn. The bytes must outlive every leaf of the
+/// table read from them, and a leaf may read past its own bytes up to its allocation size.
+struct resident_payload {
+  void* data       = nullptr;
+  std::size_t size = 0;
+};
+
 /// Reconstruct a compressed_table from a header produced by
 /// build_compressed_table_header plus a payload accessor. Re-parses the plan
 /// tree from @p header and pulls each leaf buffer's bytes into device memory via
@@ -172,7 +185,8 @@ compressed_table read_compressed_table_from_memory(
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out            = nullptr,
   std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt,
-  payload_flush_fn const& flush                         = {});
+  payload_flush_fn const& flush                         = {},
+  resident_payload resident                             = {});
 
 /// Give every Bitpack rep of @p table that owns its chunk_count and chunk_bits the per-chunk word
 /// offsets the encoder computed but the header does not store, so each later decode skips its
@@ -236,6 +250,7 @@ compressed_table read_parsed_compressed_column(
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out            = nullptr,
   payload_flush_fn const& flush     = {},
-  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt,
+  resident_payload resident                             = {});
 
 }  // namespace simpatico

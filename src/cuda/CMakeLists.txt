@@ -6,7 +6,6 @@ target_sources(
           sorted_keys.cu
           low_cardinality_groupby.cu
           device_copy_batch.cpp
-          device_scatter_copy.cu
           device_transfer.cpp
           dynamic_filter_mask_ops.cu
           dynamic_filter_replica_transfer.cu

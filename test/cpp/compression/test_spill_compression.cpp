@@ -925,14 +925,17 @@ TEST_CASE("spill IO: each disk conversion submits exactly one vectored request",
     CHECK(observed.host_slices > 1);  // Header plus pinned payload blocks.
     CHECK(observed.device_slices == 0);
   } else {
-    CHECK(observed.host_slices == 1);  // Header only; payload stays on the device.
+    // The header, and the zeros after the last aligned buffer; the payload stays on the device.
+    CHECK(observed.host_slices <= 2);
     CHECK(observed.device_slices > 0);
   }
-  CHECK(observed.requested_bytes == disk->get_size_in_bytes());
+  // The direct route skips the gaps between aligned payload buffers.
+  CHECK(observed.requested_bytes <= disk->get_size_in_bytes());
+  CHECK(observed.requested_bytes > disk->get_size_in_bytes() - disk->get_size_in_bytes() / 8);
   CHECK(observed.inner_bytes == observed.requested_bytes);
   CHECK(observed.header_bytes == disk->header_bytes());
   CHECK(observed.last_path == disk->path());
-  CHECK(fs::file_size(disk->path()) == observed.requested_bytes);
+  CHECK(fs::file_size(disk->path()) == disk->get_size_in_bytes());
   auto decoded =
     input.registry.convert<cucascade::gpu_table_representation>(*disk, env().gpu, env().stream);
   CHECK(digest(decoded->get_table_view()) == expected);

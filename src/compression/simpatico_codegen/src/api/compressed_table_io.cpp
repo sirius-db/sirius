@@ -284,15 +284,67 @@ static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_r
   }
 }
 
+// Hands out one fixed slice of a resident payload and frees nothing: the payload's owner does.
+class payload_slice_resource {
+ public:
+  payload_slice_resource(void* slice, std::size_t bytes) : slice_{slice}, bytes_{bytes} {}
+
+  [[nodiscard]] void* allocate(::cuda::stream_ref, std::size_t bytes, std::size_t = 0)
+  {
+    return take(bytes);
+  }
+  void deallocate(::cuda::stream_ref, void*, std::size_t, std::size_t = 0) noexcept {}
+  [[nodiscard]] void* allocate_sync(std::size_t bytes, std::size_t = 0) { return take(bytes); }
+  void deallocate_sync(void*, std::size_t, std::size_t = 0) noexcept {}
+
+  [[nodiscard]] bool operator==(payload_slice_resource const& other) const noexcept
+  {
+    return slice_ == other.slice_ && bytes_ == other.bytes_;
+  }
+
+  friend void get_property(payload_slice_resource const&, ::cuda::mr::device_accessible) noexcept
+  {
+  }
+
+ private:
+  [[nodiscard]] void* take(std::size_t bytes) const
+  {
+    if (bytes == 0) { return nullptr; }
+    if (bytes > bytes_) { throw std::bad_alloc(); }
+    return slice_;
+  }
+
+  void* slice_;
+  std::size_t bytes_;
+};
+
+// The @p bytes of @p resident at @p offset, as a buffer over them in place, if it holds them at
+// the alignment a fresh allocation would have.
+static std::optional<rmm::device_buffer> place_in_resident(resident_payload const& resident,
+                                                           std::uint64_t offset,
+                                                           std::size_t bytes,
+                                                           ::cuda::stream_ref stream)
+{
+  if (resident.data == nullptr || bytes == 0 || offset % payload_buffer_alignment != 0 ||
+      offset > resident.size || bytes > resident.size - offset) {
+    return std::nullopt;
+  }
+  auto* const slice = static_cast<std::byte*>(resident.data) + offset;
+  return rmm::device_buffer(bytes, stream, payload_slice_resource{slice, bytes});
+}
+
 // The device columns of @p ld's buffers, allocated from @p leaf_mr (the enumerated leaf
 // buffers, which a caller may want placed in a dedicated arena/slab) and filled from the
-// payload. Any codec decode scratch allocated below the leaf level goes through the decode's
-// own resource instead, so leaf placement stays exact.
+// payload, or built in place over @p resident where it holds them. Any codec decode scratch
+// allocated below the leaf level goes through the decode's own resource instead, so leaf
+// placement stays exact.
 static std::vector<std::unique_ptr<cudf::column>> make_leaf_columns(
   leaf_desc const& ld,
+  std::vector<std::uint64_t> const& offsets,
   leaf_buffer_fill const& fill,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref leaf_mr)
+  rmm::device_async_resource_ref leaf_mr,
+  resident_payload const& resident)
 {
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.reserve(ld.buffers.size());
@@ -301,16 +353,20 @@ static std::vector<std::unique_ptr<cudf::column>> make_leaf_columns(
     if (bd.num_rows > static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max())) {
       throw std::invalid_argument("read: leaf row count exceeds the column size limit");
     }
-    auto const num_rows = static_cast<cudf::size_type>(bd.num_rows);
-    cudf::data_type dt  = tag_to_dtype(bd.type_tag);
+    auto const num_rows   = static_cast<cudf::size_type>(bd.num_rows);
+    cudf::data_type dt    = tag_to_dtype(bd.type_tag);
+    auto const data_bytes = static_cast<std::size_t>(leaf_data_bytes(bd.type_tag, bd.num_rows));
+    auto placed           = bd.size_bytes > 0 && bd.size_bytes <= data_bytes
+                              ? place_in_resident(resident, offsets[i], data_bytes, stream)
+                              : std::nullopt;
     // Decode kernels vector-load even byte-typed leaves; retain their allocation alignment.
     auto col = std::make_unique<cudf::column>(
       dt,
       num_rows,
-      make_column_data_buffer(leaf_data_bytes(bd.type_tag, bd.num_rows), stream, leaf_mr),
+      placed ? std::move(*placed) : make_column_data_buffer(data_bytes, stream, leaf_mr),
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, leaf_mr),
       0);
-    if (bd.size_bytes > 0) {
+    if (bd.size_bytes > 0 && !placed) {
       fill(i, col->mutable_view().head<void>(), static_cast<std::size_t>(bd.size_bytes), stream);
     }
     cols.push_back(std::move(col));
@@ -413,7 +469,9 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 //
 // 18: a `dictionary` node records its key width hint, longest key and decoded chars, so
 //     neither the reader nor the small-dictionary decode reads key offsets back. A Bitpack
-//     leaf may carry a trailing `word_offsets` buffer, its chunks' word offsets.
+//     leaf may carry a trailing `word_offsets` buffer, its chunks' word offsets. Every payload
+//     buffer starts at a multiple of payload_buffer_alignment, so a reader can use the payload
+//     in place.
 static constexpr std::uint8_t kVersion = 18;
 
 // Per-column validity record, written right after num_rows:
@@ -737,7 +795,8 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr,
                                                  rmm::device_async_resource_ref leaf_mr,
-                                                 std::string* err)
+                                                 std::string* err,
+                                                 resident_payload const& resident = {})
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::fetch_payload"};
   auto fail = [&](std::string const& m) -> compressed_table {
@@ -784,8 +843,12 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
       // among them (push_validity), and a caller placing them in its own slab hands
       // slices out by allocation order, so a mask taken from mr would shift every
       // later leaf onto the wrong slice.
-      validity.mask = rmm::device_buffer(sz, stream, leaf_mr);
-      if (sz > 0) fetch(cr.validity.payload_offset, sz, validity.mask.data(), stream);
+      if (auto placed = place_in_resident(resident, cr.validity.payload_offset, sz, stream)) {
+        validity.mask = std::move(*placed);
+      } else {
+        validity.mask = rmm::device_buffer(sz, stream, leaf_mr);
+        if (sz > 0) fetch(cr.validity.payload_offset, sz, validity.mask.data(), stream);
+      }
     }
 
     leaf_cols[ci].reserve(cr.leaf_descs.size());
@@ -794,7 +857,8 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
       auto fill         = [&](std::size_t bi, void* dst, std::size_t sz, ::cuda::stream_ref s) {
         fetch(boffs[bi], sz, dst, s);
       };
-      leaf_cols[ci].push_back(make_leaf_columns(cr.leaf_descs[li], fill, stream, leaf_mr));
+      leaf_cols[ci].push_back(
+        make_leaf_columns(cr.leaf_descs[li], boffs, fill, stream, leaf_mr, resident));
     }
   }
   flush();
@@ -1036,6 +1100,7 @@ std::string build_compressed_column_record(compressed_column const& col,
   // Offsets count from the column's first buffer; their positions let the assembly rebase them.
   std::uint64_t payload_offset = 0;
   auto const push_offset       = [&] {
+    payload_offset = rmm::align_up(payload_offset, payload_buffer_alignment);
     out.offset_fields.push_back(hdr.size());
     push_le(hdr, payload_offset);
   };
@@ -1108,7 +1173,7 @@ std::string build_compressed_column_record(compressed_column const& col,
       payload_offset += bd.size_bytes;
     }
   }
-  out.payload_bytes = payload_offset;
+  out.payload_bytes = rmm::align_up(payload_offset, payload_buffer_alignment);
   return {};
 }
 
@@ -1183,7 +1248,8 @@ compressed_table read_compressed_table_from_memory(
   rmm::device_async_resource_ref mr,
   std::string* error_out,
   std::optional<rmm::device_async_resource_ref> leaf_mr,
-  payload_flush_fn const& flush)
+  payload_flush_fn const& flush,
+  resident_payload resident)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory]"};
   Reader r{header.data(), header.size()};
@@ -1192,7 +1258,7 @@ compressed_table read_compressed_table_from_memory(
   // Leaf (enumerated) buffers come from leaf_mr when supplied, so a caller can place
   // them in a dedicated slab/arena; codec decode scratch always comes from mr.
   return reconstruct_from_records(
-    col_records, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
+    col_records, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out, resident);
 }
 
 compressed_table read_compressed_table_subset_from_memory(
@@ -1385,7 +1451,8 @@ compressed_table read_parsed_compressed_column(
   rmm::device_async_resource_ref mr,
   std::string* error_out,
   payload_flush_fn const& flush,
-  std::optional<rmm::device_async_resource_ref> leaf_mr)
+  std::optional<rmm::device_async_resource_ref> leaf_mr,
+  resident_payload resident)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory,parsed]"};
   if (column >= parsed.size() || parsed.state().taken[column]) {
@@ -1400,7 +1467,7 @@ compressed_table read_parsed_compressed_column(
   std::vector<ColRecord> selected;
   selected.push_back(std::move(state.records[column]));
   return reconstruct_from_records(
-    selected, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
+    selected, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out, resident);
 }
 
 }  // namespace simpatico
