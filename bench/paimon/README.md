@@ -20,14 +20,17 @@ and cuDF 26.12. Run from the repository root on a GPU host.
 pixi run bash -eu -c '
   p="$CONDA_PREFIX"
   work=$(mktemp -d)
+  cleanup() {
+    rm -f "$work/benchmark"
+    rmdir "$work"
+  }
+  trap cleanup EXIT
   "$p/bin/x86_64-conda-linux-gnu-c++" -std=c++20 -O2 \
     -isystem "$p/include" -isystem "$p/targets/x86_64-linux/include" \
     -isystem "$p/targets/x86_64-linux/include/cccl" bench/paimon/benchmark.cpp \
     -L"$p/lib" -L"$p/targets/x86_64-linux/lib" -lcudf -lrmm -lcudart -ldl -pthread \
     -o "$work/benchmark"
   LD_LIBRARY_PATH="$p/lib:$p/targets/x86_64-linux/lib" "$work/benchmark"
-  rm "$work/benchmark"
-  rmdir "$work"
 '
 ```
 

@@ -162,9 +162,11 @@ void check_invalid(Resolve resolve)
   auto f = history();
   for (auto [pos, r, reason] :
        std::vector<std::tuple<int, row, char const*>>{{0, {1, 10, 4, 100}, "unknown kind"},
+                                                      {8, {1, 15, -1, 88}, "unknown kind"},
                                                       {8, {1, 10, 0, 88}, "ambiguous sequence"},
                                                       {8, {1, 20, 0, 88}, "ambiguous sequence"},
                                                       {2, {2, 12, 0, 4}, "unordered run"},
+                                                      {6, {1, 22, 3, 4}, "unordered run"},
                                                       {1, {2, -1, 0, 30}, "invalid sequence"}}) {
     auto bad      = f;
     bad.data[pos] = r;
