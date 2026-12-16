@@ -1,4 +1,9 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+#if defined(__has_include)
+#if __has_include(<arrow/c/abi.h>)
+#include <arrow/c/abi.h>
+#endif
+#endif
 #include <sirius-c/arrow.h>
 #include <stdint.h>
 
@@ -12,7 +17,8 @@ int sirius_test_read_arrow_batch(struct ArrowArrayStream* reader)
 {
   struct ArrowSchema schema = {0};
   struct ArrowArray array   = {0};
-  int ok = reader->get_schema(reader, &schema) == 0 && schema.release && schema.n_children == 1 &&
+  int ok = sizeof(ARROW_STATISTICS_KEY_ROW_COUNT_EXACT) == sizeof("ARROW:row_count:exact") &&
+           reader->get_schema(reader, &schema) == 0 && schema.release && schema.n_children == 1 &&
            reader->get_next(reader, &array) == 0 && array.release && array.n_children == 1 &&
            array.length > 0;
   reader->release(reader);

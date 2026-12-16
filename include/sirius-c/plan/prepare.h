@@ -167,8 +167,9 @@ SIRIUS_EXPORT sirius_plan* sirius_prepared_plan_plan(const sirius_prepared_plan*
  *
  * Release each exported schema and array separately. Both can outlive the stream and
  * the engine. The stream retains the engine even at end of output. Call its release
- * callback to discard unread batches and skip new conversions. A conversion already
- * in progress may still finish or fail. The execution continues and can still be waited on.
+ * callback to discard unread batches and skip new conversions. A host allocation failure
+ * observed after the stream closes is discarded with the in-flight export. The execution
+ * continues and can still be waited on.
  * sirius_execution_destroy() requests cancellation and waits for retirement.
  */
 SIRIUS_EXPORT sirius_status sirius_prepared_plan_start(sirius_prepared_plan** prepared,
