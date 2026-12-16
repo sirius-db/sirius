@@ -50,6 +50,7 @@
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
+#include "planner/aggregate_binding.hpp"
 #include "planner/decimal_sum_input_bounds.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -646,22 +647,6 @@ static std::optional<sirius::aggregate_id> builtin_count_candidate_id(
     return std::nullopt;
   }
   return aggregate_id;
-}
-
-// Confirm a candidate COUNT is the built-in one by comparing its callbacks against the host system
-// catalog's overload of the same arity. The loadable extension carries its own hidden DuckDB copy,
-// so callbacks obtained from this DSO (e.g. CountStarFun::GetFunction()) have different addresses
-// from the host-bound ones; only two host-owned function objects compare equal. This also rejects
-// user aggregates that reuse COUNT's name.
-static bool is_host_builtin_count(duckdb::ClientContext& context,
-                                  duckdb::BoundAggregateFunction const& function,
-                                  std::size_t arity)
-{
-  auto const& overloads = builtin_count_entry(context).functions.functions;
-  auto const canonical  = std::ranges::find_if(overloads, [arity](auto const& candidate) {
-    return candidate->GetSignature().GetParameters().size() == arity;
-  });
-  return canonical != overloads.end() && function.GetCallbacks() == (*canonical)->GetCallbacks();
 }
 
 static std::optional<dense_count_join_detection> detect_dense_count_join(

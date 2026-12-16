@@ -16,6 +16,8 @@
 
 #include "transparent/narrow_outer_join_counts.hpp"
 
+#include "planner/aggregate_binding.hpp"
+
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/optimizer/column_binding_replacer.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
@@ -63,7 +65,8 @@ class binding_reference_counter : public duckdb::LogicalOperatorVisitor {
 };
 
 /// The column a plain COUNT(col) reads, when narrowing it to a flag would save bytes.
-std::optional<duckdb::ColumnBinding> counted_column(duckdb::Expression const& expr)
+std::optional<duckdb::ColumnBinding> counted_column(duckdb::ClientContext& context,
+                                                    duckdb::Expression const& expr)
 {
   if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_AGGREGATE) {
     return std::nullopt;
@@ -73,6 +76,8 @@ std::optional<duckdb::ColumnBinding> counted_column(duckdb::Expression const& ex
       aggr.IsDistinct() || aggr.GetFilter() || aggr.GetOrderBys()) {
     return std::nullopt;
   }
+  // Another aggregate can carry COUNT's name and read its argument's values.
+  if (!sirius::planner::is_host_builtin_count(context, aggr.Function(), 1)) { return std::nullopt; }
   auto const& arg = *aggr.GetChildren()[0];
   if (arg.GetExpressionClass() != duckdb::ExpressionClass::BOUND_COLUMN_REF) {
     return std::nullopt;
@@ -118,7 +123,7 @@ std::size_t narrow_counts_below(duckdb::LogicalAggregate& agg, duckdb::Binder& b
   std::vector<bool> narrow(bindings.size(), false);
   std::size_t narrowed = 0;
   for (auto const& expr : agg.expressions) {
-    auto const column = counted_column(*expr);
+    auto const column = counted_column(binder.context, *expr);
     if (!column) { continue; }
     auto const it = std::find(bindings.begin(), bindings.end(), *column);
     if (it == bindings.end()) { continue; }

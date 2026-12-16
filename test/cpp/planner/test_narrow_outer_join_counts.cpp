@@ -21,12 +21,17 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>  // IWYU pragma: keep
+#include <duckdb/catalog/catalog.hpp>
+#include <duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/main/database_manager.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
+#include <duckdb/parser/parsed_data/create_aggregate_function_info.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 #include <duckdb/planner/planner.hpp>
+#include <duckdb/transaction/meta_transaction.hpp>
 #include <unistd.h>
 
 #include <atomic>
@@ -153,4 +158,33 @@ TEST_CASE_METHOD(
     INFO(why);
     CHECK(narrowed(sql) == 0);
   }
+}
+
+TEST_CASE_METHOD(count_flag_fixture,
+                 "an aggregate that only carries COUNT's name keeps its column",
+                 "[planner][narrow_outer_join_counts]")
+{
+  // DuckDB's SUM(BIGINT) under the name `count` in the database's own schema, where a query finds
+  // it before the system catalog's COUNT. It reads the values of its argument.
+  con.context->RunFunctionInTransaction([&] {
+    auto& system = duckdb::Catalog::GetSystemCatalog(*con.context);
+    auto& sum    = system.GetEntry<duckdb::AggregateFunctionCatalogEntry>(
+      *con.context, duckdb::QualifiedName(system.GetName(), DEFAULT_SCHEMA, "sum"));
+    auto named_count =
+      *sum.functions.GetFunctionByArguments(*con.context, {duckdb::LogicalType::BIGINT});
+    named_count.SetName("count");
+    duckdb::CreateAggregateFunctionInfo info(std::move(named_count));
+    info.internal = false;
+    auto& catalog = duckdb::Catalog::GetCatalog(
+      *con.context, duckdb::DatabaseManager::GetDefaultDatabase(*con.context));
+    duckdb::MetaTransaction::Get(*con.context)
+      .ModifyDatabase(catalog.GetAttached(),
+                      duckdb::DatabaseModificationType::CREATE_CATALOG_ENTRY);
+    catalog.CreateFunction(*con.context, info);
+  });
+  auto const summed = con.Query("select count(o_orderkey) from orders");
+  REQUIRE_FALSE(summed->HasError());
+  REQUIRE(summed->Collection().GetValue(0, 0).GetValue<int64_t>() == 499500);
+
+  CHECK(narrowed(orders_per_customer("count(o_orderkey) as c_count")) == 0);
 }
