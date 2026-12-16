@@ -21,6 +21,53 @@ spec.loader.exec_module(reproduction)
 
 
 class Recipes(unittest.TestCase):
+    def test_active_presets_only_change_gpu_usage(self):
+        import yaml
+
+        snapshot = HERE.parent / "results/guide-ktls-20261123/configs"
+        for sf in (100, 300, 1000, 3000, 10000):
+            for profile in ("cold", "hot", "pinned"):
+                cfg, _ = reproduction.recipe(sf, profile)
+                original = yaml.safe_load((snapshot / cfg.name).read_text())
+                gpu = original["sirius"]["memory"].setdefault("gpu", {})
+                gpu["usage_limit_fraction"] = 0.95
+                self.assertEqual(yaml.safe_load(cfg.read_text()), original)
+
+    def test_main_engine_reuses_the_timing_harness(self):
+        command = [
+            "bash",
+            str(HERE.parent / "replay.sh"),
+            "10000",
+            "cold",
+            "--source-dir",
+            "/engine",
+            "--harness-dir",
+            "/harness",
+            "--input",
+            "s3://unused/",
+            "--dry-run",
+        ]
+        plan = json.loads(subprocess.check_output(command))
+        self.assertEqual(plan["harness_commit"], reproduction.PIN)
+        self.assertTrue(plan["engine_commit"].startswith("13470d33"))
+        self.assertEqual(plan["query_timeout_s"], 1800)
+
+    def test_size_only_host_manifest_verifies_actual_s3_bytes(self):
+        from unittest.mock import Mock
+
+        client = Mock()
+        manifest = {"files": [{"path": "part.parquet", "bytes": 3}]}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "part.parquet").write_bytes(b"abc")
+            client.get_object.return_value = {"Body": io.BytesIO(b"abc")}
+            reproduction.verify_host_input(root, manifest, client, "s3://bucket/sf/")
+            client.get_object.return_value = {"Body": io.BytesIO(b"xyz")}
+            with self.assertRaises(ValueError):
+                reproduction.verify_host_input(
+                    root, manifest, client, "s3://bucket/sf/"
+                )
+
     def test_completed_worker_events_are_read_from_saved_journal(self):
         spec = importlib.util.spec_from_file_location(
             "guide_collect", HERE / "collect.py"

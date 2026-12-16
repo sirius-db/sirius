@@ -1,9 +1,9 @@
-# G7e guide runs on `26b5caba`
+# G7e guide runs with the `26b5caba` timing harness
 
 New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
 runs keep it **ON**. See the [benchmark-wide policy](../../README.md#external-file-cache-policy). Historical results retain their original cache settings.
 
-These are the configurations and worker protocol used for the
+The active configurations update the GPU usage limit in the presets from the
 [November 23 London results](../results/guide-ktls-20261123/README.md).
 The portable adapter preserves the measured timing calls, per-iteration answer
 export, native GPU evidence, Quent capture and process lifetimes. It replaces
@@ -23,8 +23,9 @@ no custom-config override.
 | SF1000 | `cpu-budget-cold.yaml` | `cpu-budget-hot.yaml` | 24 |
 | SF3000 / SF10000 | `balanced-cold.yaml` | `balanced-hot.yaml` | 24 |
 
-The YAML files in [configs](configs/) are byte-for-byte copies from the measured
-runs. Do not fill in omitted options: the CPU-budget preset deliberately uses
+All five [active presets](configs/) set `sirius.memory.gpu.usage_limit_fraction`
+to **0.95**. The [original YAML files](../results/guide-ktls-20261123/configs/)
+remain with the measured November results. The CPU-budget preset uses
 the pinned engine's defaults, including disabled disk spilling. Its omitted
 eviction setting is also preserved. Hot explicitly uses LRU. For SF3000 and
 SF10000, hot differs from cold only by `eviction: lru`; both enable compressed
@@ -39,6 +40,19 @@ passes no harness `--profile`, so it does not derive cache overrides. Only
 Quent settings are added to an effective YAML copy; source YAML is hashed and
 checked after every worker. There is no extra warmup or retired `SIRIUS_EXP_*`
 environment flag. CPU fallback is disabled for all GPU measurements.
+
+## December matrix on 13470d33
+
+Use the same build and matching DuckDB Python revision as the
+[December spilling study](../device-spill-ablation/README.md#december-16-study-on-13470d33).
+Pass `--source-dir /path/to/built/sirius-13470d33` and
+`--harness-dir /path/to/sirius-26b5caba/test/tpch_performance` together.
+The runner verifies the engine revision, harness and SQL hashes and allows
+1,800 seconds per timed query. All profiles use the 0.95 presets.
+Run cold and hot for SF100, SF300, SF1000, SF3000 and SF10000. Include
+host-pinned only through SF1000. Reuse independent `--references` for each
+scale. The examples below omit `--harness-dir` to run the earlier engine
+with the updated presets and its original timeouts.
 
 ## Run cold and hot
 
@@ -102,7 +116,8 @@ bash bench/g7e/replay.sh 1000 pinned \
 ```
 
 Before pinning, every local file is checked against the S3 generation manifest's
-full-file SHA256 and byte count. The worker pins only that query's selected
+full-file SHA256 and byte count. For manifests without a SHA256, the runner
+hashes the same-region S3 object before timing. The worker pins only that query's selected
 columns on host, measures twice, unpins, then exits. Native logs must show every
 expected table assigned from its pin. Staging and pin setup are outside query
 timing. No data is staged automatically or read across AWS regions. No complete

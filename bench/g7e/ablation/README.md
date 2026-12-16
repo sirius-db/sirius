@@ -16,7 +16,7 @@ start with compressed pinning and then add the other four features in turn.
 This supports the corrected cumulative orders from the
 [GB300 study](../../gb300/ablation/RESULTS.md#corrected-build_probe-first-comparison)
 on the existing G7e guide SF1000 host-pinned benchmark. The engine stays at main
-`26b5caba`; the [saved pinned preset](../guide-26b5caba/configs/cpu-budget-pinned.yaml)
+`26b5caba`; the [saved pinned preset](../results/guide-ktls-20261123/configs/cpu-budget-pinned.yaml)
 and `SET threads=24` remain fixed. GB300 and G7e have different GPUs, host memory,
 and engine revisions; their absolute timings are not a controlled hardware-only
 comparison.

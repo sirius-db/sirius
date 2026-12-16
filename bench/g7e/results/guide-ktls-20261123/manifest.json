@@ -43,7 +43,7 @@
   "selected": [
     {
       "config_sha256": "63b69623ff3a115bf3c58d1f6c05f7489d6fbb822a2fd94b24412ba3beff6f19",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-cold.yaml",
+      "configuration": "configs/cpu-budget-cold.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "cold",
@@ -55,7 +55,7 @@
     },
     {
       "config_sha256": "a96d6e0715fddcd807c7b5e69fc8d0ecfcfd93c5ecf11f26a13556dad325e642",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-hot.yaml",
+      "configuration": "configs/cpu-budget-hot.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "hot",
@@ -67,7 +67,7 @@
     },
     {
       "config_sha256": "a96d6e0715fddcd807c7b5e69fc8d0ecfcfd93c5ecf11f26a13556dad325e642",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-pinned.yaml",
+      "configuration": "configs/cpu-budget-pinned.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "pinned",
@@ -79,7 +79,7 @@
     },
     {
       "config_sha256": "63b69623ff3a115bf3c58d1f6c05f7489d6fbb822a2fd94b24412ba3beff6f19",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-cold.yaml",
+      "configuration": "configs/cpu-budget-cold.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "cold",
@@ -91,7 +91,7 @@
     },
     {
       "config_sha256": "a96d6e0715fddcd807c7b5e69fc8d0ecfcfd93c5ecf11f26a13556dad325e642",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-hot.yaml",
+      "configuration": "configs/cpu-budget-hot.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "hot",
@@ -103,7 +103,7 @@
     },
     {
       "config_sha256": "a96d6e0715fddcd807c7b5e69fc8d0ecfcfd93c5ecf11f26a13556dad325e642",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-pinned.yaml",
+      "configuration": "configs/cpu-budget-pinned.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "pinned",
@@ -115,7 +115,7 @@
     },
     {
       "config_sha256": "a96d6e0715fddcd807c7b5e69fc8d0ecfcfd93c5ecf11f26a13556dad325e642",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-hot.yaml",
+      "configuration": "configs/cpu-budget-hot.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "hot",
@@ -127,7 +127,7 @@
     },
     {
       "config_sha256": "a96d6e0715fddcd807c7b5e69fc8d0ecfcfd93c5ecf11f26a13556dad325e642",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-pinned.yaml",
+      "configuration": "configs/cpu-budget-pinned.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "pinned",
@@ -139,7 +139,7 @@
     },
     {
       "config_sha256": "b33dc1f656ee5efd0c546fab6e3464cc6bb78c6b87884e95ea91811b75a6a776",
-      "configuration": "../../guide-26b5caba/configs/balanced-cold.yaml",
+      "configuration": "configs/balanced-cold.yaml",
       "correct_queries": 22,
       "iteration": 1,
       "profile": "cold",
@@ -151,7 +151,7 @@
     },
     {
       "config_sha256": "63b69623ff3a115bf3c58d1f6c05f7489d6fbb822a2fd94b24412ba3beff6f19",
-      "configuration": "../../guide-26b5caba/configs/cpu-budget-cold.yaml",
+      "configuration": "configs/cpu-budget-cold.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "cold",
@@ -163,7 +163,7 @@
     },
     {
       "config_sha256": "b0954b1d2670fcefda8d92c7fc9293a443e10335d17dbe71c2abd63f27a87247",
-      "configuration": "../../guide-26b5caba/configs/balanced-hot.yaml",
+      "configuration": "configs/balanced-hot.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "hot",
@@ -175,7 +175,7 @@
     },
     {
       "config_sha256": "b33dc1f656ee5efd0c546fab6e3464cc6bb78c6b87884e95ea91811b75a6a776",
-      "configuration": "../../guide-26b5caba/configs/balanced-cold.yaml",
+      "configuration": "configs/balanced-cold.yaml",
       "correct_queries": 22,
       "iteration": 2,
       "profile": "cold",
@@ -187,7 +187,7 @@
     },
     {
       "config_sha256": "b0954b1d2670fcefda8d92c7fc9293a443e10335d17dbe71c2abd63f27a87247",
-      "configuration": "../../guide-26b5caba/configs/balanced-hot.yaml",
+      "configuration": "configs/balanced-hot.yaml",
       "correct_queries": 22,
       "iteration": 1,
       "profile": "hot",

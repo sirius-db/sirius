@@ -199,7 +199,9 @@ def main():
         assert (root / "dataset-manifest.json").read_bytes() == manifest_bytes
         assert json.loads((root / "input-inventory.json").read_text()) == objects
     guide.verify_host_input(host, manifest)
-    base_path = GUIDE / "configs/cpu-budget-pinned.yaml"
+    base_path = (
+        GUIDE.parent / "results/guide-ktls-20261123/configs/cpu-budget-pinned.yaml"
+    )
     base = yaml.safe_load(base_path.read_text())
     native = source / "build/release/install/lib64/libsirius.so.0.0.0"
     assert (

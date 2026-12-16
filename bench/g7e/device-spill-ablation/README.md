@@ -85,7 +85,7 @@ bash "$runner" --study-13470d33 --source-dir "$engine" \
 ## Earlier study on 26b5caba
 
 This study derives every configuration from the existing
-[SF10k guide cold preset](../guide-26b5caba/configs/balanced-cold.yaml).
+[SF10k guide cold preset](../results/guide-ktls-20261123/configs/balanced-cold.yaml).
 The engine stays pinned to clean main commit
 `26b5caba3e2c96290fdc63d4cf40ac42572eaab8`.
 

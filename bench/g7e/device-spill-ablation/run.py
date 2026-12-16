@@ -18,7 +18,7 @@ import traceback
 
 HERE = Path(__file__).resolve().parent
 GUIDE = HERE.parent / "guide-26b5caba"
-BASE = GUIDE / "configs/balanced-cold.yaml"
+BASE = GUIDE.parent / "results/guide-ktls-20261123/configs/balanced-cold.yaml"
 PIN = "26b5caba3e2c96290fdc63d4cf40ac42572eaab8"
 QUERIES = list(range(1, 23))
 CONDITIONS = (

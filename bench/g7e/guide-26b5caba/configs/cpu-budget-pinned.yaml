@@ -17,6 +17,8 @@ sirius:
     downgrade:
       num_threads: 2
   memory:
+    gpu:
+      usage_limit_fraction: 0.95
     host:
       initial_number_pools: 1600
   compression:

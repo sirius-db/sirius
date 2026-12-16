@@ -22,12 +22,12 @@ measurements and Q1-only tests are excluded. Pinning setup time is excluded.
 
 ## Configs and reproduction
 
-The [versioned recipes and runner](../../guide-26b5caba/README.md) preserve the
-measured settings and process boundaries. SF100/SF300/SF1000 use the guide's
+The [saved presets](configs/) retain the original settings. The current
+[runner](../../guide-26b5caba/README.md) uses a 0.95 GPU limit. SF100/SF300/SF1000 use the guide's
 CPU-budget preset; SF1000 adds `SET threads=24`. SF3000 and SF10000 use the
 SF10000 balanced-large-scans preset plus `SET threads=24`. The exact
-[SF10000 hot config](../../guide-26b5caba/configs/balanced-hot.yaml) differs from
-the [cold config](../../guide-26b5caba/configs/balanced-cold.yaml) only in eviction:
+[SF10000 hot config](configs/balanced-hot.yaml) differs from
+the [cold config](configs/balanced-cold.yaml) only in eviction:
 idle becomes LRU. The saved hot YAML matches the measured config byte for byte;
 its SHA256 is recorded in the result manifest. No retired experimental
 environment flags are set. Quent is enabled in separate effective config copies.

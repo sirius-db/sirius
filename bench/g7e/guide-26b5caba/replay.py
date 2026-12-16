@@ -1,5 +1,5 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
-"""Replay the November 23 G7e guide recipes against the pinned engine."""
+"""Run the G7e guide presets with a pinned engine and timing harness."""
 
 import argparse
 import csv
@@ -106,15 +106,29 @@ def inventory(client, source):
     return objects, data, manifest
 
 
-def verify_host_input(root, manifest):
+def verify_host_input(root, manifest, client=None, source=None):
     from validation import sha256
 
+    if {str(p.relative_to(root)) for p in root.rglob("*.parquet")} != {
+        item["path"] for item in manifest["files"]
+    }:
+        raise ValueError("Host mirror has missing or extra Parquet files")
     for item in manifest["files"]:
         rel = Path(item["path"])
         if rel.is_absolute() or ".." in rel.parts:
             raise ValueError("Unsafe path in generation manifest")
         path = root / rel
-        if path.stat().st_size != item["bytes"] or sha256(path) != item["sha256"]:
+        expected = item.get("sha256")
+        if not expected:
+            # Some SF1000 manifests contain only file sizes and row counts.
+            uri = urlsplit(source)
+            key = uri.path.strip("/") + "/" + item["path"]
+            digest = hashlib.sha256()
+            with client.get_object(Bucket=uri.netloc, Key=key)["Body"] as stream:
+                for block in iter(lambda: stream.read(8 * 1024**2), b""):
+                    digest.update(block)
+            expected = digest.hexdigest()
+        if path.stat().st_size != item["bytes"] or sha256(path) != expected:
             raise ValueError(f"Host-pin input differs from S3: {rel}")
 
 
@@ -125,7 +139,12 @@ def main(argv=None):
     )
     parser.add_argument("--profile", choices=("cold", "hot", "pinned"), required=True)
     parser.add_argument(
-        "--source-dir", type=Path, required=True, help="Built 26b5caba checkout"
+        "--source-dir", type=Path, required=True, help="Built Sirius checkout"
+    )
+    parser.add_argument(
+        "--harness-dir",
+        type=Path,
+        help="Use engine 13470d33 with this 26b5caba test/tpch_performance directory",
     )
     parser.add_argument(
         "--input", required=True, help="Same-region S3 prefix, including manifest.json"
@@ -148,6 +167,14 @@ def main(argv=None):
     if args.profile == "pinned" and args.host_input is None:
         parser.error("--host-input is required: this engine cannot pin S3 URIs")
     execution = plan(args.sf, args.profile, args.queries, args.iterations)
+    if args.harness_dir:
+        study = HERE.parent / "device-spill-ablation/results/20261216-main13470d33"
+        meta = json.loads((study / "provenance.json").read_text())
+        execution.update(
+            engine_commit=meta["run"]["source_commit"],
+            harness_commit=PIN,
+            query_timeout_s=1800,
+        )
     config, session = recipe(args.sf, args.profile)
     if args.dry_run:
         print(json.dumps(execution, indent=2))
@@ -169,15 +196,29 @@ def main(argv=None):
     from ktls_guard import snapshot
 
     source = args.source_dir.resolve()
+    harness = (args.harness_dir or source / "test/tpch_performance").resolve()
+    if args.harness_dir:
+        import duckdb
+
+        if any(
+            sha256(harness / name) != expected
+            for name, expected in meta["harness_sha256"].items()
+        ):
+            parser.error("Use the unmodified 26b5caba timing harness")
+        if sha256(source / "test/performance/queries.py") != sha256(
+            harness / "queries.py"
+        ):
+            parser.error("Engine and timing harness queries differ")
+        if not meta["run"]["duckdb_source_commit"].startswith(duckdb.__git_revision__):
+            parser.error("DuckDB Python revision differs from the measured engine")
+    runner.QUERY_TIMEOUT_S = execution.get("query_timeout_s")
     if (
         subprocess.check_output(
             ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
         ).strip()
-        != PIN
+        != execution["engine_commit"]
     ):
-        parser.error(
-            "Use the built 26b5caba checkout; the runner checkout stays separate"
-        )
+        parser.error(f"Use a separate engine checkout at {execution['engine_commit']}")
     subprocess.run(
         ["git", "-C", str(source), "diff", "--exit-code", "HEAD"],
         check=True,
@@ -194,7 +235,7 @@ def main(argv=None):
     snapshot()  # Require kTLS before starting any worker, including host-pin setup.
     if args.profile == "pinned":
         args.host_input = args.host_input.resolve(strict=True)
-        verify_host_input(args.host_input, manifest)
+        verify_host_input(args.host_input, manifest, client, args.input)
     output = args.output or Path("test_datasets/g7e-guide-output") / datetime.now(
         timezone.utc
     ).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -217,13 +258,15 @@ def main(argv=None):
             config,
             extension,
             native,
-            source / "test/tpch_performance/performance_test.py",
+            harness / "performance_test.py",
+            harness / "queries.py",
         )
     }
     runner.save(
         output / "provenance.json",
         {
-            "source_commit": PIN,
+            "source_commit": execution["engine_commit"],
+            "harness_sha256": fixed[harness / "performance_test.py"],
             "ec2": identity,
             "dataset": dataset,
             "manifest_sha256": hashlib.sha256(data).hexdigest(),
@@ -236,7 +279,7 @@ def main(argv=None):
         },
     )
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    sys.path.insert(0, str(source / "test/tpch_performance"))
+    sys.path.insert(0, str(harness))
     module = importlib.import_module("performance_test")
     measured, proofs, records, errors = {}, [], [], []
     try:
@@ -251,12 +294,19 @@ def main(argv=None):
                 [q],
                 config,
                 output_root=output / f"worker{index:03}",
+                harness_dir=harness if args.harness_dir else None,
             )
             records.append(record)
             if not record["kernel_tls"]["correct"]:
                 raise ValueError("Native S3 connections did not verify kTLS")
             worker = Path(record["directory"])
             journal, values = events(worker), timings(worker)
+            if [
+                e["enable_external_file_cache"]
+                for e in journal
+                if e["event"] == "duckdb_cache_policy"
+            ] != [False]:
+                raise ValueError("Missing proof of disabled DuckDB external file cache")
             if any(e.get("phase") == "warmup" for e in journal):
                 raise ValueError("Unexpected warmup")
             cfg = verify_config(worker, config)
@@ -298,7 +348,7 @@ def main(argv=None):
                     not provenance["independent_cpu"]
                     or sha256(ref / "result.txt") != provenance["sha256"]
                     or provenance["matching_sql_sha256"]
-                    != sha256(source / "test/tpch_performance/queries.py")
+                    != sha256(harness / "queries.py")
                 ):
                     raise ValueError(
                         "CPU reference provenance does not match this workload"

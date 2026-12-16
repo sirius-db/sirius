@@ -54,8 +54,12 @@ def storage_for(config):
             "sirius": {
                 "memory": {
                     "disk": {
-                        "capacity_bytes": "1Ti",
-                        "downgrade_root_dirs": "/mnt/datasets/spill",
+                        # The small pinned preset has no disk tier. Check the
+                        # actual mirror device without reserving a fictitious TiB.
+                        "capacity_bytes": "1" if PINNED_INPUT else "1Ti",
+                        "downgrade_root_dirs": str(
+                            PINNED_INPUT or "/mnt/datasets/spill"
+                        ),
                     }
                 }
             }

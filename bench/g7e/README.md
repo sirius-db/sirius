@@ -3,9 +3,9 @@
 New Sirius runs must use **DuckDB external file cache OFF**; standalone DuckDB
 runs keep it **ON**. See the [benchmark-wide policy](../README.md#external-file-cache-policy). Historical results retain their original cache settings.
 
-G7e publishes one configuration family: the **guide-derived presets** used by
-our selected `26b5caba` London results. The reproducer selects the appropriate
-guide preset by scale; there is no custom-config choice or `--config` override.
+Active **guide-derived presets** set GPU `usage_limit_fraction` to **0.95**
+at every scale. The [November 23 configs](results/guide-ktls-20261123/configs/)
+retain their measured limits. The runner selects one fixed preset per scale and profile.
 
 | Scale | Guide preset | Session threads |
 | --- | --- | ---: |
@@ -13,24 +13,27 @@ guide preset by scale; there is no custom-config choice or `--config` override.
 | SF1000 | CPU-budget | 24 |
 | SF3000 / SF10000 | SF10000 balanced-large-scans | 24 |
 
-Cold preserves the measured guide YAML. Hot uses its corresponding LRU copy;
-for SF3000/SF10000, eviction is the only YAML difference. Host-pinned uses the
+Cold uses the updated guide YAML. Hot uses its corresponding LRU copy.
+For SF3000/SF10000, eviction is the only YAML difference. Host-pinned uses the
 hot YAML with explicit per-query host pinning. Exact files and detailed
 instructions are in [guide-26b5caba](guide-26b5caba/README.md).
 
 ## Reproduce
 
 Use a separate engine checkout built at
-`26b5caba3e2c96290fdc63d4cf40ac42572eaab8` and same-region S3 data:
+`13470d33b90ec4f23063854fa9dd5f47139c513c` with the original timing harness
+from `26b5caba` and same-region S3 data.
 
 ```bash
 bash bench/g7e/replay.sh 3000 cold \
-  --source-dir /path/to/built/sirius-26b5caba \
+  --source-dir /path/to/built/sirius-13470d33 \
+  --harness-dir /path/to/sirius-26b5caba/test/tpch_performance \
   --input s3://YOUR_SAME_REGION_BUCKET/datasets/tpch_sf3000_regenerated/ \
   --iterations 1 --dry-run
 
 bash bench/g7e/replay.sh 3000 hot \
-  --source-dir /path/to/built/sirius-26b5caba \
+  --source-dir /path/to/built/sirius-13470d33 \
+  --harness-dir /path/to/sirius-26b5caba/test/tpch_performance \
   --input s3://YOUR_SAME_REGION_BUCKET/datasets/tpch_sf3000_regenerated/ \
   --iterations 2 --dry-run
 ```

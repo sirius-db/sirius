@@ -1,7 +1,7 @@
 sirius:
   memory:
     gpu:
-      usage_limit_fraction: 0.85
+      usage_limit_fraction: 0.95
       reservation_limit_fraction: 0.85
       downgrade_trigger_fraction: 0.8
       downgrade_stop_fraction: 0.6
