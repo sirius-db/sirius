@@ -16,8 +16,11 @@
 
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
 #include "op/dynamic_filter/detail/union_transfer.hpp"
+#include "sirius/exception.hpp"
 #include "unite_test_utils.hpp"
+#include "utils/child_process_environment.hpp"
 #include "utils/cuda_status_fault.hpp"
+#include "utils/stream_gate.hpp"
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
@@ -28,13 +31,28 @@
 #include <catch.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
 #include <optional>
+#include <sstream>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -108,7 +126,7 @@ std::vector<participation> participations(std::span<std::uint8_t const> real)
 }
 
 /// How a call that met an injected failure ended.
-enum class outcome { RETURNED, CUDA_ERROR_AFTER_JOIN, PREPARATION_ERROR, OTHER };
+enum class outcome { RETURNED, CUDA_ERROR_AFTER_JOIN, EVENT_ERROR, STREAM_ERROR, OTHER };
 
 constexpr std::uint8_t pair_gpus[]{0, 0, 1, 1};
 constexpr std::uint8_t separate_gpus[]{0, 1, 2, 3};
@@ -122,6 +140,81 @@ std::span<std::uint8_t const> resolve_islands(topology_kind kind,
     case topology_kind::SEPARATE: return separate_gpus;
   }
   return real;
+}
+
+constexpr char const* k_unjoined_child_env = "SIRIUS_UNITE_UNJOINED_CHILD";
+
+struct isolated_child_result {
+  bool timed_out = false;
+  int exit_code  = -1;
+  int signal     = -1;
+  std::string output;
+};
+
+isolated_child_result run_isolated_fault_child(std::string const& test_name)
+{
+  namespace fs = std::filesystem;
+  static std::atomic<unsigned> next_id{0};
+  auto const output_path =
+    fs::temp_directory_path() / ("sirius_unite_unjoined_child_" + std::to_string(::getpid()) + "_" +
+                                 std::to_string(next_id.fetch_add(1)) + ".log");
+  auto const fd = ::open(output_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  REQUIRE(fd >= 0);
+
+  std::vector<std::string> arguments{"sirius_cuda_fault_test", test_name, "--reporter", "compact"};
+  std::vector<char*> argv;
+  argv.reserve(arguments.size() + 1);
+  for (auto& argument : arguments) {
+    argv.push_back(argument.data());
+  }
+  argv.push_back(nullptr);
+
+  sirius::test::child_process_environment environment({{k_unjoined_child_env, "1"}});
+
+  posix_spawn_file_actions_t actions;
+  REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
+  REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO) == 0);
+  REQUIRE(::posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO) == 0);
+  REQUIRE(::posix_spawn_file_actions_addclose(&actions, fd) == 0);
+
+  pid_t pid{};
+  auto const spawn_result =
+    ::posix_spawn(&pid, "/proc/self/exe", &actions, nullptr, argv.data(), environment.data());
+  (void)::posix_spawn_file_actions_destroy(&actions);
+  (void)::close(fd);
+  REQUIRE(spawn_result == 0);
+
+  int status      = 0;
+  bool timed_out  = true;
+  bool wait_error = false;
+  auto const stop = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+  while (std::chrono::steady_clock::now() < stop) {
+    auto const waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited == pid) {
+      timed_out = false;
+      break;
+    }
+    if (waited < 0 && errno != EINTR) {
+      timed_out  = false;
+      wait_error = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+  }
+  if (timed_out) {
+    (void)::kill(pid, SIGKILL);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  }
+
+  std::ifstream input(output_path);
+  std::ostringstream output;
+  output << input.rdbuf();
+  std::error_code remove_error;
+  fs::remove(output_path, remove_error);
+  return {timed_out,
+          !timed_out && !wait_error && WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+          !timed_out && !wait_error && WIFSIGNALED(status) ? WTERMSIG(status) : -1,
+          output.str()};
 }
 }  // namespace
 
@@ -151,8 +244,11 @@ TEST_CASE(
   // Events and streams are acquired before anything is submitted; their errors are cuCascade's
   // and RMM's.
   bool const preparation = operation == fault::create_event || operation == fault::acquire_stream;
-  // The harness fails only the next stream acquisition.
-  std::size_t const last_call = operation == fault::acquire_stream ? 0 : 2000;
+  auto const expected_failed = [&] {
+    if (operation == fault::create_event) { return outcome::EVENT_ERROR; }
+    if (operation == fault::acquire_stream) { return outcome::STREAM_ERROR; }
+    return outcome::CUDA_ERROR_AFTER_JOIN;
+  }();
   for (auto const& entry : participations(real)) {
     auto const islands = resolve_islands(entry.topology, real);
     auto const want    = data.expected(entry.mask);
@@ -178,9 +274,9 @@ TEST_CASE(
         } catch (sirius::op::detail::accumulation_cuda_error const&) {
           ended = outcome::CUDA_ERROR_AFTER_JOIN;
         } catch (cucascade::cuda_error const&) {
-          ended = outcome::PREPARATION_ERROR;
+          ended = outcome::EVENT_ERROR;
         } catch (rmm::cuda_error const&) {
-          ended = outcome::PREPARATION_ERROR;
+          ended = outcome::STREAM_ERROR;
         } catch (std::exception const&) {
           ended = outcome::OTHER;
         }
@@ -194,7 +290,7 @@ TEST_CASE(
         CHECK(data.difference(want) == "");
         break;
       }
-      CHECK(ended == (preparation ? outcome::PREPARATION_ERROR : outcome::CUDA_ERROR_AFTER_JOIN));
+      CHECK(ended == expected_failed);
       CHECK(joined);
       // A preparation failure can leave the caller's asynchronous reset in flight.
       if (!preparation) { CHECK(data.streams_idle()); }
@@ -204,7 +300,6 @@ TEST_CASE(
       auto const again = data.unite(islands, entry.mask, entry.root);
       REQUIRE(again);
       CHECK(data.difference(want) == "");
-      if (call == last_call) { break; }
     }
   }
 }
@@ -377,4 +472,267 @@ TEST_CASE("failure cleanup joins a non-root member's device-relative stream on i
   }
   CHECK(out0 == expected);
   CHECK(out1 == expected);
+}
+
+TEST_CASE(
+  "failed cleanup of a pending unite transfer quarantines workspace and detaches scratch "
+  "reservations",
+  "[dynamic_filter][unite][cuda_status_fault][multi_gpu]")
+{
+  if (acc::visible_gpus() < 2) {
+    WARN("test needs 2 GPUs; skipping");
+    return;
+  }
+
+  auto const* child_env = std::getenv(k_unjoined_child_env);
+  bool const is_child   = child_env != nullptr && std::string{child_env} == "1";
+
+  if (!is_child) {
+    // Single-error control: gate the first accepted download and fail the second enqueue without
+    // failing cleanup synchronization. Cleanup must wait for the gated stream, return device
+    // scratch and pinned host blocks to baseline, and leave retry working.
+    {
+      acc::fixture fixture({.devices = 2});
+      ut::gpu_arrays data{fixture, {{4096, 4096}}, 789};
+      std::array<std::uint8_t, 2> const separate{0, 1};
+      auto const want = data.expected(0b11);
+      // Warm up CUDA kernels and runtime state before enqueuing behind a stream_gate.
+      data.reset(0b11);
+      REQUIRE(data.unite(separate, 0b11, 0));
+      REQUIRE(data.difference(want) == "");
+
+      auto* const host         = data.host(0);
+      auto const baseline      = fixture.allocated_bytes();
+      auto const host_before   = host->get_total_allocated_bytes();
+      auto const active_before = fixture.allocator(1).get_active_reservation_count();
+
+      data.reset(0b11);
+      std::optional<sirius::test::stream_gate> gate;
+      std::atomic<bool> gate_ready{false};
+      std::atomic<bool> second_enqueue_failed{false};
+      std::atomic<bool> unite_finished{false};
+
+      auto releaser = std::async(std::launch::async, [&] {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!second_enqueue_failed.load(std::memory_order_acquire) &&
+               !unite_finished.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        if (unite_finished.load(std::memory_order_acquire)) { return false; }
+        std::this_thread::sleep_for(std::chrono::milliseconds{40});
+        bool const waited_on_gate = !unite_finished.load(std::memory_order_acquire);
+        if (gate_ready.load(std::memory_order_acquire)) { gate->open(); }
+        return waited_on_gate;
+      });
+
+      struct releaser_unblocker {
+        std::atomic<bool>& finished;
+        std::atomic<bool>& ready;
+        std::optional<sirius::test::stream_gate>& gate;
+        ~releaser_unblocker() noexcept
+        {
+          finished.store(true, std::memory_order_release);
+          if (ready.load(std::memory_order_acquire)) { gate->open(); }
+        }
+      };
+
+      bool threw_cuda_error = false;
+      cudaError_t cuda_code = cudaSuccess;
+      bool consumed         = false;
+      bool joined           = false;
+      {
+        releaser_unblocker const unblock{unite_finished, gate_ready, gate};
+        std::optional<fault> injection;
+        injection.emplace(
+          fault::enqueue_copy_batch, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+            auto const blocked_stream = injection->matched_stream();
+            try {
+              gate.emplace(::cuda::stream_ref{blocked_stream});
+              gate_ready.store(true, std::memory_order_release);
+            } catch (...) {
+            }
+            injection->rearm(fault::enqueue_copy_batch,
+                             cudaErrorInvalidValue,
+                             0,
+                             nullptr,
+                             std::chrono::milliseconds{},
+                             [&] { second_enqueue_failed.store(true, std::memory_order_release); });
+          });
+        try {
+          (void)data.unite(separate, 0b11, 0);
+        } catch (sirius::op::detail::accumulation_cuda_error const& error) {
+          threw_cuda_error = true;
+          cuda_code        = error.code();
+        }
+        consumed = injection->consumed();
+        joined   = injection->all_submitted_streams_joined() && !injection->invalid_join();
+      }
+      CHECK(gate_ready.load(std::memory_order_acquire));
+      CHECK(releaser.get());
+      CHECK(consumed);
+      CHECK(joined);
+      CHECK(threw_cuda_error);
+      CHECK(cuda_code == cudaErrorInvalidValue);
+      REQUIRE(gate);
+      CHECK_FALSE(gate->timed_out());
+      CHECK(gate->passed());
+      CHECK(fixture.allocated_bytes() == baseline);
+      CHECK(host->get_total_allocated_bytes() == host_before);
+      CHECK(fixture.allocator(1).get_active_reservation_count() == active_before);
+
+      auto const retry = data.unite(separate, 0b11, 0);
+      REQUIRE(retry);
+      CHECK(data.difference(want) == "");
+    }
+
+    // Run the fatal failed-cleanup quarantine check in an isolated child process so intentionally
+    // abandoned workspace (run.release()) never perturbs fixture teardown or subsequent tests.
+    auto const child = run_isolated_fault_child(Catch::getResultCapture().getCurrentTestName());
+    INFO(child.output);
+    REQUIRE_FALSE(child.timed_out);
+    REQUIRE(child.signal == -1);
+    REQUIRE(child.exit_code == 0);
+    return;
+  }
+
+  // Isolated child: gate the first accepted download, reject the second enqueue, and fail cleanup
+  // synchronization only on the blocked stream so real cudaStreamQuery observes cudaErrorNotReady.
+  std::optional<sirius::test::stream_gate> gate;
+  bool ok           = true;
+  auto const expect = [&](bool condition, char const* what) {
+    if (!condition) {
+      std::cerr << "FAIL: " << what << '\n';
+      ok = false;
+    }
+  };
+  try {
+    acc::fixture fixture({.devices = 2});
+    ut::gpu_arrays data{fixture, {{4096, 4096}}, 789};
+    std::array<std::uint8_t, 2> const separate{0, 1};
+    auto const want = data.expected(0b11);
+    data.reset(0b11);
+    expect(data.unite(separate, 0b11, 0).has_value(), "warmup unite succeeded");
+    expect(data.difference(want).empty(), "warmup union exact");
+
+    auto* const host         = data.host(0);
+    auto const baseline      = fixture.allocated_bytes();
+    auto const host_before   = host->get_total_allocated_bytes();
+    auto const active_before = fixture.allocator(1).get_active_reservation_count();
+
+    data.reset(0b11);
+    cudaStream_t blocked_download = nullptr;
+    int blocked_device            = -1;
+    bool second_enqueue_failed    = false;
+    bool cleanup_fault_fired      = false;
+    bool observed_busy_at_cleanup = false;
+    bool threw_unjoined           = false;
+    bool nested_cuda_error        = false;
+    std::string unexpected_error;
+
+    {
+      std::optional<fault> injection;
+      injection.emplace(
+        fault::enqueue_copy_batch, cudaSuccess, 0, nullptr, std::chrono::milliseconds{}, [&] {
+          blocked_download = injection->matched_stream();
+          (void)cudaGetDevice(&blocked_device);
+          try {
+            gate.emplace(::cuda::stream_ref{blocked_download});
+          } catch (...) {
+          }
+          injection->rearm(fault::enqueue_copy_batch,
+                           cudaErrorInvalidValue,
+                           0,
+                           nullptr,
+                           std::chrono::milliseconds{},
+                           [&] {
+                             second_enqueue_failed = true;
+                             injection->rearm(fault::synchronize_stream_unjoined,
+                                              cudaErrorInvalidValue,
+                                              0,
+                                              blocked_download,
+                                              std::chrono::milliseconds{},
+                                              [&] {
+                                                cleanup_fault_fired = true;
+                                                observed_busy_at_cleanup =
+                                                  cudaStreamQuery(blocked_download) ==
+                                                  cudaErrorNotReady;
+                                                (void)cudaGetLastError();
+                                              });
+                           });
+        });
+
+      try {
+        (void)data.unite(separate, 0b11, 0);
+      } catch (sirius::unjoined_gpu_work const& error) {
+        threw_unjoined = true;
+        try {
+          std::rethrow_if_nested(error);
+        } catch (sirius::op::detail::accumulation_cuda_error const& nested) {
+          nested_cuda_error = nested.code() == cudaErrorInvalidValue;
+        } catch (...) {
+        }
+      } catch (std::exception const& other) {
+        unexpected_error = other.what();
+      }
+      expect(injection->consumed(), "cleanup unjoined fault consumed");
+    }
+
+    // Observe quarantine state while the accepted download is still held behind the gate.
+    bool const gate_created    = gate.has_value();
+    bool const gate_still_held = gate_created && !gate->passed();
+    cudaError_t post_query     = cudaSuccess;
+    if (blocked_download != nullptr && blocked_device >= 0) {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{blocked_device}};
+      post_query = cudaStreamQuery(blocked_download);
+      (void)cudaGetLastError();
+    }
+    auto const after_bytes  = fixture.allocated_bytes();
+    auto const host_after   = host->get_total_allocated_bytes();
+    auto const active_after = fixture.allocator(1).get_active_reservation_count();
+
+    // Release the gate and drain the accepted download before exiting.
+    if (gate) { gate->open(); }
+    cudaError_t drain_status = cudaErrorInvalidValue;
+    if (blocked_download != nullptr && blocked_device >= 0) {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{blocked_device}};
+      drain_status = cudaStreamSynchronize(blocked_download);
+    }
+    bool const gate_healthy = gate_created && !gate->timed_out();
+
+    if (!unexpected_error.empty()) {
+      std::cerr << "FAIL: unexpected exception: " << unexpected_error << '\n';
+      ok = false;
+    }
+    expect(gate_created, "stream_gate installed on first download stream");
+    expect(second_enqueue_failed, "second enqueue failure fired");
+    expect(cleanup_fault_fired, "cleanup synchronize_stream_unjoined fired on blocked stream");
+    expect(observed_busy_at_cleanup,
+           "real cudaStreamQuery observed cudaErrorNotReady during failed cleanup");
+    expect(threw_unjoined, "unite threw sirius::unjoined_gpu_work");
+    expect(nested_cuda_error,
+           "unjoined_gpu_work nested original accumulation_cuda_error(cudaErrorInvalidValue)");
+    expect(gate_still_held, "blocked download remained pending when unite exited");
+    expect(post_query == cudaErrorNotReady,
+           "blocked download stream still reported cudaErrorNotReady after catch");
+    expect(after_bytes.size() == 2 && after_bytes[0] > baseline[0] && after_bytes[1] > baseline[1],
+           "device scratch bytes retained on both GPUs");
+    expect(host_after > host_before, "pinned host window bytes retained");
+    expect(active_after == active_before,
+           "non-root active reservation count restored by detach_scratch_reservations");
+    expect(gate_healthy, "stream_gate did not time out");
+    expect(drain_status == cudaSuccess, "blocked download drained cleanly after opening gate");
+    if (!ok) {
+      std::cerr << "diagnostic: gpu0=" << after_bytes[0] << "/" << baseline[0]
+                << " gpu1=" << after_bytes[1] << "/" << baseline[1] << " host=" << host_after << "/"
+                << host_before << " active=" << active_after << "/" << active_before << '\n';
+    }
+  } catch (std::exception const& error) {
+    if (gate) { gate->open(); }
+    std::cerr << "FAIL: child setup/teardown threw: " << error.what() << '\n';
+    ok = false;
+  }
+  std::fflush(stdout);
+  std::fflush(stderr);
+  std::_Exit(ok ? 0 : 1);
 }
