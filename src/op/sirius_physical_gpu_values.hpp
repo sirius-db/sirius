@@ -21,6 +21,7 @@
 #include "op/sirius_physical_operator.hpp"
 
 #include <atomic>
+#include <cstdint>
 
 namespace sirius::op {
 
@@ -51,12 +52,12 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
 
   /// Construct from a COLUMN_DATA_SCAN operator that owns a ColumnDataCollection.
   sirius_physical_gpu_values(duckdb::vector<sirius::logical_type> types,
-                             duckdb::idx_t estimated_cardinality,
+                             std::uint64_t estimated_cardinality,
                              duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection> collection);
 
   /// Construct for DUMMY_SCAN (produce_single_row = true) or EMPTY_RESULT (false).
   sirius_physical_gpu_values(duckdb::vector<sirius::logical_type> types,
-                             duckdb::idx_t estimated_cardinality,
+                             std::uint64_t estimated_cardinality,
                              bool produce_single_row);
 
   // -----------------------------
