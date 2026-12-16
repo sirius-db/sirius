@@ -935,7 +935,8 @@ one `run_state` per run, the next output chunk index and an `in_flight` flag.
   some partition can produce a task: one not armed yet that holds batches, or an armed one with
   runs, no task in flight and room under the open-partition cap. It returns no hint otherwise.
 - **One positioned chunk per task.** A task runs one `merge::windowed_merger::run()`, which
-  returns one table of about `output_target_bytes`. A final-pass task fetches the output columns
+  returns one table of about `output_target_bytes`, or of the rows one cuDF table holds when
+  narrow rows reach that count first. A final-pass task fetches the output columns
   plus the keys they lack, drops the key-only columns and publishes one batch.
 - **One merger per task chain.** The `windowed_merger` is kept in the partition's state between
   tasks (`partition_merger`: the merger, its cursors and the run ids they belong to), so rows a
@@ -944,7 +945,8 @@ one `run_state` per run, the next output chunk index and an `in_flight` flag.
   merger is built when the task's GPU memory space or window sizes differ (an OOM shrink), when the
   run set changes (an intermediate pass starts or ends), and after any failed task. A run that
   ends before the others does not force a rebuild. Between tasks the merger holds references to
-  the unread batches and its window buffers stay allocated on the GPU
+  the unread batches and its window buffers stay allocated on the GPU, but it keeps no reader
+  state, so a run that is downgraded between two tasks gives its memory back
   (see [Windowed Merge Memory](memory-management.md#windowed-merge-memory)).
 - **Open partition cap.** A windowed partition is *open* while it has a task in flight or keeps
   its merger. A kept merger's window buffers are in no repository, so they cannot be spilled, and
@@ -952,7 +954,9 @@ one `run_state` per run, the next output chunk index and an `in_flight` flag.
   `get_next_task_input_data()` therefore plans a task for a partition that holds no merger (its
   first task, or the first task of a new pass) only while fewer partitions are open than the
   `device_budget::concurrent_tasks` the partition was sized with (`at_open_partition_cap()`);
-  otherwise it skips the partition, and `get_next_task_hint()` does not report it. Open partitions
+  otherwise it skips the partition, and `get_next_task_hint()` does not report it. The open
+  partitions are counted once per sweep over the partitions (`open_windowed_partitions()`), not
+  once per waiting partition, so a sweep stays linear in their number. Open partitions
   are always served, so they finish, and the commit that closes one schedules the operator again,
   which opens the next waiting partition. The count is per device, like the budget: an open
   partition counts on the device of its merger or running task, and one whose first task has not
@@ -1082,7 +1086,8 @@ projection, a filtered view, a device batch without a table or on another GPU, o
 cannot be decoded by chunk), and when it is short enough to decode whole (see
 [Spill Compression](memory-management.md#spill-compression)). The task input adds to its memory
 estimate, per run, the largest batch that has no reader, whose header says its plan cannot be
-decoded by chunk, or that a tier move holds locked when the task is planned; a batch that is
+decoded by chunk, or that a tier move holds locked when the task is planned, and, for the GPU
+that runs the task, the run's largest batch on another GPU; a batch that is
 refused only when it is read is not in the estimate (see
 [Window reservations](memory-management.md#window-reservations)). If a downgrade moves the batch
 again before the merger re-locks it, the merger retries, three attempts in all, then throws.
