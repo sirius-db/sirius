@@ -33,9 +33,10 @@ contract. Multiple connections to one DatabaseInstance use the shared runtime de
 
 ## Admission, planning and maintenance
 
-Queries receive scheduling IDs from their arrival tickets. A ready GPU takes the task with the
-lowest priority value among its exact-device tasks and the unbound tasks, so tasks favor older
-queries across both device-preference buckets; an exact-device task wins a tie.
+Queries receive scheduling IDs from their arrival tickets. For each ready GPU, the scheduler
+compares pinned and unbound tasks by priority, favoring older queries. A pinned task wins a tie.
+When an unbound task wins over pinned work, the [matcher](pipeline-execution.md#ready-device-matching-policy)
+can route it to another ready GPU with no pinned work so both queries make progress.
 Running kernels are not preempted. Blocking GPU reservation and synchronous downgrade
 waits retain reserved worker capacity in this baseline. The later memory-progress PR (#2001)
 introduces worker release during reservation retries. Equal GPU shares are not promised.

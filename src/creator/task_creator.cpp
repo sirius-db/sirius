@@ -844,10 +844,9 @@ void task_creator::manager_loop()
                 }
                 // Confine the task to the admitted subset. The picks above already choose among
                 // the admitted GPUs, so this is a backstop for a preference that still names an
-                // excluded one; the scheduler treats a preference as binding. An unpreferred task
-                // escapes too: the scheduler gives those to whichever executor asks first. Pin
-                // those as well, but only on a real subset, since a pin costs the scheduler's
-                // freedom to place them wherever frees up first.
+                // excluded one. The scheduler treats a preference as binding, but can send an
+                // unbound task to any ready executor. Pin those tasks too when the admitted
+                // subset excludes a GPU.
                 preferred_device_id = _admission_clamp.confine(
                   preferred_device_id, query_state->active_gpu_ids, query_state->full_gpu_count);
                 if (preferred_device_id.has_value()) {
