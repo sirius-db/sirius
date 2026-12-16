@@ -251,3 +251,46 @@ TEST_CASE("Paimon append drains late failure before returning capacity and reope
   REQUIRE(read()->view().num_rows() == 5000);
 }
 }  // namespace
+
+TEST_CASE("Paimon append verifies every unnumbered column before decoding a projection",
+          "[scan][paimon_append]")
+{
+  fixture f;
+  auto& s            = *f.split;
+  s.snapshot_id      = 1;
+  s.schema_id        = 0;
+  s.split_index      = 0;
+  s.fields           = {{1, "amount", 12, 2, true}, {0, "id", 0, 0, false}};
+  s.binding          = append_split::mapping::same_schema_names;
+  s.projection_count = 1;
+  auto path =
+    fs::absolute(fs::path(__FILE__).parent_path().parent_path() /
+                 "integration/data/paimon_conformance/warehouse/reference.db/append_basic/bucket-0/"
+                 "data-d4e61164-1465-4a7e-9d93-a24709c43615-0.parquet");
+  s.files.push_back({path.string(), static_cast<int64_t>(fs::file_size(path)), 3, s.schema_id});
+  SECTION("omitted metadata") { s.fields.pop_back(); }
+  SECTION("unselected required column") { s.fields.back().nullable = true; }
+  SECTION("selected optional column") { s.fields.front().nullable = false; }
+  SECTION("unselected spelling") { s.fields.back().name = "ID"; }
+  SECTION("only amount reaches the output")
+  {
+    rmm::cuda_stream stream;
+    auto group = f.open();
+    REQUIRE(group->estimated_working_set_bytes() == 3 * sizeof(int64_t));
+    REQUIRE(group->charge.device_bytes > group->estimated_working_set_bytes());
+    auto result = decode(std::move(group), stream, cudf::get_current_device_resource_ref(), {});
+    auto v      = result->view();
+    REQUIRE(v.num_columns() == 1);
+    REQUIRE(v.num_rows() == 3);
+    auto c = v.column(0);
+    REQUIRE(c.type() == cudf::data_type(cudf::type_id::DECIMAL64, -2));
+    REQUIRE(c.nullable());
+    REQUIRE((download<cudf::bitmask_type>(c.null_mask(), 1)[0] & 7) == 3);
+    auto cents = download<int64_t>(c.head(), 3);
+    REQUIRE(cents[0] == 1000);
+    REQUIRE(cents[1] == 1000);
+    return;
+  }
+  REQUIRE_THROWS_AS(f.open(), std::invalid_argument);
+  REQUIRE(f.lease.expired());
+}

@@ -64,3 +64,19 @@ TEST_CASE("Paimon append rejects impossible expansion before reservation",
   REQUIRE_THROWS_AS(next_group(f, 1, limits), std::length_error);
 }
 }  // namespace
+
+TEST_CASE("Paimon append rejects unknown mappings and invalid projection widths",
+          "[scan][paimon_append][paimon_append_host]")
+{
+  auto s             = example();
+  s.binding          = append_split::mapping::same_schema_names;
+  s.projection_count = 1;
+  REQUIRE_NOTHROW(validate(s));
+  REQUIRE(s.projection().size() == 1);
+  REQUIRE(s.projection().front().id == 7);
+  SECTION("unknown mapping") { s.binding = static_cast<append_split::mapping>(2); }
+  SECTION("empty") { s.projection_count = 0; }
+  SECTION("past end") { s.projection_count = 3; }
+  SECTION("collision outside projection") { s.fields.back().name = "price"; }
+  REQUIRE_THROWS_AS(validate(s), std::invalid_argument);
+}

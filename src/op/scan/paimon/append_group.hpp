@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -13,7 +14,9 @@
 namespace sirius::op::scan::paimon_parquet {
 
 // One already admitted, independent append split. No sorted runs or deletion vectors.
-// Fields are the ordered physical projection, including filter-only columns.
+// Put the requested fields (including filters) in output order first. For
+// name binding, append every remaining field so even a narrow read checks
+// the entire unchanged schema. Only the requested prefix is decoded.
 struct field {
   int32_t id;
   std::string name;
@@ -36,6 +39,14 @@ struct append_split {
   eligibility admission{eligibility::unknown};
   // Name binding requires the planner to prove the same schema, with no rename.
   mapping binding{mapping::field_ids};
+  std::optional<std::size_t> projection_count{};
+
+  std::span<field const> projection() const
+  {
+    auto n = projection_count.value_or(fields.size());
+    if (!n || n > fields.size()) throw std::invalid_argument("Invalid Paimon projection");
+    return std::span<field const>{fields}.first(n);
+  }
 };
 
 struct group_limits {
@@ -53,8 +64,11 @@ struct group_size {
 inline void validate(append_split const& split)
 {
   if (split.admission != append_split::eligibility::independent_append || split.snapshot_id <= 0 ||
-      split.schema_id < 0 || split.fields.empty() || split.files.empty())
+      split.schema_id < 0 || split.files.empty() ||
+      (split.binding != append_split::mapping::field_ids &&
+       split.binding != append_split::mapping::same_schema_names))
     throw std::invalid_argument("Incomplete Paimon append split");
+  (void)split.projection();
   std::unordered_set<int32_t> ids;
   std::unordered_set<std::string_view> names;
   for (auto const& f : split.fields) {

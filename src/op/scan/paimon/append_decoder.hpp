@@ -32,12 +32,12 @@ struct prepared_group final : group_owner, scan_info {
     cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
 
   std::size_t estimated_bytes() const noexcept override;
-  std::size_t estimated_working_set_bytes() const noexcept override { return charge.device_bytes; }
   std::size_t preparation_bytes() const noexcept override { return charge.host_bytes; }
 };
 
-// One #1796 metadata task per admitted group. Advance by charge.files only on
-// success. Neither starting workers nor retrying a pressured task belongs here.
+// The caller submits one group per preparation task and advances by charge.files
+// on success. All aliases of the split must stay immutable through last use.
+// Retry and worker scheduling belong to the caller.
 std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> split,
                                         std::size_t first_file,
                                         scan_contract_id contract,
@@ -66,7 +66,10 @@ class decoded_group {
                                                scan_manager::preparation_stop_token);
 };
 
-// Consumes the task exactly once. Keep the result through last device use.
+// Consumes the task exactly once. Keep the result through last device use and
+// keep the borrowed stream and upstream resource alive through result destruction.
+// Cancellation is checked around the synchronous materialization call. A stop
+// request does not interrupt reads inside that call.
 std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr,

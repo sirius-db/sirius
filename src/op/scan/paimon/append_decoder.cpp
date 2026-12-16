@@ -49,6 +49,9 @@ void check_schema(parquet_metadata const& proof, append_split const& split)
   if (!crypto.complete || crypto.footer_encrypted || crypto.columns_encrypted ||
       schema.size() < 2 || schema[0].num_children != static_cast<int>(schema.size() - 1))
     throw std::invalid_argument("Expected flat plaintext Paimon Parquet");
+  if (split.binding == append_split::mapping::same_schema_names &&
+      split.fields.size() != schema.size() - 1)
+    throw std::invalid_argument("Name binding requires the complete Paimon schema");
   std::unordered_set<int32_t> ids;
   std::unordered_set<std::string_view> names;
   for (std::size_t i = 1; i < schema.size(); ++i) {
@@ -65,9 +68,9 @@ void check_schema(parquet_metadata const& proof, append_split const& split)
     if (it == schema.end()) throw std::invalid_argument("Missing Paimon column");
     check_field(*it, f);
     auto idx = static_cast<std::size_t>(it - schema.begin());
-    if (!f.nullable &&
-        (idx >= proof.original_required_fields.size() || !proof.original_required_fields[idx]))
-      throw std::invalid_argument("Expected a required Paimon column");
+    if (idx >= proof.original_required_fields.size() ||
+        bool(proof.original_required_fields[idx]) == f.nullable)
+      throw std::invalid_argument("Paimon nullability mismatch");
   }
 }
 
@@ -90,7 +93,7 @@ prepared_group::prepared_group(group_owner owner, std::vector<fadvise_entry> hin
 }
 std::size_t prepared_group::estimated_bytes() const noexcept
 {
-  return charge.rows * 8 * split->fields.size();
+  return charge.rows * 8 * split->projection_count.value_or(split->fields.size());
 }
 
 std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> split,
@@ -106,13 +109,13 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
     throw std::invalid_argument("Invalid Paimon split");
   validate(*split);
   auto const files  = std::span<file const>{split->files}.subspan(first_file);
-  auto const charge = next_group(files, split->fields.size(), limits);
+  auto const charge = next_group(files, split->projection().size(), limits);
   auto lease        = reserve(charge);
   if (!lease)
     throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
   auto domain = std::make_shared<lineage_domain>();
   std::vector<std::string> names;
-  for (auto const& f : split->fields)
+  for (auto const& f : split->projection())
     names.push_back(f.name);
   auto options = cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build();
   options.set_column_names(names);
@@ -173,8 +176,10 @@ std::unique_ptr<prepared_group> prepare(std::shared_ptr<append_split const> spli
   }
   require_same_parquet_schema(sources);
   check_stop(stop);
-  auto result = std::make_unique<prepared_group>(group_owner{std::move(lease), std::move(split)},
-                                                 std::move(hints));
+  // Retain the local grant until the local sources unwind, including if
+  // allocation or construction of scan_info throws.
+  auto result =
+    std::make_unique<prepared_group>(group_owner{lease, std::move(split)}, std::move(hints));
   result->set_contract_payload(contract, {}, {});
   result->first_file = first_file;
   result->charge     = charge;
@@ -216,7 +221,7 @@ std::unique_ptr<decoded_group> decode(std::unique_ptr<prepared_group> group,
   }
   detail::retire_reads(result, stream, unjoined);
   check_stop(stop);
-  auto const& fields = data.split->fields;
+  auto const fields = data.split->projection();
   if (!result->columns ||
       result->columns->num_rows() != static_cast<cudf::size_type>(data.charge.rows) ||
       result->columns->num_columns() != static_cast<cudf::size_type>(fields.size()))
