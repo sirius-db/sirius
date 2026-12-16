@@ -16,8 +16,10 @@
 
 #include "exchange/all_gather.hpp"
 
+#include "compression/simpatico_compressed_representation.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "data/spill_io_stats.hpp"
 #include "exchange/exchange_service.hpp"
 #include "sirius/exception.hpp"
 
@@ -217,9 +219,19 @@ std::vector<std::shared_ptr<cucascade::data_batch>> pending_all_gather::tables(
     if (!table) { continue; }
     auto ro = table->to_read_only();
     if (ro.get_current_tier() == cucascade::memory::Tier::GPU) { continue; }
-    auto const id = sirius::get_next_batch_id();
-    auto copy     = ro.clone_to<cucascade::gpu_table_representation>(
+    auto const source_tier  = ro.get_current_tier();
+    auto const stored_bytes = ro.get_data()->get_size_in_bytes();
+    auto const compressed   = is_simpatico_compressed_representation(ro.get_data());
+    auto const started      = std::chrono::steady_clock::now();
+    auto const id           = sirius::get_next_batch_id();
+    auto copy               = ro.clone_to<cucascade::gpu_table_representation>(
       sirius::converter_registry::get(), id, &gpu, cuda_stream);
+    // A read from host or disk like the one in lock_and_prepare_batch, counted per copy made.
+    spill::io_stats::get().record_reload(source_tier,
+                                         stored_bytes,
+                                         copy->to_read_only().get_data()->get_size_in_bytes(),
+                                         spill::micros_since(started),
+                                         compressed);
     table = std::move(copy);
   }
   return tables;

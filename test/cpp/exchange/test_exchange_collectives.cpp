@@ -19,6 +19,7 @@
 // filters accumulated from multi-partition builds merged across workers.
 
 #include "catch.hpp"
+#include "data/spill_io_stats.hpp"
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/exchange_test_utils.hpp"
@@ -1409,6 +1410,7 @@ TEST_CASE("all-gather brings tables that landed on host back to the GPU", "[exch
     want.push_back(digest(mine.back()));
   }
   std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> got(2);
+  auto const before = sirius::spill::io_stats::get().snapshot();
   {
     // With no GPU room, each peer's table lands on host.
     auto const hold = hold_gpu();
@@ -1421,14 +1423,27 @@ TEST_CASE("all-gather brings tables that landed on host back to the GPU", "[exch
                                             std::chrono::seconds{30});
     });
   }
+  auto const after           = sirius::spill::io_stats::get().snapshot();
+  std::uint64_t copied_bytes = 0;
   for (worker_t r = 0; r < 2; ++r) {
     REQUIRE(got[r].size() == 2);
     for (worker_t from = 0; from < 2; ++from) {
       REQUIRE(got[r][from] != nullptr);
-      CHECK(got[r][from]->to_read_only().get_current_tier() == Tier::GPU);
+      {
+        auto const ro = got[r][from]->to_read_only();
+        CHECK(ro.get_current_tier() == Tier::GPU);
+        if (from != r) { copied_bytes += ro.get_data()->get_size_in_bytes(); }
+      }
       CHECK(digest(got[r][from]) == want[from]);
     }
   }
+  // The spill counters hold both ends: one landing in host memory per worker, and the copy of
+  // each back to the GPU as a read from host of the bytes that landed.
+  CHECK(after.exchange_to_host_batches - before.exchange_to_host_batches == 2);
+  CHECK(after.from_host_batches - before.from_host_batches == 2);
+  CHECK(after.from_host_stored_bytes - before.from_host_stored_bytes ==
+        after.exchange_to_host_stored_bytes - before.exchange_to_host_stored_bytes);
+  CHECK(after.from_host_device_bytes - before.from_host_device_bytes == copied_bytes);
 }
 
 TEST_CASE("a worker that leaves an all-gather does not wait, and the others go on without it",
