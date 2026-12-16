@@ -69,6 +69,13 @@ impl<'a> SiriusModelQueryView<'a> {
             .chain(std::iter::once(query_group.id()))
             .chain(std::iter::once(query.id()))
             .chain(workers.keys().copied())
+            .chain(
+                model
+                    .query_attempts
+                    .values()
+                    .filter(|attempt| attempt.query_id() == Some(query_id))
+                    .map(Entity::id),
+            )
             .chain(model.worker_queries_for(query_id).map(Entity::id))
             .chain(plans.keys().copied())
             .chain(operators.keys().copied())

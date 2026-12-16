@@ -8,19 +8,33 @@ pub(crate) type WorkerQueryAccumulator = AnalyzedFsmBuilder<schema::WorkerQueryE
 
 #[derive(Debug)]
 pub(crate) struct WorkerQuery {
+    query_id: Option<Uuid>,
     fsm: AnalyzedFsm<schema::WorkerQueryEvent>,
 }
 
 impl WorkerQuery {
     pub(crate) fn try_from_builder(builder: WorkerQueryAccumulator) -> AnalyzerResult<Self> {
         Ok(Self {
+            query_id: None,
             fsm: builder.try_build()?,
         })
     }
 
+    // Cache the logical query for plan binding and query-scoped views.
+    pub(crate) fn bind_query_attempt(&mut self, attempt: &QueryAttempt) {
+        debug_assert_eq!(self.parent_id(), Some(attempt.id()));
+        self.query_id = attempt.query_id();
+    }
+
     pub(crate) fn query_id(&self) -> Option<Uuid> {
+        self.query_id
+    }
+
+    fn query_attempt_id(&self) -> Option<Uuid> {
         match &self.transition(0)?.data {
-            schema::WorkerQueryEvent::Init { query_id, .. } => Some(query_id.target),
+            schema::WorkerQueryEvent::Init {
+                query_attempt_id, ..
+            } => Some(query_attempt_id.target),
             _ => None,
         }
     }
@@ -85,7 +99,7 @@ impl Using for WorkerQuery {
 
 impl RefTreeEntity for WorkerQuery {
     fn parent_id(&self) -> Option<Uuid> {
-        self.query_id()
+        self.query_attempt_id()
     }
 }
 
@@ -98,12 +112,12 @@ mod tests {
     #[test]
     fn worker_query_lifecycle() {
         let id = Uuid::from_u128(1);
-        let query_id = Uuid::from_u128(2);
+        let query_attempt_id = Uuid::from_u128(2);
         let worker_id = Uuid::from_u128(3);
         let mut builder = WorkerQueryAccumulator::try_new(id).unwrap();
         let init = Init {
             seq: 0,
-            query_id: EntityRef::new(query_id, ()),
+            query_attempt_id: EntityRef::new(query_attempt_id, ()),
             worker_id: EntityRef::new(worker_id, ()),
         };
         builder.push_transition(Event::new(id, 10, init));
@@ -120,7 +134,7 @@ mod tests {
 
         let query = WorkerQuery::try_from_builder(builder).unwrap();
         assert_eq!(query.id(), id);
-        assert_eq!(query.parent_id(), Some(query_id));
+        assert_eq!(query.parent_id(), Some(query_attempt_id));
         assert_eq!(query.worker_id(), Some(worker_id));
         assert_eq!(query.success(), Some(false));
         assert_eq!(query.earliest_timestamp(), TimeUnixNanoSec::from(10_u64));

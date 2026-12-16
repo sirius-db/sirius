@@ -22,7 +22,31 @@ fn ev(n: u128, t: u64, data: E) -> Event<E> {
     Event::new(id(n), EPOCH + t * SECOND, data)
 }
 
-fn worker_query(n: u128, query: u128, worker: u128) -> [Event<E>; 4] {
+fn query_attempt(n: u128, query: u128) -> [Event<E>; 3] {
+    use s::QueryAttemptEvent::*;
+    let event = |t, data| ev(n, t, E::QueryAttempt(data));
+    [
+        event(
+            0,
+            Created {
+                seq: 0,
+                query_id: EntityRef::new(id(query), ()),
+                execution_number: None,
+                attempt_number: 1,
+            },
+        ),
+        event(0, Executing { seq: 1 }),
+        event(
+            9,
+            Finished {
+                seq: 2,
+                success: true,
+            },
+        ),
+    ]
+}
+
+fn worker_query(n: u128, attempt: u128, worker: u128) -> [Event<E>; 4] {
     use s::WorkerQueryEvent::*;
     let event = |t, data| ev(n, t, E::WorkerQuery(data));
     [
@@ -30,7 +54,7 @@ fn worker_query(n: u128, query: u128, worker: u128) -> [Event<E>; 4] {
             0,
             Init {
                 seq: 0,
-                query_id: EntityRef::new(id(query), ()),
+                query_attempt_id: EntityRef::new(id(attempt), ()),
                 worker_id: EntityRef::new(id(worker), ()),
             },
         ),
@@ -75,7 +99,7 @@ fn fixture() -> Vec<Event<E>> {
         ev(
             4,
             0,
-            E::Query(s::QueryEvent::Init {
+            E::Query(s::QueryEvent::Received {
                 seq: 0,
                 instance_name: "select".into(),
                 query_group_id: EntityRef::new(id(3), ()),
@@ -246,7 +270,8 @@ fn fixture() -> Vec<Event<E>> {
             }),
         ),
     ];
-    events.extend(worker_query(19, 4, 2));
+    events.extend(query_attempt(18, 4));
+    events.extend(worker_query(19, 18, 2));
     events.sort_by_key(|e| e.timestamp);
     events
 }
@@ -600,7 +625,7 @@ fn duplicate_numeric_batch_id_on_one_worker_is_left_unresolved() {
 
 fn two_worker_fixture() -> Vec<Event<E>> {
     let mut events = fixture();
-    events.extend(worker_query(44, 4, 40));
+    events.extend(worker_query(44, 18, 40));
     events.extend([
         ev(
             40,
@@ -724,16 +749,155 @@ fn same_numeric_batch_id_on_two_workers_resolves_per_worker() {
     assert_eq!(resolve(id(42), 77), Some(id(43)));
 }
 
+fn retry_fixture() -> Vec<Event<E>> {
+    use s::{QueryAttemptEvent as A, QueryEvent as Q, WorkerQueryEvent as W};
+    let mut events = two_worker_fixture();
+    events.retain(|e| {
+        matches!(
+            e.data,
+            E::Engine(_)
+                | E::Worker(_)
+                | E::QueryGroup(_)
+                | E::Plan(_)
+                | E::Query(Q::Received { .. })
+        )
+    });
+    let query = |t, data| ev(4, t, E::Query(data));
+    events.extend([
+        query(0, Q::Bound { seq: 1 }),
+        query(0, Q::Queued { seq: 2 }),
+        query(0, Q::Bound { seq: 3 }),
+        query(0, Q::Queued { seq: 4 }),
+        query(0, Q::Running { seq: 5 }),
+        query(4, Q::Queued { seq: 6 }),
+        query(5, Q::Running { seq: 7 }),
+        query(
+            15,
+            Q::Finished {
+                seq: 8,
+                success: true,
+            },
+        ),
+    ]);
+
+    // The first worker fails during planning. Its replacement executes the retry.
+    let attempt = |n, t, data| ev(n, t, E::QueryAttempt(data));
+    let created = |execution_number, attempt_number| A::Created {
+        seq: 0,
+        query_id: EntityRef::new(id(4), ()),
+        execution_number: Some(execution_number),
+        attempt_number,
+    };
+    events.extend([
+        attempt(18, 0, created(7, 1)),
+        attempt(18, 0, A::DescribingPlan { seq: 1 }),
+        attempt(
+            18,
+            3,
+            A::Finished {
+                seq: 2,
+                success: false,
+            },
+        ),
+        attempt(48, 5, created(9, 2)),
+        attempt(48, 5, A::SharingPlan { seq: 1 }),
+        attempt(48, 5, A::Executing { seq: 2 }),
+        attempt(48, 14, A::Streaming { seq: 3 }),
+        attempt(
+            48,
+            14,
+            A::Finished {
+                seq: 4,
+                success: true,
+            },
+        ),
+    ]);
+    events.extend(worker_query(19, 18, 2).into_iter().take(2));
+    events.push(ev(
+        19,
+        2,
+        E::WorkerQuery(W::Finished {
+            seq: 2,
+            success: false,
+        }),
+    ));
+    events.extend(worker_query(44, 48, 40));
+    for event in &mut events {
+        if event.id == id(44) || event.id == id(41) {
+            event.timestamp += 5 * SECOND;
+        }
+    }
+    events
+}
+
+#[test]
+fn retry_preserves_both_attempts() {
+    use quent_analyzer::ref_tree::RefTreeCollection;
+    use quent_query_engine_analyzer::QueryEntity;
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), retry_fixture().into_iter()).unwrap();
+    let model = &analyzer.model;
+    let view = model.query_view(id(4)).unwrap();
+    for (attempt, worker_query, number, execution, success) in
+        [(18, 19, 1, 7, false), (48, 44, 2, 9, true)]
+    {
+        let entity = &model.query_attempts[&id(attempt)];
+        assert_eq!(entity.attempt_number(), Some(number));
+        assert_eq!(entity.execution_number(), Some(execution));
+        assert_eq!(entity.success(), Some(success));
+        assert_eq!(
+            view.ref_tree_entity(id(attempt)).unwrap().parent_id(),
+            Some(id(4))
+        );
+        assert_eq!(
+            view.ref_tree_entity(id(worker_query)).unwrap().parent_id(),
+            Some(id(attempt))
+        );
+    }
+    let query = model.queries[&id(4)].to_ui().unwrap();
+    assert_eq!(query.planning_s, Some(1.0));
+    assert_eq!(query.executing_s, Some(7.0));
+    assert!((query.completed_s.unwrap() - 15.0).abs() < 1.0 / SECOND as f64);
+    assert_eq!(
+        analyzer
+            .query_bundle(id(4))
+            .unwrap()
+            .plan_tree
+            .children
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn incomplete_attempt_spares_retry() {
+    use quent_query_engine_analyzer::QueryEntity;
+    let events = retry_fixture().into_iter().filter(|event| {
+        event.id != id(18)
+            || !matches!(
+                event.data,
+                E::QueryAttempt(s::QueryAttemptEvent::Finished { .. })
+            )
+    });
+    let analyzer = SiriusUiAnalyzer::try_new(id(1), events).unwrap();
+    let model = &analyzer.model;
+    assert!(!model.query_attempts.contains_key(&id(18)));
+    assert!(!model.worker_queries.contains_key(&id(19)));
+    assert!(!model.plans.contains_key(&id(5)));
+    assert_eq!(model.queries[&id(4)].to_ui().unwrap().planning_s, Some(6.0));
+    assert_eq!(analyzer.query_bundle(id(4)).unwrap().plan_tree.id, id(41));
+}
+
 #[test]
 fn invalid_query_is_skipped_with_its_plan_subtree() {
     let mut events = fixture();
-    events.extend(worker_query(33, 30, 2));
+    events.extend(query_attempt(34, 30));
+    events.extend(worker_query(33, 34, 2));
     events.extend([
         // Query 30 never reaches a final state, so its FSM is incomplete.
         ev(
             30,
             0,
-            E::Query(s::QueryEvent::Init {
+            E::Query(s::QueryEvent::Received {
                 seq: 0,
                 instance_name: "aborted".into(),
                 query_group_id: EntityRef::new(id(3), ()),
@@ -764,6 +928,7 @@ fn invalid_query_is_skipped_with_its_plan_subtree() {
         .model;
     assert!(model.queries.contains_key(&id(4)));
     assert!(!model.queries.contains_key(&id(30)));
+    assert!(!model.query_attempts.contains_key(&id(34)));
     assert!(!model.worker_queries.contains_key(&id(33)));
     assert!(!model.plans.contains_key(&id(31)));
     assert!(!model.operators.contains_key(&id(32)));
@@ -839,12 +1004,13 @@ fn consumer_view_resolves_foreign_producer_batch() {
             input_batch_ids.push(78);
         }
     }
-    events.extend(worker_query(24, 20, 2));
+    events.extend(query_attempt(25, 20));
+    events.extend(worker_query(24, 25, 2));
     events.extend([
         ev(
             20,
             0,
-            E::Query(s::QueryEvent::Init {
+            E::Query(s::QueryEvent::Received {
                 seq: 0,
                 instance_name: "other".into(),
                 query_group_id: EntityRef::new(id(3), ()),
@@ -902,7 +1068,9 @@ fn consumer_view_resolves_foreign_producer_batch() {
         ),
     ]);
     let analyzer = SiriusUiAnalyzer::try_new(id(1), events.into_iter()).unwrap();
+    use quent_analyzer::ref_tree::RefTreeCollection;
     let view = analyzer.model.query_view(id(4)).unwrap();
+    assert!(view.ref_tree_entity(id(25)).is_err());
     assert!(view.data_batches().any(|batch| batch.id() == id(23)));
     assert_eq!(
         analyzer
@@ -968,22 +1136,28 @@ fn generated_ndjson_imports_into_analyzer() {
         let query = context
             .observer::<instrumentation::Query>()
             .handle()
-            .init("select".into(), group.as_entity_ref())
+            .received("select".into(), group.as_entity_ref())
             .running();
         let query_id = query.id();
         let mut worker = context.observer::<instrumentation::Worker>().handle();
         worker
             .init(engine.as_entity_ref(), "42".into(), "worker".into())
             .unwrap();
+        let attempt = context
+            .observer::<instrumentation::QueryAttempt>()
+            .handle()
+            .created(query.as_entity_ref(), None, 1)
+            .executing();
         let worker_query = context
             .observer::<instrumentation::WorkerQuery>()
             .handle()
-            .init(query.as_entity_ref(), worker.as_entity_ref())
+            .init(attempt.as_entity_ref(), worker.as_entity_ref())
             .planning();
         let mut plan = context.observer::<instrumentation::Plan>().handle();
         plan.declaration(worker_query.as_entity_ref(), "plan".into(), vec![])
             .unwrap();
         worker_query.executing().finished(true);
+        attempt.finished(true);
         query.finished(true);
 
         (context_id, engine_id, query_id)
@@ -994,8 +1168,8 @@ fn generated_ndjson_imports_into_analyzer() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    // Engine, group, worker, plan, three Query and four WorkerQuery events.
-    const EVENT_COUNT: usize = 11;
+    // Engine, group, worker, plan, three Query, three QueryAttempt and four WorkerQuery events.
+    const EVENT_COUNT: usize = 14;
     assert_eq!(stored.len(), EVENT_COUNT);
 
     let context_dir = output.path().join(context_id.to_string());
