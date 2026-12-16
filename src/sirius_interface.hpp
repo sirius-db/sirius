@@ -16,12 +16,21 @@
 
 #pragma once
 
-#include "data/data_repository_manager_registry.hpp"
-#include "duckdb/main/client_context.hpp"
+#include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+#include "query_id.hpp"
 #include "sirius_engine.hpp"
 
+#include <memory>
 #include <optional>
 #include <string>
+
+namespace duckdb {
+class ClientContext;
+class ErrorData;
+class PreparedStatementData;
+class QueryResult;
+}  // namespace duckdb
 
 namespace sirius {
 namespace transparent {
