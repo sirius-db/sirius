@@ -10,6 +10,7 @@
 #include <sirius/plan/plan.hpp>
 
 #include <memory>
+#include <optional>
 
 namespace sirius {
 
@@ -117,13 +118,6 @@ class PreparedPlan {
   /// Query failures are returned by BatchReader::next() and Execution::wait().
   [[nodiscard]] std::expected<StartedExecution, Error> start() && noexcept
   {
-    StartedExecution started{Execution(nullptr), {}};
-    try {
-      started.outputs.reserve(1);
-    } catch (const std::bad_alloc&) {
-      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
-    }
-
     auto* prepared              = handle_.release();
     sirius_execution* execution = nullptr;
     ArrowArrayStream stream{};
@@ -132,8 +126,8 @@ class PreparedPlan {
     handle_.reset(prepared);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, error));
 
-    started.execution = Execution(execution);
-    if (stream.release) started.outputs.push_back(OutputReader{"result", BatchReader(stream)});
+    StartedExecution started{Execution(execution), std::nullopt};
+    if (stream.release) started.output.emplace(BatchReader(stream));
     return started;
   }
 
