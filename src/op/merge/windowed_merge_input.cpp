@@ -76,31 +76,64 @@ void windowed_merge_input::prepare_for_processing(
   _gpu_memory_space = const_cast<cucascade::memory::memory_space*>(requested_memory_space);
 }
 
-std::size_t windowed_merge_input::get_estimated_size_in_bytes() const
+std::size_t windowed_merge_input::estimate_with(std::size_t converted_bytes) const
 {
   // A run whose window buffers the kept merger holds allocates none, like a run sliced in place.
   // One of the runs sliced in place is charged all the same: the spare for a run that is
   // spilled between the planning of the task and its read lock.
   auto const in_place = _gpu_runs > 0 ? _gpu_runs - 1 : std::size_t{0};
-  auto const task     = estimate_task_bytes(_cursors.size(),
-                                        sirius::memory::saturating_add(in_place, _kept_buffer_runs),
-                                        _cfg.window_rows,
-                                        _row_width,
-                                        _key_row_width,
-                                        _cfg.output_target_bytes,
-                                        _fallback_bytes,
-                                        _fetch_columns,
-                                        _string_columns,
-                                        _cfg.round_rows,
-                                        _string_row_width);
-  auto const reader   = estimate_reader_state_bytes(
+  auto const task =
+    estimate_task_bytes(_cursors.size(),
+                        sirius::memory::saturating_add(in_place, _kept_buffer_runs),
+                        _cfg.window_rows,
+                        _row_width,
+                        _key_row_width,
+                        _cfg.output_target_bytes,
+                        sirius::memory::saturating_add(_fallback_bytes, converted_bytes),
+                        _fetch_columns,
+                        _string_columns,
+                        _cfg.round_rows,
+                        _string_row_width);
+  auto const reader = estimate_reader_state_bytes(
     _compressed_runs, _fetch_columns, _string_columns, _cfg.window_rows);
   return sirius::memory::saturating_add(task, reader);
+}
+
+std::size_t windowed_merge_input::cross_device_bytes(std::optional<int> device_id) const
+{
+  // Per run, the largest batch on another device: a run holds one converted batch at a time.
+  std::vector<std::size_t> largest(_cursors.size(), 0);
+  for (auto const& batch : _gpu_batches) {
+    if (batch.run >= largest.size() || (device_id.has_value() && batch.device_id == *device_id)) {
+      continue;
+    }
+    largest[batch.run] = std::max(largest[batch.run], batch.bytes);
+  }
+  std::size_t total = 0;
+  for (auto const bytes : largest) {
+    total = sirius::memory::saturating_add(total, bytes);
+  }
+  return total;
+}
+
+std::size_t windowed_merge_input::get_estimated_size_in_bytes() const
+{
+  return estimate_with(cross_device_bytes(get_preferred_device_id()));
 }
 
 std::size_t windowed_merge_input::get_estimated_working_set_size_in_bytes() const
 {
   return get_estimated_size_in_bytes();
+}
+
+std::size_t windowed_merge_input::get_estimated_size_in_bytes(int device_id) const
+{
+  return estimate_with(cross_device_bytes(device_id));
+}
+
+std::size_t windowed_merge_input::get_estimated_working_set_size_in_bytes(int device_id) const
+{
+  return get_estimated_size_in_bytes(device_id);
 }
 
 bool windowed_merge_input::shrink_for_retry()
@@ -142,6 +175,11 @@ void windowed_merge_input::set_shrink_observer(std::function<void()> observer)
 void windowed_merge_input::set_kept_buffer_runs(std::size_t runs) noexcept
 {
   _kept_buffer_runs = runs;
+}
+
+void windowed_merge_input::set_gpu_batches(std::vector<run_gpu_batch> batches)
+{
+  _gpu_batches = std::move(batches);
 }
 
 std::size_t windowed_merge_input::partition() const noexcept { return _partition; }

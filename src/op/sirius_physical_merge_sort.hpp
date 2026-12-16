@@ -136,7 +136,9 @@ class sirius_physical_merge_sort : public sirius_physical_operator {
   [[nodiscard]] port_residency_policy input_residency_policy(
     std::string_view port_id) const override;
 
-  /// A windowed task needs its window working set, which is already what its input reports.
+  /// A windowed task needs its window working set, which is already what its input reports:
+  /// the larger of the input's size and its working set on the device the task runs on (the
+  /// latter adds the batches that device converts from another GPU).
   /// With history, gpu_pipeline_task keeps the reservation at or above that working set. A
   /// one-shot merge of several batches peaks at 2.5 x its input on top of the materialised
   /// input (the pairwise merge's intermediates, its 8-byte row index and the output); with the

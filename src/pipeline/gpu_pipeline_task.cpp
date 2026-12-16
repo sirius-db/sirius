@@ -24,6 +24,7 @@
 #include "memory/defragmenter_oom_policy.hpp"
 #include "memory/device_transfer.hpp"
 #include "memory/size_arithmetic.hpp"
+#include "op/merge/windowed_merge_input.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
@@ -1080,8 +1081,14 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
         : ls._input_data->get_estimated_working_set_size_in_bytes();
   } else if (input_type == op::operator_data_type::WINDOWED_MERGE && ls._input_data) {
     // A windowed merge input sizes the window buffers, merge scratch and output its task
-    // allocates.
-    working_set_bytes = ls._input_data->get_estimated_working_set_size_in_bytes();
+    // allocates, and the batches the task converts whole because they are on another GPU than
+    // the one that runs it.
+    auto const* merge_input =
+      dynamic_cast<const op::merge::windowed_merge_input*>(ls._input_data.get());
+    working_set_bytes =
+      merge_input && target_space
+        ? merge_input->get_estimated_working_set_size_in_bytes(target_space->get_device_id())
+        : ls._input_data->get_estimated_working_set_size_in_bytes();
   }
 
   std::size_t num_batches = 0;
