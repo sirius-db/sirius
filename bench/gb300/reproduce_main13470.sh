@@ -49,6 +49,7 @@ PY
 }
 
 cd "$runtime_root"
+if [[ "${ONLY_TPCH:-0}" != 1 ]]; then
 for sf in 1000 3000 10000; do
   echo "$(date -u +%FT%TZ) host sweep SF$sf: start"
   "$pixi_bin" run --locked python "$repo/bench/gb300/spill-sweep/run.py" \
@@ -69,6 +70,7 @@ for sf in 1000 3000; do
   validate_sweep "$run_root/gpu/host384Gi/sf$sf/per-query.csv" gpu_cap_gb 32,64,128,256
   echo "$(date -u +%FT%TZ) GPU sweep SF$sf: complete"
 done
+fi
 
 for sf in 100 300 1000 3000 10000; do
   for profile in cold hot pinned; do
@@ -95,4 +97,4 @@ PY
     echo "$(date -u +%FT%TZ) TPC-H SF$sf $profile: complete"
   done
 done
-echo "$(date -u +%FT%TZ) all requested GB300 reruns completed"
+echo "$(date -u +%FT%TZ) requested GB300 stages completed"

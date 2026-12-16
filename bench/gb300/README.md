@@ -52,6 +52,11 @@ repeat them. It requires the exact Sirius main commit `13470d33` and the
 extension checksum from that study, sets DuckDB's external file cache off,
 checks the performance governor, and saves per-query traces outside the PR.
 It validates all 22 query results at every sweep point before advancing.
+The SF3000 GPU sweep at 128 GB encountered a reproducible Q18 result-conversion
+failure. Set `ONLY_TPCH=1` to resume the TPC-H profiles after inspecting such a
+failed sweep; it bypasses the sweep loops and still checks the exact build and
+machine state. The incomplete point is documented separately in the
+[main-build GPU sweep](device-spill-sweep/RESULTS_MAIN13470_CACHEOFF.md).
 
 Set `RUNTIME_ROOT` to the built Sirius checkout, `PIXI_BIN` to its matching
 Pixi executable, and optionally `RUN_OUTPUT` to a persistent output directory.

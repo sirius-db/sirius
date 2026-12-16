@@ -65,3 +65,6 @@ representation size, so compression can change its byte count. They are not
 peak memory occupancy. Failed queries have no movement totals and are excluded
 from the aggregate; compare successful-query counts before comparing caps.
 The measured results and per-query files are linked from [RESULTS.md](RESULTS.md).
+The [main `13470d33` rerun](RESULTS_MAIN13470_CACHEOFF.md) saves new SF1000
+and SF3000 results beside the compatible SF10000 ablation points, including
+one explicitly incomplete SF3000/128 GB point.

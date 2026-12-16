@@ -1,0 +1,5 @@
+scale_factor,gpu_cap_gb,host_cap_gib,completed_queries,successful_queries,requested_queries,runtime_sum_s,gpu_to_host_bytes,host_to_disk_bytes,gpu_to_disk_bytes,gpu_monitor_requests,host_monitor_requests
+1000,32,384,22,22,22,49.764967,78030925368,0,0,99,0
+1000,64,384,22,22,22,48.961866,33990180295,0,0,149,0
+1000,128,384,22,22,22,48.547073,34172434583,0,0,252,0
+1000,256,384,22,22,22,48.831617,24124605724,0,0,417,0
