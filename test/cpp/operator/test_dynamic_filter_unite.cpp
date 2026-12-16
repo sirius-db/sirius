@@ -495,6 +495,7 @@ TEST_CASE("unite rejects inconsistent requests before submitting anything",
           "[dynamic_filter][unite]")
 {
   acc::fixture fixture({.devices = 1});
+  rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{0}};
   std::byte* null_array = nullptr;
   std::array<std::byte*, 1> const one_array{null_array};
   auto const stream = fixture.publication_stream(0);
@@ -504,6 +505,11 @@ TEST_CASE("unite rejects inconsistent requests before submitting anything",
   std::array<std::uint8_t, 1> const one_id{0};
   std::array<union_shape, 1> const valid_shape{union_shape{0, 16}};
 
+  // Control: zero-sized array with null pointer and 16-byte-aligned chunk_bytes succeeds.
+  auto const zero_report =
+    sirius::op::detail::unite({valid_members, one_id, valid_shape, 0, stream, mr, nullptr});
+  REQUIRE(zero_report);
+
   // Empty members.
   CHECK_THROWS_AS(sirius::op::detail::unite({{}, {}, valid_shape, 0, stream, mr, nullptr}),
                   accumulation_invariant_error);
@@ -511,8 +517,13 @@ TEST_CASE("unite rejects inconsistent requests before submitting anything",
   CHECK_THROWS_AS(
     sirius::op::detail::unite({valid_members, one_id, valid_shape, 1, stream, mr, nullptr}),
     accumulation_invariant_error);
-  // Misaligned chunk_bytes.
-  std::array<union_shape, 1> const bad_chunk{union_shape{16, 8}};
+  // Zero chunk_bytes (isolated from pointer checks via zero-sized array).
+  std::array<union_shape, 1> const zero_chunk{union_shape{0, 0}};
+  CHECK_THROWS_AS(
+    sirius::op::detail::unite({valid_members, one_id, zero_chunk, 0, stream, mr, nullptr}),
+    accumulation_invariant_error);
+  // Misaligned chunk_bytes (isolated from pointer checks via zero-sized array).
+  std::array<union_shape, 1> const bad_chunk{union_shape{0, 8}};
   CHECK_THROWS_AS(
     sirius::op::detail::unite({valid_members, one_id, bad_chunk, 0, stream, mr, nullptr}),
     accumulation_invariant_error);
@@ -521,9 +532,20 @@ TEST_CASE("unite rejects inconsistent requests before submitting anything",
   CHECK_THROWS_AS(
     sirius::op::detail::unite({valid_members, one_id, nonzero_shape, 0, stream, mr, nullptr}),
     accumulation_invariant_error);
+  // Misaligned bytes with a valid aligned device pointer (plus positive control).
+  rmm::device_buffer device_buf{32, stream, mr};
+  std::array<std::byte*, 1> const aligned_array{static_cast<std::byte*>(device_buf.data())};
+  std::array<union_member, 1> const aligned_members{
+    union_member{&fixture.gpu(0), stream, aligned_array, true}};
+  auto const nonzero_report =
+    sirius::op::detail::unite({aligned_members, one_id, nonzero_shape, 0, stream, mr, nullptr});
+  REQUIRE(nonzero_report);
+  std::array<union_shape, 1> const bad_bytes{union_shape{8, 16}};
+  CHECK_THROWS_AS(
+    sirius::op::detail::unite({aligned_members, one_id, bad_bytes, 0, stream, mr, nullptr}),
+    accumulation_invariant_error);
   // Unaligned pointer for a nonzero-sized array.
-  alignas(16) std::array<std::byte, 32> dummy{};
-  std::array<std::byte*, 1> const unaligned_array{dummy.data() + 4};
+  std::array<std::byte*, 1> const unaligned_array{static_cast<std::byte*>(device_buf.data()) + 4};
   std::array<union_member, 1> const unaligned_members{
     union_member{&fixture.gpu(0), stream, unaligned_array, true}};
   CHECK_THROWS_AS(

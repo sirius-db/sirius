@@ -20,8 +20,8 @@
  *        @c sirius::op::detail::unite.
  *
  * Module interactions:
- * - @c accumulated_bloom_builder::finish is the production caller, passing each GPU's Bloom filter
- *   partial arrays in a @c union_request.
+ * - @c accumulated_bloom_builder::finish is the intended production caller, passing each GPU's
+ *   Bloom filter partial arrays in a @c union_request.
  * - @c sirius::memory::peer_islands computes the peer-accessible island identifiers passed via
  *   @c union_request::island_ids.
  * - @c sirius::op::detail::union_plan (declared in @c union_plan.hpp) groups members into
@@ -99,15 +99,22 @@ struct union_member {
   ::cuda::stream_ref stream;
 
   /**
-   * @brief Borrowed span of device pointers, one per entry in @c union_request::shapes
+   * @brief Borrowed span of writable device pointers, one per entry in @c union_request::shapes
    *
-   * Each pointer for a non-zero-sized array must be non-null and 16-byte aligned; entries for
+   * Each pointer for a non-zero-sized array must be non-null, 16-byte aligned, and point to a
+   * writable byte range of `shapes[i].bytes` bytes that is disjoint from every other non-empty
+   * array range in the request (both within this member and across members). Entries for
    * zero-sized arrays may be null.
    */
   std::span<std::byte* const> arrays;
 
   /**
-   * @brief Whether this member's arrays may hold set bits; @c false guarantees all bytes are zero
+   * @brief Whether this member's original input arrays may hold set bits
+   *
+   * @c false guarantees that all bytes of this member's original input arrays are zero before the
+   * first @c sirius::op::detail::unite attempt. When retrying with the same @c union_request after
+   * a joined @c accumulation_cuda_error, a non-contributing member's arrays may already hold bits
+   * from the full union written by the earlier failed call, which remains valid for retry.
    */
   bool contributed;
 };
@@ -189,47 +196,59 @@ struct union_report {
  *
  * Returns once every member's arrays hold the complete bitwise-OR union.
  *
- * Workspace is acquired before any GPU work is submitted, and refused allocations are replaced
- * where possible rather than failing the call. When any member's device scratch is refused,
- * @c sirius::op::detail::unite splits that member's multi-member island via @c union_plan::split
- * into single-member islands and combines contributing chunks on the calling thread in Stage 2
- * into one extra pinned host output slot instead of using device scratch. The Stage 2 pinned host
- * window starts sized for full-duplex overlap (two chunks in flight per member of the largest
- * island, capped at the total chunk count and at 16) and steps down by one chunk at a time if
- * refused, down to one chunk. Each replacement is logged and sets @c union_report::degraded to
- * @c true. When no member contributed, all arrays are zero-sized, or there is only one member, no
- * data is copied.
+ * Workspace is acquired before any array transfers or bitwise-OR kernels are submitted, and
+ * refused allocations are replaced where possible rather than failing the call. When any member's
+ * device scratch is refused, @c sirius::op::detail::unite splits that member's multi-member island
+ * via @c union_plan::split into single-member islands and combines contributing chunks on the
+ * calling thread in Stage 2 into one extra pinned host output slot instead of using device
+ * scratch. The Stage 2 pinned host window starts sized for full-duplex overlap (two chunks in
+ * flight per member of the largest island, capped at the total chunk count and at 16) and steps
+ * down by one chunk at a time if refused, down to one chunk. Each replacement is logged and sets
+ * @c union_report::degraded to @c true. When no member contributed, all arrays are zero-sized, or
+ * there is only one member, no data is copied.
  *
- * On normal return, and on every exception except @c unjoined_gpu_work, all GPU work submitted by
- * the call has completed and all workspace is released.
+ * On normal return, and on every exception except @c unjoined_gpu_work, all array copies and
+ * bitwise-OR kernels submitted by the call have completed and all workspace has been returned to
+ * its allocators. Asynchronous device allocators (such as @c union_request::root_scratch or a
+ * member's default stream-ordered pool) may still have stream-ordered scratch allocations or
+ * deallocations pending on @c union_request::root_stream or internal transfer streams after return
+ * or unwinding.
  *
  * @pre The GPU of `request.members[request.root]` is the calling thread's current CUDA device;
- *      every member's @c union_member::stream already orders all earlier writes to its
- *      @c union_member::arrays; no other thread accesses the arrays or streams during the call
+ *      all non-empty byte ranges referenced by @c union_member::arrays across all entries of
+ *      @c union_request::members are writable and pairwise disjoint; every member's
+ *      @c union_member::stream already orders all earlier writes to its @c union_member::arrays;
+ *      no other thread accesses the arrays or streams during the call
  *
  * @throw accumulation_invariant_error if @p request violates member, island, shape, or 16-byte
  *                                     alignment constraints, if byte counts overflow
  *                                     @c std::size_t, or if Stage 2 is needed and `request.host`
- *                                     is null or has no fixed-size blocks; nothing was submitted
- * @throw cucascade::cuda_error if a CUDA event cannot be created during workspace preparation;
- *                              nothing was submitted
- * @throw rmm::cuda_error if a CUDA stream cannot be acquired during workspace preparation; nothing
- *                        was submitted
+ *                                     is null or has no fixed-size blocks; no array transfers or
+ *                                     kernels were submitted
+ * @throw cucascade::cuda_error if a CUDA event cannot be created during workspace preparation; no
+ *                              array transfers or kernels were submitted
+ * @throw rmm::cuda_error if a CUDA stream cannot be acquired during workspace preparation; no
+ *                        array transfers or kernels were submitted
  * @throw accumulation_cuda_error if a CUDA call fails once transfers begin submitting; all
- *                                submitted work is joined before throwing. Every array then holds
- *                                at least its earlier bits and at most the full union, so a later
- *                                call with the same @p request completes it
+ *                                submitted transfers and kernels are joined before throwing and
+ *                                workspace is returned to its allocators. Every array then holds
+ *                                at least the bits of its original input (before the first
+ *                                attempt) and at most the full bitwise-OR union of all original
+ *                                inputs, so retrying with the same @p request completes the exact
+ *                                union (an intermediate failed retry may drop bits merged during
+ *                                a prior failed attempt, but never original input bits)
  * @throw unjoined_gpu_work if joining submitted GPU work after a failure also fails. The call has
  *                          then abandoned its workspace without freeing it, and the caller must
  *                          keep all @c union_member::arrays allocated
  *
  * @param[in] request Borrowed description of participating GPUs, island IDs, array shapes,
  *                    streams, and staging resources
- * @return Populated @c union_report on success, or @c std::nullopt (with nothing submitted and no
- *         workspace held) if and only if the pinned host window was refused at one chunk in flight
- *         or any other host or device allocation during preparation threw @c std::bad_alloc.
- *         Refused device scratch does not return @c std::nullopt; it shifts reduction to pinned
- *         host memory with zero device scratch on the refused GPU
+ * @return Populated @c union_report on success, or @c std::nullopt (with no array transfers or
+ *         kernels submitted and all workspace returned to its allocators) if and only if the
+ *         pinned host window was refused at one chunk in flight or any other host or device
+ *         allocation during preparation threw @c std::bad_alloc. Refused device scratch does not
+ *         return @c std::nullopt; it shifts reduction to pinned host memory with zero device
+ *         scratch on the refused GPU
  */
 [[nodiscard]] std::optional<union_report> unite(union_request const& request);
 
