@@ -69,6 +69,13 @@ CONCRETE: dict[str, st.SqlType] = {
     "varchar": st.VARCHAR,
 }
 
+LONG_CHAIN_TABLES = 5
+SCALAR_AGGS_BY_KIND = {
+    "int": ("count", "count_star", "min", "max", "sum"),
+    "float": ("avg", "sum", "min", "max"),
+    "decimal": ("sum", "min", "max"),
+}
+
 LIKE_PATTERNS = [
     "%a%",
     "a%",
@@ -1036,7 +1043,7 @@ class QueryGenerator:
             )
             if jt not in ("semi", "anti"):
                 scope.tables.append(right_scope)
-        if joined >= 4:
+        if joined + 1 >= LONG_CHAIN_TABLES:
             tree = tree.tagged("join:long_chain")
         return tree, scope
 
@@ -1447,7 +1454,7 @@ class QueryGenerator:
                 0.4
                 if self.f.subqueries.scalar
                 and depth < self.f.subqueries.max_depth + 1
-                and kind in ("int", "float", "decimal")
+                and kind in SCALAR_AGGS_BY_KIND
                 else 0
             ),
         }
@@ -2312,19 +2319,8 @@ class QueryGenerator:
     def _gen_agg_of_kind(self, kind: str, scope: Scope, depth: int) -> Expr:
         rng = self.rng
         scope = _inner_only(scope)
-        options = []
-        if kind == "int":
-            options += [
-                a for a in ("count", "count_star", "min", "max") if a in self.aggs
-            ]
-            if "sum" in self.aggs:
-                options.append("sum")
-        elif kind == "float":
-            options += [a for a in ("avg", "sum", "min", "max") if a in self.aggs]
-        elif kind == "decimal":
-            options += [a for a in ("sum", "min", "max") if a in self.aggs]
-        else:
-            options += [a for a in ("min", "max") if a in self.aggs]
+        compatible = SCALAR_AGGS_BY_KIND.get(kind, ("min", "max"))
+        options = [name for name in compatible if name in self.aggs]
         if not options:
             raise GenerationFailed("no aggregate of kind")
         name = rng.choice(options)

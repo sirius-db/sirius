@@ -15,6 +15,7 @@ from siriusfuzz.compare import Tolerances, compare_mode, compare_results
 from siriusfuzz.config import load_config
 from siriusfuzz.query_gen import QueryGenerator
 from siriusfuzz.query_gen import exact_type
+from siriusfuzz.report import _CLAIMED_FEATURES
 from siriusfuzz.schema_gen import DataGenerator
 from siriusfuzz.session import Session
 from siriusfuzz.sqlast import (
@@ -445,9 +446,20 @@ class FeatureSettings(unittest.TestCase):
             self.assertEqual(query.op, "UNION")
             self.assertFalse(any(has_computed_float(arm.items) for arm in query.arms))
 
-    def test_sum_only_and_master_cast_switch(self):
-        from siriusfuzz.report import _CLAIMED_FEATURES
+    def test_aggregate_claims_require_compatible_functions(self):
+        cfg = load_config(None, ["features.aggregates.functions=[list]"])
+        claimed = _CLAIMED_FEATURES(cfg)
+        self.assertIn("agg:list_global", claimed)
+        self.assertNotIn("grouping_sets", claimed)
+        self.assertNotIn("subquery:scalar", claimed)
 
+        cfg.features.aggregates.functions.append("first")
+        self.assertIn("grouping_sets", _CLAIMED_FEATURES(cfg))
+        self.assertNotIn("subquery:scalar", _CLAIMED_FEATURES(cfg))
+        cfg.features.aggregates.functions.append("sum")
+        self.assertIn("subquery:scalar", _CLAIMED_FEATURES(cfg))
+
+    def test_sum_only_and_master_cast_switch(self):
         cfg = load_config(
             None,
             [
@@ -555,8 +567,6 @@ class JoinBudget(unittest.TestCase):
             )
 
     def test_join_limits_apply_to_generation_and_coverage(self):
-        from siriusfuzz.report import _CLAIMED_FEATURES
-
         for max_tables, types in ((1, ["inner"]), (2, ["left"]), (2, ["inner"])):
             cfg = load_config(None)
             joins = cfg.features.joins
@@ -578,6 +588,39 @@ class JoinBudget(unittest.TestCase):
                 self.assertNotIn("join:self", claimed)
                 self.assertEqual("join:grouped_inputs" in claimed, "inner" in types)
                 self.assertEqual(qg.stats["join:grouped_inputs"] > 0, "inner" in types)
+
+    def test_cartesian_claims_require_a_bounded_pair(self):
+        cfg = load_config(None, ["data.rows=[250,250]", "features.limit.enabled=false"])
+        tags = {"join:cross", "join:any"}
+        self.assertTrue(tags.isdisjoint(_CLAIMED_FEATURES(cfg)))
+        self.assertIn("join:inner", _CLAIMED_FEATURES(cfg))
+        cfg.features.joins.cartesian_max_rows = 62_500
+        self.assertTrue(tags.issubset(_CLAIMED_FEATURES(cfg)))
+
+        cfg.features.joins.cartesian_max_rows = 50_000
+        cfg.features.limit.enabled = True
+        self.assertTrue(tags.issubset(_CLAIMED_FEATURES(cfg)))
+        cfg.features.complexity.query = 0
+        self.assertTrue(tags.isdisjoint(_CLAIMED_FEATURES(cfg)))
+        cfg.data.large.fraction = 1.0
+        cfg.data.large.fact_rows = [100, 100]
+        self.assertIn("join:cross", _CLAIMED_FEATURES(cfg))
+        self.assertNotIn("join:any", _CLAIMED_FEATURES(cfg))
+
+    def test_long_chain_claim_requires_four_affordable_joins_or_a_fallback(self):
+        cfg = load_config(
+            None, ["features.joins.types=[inner]", "features.joins.chain_max_rows=1"]
+        )
+        joins = cfg.features.joins
+        self.assertNotIn("join:long_chain", _CLAIMED_FEATURES(cfg))
+        for fallback in ("semi", "anti"):
+            joins.types = ["inner", fallback]
+            self.assertIn("join:long_chain", _CLAIMED_FEATURES(cfg))
+        joins.types = ["inner"]
+        joins.chain_max_rows = 5 * cfg.data.rows[0] - 1
+        self.assertNotIn("join:long_chain", _CLAIMED_FEATURES(cfg))
+        joins.chain_max_rows += 1
+        self.assertIn("join:long_chain", _CLAIMED_FEATURES(cfg))
 
     def test_cross_join_respects_row_product(self):
         for limit, expected in ((1, False), (100_000, True)):

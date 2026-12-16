@@ -176,55 +176,39 @@ class Evaluator:
             comparison=mode,
         )
         rec.labels = labels(query) if query is not None else []
-        cpu = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
-        rec.elapsed_cpu = cpu.elapsed
-        rec.phase_seconds["cpu_run"] = cpu.elapsed
-        if cpu.status == "crash":
-            return self._crashed(rec, cpu, "CPU phase: ")
-        if cpu.status == "timeout":
-            rec.verdict = Verdict.CPU_TIMEOUT.value
+        cpu = self._run_cpu(rec)
+        if cpu is None:
             return rec
-        if cpu.status == "error":
-            rec.verdict = Verdict.CPU_ERROR.value
-            rec.reason = cpu.error.split("\n", 1)[0][:200]
-            return rec
-        assert cpu.result is not None
-        self._type_columns(sql, cpu.result)
+        self._type_columns(sql, cpu)
         if self.s.gpu_available:
             gpu = self.s.run(sql, gpu=True, timeout=self.timeout)
             rec.elapsed_gpu = gpu.elapsed
             rec.phase_seconds["gpu_run"] = gpu.elapsed
+            if gpu.status == "crash":
+                return self._crashed(rec, gpu, "")
+            if gpu.status == "timeout":
+                rec.verdict = Verdict.TIMEOUT.value
+                rec.reason = f"GPU run exceeded {self.timeout}s"
+                return rec
+            if gpu.status == "error":
+                verdict, reason = classify_gpu_error(gpu.error)
+                rec.verdict = verdict.value
+                rec.reason = reason
+                rec.detail = gpu.error.split("\n", 1)[0][:500]
+                return rec
+            assert gpu.result is not None
+            baseline = gpu.result
         else:
-            # The harness self-check repeats the reference query on the CPU.
-            gpu = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
-            rec.elapsed_cpu += gpu.elapsed
-            rec.phase_seconds["cpu_repeat_run"] = gpu.elapsed
-        if gpu.status == "crash":
-            return self._crashed(rec, gpu, "")
-        if gpu.status == "timeout":
-            rec.verdict = Verdict.TIMEOUT.value
-            rec.reason = (
-                f"GPU run exceeded {self.timeout}s"
-                if self.s.gpu_available
-                else f"CPU repeat exceeded {self.cpu_timeout}s"
-            )
-            return rec
-        if gpu.status == "error":
-            verdict, reason = classify_gpu_error(gpu.error)
-            rec.verdict = verdict.value
-            rec.reason = reason
-            rec.detail = gpu.error.split("\n", 1)[0][:500]
-            return rec
-        assert gpu.result is not None
-        gpu.result.columns = cpu.result.columns
-        outcome = compare_results(cpu.result, gpu.result, mode == "ordered", self.tol)
+            baseline = self._run_cpu(rec, repeat=True)
+            if baseline is None:
+                return rec
+        baseline.columns = cpu.columns
+        outcome = compare_results(cpu, baseline, mode == "ordered", self.tol)
         rec.baseline_compared = True
         if on_baseline_compared is not None:
             on_baseline_compared()
         if not outcome.equal:
-            if self.cfg.oracle.ambiguity_filter and self._is_ambiguous(
-                sql, cpu.result, mode
-            ):
+            if self.cfg.oracle.ambiguity_filter and self._is_ambiguous(sql, cpu, mode):
                 rec.verdict = Verdict.AMBIGUOUS.value
                 rec.detail = outcome.detail
                 return rec
@@ -234,11 +218,29 @@ class Evaluator:
             rec.diffs = outcome.diffs
             return rec
         started = time.monotonic()
-        self._run_variants(rec, sql, cpu.result, gpu.result, mode)
+        self._run_variants(rec, sql, cpu, baseline, mode)
         rec.phase_seconds["setting_variants"] = time.monotonic() - started
         return rec
 
     # -- helpers -------------------------------------------------------------
+
+    def _run_cpu(self, rec: QueryRecord, *, repeat: bool = False) -> ResultSet | None:
+        run = self.s.run(rec.sql, gpu=False, timeout=self.cpu_timeout)
+        rec.elapsed_cpu += run.elapsed
+        rec.phase_seconds["cpu_repeat_run" if repeat else "cpu_run"] = run.elapsed
+        if run.status == "ok":
+            assert run.result is not None
+            return run.result
+        phase = "CPU repeat" if repeat else "CPU phase"
+        if run.status == "crash":
+            self._crashed(rec, run, f"{phase}: ")
+        elif run.status == "timeout":
+            rec.verdict = Verdict.CPU_TIMEOUT.value
+            rec.reason = f"{phase} exceeded {self.cpu_timeout}s"
+        else:
+            rec.verdict = Verdict.CPU_ERROR.value
+            rec.reason = run.error.split("\n", 1)[0][:200]
+        return None
 
     def _type_columns(self, sql: str, result: ResultSet) -> None:
         """Replace the shell's name-only columns with DESCRIBE's exact types.
@@ -1128,6 +1130,11 @@ class Orchestrator:
                         "sql": sql_info.sql if sql_info else None,
                     }
                 )
+                if sql_info is not None and sql_info.baseline_compared:
+                    self.report.add(
+                        self._failure_record(w, sql_info, Verdict.HARNESS_ERROR, reason)
+                    )
+                    self.total_results += 1
                 p = self.procs.get(w)
                 if p is not None:
                     self._kill_worker(w, p, wait=False)
@@ -1155,6 +1162,27 @@ class Orchestrator:
             fh.seek(max(0, size - 16000))
             return fh.read().decode("utf-8", "replace")
 
+    def _failure_record(
+        self,
+        worker: int,
+        info: InFlightQuery,
+        verdict: Verdict,
+        reason: str,
+        detail: str = "",
+    ) -> QueryRecord:
+        return QueryRecord(
+            worker,
+            info.dataset,
+            self.seed,
+            info.sql,
+            verdict.value,
+            reason=reason,
+            detail=detail,
+            labels=info.labels,
+            generator_tags=info.generator_tags,
+            baseline_compared=info.baseline_compared,
+        )
+
     def _worker_died(self, w: int, p: Any, finished: set[int]) -> None:
         info = self.inflight.pop(w, None)
         finished.add(w)
@@ -1163,18 +1191,7 @@ class Orchestrator:
         tail = self._stderr_tail(w)
         reason = extract_crash_reason(tail, p.exitcode)
         if info is not None:
-            rec = QueryRecord(
-                w,
-                info.dataset,
-                self.seed,
-                info.sql,
-                Verdict.CRASH.value,
-                reason=reason,
-                detail=tail[-4000:],
-                labels=info.labels,
-                generator_tags=info.generator_tags,
-                baseline_compared=info.baseline_compared,
-            )
+            rec = self._failure_record(w, info, Verdict.CRASH, reason, tail[-4000:])
             self._attach_active(w, rec)
             if self._reducer_outside_query(rec):
                 self.report.status = "incomplete"
@@ -1211,17 +1228,12 @@ class Orchestrator:
         self._kill_worker(w, p, wait=False)
         finished.add(w)
         tail = self._stderr_tail(w)
-        rec = QueryRecord(
+        rec = self._failure_record(
             w,
-            info.dataset,
-            self.seed,
-            info.sql,
-            Verdict.TIMEOUT.value,
+            info,
+            Verdict.TIMEOUT,
             reason=f"no progress for {time.time() - info.started:.0f}s; worker killed",
             detail=tail[-4000:],
-            labels=info.labels,
-            generator_tags=info.generator_tags,
-            baseline_compared=info.baseline_compared,
         )
         self._attach_active(w, rec)
         if self._reducer_outside_query(rec):

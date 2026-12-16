@@ -13,6 +13,8 @@ the observed verdict and counts quarantined queries separately under `known_issu
 
 The coverage check counts features in the final emitted SQL tree
 and requires every claimed feature at least once and at least once per 1,000 queries.
+It excludes join shapes that cannot fit the configured row bounds. Template-only
+aggregates such as `list` do not enable grouping sets or scalar subqueries.
 
 | Gap switch | Withheld behavior | Issue |
 |---|---|---|
@@ -170,7 +172,8 @@ respawns marks the run `incomplete`.
 | Verdict | Meaning | Finding? |
 |---------|---------|----------|
 | `ok` | GPU rows match CPU rows, and every setting variant matched the GPU baseline | no |
-| `cpu_error` / `cpu_timeout` | the reference run failed; the query is skipped and counted | no |
+| `cpu_error` / `cpu_timeout` | the reference run or CPU-only repeat failed; the query is skipped and counted | no |
+| `harness_error` | the worker reported a harness exception after comparing the baseline but before returning a verdict | no |
 | `ambiguous` | mismatch that changes under permuted row order (nondeterministic query) | no |
 | `known_issue` | matches an entry in `known_issues.toml`; counted, not failed | no |
 | `mismatch` | GPU rows differ from CPU rows | **yes** |
@@ -213,8 +216,12 @@ gaps-only because mixed arithmetic ANY joins can hit a GPU AST type error
 (#2153) and outer ON filters can hit an arbitrary-join planner decline.
 `max_tables` permits rare five
 and six table chains, and `star_share` chooses joins back to the first table.
-Four-or-more-table chains use semi/anti joins on `k` and no fact table: default
-tables repeat `k`, so equality alone does not bound their fan-out.
+Chains of four or more tables exclude facts and join on `k`. Each inner, left,
+or right join must fit `chain_max_rows` after multiplying the previous bound by
+the right key's maximum frequency and adding the right table's row count.
+Otherwise the generator uses a permitted semi/anti join or skips that input.
+Without semi/anti joins, even a chain with unique keys needs a budget of at
+least five times the minimum table size to qualify for `join:long_chain`.
 `any_join_share` controls the share of eligible INNER joins that use an ANY
 condition, so a focused acceptance run can collect enough samples.
 `self_join_share` similarly controls explicit self joins. Grouped joins carry

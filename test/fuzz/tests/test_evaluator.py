@@ -353,25 +353,38 @@ class EvaluatorTests(unittest.TestCase):
             self.assertEqual(summary["budget"]["compared"], 3)
             self.assertEqual(sum(summary["budget"]["lost_queries"].values()), 0)
 
-    def test_cpu_only_repeat_is_timed_as_cpu_work(self):
+    def cpu_only_repeat(self, repeat):
         session = FakeSession(gpu_ok)
         session.gpu_available = False
         evaluator = Evaluator(load_config(None), session, lambda msg: None)
         result = ResultSet([ColumnInfo("c0", st.INTEGER)], [(1,)])
         with patch.object(
-            session,
-            "run",
-            side_effect=[
-                RunResult("ok", result, elapsed=1),
-                RunResult("ok", result, elapsed=2),
-            ],
+            session, "run", side_effect=[RunResult("ok", result, elapsed=1), repeat]
         ):
-            rec = evaluator.evaluate(None, "SELECT 1", 0, "d", 1)
+            return evaluator.evaluate(None, "SELECT 1", 0, "d", 1)
+
+    def test_cpu_only_repeat_is_timed_as_cpu_work(self):
+        result = ResultSet([ColumnInfo("c0", st.INTEGER)], [(1,)])
+        rec = self.cpu_only_repeat(RunResult("ok", result, elapsed=2))
         self.assertTrue(rec.baseline_compared)
         self.assertEqual((rec.elapsed_cpu, rec.elapsed_gpu), (3, 0))
         self.assertEqual(rec.phase_seconds["cpu_run"], 1)
         self.assertEqual(rec.phase_seconds["cpu_repeat_run"], 2)
         self.assertNotIn("gpu_run", rec.phase_seconds)
+
+    def test_cpu_only_repeat_failures_are_not_findings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Report(pathlib.Path(tmp), load_config(None), [], 1)
+            for status in ("error", "timeout"):
+                rec = self.cpu_only_repeat(RunResult(status, error="failed", elapsed=2))
+                report.generated += 1
+                report.add(rec)
+            summary = report.finish()
+            self.assertEqual(summary["counts"], {"cpu_error": 1, "cpu_timeout": 1})
+            self.assertEqual(summary["budget"]["compared"], 0)
+            self.assertEqual(summary["budget"]["lost_seconds"]["cpu_timeout"], 3)
+            self.assertEqual(summary["signatures"]["new"], 0)
+            self.assertFalse(summary["findings"])
 
     def test_variant_reduction_requires_cpu_matching_baseline(self):
         for base_value, variant_value, accepted in (
@@ -595,6 +608,39 @@ class ReportTests(unittest.TestCase):
             summary = report.finish()
             self.assertEqual(summary["budget"]["compared"], 1)
             self.assertEqual(summary["coverage"]["where"]["verdicts"], {"timeout": 1})
+
+    def test_harness_error_counts_a_completed_baseline_once(self):
+        for sent_result in (False, True):
+            with self.subTest(result=sent_result), tempfile.TemporaryDirectory() as tmp:
+                cfg = load_config(None)
+                report = Report(pathlib.Path(tmp), cfg, [], 1)
+                runner = Orchestrator(cfg, report, 1, OrchestratorOptions(quiet=True))
+                rec, _ = evaluate(gpu_ok)
+                rec.generator_tags = ["where"]
+                finished = set()
+
+                def send(kind, **fields):
+                    runner._handle({"type": kind, "worker": 0, **fields}, finished)
+
+                send("generated")
+                send(
+                    "begin",
+                    sql=rec.sql,
+                    dataset=rec.dataset,
+                    generator_tags=rec.generator_tags,
+                )
+                send("baseline_compared")
+                if sent_result:
+                    send("result", record=asdict(rec))
+                send("done", reason="harness error: restore failed")
+                summary = report.finish()
+                self.assertEqual(summary["budget"]["compared"], 1)
+                self.assertEqual(summary["budget"]["lost_queries"]["interrupted"], 0)
+                self.assertEqual(summary["queries"], 1)
+                self.assertEqual(summary["harness_errors"][0]["sql"], rec.sql)
+                verdict = "ok" if sent_result else "harness_error"
+                self.assertEqual(summary["coverage"]["where"]["verdicts"], {verdict: 1})
+                self.assertFalse(summary["findings"])
 
     def test_supervisor_reads_last_messages_of_an_exited_worker(self):
         with tempfile.TemporaryDirectory() as tmp:

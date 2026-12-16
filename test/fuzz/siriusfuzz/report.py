@@ -21,6 +21,7 @@ from .classify import SEVERITY, Verdict, normalize_reason
 from .artifacts import write_json
 from . import query_shapes
 from .config import FuzzConfig, FUZZ_DIR
+from .query_gen import LONG_CHAIN_TABLES, SCALAR_AGGS_BY_KIND
 
 
 @dataclass
@@ -708,6 +709,57 @@ class Report:
         return "\n".join(lines) + "\n"
 
 
+def _claimed_joins(cfg: FuzzConfig) -> list[str]:
+    f = cfg.features
+    joins = f.joins
+    if joins.max_tables < 2:
+        return []
+    types = set(joins.types)
+    if f.full_join:
+        types.add("full")
+    if f.cross_join:
+        types.add("cross")
+
+    min_rows = cfg.data.rows[0]
+    bounded_derived = (
+        f.complexity.query > 0
+        and f.subqueries.max_depth > 0
+        and f.limit.enabled
+        and (f.order_by.enabled or not f.limit.require_total_order)
+    )
+    pair_fits = bounded_derived or min_rows**2 <= joins.cartesian_max_rows
+    large = cfg.data.large
+    fact_pair_fits = (
+        large.fraction > 0 and large.fact_rows[0] ** 2 <= joins.cartesian_max_rows
+    )
+    if not (pair_fits or fact_pair_fits):
+        types.discard("cross")
+
+    claimed = [f"join:{jt}" for jt in sorted(types)]
+    inner = "inner" in types
+    if inner and joins.any_join and joins.any_join_share > 0 and pair_fits:
+        claimed.append("join:any")
+    if inner and joins.self_join and joins.self_join_share > 0:
+        claimed.append("join:self")
+    if inner and joins.grouped_inputs and "count_star" in f.aggregates.functions:
+        claimed.append("join:grouped_inputs")
+    if types - {"cross"} and joins.expression_keys:
+        claimed.append("join:expression_keys")
+    if types & {"inner", "left", "right", "full"} and joins.on_filters:
+        claimed.append("join:on_filters")
+    if joins.max_tables >= LONG_CHAIN_TABLES and (
+        types & {"semi", "anti"}
+        or (
+            types & {"inner", "left", "right"}
+            and LONG_CHAIN_TABLES * min_rows <= joins.chain_max_rows
+        )
+    ):
+        claimed.append("join:long_chain")
+    if joins.max_tables >= 3 and joins.star_share > 0 and types - {"cross"}:
+        claimed.append("join:star")
+    return claimed
+
+
 def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
     """Feature counters that must be non-zero for a run of any length, given the config."""
     f = cfg.features
@@ -720,30 +772,8 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
         claimed += ["group_by", "ungrouped_aggregate"]
     if f.aggregates.filter and ordinary_aggs - {"first"}:
         claimed.append("agg:filter")
-    joins = f.joins
-    types = set(joins.types)
-    if f.full_join:
-        types.add("full")
-    if f.cross_join:
-        types.add("cross")
-    if joins.max_tables >= 2 and types:
-        claimed += [f"join:{jt}" for jt in sorted(types)]
-        inner = "inner" in types
-        if inner and joins.any_join and joins.any_join_share > 0:
-            claimed.append("join:any")
-        if inner and joins.self_join and joins.self_join_share > 0:
-            claimed.append("join:self")
-        if inner and joins.grouped_inputs and "count_star" in f.aggregates.functions:
-            claimed.append("join:grouped_inputs")
-        if types - {"cross"} and joins.expression_keys:
-            claimed.append("join:expression_keys")
-        if types & {"inner", "left", "right", "full"} and joins.on_filters:
-            claimed.append("join:on_filters")
-        if joins.max_tables >= 5 and types - {"cross", "full"}:
-            claimed.append("join:long_chain")
-        if joins.max_tables >= 3 and joins.star_share > 0 and types - {"cross"}:
-            claimed.append("join:star")
-    if f.grouping_sets:
+    claimed.extend(_claimed_joins(cfg))
+    if f.grouping_sets and ordinary_aggs:
         claimed.append("grouping_sets")
     if f.order_by.enabled:
         claimed.append("order_by")
@@ -767,7 +797,9 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
     if f.subqueries.in_:
         claimed.append("subquery:in")
         claimed.append("subquery:not_in")
-    if f.subqueries.scalar:
+    if f.subqueries.scalar and any(
+        ordinary_aggs.intersection(options) for options in SCALAR_AGGS_BY_KIND.values()
+    ):
         claimed.append("subquery:scalar")
     if f.window_functions:
         claimed.append("window")
