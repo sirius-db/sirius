@@ -411,7 +411,7 @@ bool accepts_carrier(sirius::op::sirius_dynamic_filter const& filter, cudf::data
          accepts_carrier<sirius::op::sirius_dynamic_bloom_filter>(filter, type);
 }
 
-/// @brief Expected strength of a membership filter before any measurement, strongest first.
+/// @brief Tie-breaker for equally selective filters or missing estimates, strongest first.
 ///
 /// Follows the `sirius::membership_probe` ordering signal: exact set forms keep fewer rows than a
 /// Bloom filter over the same keys, and fewer build keys keep fewer rows.
@@ -486,12 +486,31 @@ bool in_normal_order(Step const& a, Step const& b)
   return a.identity.output_ordinal < b.identity.output_ordinal;
 }
 
-/// @brief Decode order: measured keep ratios first, then the static signal for ties and unmeasured
-/// filters.
-bool in_decode_order(candidate const& a, candidate const& b)
+/// @brief The decoder keeps a capped prefix, so offer the most selective probes first.
+void order_for_decode(std::span<candidate> candidates)
 {
-  if (a.expected_keep != b.expected_keep || a.prior == b.prior) { return in_normal_order(a, b); }
-  return a.prior < b.prior;
+  if (candidates.size() < 2) { return; }
+  // Choose one ordering for all unmeasured probes. Falling back to kind for individual pairs
+  // with a missing estimate could make the comparison non-transitive.
+  bool use_estimates = true;
+  for (auto& current : candidates) {
+    auto const& filter = *current.identity.filter;
+    current.prior      = static_selectivity_of(filter);
+    if (!current.expected_keep && !is_known_keep_ratio(filter.estimated_selectivity())) {
+      use_estimates = false;
+    }
+  }
+  auto const before = [use_estimates](candidate const& a, candidate const& b) {
+    if (a.expected_keep != b.expected_keep) { return in_normal_order(a, b); }
+    if (use_estimates && !a.expected_keep) {
+      auto const left  = a.identity.filter->estimated_selectivity();
+      auto const right = b.identity.filter->estimated_selectivity();
+      if (left != right) { return left < right; }
+    }
+    if (a.prior != b.prior) { return a.prior < b.prior; }
+    return in_normal_order(a, b);
+  };
+  std::stable_sort(candidates.begin(), candidates.end(), before);
 }
 
 bool same_value(candidate const& a, candidate const& b)
@@ -1295,16 +1314,13 @@ decode_selection dynamic_filter_consumer::select_for_decode(std::span<binding co
     return result;
   }
   auto const bound_entries = candidates.size();
-  for (auto& current : candidates) {
-    current.prior = static_selectivity_of(*current.identity.filter);
-  }
-  std::stable_sort(candidates.begin(), candidates.end(), in_decode_order);
   std::erase_if(candidates, [](candidate const& current) {
     return !dynamic_cast<sirius::op::sirius_mask_applicable const*>(
              current.identity.filter.get()) ||
            (current.expected_keep && skip_measured_filter(*current.expected_keep, std::nullopt));
   });
   if (candidates.empty()) { return result; }
+  order_for_decode(candidates);
   // Filters a decode applies get no marginal sample at the endpoint, so the decode measures them
   // until each has a current estimate, as well as while the gate is undecided.
   result.measure =

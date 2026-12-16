@@ -3560,7 +3560,7 @@ TEST_CASE("consumer pass-through finishes with the prior receipt's history uncha
   CHECK(receipt.decode_attached == prior.decode_attached);
 }
 
-TEST_CASE("decode selection ranks unmeasured filters by kind and key count after measured ones",
+TEST_CASE("decode selection uses kind and key count when keep estimates are missing or tied",
           "[dynamic_filter][scan_merge][consumer_decode_order]")
 {
   ::cuda::stream_ref stream = cudf::get_default_stream();
@@ -3576,6 +3576,14 @@ TEST_CASE("decode selection ranks unmeasured filters by kind and key count after
     std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(bloom_keys->view(), stream, mr);
   auto small = std::make_shared<sirius::op::sirius_dynamic_small_in_list_filter>(
     small_keys->view(), stream, mr);
+
+  auto const tied_estimates = GENERATE(false, true);
+  if (tied_estimates) {
+    bloom->set_estimated_selectivity(0.2);
+    large->set_estimated_selectivity(0.2);
+    small->set_estimated_selectivity(0.2);
+    few->set_estimated_selectivity(0.2);
+  }
 
   REQUIRE(producer.push_filter(0, bloom));
   REQUIRE(producer.push_filter(1, large));
@@ -3597,6 +3605,73 @@ TEST_CASE("decode selection ranks unmeasured filters by kind and key count after
   gate.record_filter_keep_ratio({bloom.get(), 0}, 0.1, 4);
   REQUIRE(order() == std::vector<sirius_dynamic_filter const*>{
                        bloom.get(), small.get(), few.get(), large.get()});
+}
+
+TEST_CASE("decode selection ranks unmeasured probes by comparable keep estimates",
+          "[dynamic_filter][scan_merge][consumer_decode_order]")
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto channel              = std::make_shared<sirius_dynamic_filter_set>();
+  auto producer             = channel->register_producer({0, 1, 2});
+  auto exact                = make_in_list_prefix(2, stream);
+  auto keys                 = make_sequence_column<int64_t>(8, stream);
+  auto bloom                = std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
+    keys->view(), stream, cudf::get_current_device_resource_ref());
+  exact->set_estimated_selectivity(0.20);
+  bloom->set_estimated_selectivity(0.032);
+  REQUIRE(producer.push_filter(0, exact));
+  REQUIRE(producer.push_filter(1, bloom));
+  auto const bindings = sirius::op::scan::identity_bindings(3);
+  dynamic_filter_consumer consumer(channel, {}, bindings);
+
+  SECTION("the larger Bloom wins until the IN-list has a measurement")
+  {
+    auto const first = consumer.select_for_decode(bindings);
+    REQUIRE(first.steps.size() == 2);
+    CHECK(first.steps.front().representative.filter == bloom);
+    CHECK(first.complete);
+    CHECK(first.measure);
+
+    consumer.record_decode_keep_ratio(100, 20, first.generation, /*complete=*/false);
+    consumer.record_decode_filter_keep_ratio({exact, 0}, 100, 20, first.generation);
+    auto const measured = consumer.select_for_decode(bindings);
+    REQUIRE(measured.steps.size() == 2);
+    CHECK(measured.steps.front().representative.filter == exact);
+    // The gate is active, but the Bloom's estimate cannot replace its measurement.
+    CHECK(measured.measure);
+    consumer.record_decode_filter_keep_ratio({bloom, 1}, 100, 3, first.generation);
+    auto const trained = consumer.select_for_decode(bindings);
+    REQUIRE(trained.steps.size() == 2);
+    CHECK(trained.steps.front().representative.filter == bloom);
+    CHECK_FALSE(trained.measure);
+  }
+
+  SECTION("a zone map without an estimate does not affect probe order")
+  {
+    REQUIRE(producer.push_filter(2, make_zone_map(0, 10)));
+    auto const selection = consumer.select_for_decode(bindings);
+    REQUIRE(selection.steps.size() == 2);
+    CHECK(selection.steps.front().representative.filter == bloom);
+    CHECK_FALSE(selection.complete);
+  }
+
+  SECTION("one missing estimate restores the original order for all unmeasured probes")
+  {
+    auto unknown = make_in_list_prefix(4, stream);
+    REQUIRE(producer.push_filter(2, unknown));
+    auto const first = consumer.select_for_decode(bindings);
+    REQUIRE(first.steps.size() == 3);
+    CHECK(first.steps[0].representative.filter == exact);
+    CHECK(first.steps[1].representative.filter == unknown);
+    CHECK(first.steps[2].representative.filter == bloom);
+
+    consumer.record_decode_filter_keep_ratio({unknown, 2}, 100, 40, first.generation);
+    auto const measured = consumer.select_for_decode(bindings);
+    REQUIRE(measured.steps.size() == 3);
+    CHECK(measured.steps[0].representative.filter == unknown);
+    CHECK(measured.steps[1].representative.filter == bloom);
+    CHECK(measured.steps[2].representative.filter == exact);
+  }
 }
 
 namespace {
