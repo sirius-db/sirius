@@ -68,6 +68,7 @@
 #include <utils/log_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/pipeline_conversion_test_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -325,14 +326,7 @@ class MultiFormatFixtureBase {
     auto after_gpu_stats = sirius::test::get_transparent_execution_stats(*con);
     require_route(before_gpu_stats, after_gpu_stats, route);
 
-    // Run on CPU (disable transparent execution)
-    con->Query("SET gpu_execution = false;");
-    auto cpu_result = con->Query(query);
-    con->Query("SET gpu_execution = true;");
-    REQUIRE(cpu_result);
-    REQUIRE_FALSE(cpu_result->HasError());
-    auto after_cpu_stats = sirius::test::get_transparent_execution_stats(*con);
-    sirius::test::require_transparent_execution_delta(after_gpu_stats, after_cpu_stats, 0, 0, 0);
+    auto cpu_result = sirius::test::run_cpu_query(*con, query);
 
     REQUIRE(gpu_result->ColumnCount() == cpu_result->ColumnCount());
     REQUIRE(gpu_result->RowCount() == cpu_result->RowCount());
@@ -978,7 +972,8 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
 
   /// Read from the metadata JSON `version-hint.text` points at. yyjson rather than the json
   /// extension, which the test environment does not install.
-  int64_t current_snapshot_id(const std::string& table_path)
+  sirius::op::scan::iceberg_snapshot_binding fixture_snapshot(
+    std::string const& table_path, std::optional<int64_t> selected = std::nullopt)
   {
     fs::path const meta_dir = fs::path(table_path) / "metadata";
     fs::path metadata_json;
@@ -1002,19 +997,23 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
     INFO("iceberg table metadata: " << metadata_json.string());
     REQUIRE(fs::exists(metadata_json));
 
-    std::ifstream f(metadata_json, std::ios::binary);
-    REQUIRE(f);
-    std::string const text{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-
-    auto* doc = duckdb_yyjson::yyjson_read(text.data(), text.size(), 0);
-    REQUIRE(doc != nullptr);
-    auto* root = duckdb_yyjson::yyjson_doc_get_root(doc);
-    auto* cur  = duckdb_yyjson::yyjson_obj_get(root, "current-snapshot-id");
-    REQUIRE(cur != nullptr);
-    auto const id = duckdb_yyjson::yyjson_get_sint(cur);
-    duckdb_yyjson::yyjson_doc_free(doc);
+    using namespace duckdb_yyjson;
+    std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+      yyjson_read_file(metadata_json.c_str(), 0, nullptr, nullptr), yyjson_doc_free);
+    REQUIRE(doc);
+    auto* root       = yyjson_doc_get_root(doc.get());
+    auto const* uuid = yyjson_get_str(yyjson_obj_get(root, "table-uuid"));
+    REQUIRE(uuid);
+    auto const id = selected.value_or(yyjson_get_sint(yyjson_obj_get(root, "current-snapshot-id")));
     REQUIRE(id > 0);
-    return id;
+    // The historical snapshots used by the key-range tests share the current schema.
+    auto const schema = yyjson_get_sint(yyjson_obj_get(root, "current-schema-id"));
+    return {uuid, id, static_cast<int32_t>(schema)};
+  }
+
+  int64_t current_snapshot_id(std::string const& table_path)
+  {
+    return fixture_snapshot(table_path).snapshot_id;
   }
 
   /**
@@ -1028,6 +1027,13 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
   {
     INFO("delete-file canary for " << table_path);
     REQUIRE(delete_file_count(table_path) == expected);
+  }
+
+  static void check_missing_evidence(auto const& before, auto const& after)
+  {
+    constexpr auto index =
+      static_cast<std::size_t>(sirius::op::scan::verdict_reason::evidence_missing);
+    CHECK(after.semantic_declines[index] == before.semantic_declines[index] + 1);
   }
 
   /**
@@ -1053,25 +1059,8 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
     REQUIRE_FALSE(gpu_result->HasError());
     require_route(before, sirius::test::get_transparent_execution_stats(*con), route);
 
-    auto const before_cpu = sirius::test::get_transparent_execution_stats(*con);
-    con->Query("SET gpu_execution = false;");
-    auto cpu_result = con->Query(query);
-    con->Query("SET gpu_execution = true;");
-    REQUIRE(cpu_result);
-    if (cpu_result->HasError()) {
-      UNSCOPED_INFO("DuckDB reader error: " << cpu_result->GetError());
-    }
-    REQUIRE_FALSE(cpu_result->HasError());
-    // Prove the oracle is actually DuckDB. `gpu_execution=false` disables transparent
-    // interception but does NOT unload Sirius (only SIRIUS_DISABLE=1 does), so "we set the flag"
-    // is not evidence — zero rebinds, zero fallbacks and zero GPU executions is. Without this,
-    // a comparison against an oracle that had quietly stayed on the GPU would be the engine
-    // agreeing with itself.
-    sirius::test::require_transparent_execution_delta(
-      before_cpu, sirius::test::get_transparent_execution_stats(*con), 0, 0, 0);
-
     auto gpu_rows = collect_rows(*gpu_result);
-    auto cpu_rows = collect_rows(*cpu_result);
+    auto cpu_rows = collect_rows(*sirius::test::run_cpu_query(*con, query));
     std::sort(expected.begin(), expected.end());
 
     REQUIRE(gpu_rows == cpu_rows);
@@ -2148,7 +2137,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
     return duckdb::LogicalType::BIGINT;
   };
   auto const inventory_of = [&](std::string const& path) {
-    auto read = read_delete_inventory(*con->context, path, current_snapshot_id(path));
+    auto read = read_delete_inventory(*con->context, path, fixture_snapshot(path));
     REQUIRE(read.inventory);
     return *read.inventory;
   };
@@ -2168,8 +2157,9 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
   // Sequence 2 of the key-range table: one manifest lists data files a and b, and the bounds
   // take the delete off both.
   auto const key_ranges = [&] {
+    auto const path = table("iceberg_v2_eq_key_ranges");
     auto read =
-      read_delete_inventory(*con->context, table("iceberg_v2_eq_key_ranges"), 8800000000000002);
+      read_delete_inventory(*con->context, path, fixture_snapshot(path, 8800000000000002));
     REQUIRE(read.inventory);
     return *read.inventory;
   };
@@ -2434,7 +2424,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
     auto path = table("iceberg_v2_eq_partition_bounds");
     expect_equality_rows(
       "SELECT id FROM " + pinned_scan(path) + " ORDER BY id;", {{"1"}, {"3"}, {"4"}, {"6"}}, 2);
-    auto inventory = read_delete_inventory(*con->context, path, current_snapshot_id(path));
+    auto inventory = read_delete_inventory(*con->context, path, fixture_snapshot(path));
     REQUIRE(inventory.inventory);
     auto const plan = read_equality_plan(*con->context, *inventory.inventory, 64, bigint);
     REQUIRE(plan.files.size() == 2);
@@ -2452,8 +2442,9 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
   {
     // Sequence 4 of the key-range table deletes k = NULL and 100 and records one NULL. Data
     // file a records none, which is enough for the bounds to decide; data file b holds one.
-    auto path      = table("iceberg_v2_eq_key_ranges");
-    auto inventory = read_delete_inventory(*con->context, path, 8800000000000004);
+    auto path = table("iceberg_v2_eq_key_ranges");
+    auto inventory =
+      read_delete_inventory(*con->context, path, fixture_snapshot(path, 8800000000000004));
     REQUIRE(inventory.inventory);
     auto const plan = read_equality_plan(*con->context, *inventory.inventory, 64, bigint);
     CHECK(plan.by_data_file.at(named(plan, "data-a.parquet")).empty());
@@ -2779,7 +2770,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
   auto path = table("iceberg_v2_eq_avro_delete_older");
   require_delete_files(path, 1);
   auto inventory =
-    sirius::op::scan::read_delete_inventory(*con->context, path, current_snapshot_id(path));
+    sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
   REQUIRE(inventory.inventory);
   CHECK(inventory.equality_count == 1);
   CHECK(std::ranges::any_of(inventory.inventory->entries, [](auto const& entry) {
@@ -3205,7 +3196,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   using entries       = std::vector<sirius::op::scan::iceberg_delete_inventory::entry>;
   auto const discover = [&](std::string const& path, std::function<void(entries&)> const& change) {
     auto inventory =
-      sirius::op::scan::read_delete_inventory(*con->context, path, current_snapshot_id(path));
+      sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
     REQUIRE(inventory.inventory);
     change(inventory.inventory->entries);
     return sirius::op::scan::discover_from_manifests(
@@ -3383,7 +3374,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   };
   auto const discover = [&](std::string const& path, std::function<void(entries&)> const& change) {
     auto inventory =
-      sirius::op::scan::read_delete_inventory(*con->context, path, current_snapshot_id(path));
+      sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
     REQUIRE(inventory.inventory);
     change(inventory.inventory->entries);
     return sirius::op::scan::discover_from_manifests(
@@ -3929,7 +3920,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     auto const table = (get_project_root() / "test/cpp/integration/data" / dataset).string();
     CAPTURE(table);
     auto inventory =
-      sirius::op::scan::read_delete_inventory(*con->context, table, current_snapshot_id(table));
+      sirius::op::scan::read_delete_inventory(*con->context, table, fixture_snapshot(table));
     REQUIRE(inventory.inventory);
     auto discovery = sirius::op::scan::discover_from_manifests(
       *con->context, table, std::move(*inventory.inventory));
@@ -4029,12 +4020,9 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   REQUIRE_FALSE(con->Query("DROP SEQUENCE read_view_selector")->HasError());
 }
 
-TEST_CASE_METHOD(GPUExecutionIcebergFixture,
-                 "iceberg implicit snapshot drift preserves the original CPU result",
-                 "[integration][iceberg][transparent][read_view][iceberg_implicit_drift]")
+namespace {
+fs::path prepare_switched_metadata(sirius::test::scratch_dir const& scratch, auto mutate)
 {
-  auto const fallback = GENERATE(true, false);
-  sirius::test::scratch_dir scratch{"iceberg_implicit_drift"};
   auto const directory = scratch.path() / "metadata";
   auto const source =
     get_project_root() / "test/cpp/integration/data/iceberg_snapshot_deletes/metadata";
@@ -4042,8 +4030,6 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   fs::copy_file(source / "v1.metadata.json", directory / "v1.metadata.json");
   fs::copy_file(source / "version-hint.text", directory / "version-hint.text");
 
-  // Both snapshots use the same data files; snapshot 2 deletes two rows. Only the
-  // default selection changes: the SQL has no snapshot argument and the UUID stays fixed.
   using namespace duckdb_yyjson;
   std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> original(
     yyjson_read_file((source / "v1.metadata.json").c_str(), 0, nullptr, nullptr), yyjson_doc_free);
@@ -4051,53 +4037,119 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> metadata(
     yyjson_doc_mut_copy(original.get(), nullptr), yyjson_mut_doc_free);
   REQUIRE(metadata);
-  auto* root = yyjson_mut_doc_get_root(metadata.get());
-  REQUIRE(yyjson_mut_obj_put(root,
-                             yyjson_mut_str(metadata.get(), "current-snapshot-id"),
-                             yyjson_mut_sint(metadata.get(), 9400000000000001LL)));
-  auto* main = yyjson_mut_obj_get(yyjson_mut_obj_get(root, "refs"), "main");
-  REQUIRE(yyjson_mut_obj_put(main,
-                             yyjson_mut_str(metadata.get(), "snapshot-id"),
-                             yyjson_mut_sint(metadata.get(), 9400000000000001LL)));
+  auto* root      = yyjson_mut_doc_get_root(metadata.get());
+  auto* snapshots = yyjson_mut_obj_get(root, "snapshots");
+  REQUIRE(yyjson_mut_arr_size(snapshots) == 2);
+  auto* first   = yyjson_mut_arr_get(snapshots, 0);
+  auto* current = yyjson_mut_arr_get(snapshots, 1);
+  REQUIRE(yyjson_mut_get_sint(yyjson_mut_obj_get(current, "snapshot-id")) ==
+          yyjson_mut_get_sint(yyjson_mut_obj_get(root, "current-snapshot-id")));
+  mutate(root, first, current);
   REQUIRE(yyjson_mut_write_file(
     (directory / "v2.metadata.json").c_str(), metadata.get(), 0, nullptr, nullptr));
-  REQUIRE_FALSE(
-    con->Query(std::string("SET enable_duckdb_fallback=") + (fallback ? "true" : "false"))
-      ->HasError());
-  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  return directory;
+}
 
+// Publish v2 after the specified bind on this connection. Zero keeps the original metadata.
+auto query_with_metadata_switch(duckdb::Connection& connection,
+                                std::string const& query,
+                                fs::path const& directory,
+                                unsigned switch_after)
+{
   struct hint_switch : duckdb::OptimizerExtensionInfo {
     std::atomic<duckdb::ClientContext*> target{nullptr};
     fs::path hint;
-    unsigned binds = 0;
+    unsigned switch_after = 0;
+    unsigned binds        = 0;
   };
-  auto state    = duckdb::make_shared_ptr<hint_switch>();
-  state->target = con->context.get();
-  state->hint   = directory / "version-hint.text";
-  auto reset    = reset_after_test(state->target);
+  auto state          = duckdb::make_shared_ptr<hint_switch>();
+  state->switch_after = switch_after;
+  state->target       = connection.context.get();
+  state->hint         = directory / "version-hint.text";
+  auto reset          = reset_after_test(state->target);
   duckdb::OptimizerExtension observer;
   observer.optimizer_info    = state;
   observer.optimize_function = [](duckdb::OptimizerExtensionInput& input,
                                   duckdb::unique_ptr<duckdb::LogicalOperator>&) {
     auto& state = static_cast<hint_switch&>(*input.info);
-    if (state.target.load() != &input.context || ++state.binds != 1) return;
-    // The original scan has bound snapshot 2; the SQL replan will bind snapshot 1.
+    if (state.target.load() != &input.context || ++state.binds != state.switch_after) return;
     std::ofstream hint(state.hint);
     hint << "2";
     hint.close();
     REQUIRE(hint.good());
   };
-  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con->context),
+  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*connection.context),
                                        std::move(observer));
-  auto result   = con->Query("SELECT fruit, count FROM iceberg_scan(" + scratch.file_literal("") +
-                           ") ORDER BY count");
-  state->target = nullptr;
+  auto result = connection.Query(query);
+  return std::pair{std::move(result), state->binds};
+}
+}  // namespace
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "Iceberg snapshot_from_id alone cannot prove the bound table identity",
+                 "[integration][iceberg][transparent][read_view][iceberg_bind_info]")
+{
+  // The initial metadata predates the first snapshot. Keep the real connector and bind callback.
+  auto const empty =
+    conf_append_only_path + "/metadata/00000-84ccc447-7c79-4d03-b523-5762dca8f0eb.metadata.json";
+  sirius::test::scoped_sirius_setting cpu{*con, "gpu_execution", false};
+  REQUIRE_FALSE(con->Query("PRAGMA disable_optimizer")->HasError());
+  con->BeginTransaction();
+  absl::Cleanup rollback = [&] { con->Rollback(); };
+  auto plan =
+    con->ExtractPlan("SELECT id FROM iceberg_scan(" + sirius::test::sql_literal(empty) + ")");
+  auto* node = plan.get();
+  while (node->type != duckdb::LogicalOperatorType::LOGICAL_GET) {
+    REQUIRE_FALSE(node->children.empty());
+    node = node->children.front().get();
+  }
+  auto& get = node->Cast<duckdb::LogicalGet>();
+  REQUIRE(sirius::planner::lookup_connector(get, *con->context));
+  REQUIRE_FALSE(
+    sirius::op::scan::capture_iceberg_snapshot(get.function, get.bind_data.get(), *con->context));
+
+  get.named_parameters["snapshot_from_id"] = duckdb::Value::UBIGINT(42);
+  auto const view = sirius::op::scan::capture_bound_read_view(get, *con->context);
+  REQUIRE(view.selector_evidence_required);
+  CHECK_FALSE(view.logical_selector_evidence);
+}
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "iceberg implicit snapshot drift preserves the original CPU result",
+                 "[integration][iceberg][transparent][read_view][iceberg_implicit_drift]")
+{
+  auto const fallback   = GENERATE(true, false);
+  auto const at_execute = GENERATE(false, true);
+  CAPTURE(fallback, at_execute);
+  sirius::test::scoped_sirius_setting rebuild{
+    *con, "sirius_test_inject_pin_registry_change", at_execute};
+  sirius::test::scratch_dir scratch{"iceberg_implicit_drift"};
+  // Only the default selection changes. Snapshot 1 has the same files without the deletes.
+  auto const directory = prepare_switched_metadata(scratch, [](auto* root, auto* first, auto*) {
+    using namespace duckdb_yyjson;
+    auto const id = yyjson_mut_get_sint(yyjson_mut_obj_get(first, "snapshot-id"));
+    auto* main    = yyjson_mut_obj_get(yyjson_mut_obj_get(root, "refs"), "main");
+    REQUIRE(yyjson_mut_set_sint(yyjson_mut_obj_get(root, "current-snapshot-id"), id));
+    REQUIRE(yyjson_mut_set_sint(yyjson_mut_obj_get(main, "snapshot-id"), id));
+  });
+  sirius::test::scoped_sirius_setting fallback_setting{*con, "enable_duckdb_fallback", fallback};
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+
+  auto const query =
+    "SELECT fruit, count FROM iceberg_scan(" + scratch.file_literal("") + ") ORDER BY count";
+  // Switch after the original bind or after the finalize replan so the rebuild sees the drift.
+  auto [result, binds] = query_with_metadata_switch(*con, query, directory, at_execute ? 2 : 1);
   REQUIRE(result);
   INFO((result->HasError() ? result->GetError() : "query succeeded"));
-  CHECK(state->binds == 2);
+  CHECK(binds == (at_execute ? 3 : 2));
   auto const after = sirius::test::get_transparent_execution_stats(*con);
   CHECK(after.read_view_mismatches == before.read_view_mismatches + 1);
-  sirius::test::require_transparent_execution_delta(before, after, 0, fallback ? 1 : 0, 0);
+  CHECK(after.execution_rebuilds == before.execution_rebuilds + (at_execute ? 1 : 0));
+  if (at_execute) {
+    sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1, fallback ? 1 : 0);
+  } else {
+    sirius::test::require_transparent_execution_delta(before, after, 0, fallback ? 1 : 0, 0);
+  }
   if (fallback) {
     REQUIRE_FALSE(result->HasError());
     CHECK(collect_rows(*result) == std::vector<std::vector<std::string>>{
@@ -4117,125 +4169,41 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   // Optimizer call after which the table is replaced: 1 is the original bind, 2 the replan.
   auto const replaced_after = GENERATE(0u, 1u, 2u);
   sirius::test::scratch_dir scratch{"iceberg_table_replacement"};
-  auto const directory = scratch.path() / "metadata";
-  auto const source =
-    get_project_root() / "test/cpp/integration/data/iceberg_snapshot_deletes/metadata";
-  fs::create_directories(directory);
-  fs::copy_file(source / "v1.metadata.json", directory / "v1.metadata.json");
-  fs::copy_file(source / "version-hint.text", directory / "version-hint.text");
+  // Keep the snapshot ID and data file, but change the UUID and omit the deletes.
+  auto const directory =
+    prepare_switched_metadata(scratch, [](auto* root, auto* first, auto* current) {
+      using namespace duckdb_yyjson;
+      REQUIRE(yyjson_mut_set_str(yyjson_mut_obj_get(root, "table-uuid"),
+                                 "00000000-0000-4000-8000-0000000000ff"));
+      auto const* listing = yyjson_mut_get_str(yyjson_mut_obj_get(first, "manifest-list"));
+      REQUIRE(listing);
+      REQUIRE(yyjson_mut_set_str(yyjson_mut_obj_get(current, "manifest-list"), listing));
+    });
 
-  // The replacement keeps the snapshot ID and data file; it has another table UUID and no deletes.
-  using namespace duckdb_yyjson;
-  std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> original(
-    yyjson_read_file((source / "v1.metadata.json").c_str(), 0, nullptr, nullptr), yyjson_doc_free);
-  REQUIRE(original);
-  std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> replaced(
-    yyjson_doc_mut_copy(original.get(), nullptr), yyjson_mut_doc_free);
-  REQUIRE(replaced);
-  auto* root          = yyjson_mut_doc_get_root(replaced.get());
-  auto const selected = yyjson_mut_get_sint(yyjson_mut_obj_get(root, "current-snapshot-id"));
-  REQUIRE(
-    yyjson_mut_obj_put(root,
-                       yyjson_mut_str(replaced.get(), "table-uuid"),
-                       yyjson_mut_str(replaced.get(), "00000000-0000-4000-8000-0000000000ff")));
-  yyjson_mut_val* snapshot      = nullptr;
-  yyjson_mut_val* other_listing = nullptr;
-  size_t index, count;
-  yyjson_mut_val* entry;
-  yyjson_mut_arr_foreach(yyjson_mut_obj_get(root, "snapshots"), index, count, entry)
-  {
-    if (yyjson_mut_get_sint(yyjson_mut_obj_get(entry, "snapshot-id")) == selected) {
-      snapshot = entry;
-    } else {
-      other_listing = yyjson_mut_obj_get(entry, "manifest-list");
-    }
-  }
-  REQUIRE(snapshot);
-  REQUIRE(other_listing);
-  REQUIRE(yyjson_mut_obj_put(snapshot,
-                             yyjson_mut_str(replaced.get(), "manifest-list"),
-                             yyjson_mut_strcpy(replaced.get(), yyjson_mut_get_str(other_listing))));
-  REQUIRE(yyjson_mut_write_file(
-    (directory / "v2.metadata.json").c_str(), replaced.get(), 0, nullptr, nullptr));
-
-  auto probe = con->Query(
-    "SELECT count(*) FROM duckdb_functions() WHERE function_name = "
-    "'iceberg_metadata' AND list_contains(parameters, 'expected_table_uuid')");
-  REQUIRE(probe);
-  REQUIRE_FALSE(probe->HasError());
-  bool const verified = probe->Collection().GetValue(0, 0).GetValue<int64_t>() > 0;
-  CAPTURE(fallback, pinned, replaced_after, verified);
-  // A build named by SIRIUS_TEST_ICEBERG_EXTENSION is there to cover the verified lookup.
-  if (auto const* named = std::getenv("SIRIUS_TEST_ICEBERG_EXTENSION"); named && *named) {
-    INFO("the named Iceberg build does not accept expected_table_uuid on iceberg_metadata()");
-    REQUIRE(verified);
-  }
-
-  auto const query = "SELECT fruit, count FROM iceberg_scan(" + scratch.file_literal("") +
-                     (pinned ? ", snapshot_from_id = " + std::to_string(selected) : std::string()) +
-                     ") ORDER BY count";
+  CAPTURE(fallback, pinned, replaced_after);
+  auto const scan  = pinned ? pinned_scan(scratch.path().string())
+                            : "iceberg_scan(" + scratch.file_literal("") + ")";
+  auto const query = "SELECT fruit, count FROM " + scan + " ORDER BY count";
   std::vector<std::vector<std::string>> const original_rows{
     {"apple", "1"}, {"cherry", "3"}, {"elderberry", "5"}};
-  REQUIRE_FALSE(con->Query("SET SESSION gpu_execution=false")->HasError());
-  auto oracle = con->Query(query);
-  REQUIRE_FALSE(con->Query("SET SESSION gpu_execution=true")->HasError());
-  REQUIRE(oracle);
-  REQUIRE_FALSE(oracle->HasError());
-  REQUIRE(collect_rows(*oracle) == original_rows);
+  REQUIRE(collect_rows(*sirius::test::run_cpu_query(*con, query)) == original_rows);
 
-  REQUIRE_FALSE(
-    con->Query(std::string("SET enable_duckdb_fallback=") + (fallback ? "true" : "false"))
-      ->HasError());
+  sirius::test::scoped_sirius_setting fallback_setting{*con, "enable_duckdb_fallback", fallback};
   auto const before = sirius::test::get_transparent_execution_stats(*con);
 
-  struct hint_switch : duckdb::OptimizerExtensionInfo {
-    std::atomic<duckdb::ClientContext*> target{nullptr};
-    fs::path hint;
-    unsigned replace_after = 0;
-    unsigned binds         = 0;
-  };
-  auto state           = duckdb::make_shared_ptr<hint_switch>();
-  state->target        = con->context.get();
-  state->hint          = directory / "version-hint.text";
-  state->replace_after = replaced_after;
-  auto reset           = reset_after_test(state->target);
-  duckdb::OptimizerExtension observer;
-  observer.optimizer_info    = state;
-  observer.optimize_function = [](duckdb::OptimizerExtensionInput& input,
-                                  duckdb::unique_ptr<duckdb::LogicalOperator>&) {
-    auto& state = static_cast<hint_switch&>(*input.info);
-    if (state.target.load() != &input.context || ++state.binds != state.replace_after) return;
-    std::ofstream hint(state.hint);
-    hint << "2";
-    hint.close();
-    REQUIRE(hint.good());
-  };
-  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con->context),
-                                       std::move(observer));
-  auto result   = con->Query(query);
-  state->target = nullptr;
+  auto [result, binds] = query_with_metadata_switch(*con, query, directory, replaced_after);
   REQUIRE(result);
   INFO((result->HasError() ? result->GetError() : "query succeeded"));
-  CHECK(state->binds == 2);
+  CHECK(binds == 2);
   auto const after = sirius::test::get_transparent_execution_stats(*con);
   // Replaced before the replan, the two binds disagree; after it, only the delete lookup differs.
   bool const rebind_differs = replaced_after == 1;
   CHECK(after.read_view_mismatches == before.read_view_mismatches + (rebind_differs ? 1 : 0));
+  if (replaced_after == 2) check_missing_evidence(before, after);
   if (replaced_after == 0) {
     sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
     REQUIRE_FALSE(result->HasError());
     CHECK(collect_rows(*result) == original_rows);
-    return;
-  }
-  if (!rebind_differs && !verified) {
-    // Known limitation without expected_table_uuid: the delete lookup reads the replacement, so
-    // deleted rows come back.
-    WARN("iceberg_metadata() has no expected_table_uuid; the table replacement is not detected");
-    sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
-    REQUIRE_FALSE(result->HasError());
-    CHECK(collect_rows(*result) ==
-          std::vector<std::vector<std::string>>{
-            {"apple", "1"}, {"banana", "2"}, {"cherry", "3"}, {"date", "4"}, {"elderberry", "5"}});
     return;
   }
   sirius::test::require_transparent_execution_delta(before, after, 0, fallback ? 1 : 0, 0);
@@ -5432,7 +5400,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqualityDeleteFixture,
   CHECK(after.semantic_declines[index] == before.semantic_declines[index] + 1);
   // The inventory is kept now: the equality plan is checked against it.
   auto inventory =
-    sirius::op::scan::read_delete_inventory(*con->context, eq_path, current_snapshot_id(eq_path));
+    sirius::op::scan::read_delete_inventory(*con->context, eq_path, fixture_snapshot(eq_path));
   CHECK(inventory.equality_count == 1);
   REQUIRE(inventory.inventory);
   CHECK(inventory.inventory->entries.size() == 2);
@@ -5445,7 +5413,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqualityDeleteFixture,
 {
   using namespace sirius::op::scan;
   auto path      = equality_fixture("iceberg_v2_eq_manifest_rewrite");
-  auto inventory = read_delete_inventory(*con->context, path, current_snapshot_id(path));
+  auto inventory = read_delete_inventory(*con->context, path, fixture_snapshot(path));
   REQUIRE(inventory.inventory);
 
   // The manifest's sequence number is 3 for both data files; only the inherited one separates
@@ -5537,6 +5505,31 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqualityDeleteFixture,
 }
 
 TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "Iceberg declines a delete lookup without UUID verification",
+                 "[integration][iceberg][verdict][iceberg_table_replacement]")
+{
+  // Expose the older signature on both connections. A retry without the UUID would succeed.
+  auto created = con->Query(
+    "CREATE MACRO iceberg_metadata(p, snapshot_from_id := NULL) AS TABLE "
+    "SELECT * FROM system.iceberg_metadata(p, snapshot_from_id := snapshot_from_id)");
+  REQUIRE_FALSE(created->HasError());
+  absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE iceberg_metadata"); };
+  REQUIRE(delete_file_count(
+            v2_path, ", snapshot_from_id = " + std::to_string(current_snapshot_id(v2_path))) == 1);
+
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto const query  = "SELECT fruit, count FROM " + pinned_scan(v2_path);
+  expect_iceberg_rows(
+    query, gpu_route::plan_fallback, {{"apple", "1"}, {"cherry", "3"}, {"elderberry", "5"}});
+  check_missing_evidence(before, sirius::test::get_transparent_execution_stats(*con));
+  sirius::test::scoped_sirius_setting no_fallback{*con, "enable_duckdb_fallback", false};
+  auto result = con->Query(query);
+  REQUIRE(result->HasError());
+  CHECK(result->GetError().find(
+          "Macro iceberg_metadata() does not support the supplied arguments") != std::string::npos);
+}
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "Iceberg inventory query failure and missing result after successful bind",
                  "[integration][iceberg][verdict]")
 {
@@ -5548,8 +5541,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                       gpu_route::plan_fallback,
                       {{"apple", "1"}, {"banana", "2"}, {"cherry", "3"}});
   auto after = sirius::test::get_transparent_execution_stats(*con);
-  auto index = static_cast<std::size_t>(sirius::op::scan::verdict_reason::evidence_missing);
-  CHECK(after.semantic_declines[index] == before.semantic_declines[index] + 1);
+  check_missing_evidence(before, after);
   CHECK(after.iceberg_manifest_walks == before.iceberg_manifest_walks);
   CHECK(after.iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads);
   CHECK(after.iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
@@ -5567,9 +5559,9 @@ TEST_CASE_METHOD(
   "Iceberg supplied discovery owns fresh payloads across QueryEnd and transaction boundaries",
   "[integration][iceberg][verdict]")
 {
-  auto sid       = current_snapshot_id(v2_path);
-  auto before    = sirius::test::get_transparent_execution_stats(*con);
-  auto inventory = sirius::op::scan::read_delete_inventory(*con->context, v2_path, sid);
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  auto inventory =
+    sirius::op::scan::read_delete_inventory(*con->context, v2_path, fixture_snapshot(v2_path));
   REQUIRE(inventory.inventory);
   CHECK(inventory.equality_count == 0);
   duckdb::Connection sibling(*con->context->db);
@@ -5680,7 +5672,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "[integration][iceberg][verdict]")
 {
   REQUIRE_FALSE(con->Query("SET gpu_execution=false")->HasError());
-  auto which   = GENERATE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+  auto which   = GENERATE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
   auto logical = con->ExtractPlan("SELECT fruit, count FROM " + pinned_scan(v1_path));
   auto* node   = logical.get();
   while (node->type != duckdb::LogicalOperatorType::LOGICAL_GET)
@@ -5745,6 +5737,15 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
       expected = reason::iceberg_table_schema_no_field_ids;
       break;
     }
+    case 11:
+      // Explicitly selecting a snapshot cannot establish which table owns it.
+      get.function.get_bind_info = nullptr;
+      expected                   = reason::iceberg_no_snapshot_id;
+      break;
+    case 12:
+      get.named_parameters["snapshot_from_id"] = duckdb::Value::UBIGINT(42);
+      expected                                 = reason::evidence_missing;
+      break;
   }
   auto before = sirius::test::get_transparent_execution_stats(*con);
   sirius::planner::scan_contract_provenance provenance;
@@ -5774,13 +5775,15 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                                        "table path is empty",
                                        "was given 'version'",
                                        "was given 'allow_moved_paths'",
-                                       "without 'snapshot_from_id'",
+                                       "did not publish a committed snapshot identity",
                                        "gap in its Iceberg field ids",
                                        "snapshot_from_id is not an integer",
                                        "could not acquire the Sirius context",
-                                       "table schema has no complete field-id mapping"};
+                                       "table schema has no complete field-id mapping",
+                                       "did not publish a committed snapshot identity",
+                                       "disagrees with the bound Iceberg snapshot"};
   CHECK(result.decline->text.find(texts.at(which - 1)) != std::string::npos);
-  CHECK(result.decline->verdict == (which == 9
+  CHECK(result.decline->verdict == (which == 9 || which == 12
                                       ? sirius::op::scan::eligibility_verdict::incomplete
                                       : sirius::op::scan::eligibility_verdict::unsupported));
   CHECK_FALSE(result.inventory);
@@ -5858,10 +5861,10 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "Iceberg successful zero-row inventory is supported",
                  "[integration][iceberg][verdict]")
 {
-  auto path      = inventory_fixture("empty");
-  auto sid       = current_snapshot_id(path);
-  auto before    = sirius::test::get_transparent_execution_stats(*con);
-  auto inventory = sirius::op::scan::read_delete_inventory(*con->context, path, sid);
+  auto path   = inventory_fixture("empty");
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  auto inventory =
+    sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
   REQUIRE(inventory.inventory);
   CHECK(inventory.equality_count == 0);
   CHECK(inventory.inventory->entries.empty());
