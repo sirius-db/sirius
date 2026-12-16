@@ -87,7 +87,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Write one context holding an engine, a query group, a finished query, and its plan and worker.
+    /// Record a standalone query with one attempt and one worker plan.
     fn write_context(root: &Path) -> (Uuid, Uuid, Uuid) {
         let context = new_context(root);
         let mut engine = context.observer::<instrumentation::Engine>().handle();
@@ -99,23 +99,32 @@ mod tests {
         let query = context
             .observer::<instrumentation::Query>()
             .handle()
-            .init("select".into(), group.as_entity_ref())
-            .planning()
-            .executing()
-            .finished();
+            .received("select".into(), group.as_entity_ref())
+            .running();
+        let query_id = query.id();
+        let attempt = context
+            .observer::<instrumentation::QueryAttempt>()
+            .handle()
+            .created(query.as_entity_ref(), None, 1)
+            .executing();
+
         let mut worker = context.observer::<instrumentation::Worker>().handle();
         worker
             .init(engine.as_entity_ref(), "42".into(), "worker".into())
             .unwrap();
+        let worker_query = context
+            .observer::<instrumentation::WorkerQuery>()
+            .handle()
+            .init(attempt.as_entity_ref(), worker.as_entity_ref())
+            .planning();
         let mut plan = context.observer::<instrumentation::Plan>().handle();
-        plan.declaration(
-            query.as_entity_ref(),
-            "plan".into(),
-            vec![],
-            Some(worker.as_entity_ref()),
-        )
-        .unwrap();
-        (context.id(), engine.id(), query.id())
+        plan.declaration(worker_query.as_entity_ref(), "plan".into(), vec![])
+            .unwrap();
+
+        worker_query.executing().finished(true);
+        attempt.finished(true);
+        query.finished(true);
+        (context.id(), engine.id(), query_id)
     }
 
     fn write_worker_context(root: &Path, engine_id: Uuid) {
@@ -167,7 +176,10 @@ mod tests {
 
         crate::load_browser_service(&bytes).expect("analyzer accepts the generated bundle");
         let analyzer = SiriusUiAnalyzer::try_new(engine_id, events.into_iter()).unwrap();
-        assert_eq!(analyzer.query_bundle(query_id).unwrap().query_id, query_id);
+        let bundle = analyzer.query_bundle(query_id).unwrap();
+        assert_eq!(bundle.query_id, query_id);
+        let worker_id = bundle.plan_tree.worker.expect("plan belongs to a worker");
+        assert!(bundle.entities.workers.contains_key(&worker_id));
     }
 
     #[test]
