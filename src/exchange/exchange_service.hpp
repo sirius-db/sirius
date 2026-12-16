@@ -43,6 +43,8 @@ class inbound {
                         std::shared_ptr<cucascade::data_batch> data) = 0;
   /// Worker @p from will send no more.
   virtual void on_end(worker_t from) = 0;
+  /// Collectives can attach input estimates to the end marker.
+  virtual void on_end_with_estimate(worker_t from, input_estimate) { on_end(from); }
   /// The exchange failed. A batch callback already selected for delivery may still run
   /// concurrently or afterward. A throw is logged and goes no further, so the other receivers and
   /// the peers are still told; on attach() replay it goes to the caller instead.
@@ -91,7 +93,7 @@ class exchange_service {
             bool wait_for_room                  = true,
             std::optional<std::uint64_t> number = std::nullopt);
   /// @throws the exchange's error once it has failed.
-  void close(stream_id stream, worker_t to);
+  void close(stream_id stream, worker_t to, input_estimate input = {});
 
   /// See transport::wait_sent. True once shut down: the transport freed what it held.
   [[nodiscard]] bool wait_sent(distributed_query_id query, std::chrono::milliseconds timeout);
@@ -126,6 +128,7 @@ class exchange_service {
     worker_t from;
     std::uint64_t batch;
     std::shared_ptr<cucascade::data_batch> data;  // null: the end of `from`
+    input_estimate input{};
   };
 
   [[nodiscard]] std::shared_ptr<inbound> receiver_of(stream_id stream, held event);

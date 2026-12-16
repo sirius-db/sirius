@@ -31,9 +31,18 @@ static_assert(std::endian::native == std::endian::little, "exchange messages are
 //           n header bytes
 //   credit: u32 n | n x u32 frame
 //   end:    u64 stream | u64 batches
+//   end_with_estimate: end body | u64 local bytes, local rows, planner bytes, planner rows |
+//           u8 1 if observed rows follow, else 0 | u64 observed rows
 //   error:  utf-8 text to the end
 //   abort:  u64 query | utf-8 text to the end
-enum class kind : std::uint8_t { frame = 1, credit = 2, end = 3, error = 4, abort = 5 };
+enum class kind : std::uint8_t {
+  frame             = 1,
+  credit            = 2,
+  end               = 3,
+  error             = 4,
+  abort             = 5,
+  end_with_estimate = 6
+};
 
 template <typename T>
 void put(std::string& out, T value)
@@ -88,9 +97,18 @@ std::string encode(message const& m)
                           }
                         },
                         [&](end_message const& e) {
-                          put(out, kind::end);
+                          bool const estimated = e.input != input_estimate{};
+                          put(out, estimated ? kind::end_with_estimate : kind::end);
                           put(out, e.stream);
                           put(out, e.batches);
+                          if (estimated) {
+                            put(out, e.input.local.bytes);
+                            put(out, e.input.local.rows);
+                            put(out, e.input.planner.bytes);
+                            put(out, e.input.planner.rows);
+                            put(out, static_cast<std::uint8_t>(e.input.observed_rows.has_value()));
+                            if (e.input.observed_rows) { put(out, *e.input.observed_rows); }
+                          }
                         },
                         [&](abort_message const& a) {
                           put(out, kind::abort);
@@ -107,7 +125,8 @@ std::string encode(message const& m)
 
 message decode(std::string_view in)
 {
-  switch (take<kind>(in)) {
+  auto const type = take<kind>(in);
+  switch (type) {
     case kind::frame: {
       frame_message f;
       f.stream     = take<std::uint64_t>(in);
@@ -144,10 +163,22 @@ message decode(std::string_view in)
       require_end(in);
       return c;
     }
-    case kind::end: {
+    case kind::end:
+    case kind::end_with_estimate: {
       end_message e;
       e.stream  = take<std::uint64_t>(in);
       e.batches = take<std::uint64_t>(in);
+      if (type == kind::end_with_estimate) {
+        e.input.local.bytes   = take<std::uint64_t>(in);
+        e.input.local.rows    = take<std::uint64_t>(in);
+        e.input.planner.bytes = take<std::uint64_t>(in);
+        e.input.planner.rows  = take<std::uint64_t>(in);
+        auto const observed   = take<std::uint8_t>(in);
+        if (observed > 1) {
+          throw sirius::invalid_input_exception("exchange message: unknown estimate field");
+        }
+        if (observed == 1) { e.input.observed_rows = take<std::uint64_t>(in); }
+      }
       require_end(in);
       return e;
     }

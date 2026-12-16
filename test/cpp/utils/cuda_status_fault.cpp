@@ -76,12 +76,16 @@ thread_fault const* calling_thread_fault() noexcept
   return armed_fault ? &*armed_fault : nullptr;
 }
 
+// Whether this thread's unconsumed fault selects @p operation on @p stream, including skipped calls
+bool pending(int operation, cudaStream_t stream) noexcept
+{
+  return armed_fault && !armed_fault->consumed && armed_fault->operation == operation &&
+         (armed_fault->matching_stream == nullptr || armed_fault->matching_stream == stream);
+}
+
 cudaError_t take_status(int operation, cudaStream_t stream = nullptr)
 {
-  if (!armed_fault || armed_fault->consumed || armed_fault->operation != operation ||
-      (armed_fault->matching_stream != nullptr && armed_fault->matching_stream != stream)) {
-    return cudaSuccess;
-  }
+  if (!pending(operation, stream)) { return cudaSuccess; }
   if (armed_fault->skip != 0) {
     --armed_fault->skip;
     return cudaSuccess;
@@ -361,6 +365,7 @@ extern "C" CUresult __wrap_cuLaunchKernel(CUfunction function,
 extern "C" cudaError_t __real_cudaMemcpyAsync(
   void*, void const*, std::size_t, cudaMemcpyKind, cudaStream_t);
 extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
+extern "C" cudaError_t __real_cudaStreamQuery(cudaStream_t);
 extern "C" cudaError_t __real_cudaMemcpyPeerAsync(
   void*, int, void const*, int, std::size_t, cudaStream_t);
 extern "C" cudaError_t __real_cudaEventRecord(cudaEvent_t, cudaStream_t);
@@ -405,6 +410,17 @@ extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream)
   record_join(stream, real_status);
   if (real_status != cudaSuccess) { return real_status; }
   return take_status(sirius::test::scoped_cuda_status_fault::synchronize_stream, stream);
+}
+
+// A caller that waits only for a busy stream must still make every wait the fault counts.
+extern "C" cudaError_t __wrap_cudaStreamQuery(cudaStream_t stream)
+{
+  if (stream != nullptr &&
+      pending(sirius::test::scoped_cuda_status_fault::synchronize_stream, stream) &&
+      armed_fault->matching_stream == stream) {
+    return cudaErrorNotReady;
+  }
+  return __real_cudaStreamQuery(stream);
 }
 
 extern "C" cudaError_t __wrap_cudaMemcpyPeerAsync(void* dst,

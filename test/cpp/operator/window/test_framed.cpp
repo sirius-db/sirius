@@ -180,14 +180,22 @@ struct key_type {
   char const* name;
 };
 
+constexpr std::int32_t raw_temporal_inf = std::numeric_limits<std::int32_t>::max();
+
 // The SQL expression of the key from its raw INTEGER column `kraw`.
 std::string key_sql(key_kind kind)
 {
   switch (kind) {
     case key_kind::integer: return "kraw";
     case key_kind::decimal: return "CAST(kraw * 0.25 AS DECIMAL(9,2))";
-    case key_kind::date: return "DATE '1970-01-01' + kraw";
-    case key_kind::timestamp: return "TIMESTAMP '1970-01-01 00:00:00' + to_seconds(kraw)";
+    case key_kind::date:
+      return "CASE WHEN kraw = 2147483647 THEN DATE 'infinity' "
+             "WHEN kraw = -2147483647 THEN DATE '-infinity' "
+             "ELSE DATE '1970-01-01' + kraw END";
+    case key_kind::timestamp:
+      return "CASE WHEN kraw = 2147483647 THEN TIMESTAMP 'infinity' "
+             "WHEN kraw = -2147483647 THEN TIMESTAMP '-infinity' "
+             "ELSE TIMESTAMP '1970-01-01 00:00:00' + to_seconds(kraw) END";
   }
   return "";
 }
@@ -232,10 +240,18 @@ std::unique_ptr<cudf::column> key_column(key_kind kind,
     case key_kind::date:
       return column(raw, cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, stream, mr);
     case key_kind::timestamp: {
+      constexpr auto ts_inf = std::numeric_limits<std::int64_t>::max();
       std::vector<std::optional<std::int64_t>> micros;
       for (auto const& r : raw) {
-        micros.push_back(r ? std::optional<std::int64_t>{std::int64_t{*r} * 1'000'000}
-                           : std::nullopt);
+        if (!r) {
+          micros.push_back(std::nullopt);
+        } else if (*r == raw_temporal_inf) {
+          micros.push_back(ts_inf);
+        } else if (*r == -raw_temporal_inf) {
+          micros.push_back(-ts_inf);
+        } else {
+          micros.push_back(std::int64_t{*r} * 1'000'000);
+        }
       }
       return column(micros, cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, stream, mr);
     }
@@ -293,8 +309,6 @@ std::vector<sql_frame> comparison_frames(key_kind kind)
      range(preceding_range(offset_units(kind, 3)), frame_current_row{})},
     {"RANGE BETWEEN CURRENT ROW AND " + off(2) + " FOLLOWING",
      range(frame_current_row{}, following_range(offset_units(kind, 2)))},
-    {"RANGE BETWEEN UNBOUNDED PRECEDING AND " + off(1) + " PRECEDING",
-     range(frame_unbounded{}, preceding_range(offset_units(kind, 1)))},
     {"RANGE BETWEEN " + off(1) + " FOLLOWING AND UNBOUNDED FOLLOWING",
      range(following_range(offset_units(kind, 1)), frame_unbounded{})},
     {"RANGE BETWEEN " + off(3) + " PRECEDING AND " + off(1) + " PRECEDING",
@@ -399,7 +413,17 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
     row r;
     if (keyed && pick(0, 19) != 0) { r.g = pick(0, 6); }
     if (keyed && i >= 236) { r.g = 100 + i; }  // Groups of one row.
-    if (pick(0, 9) != 0) { r.k = pick(-12, 12); }
+    if (pick(0, 9) != 0) {
+      auto const inf_draw =
+        (key.kind == key_kind::date || key.kind == key_kind::timestamp) ? pick(0, 11) : -1;
+      if (inf_draw == 0) {
+        r.k = -raw_temporal_inf;
+      } else if (inf_draw == 1) {
+        r.k = raw_temporal_inf;
+      } else {
+        r.k = pick(-12, 12);
+      }
+    }
     r.k2 = pick(0, 2);
     if (pick(0, 6) != 0) {
       r.v = pick(0, 9) == 0 ? std::int64_t{pick(-9, 9)} << 50 : pick(-99, 99);
@@ -494,12 +518,67 @@ TEST_CASE("framed evaluator matches DuckDB over ROWS and RANGE frames", "[window
 
   SECTION("one order key")
   {
+    window_order const order{{1}, {cudf_direction}, {cudf_nulls}};
     // ROWS frames over tied keys depend on the order of the peers, so DuckDB breaks ties by
     // position, which is the evaluator's row order.
-    run({{1}, {cudf_direction}, {cudf_nulls}},
-        comparison_frames(key.kind),
-        "k" + direction,
-        "k" + direction + ", pos");
+    run(order, comparison_frames(key.kind), "k" + direction, "k" + direction + ", pos");
+
+    // Check this frame by row membership. DuckDB v2.0.1 can seed its PRECEDING end-bound search
+    // from an uninitialized VALID_END slot and truncate an infinity peer group.
+    INFO("RANGE BETWEEN UNBOUNDED PRECEDING AND " << offset_sql(key.kind, 1) << " PRECEDING");
+    auto const frame  = range(frame_unbounded{}, preceding_range(offset_units(key.kind, 1)));
+    auto const result = evaluate_framed_window(input.view(),
+                                               group_columns,
+                                               order,
+                                               {{function::sum, 3, frame},
+                                                {function::avg, 3, frame},
+                                                {function::count, 3, frame},
+                                                {function::count_star, 3, frame},
+                                                {function::min, 3, frame},
+                                                {function::max, 3, frame}},
+                                               stream,
+                                               mr);
+    std::vector<std::optional<__int128_t>> sums;
+    std::vector<std::optional<double>> averages;
+    std::vector<std::optional<std::int64_t>> counts, row_counts, minima, maxima;
+    for (auto const& current : data) {
+      // The offset is one raw key unit. Infinite keys retain their value under an offset.
+      auto end = current.k;
+      if (end && *end != -raw_temporal_inf && *end != raw_temporal_inf) {
+        *end += descending ? 1 : -1;
+      }
+      std::int64_t count = 0, row_count = 0;
+      __int128_t sum = 0;
+      std::optional<std::int64_t> minimum, maximum;
+      for (auto const& candidate : data) {
+        if (candidate.g != current.g) { continue; }
+        auto const& k       = candidate.k;
+        bool const included = !end ? (!k || !nulls_first)
+                              : !k ? nulls_first
+                                   : (descending ? *k >= *end : *k <= *end);
+        if (!included) { continue; }
+        ++row_count;
+        if (auto const value = candidate.v) {
+          ++count;
+          sum += *value;
+          minimum = std::min(minimum.value_or(*value), *value);
+          maximum = std::max(maximum.value_or(*value), *value);
+        }
+      }
+      sums.push_back(count ? std::optional{sum} : std::nullopt);
+      averages.push_back(count ? std::optional{static_cast<double>(sum) / count} : std::nullopt);
+      counts.push_back(count);
+      row_counts.push_back(row_count);
+      minima.push_back(minimum);
+      maxima.push_back(maximum);
+    }
+    auto const output = result->view();
+    check_column(output.column(0), sums, stream);
+    check_column(output.column(1), averages, stream);
+    check_column(output.column(2), counts, stream);
+    check_column(output.column(3), row_counts, stream);
+    check_column(output.column(4), minima, stream);
+    check_column(output.column(5), maxima, stream);
   }
   SECTION("two order keys")
   {
@@ -825,6 +904,28 @@ TEST_CASE("framed window plan shares work and is decided from types alone", "[wi
           types, {0}, ascending({1}), {{function::sum, 3, offset}})) == columns{3, 1});
   CHECK(sirius::op::logical_type_columns(sirius::op::plan_framed_window(
           types, {0}, ascending({1}), {{function::sum, 3, running}})) == columns{3});
+  // Sparse, reordered, and repeated input column references are compacted in one pass.
+  {
+    std::vector<cudf::data_type> const wide_types{cudf::data_type{type_id::FLOAT64},
+                                                  cudf::data_type{type_id::INT32},
+                                                  cudf::data_type{type_id::INT32},
+                                                  cudf::data_type{type_id::STRING},
+                                                  cudf::data_type{type_id::INT32},
+                                                  cudf::data_type{type_id::DECIMAL128, -2}};
+    auto const sparse =
+      sirius::op::plan_framed_window(wide_types,
+                                     {4, 4},
+                                     ascending({2}),
+                                     {{function::sum, 2, offset}, {function::sum, 5, running}});
+    CHECK(sparse.input_columns == columns{4, 2, 5});
+    CHECK(sparse.group_columns == columns{0, 0});
+    CHECK(sparse.order.columns == columns{1});
+    CHECK(sparse.argument_columns == columns{1, 2});
+    CHECK(sparse.input_group_columns() == columns{4, 4});
+    CHECK(sparse.input_order().columns == columns{2});
+    CHECK(sirius::op::active_logical_type_columns(sparse) == columns{1, 2});
+    CHECK(sirius::op::logical_type_columns(sparse) == columns{2, 5});
+  }
   // Huge ROWS offsets are clamped so that cuDF's bound arithmetic cannot overflow.
   auto const huge = sirius::op::plan_framed_window(
     types,
@@ -927,4 +1028,34 @@ TEST_CASE("framed evaluator rejects invalid requests", "[window][framed][gpu]")
                            {{function::sum, 1, range(preceding_range(127), following_range(127))}},
                            stream,
                            mr));
+}
+
+TEST_CASE("framed evaluator isolates temporal infinities from extreme finite dates",
+          "[window][framed][gpu]")
+{
+  rmm::cuda_stream owning_stream;
+  auto stream          = static_cast<::cuda::stream_ref>(owning_stream);
+  auto mr              = cudf::get_current_device_resource_ref();
+  constexpr auto inf   = std::numeric_limits<std::int32_t>::max();
+  auto const date_type = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
+  auto dates =
+    column<std::int32_t>({-inf, -inf, -inf + 1, inf - 1, inf, inf}, date_type, stream, mr);
+  auto vals =
+    column<std::int32_t>({1, 2, 4, 8, 16, 32}, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+  auto result = evaluate_framed_window(
+    cudf::table_view{{dates->view(), vals->view()}},
+    {},
+    ascending({0}),
+    {{function::count_star, 1, range(frame_current_row{}, following_range(2))},
+     {function::count_star, 1, range(preceding_range(2), frame_current_row{})},
+     {function::sum, 1, range(following_range(1), following_range(2))},
+     {function::sum, 1, range(following_range(2), following_range(1))}},
+    stream,
+    mr);
+  // -inf + 2 == -inf does not reach -inf + 1; +inf - 2 == +inf does not reach +inf - 1.
+  check_column<std::int64_t>(result->view().column(0), {2, 2, 1, 3, 2, 2}, stream);
+  check_column<std::int64_t>(result->view().column(1), {2, 2, 3, 1, 2, 2}, stream);
+  check_column<__int128_t>(result->view().column(2), {3, 3, std::nullopt, 48, 48, 48}, stream);
+  check_column<__int128_t>(
+    result->view().column(3), {3, 3, std::nullopt, std::nullopt, 48, 48}, stream);
 }

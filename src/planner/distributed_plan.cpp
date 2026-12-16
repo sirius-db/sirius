@@ -393,7 +393,10 @@ struct rewriter {
       // A join-edge dynamic filter: its filter holds every worker's keys (see HASH_JOIN).
       case T::DYNAMIC_FILTER:
       // A partial aggregate keeps its input's placement; its merge above decides the exchange.
-      case T::HASH_GROUP_BY: return visit(node.children[0]);
+      case T::HASH_GROUP_BY:
+      // COPY ... (FORMAT sirius_discard): each worker drops the rows it holds and counts them; the
+      // SUM above the sink gathers the counts.
+      case T::DISCARD_SINK: return visit(node.children[0]);
 
       case T::HASH_JOIN: {
         // Both sides are CONCAT → PARTITION → input.
@@ -579,10 +582,11 @@ struct rewriter {
         install_sort_boundaries(sample, *sink, service, stream(), *gpu);
         sample.set_query_lifecycle(*lifecycle);
         // A worker that has its boundaries sends at once, to workers that may not have theirs yet:
-        // SORT_PARTITION gets those rows only once this worker's boundaries are made.
+        // SORT_PARTITION gets those rows only once this worker's layout is ready, the flag it
+        // checks a batch against.
         expect(*partition.children[0], T::EXCHANGE_SOURCE)
           .Cast<op::sirius_physical_exchange_source>()
-          .hold_until([&sample] { return sample.boundaries_computed(); });
+          .hold_until([layout = sample.range_layout()] { return layout->ready(); });
         return placement::ranged;
       }
 
@@ -1253,16 +1257,17 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              cucascade::memory::memory_space& gpu,
                              std::uint64_t sort_sample_bytes)
 {
-  sample.set_cross_worker_boundaries(std::make_shared<op::sample_all_gather_boundaries>(
-                                       std::move(service),
-                                       stream,
-                                       gpu,
-                                       sink.spec().column_order,
-                                       sink.spec().null_precedence,
-                                       [&sink](auto boundaries, auto fractions) {
-                                         sink.set_range_boundaries(std::move(boundaries),
-                                                                   std::move(fractions));
-                                       }),
-                                     sort_sample_bytes);
+  // The sample writes the exchange boundaries into its layout, where the sink reads them.
+  sink.set_range_layout(sample.range_layout());
+  auto boundaries = std::make_shared<op::sample_all_gather_boundaries>(
+    std::move(service),
+    stream,
+    gpu,
+    sink.spec().column_order,
+    sink.spec().null_precedence,
+    [layout = sample.range_layout()](auto made, auto fractions) {
+      layout->set_exchange_boundaries(std::move(made), std::move(fractions));
+    });
+  sample.set_cross_worker_boundaries(std::move(boundaries), sort_sample_bytes);
 }
 }  // namespace sirius::planner

@@ -30,6 +30,7 @@
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
 #include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_window.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "pipeline/repository_wiring.hpp"
@@ -172,7 +173,6 @@ TEST_CASE("whole-partition window planning rejects unsupported bound semantics",
 {
   window_fixture fixture;
   auto const expression = GENERATE(
-    "sum(v) OVER (ORDER BY p)",
     "sum(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
     "sum(v) OVER (ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING)",
     "sum(v) OVER (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
@@ -252,10 +252,9 @@ TEST_CASE("whole-partition window planner activates only admitted windows",
           "[planner][window_plan]")
 {
   window_fixture fixture;
-  auto logical = fixture.bind("SELECT sum(v) OVER (ORDER BY p) FROM w");
+  auto logical = fixture.bind("SELECT lag(v) OVER (ORDER BY p) FROM w");
   sirius::planner::sirius_physical_plan_generator generator(*fixture.con.context);
-  REQUIRE_THROWS_WITH(generator.create_plan(std::move(logical)),
-                      Catch::Matchers::ContainsSubstring("framed window without PARTITION BY"));
+  REQUIRE_THROWS_AS(generator.create_plan(std::move(logical)), duckdb::NotImplementedException);
   logical       = fixture.bind("SELECT sum(v) OVER () FROM (VALUES (1),(2)) t(v)");
   auto physical = generator.create_plan(std::move(logical));
   auto find     = [](auto&& self, sirius::op::sirius_physical_operator& op) -> bool {
@@ -469,12 +468,6 @@ TEST_CASE("running aggregate planning rejects unsupported shapes", "[planner][wi
   window_fixture fixture;
   std::string const frame = " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
   auto const expression   = GENERATE_COPY(
-    // Without PARTITION BY, a frame or function the running evaluator does not take has no other
-    // GPU evaluator.
-    std::string("sum(v) OVER (ORDER BY q)"),
-    std::string("sum(v) OVER (ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
-    "avg(v) OVER (ORDER BY q" + frame + ")",
-    "max(s) OVER (ORDER BY q" + frame + ")",
     "sum(v::UBIGINT) OVER (PARTITION BY p ORDER BY q" + frame + ")",
     "sum(DISTINCT v) OVER (PARTITION BY p ORDER BY q" + frame + ")",
     "sum(v) FILTER (WHERE v > 0) OVER (PARTITION BY p ORDER BY q" + frame + ")",
@@ -501,6 +494,8 @@ TEST_CASE("ordered aggregates the running evaluator does not take are framed",
   auto const expression   = GENERATE_COPY(
     // The default frame is a RANGE frame, where peers share a result.
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q)"),
+    std::string("sum(v) OVER (ORDER BY q)"),
+    std::string("sum(v) OVER (ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN UNBOUNDED PRECEDING AND "
                   "CURRENT ROW)"),
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
@@ -508,9 +503,12 @@ TEST_CASE("ordered aggregates the running evaluator does not take are framed",
                   "FOLLOWING)"),
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
                   "FOLLOWING)"),
-    // The running evaluator takes neither AVG nor a string MIN or MAX.
+    // The running evaluator takes neither AVG nor a string MIN or MAX, with or without PARTITION
+    // BY.
     "avg(v) OVER (PARTITION BY p ORDER BY q" + frame + ")",
-    "max(s) OVER (PARTITION BY p ORDER BY q" + frame + ")");
+    "avg(v) OVER (ORDER BY q" + frame + ")",
+    "max(s) OVER (PARTITION BY p ORDER BY q" + frame + ")",
+    "max(s) OVER (ORDER BY q" + frame + ")");
   INFO(expression);
   auto logical = fixture.bind("SELECT " + expression + " FROM w", true);
   auto plan    = plan_window(find_window(*logical));
@@ -908,7 +906,8 @@ TEST_CASE("framed window planning records the frame of each aggregate", "[planne
   CHECK(plan.order.nulls[0] ==
         to_cudf_null_order(duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_FIRST));
   REQUIRE(plan.framed_plan);
-  CHECK(plan.framed_plan->group_columns ==
+  CHECK(plan.framed_plan->group_columns == std::vector<cudf::size_type>{0});
+  CHECK(plan.framed_plan->input_group_columns() ==
         std::vector<cudf::size_type>{static_cast<cudf::size_type>(plan.partition_slots[0])});
 }
 
@@ -937,14 +936,22 @@ TEST_CASE("framed window planning rejects unsupported frames", "[planner][window
 {
   window_fixture fixture;
   auto const expression =
-    GENERATE("sum(v) OVER (ORDER BY q ROWS 1 PRECEDING)",
-             "sum(v) OVER (ORDER BY q)",
-             "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN v PRECEDING AND CURRENT ROW)",
+    GENERATE("sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN v PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN -1 PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN v PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN -1 PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY f RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY q::UBIGINT RANGE BETWEEN 1 PRECEDING AND "
+             "CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY wide RANGE BETWEEN 0.125 PRECEDING AND CURRENT "
+             "ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP '2020-01-01' RANGE BETWEEN INTERVAL "
+             "'1 month' PRECEDING AND CURRENT ROW)",
+             "sum(v) OVER (PARTITION BY p ORDER BY TIMESTAMP_NS '2020-01-01' RANGE BETWEEN "
+             "INTERVAL '500000 days' PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW "
              "EXCLUDE CURRENT ROW)",
-             "sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(DISTINCT v) OVER (PARTITION BY p ORDER BY q)",
              // A frame sum of DECIMAL128 values can wrap its accumulator undetected.
@@ -1129,10 +1136,20 @@ TEST_CASE("framed window adapter rejects invalid construction", "[window_adapter
       {{aggregate_id::count, 1, default_window_frame()}});
   };
   CHECK_NOTHROW(sirius_physical_window(output, prepared, 2, plan({0}), 1));
+  CHECK_NOTHROW(
+    sirius_physical_window(output, prepared, 2, plan({}), 1, framed_cut_mode::full_key));
   SECTION("no partition columns")
   {
     CHECK_THROWS_AS(sirius_physical_window(output, prepared, 2, plan({}), 1),
                     std::invalid_argument);
+  }
+  SECTION("no sort keys in full-key mode")
+  {
+    auto unordered = plan_framed_window(
+      {native, native}, {}, window_order{}, {{aggregate_id::count, 1, default_window_frame()}});
+    CHECK_THROWS_AS(
+      sirius_physical_window(output, prepared, 2, unordered, 1, framed_cut_mode::full_key),
+      std::invalid_argument);
   }
   SECTION("an output schema that does not match the prepared input")
   {
@@ -1162,4 +1179,232 @@ TEST_CASE("framed window offsets must be folded to constants", "[planner][window
   REQUIRE(plan.framed.size() == 1);
   CHECK(plan.framed[0].frame.start ==
         sirius::op::frame_bound{sirius::op::frame_row_offset{2, true}});
+}
+
+TEST_CASE("full-key framed window exchange covers unpartitioned and partitioned plans",
+          "[planner][window_plan][window_input_plan]")
+{
+  using namespace sirius::op;
+  window_fixture fixture;
+  auto const partitioned = GENERATE(false, true);
+  std::string const sql =
+    partitioned
+      ? "SELECT sum(v) OVER (PARTITION BY p ORDER BY q DESC ROWS 1 PRECEDING),"
+        "count(*) OVER (PARTITION BY p ORDER BY q DESC) FROM (VALUES (1,2,3)) w(p,q,v)"
+      : "SELECT sum(v) OVER (ORDER BY q DESC ROWS 1 PRECEDING),"
+        "avg(v) OVER (ORDER BY q DESC ROWS UNBOUNDED PRECEDING) FROM (VALUES (1,2,3)) w(p,q,v)";
+  INFO(sql);
+
+  auto logical = fixture.bind(sql, true);
+  if (!partitioned) {
+    CHECK_THROWS_WITH(plan_window(find_window(*logical), /*allow_full_key_cuts=*/false),
+                      Catch::Matchers::ContainsSubstring("framed window without PARTITION BY"));
+  } else {
+    CHECK(plan_window(find_window(*logical), /*allow_full_key_cuts=*/false).cut_mode ==
+          framed_cut_mode::partition_keys);
+  }
+
+  auto const bound = plan_window(find_window(*logical));
+  CHECK(bound.kind == window_kind::framed);
+  CHECK(bound.cut_mode == framed_cut_mode::full_key);
+  CHECK(bound.partition_slots.size() == (partitioned ? 1U : 0U));
+  REQUIRE(bound.order.columns.size() == 1);
+
+  sirius::planner::sirius_physical_plan_generator generator(*fixture.con.context);
+  auto physical = generator.create_plan(std::move(logical));
+  auto root = duckdb::make_uniq<sirius_physical_passthrough_sink>(physical->types, 1, "default");
+  root->children.push_back(std::move(physical));
+  sirius::planner::sirius_physical_plan_generator::set_parent_ops(*root, nullptr);
+
+  auto find_window_op = [](auto&& self, sirius_physical_operator& op) -> sirius_physical_window* {
+    if (op.type == SiriusPhysicalOperatorType::WINDOW) {
+      return &op.Cast<sirius_physical_window>();
+    }
+    for (auto& child : op.children) {
+      if (auto* found = self(self, *child)) { return found; }
+    }
+    return nullptr;
+  };
+  auto* window = find_window_op(find_window_op, *root);
+  REQUIRE(window != nullptr);
+  CHECK(window->input_exchange() == window_exchange::sorted_full_key);
+  CHECK(window->partition_columns().size() == (partitioned ? 1U : 0U));
+
+  REQUIRE(window->children.size() == 1);
+  auto* slicer = window->children[0].get();
+  REQUIRE(slicer->type == SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE);
+  CHECK(slicer->is_source());
+  CHECK(slicer->is_sink());
+  CHECK(window->input_barrier_for(*slicer) == MemoryBarrierType::FULL);
+
+  REQUIRE(slicer->children.size() == 1);
+  auto* index_op = slicer->children[0].get();
+  REQUIRE(index_op->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  CHECK_FALSE(index_op->is_source());
+  CHECK(index_op->is_sink());
+  CHECK(slicer->input_barrier_for(*index_op) == MemoryBarrierType::FULL);
+
+  REQUIRE(index_op->children.size() == 1);
+  auto* merge = index_op->children[0].get();
+  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
+  CHECK_FALSE(merge->is_sink());
+  CHECK(merge->is_source());
+
+  auto* partition = merge->children[0].get();
+  REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
+  auto& sample = partition->children[0]->Cast<sirius_physical_sort_sample>();
+  CHECK(sample.split_equal_keys() == split_equal_keys::yes);
+  CHECK(sample.boundary_key_count() == (partitioned ? 2U : 1U));
+  CHECK(sample.orders.size() == (partitioned ? 2U : 1U));
+
+  sirius::pipeline::pipeline_build_context context{nullptr};
+  sirius::pipeline::sirius_pipeline_build_state state;
+  auto meta = std::make_shared<sirius::pipeline::sirius_meta_pipeline>(context, state, nullptr);
+  meta->build(*root);
+  meta->ready();
+  sirius::pipeline::sirius_pipeline_converter converter(context);
+  auto converted = converter.convert(*meta);
+  sirius::pipeline::assign_operator_ids(converted.scheduled_pipelines);
+  cucascade::shared_data_repository_manager repositories;
+  sirius::pipeline::materialize_repository_wiring(converted.repository_wirings, repositories);
+
+  auto* port = window->get_port("default");
+  REQUIRE(port != nullptr);
+  CHECK(port->type == MemoryBarrierType::FULL);
+  REQUIRE(port->src_pipeline != nullptr);
+  CHECK(port->src_pipeline->get_source().get() == slicer);
+  CHECK(port->src_pipeline->get_sink().get() == slicer);
+
+  auto* slice_port = slicer->get_port("default");
+  REQUIRE(slice_port != nullptr);
+  CHECK(slice_port->type == MemoryBarrierType::FULL);
+  REQUIRE(slice_port->src_pipeline != nullptr);
+  // MERGE_SORT and WINDOW_INDEX fuse into a single pipeline with MERGE_SORT at source and
+  // WINDOW_INDEX at sink.
+  CHECK(slice_port->src_pipeline->get_source().get() == merge);
+  CHECK(slice_port->src_pipeline->get_sink().get() == index_op);
+  auto const hint = window->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  CHECK(hint->hint == TaskCreationHint::WAITING_FOR_INPUT_DATA);
+}
+
+TEST_CASE("window sort exchange validates full-key and prefix-cut invariants",
+          "[planner][window_input_plan]")
+{
+  using namespace sirius::op;
+  duckdb::vector<sirius::logical_type> const types{
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::INTEGER)};
+  auto child = [&] { return duckdb::make_uniq<sirius_physical_dummy_scan>(types, 4); };
+  window_order const order{{1}, {cudf::order::ASCENDING}, {cudf::null_order::BEFORE}};
+
+  CHECK_THROWS_AS(
+    sirius::planner::build_window_sort_exchange(
+      child(), {}, order, 4, sirius::planner::sort_exchange_options{split_equal_keys::no}),
+    std::invalid_argument);
+  CHECK_THROWS_AS(sirius::planner::build_window_sort_exchange(
+                    child(),
+                    {},
+                    window_order{},
+                    4,
+                    sirius::planner::sort_exchange_options{split_equal_keys::yes}),
+                  std::invalid_argument);
+
+  sirius::planner::sort_exchange_options short_prefix{split_equal_keys::yes};
+  short_prefix.boundary_key_count = 1;
+  CHECK_THROWS_AS(sirius::planner::build_window_sort_exchange(child(), {0}, order, 4, short_prefix),
+                  std::invalid_argument);
+
+  auto unpartitioned = sirius::planner::build_window_sort_exchange(
+    child(), {}, order, 4, sirius::planner::sort_exchange_options{split_equal_keys::yes});
+  REQUIRE(unpartitioned->type == SiriusPhysicalOperatorType::MERGE_SORT);
+}
+
+TEST_CASE("framed window planning translates constant RANGE offsets across types and scales",
+          "[planner][window_plan]")
+{
+  using namespace sirius::op;
+  window_fixture fixture;
+  REQUIRE_FALSE(
+    fixture.con.Query("CREATE TABLE wt(dt DATE, ts TIMESTAMP, ts_ns TIMESTAMP_NS, v INTEGER)")
+      ->HasError());
+
+  struct expected_case {
+    std::string sql;
+    __int128_t start_delta;
+    bool start_preceding;
+    __int128_t end_delta;
+    bool end_preceding;
+  };
+  std::vector<expected_case> const cases{
+    // Integer ASC/DESC and zero offsets (exercising DuckDB's +/- 0 simplification).
+    {"SELECT sum(v) OVER (ORDER BY q RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING) FROM w",
+     3,
+     true,
+     2,
+     false},
+    {"SELECT sum(v) OVER (ORDER BY q DESC NULLS FIRST RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING) "
+     "FROM w",
+     0,
+     true,
+     0,
+     false},
+    // Reversed bounds.
+    {"SELECT sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN 1 PRECEDING AND 4 PRECEDING) "
+     "FROM w",
+     1,
+     true,
+     4,
+     true},
+    // Decimal with mixed endpoint scales (`d` is DECIMAL(18,2), `0.5` is scale 1, `0.125` is
+    // scale 3 -> common key scale is 3, so `0.5` scales to 500 and `0.125` to 125).
+    {"SELECT sum(v) OVER (ORDER BY d RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING) FROM w",
+     500,
+     true,
+     125,
+     false},
+    // DATE with integer days, and DATE mixed with INTERVAL (widened to TIMESTAMP microseconds).
+    {"SELECT sum(v) OVER (ORDER BY dt RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM wt",
+     2,
+     true,
+     1,
+     false},
+    {"SELECT sum(v) OVER (ORDER BY dt RANGE BETWEEN 2 PRECEDING AND INTERVAL 12 HOUR FOLLOWING) "
+     "FROM wt",
+     __int128_t{2} * 86'400'000'000LL,
+     true,
+     __int128_t{12} * 3'600'000'000LL,
+     false},
+    // TIMESTAMP_NS column with sub-second interval.
+    {"SELECT sum(v) OVER (ORDER BY ts_ns RANGE BETWEEN INTERVAL '250 milliseconds' PRECEDING AND "
+     "INTERVAL '2 seconds' FOLLOWING) FROM wt",
+     250'000'000LL,
+     true,
+     2'000'000'000LL,
+     false},
+  };
+
+  for (auto const& c : cases) {
+    INFO(c.sql);
+    auto logical   = fixture.bind(c.sql, true);
+    auto const out = plan_window(find_window(*logical));
+    CHECK(out.kind == window_kind::framed);
+    CHECK(out.cut_mode == framed_cut_mode::full_key);
+    REQUIRE(out.framed.size() == 1);
+    CHECK(out.framed[0].frame.unit == frame_unit::range);
+    CHECK(out.framed[0].frame.start ==
+          frame_bound{frame_range_offset{c.start_delta, c.start_preceding}});
+    CHECK(out.framed[0].frame.end == frame_bound{frame_range_offset{c.end_delta, c.end_preceding}});
+  }
+
+  // Also verify statistics-narrowed DECIMAL(18,2) RANGE offsets after INSERT populates stats.
+  REQUIRE_FALSE(fixture.con.Query("INSERT INTO w(d,v) VALUES (0.25,10),(1.50,20)")->HasError());
+  auto stats_logical = fixture.bind(
+    "SELECT avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 "
+    "FOLLOWING) FROM w",
+    true);
+  auto const stats_plan = plan_window(find_window(*stats_logical));
+  REQUIRE(stats_plan.framed.size() == 1);
+  CHECK(stats_plan.framed[0].frame.start == frame_bound{frame_range_offset{500, true}});
+  CHECK(stats_plan.framed[0].frame.end == frame_bound{frame_range_offset{125, false}});
 }
