@@ -9,6 +9,11 @@ acceptance of the native GPU path.
 
 ## Pinned source build
 
+The source recipe below is historical. Both current DuckDB gitlinks point
+to `8d78114e90`. The recipe targets `d54cbbe3df`, so its compatibility check
+stops before downloading anything. A matching, requalified recipe is needed
+for this build. The CPU harness and route replay below work independently.
+
 The optional native suite builds `paimon.duckdb_extension` from source before
 reading the corpus. It needs no hosted Paimon binary or community installation.
 `source-build.json` pins the extension, native reader and DuckDB source archives
@@ -51,8 +56,9 @@ other merge engines, remote storage, and statement-bound snapshot guarantees.
 
 ## Manual checks and reading
 
-Native CPU conformance requires a manual build and run. The Check workflow runs
-the standard-library harness tests in its existing lint job.
+Native CPU conformance requires a manual build and run. The Check workflow selects
+the standard-library harness tests in its lint job and the C++ replay in
+the stable x64 GCC release build. Neither selection runs the installed pair.
 
 The standard-library harness tests require Git and Python 3.11 or later; Python 3.12
 is recommended. They need no native build, extension, GPU, external network, or corpus
@@ -102,10 +108,11 @@ pixi run --locked python3 -m unittest discover \
 ### SDK-to-Arrow reference and forced-CPU pair
 
 These Catch2 cases depend on the [binding and execution integration](https://github.com/sirius-db/sirius/issues/2212).
-The default build does not provide those cases. The launcher reports the
+This checkout alone lacks the provider and scan adapter headers. Setting
+`SIRIUS_ENABLE_PAIMON_SDK` alone cannot supply them. The launcher reports the
 reference result separately and always marks direct decode as `NOT RUN`.
 
-Use a Linux SDK-ON `sirius_unittest` with the ordinary Paimon GPU path available,
+Use an SDK-enabled Linux `sirius_unittest` with the ordinary Paimon GPU path available,
 a matching Paimon extension and SDK modules, and one reserved GPU. Set the
 following variables to absolute, canonical paths before launching the pair:
 
@@ -162,7 +169,8 @@ uses `duckdb_host` and must reside in the launched test ELF. Use `paimon_sdk`
 for a shared SDK and use its backend's artifact key for an embedded SDK. A
 separate SDK module such as `sdk_avro` uses its own artifact key. Modules
 embedded with the SDK use its containing backend's key.
-The runtime observer attributes the actual roles and records `runtime-identity.json`
+The runtime observer is an additional prerequisite for module checks.
+This checkout only validates its output. The observer must record `runtime-identity.json`
 and raw Linux `runtime-maps.txt` beside each statement's `result.txt`. The JSON
 contains the measured `pid`, the `binary_sha256` from `/proc/self/exe`,
 `maps_sha256` and `images`
