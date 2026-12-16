@@ -44,10 +44,10 @@ namespace sirius::compression {
  * and destroys every cursor; they are rebuilt as columns are requested. Destroying the state
  * waits for the last read too.
  *
- * Keep a state for one task, not across tasks. A caller that reads on a new stream per task (the
- * windowed merger) gets nothing from an older state but its parsed header: the first read of the
- * task blocks until the previous task's reads have run and rebuilds every cursor (their prefix
- * loads and dictionary keys included).
+ * Keep a state for one task, not across tasks. A caller that reads on a new stream per task gets
+ * nothing from an older state but its parsed header: the first read of the task blocks until the
+ * previous task's reads have run and rebuilds every cursor (their prefix loads and dictionary
+ * keys included). The windowed merger drops its states when a task's run() returns.
  *
  * The state owns a share of the batch's backing store (through `payload`, see
  * compressed_payload_sources.hpp), on top of the device memory of its cursors. While the state

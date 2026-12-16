@@ -721,6 +721,86 @@ TEST_CASE("windowed_merger drops its HOST windows when a run() fails or the curs
   CHECK(all_exhausted(f.cursors));
 }
 
+namespace {
+
+/// A reader state that counts the states alive.
+struct counted_reader_state final : cucascade::row_range_reader_state {
+  explicit counted_reader_state(std::atomic<int>& live) : _live(live) { _live.fetch_add(1); }
+  ~counted_reader_state() override { _live.fetch_sub(1); }
+  counted_reader_state(const counted_reader_state&)            = delete;
+  counted_reader_state& operator=(const counted_reader_state&) = delete;
+
+ private:
+  std::atomic<int>& _live;
+};
+
+}  // namespace
+
+TEST_CASE("windowed_merger keeps no reader state from one run() to the next", "[windowed_merger]")
+{
+  const auto keys = ascending_key();
+  host_merge_fixture f;
+  f.add_host_run(random_rows(2000, 100000, 0, 221)->view(), keys);
+  f.add_host_run(random_rows(1500, 100000, 10000, 222)->view(), keys);
+  auto expected = expected_full_sort(f.runs, keys);
+
+  // The host reader behind one that leaves a state in the caller's slot, as the reader of a
+  // compressed batch does. That state owns a share of the batch's backing store.
+  std::atomic<int> live{0};
+  int built = 0;
+  cucascade::row_range_reader_registry readers;
+  readers.register_reader<cucascade::host_data_representation>(
+    [&](const cucascade::idata_representation& source,
+        const cucascade::row_range_request& request,
+        std::span<cucascade::column_destination> dst,
+        ::cuda::stream_ref stream,
+        cucascade::memory::reservation* scratch,
+        std::unique_ptr<cucascade::row_range_reader_state>* state) {
+      if (state != nullptr && *state == nullptr) {
+        *state = std::make_unique<counted_reader_state>(live);
+        ++built;
+      }
+      return sirius::row_range_reader_registry::get().read(source, request, dst, stream, scratch);
+    });
+  f.cursors = make_cursors(f.runs);
+  // One round per run().
+  windowed_merger merger(run_batches(f.runs),
+                         f.cursors,
+                         kTwoCols,
+                         kTwoInt64,
+                         keys,
+                         {.window_rows = 256, .output_target_bytes = 1},
+                         readers,
+                         *f.memory.gpu0,
+                         reference_bounded_merge);
+  merge_round_stats stats;
+
+  auto first = merger.run(f.stream, f.mr(), &stats);
+  REQUIRE(first->num_rows() > 0);
+  REQUIRE_FALSE(all_exhausted(f.cursors));
+  // Both runs were read through the reader, and neither state outlived the call.
+  CHECK(built == 2);
+  CHECK(live.load() == 0);
+
+  // The rows the first call read and did not emit are still in the windows: nothing is read
+  // twice, and every later call that refills builds a state of its own.
+  std::vector<std::unique_ptr<cudf::table>> chunks;
+  chunks.push_back(std::move(first));
+  while (!all_exhausted(f.cursors)) {
+    REQUIRE(chunks.size() < 1000);
+    chunks.push_back(merger.run(f.stream, f.mr(), &stats));
+    CHECK(live.load() == 0);
+  }
+  std::vector<cudf::table_view> views;
+  for (const auto& chunk : chunks) {
+    views.push_back(chunk->view());
+  }
+  auto merged = cudf::concatenate(views);
+  CHECK(tables_equal(merged->view(), expected->view()));
+  CHECK(stats.refill_rows == 3500);
+  CHECK(built > 2);
+}
+
 TEST_CASE("windowed_merger merges HOST runs with several STRING columns", "[windowed_merger]")
 {
   // (STRING key, STRING long payload, INT64 id): the two STRING columns differ a lot in width.
