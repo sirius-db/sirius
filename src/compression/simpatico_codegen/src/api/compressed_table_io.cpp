@@ -253,6 +253,11 @@ static bool read_meta(Reader& r, leaf_meta_v& out)
 // ---------------------------------------------------------------------------
 // rep_from_leaf_desc: per-kind rep factory
 // ---------------------------------------------------------------------------
+
+// A Bitpack leaf's extra buffer: the encoder's per-chunk word offsets, which the reader hands to
+// the rep so each decode skips its offsets scan.
+static constexpr std::string_view kWordOffsetsBuffer = "word_offsets";
+
 // `fill(i, dst_device, size, stream)` copies buffer i's `size` bytes into the
 // pre-allocated device pointer `dst_device`. It abstracts the byte source so the
 // same reconstruction serves both the file reader (contiguous host payload) and
@@ -336,6 +341,10 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     auto rep =
       std::make_unique<codegen_fused_representation>(op_id, tag_to_dtype(ld.type_tag), node_rows);
     for (std::size_t i = 0; i < bufs.size(); ++i) {
+      if (op_id == OpId::Bitpack && bufs[i].name == kWordOffsetsBuffer) {
+        rep->word_offsets = std::move(*cols[i]->release().data);
+        continue;
+      }
       rep->buffers.emplace_back(bufs[i].name, std::move(cols[i]));
     }
     return std::unique_ptr<compressed_representation>(std::move(rep));
@@ -403,7 +412,8 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 //     string-aligned.
 //
 // 18: a `dictionary` node records its key width hint, longest key and decoded chars, so
-//     neither the reader nor the small-dictionary decode reads key offsets back.
+//     neither the reader nor the small-dictionary decode reads key offsets back. A Bitpack
+//     leaf may carry a trailing `word_offsets` buffer, its chunks' word offsets.
 static constexpr std::uint8_t kVersion = 18;
 
 // Per-column validity record, written right after num_rows:
@@ -952,6 +962,16 @@ leaf_desc make_leaf_desc(std::uint32_t node_index,
     bd.size_bytes = static_cast<std::uint64_t>(ch.view.size()) *
                     static_cast<std::uint64_t>(cudf::size_of(ch.view.type()));
     bd.device_ptr = ch.view.head<void>();
+    d.buffers.push_back(std::move(bd));
+  }
+  if (auto const* fused = dynamic_cast<codegen_fused_representation const*>(rep);
+      fused != nullptr && kind == OpId::Bitpack && fused->word_offsets.size() > 0) {
+    leaf_buffer_desc bd;
+    bd.name       = std::string{kWordOffsetsBuffer};
+    bd.type_tag   = dtype_to_tag(cudf::data_type{cudf::type_id::INT32});
+    bd.num_rows   = fused->word_offsets.size() / sizeof(std::int32_t);
+    bd.size_bytes = fused->word_offsets.size();
+    bd.device_ptr = fused->word_offsets.data();
     d.buffers.push_back(std::move(bd));
   }
   return d;
