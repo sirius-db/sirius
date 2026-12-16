@@ -318,6 +318,8 @@ jobs:
           # The folder of the C++ step, emptied for every job: the nvrtc_jit lines of the SQL
           # files do not depend on kernels that an earlier job left on the runner.
           SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
+          # The four workers inherit one run ID, so each must get its own run folder.
+          DUCKDB_TEST_RUN_ID: ci-sql
         run: |
           python3 scripts/run_sql_tests.py
           python3 test/scripts/gpu_runner_selection.py -v

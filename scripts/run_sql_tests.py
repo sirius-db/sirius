@@ -149,13 +149,12 @@ def run_tests() -> int:
             # A comma joins test names with "or" in the runner's test specification.
             selected = files[index::jobs]
             gpu = gpus[index % len(gpus)]
-            selections.append(
-                (
-                    cmd + [",".join(selected)],
-                    {**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else env,
-                    len(selected),
-                )
-            )
+            worker_env = {**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else dict(env)
+            # Each runner deletes its run folder $ROOT/<RUN_ID> when it ends, so the
+            # workers must not share an inherited run ID.
+            if run_id := env.get("DUCKDB_TEST_RUN_ID"):
+                worker_env["DUCKDB_TEST_RUN_ID"] = f"{run_id}-{index}"
+            selections.append((cmd + [",".join(selected)], worker_env, len(selected)))
 
     with ThreadPoolExecutor(max_workers=len(selections)) as pool:
         codes = list(pool.map(lambda selection: run_files(*selection), selections))
