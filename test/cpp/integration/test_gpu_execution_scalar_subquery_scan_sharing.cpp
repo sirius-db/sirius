@@ -357,6 +357,44 @@ TEST_CASE_METHOD(ScanSharingFixture,
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing preserves errors across filter order and eager "
+                 "conjunction projections",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  run_ok("CREATE TABLE p (k INTEGER, d DECIMAL(9, 2))");
+  run_ok("INSERT INTO p VALUES (1, 200), (2, 50)");
+  run_ok("CHECKPOINT");
+  auto const query = GENERATE(
+    // Swapped filter predicates: outer excludes k = 1 before the cast, while subquery evaluates
+    // the cast first and throws on (1, 200).
+    std::string{"SELECT k, (SELECT sum(k) FROM p WHERE CAST(d AS TINYINT) > 0 AND k % 2 = 0) "
+                "FROM p WHERE k % 2 = 0 AND CAST(d AS TINYINT) > 0"},
+    // Eager OR projection: inlining `v` into the first CASE WHEN lets the OR short-circuit the
+    // cast on (1, 200) instead of raising the projection's conversion error.
+    std::string{"SELECT k, "
+                "(SELECT sum(CASE WHEN v AND k = 1 THEN 1 WHEN v THEN 2 ELSE 0 END) "
+                " FROM (SELECT k, k = 1 OR CAST(d AS TINYINT) > 0 AS v "
+                "       FROM p WHERE k % 2 = 1) t) "
+                "FROM p WHERE k % 2 = 1"});
+  CAPTURE(query);
+  auto const before = shares();
+  for (bool const fallback_enabled : {false, true}) {
+    sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", fallback_enabled};
+    for (bool const sharing_enabled : {false, true}) {
+      CAPTURE(fallback_enabled, sharing_enabled);
+      sirius::test::scoped_sirius_setting sharing{
+        *con, "enable_scalar_subquery_scan_sharing", sharing_enabled};
+      auto result = con->Query(query);
+      REQUIRE(result->HasError());
+      char const* const expected_error =
+        fallback_enabled ? "Conversion Error" : "out of range for TINYINT";
+      CHECK(result->GetError().find(expected_error) != std::string::npos);
+      CHECK(shares() == before);
+    }
+  }
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
                  "gpu_execution scan sharing shares a paired throwing condition in the same order",
                  "[integration][gpu_execution][scan_sharing]")
 {

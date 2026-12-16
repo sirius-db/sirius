@@ -312,10 +312,25 @@ bool charge_aggregate_filters(shareable_subquery const& match, expansion_budget&
 //                       validity of any potential scan sharing
 // ---------------------------------------------------------------------------------------------
 
-/// A single flattened scan together with the expanded node counts of its resolved bindings.
+/**
+ * @brief Origin of a flattened predicate in @c flattened_scan::tree, used to compare relative
+ *        evaluation order around throwing predicates.
+ */
+struct predicate_origin {
+  bool from_scan = false;  ///< True when the predicate came from @c duckdb::LogicalGet::table_filters
+  std::optional<duckdb::idx_t>
+    scan_column;  ///< Base-table column of a pushed-down scan filter, if it reads one
+};
+
+/**
+ * @brief Single flattened scan together with the expanded node counts of its resolved bindings and
+ *        the origin of each predicate in @c flat_tree::predicates.
+ */
 struct flattened_scan {
-  flat_tree tree;
-  column_node_counts node_counts;
+  flat_tree tree;                     ///< Flattened scan leaves, resolved columns, and predicates
+  column_node_counts node_counts;     ///< Expanded expression node count per resolved column binding
+  std::vector<predicate_origin>
+    predicate_origins;                ///< Evaluation origin parallel to @c flat_tree::predicates
 };
 
 /**
@@ -331,37 +346,65 @@ unique_ptr<Expression> resolve_with_budget(Expression const& expr,
 
 /**
  * @brief Collect column bindings that @p expr is guaranteed to evaluate on every row without
- *        suppressing errors
+ *        suppressing errors, separating eager value slots from short-circuiting condition slots.
  *
  * Conservatively descends only into child slots that both DuckDB and Sirius evaluate
- * unconditionally on every input row (first `CASE WHEN`, first `AND`/`OR` operand, first
- * `COALESCE` / `IN` operand, unary `NOT` / `IS [NOT] NULL`, plain aggregate arguments, and
- * non-lambda function arguments). Anything else — including `TRY`, later short-circuit operands,
- * `CASE THEN`/`ELSE`, and lambdas — is skipped.
+ * unconditionally on every input row: the first @c duckdb::BoundCaseExpression @c WHEN clause,
+ * the first @c duckdb::BoundConjunctionExpression operand, the first operand of
+ * @c ExpressionType::OPERATOR_COALESCE / @c ExpressionType::COMPARE_IN /
+ * @c ExpressionType::COMPARE_NOT_IN, unary @c ExpressionType::OPERATOR_NOT /
+ * @c ExpressionType::OPERATOR_IS_NULL / @c ExpressionType::OPERATOR_IS_NOT_NULL, plain
+ * @c duckdb::BoundAggregateExpression arguments, and non-lambda
+ * @c duckdb::BoundFunctionExpression arguments. Anything else — including
+ * @c ExpressionType::OPERATOR_TRY, later short-circuit operands, @c CASE @c THEN / @c ELSE branches,
+ * and @c ExpressionClass::BOUND_LAMBDA nodes — is skipped.
+ *
+ * Bindings read while @p in_condition is @c true (the first @c CASE @c WHEN clause and any
+ * @c AND / @c OR chain directly beneath it) are inserted into @p condition_out rather than
+ * @p eager_out. Substituting a @c duckdb::BoundConjunctionExpression (or an alias chain reaching
+ * one) from a dropped @c duckdb::LogicalProjection into a condition slot converts eager projection
+ * evaluation into short-circuit predicate evaluation and can suppress errors from later operands.
+ *
+ * @param expr          Bound expression to inspect.
+ * @param in_condition  True when @p expr sits in a short-circuiting condition position (first
+ *                      @c CASE @c WHEN clause or operand 0 of an enclosing condition conjunction).
+ * @param eager_out     Set receiving column bindings evaluated unconditionally in eager value
+ *                      position.
+ * @param condition_out Set receiving column bindings evaluated unconditionally in short-circuiting
+ *                      condition position.
  */
-void collect_unconditional_reads(Expression const& expr, duckdb::column_binding_set_t& out)
+void collect_unconditional_reads(Expression const& expr,
+                                 bool in_condition,
+                                 duckdb::column_binding_set_t& eager_out,
+                                 duckdb::column_binding_set_t& condition_out)
 {
   switch (expr.GetExpressionClass()) {
-    case ExpressionClass::BOUND_COLUMN_REF: out.insert(binding_of(expr)); return;
+    case ExpressionClass::BOUND_COLUMN_REF:
+      (in_condition ? condition_out : eager_out).insert(binding_of(expr));
+      return;
     case ExpressionClass::BOUND_CONSTANT: return;
     case ExpressionClass::BOUND_AGGREGATE: {
       auto const& aggr = expr.Cast<duckdb::BoundAggregateExpression>();
       if (aggr.GetFilter()) { return; }
       for (auto const& child : aggr.GetChildren()) {
-        collect_unconditional_reads(*child, out);
+        collect_unconditional_reads(*child, /*in_condition=*/false, eager_out, condition_out);
       }
       return;
     }
     case ExpressionClass::BOUND_CASE: {
       auto const& case_expr = expr.Cast<duckdb::BoundCaseExpression>();
       if (!case_expr.CaseChecks().empty()) {
-        collect_unconditional_reads(*case_expr.CaseChecks()[0].when_expr, out);
+        collect_unconditional_reads(
+          *case_expr.CaseChecks()[0].when_expr, /*in_condition=*/true, eager_out, condition_out);
       }
       return;
     }
     case ExpressionClass::BOUND_CONJUNCTION: {
       auto const& conj = expr.Cast<duckdb::BoundConjunctionExpression>();
-      if (!conj.GetChildren().empty()) { collect_unconditional_reads(*conj.GetChildren()[0], out); }
+      if (!conj.GetChildren().empty()) {
+        collect_unconditional_reads(
+          *conj.GetChildren()[0], in_condition, eager_out, condition_out);
+      }
       return;
     }
     case ExpressionClass::BOUND_OPERATOR: {
@@ -373,7 +416,10 @@ void collect_unconditional_reads(Expression const& expr, duckdb::column_binding_
         case ExpressionType::OPERATOR_COALESCE:
         case ExpressionType::COMPARE_IN:
         case ExpressionType::COMPARE_NOT_IN:
-          if (!op.GetChildren().empty()) { collect_unconditional_reads(*op.GetChildren()[0], out); }
+          if (!op.GetChildren().empty()) {
+            collect_unconditional_reads(
+              *op.GetChildren()[0], /*in_condition=*/false, eager_out, condition_out);
+          }
           return;
         default: return;
       }
@@ -383,7 +429,7 @@ void collect_unconditional_reads(Expression const& expr, duckdb::column_binding_
       for (auto const& child : fn.GetChildren()) {
         // `BOUND_LAMBDA` hits default and is skipped, so lambda bodies and captures are never
         // treated as unconditional.
-        collect_unconditional_reads(*child, out);
+        collect_unconditional_reads(*child, /*in_condition=*/false, eager_out, condition_out);
       }
       return;
     }
@@ -392,31 +438,39 @@ void collect_unconditional_reads(Expression const& expr, duckdb::column_binding_
 }
 
 /**
- * @brief Flatten a single scan under filters and projections, expanding only the
- *        expressions required to determine whether the scan can be shared.
+ * @brief Flatten a single @c duckdb::LogicalGet under @c duckdb::LogicalFilter and
+ *        @c duckdb::LogicalProjection operators, expanding only the expressions required to
+ *        determine whether scalar subquery scan sharing can apply.
  *
- * The first pass walks from @p op down to the scan, collecting the column bindings
- * required by filter predicates and @p required_expressions, including their transitive
- * dependencies through projections. The second pass walks back up from the scan,
- * resolving only those bindings into expressions over base-table columns.
+ * The first pass walks from @p op down to the @c duckdb::LogicalGet, collecting the column
+ * bindings required by filter predicates and @p required_expressions, including their transitive
+ * dependencies through projections. The second pass walks back up from the @c duckdb::LogicalGet,
+ * resolving only those bindings into expressions over canonical base-table columns and recording a
+ * parallel @c predicate_origin entry in @c flattened_scan::predicate_origins for every predicate.
  *
- * Projections used only by the outer query's output remain in the CTE definition
- * as written. They are validated without expanding their expressions. When @p projections_removed
- * is true (the subquery side, whose projections the rewrite drops), any throwing projection
- * expression must sit above every filter and be evaluated unconditionally by @p
- * required_expressions; otherwise dropping the projection could suppress errors by dropping the
- * expression or moving it behind a filter or short-circuit guard.
+ * Projections used only by the outer query's output remain in the materialized CTE definition as
+ * written and are validated without expanding their expressions. When @p projections_removed is
+ * @c true (the subquery side, whose projections @c share_rows drops), any throwing projection
+ * expression (under @c flat::can_throw) must sit above every @c duckdb::LogicalFilter and preserve
+ * eager evaluation when substituted into @p required_expressions; otherwise dropping the
+ * projection could suppress errors by omitting the expression, moving it behind a filter or
+ * short-circuit guard, or turning an eager @c duckdb::BoundConjunctionExpression into a
+ * short-circuiting @c CASE @c WHEN predicate.
  *
- * Each expression expansion is charged against @p budget before copying. Both
- * sides of a candidate share the same budget.
+ * Each expression expansion is charged against @p budget before copying. Both sides of a
+ * candidate join share the same @c expansion_budget.
  *
  * @param op                   Root of the logical subtree to flatten.
- * @param required_expressions Additional expressions above @p op (such as aggregate expressions)
- *                             whose referenced columns must be resolved.
- * @param budget               Remaining expression-node budget for the scan-sharing candidate.
- * @param projections_removed  True when the rewrite drops @p op's projections (subquery side).
- * @return The flattened scan and its per-binding node counts, or `std::nullopt` if the subtree is
- *         unsupported, an expression cannot be resolved safely, or the budget is exhausted.
+ * @param required_expressions Additional expressions above @p op (such as
+ *                             @c duckdb::LogicalAggregate::expressions) whose referenced columns
+ *                             must be resolved.
+ * @param budget               Remaining expression-node budget for the scalar subquery scan
+ *                             sharing candidate.
+ * @param projections_removed  True when @c share_rows drops @p op's @c duckdb::LogicalProjection
+ *                             operators (the subquery side).
+ * @return The resulting @c flattened_scan, or @c std::nullopt if the subtree is unsupported, a
+ *         throwing projection cannot be removed safely, an expression cannot be resolved, or
+ *         @p budget is exhausted.
  */
 std::optional<flattened_scan> flatten_scan(
   LogicalOperator& op,
@@ -425,7 +479,8 @@ std::optional<flattened_scan> flatten_scan(
   bool projections_removed)
 {
   duckdb::column_binding_set_t needed;
-  duckdb::column_binding_set_t unconditional;
+  duckdb::column_binding_set_t eager;
+  duckdb::column_binding_set_t condition;
   auto const require_inputs = [&](Expression const& expr) {
     for (auto binding : columns_read(expr)) {
       needed.insert(binding);
@@ -433,7 +488,9 @@ std::optional<flattened_scan> flatten_scan(
   };
   for (auto const& expr : required_expressions) {
     require_inputs(*expr);
-    if (projections_removed) { collect_unconditional_reads(*expr, unconditional); }
+    if (projections_removed) {
+      collect_unconditional_reads(*expr, /*in_condition=*/false, eager, condition);
+    }
   }
 
   std::vector<LogicalOperator*> path;
@@ -443,7 +500,8 @@ std::optional<flattened_scan> flatten_scan(
       // Removing a projection below a filter can move a throwing expression after a filter that
       // drops rows or behind a short-circuit guard (e.g. `keep = 1 OR v * v > k`), suppressing
       // errors the projection would have raised.
-      unconditional.clear();
+      eager.clear();
+      condition.clear();
       for (auto const& expr : scan->expressions) {
         require_inputs(*expr);
       }
@@ -451,13 +509,18 @@ std::optional<flattened_scan> flatten_scan(
       auto const table = scan->Cast<duckdb::LogicalProjection>().table_index;
       for (std::size_t i = 0; i < scan->expressions.size(); ++i) {
         ColumnBinding const binding(table, ProjectionIndex(i));
-        auto const& expr = *scan->expressions[i];
-        bool const evaluated_unconditionally =
-          projections_removed && unconditional.contains(binding);
-        if (projections_removed && !evaluated_unconditionally && can_throw(expr)) {
-          return std::nullopt;
+        auto const& expr        = *scan->expressions[i];
+        bool const in_eager     = projections_removed && eager.contains(binding);
+        bool const in_condition = projections_removed && !in_eager && condition.contains(binding);
+        bool const evaluated_eagerly =
+          in_eager ||
+          (in_condition && expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION);
+        if (projections_removed && !evaluated_eagerly && can_throw(expr)) { return std::nullopt; }
+        if (in_eager) {
+          collect_unconditional_reads(expr, /*in_condition=*/false, eager, condition);
+        } else if (in_condition) {
+          collect_unconditional_reads(expr, /*in_condition=*/true, eager, condition);
         }
-        if (evaluated_unconditionally) { collect_unconditional_reads(expr, unconditional); }
         if (needed.contains(binding)) { require_inputs(expr); }
       }
     } else {
@@ -472,6 +535,14 @@ std::optional<flattened_scan> flatten_scan(
       !flatten(*scan, result.tree, nullptr) || result.tree.leaves[0].kind != leaf_kind::scan) {
     return std::nullopt;
   }
+  result.predicate_origins.reserve(result.tree.predicates.size());
+  for (auto const& predicate : result.tree.predicates) {
+    auto const read = columns_read(*predicate);
+    std::optional<duckdb::idx_t> scan_column;
+    if (!read.empty()) { scan_column = read[0].column_index; }
+    result.predicate_origins.push_back(
+      predicate_origin{.from_scan = true, .scan_column = scan_column});
+  }
   for (auto const& [binding, value] : result.tree.columns) {
     result.node_counts.emplace(binding, std::size_t{1});
   }
@@ -484,6 +555,7 @@ std::optional<flattened_scan> flatten_scan(
         auto predicate = resolve_with_budget(expr, result, budget);
         if (!predicate) { return std::nullopt; }
         result.tree.predicates.push_back(std::move(predicate));
+        result.predicate_origins.push_back(predicate_origin{.from_scan = false});
         continue;
       }
 
@@ -508,6 +580,91 @@ std::optional<flattened_scan> flatten_scan(
     }
   }
   return result;
+}
+
+/**
+ * @brief Relative evaluation order of one predicate with respect to another within a
+ *        @c flattened_scan.
+ */
+enum class predicate_order {
+  before,            ///< Guaranteed to evaluate strictly before the target predicate
+  peer_scan_filter,  ///< Unordered peer in @c duckdb::LogicalGet::table_filters on another column
+  after              ///< Evaluates strictly after the target predicate
+};
+
+/**
+ * @brief Determine the relative evaluation order of predicate @p other with respect to predicate
+ *        @p target in @p scan.
+ *
+ * @c duckdb::LogicalFilter predicates evaluate strictly in order after every pushed-down
+ * @c duckdb::LogicalGet::table_filters term. Within @c duckdb::LogicalGet::table_filters, terms
+ * pushed onto the same base-table column evaluate in conjunction order while filters on different
+ * columns form an unordered filter set.
+ *
+ * @param scan   Flattened scan owning @c flattened_scan::predicate_origins.
+ * @param other  Index in @c flat_tree::predicates of the predicate being ordered against @p target.
+ * @param target Index in @c flat_tree::predicates of the reference predicate.
+ * @return A @c predicate_order classifying whether @p other runs before, after, or as an unordered
+ *         scan-filter peer of @p target.
+ */
+predicate_order relative_order(flattened_scan const& scan, std::size_t other, std::size_t target)
+{
+  auto const& o = scan.predicate_origins[other];
+  auto const& t = scan.predicate_origins[target];
+  if (!t.from_scan) { return other < target ? predicate_order::before : predicate_order::after; }
+  if (!o.from_scan) { return predicate_order::after; }
+  if (t.scan_column && o.scan_column == t.scan_column) {
+    return other < target ? predicate_order::before : predicate_order::after;
+  }
+  return predicate_order::peer_scan_filter;
+}
+
+/**
+ * @brief Pair each predicate of @p outer with a distinct matching predicate of @p sub under
+ *        @c flat::same_predicate while preserving the relative evaluation order of every throwing
+ *        predicate and its guards.
+ *
+ * Replacing the subquery's filter chain with @p outer's filter chain in @c share_rows is sound
+ * only when every paired predicate that satisfies @c flat::can_throw has the same
+ * @c relative_order with respect to every other paired predicate on both sides; otherwise a guard
+ * running earlier in @p outer could exclude rows before a throwing predicate and suppress errors
+ * that the subquery raised.
+ *
+ * @param outer Flattened outer query scan chain.
+ * @param sub   Flattened scalar subquery scan chain.
+ * @return A per-predicate bitmap over @p sub's @c flat_tree::predicates marking which predicates
+ *         were paired (unpaired entries become added conditions), or @c std::nullopt if any
+ *         predicate of @p outer has no match or any throwing predicate changes relative order.
+ */
+std::optional<std::vector<bool>> pair_predicates(flattened_scan const& outer,
+                                                 flattened_scan const& sub)
+{
+  std::vector<bool> paired_sub(sub.tree.predicates.size(), false);
+  std::vector<std::size_t> sub_index(outer.tree.predicates.size(), 0);
+  for (std::size_t i = 0; i < outer.tree.predicates.size(); ++i) {
+    bool found = false;
+    for (std::size_t j = 0; j < sub.tree.predicates.size(); ++j) {
+      if (!paired_sub[j] && same_predicate(*outer.tree.predicates[i], *sub.tree.predicates[j])) {
+        paired_sub[j] = found = true;
+        sub_index[i]          = j;
+        break;
+      }
+    }
+    if (!found) { return std::nullopt; }
+  }
+
+  for (std::size_t i = 0; i < outer.tree.predicates.size(); ++i) {
+    if (!can_throw(*outer.tree.predicates[i]) && !can_throw(*sub.tree.predicates[sub_index[i]])) {
+      continue;
+    }
+    for (std::size_t k = 0; k < outer.tree.predicates.size(); ++k) {
+      if (k == i) { continue; }
+      if (relative_order(outer, k, i) != relative_order(sub, sub_index[k], sub_index[i])) {
+        return std::nullopt;
+      }
+    }
+  }
+  return paired_sub;
 }
 
 /**
@@ -1146,7 +1303,7 @@ struct rewriter {
       // safe while Sirius never reads them and its runtime filters enter only `__duckdb_delim_N`
       // CTEs.
       if (!optional_filters_covered(outer->tree, 0, sub->tree, 0)) { continue; }
-      auto const paired = match_predicates(outer->tree.predicates, sub->tree.predicates);
+      auto const paired = pair_predicates(*outer, *sub);
       if (!paired) { continue; }
 
       for (std::size_t i = 0; i < sub->tree.predicates.size(); ++i) {
