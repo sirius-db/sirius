@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -162,19 +163,18 @@ def run_tests() -> int:
             print("Interrupted", file=sys.stderr)
             return 130
         jobs = min(args.jobs or PROCESSES_PER_GPU * len(gpus), len(files))
+        # DuckDB removes $ROOT/<RUN_ID> on exit. Explicitly pass "auto" even
+        # when a config sets run_id. A named prefix must distinguish concurrent
+        # invocations as well as the workers of each invocation.
+        run_id = env.get("DUCKDB_TEST_RUN_ID") or "auto"
+        prefix = f"{run_id}-{uuid.uuid4().hex}" if run_id != "auto" else None
         selections = []
         for index in range(jobs):
             # A comma joins test names with "or" in the runner's test specification.
             selected = files[index::jobs]
             gpu = gpus[index % len(gpus)]
             worker_env = {**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else dict(env)
-            # Each runner deletes its run folder $ROOT/<RUN_ID> when it ends, so the
-            # workers must not share a run ID. "auto" makes a new ID in each process,
-            # and the environment wins over a run_id from DUCKDB_TEST_CONFIG.
-            run_id = env.get("DUCKDB_TEST_RUN_ID", "auto")
-            worker_env["DUCKDB_TEST_RUN_ID"] = (
-                run_id if run_id == "auto" else f"{run_id}-{index}"
-            )
+            worker_env["DUCKDB_TEST_RUN_ID"] = f"{prefix}-{index}" if prefix else "auto"
             selections.append((cmd + [",".join(selected)], worker_env, len(selected)))
 
     with ThreadPoolExecutor(max_workers=len(selections)) as pool:

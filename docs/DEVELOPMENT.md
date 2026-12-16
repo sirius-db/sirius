@@ -127,6 +127,11 @@ pixi run test-sql                                # every file, two runner proces
 pixi run test-sql -- test/sql/gpu/cte.test       # one file
 ```
 
+For a full run, each worker gets a private DuckDB test directory. An unset, empty or `auto`
+`DUCKDB_TEST_RUN_ID` lets DuckDB generate the ID, even if `DUCKDB_TEST_CONFIG` sets one.
+A named ID becomes `<name>-<invocation UUID>-<worker index>` so overlapping runs can reuse the
+same name. Passing arguments after `--` starts one process with the original environment ID.
+
 The wrapper forwards arguments after `--` to DuckDB. A Catch listener in the wrapper build reports
 malformed filters and selectors with no matches, even with `--warn NoAssertions`, `--out` or a
 different reporter. Rebuild the test runner with `pixi run make` after changing the listener.

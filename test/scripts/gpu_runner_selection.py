@@ -7,11 +7,13 @@
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -125,6 +127,63 @@ class RunnerSelection(unittest.TestCase):
             with self.subTest(args=args):
                 output = self.run_runner("sql", "--", *args, status=2)
                 self.assertIn("Sirius SQL selection error: invalid filter", output)
+
+    def test_overlapping_sql_runs_keep_separate_databases(self):
+        # Give the real wrapper just two files to discover in its own tree.
+        runner = self.logs / "scripts/run_sql_tests.py"
+        runner.parent.mkdir()
+        shutil.copy(ROOT / "scripts/run_sql_tests.py", runner)
+        tests = self.logs / "test/sql/gpu"
+        tests.mkdir(parents=True)
+        for name in ("first", "second"):
+            (tests / f"{name}.test").write_text(
+                "statement ok\nATTACH '{TEST_DIR}/probe.duckdb' AS probe;\n\n"
+                "statement ok\nCREATE TABLE probe.t AS SELECT 42 v;\n\n"
+                "query I\nSELECT v FROM probe.t;\n----\n42\n"
+            )
+        build = ROOT / "sirius-duckdb/build/release"
+        cmd = [sys.executable, runner, "--build-dir", build, "--jobs", "2"]
+        config = self.logs / "config.json"
+        config.write_text('{"run_id":"shared"}')
+
+        def run(env):
+            return subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+
+        for run_id, configured in [
+            (None, False),
+            (None, True),
+            ("", True),
+            ("auto", True),
+            ("shared", True),
+        ]:
+            with self.subTest(run_id=run_id, configured=configured):
+                # Preserve the four databases so reuse fails even if one run
+                # finishes before the other opens its files.
+                root = self.logs / f"runs-{run_id}-{configured}"
+                root.mkdir()
+                env = dict(
+                    os.environ,
+                    PYTHONPATH=str(ROOT / "scripts"),
+                    CUDA_VISIBLE_DEVICES="",
+                    DUCKDB_TEST_TEMP_DIR_ROOT=str(root),
+                    DUCKDB_TEST_TEMP_DIR_DESTROY="never",
+                    DUCKDB_TEST_DATABASE_DESTROY="off",
+                )
+                if configured:
+                    env["DUCKDB_TEST_CONFIG"] = str(config)
+                else:
+                    env.pop("DUCKDB_TEST_CONFIG", None)
+                if run_id is None:
+                    env.pop("DUCKDB_TEST_RUN_ID", None)
+                else:
+                    env["DUCKDB_TEST_RUN_ID"] = run_id
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    for done in pool.map(run, [env, env]):
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                ids = {p.parent.parent.name for p in root.glob("*/*/probe.duckdb")}
+                self.assertEqual(len(ids), 4, ids)
+                if run_id == "shared":
+                    self.assertTrue(all(i.startswith("shared-") for i in ids), ids)
 
     def test_skipped_file_fails_with_a_compact_reporter(self):
         case = "test/sql/gpu/skip.test"
