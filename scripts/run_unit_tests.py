@@ -425,7 +425,8 @@ def main() -> int:
     log_root = Path(tempfile.mkdtemp(prefix="unit-tests-", dir=log_parent))
     print(f"Unit test logs: {log_root}", flush=True)
 
-    catch2_args = list(args.catch2_args)
+    # Catch2 skips standalone empty arguments before it pairs options with values.
+    catch2_args = [arg for arg in args.catch2_args if arg != ""]
     orders, _ = split_option(catch2_args, "--order")
     durations, _ = split_option(catch2_args, "--durations")
     defaults = []

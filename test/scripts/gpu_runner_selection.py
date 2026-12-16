@@ -84,16 +84,21 @@ class RunnerSelection(unittest.TestCase):
 
     def test_shards_share_one_seed_and_run_each_case_once(self):
         reference = None
+        order = ["--order", "rand"]
         for options, expected in [
-            (["--rng-seed", "010"], "8"),
-            (["--rng-seed:5"], "5"),
-            (["--rng-seed=0x10"], "16"),
-            (["--rng-seed=time"], None),
-            (["--rng-seed", "random-device"], None),
-            ([], None),
+            ([*order, "--rng-seed", "010"], "8"),
+            ([*order, "--rng-seed:5"], "5"),
+            ([*order, "--rng-seed=0x10"], "16"),
+            ([*order, "--rng-seed=time"], None),
+            ([*order, "--rng-seed", "random-device"], None),
+            (order, None),
+            (["--order", "", "rand"], None),
+            ([*order, "--rng-seed", "", "random-device"], None),
         ]:
             with self.subTest(options=options):
-                output = self.run_runner("unit", *self.random_order, *options, status=0)
+                output = self.run_runner(
+                    "unit", *self.shards, "--", "[path_utils]", *options, status=0
+                )
                 seeds = re.findall(r"Randomness seeded to: (\d+)", output)
                 self.assertEqual(len(seeds), 2, output)
                 if expected is None:
