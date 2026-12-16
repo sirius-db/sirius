@@ -21,6 +21,7 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
+#include <duckdb/main/appender.hpp>
 #include <unistd.h>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
@@ -28,9 +29,13 @@
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -39,6 +44,69 @@ bool has_window(std::string const& plan)
 {
   return plan.find("WINDOW") != std::string::npos || plan.find("Window") != std::string::npos;
 }
+
+// Test keys are days for DATE and microseconds for TIMESTAMP. Reserve the extremes for infinity.
+constexpr auto temporal_inf              = std::numeric_limits<std::int64_t>::max();
+constexpr std::int64_t micros_per_second = 1'000'000;
+using temporal_key                       = std::optional<std::int64_t>;
+
+struct temporal_row {
+  std::int32_t id;
+  std::int32_t partition;
+  std::optional<std::int32_t> value;
+  temporal_key date;
+  temporal_key timestamp;
+};
+
+enum class range_aggregate { sum, count_value, count_rows };
+
+struct temporal_range {
+  temporal_key temporal_row::* key;
+  range_aggregate aggregate;
+  // Signed offsets in sort order. A missing offset makes that endpoint unbounded.
+  std::optional<std::int64_t> start;
+  std::optional<std::int64_t> end;
+  bool partitioned = false;
+  bool descending  = false;
+  bool nulls_first = false;
+
+  std::optional<std::int64_t> evaluate(temporal_row const& current,
+                                       std::vector<temporal_row> const& rows) const
+  {
+    auto const endpoint = [&](std::optional<std::int64_t> offset) {
+      auto value = current.*key;
+      if (offset && value && *value != -temporal_inf && *value != temporal_inf) {
+        *value += descending ? -*offset : *offset;
+      }
+      return value;
+    };
+    auto const before = [&](temporal_key a, temporal_key b) {
+      if (!a || !b) { return nulls_first ? !a && b.has_value() : a.has_value() && !b; }
+      return descending ? *a > *b : *a < *b;
+    };
+    auto const lower         = endpoint(start);
+    auto const upper         = endpoint(end);
+    std::int64_t row_count   = 0;
+    std::int64_t value_count = 0;
+    std::int64_t sum         = 0;
+    for (auto const& row : rows) {
+      if (partitioned && row.partition != current.partition) { continue; }
+      auto const value = row.*key;
+      if ((start && before(value, lower)) || (end && before(upper, value))) { continue; }
+      ++row_count;
+      if (row.value) {
+        ++value_count;
+        sum += *row.value;
+      }
+    }
+    switch (aggregate) {
+      case range_aggregate::sum: return value_count ? std::optional{sum} : std::nullopt;
+      case range_aggregate::count_value: return value_count;
+      case range_aggregate::count_rows: return row_count;
+    }
+    return std::nullopt;
+  }
+};
 
 class WindowFixture : public sirius::test::GpuExecutionFixture {
  public:
@@ -553,7 +621,8 @@ TEST_CASE_METHOD(
 
   // Verify directly on the executed engine's range index that both a partition group and a peer
   // run actually straddled a range cut under max_sort_partition_bytes=1024.
-  auto check_straddle = [&](std::string const& sql, bool expect_peer_straddle) {
+  auto check_straddle = [&](std::string const& sql, bool expect_infinite_peer = false) {
+    INFO(sql);
     auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
     REQUIRE(sirius_ctx != nullptr);
     duckdb::SiriusContext::StandaloneQueryScope scope(
@@ -586,18 +655,18 @@ TEST_CASE_METHOD(
         for (std::size_t i = 0; i + 1 < descs.size(); ++i) {
           group_straddled |=
             sirius::op::same_window_group(spec, descs[i].last_key, descs[i + 1].first_key);
-          peer_straddled |=
-            (sirius::op::compare_window_keys(spec, descs[i].last_key, descs[i + 1].first_key) ==
-             std::strong_ordering::equal);
+          auto const& last = descs[i].last_key;
+          peer_straddled |= (!expect_infinite_peer || last.back().is_temporal_infinity()) &&
+                            sirius::op::compare_window_keys(spec, last, descs[i + 1].first_key) ==
+                              std::strong_ordering::equal;
         }
         CHECK(group_straddled);
-        if (expect_peer_straddle) { CHECK(peer_straddled); }
+        CHECK(peer_straddled);
       },
       scope.query_id());
     std::move(scope).finish();
   };
-  check_straddle("SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST) FROM w",
-                 /*expect_peer_straddle=*/true);
+  check_straddle("SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q NULLS FIRST) FROM w");
 
   // Constant-offset RANGE and detached ROWS across tiny sort ranges (integers, decimals including
   // scale mismatches, dates, timestamps, 0 offsets, reversed bounds, ASC/DESC, NULLS FIRST/LAST,
@@ -618,28 +687,125 @@ TEST_CASE_METHOD(
     "avg(v) OVER (ORDER BY d DESC NULLS LAST RANGE BETWEEN 0.5 PRECEDING AND 0.125 FOLLOWING) "
     "FROM w",
     {2});
-  run_ok(
-    "CREATE TABLE wt AS SELECT id, p, v, "
-    "CASE WHEN q IS NULL THEN NULL WHEN id%11=0 THEN DATE 'infinity' "
-    "WHEN id%13=0 THEN DATE '-infinity' ELSE DATE '2000-01-01' + q END dt, "
-    "CASE WHEN id%9=0 THEN NULL WHEN id%11=0 THEN TIMESTAMP 'infinity' "
-    "WHEN id%13=0 THEN TIMESTAMP '-infinity' "
-    "ELSE TIMESTAMP '2020-01-01 00:00:00' + to_seconds(id * 10) END ts "
-    "FROM w");
+  // Use the same input rows for appending and for the independent expected values.
+  run_ok("CREATE TABLE wt (id INTEGER, p INTEGER, v INTEGER, dt DATE, ts TIMESTAMP)");
+  std::vector<temporal_row> temporal_rows;
+  {
+    duckdb::Appender appender(*con, duckdb::Identifier(attach_alias), "main", "wt");
+    for (std::int32_t id = 0; id < 3000; ++id) {
+      temporal_row row{id, id % 7, std::nullopt, std::nullopt, std::nullopt};
+      if (id % 5 != 0 && row.partition != 3) { row.value = id % 17; }
+      if (id % 11 != 0) {
+        row.date = id % 13 == 0 ? -temporal_inf : id % 17 == 0 ? temporal_inf : 10'957 + id % 3;
+      }
+      if (id % 9 != 0) {
+        row.timestamp = id % 11 == 0 ? temporal_inf
+                        : id % 13 == 0
+                          ? -temporal_inf
+                          : (1'577'836'800 + std::int64_t{id} * 10) * micros_per_second;
+      }
+      appender.BeginRow();
+      appender.Append(row.id);
+      appender.Append(row.partition);
+      if (row.value) {
+        appender.Append(*row.value);
+      } else {
+        appender.Append(nullptr);
+      }
+      if (row.date) {
+        auto const date = *row.date == temporal_inf ? duckdb::date_t::infinity()
+                          : *row.date == -temporal_inf
+                            ? duckdb::date_t::ninfinity()
+                            : duckdb::date_t{static_cast<int>(*row.date)};
+        appender.Append(date);
+      } else {
+        appender.Append(nullptr);
+      }
+      if (row.timestamp) {
+        appender.Append(duckdb::timestamp_t{*row.timestamp});
+      } else {
+        appender.Append(nullptr);
+      }
+      appender.EndRow();
+      temporal_rows.push_back(row);
+    }
+    appender.Close();
+  }
   run_ok("CHECKPOINT");
-  compare_window(
+  for (auto key : {&temporal_row::date, &temporal_row::timestamp}) {
+    for (auto value : {temporal_key{-temporal_inf}, temporal_key{temporal_inf}, temporal_key{}}) {
+      REQUIRE(std::count_if(temporal_rows.begin(), temporal_rows.end(), [&](auto const& row) {
+                return row.*key == value;
+              }) > 1);
+    }
+  }
+
+  std::string const preceding_count =
+    "count(*) OVER (ORDER BY dt ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING)";
+  check_straddle("SELECT id," + preceding_count + " FROM wt", /*expect_infinite_peer=*/true);
+
+  std::string const temporal_sql =
     "SELECT id,"
-    "sum(v) OVER (PARTITION BY p ORDER BY dt RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),"
-    "sum(v) OVER (PARTITION BY p ORDER BY dt DESC RANGE BETWEEN INTERVAL 4 DAY PRECEDING AND "
-    "INTERVAL 1 DAY PRECEDING),"
-    "count(*) OVER (ORDER BY dt RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING),"
-    "count(*) OVER (ORDER BY dt ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 "
-    "PRECEDING),"
-    "sum(v) OVER (ORDER BY dt DESC NULLS LAST RANGE BETWEEN 2 FOLLOWING AND 1 FOLLOWING),"
-    "count(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 50 SECOND PRECEDING AND INTERVAL 20 SECOND "
-    "PRECEDING),"
-    "count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 10 SECOND FOLLOWING AND INTERVAL 20 SECOND "
-    "FOLLOWING) FROM wt");
+    "sum(v) OVER (PARTITION BY p ORDER BY dt NULLS LAST RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING),"
+    "sum(v) OVER (PARTITION BY p ORDER BY dt DESC NULLS LAST "
+    "RANGE BETWEEN INTERVAL 4 DAY PRECEDING AND INTERVAL 1 DAY PRECEDING),"
+    "count(*) OVER (ORDER BY dt NULLS LAST RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING)," +
+    preceding_count +
+    ",sum(v) OVER (ORDER BY dt DESC NULLS LAST RANGE BETWEEN 2 FOLLOWING AND 1 FOLLOWING),"
+    "count(v) OVER (ORDER BY ts NULLS LAST RANGE BETWEEN INTERVAL 50 SECOND PRECEDING AND "
+    "INTERVAL 20 SECOND PRECEDING),"
+    "count(*) OVER (ORDER BY ts NULLS LAST RANGE BETWEEN INTERVAL 10 SECOND FOLLOWING AND "
+    "INTERVAL 20 SECOND FOLLOWING) FROM wt";
+  std::array const ranges{
+    temporal_range{&temporal_row::date, range_aggregate::sum, -3, 2, true},
+    temporal_range{&temporal_row::date, range_aggregate::sum, -4, -1, true, true},
+    temporal_range{&temporal_row::date, range_aggregate::count_rows, 1, 2},
+    temporal_range{
+      &temporal_row::date, range_aggregate::count_rows, std::nullopt, -2, false, false, true},
+    temporal_range{&temporal_row::date, range_aggregate::sum, 2, 1, false, true},
+    temporal_range{&temporal_row::timestamp,
+                   range_aggregate::count_value,
+                   -50 * micros_per_second,
+                   -20 * micros_per_second},
+    temporal_range{&temporal_row::timestamp,
+                   range_aggregate::count_rows,
+                   10 * micros_per_second,
+                   20 * micros_per_second},
+  };
+
+  // In the reported case, the frame for id 1014 includes 273 NULLs and 210 -infinity peers.
+  REQUIRE(ranges[3].evaluate(temporal_rows[1014], temporal_rows) == 483);
+
+  INFO(temporal_sql);
+  REQUIRE(has_window(cpu_plan_text(temporal_sql)));
+  auto actual = run_on_path(temporal_sql, sirius::test::execution_path::gpu);
+  REQUIRE_FALSE(actual->HasError());
+  using duckdb::LogicalType;
+  duckdb::vector<LogicalType> const expected_types{LogicalType::INTEGER,
+                                                   LogicalType::HUGEINT,
+                                                   LogicalType::HUGEINT,
+                                                   LogicalType::BIGINT,
+                                                   LogicalType::BIGINT,
+                                                   LogicalType::HUGEINT,
+                                                   LogicalType::BIGINT,
+                                                   LogicalType::BIGINT};
+  REQUIRE(actual->GetTypes() == expected_types);
+  auto const rows = collect_rows(*actual, /*sort=*/false);
+  REQUIRE(rows.size() == temporal_rows.size());
+  std::vector<bool> seen(temporal_rows.size(), false);
+  for (auto const& row : rows) {
+    REQUIRE(row.size() == ranges.size() + 1);
+    auto const id = std::stoul(row.front());
+    CAPTURE(id);
+    REQUIRE(id < temporal_rows.size());
+    REQUIRE_FALSE(seen[id]);
+    seen[id] = true;
+    for (std::size_t column = 0; column < ranges.size(); ++column) {
+      CAPTURE(column);
+      auto const expected = ranges[column].evaluate(temporal_rows[id], temporal_rows);
+      CHECK(row[column + 1] == (expected ? std::to_string(*expected) : "NULL"));
+    }
+  }
   // Detached ROWS paired with a closer sibling that partially fills the gap.
   compare_window(
     "SELECT id,"
