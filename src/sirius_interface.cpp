@@ -32,6 +32,7 @@
 
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace sirius {
 namespace {
@@ -74,7 +75,7 @@ sirius_interface::sirius_interface(duckdb::ClientContext& client_context,
 }
 
 void sirius_interface::sirius_process_error(duckdb::ErrorData& error,
-                                            const duckdb::string& query) const
+                                            const std::string& query) const
 {
   error.FinalizeError();
   if (duckdb::Settings::Get<duckdb::ErrorsAsJSONSetting>(client_context)) {
@@ -88,7 +89,7 @@ void sirius_interface::cleanup_internal() { sirius_active_query.reset(); }
 
 duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
   duckdb::ClientContext& context,
-  const duckdb::string& query,
+  const std::string& query,
   duckdb::shared_ptr<sirius_prepared_statement_data> statement,
   sirius::query_id_t query_id)
 {

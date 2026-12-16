@@ -21,6 +21,7 @@
 #include "sirius_engine.hpp"
 
 #include <optional>
+#include <string>
 
 namespace sirius {
 namespace transparent {
@@ -43,7 +44,7 @@ class sirius_prepared_statement_data {
 struct sirius_active_query_context {
  public:
   //! The query that is currently being executed
-  duckdb::string query;
+  std::string query;
   //! Prepared statement data
   duckdb::shared_ptr<sirius_prepared_statement_data> sirius_prepared;
   //! The query executor
@@ -66,13 +67,13 @@ class sirius_interface {
   //! Execute the query
   duckdb::unique_ptr<duckdb::QueryResult> sirius_execute_query(
     duckdb::ClientContext& context,
-    const duckdb::string& query,
+    const std::string& query,
     duckdb::shared_ptr<sirius_prepared_statement_data> statement,
     sirius::query_id_t query_id);
 
  private:
   void cleanup_internal();
-  void sirius_process_error(duckdb::ErrorData& error, const duckdb::string& query) const;
+  void sirius_process_error(duckdb::ErrorData& error, const std::string& query) const;
 };
 
 }  // namespace sirius
