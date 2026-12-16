@@ -9,13 +9,13 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/version_config.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -267,7 +267,8 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     field.children = {child};
     std::vector<std::unique_ptr<cudf::column>> children;
     children.push_back(std::move(column));
-    column = cudf::make_structs_column(0, std::move(children), 0, {});
+    column = cudf::make_structs_column(
+      0, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   } else if (kind == 3) {
     field.type              = sirius::logical_type::make_decimal(9, 2);
     field.decimal_precision = 9;
@@ -962,7 +963,11 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                        values,
                        sizeof(values),
                        cudaMemcpyHostToDevice) == cudaSuccess);
-    return cudf::make_lists_column(4, std::move(offsets), seconds(), 0, {});
+    return cudf::make_lists_column(4,
+                                   std::move(offsets),
+                                   seconds(),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   };
   output::parquet_field scalar;
   scalar.name = "t";
@@ -986,7 +991,8 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   children.push_back(seconds());
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(seconds());
-  columns.push_back(cudf::make_structs_column(4, std::move(children), 0, {}));
+  columns.push_back(cudf::make_structs_column(
+    4, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
   columns.push_back(list());
   columns.push_back(list());
   cudf::table table(std::move(columns));
@@ -1175,7 +1181,11 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                        values,
                        sizeof(values),
                        cudaMemcpyHostToDevice) == cudaSuccess);
-    return cudf::make_lists_column(3, std::move(offsets), decimal(), 0, {});
+    return cudf::make_lists_column(3,
+                                   std::move(offsets),
+                                   decimal(),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   };
   output::parquet_field scalar;
   scalar.name              = "d";
@@ -1200,7 +1210,8 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   children.push_back(decimal());
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(decimal());
-  columns.push_back(cudf::make_structs_column(3, std::move(children), 0, {}));
+  columns.push_back(cudf::make_structs_column(
+    3, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
   columns.push_back(list());
   columns.push_back(list());
   cudf::table table(std::move(columns));
@@ -1306,23 +1317,13 @@ TEST_CASE("Empty nested COPY avoids an excluded ambient GPU and restores the cal
   // Install only after runtime initialization, which may probe every visible GPU.
   // Any RMM allocation on excluded GPU0 during export is a regression.
   std::atomic<std::size_t> excluded_allocations{0};
-  rmm::mr::callback_memory_resource reject_excluded
-  {
-#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
+  rmm::mr::callback_memory_resource reject_excluded{
     [](::cuda::stream_ref, std::size_t, std::size_t, void* arg) -> void* {
-#else
-    [](std::size_t, ::cuda::stream_ref, void* arg) -> void* {
-#endif
       ++*static_cast<std::atomic<std::size_t>*>(arg);
       throw std::logic_error("Empty export allocated on excluded GPU0");
     },
-#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
-      [](::cuda::stream_ref, void*, std::size_t, std::size_t, void*) {},
-#else
-      [](void*, std::size_t, ::cuda::stream_ref, void*) {},
-#endif
-      &excluded_allocations
-  };
+    [](::cuda::stream_ref, void*, std::size_t, std::size_t, void*) {},
+    &excluded_allocations};
   auto previous =
     rmm::mr::set_per_device_resource(rmm::cuda_device_id{0},
                                      ::cuda::mr::any_resource<::cuda::mr::device_accessible>{

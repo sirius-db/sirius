@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "codegen/bridge/fused_tree_build.hpp"
+#include "codegen/bridge/meld_backend.hpp"
 #include "codegen/codegen_bridge.hpp"
 #include "codegen/decode/masked_launch.hpp"
 #include "codegen/plan/bitjoin_layout.hpp"
@@ -9,13 +10,16 @@
 #include "codegen/util/nvtx.hpp"
 #include "decode/decode_session.hpp"
 #include "operators/constant_width_offsets.hpp"
+#include "operators/onpair_representation.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -124,7 +128,8 @@ class DecodeWalk {
   DecodeWalk(PlanTree const& tree,
              decode_frame& frame,
              decode_predicate const* pred,
-             decode_selection const* sel);
+             decode_selection const* sel,
+             bool dictionary_output = false);
   // Materialize `consumer` and return the decoded `value` it consumes, for a fused region to bind.
   cudf::column const* bind(NodeId consumer, ValueId value);
   std::unique_ptr<cudf::column> run();
@@ -141,6 +146,7 @@ class DecodeWalk {
                                                 compressed_representation const& rep);
   std::unique_ptr<cudf::column> consume(ValueId value);
   std::unique_ptr<cudf::column> decode_leaf(compressed_representation const& rep, NodeId nid);
+  std::unique_ptr<cudf::column> answer_from_codes(NodeId nid);
   void decode_bitjoin(NodeId nid);
   std::unique_ptr<cudf::column> materialize_fused_node(NodeId nid,
                                                        decode_selection const* node_sel);
@@ -157,6 +163,13 @@ class DecodeWalk {
   /// full; the precomputed @c sel_target pins the exact consumer.
   [[nodiscard]] bool selection_applies_to(NodeId nid) const;
 
+  /// The encoded dictionary column of @p rep when the caller asked for dictionary output and
+  /// @p nid produces the column's final value; null otherwise. @p owned lets the column move out
+  /// of a representation the walk reconstructed; a plan-owned one is copied.
+  std::unique_ptr<cudf::column> dictionary_output_of(compressed_representation& rep,
+                                                     NodeId nid,
+                                                     bool owned);
+
   PlanTree const& tree;
   decode_frame& frame;
   /// Borrowed; null when the caller wants the column itself.
@@ -165,6 +178,8 @@ class DecodeWalk {
   decode_selection const* sel = nullptr;
   /// The one NodeId selection_applies_to accepts; tree.nodes.size() = none.
   NodeId sel_target;
+  /// Return a string dictionary root as its DICTIONARY32 column instead of gathering its keys.
+  bool dictionary_output = false;
   /// Set once a rep has answered `pred`, so run() knows not to compare again.
   bool predicate_resolved = false;
   // A present entry holding no column was consumed; requesting it again is an error.
@@ -181,6 +196,20 @@ std::string value_label(ValueId v)
 compressed_representation const* node_rep(NodeId nid, PlanTree const& tree)
 {
   if (nid < tree.nodes.size()) return tree.nodes[nid].rep.get();
+  return nullptr;
+}
+
+// The chars of str_split node @p nid when they are a string-aligned OnPair leaf, which
+// answers equality from its codes and the offsets without decoding.
+onpair_compressed_representation const* string_aligned_chars(PlanTree const& tree, NodeId nid)
+{
+  if (nid >= tree.nodes.size() || tree.nodes[nid].op != "str_split") return nullptr;
+  for (auto const& edge : tree.nodes[nid].children) {
+    if (edge.channel != "chars" || edge.child >= tree.nodes.size()) continue;
+    auto const& child = tree.nodes[edge.child];
+    auto const* rep   = dynamic_cast<onpair_compressed_representation const*>(child.rep.get());
+    return child.children.empty() && rep && rep->string_aligned ? rep : nullptr;
+  }
   return nullptr;
 }
 
@@ -457,13 +486,42 @@ struct bound_fused_region {
   codegen::jit::LabeledBuffers labeled;
 };
 
+// The RawFused rep a Raw passthrough leaf's buffers live in, parked on its parent's channels, or
+// nullptr.
+compressed_representation const* raw_passthrough_rep(FusedNodeOrigin const& origin,
+                                                     PlanTree const& tree)
+{
+  if (origin.parent_node >= tree.nodes.size()) return nullptr;
+  auto const& parent = tree.nodes[origin.parent_node];
+  for (auto const& [path, crep] : parent.channels) {
+    if (crep && port_for_output_path(parent, path) == origin.parent_channel) return crep.get();
+  }
+  return nullptr;
+}
+
+// The rep that gives a fused region's decoded type and num_rows. Some intermediate fuse nodes
+// store nothing and own no rep; their children own the reps. In that case, the first non-null rep
+// in the fused preorder provides them, else a Raw passthrough's rep parked in its parent's
+// channels (ZigZag over a Raw leaf owns no other).
+compressed_representation const& region_rep(PlanTree const& tree,
+                                            NodeId root_nid,
+                                            BuiltFusedTree const& built)
+{
+  if (auto const* rep = node_rep(root_nid, tree)) return *rep;
+  for (auto const& origin : built.preorder) {
+    if (origin.is_raw_passthrough || origin.plan_node >= tree.nodes.size()) continue;
+    if (auto const* rep = node_rep(origin.plan_node, tree)) return *rep;
+  }
+  for (auto const& origin : built.preorder) {
+    if (!origin.is_raw_passthrough) continue;
+    if (auto const* rep = raw_passthrough_rep(origin, tree)) return *rep;
+  }
+  throw std::runtime_error("codegen decompress: no rep at root node " + std::to_string(root_nid));
+}
+
 // Build one codegen-fused subtree, resolve its metadata, and bind its device buffers (keyed by
 // DFS-preorder node_id) directly from the node-owned reps. Entropy-tail-routed channels are
 // materialized into the caller's shared memo, which keeps them until the walk ends.
-//
-// Some intermediate fuse nodes store nothing and own no rep; their children
-// own the reps. In that case, the first non-null rep in the fused preorder
-// provides the decoded type and num_rows.
 bound_fused_region bind_fused_region(PlanTree const& tree,
                                      NodeId root_nid,
                                      DecodeWalk& walk,
@@ -475,33 +533,7 @@ bound_fused_region bind_fused_region(PlanTree const& tree,
                              std::to_string(root_nid));
   }
 
-  compressed_representation const* root_repr = node_rep(root_nid, tree);
-  if (root_repr == nullptr) {
-    // A ZigZag root stores no rep; find the first non-null rep in the
-    // already-built preorder for metadata, else a Raw passthrough's rep parked
-    // in its parent's channels (ZigZag over a Raw leaf owns no other).
-    for (auto const& origin : built->preorder) {
-      if (!origin.is_raw_passthrough && origin.plan_node < tree.nodes.size()) {
-        root_repr = node_rep(origin.plan_node, tree);
-        if (root_repr) break;
-      }
-    }
-    for (auto const& origin : built->preorder) {
-      if (root_repr != nullptr) break;
-      if (!origin.is_raw_passthrough || origin.parent_node >= tree.nodes.size()) continue;
-      auto const& parent = tree.nodes[origin.parent_node];
-      for (auto const& [path, crep] : parent.channels) {
-        if (crep && port_for_output_path(parent, path) == origin.parent_channel) {
-          root_repr = crep.get();
-          break;
-        }
-      }
-    }
-    if (root_repr == nullptr) {
-      throw std::runtime_error("codegen decompress: no rep at root node " +
-                               std::to_string(root_nid));
-    }
-  }
+  compressed_representation const* root_repr = &region_rep(tree, root_nid, *built);
 
   bound_fused_region region;
   region.root_type = root_repr->decoded_type();
@@ -708,6 +740,33 @@ std::unique_ptr<cudf::column> DecodeWalk::decode_leaf(compressed_representation 
   return decode_standalone(rep, frame);
 }
 
+// A str_split with string-aligned OnPair chars answers the predicate from the codes and
+// the decoded offsets; the chars are never decoded.
+std::unique_ptr<cudf::column> DecodeWalk::answer_from_codes(NodeId nid)
+{
+  auto const* chars = string_aligned_chars(tree, nid);
+  if (!chars) return nullptr;
+  auto const& node = tree.nodes[nid];
+  auto const port  = static_cast<std::size_t>(
+    std::find(node.output_names.begin(), node.output_names.end(), "offsets") -
+    node.output_names.begin());
+  if (port >= node.output_names.size()) return nullptr;
+  ValueId const value{nid, static_cast<ChannelId>(port)};
+  std::unique_ptr<cudf::column> offsets;
+  auto const edge = std::find_if(node.children.begin(), node.children.end(), [](PlanEdge const& e) {
+    return e.channel == "offsets";
+  });
+  if (edge != node.children.end()) {
+    if (!memo.contains(value_id_key(value))) materialize(edge->child);
+    offsets = consume(value);
+  } else {
+    auto const channel = node.channels.find(node.output_paths[port]);
+    if (channel == node.channels.end() || !channel->second) return nullptr;
+    offsets = std::move(terminal_entry(value, *channel->second));
+  }
+  return chars->equal_any(offsets->view(), pred->equals_any, frame);
+}
+
 // Split a bitjoin node's packed leaf back into its input field values, keyed in
 // `memo` by each input's structural ValueId. Fields sharing a source value are
 // OR-ed into one column (a source may receive several bit ranges).
@@ -795,8 +854,16 @@ void DecodeWalk::materialize(NodeId nid)
     return;
   }
   if (node.rep) {
-    store(key, decode_leaf(*node.rep, nid));
+    auto dictionary = dictionary_output_of(*node.rep, nid, /*owned=*/false);
+    store(key, dictionary ? std::move(dictionary) : decode_leaf(*node.rep, nid));
     return;
+  }
+  if (sel == nullptr && predicate_applies_to(nid)) {
+    if (auto hits = answer_from_codes(nid)) {
+      predicate_resolved = true;
+      store(key, std::move(hits));
+      return;
+    }
   }
   std::vector<std::string> names;
   std::vector<std::unique_ptr<cudf::column>> channels;
@@ -820,19 +887,41 @@ void DecodeWalk::materialize(NodeId nid)
       channels.push_back(std::move(terminal_entry(value, *channel->second)));
     }
   }
-  auto const rep = reconstruct_decode_representation(node, names, std::move(channels), frame);
-  store(key, decode_leaf(*rep, nid));
+  auto rep        = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  auto dictionary = dictionary_output_of(*rep, nid, /*owned=*/true);
+  store(key, dictionary ? std::move(dictionary) : decode_leaf(*rep, nid));
+}
+
+std::unique_ptr<cudf::column> DecodeWalk::dictionary_output_of(compressed_representation& rep,
+                                                               NodeId nid,
+                                                               bool owned)
+{
+  // A selection this node would consume applies to its gathered strings, not to its codes.
+  if (!dictionary_output || pred != nullptr || selection_applies_to(nid)) { return nullptr; }
+  auto const& sources = tree.nodes[nid].input_sources;
+  if (sources.empty() || !(sources.front() == ValueId{0, 0})) { return nullptr; }
+  auto* const dictionary = dynamic_cast<dictionary_compressed_representation*>(&rep);
+  if (dictionary == nullptr || !dictionary->dict_column) { return nullptr; }
+  auto const recorded   = tree.nodes[nid].dictionary_keys_bytes;
+  auto const keys_bytes = recorded >= 0 ? static_cast<std::size_t>(recorded)
+                                        : dictionary_keys_bytes(*dictionary->dict_column);
+  if (keys_bytes > dictionary_output_max_keys_bytes) { return nullptr; }
+  if (owned) { return std::move(dictionary->dict_column); }
+  return std::make_unique<cudf::column>(
+    dictionary->dict_column->view(), frame.stream(), frame.mr());
 }
 
 DecodeWalk::DecodeWalk(PlanTree const& tree,
                        decode_frame& frame,
                        decode_predicate const* pred,
-                       decode_selection const* sel)
+                       decode_selection const* sel,
+                       bool dictionary_output)
   : tree(tree),
     frame(frame),
     pred(pred && pred->active() ? pred : nullptr),
     sel(sel && sel->active() ? sel : nullptr),
-    sel_target(static_cast<NodeId>(tree.nodes.size()))
+    sel_target(static_cast<NodeId>(tree.nodes.size())),
+    dictionary_output(dictionary_output)
 {
   for (auto const& node : tree.nodes)
     for (auto const& source : node.input_sources)
@@ -1025,7 +1114,7 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
   auto const key_width = static_cast<std::int32_t>(width);
   // Built on the device: each cuDF scalar would wait for the stream and upload from the host.
   children.push_back(make_constant_width_offsets(survivors, key_width, frame.stream(), frame.mr()));
-  rmm::device_buffer out_chars(
+  auto out_chars = make_column_data_buffer(
     static_cast<std::size_t>(survivors) * static_cast<std::size_t>(key_width),
     frame.stream(),
     frame.mr());
@@ -1082,11 +1171,16 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
 {
   auto const shape = locate_str_split_shape(tree);
   if (!shape) throw std::invalid_argument("decode: unsupported selected str_split shape");
-  auto const channels = shape->chars_rep->named_channels(frame.stream());
-  if (channels.empty() || channels.front().view.type().id() != cudf::type_id::UINT8) {
-    throw std::invalid_argument("decode: selected str_split requires raw UINT8 chars");
+  auto const* onpair_chars =
+    dynamic_cast<onpair_compressed_representation const*>(shape->chars_rep);
+  cudf::column_view chars;
+  if (onpair_chars == nullptr) {
+    auto const channels = shape->chars_rep->named_channels(frame.stream());
+    if (channels.empty() || channels.front().view.type().id() != cudf::type_id::UINT8) {
+      throw std::invalid_argument("decode: selected str_split requires raw UINT8 chars");
+    }
+    chars = channels.front().view;
   }
-  auto const chars  = channels.front().view;
   auto const region = bind_fused_region(tree, shape->offsets_nid, walk, frame.stream());
   if (region.num_rows != sel.mask->num_rows + 1) {
     throw std::invalid_argument("decode: selected string mask does not match the row domain");
@@ -1124,17 +1218,23 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
   auto const total_chars = frame.read_scalar(offsets->view().data<std::int32_t>() + survivors);
   if (total_chars < 0) throw std::runtime_error("decode: selected string size overflow");
   auto const* offset_data = offsets->view().data<std::int32_t>();
-  rmm::device_buffer output_chars(
-    static_cast<std::size_t>(total_chars), frame.stream(), frame.mr());
+  auto output_chars =
+    make_column_data_buffer(static_cast<std::size_t>(total_chars), frame.stream(), frame.mr());
   auto* destination = output_chars.data();
   // The output takes the offsets before the copy below reads them through `offset_data`.
   auto output = cudf::make_strings_column(
     survivors,
     std::move(offsets),
-    std::move(output_chars),
+    strings_data_buffer(std::move(output_chars)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr()));
-  if (survivors > 0 && total_chars > 0) {
+  if (survivors > 0 && total_chars > 0 && onpair_chars != nullptr) {
+    onpair_chars->copy_ranges(static_cast<std::int64_t const*>(source_offsets.data()),
+                              offset_data,
+                              static_cast<std::size_t>(survivors),
+                              reinterpret_cast<std::uint8_t*>(destination),
+                              frame.stream());
+  } else if (survivors > 0 && total_chars > 0) {
     launch_masked_char_copy(chars.head<void>(),
                             static_cast<std::int64_t const*>(source_offsets.data()),
                             offset_data,
@@ -1244,16 +1344,19 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
           &request.source)) {
     return standalone->get().decompress(frame);
   }
-  auto const& tree = std::get<std::reference_wrapper<PlanTree const>>(request.source).get();
-  namespace sc     = sirius::codegen;
-  DecodeWalk walk{tree, frame, pred, selection};
+  auto const& tree   = std::get<std::reference_wrapper<PlanTree const>>(request.source).get();
+  namespace sc       = sirius::codegen;
+  auto const* values = std::get_if<value_result>(&request.result);
+  bool const dictionary_output = values != nullptr && values->dictionary_output;
+  DecodeWalk walk{tree, frame, pred, selection, dictionary_output};
   std::unique_ptr<cudf::column> output;
   if (selection && selection->route == sc::decode_route::str_split) {
     output = decode_str_split_selected(tree, *selection, walk, frame);
   } else {
-    if (selection && selection->route == sc::decode_route::dict_codes && !predicate) {
+    if (selection && selection->route == sc::decode_route::dict_codes && !predicate &&
+        !dictionary_output) {
       output = try_dict_gather_fast_path(tree, selection, walk, frame);
-    } else if (!selection && !predicate) {
+    } else if (!selection && !predicate && !dictionary_output) {
       output = try_dict_gather_fast_path(tree, nullptr, walk, frame);
     }
     if (!output && selection && !selection->compacted()) {
@@ -1385,16 +1488,27 @@ std::optional<str_split_shape> locate_str_split_shape(PlanTree const& tree)
   for (std::size_t i = 0; i < node.output_names.size(); ++i) {
     std::string const& name = node.output_names[i];
     if (name == "chars") {
-      bool has_edge = false;
-      for (auto const& e : node.children) {
-        if (e.channel == name) {
-          has_edge = true;
-          break;
+      auto const edge = std::find_if(node.children.begin(),
+                                     node.children.end(),
+                                     [&](auto const& e) { return e.channel == name; });
+      if (edge != node.children.end()) {
+        // An OnPair leaf decodes just the batches the byte ranges reach into, its sidecar
+        // being indexed by decoded byte. Widened (over 2 GiB) chars stay on the full route:
+        // the selected decode's destination offsets are INT32.
+        if (edge->child >= tree.nodes.size()) { return std::nullopt; }
+        PlanNode const& child = tree.nodes[edge->child];
+        auto const* rep       = child.rep.get();
+        if (!child.children.empty() || rep == nullptr || rep->kind() != OpId::OnPair ||
+            rep->decoded_type().id() != cudf::type_id::UINT8) {
+          return std::nullopt;
         }
+        chars_ok        = true;
+        shape.chars_rep = rep;
+        continue;
       }
-      if (has_edge) { return std::nullopt; }
       auto it = node.channels.find(node.output_paths[i]);
-      if (it != node.channels.end() && it->second && it->second->kind() == OpId::Identity &&
+      if (it != node.channels.end() && it->second &&
+          (it->second->kind() == OpId::Identity || it->second->kind() == OpId::OnPair) &&
           it->second->decoded_type().id() == cudf::type_id::UINT8) {
         chars_ok        = true;
         shape.chars_rep = it->second.get();
@@ -1468,7 +1582,114 @@ column_decode_caps probe_column(PlanTree const& tree)
     caps.compact_route = sc::decode_route::str_split;
   }
   caps.can_answer_equality = dictionary_value_root(tree);
+  if (caps.can_answer_equality) {
+    auto const bytes = tree.nodes[root_value_producer(tree)].dictionary_keys_bytes;
+    if (bytes >= 0) { caps.dictionary_keys_bytes = static_cast<std::size_t>(bytes); }
+  }
+  caps.can_answer_equality =
+    caps.can_answer_equality || string_aligned_chars(tree, root_value_producer(tree)) != nullptr;
   return caps;
+}
+
+std::size_t dictionary_keys_bytes(cudf::column const& dictionary)
+{
+  if (dictionary.num_children() <= cudf::dictionary_column_view::keys_column_index) { return 0; }
+  return dictionary.child(cudf::dictionary_column_view::keys_column_index).alloc_size();
+}
+
+std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
+                                                       ::cuda::stream_ref stream)
+{
+  if (tree.validity.kind == validity_kind::all_null) return std::nullopt;
+  auto const root = root_value_producer(tree);
+  if (root >= tree.nodes.size() || !is_codegen_compressor(tree.nodes[root].op)) {
+    return std::nullopt;
+  }
+  auto const built = build_fused_tree(tree, root);
+  if (!built) return std::nullopt;
+  auto const& rep       = region_rep(tree, root, *built);
+  auto const type       = rep.decoded_type();
+  char const* cxx_dtype = nullptr;
+  switch (type.id()) {
+    case cudf::type_id::INT8: cxx_dtype = "int8_t"; break;
+    case cudf::type_id::INT16: cxx_dtype = "int16_t"; break;
+    case cudf::type_id::INT32:
+    case cudf::type_id::FLOAT32: cxx_dtype = "int32_t"; break;
+    case cudf::type_id::INT64:
+    case cudf::type_id::FLOAT64: cxx_dtype = "int64_t"; break;
+    default: return std::nullopt;
+  }
+  // A plan read back does not say that a bitpack's encoder folded in a divisor.
+  for (auto const& origin : built->preorder) {
+    if (origin.is_raw_passthrough || tree.nodes[origin.plan_node].op != "bitpack") continue;
+    for (auto const& edge : tree.nodes[origin.plan_node].children) {
+      if (edge.channel == "chunk_divisors") return std::nullopt;
+    }
+    auto const* owner = node_rep(origin.plan_node, tree);
+    if (owner == nullptr) return std::nullopt;
+    for (auto const& channel : owner->named_channels(stream)) {
+      if (channel.name == "chunk_divisors" && channel.view.size() > 0) return std::nullopt;
+    }
+  }
+  auto scheme = meld::decode_scheme(*built->tree, cxx_dtype);
+  if (!scheme) return std::nullopt;
+  auto const layout = meld::scheme_channels(*scheme);
+  if (!layout) return std::nullopt;
+
+  // A channel of one fused node as the plan stores it, unless the plan encodes it further.
+  auto stored = [&](FusedNodeOrigin const& origin,
+                    std::string const& field) -> std::optional<cudf::column_view> {
+    compressed_representation const* owner = nullptr;
+    if (origin.is_raw_passthrough) {
+      owner = raw_passthrough_rep(origin, tree);
+    } else {
+      owner = node_rep(origin.plan_node, tree);
+      for (auto const& edge : tree.nodes[origin.plan_node].children) {
+        if (edge.channel == field && node_rep(edge.child, tree) != nullptr) return std::nullopt;
+      }
+    }
+    if (owner == nullptr) return std::nullopt;
+    for (auto const& channel : owner->named_channels(stream)) {
+      if (channel.name == field) return channel.view;
+    }
+    return std::nullopt;
+  };
+
+  fused_column_encoding encoding;
+  encoding.scheme   = std::move(*scheme);
+  encoding.type     = type;
+  encoding.num_rows = rep.num_rows;
+  for (auto const& channel : *layout) {
+    if (channel.node < 0 || static_cast<std::size_t>(channel.node) >= built->preorder.size()) {
+      return std::nullopt;
+    }
+    auto const& origin = built->preorder[channel.node];
+    if (channel.field == "bp_offsets") {
+      // The offsets the rep kept, which a pin counts in its size; a rep without them is decoded
+      // by Simpatico, which derives them for each decode.
+      auto const counts = stored(origin, "chunk_count");
+      if (!counts || origin.is_raw_passthrough) return std::nullopt;
+      auto const* fused =
+        dynamic_cast<codegen_fused_representation const*>(node_rep(origin.plan_node, tree));
+      if (fused == nullptr) return std::nullopt;
+      auto const& offsets = fused->word_offsets;
+      if (offsets.size() != (static_cast<std::size_t>(counts->size()) + 1) * sizeof(std::int32_t)) {
+        return std::nullopt;
+      }
+      encoding.channels.push_back({offsets.data(), offsets.size()});
+      continue;
+    }
+    auto const view = stored(origin, channel.field);
+    if (!view) return std::nullopt;
+    encoding.channels.push_back({view->head<void>(),
+                                 static_cast<std::size_t>(view->size()) *
+                                   static_cast<std::size_t>(cudf::size_of(view->type()))});
+  }
+  if (tree.validity.kind == validity_kind::mask) {
+    encoding.validity   = {tree.validity.mask.data(), tree.validity.mask.size()};
+    encoding.null_count = tree.validity.null_count;
+  }
+  return encoding;
 }
 
 mask_source_status decode_request(mask_decode_request const& request, decode_frame& frame)

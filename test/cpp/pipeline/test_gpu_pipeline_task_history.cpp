@@ -19,6 +19,7 @@
 #include "data/sirius_converter_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "memory/device_transfer.hpp"
+#include "memory/held_gpu_memory.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/parquet_scan_types.hpp"
@@ -134,6 +135,22 @@ class sized_input : public sirius::op::operator_data {
 
  private:
   std::size_t bytes_;
+};
+
+/// A sized input that keeps its task out of the pipeline's memory history.
+class excluded_sized_input : public sized_input {
+ public:
+  using sized_input::sized_input;
+
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
+};
+
+/// Batches that keep their task out of the pipeline's memory history.
+class excluded_batches_input : public sirius::op::pipelineable_operator_data {
+ public:
+  using pipelineable_operator_data::pipelineable_operator_data;
+
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
 };
 
 class prepare_oom_input : public sirius::op::operator_data {
@@ -481,11 +498,17 @@ std::unique_ptr<sirius::pipeline::gpu_pipeline_task> create_pipeline_task(
   std::shared_ptr<sirius::pipeline::sirius_pipeline_task_global_state> global_state,
   std::shared_ptr<cucascade::data_batch> batch,
   std::size_t reservation_size,
-  int task_id)
+  int task_id,
+  bool exclude_from_history = false)
 {
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   batches.push_back(std::move(batch));
-  auto op_data = std::make_unique<sirius::op::pipelineable_operator_data>(std::move(batches));
+  std::unique_ptr<sirius::op::pipelineable_operator_data> op_data;
+  if (exclude_from_history) {
+    op_data = std::make_unique<excluded_batches_input>(std::move(batches));
+  } else {
+    op_data = std::make_unique<sirius::op::pipelineable_operator_data>(std::move(batches));
+  }
 
   auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
     task_id,
@@ -1844,6 +1867,190 @@ TEST_CASE("gpu_pipeline_task execute successfully records to pipeline memory his
   REQUIRE(estimate3.has_value());
   REQUIRE(*estimate3 < middle_consumption * 1.15);
   REQUIRE(*estimate3 > middle_consumption * 0.85);
+}
+
+// ---------------------------------------------------------------------------
+// Test: memory an operator keeps for later tasks (memory/held_gpu_memory.hpp).
+// Allocated under a lease, it stays out of the allocating task's recorded peak;
+// freed uncharged inside a later task, it leaves the space's total at once.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("gpu_pipeline_task keeps memory an operator holds across tasks out of its history",
+          "[gpu_pipeline_task][history][held_gpu_state]")
+{
+  constexpr std::size_t kReservationSize = 64ULL * 1024 * 1024;  // 64 MB
+  constexpr std::size_t kInputDataSize   = 20ULL * 1024 * 1024;  // 20 MB
+  constexpr std::size_t kInputNumRows    = kInputDataSize / sizeof(int64_t);
+  constexpr std::size_t kScratchSize     = 8ULL * 1024 * 1024;   // freed before the task ends
+  constexpr std::size_t kKeptSize        = 16ULL * 1024 * 1024;  // kept for the next task
+
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  auto* mr =
+    f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
+  REQUIRE(mr != nullptr);
+
+  bool const leased = GENERATE(true, false);
+  CAPTURE(leased);
+
+  rmm::cuda_stream stream, stream_data_init;
+  auto const pass_through = [](const sirius::op::operator_data& input) {
+    auto& batches = dynamic_cast<const sirius::op::pipelineable_operator_data&>(input);
+    return std::make_unique<sirius::op::pipelineable_operator_data>(batches.get_data_batches());
+  };
+
+  // The first task's operator allocates scratch it frees and state it keeps.
+  std::optional<rmm::device_buffer> kept;
+  auto ctx                = create_pipeline_context();
+  ctx.stub_op->on_execute = [&](const sirius::op::operator_data& input, ::cuda::stream_ref s) {
+    rmm::device_buffer const scratch{kScratchSize, s, f.gpu_space->get_default_allocator()};
+    {
+      auto const hold = leased
+                          ? sirius::memory::held_gpu_memory::try_charge(*f.gpu_space, kKeptSize, s)
+                          : std::nullopt;
+      REQUIRE(hold.has_value() == leased);
+      kept.emplace(kKeptSize, s, f.gpu_space->get_default_allocator());
+    }
+    s.sync();
+    return pass_through(input);
+  };
+
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto task1 = create_pipeline_task(f,
+                                    global_state,
+                                    f.create_gpu_data_batch(kInputNumRows, stream_data_init),
+                                    kReservationSize,
+                                    /*task_id=*/1);
+  task1->execute(stream);
+
+  REQUIRE(global_state->get_memory_history().size() == 1);
+  auto const estimate = global_state->get_memory_history().estimate_peak_memory(kInputDataSize);
+  REQUIRE(estimate.has_value());
+  // Leased, only the scratch is the task's; otherwise the kept state is counted in its peak too.
+  CHECK(*estimate == (leased ? kScratchSize : kScratchSize + kKeptSize));
+
+  // The next task's operator frees the kept state. Uncharged, the bytes leave the total while
+  // this task still holds its reservation, whichever way they were allocated.
+  ctx.stub_op->on_execute = [&](const sirius::op::operator_data& input, ::cuda::stream_ref s) {
+    auto const before = mr->get_total_allocated_bytes();
+    {
+      auto const release = sirius::memory::held_gpu_memory::uncharged(*f.gpu_space, s);
+      kept.reset();
+    }
+    CHECK(mr->get_total_allocated_bytes() == before - kKeptSize);
+    return pass_through(input);
+  };
+  auto task2 = create_pipeline_task(f,
+                                    global_state,
+                                    f.create_gpu_data_batch(kInputNumRows, stream_data_init),
+                                    kReservationSize,
+                                    /*task_id=*/2);
+  task2->execute(stream);
+  CHECK(mr->get_total_reserved_bytes() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Test: an input that excludes its task from the pipeline memory history
+// (operator_data::exclude_from_memory_history). No estimate is read from the
+// history for it, and neither its peak nor a failed attempt is written.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("gpu pipeline reservation leaves the history unread for an excluded input",
+          "[gpu_pipeline_task][history][estimation]")
+{
+  auto ctx          = create_pipeline_context();
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  // A record that gives a task ten times its input.
+  global_state->get_memory_history().record({100, 1000, 100});
+
+  SECTION("an ordinary input is sized from the history")
+  {
+    auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+      1,
+      std::vector<cucascade::shared_data_repository*>{},
+      std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+        std::make_unique<sized_input>(200)),
+      global_state);
+
+    auto const estimate = task->get_estimated_reservation_size_info(nullptr);
+    CHECK(estimate.had_history);
+    CHECK_FALSE(estimate.exclude_from_history);
+    CHECK(estimate.peak_memory_estimate == 2000);
+  }
+
+  SECTION("an excluded input is sized by the operators")
+  {
+    auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+      1,
+      std::vector<cucascade::shared_data_repository*>{},
+      std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+        std::make_unique<excluded_sized_input>(200)),
+      global_state);
+
+    auto const estimate = task->get_estimated_reservation_size_info(nullptr);
+    CHECK_FALSE(estimate.had_history);
+    CHECK(estimate.exclude_from_history);
+    // The operators' default: twice the input.
+    CHECK(estimate.peak_memory_estimate == 400);
+  }
+}
+
+TEST_CASE("gpu_pipeline_task keeps an excluded input out of the pipeline memory history",
+          "[gpu_pipeline_task][history]")
+{
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+
+  rmm::cuda_stream stream, stream_data_init;
+
+  auto ctx          = create_pipeline_context();
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+
+  SECTION("a task that succeeds")
+  {
+    constexpr std::size_t kInputDataSize = 20ULL * 1024 * 1024;  // 20 MB
+    auto input_batch = f.create_host_data_batch(kInputDataSize / sizeof(int64_t), stream_data_init);
+    ctx.stub_op->on_execute = make_allocating_execute_fn(f.gpu_space, kInputDataSize);
+
+    auto task = create_pipeline_task(f,
+                                     global_state,
+                                     std::move(input_batch),
+                                     kInputDataSize,
+                                     /*task_id=*/1,
+                                     /*exclude_from_history=*/true);
+    task->execute(stream);
+
+    CHECK(global_state->get_memory_history().size() == 0);
+    // Its output still counts toward the pipeline's totals.
+    CHECK(global_state->get_memory_history().totals().output_records == 1);
+  }
+
+  SECTION("a task that runs out of memory")
+  {
+    constexpr std::size_t kReservationSize = 200ULL * 1024 * 1024;  // 200 MB
+    constexpr std::size_t kInputDataSize   = 300ULL * 1024 * 1024;  // 300 MB
+    auto input_batch = f.create_host_data_batch(kInputDataSize / sizeof(int64_t), stream_data_init);
+    ctx.stub_op->on_execute = make_allocating_execute_fn(f.gpu_space, kInputDataSize);
+
+    auto task = create_pipeline_task(f,
+                                     global_state,
+                                     std::move(input_batch),
+                                     kReservationSize,
+                                     /*task_id=*/1,
+                                     /*exclude_from_history=*/true);
+    REQUIRE_THROWS_AS(task->execute(stream), sirius::pipeline::oom_reschedule_exception);
+
+    CHECK(global_state->get_memory_history().size() == 0);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -8,15 +8,11 @@ This document catalogs Super Sirius performance optimizations by category. Each 
 
 **Motivation:** Fixed partition counts waste resources on small datasets and under-partition large ones.
 
-**Mechanism:** `determine_num_partitions()` computes partition count from actual input data size:
-```
-total_bytes = sum of all batch sizes from input repository
-num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
-```
+**Mechanism:** The partition count is computed from the actual input size, `ceil(total_bytes / hash_partition_bytes)` (at least 1). On multiple GPUs, an input at or above the small-table threshold gets at least one partition per GPU.
 
-**Code path:** `src/op/sirius_physical_partition.cpp` — `determine_num_partitions()`
+**Code path:** `src/op/partition/partition_sizing.hpp` — `natural_num_partitions()`
 
-**Config:** `hash_partition_bytes` (default: 512 MB)
+**Config:** `hash_partition_bytes` (default derived from GPU memory; see [Operator Parameters](configuration.md#operator-parameters))
 
 ### Drain and Restart Task Creator (PR #479)
 
@@ -28,11 +24,11 @@ num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
 
 ### 3-Phase Sort Pipeline (PR #866)
 
-**Motivation:** Sorting datasets larger than GPU memory requires distributed sorting with dynamic partition boundaries. SORT_SAMPLE and SORT_PARTITION are tightly coupled (the partition operator reads boundaries directly from the sample operator via `_sample_op`), so colocating them in one pipeline eliminates an unnecessary repository hop and scheduling overhead.
+**Motivation:** Sorting datasets larger than GPU memory requires distributed sorting with dynamic partition boundaries. SORT_SAMPLE and SORT_PARTITION are tightly coupled (the partition operator cuts by the range layout the sample operator writes), so colocating them in one pipeline eliminates an unnecessary repository hop and scheduling overhead.
 
 **Mechanism:** ORDER_BY is split into 3 pipeline phases:
-1. **ORDER_BY**: Local sort of each batch
-2. **SORT_SAMPLE + SORT_PARTITION**: Sample N batches to compute boundaries, then range-partition — both run back-to-back in the same `gpu_pipeline_task`
+1. **ORDER_BY + SORT_KEY_SAMPLE**: Local sort of each batch, then key rows of it are kept for the boundaries
+2. **SORT_SAMPLE + SORT_PARTITION**: Choose boundaries from the kept key rows, then range-partition — both run back-to-back in the same `gpu_pipeline_task`
 3. **MERGE_SORT**: Multi-way merge of pre-sorted partitions via `cudf::merge_order_by()`
 
 **Code path:**
@@ -43,21 +39,21 @@ num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
 
 **Config:** `max_sort_partition_bytes` (default: auto, 33% of GPU memory)
 
-### SORT_SAMPLE Byte-Based Merge Sampling (PRs #876, #886)
+### SORT_SAMPLE Byte-Based Key-Row Sampling (PRs #876, #886)
 
 **Motivation:** Multi-partition sorting samples batches to compute partition boundaries. A fixed sample batch count does not scale with variable batch sizes, single-batch task input contradicted the multi-batch sample the hint waited for, and concatenating + fully re-sorting the sample wasted work because upstream ORDER_BY already emits locally sorted batches. Scheduling boundary computation with a CAS election also let losing tasks waste GPU work.
 
-**Mechanism:** `sirius_physical_sort_sample` overrides `get_next_task_input_data()` so the boundary task receives the full multi-batch sample the hint waited for. Sampling is byte-based: it pulls batches until `sort_sample_bytes` is reached (or upstream finishes), then merges the already-sorted sample batches with `gpu_merge_impl::merge_order_by` and computes boundaries from the merged run — no concatenate-and-full-sort. When the sample contains the complete upstream input, its actual bytes determine the partition count; partial samples still extrapolate from estimated cardinality. Boundary scheduling uses an explicit `NOT_DONE -> SCHEDULED -> DONE` state machine: `get_next_task_input_data()` claims the sample and moves to `SCHEDULED`, `get_next_task_hint()` returns `nullopt` while `SCHEDULED` so no duplicate boundary task is created, `execute()` moves to `DONE`, and OOM resets to `NOT_DONE` for retry. After boundaries are computed the operator falls back to single-batch passthrough.
+**Mechanism:** SORT_KEY_SAMPLE runs after ORDER_BY in the same pipeline and keeps regularly spaced sort-key rows of every sorted batch in host memory (`sort_key_sample`), so the sample is not limited to the batches one task can load. SORT_SAMPLE reads that store. The boundary task starts once upstream finishes (the default, `sort_sample_bytes = 0`) or once a nonzero `sort_sample_bytes` of input was handed over. It takes one waiting batch, merges the kept key tables, and chooses boundaries from them. Each retained row represents the same stride of input rows, including when batches have different sizes; the stride doubles to keep at most about 1M rows and 256 MiB of keys. A batch shorter than the stride still keeps one row, so the sample is never empty for an input with rows. The range count uses measured input after upstream completion, otherwise the runtime byte projection when available, then planner cardinality. The larger of the byte and row limits sets the count, capped by sample rows. Boundary scheduling uses an explicit `NOT_DONE -> SCHEDULED -> DONE` state machine: `get_next_task_input_data()` claims the sample and moves to `SCHEDULED`, `get_next_task_hint()` returns `nullopt` while `SCHEDULED` so no duplicate boundary task is created, `execute()` moves to `DONE`, and OOM leaves the state at `SCHEDULED` for retry with the same input. After boundaries are computed the operator falls back to single-batch passthrough.
 
-**Code path:** `src/op/sirius_physical_sort_sample.cpp` — `get_next_task_input_data()`, `get_next_task_hint()`, `execute()`; `src/planner/sirius_physical_plan_generator.cpp` — wiring `sort_sample_bytes` into SORT_SAMPLE
+**Code path:** `src/op/sort_key_sample.cpp` — the kept key rows; `src/op/sirius_physical_sort_key_sample.cpp` — `execute()` keeps the key rows of each sorted batch; `src/op/sirius_physical_sort_sample.cpp` — `get_next_task_input_data()`, `get_next_task_hint()`, `execute()`; `src/planner/sirius_physical_plan_generator.cpp` — wiring `sort_sample_bytes` into SORT_SAMPLE
 
-**Config:** `sort_sample_bytes` (default: 512 MB), settable via YAML and the `sort_sample_bytes` SET option
+**Config:** `sort_sample_bytes` (default: 0, all input; in a distributed plan a sort whose rows are exchanged between workers and that is left at 0 takes one scan batch), settable via YAML and the `sort_sample_bytes` SET option
 
 ### Merge Pipeline Fusion (PR #1190)
 
 **Motivation:** A `MERGE_GROUP_BY` / `MERGE_TOP_N` operator normally forms its own terminal pipeline whose only downstream is a streaming chain ending at the sink (typically `RESULT_COLLECTOR`). That standalone pipeline costs an extra task launch and a repository round-trip for no additional parallelism.
 
-**Mechanism:** At plan time `mark_fusable_merge_pipelines()` walks parent pointers from each merge to the first downstream sink. When that path is unary and streaming and the sink accepts a fused input, the merge is marked to fuse. The merge's `build_pipelines()` override then adds itself as an intermediate operator to the downstream pipeline and recurses into its child (which still cuts the upstream boundary), instead of opening a new terminal pipeline. Total-input structural sinks (`ORDER_BY`, `TOP_N`, an outer `GROUP BY`) are fusable because they already buffer their full input. Excluded: join/CTE/delim terminals, partition sinks, delim-owned distinct merges, and `MERGE_AGGREGATE` (ungrouped aggregate).
+**Mechanism:** At plan time `mark_fusable_merge_pipelines()` walks parent pointers from each merge to the first downstream sink. When that path is unary and streaming and the sink accepts a fused input, the merge is marked to fuse. The merge's `build_pipelines()` override then adds itself as an intermediate operator to the downstream pipeline and recurses into its child (which still cuts the upstream boundary), instead of opening a new terminal pipeline. Total-input structural sinks (`ORDER_BY`, `TOP_N`, an outer `GROUP BY`) are fusable because they already buffer their full input. Excluded: join/CTE terminals, partition sinks, and `MERGE_AGGREGATE` (ungrouped aggregate).
 
 **Code path:**
 - `src/planner/sirius_physical_plan_generator.cpp` — `mark_fusable_merge_pipelines()`, `terminal_sink_supports_fusion()`
@@ -120,16 +116,6 @@ In BUILD_PROBE mode, each partition's first task builds a `cudf::hash_join` hash
 **Code path:**
 - `src/op/aggregate/gpu_aggregate_impl.cpp` — `local_grouped_agg()` COLLECT_SET handling
 
-### Label-Encoded Group Keys for COUNT DISTINCT (PR #1375)
-
-**Motivation:** cuDF's sorted groupby finds group boundaries via `stable_sorted_order(keys)`, which takes the radix fast path only for a single key column. A multi-column group key falls to lexicographic merge sort — on TPC-H q16 at SF1000, 308.7 ms for 118.8M rows, 92% of the aggregate. The pre-existing dictionary-encode path narrows the comparators but leaves multiple key columns, so the single-column gate is never reached.
-
-**Mechanism:** the key table collapses into one dense INT32 label; the groupby sorts on that label, and representative keys are recovered with a gather at group cardinality. Sirius first computes distinct keys with equal nulls and all NaNs equal, then sorts those keys lexicographically with nulls last. The sorted distinct table is the unique build side of a `cudf::distinct_hash_join`; probing the original rows returns one build-row index per input row, which is already the required dense label. Gated on: a COLLECT_SET aggregation, at least 1,048,576 input rows, a non-nested key that is not already a single null-free fixed-width column, and an HLL estimate below 1% of rows. A single nullable or variable-width key can qualify. Non-fatal label construction failures fall back to the original key columns; an active label path bypasses STRING dictionary encoding.
-
-**Code path:** `src/op/aggregate/gpu_aggregate_impl.cpp` -- `gpu_aggregate_impl::local_grouped_aggregate()`, label path (`use_label_keys`)
-
-**Config:** none (thresholds are internal). TPC-H SF1000 GB300 measured workload: q16 0.490 s -> 0.298 s.
-
 ### Fused Dense Count Join (PR #1606)
 
 **Motivation:** A `COUNT(col | *) GROUP BY key` over a preserved-side outer equi-join on the same key materializes the whole join result only to collapse it again. The count is a pure cardinality product, so the joined rows never have to exist.
@@ -151,32 +137,69 @@ Two fast paths live inside the dense path. When every slot in the domain is occu
 
 **Config:** `enable_dense_count_join` (default: `true`, see [Configuration](configuration.md)); the histogram byte budget is engine-internal and not user-tunable. Operator entry: [Operators](operators.md).
 
-### Subquery Aggregates from the Delim Join's Rows
+### Subquery Aggregates from the Delim CTE's Rows
 
-**Motivation:** DuckDB decorrelates `l_quantity < (SELECT avg(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)` (TPC-H q17) and q2's `MIN(ps_supplycost)` over the EUROPE suppliers into a delim join whose subquery side joins the outer rows' distinct keys back to a fresh scan of the subquery's tables. When the outer rows already hold every subquery row for their key, that second scan, and the join against the keys, are redundant.
+**Motivation:** DuckDB decorrelates `l_quantity < (SELECT avg(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)` (TPC-H q17) and q2's `MIN(ps_supplycost)` over the EUROPE suppliers into a delim CTE of the outer rows `O` and an aggregate whose input `I` joins the outer rows' distinct keys back to a fresh scan of the subquery's tables. When the outer rows already hold every subquery row for their key, that second scan, and the join against the keys, are redundant.
 
-**Mechanism:** a logical rewrite on the transparent path's copy of DuckDB's optimized plan, before Sirius plans it. `DELIM_JOIN(O, ... AGGREGATE(I))` becomes `CTE(O) { JOIN(CTE_SCAN, ... AGGREGATE(CTE_SCAN)) }` with the same join type and conditions: the outer rows are materialized once and grouped by their key. Under `delim_join_as_cte = true`, where DuckDB has already made `O` a CTE and restricts `I` by a SEMI join against `SELECT DISTINCT key FROM CTE_SCAN`, the aggregate's input becomes a scan of that CTE instead. The aggregate keeps its table indexes, so nothing above it changes.
+**Mechanism:** a logical rewrite on the transparent path's copy of DuckDB's optimized plan, before Sirius plans it. DuckDB has made `O` a CTE and restricts `I` by a SEMI join against `SELECT DISTINCT key FROM CTE_SCAN`; the aggregate's input becomes a scan of that CTE instead, grouped by the key. The aggregate keeps its table indexes, so nothing above it changes.
 
-**When it applies:** both sides are flattened into a product of leaves filtered by the conjunction of their predicates. `I` must be the subquery's rows `S` restricted by one `S.a = key` equality, and `O` must be `S' x P` where every leaf of `S` maps to exactly one scan of the same table view (or of the same CTE) in `S'`, the predicates over `S'` alone are exactly `S`'s, and every predicate across `S'` and `P` reads `S'` only through `a`. The join key must be `a` or a column of `P` equated with it. Then the outer rows with key `k` are `S`'s rows with `a = k`, each repeated the same number of times, which leaves MIN and MAX unchanged, and AVG too when its input is an INTEGER, a BIGINT, or a DECIMAL of width 5 to 18 (a DOUBLE sum depends on the order rows are added in). Repetition also scales AVG's sum: DuckDB sums those inputs in 128 bits, which no row count can overflow, while SMALLINT and DECIMAL(1-4) sum in 64 bits and HUGEINT and DECIMAL(19-38) in 128 bits, either of which can overflow on repeated rows where the original aggregate does not. A `key IS NOT NULL` filter replaces the subquery's `=` when no join already rejects NULL keys. Anything else declines: SUM, COUNT, DISTINCT or filtered aggregates, extra filters on either side, correlation on another column, an aggregate argument the outer rows do not output, or more than one duplicate-eliminated column.
+**When it applies:** both sides are flattened into a product of leaves filtered by the conjunction of their predicates. `I` must be the subquery's rows `S` restricted by one `S.a = key` equality, and `O` must be `S' x P` where every leaf of `S` maps to exactly one scan of the same table view (or of the same CTE) in `S'`, the predicates over `S'` alone are exactly `S`'s, and every predicate across `S'` and `P` reads `S'` only through `a`. The join key must be `a` or a column of `P` equated with it. Then the outer rows with key `k` are `S`'s rows with `a = k`, each repeated the same number of times, which leaves MIN and MAX unchanged, and AVG too when its input is an INTEGER, a BIGINT, or a DECIMAL of width 5 to 18 (a DOUBLE sum depends on the order rows are added in). Repetition also scales AVG's sum: DuckDB sums those inputs in 128 bits, which no row count can overflow, while SMALLINT and DECIMAL(1-4) sum in 64 bits and HUGEINT and DECIMAL(19-38) in 128 bits, either of which can overflow on repeated rows where the original aggregate does not. A `key IS NOT NULL` filter replaces the subquery's `=` when no join already rejects NULL keys. An outer-row scan may carry no optional filter (a filter DuckDB adds only to prune, TRUE for every row its query branch needs) that its subquery scan lacks: it may have removed rows the subquery needs. One only the subquery's scan carries is harmless. Anything else declines: SUM, COUNT, DISTINCT or filtered aggregates, extra filters on either side, correlation on another column, an aggregate argument the outer rows do not output, or more than one correlation key column.
 
 **Code path:**
-- `src/planner/sirius_plan_delim_aggregate_reuse.cpp` — matcher (`match_aggregate`) and both rewrites
+- `src/planner/sirius_plan_delim_aggregate_reuse.cpp` — matcher (`match_aggregate`) and the rewrite
 - `src/transparent/sirius_optimizer_extension.cpp` — runs it on the captured plan copy, planning without it if it throws
 - `src/transparent/read_view_registry.cpp` — read-view validation accepts a plan that reads an identical view fewer times
 
 **Config:** `enable_delim_aggregate_reuse` (default: `true`, see [Configuration](configuration.md)).
 
+### Equal Joins Computed Once
+
+**Motivation:** TPC-H q11's `HAVING` threshold, `sum(ps_supplycost * ps_availqty) * fraction`, sums the same `partsupp ⋈ supplier ⋈ nation` join that its `GROUP BY` reads. DuckDB's common-subplan optimizer shares such a join over native tables, but not over Parquet scans, so the plan Sirius receives computes the join twice.
+
+**Mechanism:** `share_equal_joins` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), before column bindings are resolved. It runs last, after subquery aggregate reuse and partial aggregate pushdown. Its pass first converts any remaining eligible MARK joins to SEMI or ANTI joins. A region that pushdown rewrote has an aggregate among its leaves, which the sharing declines. If it throws, the plan is copied again without it. Plans that do not pass the hook (`gpu_execution(...)`, external plan fragments, SQL re-planned after a fallback) are not rewritten. Under an operator with two children (SLOT), it looks below each child, through operators with one child, for the first operator with any other number of children (the join region A or B):
+
+```
+SLOT                                   CTE c
+ ├─ ...single-child operators... ─ A    ├─ A                                (the definition)
+ └─ ...single-child operators... ─ B    └─ SLOT
+                                            ├─ ...single-child operators... ─ CTE_SCAN c
+                                            └─ ...single-child operators... ─ PROJECTION
+                                                                              └─ CTE_SCAN c
+```
+
+The region that outputs every column of the other becomes the definition of a new materialized CTE around SLOT, and a read of the CTE takes its place. The other region is replaced by a read of the CTE under a projection that rebuilds its output columns in their order, so every operator above it, positional projection maps included, reads what it read before. In q11 SLOT is the join on `sum(...) > (subquery)`, the `GROUP BY` side is kept, and the subquery's side reads two of its three columns. Each removed scan reads the same view as a scan the plan keeps, which read-view validation accepts as a plan that reads an identical view fewer times.
+
+**When it applies:**
+- SLOT has two children and is not a CTE, a recursive CTE (whose parts are not searched), a delim join, or a positional join.
+- Each region is an inner join or a cross product of at least two scans, under inner joins, cross products, filters and projections only. Each scan's pushed-down filters count as predicates, except DuckDB's optional filters (such as a sparse `OR`/`IN` filter or a Top-N's dynamic filter), which it adds only to prune: an optional filter is TRUE for every row its query branch needs, so it may remove other rows. They are not compared. In the shared CTE definition, each scan keeps only the optional filters that the paired scan of the removed region also has, so a dynamic filter on one side only, or different ones on the two sides, are removed. A scan that DuckDB samples (`TABLESAMPLE`) is not a repeatable read (`flat::same_source`), so it declines.
+- The two regions hold the same rows (`flat::same_relation` in `src/planner/sirius_plan_flat_tree.cpp`): each scan of one reads the same view of the same source (`capture_bound_read_view`, selector included) as exactly one scan of the other, so a region that reads one table twice declines. Their `=` predicates between two columns put the same columns into the same equality classes, whichever equalities state them (`a = b AND b = c` matches `a = c AND b = a`), and their other predicates are the same, each matched once. A volatile predicate or column declines, and so does one that reads a floating-point zero constant other than as an operand of a comparison, since DuckDB's expression equality holds `-0.0` equal to `0.0`.
+- No predicate or column of either region can throw (`Expression::CanThrow`, such as a cast or a division). The shared definition evaluates each expression where the kept region did, while the removed region may have evaluated it at another point relative to a join that removes rows, such as after it, where a row that makes it throw never reaches it. DuckDB's projection pullup keeps such projections in place for the same reason.
+- The kept region and every leaf scan in it have cardinality estimates, and the kept region's estimated cardinality does not exceed its largest leaf scan's estimated cardinality (`estimated_cardinality <= max_leaf_scan_cardinality`), rejecting multi-row cross products and many-to-many blowups.
+- One region outputs every column of the other, the same value of the same type, and at least one column.
+
+**Limits:**
+- Pairs only: three equal joins under nested operators share one pair.
+- Regions read scans only; a region over a CTE read, an aggregate or an outer join declines. Over native tables DuckDB has usually shared the join already, as a CTE the rule then sees as such a read.
+- A COUNT over an outer join whose input holds a shared CTE read no longer becomes a fused dense count join (`DENSE_COUNT_JOIN`), which rejects inputs containing a CTE (`can_feed_dense_count_join` in `src/planner/sirius_plan_aggregate.cpp`).
+- A column of the removed region must be output by the kept one as the same column: a removed `s_suppkey` is not served by a kept `ps_suppkey`, although the join makes them equal.
+- The CTE holds the whole join output until both readers have read it, where the two joins streamed before. Memory pressure on it is handled by the downgrade executor like any other materialized CTE.
+- New table indexes are allocated from the statement's `Binder` (`binder.GenerateTableIndex()`), strictly above every index already bound in the plan (including any pre-optimizer CTE reads recorded in `delim_cte_proofs`) and leaving the binder past them for subsequent passes. The reads have no proven role, so no runtime filter is pushed through them into the shared definition.
+
+**Code path:**
+- `src/planner/equal_join_sharing.cpp` — matching (`region_root`, `region_at`, `match`) and the edit (`apply`)
+- `src/planner/sirius_plan_flat_tree.cpp` — `same_relation`, `remap_leaves`, `can_throw`
+- `src/transparent/sirius_optimizer_extension.cpp` — calls it in `sirius_optimizer_hook`; `transparent_execution_stats::equal_join_shares` counts the pairs
+
+**Config:** `enable_equal_join_sharing` (default `true`, see [Configuration](configuration.md)).
+
 ### Correlated EXISTS MIN/MAX Rewrite
 
 **Motivation:** `[NOT] EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)` ("another row with the same key and a different value") decorrelates into a join of the outer rows and `t` on `=` with `<>` as a residual, which emits every same-key pair. TPC-H q21 has an `EXISTS` and a `NOT EXISTS` of this form over `lineitem`, so it also scans `lineitem` three times.
 
-**Mechanism:** `rewrite_correlated_inequality_exists` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), before column bindings are resolved, so a replacement only has to emit the same bindings as the nodes it replaces. If it throws, the plan is copied again without it. It matches each subquery in either shape DuckDB produces:
+**Mechanism:** `rewrite_correlated_inequality_exists` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), before column bindings are resolved, so a replacement only has to emit the same bindings as the nodes it replaces. If it throws, the plan is copied again without it. It matches each subquery in the shape DuckDB produces:
 
 ```
-delim_join_as_cte = false:  DELIM_JOIN (SEMI/ANTI, or MARK under FILTER(mark); IS NOT DISTINCT FROM)
-                             ├─ outer rows
-                             └─ [PROJECTION...] ← INNER JOIN(T, DELIM_GET) on  t.k = d.k  AND  t.x <> d.x
-delim_join_as_cte = true:   [RIGHT_]SEMI/ANTI JOIN(outer rows, T) on  t.k = outer.k  AND  t.x <> outer.x
+[RIGHT_]SEMI/ANTI JOIN(outer rows, T) on  t.k = outer.k  AND  t.x <> outer.x
 ```
 
 Either comparison may be null-safe (`IS NOT DISTINCT FROM` for the key, `IS DISTINCT FROM` for the value). Two or more matched joins nested through their outer rows whose scans read the same source (`capture_bound_read_view`) on the same base key column are replaced together, with one scan of `T`:
@@ -191,17 +214,17 @@ CTE rows = outer rows
               ← SEMI JOIN(T, SELECT DISTINCT k FROM CTE_SCAN rows) on t.k = k
 ```
 
-This is the shape DuckDB itself gives a correlated scalar aggregate under `delim_join_as_cte = true`, so the merged plan has no delim join in either setting. Columns that operators above read from the outer rows are read from the CTE scan instead.
+This is the shape DuckDB itself gives a correlated scalar aggregate. Columns that operators above read from the outer rows are read from the CTE scan instead.
 
 `EXISTS ... t.x <> outer.x` holds exactly when `MIN(t.x) <> outer.x OR MAX(t.x) <> outer.x` over the rows with that key, with NULL comparisons never counting as different. For `IS DISTINCT FROM` the aggregate also records whether a NULL `t.x` was seen. For NOT EXISTS the filter keeps rows with no group and rows whose comparison is unknown. When some subqueries compare keys null-safely and others with `=`, the latter skip the NULL-key group through an `IS NOT NULL` predicate. A lone subquery is left alone: replacing its join with a `GROUP BY` over the same rows is rarely faster.
 
-Plain SEMI/ANTI joins (`delim_join_as_cte = true`) over a table pinned in GPU memory, with every column they read, are left unmerged unless they are estimated not to fit on the GPU. Each such join scans its subquery's table and hashes its rows. That beats the merged aggregate only when the scans are cheap and the rows fit: q21 at SF1000 on a GB300 runs in 0.475 s unmerged against 0.531 s merged with `lineitem` pinned in GPU memory, but 8.2 s against 6.5 s without the pin. On a 32 GB RTX 4500 reading from S3, merging wins at SF1000 (10.7 s against 11.7 s) and at SF3000, where the unmerged joins spill (271 s against 54 s). The size estimate is the largest subquery scan's base-table row count times its key and value widths, since DuckDB's estimates of the subqueries' filters can be several times too low. The budget is the smallest GPU's downgrade threshold (`downgrade_trigger_fraction` of its capacity). Delim joins are merged regardless, as the merge was faster in every measured case.
+SEMI/ANTI joins over a table pinned in GPU memory, with every column they read, are left unmerged unless they are estimated not to fit on the GPU. Each such join scans its subquery's table and hashes its rows. That beats the merged aggregate only when the scans are cheap and the rows fit: q21 at SF1000 on a GB300 runs in 0.475 s unmerged against 0.531 s merged with `lineitem` pinned in GPU memory, but 8.2 s against 6.5 s without the pin. On a 32 GB RTX 4500 reading from S3, merging wins at SF1000 (10.7 s against 11.7 s) and at SF3000, where the unmerged joins spill (271 s against 54 s). The size estimate is the largest subquery scan's base-table row count times its key and value widths, since DuckDB's estimates of the subqueries' filters can be several times too low. The budget is the smallest GPU's downgrade threshold (`downgrade_trigger_fraction` of its capacity).
 
 Because the merged plan reads one view fewer times than the original, `compare_read_views` (`src/transparent/read_view_registry.cpp`) accepts a candidate that reads an identical view fewer times, while still rejecting one that reads a new view, reads a view more often, or drops the only scan of a view.
 
 **Limits:**
 - Exactly one key and one value correlation, on an `INTEGER`/`BIGINT` key. The value must be an integer, fixed-point, temporal or duration type.
-- With `delim_join_as_cte = true`, plans where DuckDB keeps the delim join as a MARK join over a CTE scan (filtered or nullable subqueries) are not matched.
+- Plans where DuckDB keeps the subquery as a MARK join over a CTE scan (filtered or nullable subqueries) are not matched.
 
 **Code path:** `src/planner/sirius_plan_exists_rewrite.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp`
 
@@ -211,7 +234,7 @@ Because the merged plan reads one view fewer times than the original, `compare_r
 
 **Motivation:** TPC-H q10 sums `lineitem ⋈ orders` revenue and groups by seven keys, four of them `customer` strings. The join with `customer` repeats those strings for every matching lineitem row (0.7 GB becomes 9.7 GB at SF500), and every operator up to the group-by carries them. Summing each customer's rows first lets the join bring in each customer's strings once.
 
-**Mechanism:** `push_partial_aggregates_below_joins` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), after the subquery rewrites. For an aggregate over inner joins whose arguments all come from one subtree `S`:
+**Mechanism:** `push_partial_aggregates_below_joins` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), after the subquery rewrites. For an aggregate over joins whose arguments all come from one subtree `S`:
 
 ```
 AGGREGATE(groups; sum(x))                 AGGREGATE(groups; sum(partial))
@@ -224,20 +247,61 @@ AGGREGATE(groups; sum(x))                 AGGREGATE(groups; sum(partial))
 
 DuckDB's own `PARTIAL_AGGREGATE_PUSHDOWN` optimizer stays disabled (`unsupported_optimizers.hpp`). It carries aggregate states through `combine` and `finalize`, which the GPU cannot run, and it only considers the join directly under the aggregate, which in q10 is `nation`.
 
-**Measured** (TPC-H SF500 Parquet, one RTX PRO 6000, warm): q10's `customer` join outputs 21.0 M rows (3.8 GB) instead of 57.4 M (10.4 GB). The query runs in 0.30 s instead of 0.39 s with its columns pinned on the GPU, and in 1.52 s instead of 1.64 s unpinned. TPC-DS q11 at SF100 goes from 0.29 s to 0.18 s pinned, and the TPC-Havoc Q18 variants that filter a per-order total with `HAVING` from about 14.7 s to 10.3 s unpinned.
+**Measured** (TPC-H SF500 Parquet, one RTX PRO 6000, warm): q10's `customer` join outputs 21.0 M rows (3.8 GB) instead of 57.4 M (10.4 GB). The query runs in 0.30 s instead of 0.39 s with its columns pinned on the GPU, and in 1.52 s instead of 1.64 s unpinned. The TPC-Havoc Q18 variants that filter a per-order total with `HAVING` go from about 14.7 s to 10.3 s unpinned.
 
 **When it applies:**
-- Aggregates are `SUM` (or `sum_no_overflow`) over a DECIMAL stored in at most 64 bits, `MIN` or `MAX`, without DISTINCT, FILTER or ORDER BY. A sum of such sums is the same DECIMAL(38) total. COUNT and AVG would need a cast above the aggregate, integer sums combine through a 128-bit sum that is range-checked on every merge, and floating-point sums depend on the order of addition.
-- Arguments read only `S`, are not volatile, and use only columns, constants, `+`, `-`, `*` and sub-expressions that cannot throw, because they now run on rows a join above might have removed. Arithmetic can still overflow on such a row, as it can with DuckDB's own pushdown.
-- Only INNER comparison joins lie between the aggregate and `S`. Projections directly under the aggregate are inlined.
+- Aggregates are `SUM` (or `sum_no_overflow`) over an integer of up to 64 bits (TINYINT to BIGINT), a DECIMAL of up to 18 digits, a FLOAT or a DOUBLE, `MIN` or `MAX`, without DISTINCT, FILTER or ORDER BY. DuckDB sums such an integer into a HUGEINT and such a DECIMAL into a DECIMAL(38), and a sum of such sums is the same total in the same type. A `SUM` over a HUGEINT or a wider DECIMAL is left alone (`sum:hugeint`, `sum:decimal128`): the GPU refuses such a sum when a batch's row count times its largest value could pass 128 bits, and below the join the batch holds rows the join would have removed, so one huge value on a key that matches nothing would send the query to the CPU. COUNT and AVG would need a cast above the aggregate.
+- A floating-point `SUM` depends on the order of addition, which the GPU does not fix: the same query's sum already differs from one run to the next, in its last digits and by more where large values cancel or a running sum overflows. Adding per key first is one more order over the same values, since each group of the aggregate takes its rows from a single key (the condition on the keys below). A filter on such a sum, such as `HAVING sum(x) = 0`, can keep different groups for the same reason it can between two runs.
+- Arguments read only `S`, are not volatile, and can throw only through `+`, `-` and `*`, which may sit under `CASE`, `AND`, `OR` and functions that cannot fail themselves, such as comparisons. They now run on rows a join above might have removed. Arithmetic can still overflow on such a row. Accepting it is Sirius's own rule: DuckDB's pushdown declines an argument that can throw unless column statistics prove it cannot.
+- Only comparison joins that keep `S`'s matching rows lie between the aggregate and `S`: INNER joins, and LEFT or RIGHT joins on whose kept side `S` is. A join that pads `S` with NULLs, or a FULL join, declines. Projections directly under the aggregate are inlined.
 - The new group keys are fixed-width, fewer than the aggregate's own, and at most one more than the join's keys.
-- Every other side on the way up consists of scans estimated to keep at least 70% of their unfiltered rows, joined to each other. A join against a filtered side discards rows, and aggregating them first would be wasted. This leaves alone q10 when `lineitem` is joined last, and TPC-H q18, whose other side is restricted by its `IN` subquery.
+- The columns the aggregate groups by fix the value of every key of the new aggregate. A key it groups by is fixed. So is a column that an inner join on the way up equates with a fixed column, as q10 groups by `c_custkey`, and so on from one equality to the next. So is every column of a joined table once a fixed column of that table is proven unique in it (by its pinned copy, or as a native table's PRIMARY KEY), where the join's other side is that table's scan under filters and projections: TPC-DS q4, q11 and q74 group by `c_customer_id`, one id is one customer row and so one `c_customer_sk`, which the join equates with the key `ss_customer_sk`. The aggregate then builds a group per key anyway, over wide columns, and the new aggregate spares it rows. An aggregate that groups more coarsely, such as a total per brand, is cheap as it is: a group per key below it pays only when keys repeat often, and costs up to 77% more time when they do not. A column of `S` that a join further up reads is a key as well: a join on the order key above would have the new aggregate group by every order. An outer join's equality does not count: it leaves the other side's column NULL for every key without a match, so an aggregate that groups by that column folds all of those keys into one group.
+- Failing that, the scan statistics show that the keys repeat: `S`'s row estimate divided by the most groups its keys can form is at least 8. On TPC-H SF500 the rewrite measured 22% slower on unpinned data at 4 rows per key, and from 10 rows per key between 8% slower and 91% faster, most where the aggregate above groups nearly as finely as the keys. The most values a key can hold comes from the scan it is read from: for a native table the distinct count DuckDB keeps for the column, for a Parquet scan the range `max - min + 1` of an integer, DATE or DECIMAL of up to 18 digits across its footers, and never more than the rows that scan is estimated to return. A key that an equality filter leaves one value counts once, and several keys multiply. A key the statistics do not limit shows nothing, and the aggregate is left alone (`keys:not-grouped`): a string in Parquet, integers spread over a range wider than the rows, or any column of a Parquet scan whose footers the planner did not read, because the scan is over `parquet_footer_statistics_max_remote_reads` or `parquet_footer_statistics_max_local_reads` or because `parquet_footer_statistics` is off. So is a floating-point `SUM` whatever the statistics show: where several keys share a group above, each key's sum can overflow where the sum of them all would not.
+- No key is proven to hold each value once (`keys:unique`): a column that the pinned copy of `S`'s Parquet files found distinct (`pin_table_prove_unique_keys`), or a native table's PRIMARY KEY, where `S` is that scan under filters and projections. Grouped by such a key the new aggregate would have a group for every row and combine nothing, whatever the aggregate above groups by.
+- Every other side of an inner join on the way up consists of scans estimated to keep at least 70% of their unfiltered rows, joined to each other. A join against a filtered side discards rows, and aggregating them first would be wasted. An outer join that keeps `S`'s rows discards none, so its other side is not judged. This leaves alone q10 when `lineitem` is joined last, and TPC-H q18, whose other side is restricted by its `IN` subquery.
 - A join that computes its key from a column of `S` (`1 / x`, a cast) does so only from integer, DECIMAL, BOOLEAN, DATE, TIME, TIMESTAMP or UUID columns. Values of other types can group together and still differ: `0.0` and `-0.0` are one group, but `1 / x` sends them to opposite infinities. A bare column of any fixed-width type is fine.
 - `S` is not already grouped.
 
+**When it does not apply:** an aggregate over a join that is left alone logs why at debug level, as `Not aggregating below a join that adds group-by payload: <reasons>`. The reasons are fixed names such as `aggregate:count_star`, `keys:not-grouped`, `keys:too-many-extra` or `other-side:filtered`, and every independent one is listed, so the line tells which of the conditions above would all have to be lifted for that aggregate. The smallest share of its rows a joined scan is estimated to keep is appended when it is known, and so is the number of rows per key the statistics show, at least. TPC-DS q4, q11 and q74 group by `c_customer_id`, which is unique per customer but is not the join key. With their columns pinned the pin proves that, and they are rewritten: at SF100, warm, q4 runs in 0.30 s instead of 0.45 s, q11 in 0.17 s instead of 0.27 s and q74 in 0.16 s instead of 0.20 s. Read from Parquet without a pin nothing proves it, and they are left alone (`keys:not-grouped`): their two keys, customer and year, can form more groups than there are rows, so the statistics show nothing either.
+
 **Code path:** `src/planner/sirius_plan_partial_aggregate_pushdown.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp`, which plans without it if it throws.
 
-**Config:** `enable_partial_aggregate_below_join` (default `true`, see [Configuration](configuration.md)).
+**Config:** `enable_partial_aggregate_below_join` (default `true`, see [Configuration](configuration.md)). The 70% share, the one extra key and the 8 rows per key are the test-only settings `partial_aggregate_min_kept_share`, `partial_aggregate_max_extra_keys` and `partial_aggregate_min_rows_per_key`.
+
+### Subquery Aggregate Reuse
+
+**Motivation:** TPC-H q18 sums `l_quantity` per order twice. Its `IN` subquery groups all of `lineitem` by `l_orderkey` to keep the orders whose total exceeds 300, and the outer query then joins all of `lineitem` again, the largest table, only to recompute that same total for the few orders the subquery kept.
+
+**Mechanism:** `reuse_subquery_aggregates` runs in `sirius_optimizer_hook` on Sirius's copy of DuckDB's optimized plan. The hook converts eligible MARK joins before reuse, then runs partial aggregate pushdown and finally `share_equal_joins`. Reuse verifies bindings in the rewritten plan before returning it. If verification or the rewrite throws, the hook retries from a fresh copy with the pass disabled. The rewrite turns the subquery's SEMI (or RIGHT_SEMI) join into an INNER join that carries the subquery's per-key partial aggregates up, removes the outer join with `L`, and combines the carried partials:
+
+```
+AGGREGATE(groups; f(l.c))                 AGGREGATE(groups; combine(p))
+ └─ ... (projections, filters, joins)      └─ ... (the same, reading o for l.k)
+     └─ JOIN l.k = o                            └─ ... (the same INNER joins, filters, projections)
+         ├─ L                                       └─ JOIN o = x (was SEMI)
+         └─ ... (INNER joins, filters,                  ├─ ...
+             projections)                               └─ ... carrying p = partial f(c)
+             └─ SEMI JOIN on o and x                        └─ AGGREGATE(x = k; partial f(c))
+                 ├─ ...                                         └─ T
+                 └─ ...
+                     └─ AGGREGATE(x = k; partial f(c))
+                         └─ T
+```
+
+The subquery's keys are unique, so the INNER join emits each surviving probe row once. Its subquery-side projection map emits only the carried partials, pruning unused subquery keys and `HAVING`-only aggregates. Every operator above it up to the outer aggregate passes the carried partials on: projections get references to them, and filters and joins get them added to their projection maps. Partials the subquery lacks are appended when their arguments contain no casts and cannot throw. A projection above the outer aggregate converts sums of partial counts to COUNT results. Each rewrite is decided completely before the plan changes. DuckDB's own plan, which a CPU fallback runs, keeps both reads; the removed `L` reads the same views as `T`, which the plan still reads, and read-view validation accepts a plan that reads an identical view fewer times.
+
+**When it applies:**
+- The outer join `J` is an INNER join whose conditions are all `=` between plain columns of one type: keys of one side `L` and probe keys of the other side. Only projections, filters, INNER joins and cross products lie between the outer aggregate (one grouping set, no grouping functions) and `J`.
+- The other side reaches, through INNER comparison joins, filters and projections that pass the probe keys on, a SEMI or RIGHT_SEMI join with one `=` or `IS NOT DISTINCT FROM` condition per probe key. If any condition is null-safe, the path to that join must be free of volatile or fallible expressions so that rejecting NULL keys earlier preserves their evaluation. The subquery side is, through projections that pass the keys on and filters, an aggregate grouped by exactly those keys, over an input `T`.
+- `L` and `T` hold the same rows (`flat::same_relation`): any trees of inner joins, filters and projections over unsampled scans of the same views, with the same predicates. The rewrite declines if a projection or predicate in `L` can throw. DuckDB's optional scan filters are left out when proving sameness and intersected onto `T`'s scans (`flat::intersect_optional_filters`) so each scan in `T` keeps only optional filter terms that also appear on the paired scan of `L`. The subquery's groups are `L`'s keys over those rows.
+- Nothing between the outer aggregate and `J`, nor the outer groups, reads `L` other than through its keys, and nothing there is volatile. Where something reads a key, the probe key replaces it, which requires a type whose `=` implies identical values (not floating point, intervals, times with a time zone or collated text). Projection slots that supply other columns of `L` to the replaced aggregates become NULL. The rewrite declines if any of those slots can throw.
+- Every outer aggregate, without DISTINCT, FILTER or ORDER BY, reads only `L` and is one of: `SUM` (or `sum_no_overflow`) of a type `sum_blocker(..., sum_grouping::MULTIPLE_KEYS_PER_GROUP)` accepts (exact integer and `<= 64`-bit decimal types, rejecting floating point), combined by a SUM of the same result type; `COUNT` and `COUNT(*)`, combined as a BIGINT sum of partial counts (0 without groups and rows); `MIN` and `MAX` of any type. A missing partial is appended only when `T` emits every column it reads and its bound argument contains no casts and cannot throw. This avoids evaluating a potentially failing GPU cast before `HAVING` can discard its group, including under `TRY_CAST`. Existing partials can be reused because the subquery already evaluates their arguments.
+- A row with probe key `o` joined every row of `L` with that key, and `T` holds the same rows, so the subquery's partials for `o` cover exactly what the outer aggregate took from those joined rows. A row passed the SEMI join only if that group exists. The removed inner join used `=` on every probe key, so the replacement join also uses `=` to exclude NULL keys, even when the original SEMI join matched them.
+- Declines: multiple grouping sets or grouping functions on either aggregate, `EXPORT_STATE`, a native `AVG`, other aggregates, floating-point or wide sums, operators other than those above on either path, a subquery grouped by other columns than the keys, inputs that differ in source, files, predicates or sampling, `L` columns other than keys read above `J`, keys whose equality is not identity read above `J`, and missing partials that read columns `T` does not emit or whose arguments contain a cast or can throw. When DuckDB has already lowered `AVG` to a division over `SUM` and `COUNT`, the rewrite can reuse those aggregates.
+
+**Code path:** `src/planner/subquery_aggregate_reuse.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_optimizer_hook`); `transparent_execution_stats::subquery_aggregate_reuses` counts the reused subqueries.
+
+**Config:** `enable_subquery_aggregate_reuse` (default `true`, see [Configuration](configuration.md)).
 
 ### Subquery Keys Carried Across an Equality
 
@@ -262,7 +326,15 @@ Every row the filter keeps has `x = y`, so the added join removes only rows the 
 
 **Code path:** `src/planner/delim_cte_rewrites.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`rewrite_delim_ctes`), for queries headed to the GPU.
 
-**Config:** `enable_subquery_key_carry` (default `false`, see [Configuration](configuration.md)). Off by default for now: the rewrite is not yet tested on multiple GPUs, and a query that falls back to the CPU after the hook has run executes the rewritten plan.
+**CPU fallback:** this rule and the next one edit DuckDB's own plan, which DuckDB also builds its CPU plan from. They therefore run only for a statement that can reach the GPU: GPU execution on, Sirius initialized, and a statement that returns rows (`INSERT ... SELECT`, `CREATE TABLE AS` and `COPY` are left alone, so a [Parquet `COPY`](parquet-output.md) that Sirius runs on the GPU is planned without the two rules). When Sirius then does not run a query a rule changed, the CPU gets the plan DuckDB makes alone:
+
+- If GPU planning turns the query down, `OnFinalizePrepare` asks DuckDB to plan the statement again (`ATTEMPT_TO_REBIND`), and the connection state records that it is re-planning for the CPU, which keeps both optimizer hooks out of that second pass.
+- A statement that returns rows but is not a `SELECT` is planned again the same way, since Sirius runs only `SELECT`s: `EXPLAIN ANALYZE`, and `INSERT`, `UPDATE` or `DELETE` with `RETURNING`.
+- If the GPU fails while running the query, `PhysicalSiriusExecution` plans the statement's SQL again under the internal-query guard and runs that plan. An `EXECUTE` of a prepared statement, or a statement with parameters, cannot be planned from its text, so it runs the CPU plan built from the rewritten plan, which returns the same rows. The plan made here lacks the Parquet footer statistics the pre-optimize hook adds.
+
+`transparent_execution_stats::fallback_replans` counts all three. A plain `EXPLAIN` is the exception: it shows the rewritten plan, since it describes what the GPU is given and executes nothing.
+
+**Config:** `enable_subquery_key_carry` (default `true`, see [Configuration](configuration.md)).
 
 ### EXISTS Answered from an Aggregate Subquery
 
@@ -285,22 +357,22 @@ The aggregate has a group for a key exactly when `S` has a row for it, which is 
 **When it applies:** all of the following, each of which a counterexample forced:
 - The join-back is LEFT or INNER, with one condition per key, onto an aggregate grouped exactly by the keys and reached through projections only. A `HAVING` puts a filter there, and `COUNT` keeps a SINGLE join; neither matches.
 - The delim CTE's rows are a projection of `FILTER(mark)` over the MARK join, the filter has no other predicate, and the two joins pair their keys column by column.
-- Both sides read the same rows: flattened into leaves and predicates, their scans are the same sources in the same order (`capture_bound_read_view`, selector included), their predicates are the same set, and the key is the same column.
+- Both sides read the same rows: flattened into leaves and predicates, their scans are the same sources in the same order (`capture_bound_read_view`, selector included), their predicates are the same set, and the key is the same column. Optional filters (which DuckDB adds only to prune) are not compared, but the aggregate's scan may carry none that the `EXISTS`'s paired scan lacks: it may have removed rows the `EXISTS` needs.
 - NULL keys are handled alike: the subquery matches keys with `=`, so a null-safe `EXISTS` qualifies only when its side carries `IS NOT NULL` on the key column.
 - Only the join-back and the key read see the CTE's rows, and DuckDB's own conditions for restricting them hold.
-- The outer side `X` still selects rows without the `EXISTS` (a predicate that is not a column equality or a NULL check, DuckDB's test for keeping a delim CTE), and can produce at most a quarter of the subquery's largest scan. Without the `EXISTS`, the CTE holds all of `X`. The bound on `X` is the product of its scans' rows, not their sum: nothing proves a join key unique, so a join may pair every row of one table with every row of another. `X` must be table scans under inner joins, cross products, filters and projections; any other operator declines.
+- The outer side `X` still selects rows without the `EXISTS` (a predicate that is not a column equality or a NULL check, DuckDB's test for keeping a delim CTE), and can produce at most a quarter of the subquery's largest scan. Without the `EXISTS`, the CTE holds all of `X`. The bound on `X` is the product of its scans' rows, not their sum: nothing proves a join key unique, so a join may pair every row of one table with every row of another. `X` must be table scans under inner joins, cross products, filters and projections; any other operator declines. Every scan of `X` must also have a row estimate: DuckDB reports a scan whose table function gives none (CSV, Arrow and most extension scans) as one row, which would pass for a tiny table. A subquery scan without an estimate is left out of "largest".
 
 **Limits:** the two subqueries must list their tables in the same order. An `EXISTS` with no aggregate subquery over the same rows is untouched.
 
 **Code path:** `src/planner/delim_cte_rewrites.cpp` (`match_exists_twin`), sharing `flatten` with the delim aggregate reuse (`src/planner/sirius_plan_flat_tree.cpp`); called from `src/transparent/sirius_optimizer_extension.cpp` for queries headed to the GPU.
 
-**Config:** `enable_exists_from_aggregate` (default `false`, see [Configuration](configuration.md)). Off by default for now, for the same two reasons as the rule above, and because a scan DuckDB has no row estimate for reports one row, which passes the size guard on `X`.
+**Config:** `enable_exists_from_aggregate` (default `true`, see [Configuration](configuration.md)). A CPU fallback is handled as for the rule above.
 
 ### Sorted-Key Grouped Aggregation
 
 **Motivation:** cuDF's hash group-by pays for a hash table and global atomics even when a batch's keys are already in order. TPC-H q18 groups lineitem by `l_orderkey`, which a table pinned in key order delivers sorted; its per-batch partial aggregation was 631 ms of q18's kernel time at SF1000.
 
-**Mechanism:** For a batch with a single fixed-width, null-free, non-dictionary key and no COLLECT_SET aggregate, `grouped_aggregate_table()` verifies with `keys_ascending()` (`src/cuda/sorted_keys.cu`) that the key is ascending and, if so, builds the group-by with `cudf::sorted::YES`, so cuDF reduces runs of equal keys instead of hashing. Unsorted batches keep the hash path, so correctness never depends on the data layout. For integer, boolean, timestamp, duration and fixed-point keys the check is one `thrust::is_sorted` pass that stops at the first descent; `cudf::is_sorted`'s generic row comparator is about 2.4 times slower on a sorted INT64 column (SF1000 q18: 0.620 s with it, 0.597 s with the typed pass). Other keys use `cudf::is_sorted`. Verified-sorted keys also let the stable STDDEV_SAMP path skip its own sort.
+**Mechanism:** For a batch with a single fixed-width, null-free, non-dictionary key and no COLLECT_SET aggregate, `grouped_aggregate_table()` verifies with `keys_ascending()` (`src/cuda/sorted_keys.cu`) that the key is ascending and, if so, builds the group-by with `cudf::sorted::YES`, so cuDF reduces runs of equal keys instead of hashing. Unsorted batches keep the hash path, so correctness never depends on the data layout. For integer, boolean, timestamp, duration and fixed-point keys the check is one `thrust::is_sorted` pass that stops at the first descent; `cudf::is_sorted`'s generic row comparator is about 2.4 times slower on a sorted INT64 column (SF1000 q18: 0.620 s with it, 0.597 s with the typed pass). Other keys use `cudf::is_sorted`.
 
 **Code path:** `src/op/aggregate/gpu_aggregate_impl.cpp` — `grouped_aggregate_table()`
 
@@ -338,7 +410,7 @@ The aggregate has a group for a key exactly when `S` has a row for it, which is 
 3. For up to 8 groups, `group_ids_kernel` writes a one-byte group id per row and `aggregate_columns_kernel<MaxGroups>` aggregates one column at a time with per-thread register accumulators and predicated adds (no atomics), followed by 128-bit warp and block reductions. 9 to 64 groups use per-warp shared-memory accumulators instead.
 4. Per-block totals are combined into DECIMAL128 sums and INT64 counts, and the keys are gathered from the representative rows.
 
-It applies only to one or two non-null one-character STRING keys, at most 64 groups, and SUM, COUNT or COUNT(*) over non-null DECIMAL64 or INT64 columns whose values are small enough for 64-bit partial sums (checked per row). Anything else returns `nullptr` and the cuDF path runs unchanged.
+It applies only to one or two non-null keys that are one-character STRINGs or [dictionary carriers](#dictionary-carrier) of at most 256 keys (whose codes stand in for the character), at most 64 groups, and SUM, COUNT or COUNT(*) over non-null DECIMAL64 or INT64 columns whose values are small enough for 64-bit partial sums (checked per row). Anything else returns `nullptr` and the cuDF path runs unchanged.
 
 **Code path:**
 - `src/cuda/low_cardinality_groupby.cu` — kernels and host orchestration
@@ -367,8 +439,8 @@ Parquet scans declare no PRIMARY KEY; for them, [Pin-Proven Unique Join Keys](#p
 **Motivation:** The distinct hash join needs a proof that the build keys are unique, and for a base table the only proof was a declared PRIMARY KEY. Parquet tables declare none, so every join over pinned parquet took the two-pass `cudf::hash_join` (a count pass, then a retrieve pass), even for keys such as `o_orderkey` or `s_suppkey`. The runtime distinctness check is off by default (issue #1600).
 
 **Mechanism:** Two parts:
-1. **Planner:** for a `LogicalGet` without a catalog table, `prove_unique_from_pin()` resolves the scan's parquet files, finds the pinned entry for exactly those files, and reports every output column whose pinned column was proven distinct at pin time, each as a key on its own (`prove_unique_columns()` tracks alternative keys, so a join on any one of them is proven). Filters and projections above the scan keep the proof valid, because a subset of distinct values is distinct. The join then takes `cudf::distinct_hash_join` as for a PRIMARY KEY.
-2. **Pin time:** the proof is the uniqueness probe that late materialization also uses (`late_mat::unique_probe`: no nulls, every chunk distinct, and chunk ranges disjoint or an exact sort over the whole column). The pin observes every column of a parquet pin (and of a native table's pin when late materialization is on). A column must be an integer (or any column of a table under one million rows, such as `nation.n_name`, which a late-materialization ride can use), and an unsorted chunk is sorted on the spot to count its distinct values, so a value repeated within a chunk refuses the column at once and nothing is retained for the exact stage; a repeat across chunks is caught only by the exact stage's final check. The exact stage is bounded, across all the columns it retains together, by `pin_table_unique_exact_max_bytes`; when it, the free GPU memory or a reservation is short, integer columns keep their check ahead of the others.
+1. **Planner:** for a `LogicalGet` without a catalog table, `prove_unique_from_pin()` resolves the scan's parquet files, finds the pinned entries for exactly those files that hold every column the scan reads, and reports every output column whose pinned column was proven distinct at pin time, each as a key on its own. A pinned entry that lacks one of the scan's columns cannot serve the scan, which then reads the files as they are now, so that entry's proof does not count; where several entries could serve, a column counts only if each of them proved it (`prove_unique_columns()` tracks alternative keys, so a join on any one of them is proven). Filters and projections above the scan keep the proof valid, because a subset of distinct values is distinct. The join then takes `cudf::distinct_hash_join` as for a PRIMARY KEY.
+2. **Pin time:** the proof is the uniqueness probe that late materialization also uses (`late_mat::unique_probe`: no nulls, every chunk distinct, and chunk ranges disjoint or an exact sort over the whole column). The pin observes every column of a parquet pin (and of a native table's pin when late materialization is on). A column must be an integer or a string (or any column of a table under one million rows, such as `nation.n_name`, which a late-materialization ride can use), and an unsorted integer chunk is sorted on the spot to count its distinct values, so a value repeated within a chunk refuses the column at once and nothing is retained for the exact stage. A string column gets that per-chunk sort only once the table has passed one million rows; until then its chunks are retained and a repeat, within a chunk or across chunks, is found by the exact stage. A chunk of two million rows or more has its first million judged first, so a column of few values costs a sort of those rows and not of the chunk; a repeat across chunks is caught only by the exact stage's final check. The exact stage is bounded, across all the columns it retains together, by `pin_table_unique_exact_max_bytes`; when it, the free GPU memory or a reservation is short, integer columns keep their check ahead of the others.
 
 Composite keys are not covered, because the proof is per column.
 
@@ -377,19 +449,15 @@ Composite keys are not covered, because the proof is per column.
 - `src/late_mat/pin_uniqueness.cpp` — `unique_probe`, `exact_uniqueness_byte_cap()`
 - `src/pin_table.cpp` — probe and exact-stage retention during pinning; `src/sirius_extension.cpp` — which pins are observed, and attaching the facts
 
-**Config:** `pin_table_prove_unique_keys` (default: `true`; also a `sirius.operator_params` YAML key, see [Operator Parameters](configuration.md#operator-parameters)) gates both the probing and the planner's use of the facts. TPC-H SF1000 on a GB300: the pin proves `c_custkey`, `n_nationkey`, `o_orderkey`, `p_partkey`, `r_regionkey` and `s_suppkey`; q5 −49 ms, q9 −47 ms, q3 −25 ms, and six more queries −11 to −21 ms; total pin time over the 22 per-query pins +2.6 s.
+**Config:** `pin_table_prove_unique_keys` (default: `true`; also a `sirius.operator_params` YAML key, see [Operator Parameters](configuration.md#operator-parameters)) gates both the probing and the planner's use of the facts. TPC-H SF1000 on a GB300: the pin proves `c_custkey`, `n_nationkey`, `o_orderkey`, `p_partkey`, `r_regionkey` and `s_suppkey`; q5 −49 ms, q9 −47 ms, q3 −25 ms, and six more queries −11 to −21 ms; total pin time over the 22 per-query pins +2.6 s. That figure predates the proof of a large table's string columns, which costs more where such a column really is unique: it is sorted in each chunk and once more whole. Pinning TPC-H SF500 `customer` (75 M rows) with `c_custkey`, `c_name` and `c_address` takes 1.53 s instead of 0.51 s on one RTX PRO 6000, about 7 ms per million rows for each string column proven; TPC-DS SF100 `customer` (2 M rows) with `c_customer_id` takes 0.14 s instead of 0.10 s. A string that repeats within its first chunk, as a fact table's flags and comments do, costs that one sort.
 
 ### Scan Scheduling Tuning (PR #507)
 
 **Motivation:** Eagerly depleting all scan sources at query startup wastes GPU memory on multi-scan plans (e.g., joins with two scanned tables).
 
-**Mechanism:** Two changes:
-1. At query startup, at most 2 scans are scheduled initially
-2. In `task_creator::manager_loop`, scan exhaustion (continuous creation) only runs when `_num_scans_in_plan == 1`. For 2+ scans, the `get_next_task_hint()` topology-driven mechanism controls task creation instead.
+**Mechanism:** At query startup only the plan's first scan is scheduled. The other scans wait in the task creator's per-query `lookahead_queue` and are activated by the `get_next_task_hint()` hint chain, or by [look-ahead](#task-creator-look-ahead-pr-1174) when that strategy is selected. See [task-creator.md](task-creator.md).
 
-**Code path:** `src/creator/task_creator.cpp` — `manager_loop()`, `src/pipeline/task_scheduler.cpp` — `schedule_next_scan_tasks()`
-
-**Config:** `max_build_hash_table_bytes` (estimated hash-table bytes; default: 8× the startup-resolved `hash_partition_bytes`) — independent from `concat_batch_bytes`, enabling larger build sides in BUILD_PROBE mode without affecting other joins.
+**Code path:** `src/pipeline/task_scheduler.cpp` — `start_query()`; `src/creator/task_creator.cpp` — `prepare_for_query()`
 
 ### Zero-Copy Projection Passthrough (PR #991)
 
@@ -464,14 +532,11 @@ per-batch measurement.
 
 **Motivation:** GPU memory can be exhausted during complex queries with many concurrent pipelines.
 
-**Mechanism:** Downgrade executor monitors GPU memory space every ~10ms. When `downgrade_trigger_fraction` is exceeded, `run_downgrade_pass()` selects candidates:
-1. Partitioned repositories first, sorted by data size descending
-2. Non-active partitions before active ones
-3. Last-to-first partition iteration
+**Mechanism:** The downgrade executor's monitor thread watches the memory space. When `downgrade_trigger_fraction` is exceeded, it requests a downgrade sized to reach `downgrade_stop_fraction`. Repositories are visited in the query's spill order (those whose consumer runs latest first, `pipeline::make_spill_order`), and the last pick of a byte-targeted request is best-fit (`select_next_spill_candidate`). See [Candidate Selection Strategy](memory-management.md#candidate-selection-strategy).
 
 Data is moved from GPU to HOST tier via converter registry.
 
-**Code path:** `src/downgrade/downgrade_executor.cpp` — `monitor_loop()`, `run_downgrade_pass()`
+**Code path:** `src/downgrade/downgrade_executor.cpp` — `monitor_loop()`, `processing_loop()`; `src/downgrade/spill_policy.hpp`
 
 **Config:** `downgrade_trigger_fraction` (default: 0.8 for GPU, 0.9 for host), `downgrade_stop_fraction` (default: 0.6 for GPU, 0.8 for host). Configuration requires `0 < stop < trigger <= 1`.
 
@@ -482,11 +547,11 @@ Data is moved from GPU to HOST tier via converter registry.
 **Mechanism:** Operators throw `oom_reschedule_exception` carrying intermediate results and resume index. The GPU executor catches this and:
 1. Preserves intermediate operator data
 2. Creates a rescheduled task starting from the failure point
-3. Retries up to 10 times with 5ms backoff
+3. Sleeps a fixed backoff before resubmitting; past a retry cap the query fails
 
 **Code path:**
 - `src/pipeline/oom_reschedule_exception.hpp` — exception class
-- `src/pipeline/gpu_pipeline_executor.cpp` — retry logic in `manager_loop()`
+- `src/pipeline/gpu_pipeline_executor.cpp` — retry cap and backoff in `process_task()`
 
 ### Memory Pool Defragmentation (PR #378, #452)
 
@@ -514,7 +579,7 @@ Data is moved from GPU to HOST tier via converter registry.
 
 **Motivation:** The previous downgrade retry loop over-freed memory and caused contention between concurrent downgrade requests competing for the same batches.
 
-**Mechanism:** `request_downgrade(predicate)` enqueues a `downgrade_request` struct onto an MPMC queue. A single processing thread handles requests sequentially, lazily fetching candidates from data repositories, then task queues, dispatching them to a thread pool one-by-one via `convertible_data::convert()`, and evaluating the caller-supplied `predicate` after each completion. The predicate defines "done" (e.g., "memory reservation succeeded") -- no retry loop, no over-freeing.
+**Mechanism:** `request_downgrade(predicate)` enqueues a `downgrade_request` struct onto an MPMC queue. A single processing thread handles requests sequentially, lazily fetching candidates from data repositories, then task queues (demand requests only on a GPU executor: a queued task's inputs are about to be used, so the background monitor leaves them alone), dispatching them to a thread pool one-by-one via `convertible_data::convert()`, and evaluating the caller-supplied `predicate` after each completion. The predicate defines "done" (e.g., "memory reservation succeeded") -- no retry loop, no over-freeing.
 
 **Code path:** `src/downgrade/downgrade_executor.cpp` -- `request_downgrade()`, `processing_loop()`
 
@@ -572,6 +637,31 @@ result materialization restore native carriers.
 - `src/compression/simpatico_codegen/src/decode/jit/renderer.cpp` — `out_dtype` rendering
 
 **Config:** Always on. TPC-H SF1000 on a GB300: q1 0.769 s → 0.752 s (−17 ms); the other queries are unchanged within noise.
+
+### Dictionary Carrier
+
+**Motivation:** Many group-by keys are low-cardinality strings that the source already stores as a dictionary: a Simpatico `dictionary` pin or a DuckDB `DICT_FSST` segment. Decoding them to a cuDF STRING column materializes every row's bytes, and the grouped aggregate then hashes those bytes (or dictionary-encodes them again for long keys).
+
+**Mechanism:** The planner marks such a VARCHAR scan output as a DICTIONARY32 carrier (keys plus INT32 codes) in the compressed-materialization sidecar. A column the scan filters on is never carried. The pin's decode then returns the keys and codes of the column's `dictionary` plan instead of gathering strings. At pin time the pin records the bytes of each chunk's dictionary keys in its `column_storage` matrix (`pinned_column_storage_meta::dictionary_keys_bytes`), and a column qualifies when some chunk's keys fit the carrier cap of 512 KiB (`dictionary_carrier_max_keys_bytes`). Both tiers qualify; the tier narrowing policy judges a host-tier pin's dictionary carriers but leaves its narrow numeric columns alone.
+
+Unpinned DuckDB-native scans carry a column whose storage is a dictionary (`source_dictionary_columns()`), stamped `sidecar_from_source_dictionaries`. A column qualifies when its catalog distinct-count estimate is at most 65,536, and the distinct values at their longest length fit the carrier cap. `gpu_decode_strings_dictionary_column()` stacks the entries of every `DICT_FSST` segment (FSST-compressed ones are predecoded once), deduplicates them with one `cudf::dictionary::encode`, and maps each row's segment-local index to its merged code. A column with another codec, an `FSST_ONLY` segment, or merged keys over the cap decodes to strings.
+
+A planned carrier is a hint, not a promise: any batch may carry the column as its STRING values instead, and every consumer planned for the carrier accepts either form (`sirius_physical_operator::is_alternate_physical_type`). The decode returns strings for a chunk stored without a dictionary or whose keys exceed the cap; an empty table of a carrier is an empty STRING column. Where forms could mix, the dictionaries are decoded: concatenation (`concatenate_carriers`, which also decodes a column whose merged keys exceed the cap) and late materialization. Whatever makes a carrier enforces the cap, so no consumer measures keys: an owned column's keys size (`dictionary_keys_bytes`) is known on the host, while measuring a view's would wait on the stream. A hash partition decodes a carrier key, so its rows hash as their strings do, and a carrier whose keys times the partition count exceed an eighth of the batch, since every partition copies the keys whole; it reads the keys size from its partitioned copy. A distributed query plans no carrier: the exchange wire cannot send a dictionary.
+
+The carrier lives from the scan through filters, projections, and hash-join payloads to the grouped aggregate, where it ends. The aggregate groups on the codes and decodes the output codes against the carrier's keys, so only one row per group is gathered and the partial results leave as STRING. COUNT requests over a carrier read its codes. The low-cardinality kernel keys on the codes of a dictionary with at most 256 keys. Anything else that reads the column (expressions, join keys, results) restores it to STRING through `cast_through_rep`.
+
+**Code path:**
+- `src/planner/sirius_plan_get.cpp` — `scan_physical_schema()` (pins), `source_dictionary_columns()` / `source_dictionary_schema()` (DuckDB native)
+- `src/cuda/scan/gpu_decode_strings.cu`, `src/cuda/scan/strings/dict_fsst.cu` — native dictionary decode
+- `src/pin_table.cpp` — `record_string_dictionaries()`
+- `src/compression/simpatico_codegen/src/plan/decompress.cpp` — dictionary output of the decode
+- `src/helper/numeric_narrowing.cpp` — `decode_dictionary_carrier()`, `concatenate_carriers()`
+- `src/op/partition/gpu_partition_impl.cpp` — `decode_costly_carriers()`
+- `src/op/aggregate/gpu_aggregate_impl.cpp`, `src/cuda/low_cardinality_groupby.cu` — grouping on codes
+
+**Config:** `enable_dictionary_carrier` (default: `false`), independent of `enable_compressed_materialization`. See [Configuration](configuration.md#scan). TPC-H SF1000 on one GB300, medians of 4 timed iterations after a warm-up, carrier off vs on:
+- GPU-tier pins: Q1 251 ms → 226 ms, Q4 106 ms → 97 ms, the suite −1.4%.
+- Host-tier pins: Q1 357 ms → 303 ms, Q2 60 ms → 54 ms, the suite −0.8%.
 
 ### Late Materialization
 
@@ -651,11 +741,11 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 
 **Motivation:** Many small Parquet files each produce a tiny GPU batch, causing high per-task scheduling and kernel launch overhead.
 
-**Mechanism:** `sirius_physical_table_scan::get_next_task_input_data()` accumulates batches until `accumulated_bytes >= scan_task_batch_size` OR `batch_count >= 32`. When multiple batches are present, `execute()` calls `cudf::concatenate()` to produce a single fused table before filtering/projecting.
+**Mechanism:** `sirius_physical_table_scan::get_next_task_input_data()` accumulates batches until `accumulated_bytes >= config::DEFAULT_SCAN_TASK_BATCH_SIZE` (the compile-time fallback, not the configured `scan_task_batch_size`) OR `batch_count >= 32`. When multiple batches are present, `execute()` calls `cudf::concatenate()` to produce a single fused table before filtering/projecting.
 
 **Code path:** `src/op/sirius_physical_table_scan.cpp` — `get_next_task_input_data()`, `execute()`
 
-**Config:** `scan_task_batch_size` (default: 512 MB)
+**Config:** none
 
 ### Asynchronous Parquet Metadata via Scan Manager (PRs #571, #620, #731)
 
@@ -676,7 +766,7 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 
 **Code path:** `src/op/scan/parquet_gpu_ingestible.cpp` — `parquet_batch_coalescer`
 
-**Config:** `scan_task_batch_size` (default: 512 MB) is forwarded as `approximate_batch_size` to the coalescer.
+**Config:** `scan_task_batch_size` (default derived from GPU memory; see [Operator Parameters](configuration.md#operator-parameters)) is forwarded as `approximate_batch_size` to the coalescer.
 
 ### Sirius IO + Prefetching Cache (PR #675)
 
@@ -771,7 +861,7 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 - `src/scan_manager/balancing_strategy.hpp`, `src/scan_manager/round_robin_strategy.cpp` — device-distribution interface and default
 - `src/scan_manager/split_connector.hpp` — blocking queue between the coalescer and the scan operator
 
-**Config:** `scan_task_batch_size` (default: 512 MB) is the requested coalesced batch size; `executor.scan_manager` sets the thread pool and the io reactor counts (`uring_n_reactors` / `rest_n_reactors`)
+**Config:** `scan_task_batch_size` is the requested coalesced batch size; `executor.scan_manager` sets the thread pool and the io reactor counts (`uring_n_reactors` / `rest_n_reactors`)
 
 ### Zone-Map Pruning on Pinned Chunks (PR #1154)
 

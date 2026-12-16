@@ -36,7 +36,9 @@ using sirius::test::decode::one_codec_column;
 using sirius::test::decode::pack_validity;
 using sirius::test::decode::require_constant_broadcast;
 using sirius::test::decode::require_uncompressed_roundtrip;
+using sirius::test::decode::require_validity;
 using sirius::test::decode::segment;
+using sirius::test::decode::staged_validity;
 using sirius::test::decode::upload;
 
 namespace {
@@ -266,25 +268,26 @@ TEST_CASE_METHOD(decode_env, "gpu_decode_table - throws on non-fixed-width type"
 }
 
 TEST_CASE_METHOD(decode_env,
-                 "gpu_decode_table - throws on unaligned validity row_offset",
+                 "gpu_decode_table - UNCOMPRESSED validity at unaligned row offsets",
                  "[scan][decode]")
 {
-  std::vector<int32_t> values(16, 0);
-  std::vector<uint8_t> v_bytes = {0xFFu, 0xFFu};
-  auto d_data                  = upload(values, stream);
-  rmm::device_buffer d_validity(v_bytes.data(), v_bytes.size(), stream);
-
-  auto col = one_codec_column(I32,
-                              values.size(),
+  // A batch stacks row groups of arbitrary row counts, so validity segments start
+  // and end inside bytes and mask words. Rows 0-3 have no segment and stay valid.
+  constexpr uint32_t N = 300;
+  std::vector<bool> valid(N);
+  for (uint32_t i = 0; i < N; ++i)
+    valid[i] = i < 4 || (i * 7 + i / 3) % 5 != 0;
+  staged_validity validity(valid, {4, 13, 40, 45, 77, N}, stream);
+  std::vector<int32_t> values(N, 0);
+  auto d_data = upload(values, stream);
+  auto col    = one_codec_column(I32,
+                              N,
                               CompressionType::COMPRESSION_UNCOMPRESSED,
-                              {segment(d_data, 0, values.size())},
+                                 {segment(d_data, 0, N)},
                               /*has_nulls=*/true);
-  // row_offset = 4 is byte-misaligned (4 % 8 != 0); the dispatcher must reject
-  // it before issuing a memcpy at a fractional byte offset.
-  col.validity.push_back({CompressionType::COMPRESSION_UNCOMPRESSED,
-                          {segment(d_validity, /*row_offset=*/4, /*row_count=*/12)}});
-
-  REQUIRE_THROWS_WITH(decode({col}), Catch::Matchers::ContainsSubstring("not byte-aligned"));
+  col.validity.push_back(validity.run);
+  auto t = decode({col});
+  require_validity(t->get_column(0), valid, stream.value());
 }
 
 TEST_CASE_METHOD(decode_env,

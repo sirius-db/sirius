@@ -17,12 +17,13 @@
 #include "pipeline/sirius_pipeline.hpp"
 
 #include "creator/task_creator.hpp"
+#include "exec/query_lifecycle_registry.hpp"
 #include "log/logging.hpp"
-#include "op/sirius_physical_delim_join.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace sirius {
@@ -94,21 +95,10 @@ void sirius_pipeline::reset()
     std::lock_guard<std::mutex> guard(op.lock);
     // if (!op.op_state) { op.op_state = op.get_global_operator_state(get_client_context()); }
   }
-  reset_source(false);
-  // we no longer reset source here because this function is no longer guaranteed to be called by
-  // the main thread source reset needs to be called by the main thread because resetting a source
-  // may call into clients like R
-  initialized = true;
-}
-
-void sirius_pipeline::reset_source(bool force)
-{
   if (source && !source->is_source()) {
     throw internal_exception("Source of pipeline does not have is_source set");
   }
-  if (force || !source_state) {
-    // source_state = source->get_global_source_state(get_client_context());
-  }
+  initialized = true;
 }
 
 void sirius_pipeline::is_ready()
@@ -171,11 +161,7 @@ std::vector<sirius_pipeline*> sirius_pipeline::get_parents() const
   return result;
 }
 
-void sirius_pipeline::clear_source()
-{
-  source_state.reset();
-  batch_indexes.clear();
-}
+void sirius_pipeline::clear_source() { batch_indexes.clear(); }
 
 std::size_t sirius_pipeline::register_new_batch_index()
 {
@@ -292,6 +278,7 @@ bool sirius_pipeline::is_query_terminal() const
   if (!s) { return false; }
   return s->type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR ||
          s->type == op::SiriusPhysicalOperatorType::STREAMING_SINK ||
+         s->type == op::SiriusPhysicalOperatorType::C_API_DISCARD_SINK ||
          s->type == op::SiriusPhysicalOperatorType::COPY_TO_FILE;
 }
 
@@ -358,6 +345,28 @@ sirius_pipeline::task_creation_guard sirius_pipeline::get_task_creation_lock()
   return task_creation_guard(*this);
 }
 
+std::exception_ptr sirius_pipeline::finalize_error() const
+{
+  std::lock_guard<std::mutex> lock(_status_mutex);
+  return _finalize_error;
+}
+
+void rethrow_finalize_failure(const std::vector<std::shared_ptr<sirius_pipeline>>& pipelines)
+{
+  for (const auto& pipeline : pipelines) {
+    if (auto error = pipeline->finalize_error()) { std::rethrow_exception(error); }
+  }
+}
+
+void report_finalize_failures(const std::vector<std::shared_ptr<sirius_pipeline>>& pipelines,
+                              exec::query_lifecycle_registry& lifecycle,
+                              query_id_t query_id)
+{
+  for (const auto& pipeline : pipelines) {
+    if (auto error = pipeline->finalize_error()) { lifecycle.report_failure(error, query_id); }
+  }
+}
+
 bool sirius_pipeline::is_limit_exhausted() const
 {
   return std::any_of(operators.begin(), operators.end(), [](auto const& op) {
@@ -376,6 +385,8 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
   {
     std::lock_guard<std::mutex> lock(_status_mutex);
     if (_task_creation_active) return;
+    // A failed finalize is final: the pipeline stays unfinished and is not finalized again.
+    if (_finalize_error) return;
 
     auto end_nvtx_range_if_finished = [this]() {
       if (pipeline_finished.load() && _nvtx_range_started.load()) {
@@ -406,11 +417,24 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
       if (limit_exhausted || (source_exhausted && first_node->is_source_pipeline_finished() &&
                               first_node->all_ports_empty())) {
         if (tasks_created.load() == tasks_completed.load()) {
+          try {
+            for (auto& op : get_operators()) {
+              op.get().finalize_operator();
+            }
+          } catch (...) {
+            // The pipeline stays unfinished, so no downstream pipeline treats its input as
+            // complete and the query cannot be reported successful. The caller reports the error.
+            _finalize_error = std::current_exception();
+            if (_nvtx_range_started.load()) {
+              nvtxDomainRangeEnd(nvtx3::domain::get<sirius::nvtx_domain>(),
+                                 _nvtx_pipeline_range_id);
+            }
+            throw;
+          }
+          // Published only after the operators are finalized: readers take this flag without the
+          // lock, and a downstream pipeline may finish the query as soon as it is set.
           pipeline_finished.store(true);
           just_closed = true;
-          for (auto& op : get_operators()) {
-            op.get().finalize_operator();
-          }
           end_nvtx_range_if_finished();
           should_notify = true;
         }

@@ -63,6 +63,10 @@ class sirius_physical_filter : public sirius_physical_operator {
   std::unique_ptr<sirius::ast::node> expression;
   /// @brief See @ref output_mask.
   output_mask output_columns;
+  /// @brief Whether @ref expression is the AND of a Filter Set: filters DuckDB pushed into the scan
+  ///        below, which the planner split off the scan. False for the predicate of a DuckDB FILTER
+  ///        operator. Selects the @ref sirius::expression_evaluator constructor.
+  bool is_filter_set{false};
 
   /// @brief Execute the filter operator on the given input data.
   std::unique_ptr<operator_data> execute(const operator_data& input_data,

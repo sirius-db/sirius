@@ -132,6 +132,20 @@ class non_null_key {
 
 }  // namespace
 
+void replace_with_plain_equality(duckdb::JoinCondition& condition)
+{
+  auto const& left_stats  = condition.GetLeftStats();
+  auto const& right_stats = condition.GetRightStats();
+  auto left_copy          = left_stats ? left_stats->ToUnique() : nullptr;
+  auto right_copy         = right_stats ? right_stats->ToUnique() : nullptr;
+  duckdb::JoinCondition replacement(std::move(condition.LeftReference()),
+                                    std::move(condition.RightReference()),
+                                    duckdb::ExpressionType::COMPARE_EQUAL);
+  replacement.SetLeftStats(std::move(left_copy));
+  replacement.SetRightStats(std::move(right_copy));
+  condition = std::move(replacement);
+}
+
 std::size_t normalize_non_null_join_keys(duckdb::LogicalComparisonJoin& join)
 {
   // MARK observes FALSE versus UNKNOWN, even when their matching row sets agree.
@@ -154,17 +168,7 @@ std::size_t normalize_non_null_join_keys(duckdb::LogicalComparisonJoin& join)
     normalized_keys.push_back(index);
   }
   for (auto index : normalized_keys) {
-    auto& condition = join.conditions[index];
-    duckdb::JoinCondition replacement(std::move(condition.LeftReference()),
-                                      std::move(condition.RightReference()),
-                                      duckdb::ExpressionType::COMPARE_EQUAL);
-    if (condition.GetLeftStats()) {
-      replacement.SetLeftStats(condition.GetLeftStats()->ToUnique());
-    }
-    if (condition.GetRightStats()) {
-      replacement.SetRightStats(condition.GetRightStats()->ToUnique());
-    }
-    condition = std::move(replacement);
+    replace_with_plain_equality(join.conditions[index]);
   }
   return normalized_keys.size();
 }

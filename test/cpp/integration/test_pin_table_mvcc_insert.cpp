@@ -275,6 +275,31 @@ TEST_CASE_METHOD(PinMvccInsertFixture,
 }
 
 TEST_CASE_METHOD(PinMvccInsertFixture,
+                 "mvcc insert: delta row groups after an unaligned slice keep their NULLs",
+                 "[integration][gpu_execution][pin_table_mvcc_insert]")
+{
+  // A bulk append starts new row groups, so the first insert's 50003 rows form
+  // a delta row group that ends mid-byte, and the second insert's row group
+  // starts at offset 50003 of the same bundle.
+  run_ok(
+    "CREATE TABLE t AS SELECT range::INTEGER AS k, "
+    "CASE WHEN range % 3 = 0 THEN NULL ELSE range::INTEGER END AS v FROM range(10001);");
+  run_ok("CHECKPOINT;");
+  run_ok("CALL pin_table(format='duckdb', name='t', tier='gpu');");
+
+  run_ok(
+    "INSERT INTO t SELECT range::INTEGER + 10001, "
+    "CASE WHEN range % 7 = 0 THEN NULL ELSE range::INTEGER END FROM range(50003);");
+  run_ok(
+    "INSERT INTO t SELECT range::INTEGER + 60004, "
+    "CASE WHEN range % 5 = 0 THEN NULL ELSE range::INTEGER END FROM range(150000);");
+
+  compare_gpu_vs_cpu("SELECT count(*), count(v), sum(v) FROM t;");
+  compare_gpu_vs_cpu("SELECT k, v FROM t WHERE k BETWEEN 59994 AND 60014 ORDER BY k;");
+  run_ok("CALL unpin_table('t');");
+}
+
+TEST_CASE_METHOD(PinMvccInsertFixture,
                  "mvcc insert: varchar and NULLs decode through the delta",
                  "[integration][gpu_execution][pin_table_mvcc_insert]")
 {

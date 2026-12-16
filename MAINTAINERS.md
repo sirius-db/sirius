@@ -7,7 +7,8 @@
 | Amin Aramoon | NVIDIA | aminaramoon |
 | James Bourbeau | NVIDIA | jrbourbeau |
 | Matthijs Brobbel | NVIDIA | mbrobbel |
-| Abel Brown | NVIDIA | infblueocean |
+| Abel Brown | NVIDIA | abelatnvidia |
+| Jiang Cao | NVIDIA | giancao |
 | Pradeep Garigipati | NVIDIA | 9prady9 |
 | Joost Hoozemans | NVIDIA | joosthooz |
 | Kevin Kristensen | NVIDIA | kevkrist |
@@ -23,5 +24,6 @@
 | Yu Teng | NVIDIA | ran-yuan-rui |
 | Dhruv Vats | NVIDIA | dhruv9vats |
 | Mike Wendt | NVIDIA | mike-wendt |
+| Yi Ye | NVIDIA | ye-yi-yy |
 | Bobbi Yogatama| NVIDIA | bwyogatama |
 | Xiangyao Yu | UW-Madison, NVIDIA | yxymit |

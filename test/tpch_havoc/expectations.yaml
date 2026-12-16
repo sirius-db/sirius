@@ -8,7 +8,8 @@
 #              (mismatch, skip).
 #   issue:     the open issue that tracks the fix.
 #   scan:      optional; native or parquet. Without it, the entry applies to both.
-#   evaluator: optional; ast_interpret or ast_jit. Without it, the entry applies to both.
+#   evaluator: optional; an expression_evaluator_strategy value, such as ast_jit or nvrtc_jit.
+#              Without it, the entry applies to every evaluator.
 #   queries:   labels, such as Q05_V03.
 # A fix that makes a query pass fails the test until the query is deleted from its entry.
 
@@ -22,8 +23,3 @@ expectations:
     reason: "Unsupported window: only SUM, AVG, COUNT, MIN and MAX aggregates are planned"
     issue: 1745
     queries: [Q03_V09]
-
-  - outcome: plan_rejected
-    reason: "Unsupported expression in aggregate .*: list\\("
-    issue: 2290
-    queries: [Q01_V07]

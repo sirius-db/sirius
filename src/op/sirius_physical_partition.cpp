@@ -27,6 +27,12 @@
 #include "sirius_context.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/utilities/traits.hpp>
+
+#include <rmm/aligned.hpp>
+
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -502,7 +508,83 @@ std::size_t sirius_physical_partition::no_history_peak_memory_estimate(
       (resolved->mode != partition_mode::hash || resolved->placement->num_partitions() == 1)) {
     return 0;
   }
-  return sirius::memory::saturating_mul(stats.bytes, std::size_t{2});
+  auto const fallback = memory::saturating_mul(stats.bytes, std::size_t{2});
+  // These statistics contain total bytes, not per-column sizes. Variable-width columns,
+  // key normalization, and stable sorting can expand the temporary; retain the old estimate
+  // when the schema alone cannot describe the column-cloning working set.
+  if (!resolved || types.size() < 2 || _spec.preserve_input_order ||
+      std::any_of(get_alternate_physical_types().begin(),
+                  get_alternate_physical_types().end(),
+                  [](auto const& type) { return type.has_value(); })) {
+    return fallback;
+  }
+  std::size_t row_width     = 0;
+  std::size_t largest_width = 0;
+  for (std::size_t c = 0; c < types.size(); ++c) {
+    auto const physical = has_physical_overrides()
+                            ? std::optional<cudf::data_type>{get_physical_types()[c]}
+                            : get_cudf_type(types[c]);
+    if (!physical || !cudf::is_fixed_width(*physical)) { return fallback; }
+    for (std::size_t k = 0; k < _spec.key_cast_types.size(); ++k) {
+      if (_spec.key_columns[k] == static_cast<int>(c) &&
+          _spec.key_cast_types[k].id() != cudf::type_id::EMPTY &&
+          _spec.key_cast_types[k] != *physical) {
+        return fallback;
+      }
+    }
+    auto const width = static_cast<std::size_t>(cudf::size_of(*physical));
+    row_width        = memory::saturating_add(row_width, width);
+    largest_width    = std::max(largest_width, width);
+  }
+  if (row_width == 0 || stats.bytes == 0) { return fallback; }
+
+  // Byte-derived rows deliberately include any masks/padding in the input. Allow one
+  // validity bit per row for the largest column and alignment for data/mask buffers in
+  // the reordered table and every nonempty output partition.
+  auto const rows    = stats.bytes / row_width + (stats.bytes % row_width != 0);
+  auto const mask    = rows / 8 + (rows % 8 != 0);
+  auto const largest = std::min(
+    stats.bytes, memory::saturating_add(memory::saturating_mul(rows, largest_width), mask));
+  auto const partitions = std::min(rows, resolved->placement->num_partitions());
+  auto const padding    = memory::saturating_mul(
+    memory::saturating_mul(memory::saturating_add(partitions, 1), types.size()),
+    std::size_t{2} * rmm::CUDA_ALLOCATION_ALIGNMENT);
+  // Mirror cuDF 26.10's dispatch: the global-memory path has no per-block histograms.
+  // The executor manager selects its execution device before requesting this estimate.
+  // If device attributes are unavailable, retain the larger per-block estimate.
+  auto const num_partitions = resolved->placement->num_partitions();
+  bool per_block_histograms = true;
+  int device = 0, shared_memory_bytes = 0;
+  if (cudaGetDevice(&device) == cudaSuccess &&
+      cudaDeviceGetAttribute(&shared_memory_bytes, cudaDevAttrMaxSharedMemoryPerBlock, device) ==
+        cudaSuccess &&
+      shared_memory_bytes > 0) {
+    per_block_histograms =
+      num_partitions < static_cast<std::size_t>(shared_memory_bytes) / sizeof(cudf::size_type);
+  }
+  // Both paths keep row maps and a global histogram. Allow a third row-index array for
+  // nullable/wide-column gathering or scatter. Count empty partitions in the histograms too.
+  auto histogram_entries = memory::saturating_add(num_partitions, std::size_t{1});
+  if (per_block_histograms) {
+    auto const rows_per_block = num_partitions <= 1024 ? std::size_t{4096} : std::size_t{256};
+    auto const blocks         = rows / rows_per_block + (rows % rows_per_block != 0);
+    histogram_entries         = memory::saturating_add(
+      histogram_entries,
+      memory::saturating_mul(memory::saturating_mul(blocks, num_partitions), std::size_t{2}));
+  }
+  auto const workspace = memory::saturating_mul(
+    memory::saturating_add(memory::saturating_mul(rows, std::size_t{3}), histogram_entries),
+    sizeof(cudf::size_type));
+  auto const hashing_peak =
+    memory::saturating_add(memory::saturating_add(stats.bytes, workspace), padding);
+  // Additional allocations only: the remaining reordered columns and completed outputs
+  // total roughly N, with at most one column's source and destination overlapping. Input
+  // materialization is charged separately by the executor. Other cuDF scratch is still
+  // heuristic; execution history and OOM retry floors continue to apply. Do not cap hashing
+  // at 2N: row-index workspace can exceed the payload for narrow schemas.
+  auto const cloning_peak = std::min(
+    fallback, memory::saturating_add(memory::saturating_add(stats.bytes, largest), padding));
+  return std::max(hashing_peak, cloning_peak);
 }
 
 }  // namespace op

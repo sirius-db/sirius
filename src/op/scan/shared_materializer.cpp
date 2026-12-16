@@ -155,14 +155,15 @@ void apply_materialization_residual(materialized_batch& batch,
   state->lineage      = batch.lineage_record;
   auto const unjoined = detail::prepare_unjoined_failure();
   try {
+    // The residual is what remains of the scan's Filter Set.
     state->evaluator =
-      std::make_unique<expression_evaluator>(state->residual.get(),
+      std::make_unique<expression_evaluator>(filter_set_predicate{state->residual.get()},
                                              mr,
                                              stream,
                                              options.policy,
                                              expression_evaluator::default_min_ast_size,
                                              options.like_swar_fastpath,
-                                             options.like_cache);
+                                             options.expression_caches);
     bool const preserve_lineage = state->lineage && available(*state->lineage);
     if (options.survivors || preserve_lineage) {
       auto columns = options.filter_projection;
@@ -460,7 +461,7 @@ static decode_result materialize_impl(prepared_split const& split,
       apply_lineage_visibility(
         b.table,
         lineage,
-        [&](std::string const& file) -> std::span<int64_t const> {
+        [&](std::string const& file) -> block_span<int64_t const> {
           for (auto const& binding : pending)
             if (binding.file == file)
               for (auto const& input : inputs.visibility)
@@ -477,7 +478,7 @@ static decode_result materialize_impl(prepared_split const& split,
     semantic_options options;
     options.policy             = inputs.expression_policy;
     options.like_swar_fastpath = inputs.like_swar_fastpath;
-    options.like_cache         = inputs.like_cache;
+    options.expression_caches  = inputs.expression_caches;
     options.attempt            = split.attempt;
     options.logical_input      = split.logical_input;
     steps.residual             = [&](materialized_batch& b) {

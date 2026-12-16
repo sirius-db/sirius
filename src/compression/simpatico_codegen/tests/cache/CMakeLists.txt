@@ -93,14 +93,18 @@ if(TARGET simpatico)
                                            "${_source}/src")
     target_link_libraries(
       test_cache_worker_${variant}
-      PRIVATE simpatico_cache_identity ${SIMPATICO_NVRTC_LIB}
-              ${SIMPATICO_CUDART_LIB} CUDA::cuda_driver ${CMAKE_DL_LIBS}
+      PRIVATE simpatico_cache_identity
+              ${SIMPATICO_NVRTC_LIB}
+              ${SIMPATICO_CUDART_LIB}
+              CUDA::cuda_driver
+              rmm::rmm
+              ${CMAKE_DL_LIBS}
               Threads::Threads)
   endforeach()
   add_custom_target(
     simpatico_cache_gpu_tests
     DEPENDS test_cache_worker test_cache_worker_project test_cache_worker_cccl
-            ${_version_worker_target})
+            test_jit_kernel_cache_single_flight ${_version_worker_target})
   add_test(
     NAME simpatico_cache_process
     COMMAND

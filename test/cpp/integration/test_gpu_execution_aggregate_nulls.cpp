@@ -25,6 +25,7 @@
 
 #include <catch.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/scoped_temp_directory.hpp>
 
 #include <string>
 
@@ -138,6 +139,190 @@ TEST_CASE_METHOD(AggNullFixture,
 }
 
 TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution grouped list retains values and NULLs",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  compare_gpu_vs_cpu("SELECT g, list(v), list(d) FROM agg_n GROUP BY g");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution ungrouped list retains values and NULLs",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  compare_gpu_vs_cpu("SELECT list(v), list(d) FROM agg_n");
+  compare_gpu_vs_cpu("SELECT list(allnull) FROM agg_n");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list scalar reductions and length",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  compare_gpu_vs_cpu(
+    "WITH groups AS (SELECT g, list(v) AS vals FROM agg_n GROUP BY g) "
+    "SELECT g, list_sum(vals), list_avg(vals), len(vals) FROM groups");
+  compare_gpu_vs_cpu(
+    "WITH empty_input AS (SELECT list(v) AS vals FROM agg_n WHERE g = 999) "
+    "SELECT list_sum(vals), list_avg(vals), len(vals) FROM empty_input");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list reductions preserve wide integer and decimal values",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("CREATE TABLE list_wide(v BIGINT, x BIGINT, d DECIMAL(18,0))");
+  run_ok(
+    "INSERT INTO list_wide VALUES "
+    "(9223372036854775807, 9007199254740993, 9007199254740993), "
+    "(9223372036854775807, -9007199254740992, -9007199254740992), "
+    "(NULL, NULL, NULL)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT list_sum(list(v)) FROM list_wide");
+  compare_gpu_vs_cpu("SELECT list_avg(list(x)), list_avg(list(d)) FROM list_wide");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list averages match DuckDB at a rounding boundary",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok(
+    "CREATE TABLE list_midpoint AS "
+    "SELECT 4611686018427388416::BIGINT + (i = 4)::BIGINT AS v FROM range(5) t(i)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu(
+    "SELECT list_avg(list(v))::BIGINT, list_avg(list(-v::DECIMAL(20,1)))::BIGINT "
+    "FROM list_midpoint");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list averages use the bound decimal precision",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  sirius::test::scoped_temp_directory temp;
+  auto const parquet = "'" + temp.directory + "/list_avg.parquet'";
+  run_ok("SET gpu_execution = false");
+  run_ok(
+    "COPY (SELECT list((CASE WHEN i < 128 THEN 1 ELSE 2 END)::DECIMAL(4,0)) AS l "
+    "FROM range(4095) r(i)) TO " +
+    parquet + " (FORMAT PARQUET)");
+  compare_gpu_vs_cpu(
+    "SELECT list_avg(l), list_avg(l) = 8062::DOUBLE / 4095::DOUBLE "
+    "FROM read_parquet(" +
+    parquet + ")");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list zip transform and sum",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("SET lambda_syntax = 'ENABLE_SINGLE_ARROW'");
+  compare_gpu_vs_cpu(
+    "WITH groups AS (SELECT g, list(v) AS vals, list(d) AS decimals "
+    "FROM agg_n GROUP BY g) "
+    "SELECT g, list_sum(list_transform(list_zip(vals, decimals), "
+    "x -> x[1] * (1 - x[2]))) FROM groups");
+  compare_gpu_vs_cpu(
+    "WITH groups AS (SELECT g, list(v) AS vals, list(d) AS decimals "
+    "FROM agg_n WHERE g = 999 GROUP BY g) "
+    "SELECT g, list_sum(list_transform(list_zip(vals, decimals), "
+    "x -> x[1] * (1 - x[2]))) FROM groups");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list zip pads unequal and missing lists with NULL",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("SET lambda_syntax = 'ENABLE_SINGLE_ARROW'");
+  compare_gpu_vs_cpu(
+    "WITH all_values AS (SELECT g, list(v) AS vals FROM agg_n GROUP BY g), "
+    "small_values AS (SELECT g, list(v) AS small FROM agg_n "
+    "WHERE v < 20 GROUP BY g) "
+    "SELECT a.g, len(list_zip(vals, small)), "
+    "list_sum(list_transform(list_zip(vals, small), x -> x[2])) "
+    "FROM all_values a LEFT JOIN small_values b USING (g)");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list distinguishes empty input from zero groups",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  // Ungrouped aggregation returns one NULL list; GROUP BY produces no rows.
+  compare_gpu_vs_cpu("SELECT list(v) FROM agg_n WHERE g = 999");
+  compare_gpu_vs_cpu("SELECT g, list(v) FROM agg_n WHERE g = 999 GROUP BY g");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution zipped lists stay aligned within each group",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("CREATE TABLE list_many AS SELECT i % 2 AS g, i AS v FROM range(5000) t(i)");
+  run_ok("CHECKPOINT");
+  run_ok("SET lambda_syntax = 'ENABLE_SINGLE_ARROW'");
+  compare_gpu_vs_cpu(
+    "WITH groups AS (SELECT g, list(v) AS vals, list(v * 2) AS doubled "
+    "FROM list_many GROUP BY g) "
+    "SELECT g, list_sum(list_transform(list_zip(vals, doubled), "
+    "x -> abs(x[2] - 2 * x[1]))) FROM groups");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "ordered list uses CPU until the GPU can preserve its order",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  expect_plan_fallback_matches_cpu("SELECT g, list(v ORDER BY v DESC) FROM agg_n GROUP BY g");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "unsupported list forms fall back during GPU planning",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  expect_plan_fallback_matches_cpu("SELECT list(DISTINCT allnull) FROM agg_n");
+  expect_plan_fallback_matches_cpu("SELECT list(allnull) FILTER (WHERE v < 20) FROM agg_n");
+  expect_plan_fallback_matches_cpu("SELECT list([v]) FROM agg_n WHERE g = 3");
+  expect_plan_fallback_matches_cpu("SELECT list_avg(list(v::DECIMAL(29,0))) FROM agg_n");
+  expect_plan_fallback_matches_cpu("SELECT list_zip(list(v), NULL::INTEGER[]) FROM agg_n");
+  expect_plan_fallback_matches_cpu("SELECT g, list(v) FROM agg_n GROUP BY ROLLUP(g)");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list reductions widen TINYINT and FLOAT elements",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("CREATE TABLE list_casts(t TINYINT, f FLOAT)");
+  run_ok("INSERT INTO list_casts VALUES (1, 1.5), (2, 2.5)");
+  run_ok("CHECKPOINT");
+  run_ok("SET enable_duckdb_fallback = false");
+  compare_gpu_vs_cpu("SELECT list_sum(list(t)) FROM list_casts");
+  compare_gpu_vs_cpu("SELECT list_avg(list(t)) FROM list_casts");
+  compare_gpu_vs_cpu("SELECT list_sum(list(f)) FROM list_casts");
+  compare_gpu_vs_cpu("SELECT list_avg(list(f)) FROM list_casts");
+  run_ok("INSERT INTO list_casts VALUES (NULL, NULL)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT CAST(list(t) AS BIGINT[]), CAST(list(f) AS DOUBLE[]) FROM list_casts");
+  run_ok("SET enable_duckdb_fallback = true");
+  expect_plan_fallback_matches_cpu("SELECT CAST(list(t) AS SMALLINT[]) FROM list_casts");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list returns NULL over an empty VARCHAR column",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("CREATE TABLE list_empty_text(g INTEGER, v VARCHAR)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT list(v) FROM list_empty_text");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution transfers decimal lists larger than a DuckDB vector",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok(
+    "CREATE TABLE list_fetch AS "
+    "SELECT ((i + 1)::DECIMAL(10,2) / 100)::DECIMAL(10,2) AS d FROM range(4097) r(i)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT list(d) FROM list_fetch");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
                  "gpu_execution ungrouped COUNT(DISTINCT) ignores NULLs",
                  "[integration][gpu_execution][aggregate][nulls]")
 {
@@ -190,7 +375,8 @@ TEST_CASE_METHOD(AggNullFixture,
   compare_gpu_vs_cpu("SELECT g, stddev_samp(v) FROM agg_n WHERE g = 999 GROUP BY g");
   compare_gpu_vs_cpu_approx(
     "SELECT g, stddev_samp(v)/avg(v) FROM agg_n GROUP BY g HAVING stddev_samp(v) > 0", {1});
-  expect_plan_fallback_matches_cpu("SELECT g, stddev_samp(DISTINCT v) FROM agg_n GROUP BY g");
+  expect_result_matches_cpu("SELECT g, stddev_samp(DISTINCT v) FROM agg_n GROUP BY g",
+                            sirius::test::execution_path::plan_time_fallback);
 }
 
 TEST_CASE_METHOD(AggNullFixture,

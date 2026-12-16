@@ -152,6 +152,32 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
 }
 
 TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a fixed-size ARRAY on the kept side counts at its real width",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // 1,000 kept rows of (k INTEGER, id BIGINT, e FLOAT[768]). The array is 4 + 768 * 4 = 3,076
+  // bytes a row, so the kept side is about 3 MB when the query reads `e` and 12 KB when it does
+  // not. At the 32-byte variable-width average `e` used to be charged, it was 44 KB.
+  run_ok(
+    "CREATE TABLE kept_vec AS SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id, "
+    "repeat([i::FLOAT], 768)::FLOAT[768] AS e FROM range(1000) t(i);");
+  run_ok("CHECKPOINT;");
+  std::string const without_array = "SELECT id FROM kept_vec SEMI JOIN big ON kept_vec.k = big.k";
+  std::string const with_array = "SELECT id, e FROM kept_vec SEMI JOIN big ON kept_vec.k = big.k";
+
+  // Under the default budget both build on the kept side, so the array does not stop the join
+  // from being planned that way.
+  REQUIRE(kept_build_joins(*con, without_array) == 1);
+  REQUIRE(kept_build_joins(*con, with_array) == 1);
+
+  // 100 KB per GPU is above 44 KB on any host and below 3 MB on a host of up to 30 GPUs: only
+  // the array's real width puts the kept side over it.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 100'000};
+  CHECK(kept_build_joins(*con, without_array) == 1);
+  CHECK(kept_build_joins(*con, with_array) == 0);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
                  "semi_build_left - semi / anti with and without residual match the CPU",
                  "[integration][gpu_execution][join][semi_build_left]")
 {
@@ -233,9 +259,8 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
                  "[integration][gpu_execution][join][semi_build_left]")
 {
   // The TPC-H Q21 shape: a correlated (NOT) EXISTS on an equal key and a different second column.
-  auto const cte = GENERATE("true", "false");
-  INFO("delim_join_as_cte = " << cte);
-  run_ok(std::string("SET delim_join_as_cte = ") + cte + ";");
+  // Only under DuckDB's default `delim_join_as_cte`: with it off these plans keep a delim join,
+  // which Sirius leaves to DuckDB.
   sirius::test::scoped_setting const scan_batch{*con, "scan_task_batch_size", 16384};
   compare_gpu_vs_cpu(
     "SELECT count(*), sum(id) FROM small WHERE EXISTS (SELECT 1 FROM big WHERE big.k = small.k AND "
@@ -247,5 +272,4 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
     "SELECT count(*), sum(id) FROM small WHERE EXISTS (SELECT 1 FROM big WHERE big.k = small.k AND "
     "big.s <> small.s) AND NOT EXISTS (SELECT 1 FROM big WHERE big.k = small.k AND big.s <> "
     "small.s AND big.v > 50000)");
-  run_ok("RESET delim_join_as_cte;");
 }

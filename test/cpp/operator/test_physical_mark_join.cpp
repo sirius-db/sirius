@@ -17,11 +17,13 @@
 #include "helper/type_conversions.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "operator_test_utils.hpp"
+#include "utils/ambient_device_resource.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <catch.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/operator/comparison_operators.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
@@ -139,11 +141,149 @@ mark_join_fixture create_mark_join(
   return f;
 }
 
+/**
+ * @brief Create the MARK join of a correlated IN / ANY with one correlated column:
+ * `left.g IS NOT DISTINCT FROM right.g AND left.v <in_comparison> right.v`.
+ * Left child has types {INTEGER, INTEGER, INTEGER} (g, v, id), right child has {INTEGER, INTEGER}
+ * (g, v).
+ */
+mark_join_fixture create_correlated_mark_join(
+  duckdb::ExpressionType in_comparison  = duckdb::ExpressionType::COMPARE_EQUAL,
+  const duckdb::LogicalType& group_type = duckdb::LogicalType::INTEGER)
+{
+  mark_join_fixture f;
+
+  f.logical_join        = duckdb::make_uniq<duckdb::LogicalComparisonJoin>(duckdb::JoinType::MARK);
+  f.logical_join->types = {group_type,
+                           duckdb::LogicalType::INTEGER,
+                           duckdb::LogicalType::INTEGER,
+                           duckdb::LogicalType::BOOLEAN};
+
+  auto left_child = duckdb::make_uniq<sirius::op::test_physical_operator>(
+    SiriusPhysicalOperatorType::PROJECTION,
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{
+      group_type, duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER}),
+    0);
+  auto right_child = duckdb::make_uniq<sirius::op::test_physical_operator>(
+    SiriusPhysicalOperatorType::PROJECTION,
+    sirius::from_duckdb_vec(
+      duckdb::vector<duckdb::LogicalType>{group_type, duckdb::LogicalType::INTEGER}),
+    0);
+
+  duckdb::vector<duckdb::JoinCondition> conditions;
+  duckdb::JoinCondition group_cond(duckdb::make_uniq<BoundReferenceExpression>(group_type, 0),
+                                   duckdb::make_uniq<BoundReferenceExpression>(group_type, 0),
+                                   duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM);
+  conditions.push_back(std::move(group_cond));
+  duckdb::JoinCondition value_cond(
+    duckdb::make_uniq<BoundReferenceExpression>(duckdb::LogicalType::INTEGER, 1),
+    duckdb::make_uniq<BoundReferenceExpression>(duckdb::LogicalType::INTEGER, 1),
+    in_comparison);
+  conditions.push_back(std::move(value_cond));
+
+  f.hash_join = duckdb::make_uniq<sirius_physical_hash_join>(
+    *f.logical_join,
+    std::move(left_child),
+    std::move(right_child),
+    sirius::wrap_join_conditions(std::move(conditions)),
+    duckdb::JoinType::MARK,
+    duckdb::vector<duckdb::idx_t>{},  // left_projection_map (empty = all)
+    duckdb::vector<duckdb::idx_t>{},  // right_projection_map (not used by MARK)
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{group_type}),  // delim_types
+    1000);
+
+  size_t next_id = 0;
+  number_operator_tree(*f.hash_join, next_id);
+
+  return f;
+}
+
 memory_space* get_shared_mem_space()
 {
   static auto manager = sirius::test::operator_utils::initialize_memory_manager();
   return manager->get_memory_space(Tier::GPU, 0);
 }
+
+using nullable_ints = std::vector<std::optional<int32_t>>;
+
+//! One INT32 column per argument; a nullopt entry is NULL.
+std::shared_ptr<cucascade::data_batch> make_nullable_int32_batch(
+  memory_space& space, const std::vector<nullable_ints>& columns)
+{
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  for (auto const& column : columns) {
+    std::vector<int32_t> values;
+    std::vector<bool> valids;
+    for (auto const& value : column) {
+      values.push_back(value.value_or(0));
+      valids.push_back(value.has_value());
+    }
+    batches.push_back(
+      make_numeric_batch_with_nulls<int32_t>(space, values, valids, cudf::type_id::INT32));
+  }
+  return concatenate_batches_horizontal(batches, space);
+}
+
+//! A mark column on the host; nullopt is a NULL mark.
+std::vector<std::optional<bool>> copy_marks_to_host(const cudf::column_view& mark)
+{
+  auto const valids = copy_validity_to_host(mark);
+  auto const values = copy_column_to_host<bool>(mark);
+  std::vector<std::optional<bool>> marks;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    marks.push_back(valids[i] ? std::optional<bool>{static_cast<bool>(values[i])} : std::nullopt);
+  }
+  return marks;
+}
+
+/**
+ * @brief The correlated MARK join of `create_correlated_mark_join`, fed through its ports and
+ * placed as a single BUILD_PROBE slot on GPU 0.
+ */
+struct correlated_mark_build_probe {
+  mark_join_fixture f;
+  std::unique_ptr<cucascade::shared_data_repository> build_repo =
+    std::make_unique<cucascade::shared_data_repository>();
+  std::unique_ptr<cucascade::shared_data_repository> probe_repo =
+    std::make_unique<cucascade::shared_data_repository>();
+  sirius::pipeline::pipeline_build_context ctx{nullptr};
+  std::shared_ptr<finishable_mark_pipeline> build_pipeline =
+    std::make_shared<finishable_mark_pipeline>(ctx);
+  std::shared_ptr<finishable_mark_pipeline> probe_pipeline =
+    std::make_shared<finishable_mark_pipeline>(ctx);
+  sirius::pipeline::sirius_pipeline_build_state build_state;
+
+  explicit correlated_mark_build_probe(
+    const duckdb::LogicalType& group_type = duckdb::LogicalType::INTEGER)
+    : f(create_correlated_mark_join(duckdb::ExpressionType::COMPARE_EQUAL, group_type))
+  {
+    build_state.add_pipeline_operator(*build_pipeline, *f.hash_join->children[1]);
+    build_state.add_pipeline_operator(*probe_pipeline, *f.hash_join->children[0]);
+    attach_port("build", *build_repo, build_pipeline);
+    attach_port("default", *probe_repo, probe_pipeline);
+
+    // A small build on one GPU: a single BUILD_PROBE slot.
+    f.hash_join->set_active_gpu_ids({0});
+    constexpr uint64_t build_bytes = 1024;
+    auto const strategy            = f.hash_join->get_partition_strategy(
+      {build_bytes, true, true, build_bytes, 4, 4, build_bytes});
+    REQUIRE(strategy.num_partitions == 1);
+    REQUIRE(strategy.build_probe);
+    f.hash_join->set_placement(std::make_shared<const partition_placement>(strategy.placement));
+  }
+
+ private:
+  void attach_port(std::string_view name,
+                   cucascade::shared_data_repository& repo,
+                   std::shared_ptr<finishable_mark_pipeline> source)
+  {
+    auto port          = std::make_unique<sirius_physical_operator::port>();
+    port->type         = MemoryBarrierType::PARTIAL;
+    port->repo         = &repo;
+    port->src_pipeline = std::move(source);
+    f.hash_join->add_port(name, std::move(port));
+  }
+};
 
 std::shared_ptr<cucascade::data_batch> make_three_int32_batch(memory_space& space,
                                                               const std::vector<int32_t>& col0,
@@ -721,10 +861,10 @@ TEST_CASE("sirius_physical_hash_join mark join - right NULL key on build-on-left
   REQUIRE(copy_validity_to_host(mark) == std::vector<bool>{false, true, false, true});
 }
 
-// A MARK join must run in BUILD_PROBE mode, which is mutually exclusive with MIXED_JOIN. A MARK
-// join carrying both an equality and an inequality condition (the shape that would otherwise select
-// MIXED_JOIN) is therefore rejected at construction rather than silently mis-executed. No GPU is
-// needed: the constructor makes the mode decision from the conditions alone.
+// A MARK join carrying a plain equality and an inequality condition (the shape that would
+// otherwise select MIXED_JOIN) has a join-wide NULL rule with no mixed-join form, so it is rejected
+// at construction rather than silently mis-executed. Only a correlated ANY runs as a mixed join.
+// No GPU is needed: the constructor makes the mode decision from the conditions alone.
 TEST_CASE("sirius_physical_hash_join mark join - mixed conditions are unsupported",
           "[physical_mark_join]")
 {
@@ -1153,20 +1293,64 @@ TEST_CASE("sirius_physical_hash_join rejects join types it cannot execute",
   REQUIRE(sirius_physical_hash_join::are_conditions_supported(null_safe_conditions, JT::INNER));
   REQUIRE(sirius_physical_hash_join::are_conditions_supported(null_safe_conditions, JT::MARK));
 
+  // One condition per comparison, on successive columns.
+  auto make_key_list = [](std::initializer_list<duckdb::ExpressionType> comparisons) {
+    duckdb::vector<duckdb::JoinCondition> conditions;
+    for (auto comparison : comparisons) {
+      auto const idx = static_cast<duckdb::idx_t>(conditions.size());
+      duckdb::JoinCondition cond(
+        duckdb::make_uniq<BoundReferenceExpression>(duckdb::LogicalType::INTEGER, idx),
+        duckdb::make_uniq<BoundReferenceExpression>(duckdb::LogicalType::INTEGER, idx),
+        comparison);
+      conditions.push_back(std::move(cond));
+    }
+    return sirius::wrap_join_conditions(std::move(conditions));
+  };
+
   // Mixing the two is not, since one null_equality cannot express both policies.
-  duckdb::vector<duckdb::JoinCondition> mixed;
-  for (auto comparison :
-       {duckdb::ExpressionType::COMPARE_EQUAL, duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM}) {
-    auto const idx = static_cast<duckdb::idx_t>(mixed.size());
-    duckdb::JoinCondition cond(
-      duckdb::make_uniq<BoundReferenceExpression>(duckdb::LogicalType::INTEGER, idx),
-      duckdb::make_uniq<BoundReferenceExpression>(duckdb::LogicalType::INTEGER, idx),
-      comparison);
-    mixed.push_back(std::move(cond));
-  }
-  auto mixed_conditions = sirius::wrap_join_conditions(std::move(mixed));
+  auto mixed_conditions = make_key_list(
+    {duckdb::ExpressionType::COMPARE_EQUAL, duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM});
   REQUIRE(sirius_physical_hash_join::are_conditions_supported(mixed_conditions, JT::INNER));
   REQUIRE_FALSE(sirius_physical_hash_join::are_conditions_supported(mixed_conditions, JT::MARK));
+
+  // The exception is a correlated IN: one null-safe key per correlated column, then the plain IN
+  // key.
+  auto correlated_conditions = make_key_list(
+    {duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM, duckdb::ExpressionType::COMPARE_EQUAL});
+  REQUIRE(sirius_physical_hash_join::are_conditions_supported(correlated_conditions, JT::MARK, 1));
+  // The correlated column count must account for every key but the last.
+  REQUIRE_FALSE(
+    sirius_physical_hash_join::are_conditions_supported(correlated_conditions, JT::MARK));
+  REQUIRE_FALSE(
+    sirius_physical_hash_join::are_conditions_supported(correlated_conditions, JT::MARK, 2));
+  // The IN key must come last.
+  REQUIRE_FALSE(sirius_physical_hash_join::are_conditions_supported(mixed_conditions, JT::MARK, 1));
+
+  // A correlated ANY / ALL compares the IN key with an inequality, which runs as a mixed join.
+  for (auto comparison : {duckdb::ExpressionType::COMPARE_NOTEQUAL,
+                          duckdb::ExpressionType::COMPARE_LESSTHAN,
+                          duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO,
+                          duckdb::ExpressionType::COMPARE_GREATERTHAN,
+                          duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO}) {
+    auto any_conditions =
+      make_key_list({duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM, comparison});
+    REQUIRE(sirius_physical_hash_join::are_conditions_supported(any_conditions, JT::MARK, 1));
+    REQUIRE_FALSE(sirius_physical_hash_join::are_conditions_supported(any_conditions, JT::MARK));
+  }
+  // Not a null-safe IN key: its comparison is never UNKNOWN, so the rule does not apply.
+  auto distinct_conditions = make_key_list({duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM,
+                                            duckdb::ExpressionType::COMPARE_DISTINCT_FROM});
+  REQUIRE_FALSE(
+    sirius_physical_hash_join::are_conditions_supported(distinct_conditions, JT::MARK, 1));
+  // Nor an inequality IN key on a correlation key's column, which a mixed join cannot take.
+  auto const int_type = sirius::logical_type::make(sirius::type_id::INTEGER);
+  auto ref            = [&](uint32_t index) {
+    return std::make_unique<sirius::ast::node>(sirius::ast::reference{index, int_type});
+  };
+  duckdb::vector<sirius::join_condition> overlapping;
+  overlapping.push_back({ref(0), ref(0), sirius::comparison_type::not_distinct_from});
+  overlapping.push_back({ref(0), ref(1), sirius::comparison_type::gt});
+  REQUIRE_FALSE(sirius_physical_hash_join::are_conditions_supported(overlapping, JT::MARK, 1));
 }
 
 // An all-null-safe MARK runs under EQUAL: NULL matches NULL and no comparison is UNKNOWN, so the
@@ -1468,6 +1652,432 @@ TEST_CASE(
     REQUIRE(marks[1].first == std::vector<bool>{true});
     REQUIRE(marks[1].second[0] == false);
   }
+}
+
+// `l.v IN (SELECT r.v FROM r WHERE r.g = l.g)`: `g` is the null-safe correlation key, `v` the plain
+// IN key. See sirius_physical_hash_join::mark_is_correlated for the rule.
+TEST_CASE("sirius_physical_hash_join correlated MARK applies the IN rule per group",
+          "[physical_hash_join][mark][nulls][correlated]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space);
+  auto f = create_correlated_mark_join();
+  // Both build sides of the STANDARD path (see mark_join_build_switch_ratio).
+  bool const build_on_left = GENERATE(false, true);
+  CAPTURE(build_on_left);
+  f.hash_join->mark_join_build_switch_ratio = build_on_left ? 0.1 : 0.0;
+
+  // Group 1 has no NULL IN key, group 2 has one, group NULL is matched null-safely, group 3 is
+  // empty.
+  auto right =
+    make_nullable_int32_batch(*space, {{1, 1, 2, 2, std::nullopt}, {10, 20, 10, std::nullopt, 30}});
+  nullable_ints const left_g{1, 1, 1, 2, 2, 2, 3, 3, std::nullopt, std::nullopt, std::nullopt};
+  nullable_ints const left_v{
+    10, 99, std::nullopt, 10, 99, std::nullopt, 10, std::nullopt, 30, 99, std::nullopt};
+  nullable_ints const left_id{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  auto left = make_nullable_int32_batch(*space, {left_g, left_v, left_id});
+
+  std::vector<std::shared_ptr<cucascade::data_batch>> inputs{left, right};
+  auto outputs =
+    f.hash_join->execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
+  auto view = sirius::get_cudf_table_view(
+    *dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches()[0]);
+  REQUIRE(view.num_columns() == 4);
+
+  std::vector<std::optional<bool>> const expected{
+    true,           // (1, 10) matches
+    false,          // (1, 99): group 1 holds no NULL
+    std::nullopt,   // (1, NULL): group 1 is not empty
+    true,           // (2, 10) matches
+    std::nullopt,   // (2, 99): group 2 holds a NULL
+    std::nullopt,   // (2, NULL)
+    false,          // (3, 10): group 3 is empty
+    false,          // (3, NULL): an empty group, even for a NULL IN key
+    true,           // (NULL, 30): NULL groups match
+    false,          // (NULL, 99)
+    std::nullopt};  // (NULL, NULL)
+  REQUIRE(copy_marks_to_host(view.column(3)) == expected);
+}
+
+// Each NULL source is resolved on its own: a build with no NULL IN key needs only the empty-group
+// test, a probe batch with no NULL IN key only the NULL-group test, and with neither every mark is
+// definite.
+TEST_CASE("sirius_physical_hash_join correlated MARK handles each NULL source alone",
+          "[physical_hash_join][mark][nulls][correlated]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space);
+  auto f = create_correlated_mark_join();
+
+  auto run = [&](std::shared_ptr<cucascade::data_batch> left,
+                 std::shared_ptr<cucascade::data_batch> right) {
+    std::vector<std::shared_ptr<cucascade::data_batch>> inputs{std::move(left), std::move(right)};
+    auto outputs =
+      f.hash_join->execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
+    auto view = sirius::get_cudf_table_view(
+      *dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches()[0]);
+    auto mark = view.column(3);
+    return std::pair{copy_marks_to_host(mark), mark.null_count()};
+  };
+
+  SECTION("only the probe side has a NULL IN key")
+  {
+    auto right = make_nullable_int32_batch(*space, {{1, 1}, {10, 20}});
+    auto left  = make_nullable_int32_batch(
+      *space, {{1, 1, 3, 1}, {10, std::nullopt, std::nullopt, 99}, {0, 1, 2, 3}});
+    REQUIRE(run(left, right).first ==
+            std::vector<std::optional<bool>>{true, std::nullopt, false, false});
+  }
+
+  SECTION("only the build side has a NULL IN key")
+  {
+    auto right = make_nullable_int32_batch(*space, {{1, 2}, {10, std::nullopt}});
+    auto left  = make_nullable_int32_batch(*space, {{1, 1, 2, 3}, {10, 99, 99, 99}, {0, 1, 2, 3}});
+    REQUIRE(run(left, right).first ==
+            std::vector<std::optional<bool>>{true, false, std::nullopt, false});
+  }
+
+  SECTION("no NULL IN key on either side")
+  {
+    auto right = make_nullable_int32_batch(*space, {{1, std::nullopt}, {10, 30}});
+    auto left =
+      make_nullable_int32_batch(*space, {{1, 1, std::nullopt, 3}, {10, 99, 30, 10}, {0, 1, 2, 3}});
+    auto const result = run(left, right);
+    REQUIRE(result.second == 0);
+    REQUIRE(result.first == std::vector<std::optional<bool>>{true, false, true, false});
+  }
+
+  SECTION("an empty build")
+  {
+    auto right = make_nullable_int32_batch(*space, {{}, {}});
+    auto left  = make_nullable_int32_batch(*space, {{1, std::nullopt}, {10, std::nullopt}, {0, 1}});
+    auto const result = run(left, right);
+    REQUIRE(result.second == 0);
+    REQUIRE(result.first == std::vector<std::optional<bool>>{false, false});
+  }
+}
+
+// `l.v <> ANY (SELECT r.v FROM r WHERE r.g = l.g)`: the same per-group rule with an inequality IN
+// key, which is the predicate of a mixed join hashed on the correlation key. The operator takes
+// any comparison, though DuckDB plans the ordered ones as aggregates.
+TEST_CASE("sirius_physical_hash_join correlated MARK applies an inequality ANY per group",
+          "[physical_hash_join][mark][nulls][correlated]")
+{
+  auto* space = get_shared_mem_space();
+  REQUIRE(space);
+
+  // Group 1 has no NULL IN key, group 2 has one, group NULL is matched null-safely, group 3 is
+  // empty.
+  auto right =
+    make_nullable_int32_batch(*space, {{1, 1, 2, 2, std::nullopt}, {10, 20, 10, std::nullopt, 30}});
+  nullable_ints const left_g{1, 1, 1, 2, 2, 2, 3, 3, std::nullopt, std::nullopt, std::nullopt};
+  nullable_ints const left_v{
+    15, 10, std::nullopt, 15, 10, std::nullopt, 15, std::nullopt, 40, 30, std::nullopt};
+  nullable_ints const left_id{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  auto left = make_nullable_int32_batch(*space, {left_g, left_v, left_id});
+
+  auto run = [&](duckdb::ExpressionType comparison) {
+    auto f = create_correlated_mark_join(comparison);
+    std::vector<std::shared_ptr<cucascade::data_batch>> inputs{left, right};
+    auto outputs =
+      f.hash_join->execute(pipelineable_operator_data(inputs), cudf::get_default_stream());
+    auto view = sirius::get_cudf_table_view(
+      *dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches()[0]);
+    return copy_marks_to_host(view.column(3));
+  };
+
+  SECTION("greater than")
+  {
+    std::vector<std::optional<bool>> const expected{
+      true,           // (1, 15) > 10
+      false,          // (1, 10): no smaller IN key, and group 1 holds no NULL
+      std::nullopt,   // (1, NULL): group 1 is not empty
+      true,           // (2, 15) > 10
+      std::nullopt,   // (2, 10): group 2 holds a NULL
+      std::nullopt,   // (2, NULL)
+      false,          // (3, 15): group 3 is empty
+      false,          // (3, NULL): an empty group, even for a NULL IN key
+      true,           // (NULL, 40) > 30
+      false,          // (NULL, 30)
+      std::nullopt};  // (NULL, NULL)
+    REQUIRE(run(duckdb::ExpressionType::COMPARE_GREATERTHAN) == expected);
+  }
+
+  SECTION("not equal")
+  {
+    std::vector<std::optional<bool>> const expected{
+      true,           // (1, 15) <> 10
+      true,           // (1, 10) <> 20
+      std::nullopt,   // (1, NULL)
+      true,           // (2, 15) <> 10
+      std::nullopt,   // (2, 10): equals the only non-NULL IN key, and group 2 holds a NULL
+      std::nullopt,   // (2, NULL)
+      false,          // (3, 15)
+      false,          // (3, NULL)
+      true,           // (NULL, 40) <> 30
+      false,          // (NULL, 30): equals the only IN key of the NULL group
+      std::nullopt};  // (NULL, NULL)
+    REQUIRE(run(duckdb::ExpressionType::COMPARE_NOTEQUAL) == expected);
+  }
+}
+
+// Partitioning on the correlation key alone keeps a group's rows, whatever their IN keys, in one
+// partition.
+TEST_CASE("sirius_physical_hash_join correlated MARK partitions on its correlation keys",
+          "[physical_hash_join][mark][correlated][partition]")
+{
+  auto const in_comparison =
+    GENERATE(duckdb::ExpressionType::COMPARE_EQUAL, duckdb::ExpressionType::COMPARE_GREATERTHAN);
+  auto f           = create_correlated_mark_join(in_comparison);
+  auto const& keys = f.hash_join->prepared_keys();
+  REQUIRE(keys.size() == 1);
+  REQUIRE(keys[0].left_index == 0);
+  REQUIRE(keys[0].right_index == 0);
+}
+
+// BUILD_PROBE keeps one build per partition and streams probe batches against it. The filter over
+// every group is built only by the first probe batch that holds a NULL IN key. Under per-thread
+// tracking, as the engine runs, the slot's tables and that filter are leased, so no task is left
+// charged for them.
+TEST_CASE("sirius_physical_hash_join correlated MARK streams probe batches in BUILD_PROBE",
+          "[physical_hash_join][mark][nulls][correlated][build_probe][held_gpu_state]")
+{
+  bool const per_thread_tracking = GENERATE(false, true);
+  CAPTURE(per_thread_tracking);
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(
+    1, {.per_stream_tracking = !per_thread_tracking});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream                = cudf::get_default_stream();
+  bool const build_has_null_in_key = GENERATE(false, true);
+  CAPTURE(build_has_null_in_key);
+
+  correlated_mark_build_probe h;
+  auto& f = h.f;
+
+  // Groups 1 and 2; group 2 holds a NULL IN key in one variant.
+  h.build_repo->add_data_batch(
+    make_nullable_int32_batch(
+      *space,
+      {{1, 1, 2, 2},
+       {10,
+        20,
+        10,
+        build_has_null_in_key ? std::optional<int32_t>{} : std::optional<int32_t>{20}}}),
+    0);
+  // The first probe batch has no NULL IN key, the second has two.
+  h.probe_repo->add_data_batch(
+    make_nullable_int32_batch(*space, {{1, 2, 3}, {10, 99, 10}, {0, 1, 2}}), 0);
+  h.probe_repo->add_data_batch(
+    make_nullable_int32_batch(*space,
+                              {{1, 3, 2}, {std::nullopt, std::nullopt, 10}, {100, 101, 102}}),
+    0);
+  h.build_pipeline->finished = true;
+  h.probe_pipeline->finished = true;
+
+  // One build-and-probe task, then one probe-only task; keyed by each batch's first id. Each runs
+  // under a reservation attached to its thread, as a pipeline task does. Inputs stay alive past
+  // the checks, so freeing them is not credited to a task.
+  std::map<int32_t, std::vector<std::optional<bool>>> marks;
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  for (auto hint = f.hash_join->get_next_task_hint();
+       hint.has_value() && hint->hint == TaskCreationHint::READY;
+       hint = f.hash_join->get_next_task_hint()) {
+    inputs.push_back(f.hash_join->get_next_task_input_data());
+    REQUIRE(inputs.back() != nullptr);
+    REQUIRE(
+      allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(1 << 20)));
+    {
+      auto output = f.hash_join->execute(*inputs.back(), stream);
+      auto view   = sirius::get_cudf_table_view(
+        *dynamic_cast<const pipelineable_operator_data&>(*output).get_data_batches()[0]);
+      marks[copy_column_to_host<int32_t>(view.column(2)).front()] =
+        copy_marks_to_host(view.column(3));
+    }
+    // With its output gone, a task holds nothing: what the slot keeps was leased.
+    if (per_thread_tracking) { CHECK(allocator->get_allocated_bytes(stream) == 0); }
+    allocator->reset_stream_reservation(stream);
+  }
+  REQUIRE(f.hash_join->is_build_probe_mode());
+  REQUIRE(marks.size() == 2);
+
+  // (1, 10) matches; (2, 99) misses a group that may hold a NULL; group 3 is empty.
+  REQUIRE(marks[0] == std::vector<std::optional<bool>>{
+                        true,
+                        build_has_null_in_key ? std::optional<bool>{} : std::optional<bool>{false},
+                        false});
+  // (1, NULL) is NULL, (3, NULL) is FALSE because group 3 is empty, (2, 10) matches.
+  REQUIRE(marks[100] == std::vector<std::optional<bool>>{std::nullopt, false, true});
+}
+
+// The lease for what a BUILD_PROBE slot keeps is sized before the build. A correlated MARK keeps
+// one filter over the build's rows and, when rows hold a NULL IN key, a second over those rows with
+// a copy of their group keys. The lease sizes the copy's fixed-width columns: without room for
+// them it is refused, and the task builds once under its own reservation. A string column is not
+// sized, so that build outgrows its lease and runs again under the task's reservation.
+TEST_CASE("sirius_physical_hash_join correlated MARK leases what its BUILD_PROBE slot builds",
+          "[physical_hash_join][mark][nulls][correlated][build_probe][held_gpu_state]")
+{
+  constexpr std::size_t rows        = std::size_t{1} << 16;
+  constexpr std::size_t table_bytes = rows * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW;
+
+  // COVERED: no NULL IN key, so one filter, which the lease covers.
+  // REFUSED: a NULL IN key in every row and INT32 group keys: two filters and a copy of the keys
+  //          that the lease sizes and the space has no room for.
+  // OUTGROWN: the same with string group keys, whose copy the lease does not size.
+  enum class lease { COVERED, REFUSED, OUTGROWN };
+  auto const expected = GENERATE(lease::COVERED, lease::REFUSED, lease::OUTGROWN);
+  CAPTURE(static_cast<int>(expected));
+  bool const null_in_keys = expected != lease::COVERED;
+  bool const string_keys  = expected == lease::OUTGROWN;
+  // With a NULL IN key in every row, reservations may take the whole GPU, so what the lease has
+  // no room for finds no capacity outside the task's reservation.
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(
+    1, {.gpu_reservation_fraction = null_in_keys ? 1.0 : 0.75, .per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = cudf::get_default_stream();
+
+  correlated_mark_build_probe h(string_keys ? duckdb::LogicalType::VARCHAR
+                                            : duckdb::LogicalType::INTEGER);
+  // One group per build row; the probe's last group is not in the build.
+  nullable_ints groups(rows);
+  std::vector<std::string> group_names(rows);
+  nullable_ints in_keys(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    groups[i]      = static_cast<int32_t>(i);
+    group_names[i] = std::to_string(i);
+    if (!null_in_keys) { in_keys[i] = static_cast<int32_t>(i); }
+  }
+  if (string_keys) {
+    h.build_repo->add_data_batch(
+      concatenate_batches_horizontal(
+        {make_string_batch(*space, group_names), make_nullable_int32_batch(*space, {in_keys})},
+        *space),
+      0);
+    h.probe_repo->add_data_batch(
+      concatenate_batches_horizontal({make_string_batch(*space, {"1", "2", "-1"}),
+                                      make_nullable_int32_batch(*space, {{1, 99, 1}, {0, 1, 2}})},
+                                     *space),
+      0);
+  } else {
+    h.build_repo->add_data_batch(make_nullable_int32_batch(*space, {groups, in_keys}), 0);
+    h.probe_repo->add_data_batch(
+      make_nullable_int32_batch(*space, {{1, 2, -1}, {1, 99, 1}, {0, 1, 2}}), 0);
+  }
+  h.build_pipeline->finished = true;
+  h.probe_pipeline->finished = true;
+
+  // The task runs as a pipeline task does, under a reservation attached to its thread. It takes
+  // all the space can still reserve but room for the lease: a table for each filter the slot
+  // keeps, and a sixteenth of a table to spare.
+  auto const filters    = null_in_keys ? std::size_t{2} : std::size_t{1};
+  auto const lease_room = filters * table_bytes + table_bytes / 16;
+  auto const reservable = space->get_max_memory() - allocator->get_total_allocated_bytes();
+  REQUIRE(reservable > lease_room);
+  REQUIRE(allocator->attach_reservation_to_tracker(
+    stream, space->make_reservation_or_null(reservable - lease_room)));
+  auto const total_before = allocator->get_total_allocated_bytes();
+
+  auto const hint = h.f.hash_join->get_next_task_hint();
+  REQUIRE(hint.has_value());
+  REQUIRE(hint->hint == TaskCreationHint::READY);
+  // The input stays alive past the checks, so freeing it is not credited to the task.
+  auto const input = h.f.hash_join->get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  std::vector<std::optional<bool>> marks;
+  {
+    auto output = h.f.hash_join->execute(*input, stream);
+    auto view   = sirius::get_cudf_table_view(
+      *dynamic_cast<const pipelineable_operator_data&>(*output).get_data_batches()[0]);
+    marks = copy_marks_to_host(view.column(3));
+  }
+  REQUIRE(h.f.hash_join->is_build_probe_mode());
+
+  // The task's allocations come out of its reservation, so only a granted lease raises the total.
+  auto const peak = allocator->get_peak_total_allocated_bytes();
+  if (expected == lease::REFUSED) {
+    CHECK(peak < total_before + table_bytes);
+  } else {
+    CHECK(peak >= total_before + filters * table_bytes);
+  }
+  // What the task still holds once its output is gone.
+  auto const held_by_task = allocator->get_allocated_bytes(stream);
+  if (null_in_keys) {
+    // The build ran under the task's reservation, which is charged: at once when the lease was
+    // refused, a second time when the build outgrew it.
+    CHECK(held_by_task >= filters * table_bytes);
+    // Every group in the build holds a NULL IN key.
+    CHECK(marks == std::vector<std::optional<bool>>{std::nullopt, std::nullopt, false});
+  } else {
+    CHECK(held_by_task == 0);
+    // (1, 1) matches; (2, 99) misses a group without a NULL.
+    CHECK(marks == std::vector<std::optional<bool>>{true, false, false});
+  }
+  allocator->reset_stream_reservation(stream);
+}
+
+// What a correlated MARK's BUILD_PROBE slot keeps comes from the allocator of the build's space,
+// where its leases are, whatever device resource is current: the two filters the build task makes,
+// and the filter over every group that the first probe batch with a NULL IN key makes.
+TEST_CASE(
+  "sirius_physical_hash_join correlated MARK keeps its BUILD_PROBE state in the build's space",
+  "[physical_hash_join][mark][nulls][correlated][build_probe][held_gpu_state]")
+{
+  constexpr std::size_t rows        = std::size_t{1} << 16;
+  constexpr std::size_t table_bytes = rows * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW;
+
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = cudf::get_default_stream();
+  sirius::test::ambient_device_resource ambient;
+
+  correlated_mark_build_probe h;
+  // One group per build row; every other row holds a NULL IN key.
+  nullable_ints groups(rows);
+  nullable_ints in_keys(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    groups[i] = static_cast<int32_t>(i);
+    if (i % 2 == 0) { in_keys[i] = static_cast<int32_t>(i); }
+  }
+  h.build_repo->add_data_batch(make_nullable_int32_batch(*space, {groups, in_keys}), 0);
+  // The second probe batch holds a NULL IN key.
+  h.probe_repo->add_data_batch(
+    make_nullable_int32_batch(*space, {{1, 2, -1}, {1, 2, 1}, {0, 1, 2}}), 0);
+  h.probe_repo->add_data_batch(
+    make_nullable_int32_batch(*space, {{2, -1}, {std::nullopt, std::nullopt}, {100, 101}}), 0);
+  h.build_pipeline->finished = true;
+  h.probe_pipeline->finished = true;
+  ambient.install();
+
+  // One build-and-probe task, then one probe-only task, each under a reservation attached to its
+  // thread as a pipeline task's is. Inputs stay alive past the checks.
+  auto const before = allocator->get_total_allocated_bytes();
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  for (auto hint = h.f.hash_join->get_next_task_hint();
+       hint.has_value() && hint->hint == TaskCreationHint::READY;
+       hint = h.f.hash_join->get_next_task_hint()) {
+    inputs.push_back(h.f.hash_join->get_next_task_input_data());
+    REQUIRE(inputs.back() != nullptr);
+    REQUIRE(
+      allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 << 20)));
+    REQUIRE(h.f.hash_join->execute(*inputs.back(), stream) != nullptr);
+    allocator->reset_stream_reservation(stream);
+  }
+  REQUIRE(inputs.size() == 2);
+
+  // The filter over the build's rows and the one over every group are counted in the space, and
+  // nothing the slot keeps is with the current resource but cuDF's column descriptors.
+  CHECK(allocator->get_total_allocated_bytes() - before >= 2 * table_bytes);
+  CHECK(ambient.allocated_bytes() < 1024);
 }
 
 TEST_CASE("sirius_physical_nested_loop_join SEMI and ANTI honor the left projection map",

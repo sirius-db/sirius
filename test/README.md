@@ -29,7 +29,8 @@ It respects `CUDA_VISIBLE_DEVICES` and shards over the GPUs it lists. Each proce
 
 Multi-GPU tests of direct peer copies skip when a GPU's memory pool does not grant the other GPUs access, as on some PCIe topologies. On a machine whose GPUs must support those copies, set `SIRIUS_TEST_REQUIRE_POOL_PEER_ACCESS=1` so these tests fail instead of skipping.
 
-Iceberg tests load the installed `iceberg` extension. Set `SIRIUS_TEST_ICEBERG_EXTENSION` to the path of another build to load that one instead. With it set, `iceberg table replacement at the same location` fails unless that build's `iceberg_metadata()` accepts `expected_table_uuid` ([duckdb/duckdb-iceberg#1729](https://github.com/duckdb/duckdb-iceberg/pull/1729)), so the run covers the verified delete lookup and not the known limitation:
+Iceberg tests use the installed `iceberg` extension by default. Its `iceberg_metadata()` must support [`expected_table_uuid`](https://github.com/duckdb/duckdb-iceberg/pull/1729), as the official build for DuckDB v2.0.1 does. To run the table replacement test against another build, set `SIRIUS_TEST_ICEBERG_EXTENSION`.
+
 ```bash
 SIRIUS_TEST_ICEBERG_EXTENSION=/path/to/iceberg.duckdb_extension \
   pixi run build/release/test/cpp/sirius_unittest "[iceberg_table_replacement]"
@@ -40,6 +41,17 @@ To run specific tests, call the test binary directly with a Catch2 tag or test n
 pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
 ```
+
+## Performance benchmarks
+
+The [Python performance runner](performance/performance_test.py) supports
+TPC-H (the default), `--benchmark tpcds` and `--benchmark scale_bench`. See the
+[TPC-DS section](performance/README.md#tpc-ds) for TPC-DS data generation and
+saved DuckDB reference results, and the
+[scale_bench guide](performance/README.md#scale_bench) for named queries,
+existing Parquet input layout, `--temp-dir` preparation/cleanup, and fingerprint,
+row or Parquet result modes. The [run guide](performance/run.md) also covers
+the TPC-H-specific legacy shell and profiling workflows.
 
 ## TPC-Havoc queries
 
@@ -74,10 +86,11 @@ pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc]~[.]"               
 pixi run build/release/test/cpp/sirius_unittest "gpu_execution - TPC-Havoc Q05" -c Q05_V03  # one rewrite
 pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc][parquet]"                    # hidden runs
 pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc][ast_jit]"
+pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc][nvrtc_jit]"
 ```
 
 PR CI runs the native scan with the default `ast_interpret` evaluator. The parquet scan and the
-`ast_jit` evaluator run only when selected by tag.
+`ast_jit` and `nvrtc_jit` evaluators run only when selected by tag.
 
 Queries that don't pass yet are listed in `test/tpch_havoc/expectations.yaml`, grouped by root cause,
 each group with its outcome (`plan_rejected`, `runtime_failed`, `mismatch` or `skip`) and an open

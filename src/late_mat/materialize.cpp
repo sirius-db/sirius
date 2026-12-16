@@ -17,6 +17,7 @@
 #include "late_mat/materialize.hpp"
 
 #include "compression/compressed_representation.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "late_mat/multi_source_gather.hpp"
 #include "log/logging.hpp"
 #include "memory/device_transfer.hpp"
@@ -458,7 +459,7 @@ std::unique_ptr<Buffer> peer_copy(std::unique_ptr<Buffer> source,
   if constexpr (!std::is_same_v<Buffer, rmm::device_buffer>) {
     static_assert(std::is_same_v<typename Buffer::value_type, std::byte> ||
                     std::is_same_v<typename Buffer::value_type, cudf::bitmask_type>,
-                  "peer_copy only supports cudf null-mask buffer types");
+                  "peer_copy only supports cudf column buffer types");
     // CUDA buffers allocate elements; peer transfers always count bytes.
     bytes *= sizeof(typename Buffer::value_type);
   }
@@ -481,6 +482,8 @@ std::unique_ptr<Buffer> peer_copy(std::unique_ptr<Buffer> source,
   auto copy = [&] {
     if constexpr (std::is_same_v<Buffer, rmm::device_buffer>) {
       return std::make_unique<Buffer>(bytes, stream, mr);
+    } else if constexpr (std::is_same_v<Buffer, column_data_buffer>) {
+      return std::make_unique<Buffer>(make_column_data_buffer(bytes, stream, mr));
     } else {
       return std::make_unique<Buffer>(stream, mr, elements, ::cuda::no_init);
     }
@@ -527,7 +530,7 @@ std::unique_ptr<cudf::column> transfer_column(std::unique_ptr<cudf::column> colu
   }
 
   std::vector<std::unique_ptr<cudf::column>> children;
-  std::unique_ptr<rmm::device_buffer> data;
+  decltype(contents.data) data;
   try {
     children.reserve(contents.children.size());
     for (auto& child : contents.children) {

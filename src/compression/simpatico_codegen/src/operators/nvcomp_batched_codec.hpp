@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include "codegen/device_buffer.hpp"
+
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -101,7 +103,7 @@ struct batched_codec_ops {
 // frame buffer and its exact byte size. Throws std::bad_alloc on OOM (from RMM)
 // or std::runtime_error on an nvcomp/CUDA error. Enqueued on `stream`; the frame
 // is coherent on return (the function synchronizes internally).
-std::pair<std::unique_ptr<rmm::device_buffer>, std::size_t> batched_compress_bytes(
+std::pair<std::unique_ptr<column_data_buffer>, std::size_t> batched_compress_bytes(
   batched_codec_ops const& ops,
   void const* src,
   std::size_t n_bytes,

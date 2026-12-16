@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "cudf/column_data_buffer.hpp"
+
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
@@ -94,7 +96,7 @@ inline std::unique_ptr<cudf::column> vector_to_cudf_column(
                     stream.get());
 
     // Chars buffer
-    rmm::device_buffer chars_buf(total_chars, stream, mr);
+    auto chars_buf = sirius::make_column_data_buffer(total_chars, stream, mr);
     if (total_chars > 0) {
       cudaMemcpyAsync(chars_buf.data(),
                       chars.data(),
@@ -106,7 +108,7 @@ inline std::unique_ptr<cudf::column> vector_to_cudf_column(
     return cudf::make_strings_column(
       size,
       std::move(offsets_col),
-      std::move(chars_buf),
+      sirius::strings_data_buffer(std::move(chars_buf)),
       0,
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
   }

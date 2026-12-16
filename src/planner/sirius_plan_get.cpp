@@ -17,12 +17,15 @@
 #include "cudf/cudf_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -43,16 +46,22 @@
 #include "io/path_utils.hpp"
 #include "log/logging.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
+#include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
+#include "op/sirius_physical_generator.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/scan_returned_types.hpp"
+#include "planner/scan_source_names.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
+
+#include <cucascade/io/uri_parser.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -60,8 +69,11 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -80,14 +92,178 @@ pre_decline iceberg_decline(scan_reason reason,
   return {verdict, reason, "iceberg_scan declines the GPU scan path: " + std::move(text)};
 }
 
+// The scheme of @p path when it names a remote object, else nullopt.
+std::optional<std::string> remote_scheme(std::string const& path)
+{
+  try {
+    auto scheme = cucascade::io::parse(path).scheme;
+    if (scheme == "file") { return std::nullopt; }
+    return scheme;
+  } catch (std::invalid_argument const&) {
+    // A bare relative path is not a URI; only an explicit scheme marker makes one remote.
+    auto const marker = path.find("://");
+    if (marker == std::string::npos) { return std::nullopt; }
+    return path.substr(0, marker);
+  }
+}
+
+/// The columns of @p columns that field @p id names: the first one, and whether there is another.
+std::pair<duckdb::MultiFileColumnDefinition const*, bool> columns_of_field(
+  duckdb::vector<duckdb::MultiFileColumnDefinition> const& columns, int32_t id)
+{
+  duckdb::MultiFileColumnDefinition const* found = nullptr;
+  for (auto const& column : columns) {
+    if (column.identifier.IsNull() ||
+        column.identifier.type().id() != duckdb::LogicalTypeId::INTEGER ||
+        column.identifier.GetValue<int32_t>() != id)
+      continue;
+    if (found != nullptr) return {found, true};
+    found = &column;
+  }
+  return {found, false};
+}
+
+// Plans the live equality deletes of a snapshot into @p inventory, or says why the GPU path
+// cannot apply them: resolves each key field ID to a bound column and enforces the GPU limits.
+std::optional<pre_decline> plan_equality_deletes(duckdb::LogicalGet& op,
+                                                 duckdb::ClientContext& context,
+                                                 duckdb::SiriusContext& sirius_ctx,
+                                                 op::scan::iceberg_delete_inventory& inventory)
+{
+  auto const counters = sirius_ctx.physical_counters();
+  auto const files_limit =
+    counters && counters->track_units && counters->equality_files_per_data_file_limit_for_testing
+      ? *counters->equality_files_per_data_file_limit_for_testing
+      : op::scan::kMaxEqualityDeleteFilesPerDataFile;
+  auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(op.bind_data.get());
+  // The bound type of a key this path compares, so that its recorded bounds can rule a delete
+  // file out for a data file. A key the checks below refuse has no type here.
+  auto const key_type = [&](int32_t id) -> std::optional<duckdb::LogicalType> {
+    if (bind == nullptr) return std::nullopt;
+    auto const [column, twice] = columns_of_field(
+      bind->reader_bind.schema.empty() ? bind->columns : bind->reader_bind.schema, id);
+    if (column == nullptr || twice || !column->children.empty() ||
+        !op::scan::equality_key_cudf_type(column->type))
+      return std::nullopt;
+    return column->type;
+  };
+  auto const options = duckdb::query_operator_options(context);
+  op::scan::equality_key_bounds_limits const bounds_limits{
+    options->iceberg_equality_key_bounds_max_bytes,
+    options->iceberg_equality_key_bounds_max_comparisons,
+    options->iceberg_equality_key_bound_max_length};
+  op::scan::iceberg_equality_plan plan;
+  try {
+    plan = op::scan::read_equality_plan(context, inventory, files_limit, key_type, bounds_limits);
+  } catch (op::scan::equality_plan_error const& e) {
+    return iceberg_decline(scan_reason::iceberg_equality_plan_unproven, e.what());
+  }
+  // The plan keeps the delete files on a data file's list, and only those are opened. A live
+  // delete on none is never read, so its format does not matter, like its URI.
+  //
+  // The spec also allows Avro and ORC delete files. The format is in the inventory, so no
+  // delete file is opened to find out.
+  std::unordered_set<std::string_view> applicable;
+  for (auto const& file : plan.files) {
+    applicable.insert(file.file_path);
+  }
+  for (auto const& entry : inventory.entries) {
+    if (entry.content == "EQUALITY_DELETES" && applicable.contains(entry.file_path) &&
+        !duckdb::StringUtil::CIEquals(entry.file_format, "parquet")) {
+      return iceberg_decline(scan_reason::iceberg_equality_file_format,
+                             "equality delete '" + entry.file_path + "' is stored as " +
+                               entry.file_format +
+                               "; the GPU scan path reads Parquet equality deletes only");
+    }
+  }
+  // A remote delete file is read through the REST backend. Whether one serves it is decided
+  // from the URI and the registered backends, without building a context or opening anything.
+  for (auto const& file : plan.files) {
+    auto const scheme = remote_scheme(file.file_path);
+    if (!scheme) { continue; }
+    auto const backend = sirius_ctx.get_scan_manager().planning_io_backend(file.file_path);
+    if (*scheme != "s3" || backend != cucascade::io::io_context_type::restful) {
+      return iceberg_decline(
+        scan_reason::iceberg_equality_remote,
+        "equality delete '" + file.file_path + "' is remote and no Sirius backend reads its URI");
+    }
+  }
+
+  if (bind == nullptr) {
+    return iceberg_decline(scan_reason::iceberg_equality_key_unsupported,
+                           "the binding does not expose the table schema, so equality-delete "
+                           "keys cannot be resolved to columns");
+  }
+  auto const& columns = bind->reader_bind.schema.empty() ? bind->columns : bind->reader_bind.schema;
+  auto const names    = scan_source_names(op);
+  for (auto const& file : plan.files) {
+    for (auto const id : file.equality_ids) {
+      if (plan.keys.contains(id)) continue;
+      auto const unsupported = [&](std::string const& why) {
+        return iceberg_decline(scan_reason::iceberg_equality_key_unsupported,
+                               "equality delete '" + file.file_path + "' uses key field id " +
+                                 std::to_string(id) + ", " + why);
+      };
+      // Top level only. A key the table has since dropped is not in the bound schema at all;
+      // the spec still requires it, and this path cannot project it.
+      auto const [found, twice] = columns_of_field(columns, id);
+      if (twice) return unsupported("which the bound schema lists twice");
+      if (found == nullptr)
+        return unsupported(
+          "which is not a top-level column of the bound schema (dropped or "
+          "nested keys are not supported)");
+      if (!found->children.empty()) return unsupported("which is a nested column");
+      if (!op::scan::equality_key_cudf_type(found->type))
+        return unsupported("of type " + found->type.ToString() +
+                           "; keys must be BOOLEAN, INTEGER, BIGINT, DATE, TIMESTAMP, "
+                           "TIMESTAMP_NS or VARCHAR");
+      std::optional<std::size_t> primary;
+      for (std::size_t p = 0; p < names.size() && p < op.returned_types.size(); ++p) {
+        if (names[p] != found->name.GetIdentifierName()) continue;
+        if (primary) return unsupported("whose column name is ambiguous in the scan schema");
+        primary = p;
+      }
+      if (!primary || op.returned_types[*primary] != found->type)
+        return unsupported("which the scan schema does not expose with its bound type");
+      plan.keys.emplace(id, op::scan::iceberg_equality_plan::key{*primary, found->type});
+    }
+  }
+
+  // One scan above a ceiling is refused here, where the refusal is a clean pre-decline. The
+  // statement-wide sum over every scan is charged again at lowering.
+  auto const row_limit =
+    counters && counters->track_units && counters->statement_equality_limit_for_testing
+      ? *counters->statement_equality_limit_for_testing
+      : op::scan::kMaxEqualityDeleteRowsPerStatement;
+  op::scan::equality_delete_charge charged;
+  if (!op::scan::charge_equality_deletes(plan, charged, row_limit)) {
+    return iceberg_decline(scan_reason::iceberg_equality_budget,
+                           "this iceberg table's applicable equality deletes exceed the " +
+                             std::to_string(op::scan::kMaxEqualityDeleteRowsPerFile) +
+                             " rows per delete file, " + std::to_string(row_limit) +
+                             " rows per statement or " +
+                             std::to_string(op::scan::kMaxEqualityDeleteBytesPerStatement) +
+                             " bytes per statement the GPU scan path loads while planning");
+  }
+  for (auto const& [data_file, files] : plan.by_data_file) {
+    if (files.size() > files_limit) {
+      return iceberg_decline(scan_reason::iceberg_equality_budget,
+                             "data file '" + data_file + "' is subject to more than the " +
+                               std::to_string(files_limit) +
+                               " equality-delete files the GPU scan path probes per batch");
+    }
+  }
+  inventory.equality = std::move(plan);
+  return std::nullopt;
+}
+
 // Why an `iceberg_scan` table must decline the GPU path, or nullopt when it may run there.
 //
-// V2 positional deletes and V3 deletion vectors are applied on GPU. Equality deletes are not:
-// they match on key VALUES, so the scan must force-project the key columns even when the query
-// does not select them, which is not wired.
+// V2 positional deletes, V3 deletion vectors and V2 equality deletes are applied on GPU.
+// Equality deletes are admitted only after plan_equality_deletes() has planned them.
 //
-// Conservative by construction: any failure to PROVE the table free of equality deletes declines
-// to CPU. A false positive costs performance; a false negative would drop deletes silently.
+// Conservative by construction: any failure to PROVE what the table's deletes are declines to
+// CPU. A false positive costs performance; a false negative would drop deletes silently.
 //
 // Each decline returns the reason it actually hit — a probe that never managed to look is not
 // the same as a table that really carries equality deletes.
@@ -96,24 +272,66 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
   duckdb::ClientContext& context,
   uint64_t& delete_time_us,
   std::optional<op::scan::iceberg_delete_inventory>& inventory,
+  std::optional<op::scan::bound_row_lineage>& row_lineage,
   std::string_view injection)
 {
-  if (op.parameters.empty() || op.parameters.front().IsNull()) {
-    return iceberg_decline(
-      scan_reason::iceberg_no_table_path,
-      "iceberg_scan called without a table path, so its delete files cannot be inspected");
+  // The Iceberg extension scans its empty column when a query needs none, so the row-id column
+  // in a scan is `_row_id` of a V3 table. The scan computes row lineage from what the extension
+  // says of each data file; a row-id column bound as anything else would read as a count marker.
+  bool reads_row_lineage = false;
+  for (auto const& id : op.GetColumnIds()) {
+    auto const bound   = id.HasPrimaryIndex() ? op.virtual_columns.find(id.GetPrimaryIndex())
+                                              : op.virtual_columns.end();
+    bool const lineage = bound != op.virtual_columns.end() &&
+                         is_iceberg_row_lineage_column(bound->first, bound->second);
+    if (id.IsRowIdColumn() && !lineage) {
+      return iceberg_decline(scan_reason::iceberg_row_lineage,
+                             "the scan reads the row-id column, which is not bound as '_row_id'");
+    }
+    reads_row_lineage |= lineage;
+  }
+  if (reads_row_lineage) {
+    try {
+      row_lineage = bound_file_row_lineage(op.bind_data.get());
+    } catch (std::exception const& error) {
+      return iceberg_decline(scan_reason::iceberg_row_lineage,
+                             std::string("the query reads row lineage and ") + error.what());
+    }
   }
 
   std::string table_path;
-  try {
-    // GetValue<string>() calls ToString() even for INTEGER at this DuckDB pin.
-    if (op.parameters.front().type().id() != duckdb::LogicalTypeId::VARCHAR)
-      throw duckdb::InvalidInputException("Iceberg table path must be VARCHAR");
-    table_path = op.parameters.front().GetValue<std::string>();
-  } catch (...) {
-    return iceberg_decline(
-      scan_reason::iceberg_table_path_not_string,
-      "iceberg_scan table path is not a string, so its delete files cannot be inspected");
+  bool const catalog_table = op.parameters.empty() || op.parameters.front().IsNull();
+  if (catalog_table) {
+    // A catalog table's scan has no path argument. Address the table by its quoted qualified
+    // name, which iceberg_metadata() resolves through the same catalog.
+    duckdb::optional_ptr<duckdb::TableCatalogEntry> table;
+    try {
+      table = op.GetTable();
+    } catch (...) {
+      // GetTable() runs extension code; a failure leaves no table to address.
+    }
+    if (!table) {
+      return iceberg_decline(
+        scan_reason::iceberg_no_table_path,
+        "iceberg_scan called without a table path, so its delete files cannot be inspected");
+    }
+    auto const quoted = [](std::string const& name) {
+      return duckdb::KeywordHelper::WriteQuotedAndEscaped(name, '"');
+    };
+    table_path = quoted(table->ParentCatalog().GetName().GetIdentifierName()) + "." +
+                 quoted(table->ParentSchema().name.GetIdentifierName()) + "." +
+                 quoted(table->name.GetIdentifierName());
+  } else {
+    try {
+      // GetValue<string>() calls ToString() even for INTEGER at this DuckDB pin.
+      if (op.parameters.front().type().id() != duckdb::LogicalTypeId::VARCHAR)
+        throw duckdb::InvalidInputException("Iceberg table path must be VARCHAR");
+      table_path = op.parameters.front().GetValue<std::string>();
+    } catch (...) {
+      return iceberg_decline(
+        scan_reason::iceberg_table_path_not_string,
+        "iceberg_scan table path is not a string, so its delete files cannot be inspected");
+    }
   }
   if (table_path.empty()) {
     return iceberg_decline(
@@ -154,18 +372,19 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
     }
   }
 
-  std::optional<int64_t> snapshot_id;
-  auto const sid_it          = op.named_parameters.find("snapshot_from_id");
-  bool const has_explicit_id = sid_it != op.named_parameters.end() && !sid_it->second.IsNull();
   auto const bound = op::scan::capture_iceberg_snapshot(op.function, op.bind_data.get(), context);
-  if (!has_explicit_id) {
-    if (!bound) {
-      return iceberg_decline(
+  if (!bound) {
+    if (catalog_table) {
+      return pre_decline{
+        scan_verdict::unsupported,
         scan_reason::iceberg_no_snapshot_id,
-        "iceberg_scan was called without 'snapshot_from_id' and the binding did not publish "
-        "a committed snapshot identity for delete discovery");
+        "Iceberg table " + table_path +
+          " has no committed snapshot the GPU scan path can read: the table is empty, or "
+          "this statement also reads changes its transaction has not committed"};
     }
-    snapshot_id = bound->snapshot_id;
+    return iceberg_decline(
+      scan_reason::iceberg_no_snapshot_id,
+      "iceberg_scan did not publish a committed snapshot identity for delete discovery");
   }
 
   if (!iceberg_table_schema_has_field_ids(op.bind_data.get())) {
@@ -175,9 +394,14 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
       "field IDs to prove per-file schema correspondence");
   }
 
-  if (has_explicit_id) {
+  if (auto it = op.named_parameters.find("snapshot_from_id");
+      it != op.named_parameters.end() && !it->second.IsNull()) {
     try {
-      snapshot_id = sid_it->second.GetValue<int64_t>();
+      if (it->second.GetValue<int64_t>() != bound->snapshot_id) {
+        return iceberg_decline(scan_reason::evidence_missing,
+                               "snapshot_from_id disagrees with the bound Iceberg snapshot",
+                               scan_verdict::incomplete);
+      }
     } catch (...) {
       return iceberg_decline(
         scan_reason::iceberg_snapshot_id_not_integer,
@@ -198,8 +422,8 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
         table_path);
       return iceberg_decline(
         scan_reason::interface_unavailable,
-        "the iceberg delete probe could not acquire the Sirius context, so the table could "
-        "not be proven free of equality-delete files",
+        "the iceberg delete probe could not acquire the Sirius context, so the table's delete "
+        "files could not be inspected",
         scan_verdict::incomplete);
     }
     duckdb::SiriusContext::InternalQueryGuard guard(context);
@@ -219,47 +443,33 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
       }
       ~probe_timer() { stop(); }
     } timer{delete_time_us};
-    auto result = op::scan::read_delete_inventory(
-      context,
-      table_path,
-      snapshot_id,
-      injection,
-      bound ? std::string_view(bound->table_uuid) : std::string_view{});
+    auto result = op::scan::read_delete_inventory(context, table_path, *bound, injection);
     auto const n_delete_files = result.equality_count;
-    timer.stop();
     if (n_delete_files > 0) {
-      return iceberg_decline(
-        scan_reason::iceberg_equality_deletes,
-        "this iceberg table has " + std::to_string(n_delete_files) +
-          " equality-delete file(s), which the GPU scan path does not apply yet");
+      if (!result.inventory) {
+        return iceberg_decline(scan_reason::iceberg_equality_deletes,
+                               "this iceberg table has " + std::to_string(n_delete_files) +
+                                 " equality-delete file(s), but no inventory to plan them against");
+      }
+      if (auto decline = plan_equality_deletes(op, context, *sirius_ctx, *result.inventory)) {
+        return decline;
+      }
     }
+    timer.stop();
 
     inventory = std::move(result.inventory);
 
     return std::nullopt;
   } catch (op::scan::inventory_query_error const& e) {
-    if (e.missing_result) {
-      return iceberg_decline(
-        scan_reason::evidence_missing,
-        "the iceberg delete probe returned no rows, so the table could not be proven free of "
-        "equality-delete files",
-        scan_verdict::incomplete);
-    }
-    return iceberg_decline(scan_reason::evidence_missing,
-                           "the iceberg delete probe could not read this table's metadata (" +
-                             std::string(e.what()) +
-                             "), so it could not be proven free of equality-delete files",
-                           scan_verdict::incomplete);
+    return iceberg_decline(scan_reason::evidence_missing, e.what(), scan_verdict::incomplete);
   } catch (std::exception const& e) {
     SIRIUS_LOG_DEBUG("[sirius_plan_get] iceberg plan-time probe threw for '{}': {} — CPU fallback",
                      table_path,
                      e.what());
-    return iceberg_decline(
-      scan_reason::evidence_missing,
-      "an iceberg plan-time probe threw (" + std::string(e.what()) +
-        "), so the table could not be proven free of equality-delete files or of schema "
-        "evolution",
-      scan_verdict::incomplete);
+    return iceberg_decline(scan_reason::evidence_missing,
+                           "an iceberg plan-time probe threw (" + std::string(e.what()) +
+                             "), so the table's delete files and schema could not be inspected",
+                           scan_verdict::incomplete);
   }
 }
 
@@ -278,13 +488,118 @@ duckdb::vector<std::unique_ptr<sirius::ast::node>> translate_expressions(
   return out;
 }
 
+// The scan's own filter evaluates on the decoded batch, before normalization, so a filtered column
+// keeps its native carrier.
+bool scan_filters_column(duckdb::LogicalGet const& op, std::size_t ids_position)
+{
+  if (op.table_filters.HasMultiColumnFilters()) { return true; }
+  for (auto const& filter : op.table_filters) {
+    if (filter.GetIndex() == ids_position) { return true; }
+  }
+  return false;
+}
+
+// The position in the scan's column ids that feeds output column @p output_idx, if any.
+std::optional<std::size_t> scan_ids_position(duckdb::LogicalGet const& op,
+                                             std::size_t output_idx,
+                                             std::size_t ids_size)
+{
+  std::size_t ids_position = output_idx;
+  if (!op.projection_ids.empty()) {
+    if (output_idx >= op.projection_ids.size()) { return std::nullopt; }
+    ids_position = op.projection_ids[output_idx];
+  }
+  if (ids_position >= ids_size) { return std::nullopt; }
+  return ids_position;
+}
+
+void carry_as_dictionary(cudf::data_type& carrier,
+                         std::size_t output_idx,
+                         duckdb::ColumnIndex const& id)
+{
+  carrier = cudf::data_type{cudf::type_id::DICTIONARY32};
+  SIRIUS_LOG_DEBUG("[sirius_plan_get] scan output {} (table column {}) carried as DICTIONARY32",
+                   output_idx,
+                   id.GetPrimaryIndex());
+}
+
+// An unpinned DuckDB-native scan carries an unfiltered string column as DICTIONARY32
+// when its storage dictionary-encodes it (@p dictionary_encoded, by table column index): the reader
+// then returns its codes and keys without gathering strings.
+std::vector<cudf::data_type> source_dictionary_schema(
+  duckdb::LogicalGet& op,
+  const duckdb::vector<duckdb::ColumnIndex>& ids,
+  std::unordered_set<std::size_t> const& dictionary_encoded)
+{
+  std::vector<cudf::data_type> result;
+  result.reserve(op.types.size());
+  bool changed = false;
+  for (std::size_t output_idx = 0; output_idx < op.types.size(); output_idx++) {
+    auto const native = sirius::get_cudf_type(sirius::from_duckdb(op.types[output_idx]));
+    if (!native) { return {}; }
+    result.push_back(*native);
+    if (native->id() != cudf::type_id::STRING) { continue; }
+    auto const ids_position = scan_ids_position(op, output_idx, ids.size());
+    if (!ids_position || !ids[*ids_position].HasPrimaryIndex() ||
+        ids[*ids_position].IsVirtualColumn() || scan_filters_column(op, *ids_position) ||
+        !dictionary_encoded.contains(ids[*ids_position].GetPrimaryIndex())) {
+      continue;
+    }
+    carry_as_dictionary(result.back(), output_idx, ids[*ids_position]);
+    changed = true;
+  }
+  return changed ? result : std::vector<cudf::data_type>{};
+}
+
+// A DuckDB table column whose distinct-count estimate is at most this is a dictionary candidate.
+// DuckDB picks dictionary segments for such columns; a split that stores one otherwise decodes to
+// strings, the carrier's STRING form.
+constexpr duckdb::idx_t native_dictionary_carrier_max_distinct = 1 << 16;
+
+// The table columns among @p ids that a DuckDB-native scan's storage dictionary-encodes.
+std::unordered_set<std::size_t> source_dictionary_columns(
+  duckdb::ClientContext& context,
+  duckdb::LogicalGet& op,
+  const duckdb::vector<duckdb::ColumnIndex>& ids)
+{
+  std::unordered_set<std::size_t> result;
+  if (op.function.GetName() != "seq_scan") { return result; }
+  auto* bind = dynamic_cast<duckdb::TableScanBindData*>(op.bind_data.get());
+  if (bind == nullptr || !bind->table.IsDuckTable()) { return result; }
+  auto& table = bind->table.Cast<duckdb::DuckTableEntry>();
+  for (auto const& id : ids) {
+    if (!id.HasPrimaryIndex() || id.IsVirtualColumn()) { continue; }
+    auto const primary = id.GetPrimaryIndex();
+    if (primary >= op.returned_types.size() ||
+        op.returned_types[primary].id() != duckdb::LogicalTypeId::VARCHAR) {
+      continue;
+    }
+    auto const stats = table.GetStatistics(context, primary);
+    if (!stats) { continue; }
+    auto const distinct = stats->GetDistinctCount();
+    if (distinct == 0 || distinct > native_dictionary_carrier_max_distinct) { continue; }
+    // Keys bounded by every distinct value at the longest length; a column that may exceed the
+    // carrier cap would have its dictionary built only for the scan to decode it.
+    if (duckdb::StringStats::HasMaxStringLength(*stats) &&
+        distinct * (duckdb::StringStats::MaxStringLength(*stats) + sizeof(cudf::size_type)) >
+          sirius::dictionary_carrier_max_keys_bytes) {
+      continue;
+    }
+    result.insert(primary);
+  }
+  return result;
+}
+
 std::vector<cudf::data_type> scan_physical_schema(duckdb::LogicalGet& op,
                                                   duckdb::SiriusContext* state,
                                                   bool compressed_materialization_on,
+                                                  bool dictionary_carrier_on,
                                                   const duckdb::vector<duckdb::ColumnIndex>& ids,
                                                   sirius::scan_manager::pinned_entry const* entry)
 {
-  if (!state || !compressed_materialization_on || entry == nullptr) { return {}; }
+  if (!state || (!compressed_materialization_on && !dictionary_carrier_on) || entry == nullptr) {
+    return {};
+  }
 
   // Install a narrow sidecar only when the pinned cache can serve this scan. Each target comes from
   // recorded stored-column metadata, so compressed and uncompressed chunks use the same path. A
@@ -292,7 +607,7 @@ std::vector<cudf::data_type> scan_physical_schema(duckdb::LogicalGet& op,
   // unpinned scan follows the native path, and a pinned-native column is not narrowed while
   // serving. A pin that cannot serve every requested column also takes the native disk-read path,
   // avoiding recurring range verification and downcasts.
-  auto const projection = entry->cache_info.column_projection_for(ids);
+  auto const projection = entry->cache_info.column_projection_for(ids, scan_source_names(op));
   if (projection.empty()) { return {}; }
 
   std::vector<cudf::data_type> result;
@@ -303,17 +618,27 @@ std::vector<cudf::data_type> scan_physical_schema(duckdb::LogicalGet& op,
     auto const native  = sirius::get_cudf_type(logical);
     if (!native) { return {}; }
     result.push_back(*native);
-    if (!sirius::is_narrowable_numeric_type(logical)) { continue; }
+    bool const dictionary_candidate =
+      native->id() == cudf::type_id::STRING && dictionary_carrier_on;
+    bool const numeric_candidate =
+      compressed_materialization_on && sirius::is_narrowable_numeric_type(logical);
+    if (!numeric_candidate && !dictionary_candidate) { continue; }
 
-    std::size_t ids_position = output_idx;
-    if (!op.projection_ids.empty()) {
-      if (output_idx >= op.projection_ids.size()) { continue; }
-      ids_position = op.projection_ids[output_idx];
+    auto const ids_position = scan_ids_position(op, output_idx, ids.size());
+    if (!ids_position) { continue; }
+
+    if (dictionary_candidate) {
+      if (!scan_filters_column(op, *ids_position) &&
+          sirius::scan_manager::pinned_column_dictionary_carriable(
+            *entry, projection[*ids_position], sirius::dictionary_carrier_max_keys_bytes)) {
+        carry_as_dictionary(result.back(), output_idx, ids[*ids_position]);
+        changed = true;
+      }
+      continue;
     }
-    if (ids_position >= ids.size()) { continue; }
 
-    auto const target =
-      sirius::scan_manager::pinned_column_narrow_carrier(*entry, projection[ids_position], *native);
+    auto const target = sirius::scan_manager::pinned_column_narrow_carrier(
+      *entry, projection[*ids_position], *native);
     if (!target) { continue; }
     result.back() = *target;
     changed       = true;
@@ -384,8 +709,35 @@ op::scan::pre_capture_result registered_iceberg_decline_reason(duckdb::LogicalGe
                                                    context,
                                                    result.cost.delete_preparation_time_us,
                                                    result.inventory,
+                                                   result.row_lineage,
                                                    provenance.injections.iceberg_discovery);
   return result;
+}
+
+sirius::op::scan::scan_contract_id sirius_physical_plan_generator::allocate_stream_contract(
+  duckdb::LogicalGet& op, duckdb::vector<duckdb::ColumnIndex> column_ids, std::string profile)
+{
+  auto view = std::make_shared<sirius::op::scan::bound_read_view const>(
+    sirius::op::scan::capture_bound_read_view(op, context));
+  sirius::op::scan::column_requirements columns;
+  columns.column_ids = std::move(column_ids);
+  sirius::op::scan::materializer_contract_identity materializer{
+    sirius::op::scan::materializer_kind::stream, std::move(profile)};
+  auto const contract_id =
+    sirius::op::scan::allocate_scan_contract(*read_views,
+                                             contract_provenance.window_id,
+                                             contract_provenance.finalize_generation,
+                                             next_scan_node_id++,
+                                             std::move(view),
+                                             std::move(columns),
+                                             {},
+                                             std::move(materializer),
+                                             op.returned_types,
+                                             op.table_index.index);
+  sirius::op::scan::certification_result result;
+  result.verdict = sirius::op::scan::eligibility_verdict::supported;
+  read_views->record_verdict(contract_id, result);
+  return contract_id;
 }
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
@@ -409,26 +761,7 @@ sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet&
       static_cast<unsigned long long>(column_ids.size()));
   }
 
-  auto view = std::make_shared<sirius::op::scan::bound_read_view const>(
-    sirius::op::scan::capture_bound_read_view(op, context));
-  sirius::op::scan::column_requirements columns;
-  columns.column_ids = op.GetColumnIds();
-  sirius::op::scan::materializer_contract_identity materializer{
-    sirius::op::scan::materializer_kind::stream, "sirius.stream.v1"};
-  auto const contract_id =
-    sirius::op::scan::allocate_scan_contract(*read_views,
-                                             contract_provenance.window_id,
-                                             contract_provenance.finalize_generation,
-                                             next_scan_node_id++,
-                                             std::move(view),
-                                             std::move(columns),
-                                             {},
-                                             std::move(materializer),
-                                             op.returned_types,
-                                             op.table_index.index);
-  sirius::op::scan::certification_result stream_result;
-  stream_result.verdict = sirius::op::scan::eligibility_verdict::supported;
-  read_views->record_verdict(contract_id, stream_result);
+  auto const contract_id = allocate_stream_contract(op, op.GetColumnIds(), "sirius.stream.v1");
   auto source =
     duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(binding.types,
                                                                     op.EstimateCardinality(context),
@@ -437,9 +770,69 @@ sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet&
                                                                     read_views,
                                                                     contract_id);
 
+  // GPU admission sizes the stream from the declared count; the cardinality above is one row
+  // for a stream that declared none.
+  source->set_declared_rows(binding.estimated_rows);
+
   // Plan owns op; catalog.built back-pointer for session registration.
   catalog->set_built(bind->stream_id, source.get());
   return source;
+}
+
+duckdb::unique_ptr<sirius::op::sirius_physical_operator>
+sirius_physical_plan_generator::create_generator_plan(duckdb::LogicalGet& op)
+{
+  auto const* bind =
+    dynamic_cast<sirius::op::scan::generator::GenerateFunctionData const*>(op.bind_data.get());
+  if (bind == nullptr) {
+    throw duckdb::InternalException("sirius_generate is missing its generator bind data");
+  }
+  auto const& spec = bind->spec;
+
+  if (op.returned_types.size() != spec.columns.size()) {
+    throw duckdb::InternalException("sirius_generate: bound schema disagrees with its spec");
+  }
+  // The binder lists only the columns the query references, even with projection pushdown
+  // off. The source generates exactly those, in that order; each keeps the values it has in the
+  // full spec because it is drawn with its index in the spec.
+  auto column_ids = op.GetColumnIds();
+  if (column_ids.empty()) {
+    // Nothing is referenced and no output type is resolved yet (LogicalGet::ResolveTypes would
+    // name column 0): only the row count matters, so generate the cheapest column.
+    std::size_t narrowest = 0;
+    for (std::size_t column = 1; column < spec.columns.size(); ++column) {
+      if (sirius::op::scan::generator::estimated_row_bytes(spec, {column}) <
+          sirius::op::scan::generator::estimated_row_bytes(spec, {narrowest})) {
+        narrowest = column;
+      }
+    }
+    column_ids.emplace_back(narrowest);
+  }
+  std::vector<std::size_t> output_columns;
+  duckdb::vector<duckdb::LogicalType> output_types;
+  output_columns.reserve(column_ids.size());
+  for (auto const& column_id : column_ids) {
+    if (column_id.IsVirtualColumn()) {
+      throw duckdb::NotImplementedException("sirius_generate has no virtual columns");
+    }
+    auto const column = column_id.GetPrimaryIndex();
+    if (column >= spec.columns.size()) {
+      throw duckdb::InternalException("sirius_generate: column index is outside its spec");
+    }
+    output_columns.push_back(column);
+    output_types.push_back(op.returned_types[column]);
+  }
+
+  // The generator reuses the stream materializer kind; the profile tells the two apart.
+  auto const contract_id = allocate_stream_contract(op, column_ids, "sirius.generate.v1");
+  // Exact: bind rejected a product that overflows.
+  return duckdb::make_uniq<sirius::op::sirius_physical_generator>(
+    sirius::from_duckdb_vec(output_types),
+    spec,
+    std::move(output_columns),
+    spec.num_batches * spec.rows_per_batch,
+    read_views,
+    contract_id);
 }
 
 duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> extract_unpushed_scan_filters(
@@ -514,8 +907,8 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
 
   // An iceberg table's data files are parquet, and `iceberg_scan` binds them into the same
   // MultiFileBindData `read_parquet` uses, so the parquet ingestible reads them as-is; the
-  // iceberg ingestible then applies positional deletes and deletion vectors to each decoded
-  // batch. Equality deletes are not applied yet, and reading a table that has them as plain
+  // iceberg ingestible then applies positional deletes, deletion vectors and planned equality
+  // deletes to each decoded batch. Reading a table whose deletes could not be planned as plain
   // parquet would silently return rows the table logically deleted — so refuse here, where
   // NotImplementedException is the established CPU-fallback signal.
   //
@@ -534,12 +927,13 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
                         : nullptr;
 
   // Resolved once for this plan against the connection being planned for, so the parquet
-  // identity probe and the residency gate below cannot disagree about whether narrowing is on.
+  // identity probe and the residency gate below cannot disagree about which carriers are on.
   bool const compressed_materialization_on = duckdb::compressed_materialization_enabled(context);
+  bool const dictionary_carrier_on         = duckdb::dictionary_carrier_enabled(context);
 
   // One pinned-entry probe per scan: the compressed-materialization residency gate and
   // the seq_scan MVCC cache-or-CPU guard below share the result. The parquet identity
-  // feeds only the gate, so its file resolution runs only when the feature is on.
+  // feeds only the gate, so its file resolution runs only when a carrier setting is on.
   // Both probes are OWNING: the shared_ptr holds the entry alive across the guards below, so a
   // concurrent UNPIN on another connection cannot invalidate it mid-check. `pinned` is the
   // shared raw view over whichever probe matched.
@@ -585,7 +979,8 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
         serves_insert_deltas = true;
       }
     }
-  } else if (!marked_decline && sirius_state && compressed_materialization_on) {
+  } else if (!marked_decline && sirius_state &&
+             (compressed_materialization_on || dictionary_carrier_on)) {
     auto const files = resolve_parquet_scan_file_paths(
       op.function.GetName().GetIdentifierName(), op.bind_data.get(), op.parameters);
     if (!files.empty()) {
@@ -594,11 +989,21 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     }
   }
 
-  auto physical_types = scan_physical_schema(op,
+  auto physical_types            = scan_physical_schema(op,
                                              sirius_state.get(),
                                              compressed_materialization_on,
+                                             dictionary_carrier_on,
                                              column_ids,
                                              serves_insert_deltas ? nullptr : pinned);
+  bool source_dictionary_sidecar = false;
+  if (physical_types.empty() && pinned == nullptr && !marked_decline && sirius_state &&
+      dictionary_carrier_on) {
+    auto const eligible = source_dictionary_columns(context, op, column_ids);
+    if (!eligible.empty()) {
+      physical_types            = source_dictionary_schema(op, column_ids, eligible);
+      source_dictionary_sidecar = !physical_types.empty();
+    }
+  }
 
   if (!op.children.empty()) {
     throw duckdb::NotImplementedException("Table Input Output functions are not supported yet");
@@ -612,6 +1017,11 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   // STREAMING_SOURCE leaf: fragment-declared repo + senders, not a file scan.
   if (op.function.GetName() == sirius::exec::kStreamSourceFunctionName) {
     return create_streaming_source_plan(op);
+  }
+
+  // GENERATOR leaf: synthetic data produced on the GPU from the bound spec, not a file scan.
+  if (op.function.GetName() == sirius::op::scan::generator::kGenerateFunctionName) {
+    return create_generator_plan(op);
   }
 
   // Plan-time probe for the duckdb-native seq_scan path: strings at/over
@@ -927,13 +1337,17 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       } else {
         combined = std::move(select_list[0]);
       }
-      filter =
+      auto unpushed =
         duckdb::make_uniq<sirius::op::sirius_physical_filter>(sirius::from_duckdb_vec(filter_types),
                                                               sirius::ast::from_duckdb(*combined),
                                                               op.estimated_cardinality);
+      // These are table filters of the scan, which DuckDB runs in an order of its own.
+      unpushed->is_filter_set = true;
+      filter                  = std::move(unpushed);
     }
   }
   op.ResolveOperatorTypes();
+  auto source_names = scan_source_names(op);
   // create the table scan node
   if (!op.function.projection_pushdown) {
     // function does not support projection pushdown
@@ -944,7 +1358,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       sirius::from_duckdb_vec(op.returned_types),
       column_ids,
       duckdb::vector<duckdb::column_t>(),
-      duckdb::IdentifiersToStrings(op.names),
+      std::move(source_names),
       std::move(table_filters),
       op.estimated_cardinality,
       std::move(op.extra_info),
@@ -952,7 +1366,8 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       std::move(op.virtual_columns),
       projected_output_count,
       op.returned_types);
-    node->named_parameters             = std::move(op.named_parameters);
+    node->named_parameters = std::move(op.named_parameters);
+    planned_scan_sources.insert_or_assign(node.get(), &op);
     node->read_views                   = read_views;
     node->scan_node_id                 = next_scan_node_id++;
     node->table_index                  = op.table_index.index;
@@ -962,6 +1377,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     node->delete_preparation_time_us   = pre_capture.cost.delete_preparation_time_us;
     node->pre_declined                 = marked_decline;
     node->delete_inventory             = std::move(pre_capture.inventory);
+    node->row_lineage                  = std::move(pre_capture.row_lineage);
     // first check if an additional projection is necessary
     if (column_ids.size() == op.returned_types.size()) {
       bool projection_necessary = false;
@@ -1020,7 +1436,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     scan_returned_types(op.returned_types, column_ids),
     column_ids,
     duckdb::vector<std::size_t>(op.projection_ids.begin(), op.projection_ids.end()),
-    duckdb::IdentifiersToStrings(op.names),
+    std::move(source_names),
     std::move(table_filters),
     op.estimated_cardinality,
     std::move(op.extra_info),
@@ -1032,12 +1448,14 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     node->set_physical_types(std::move(physical_types));
     node->sidecar_from_gpu_tier_pin =
       pinned != nullptr && pinned->tier == cucascade::memory::Tier::GPU;
+    node->sidecar_from_source_dictionaries = source_dictionary_sidecar;
     if (sirius_state) {
       sirius_state->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::scan_sidecar_installed);
     }
   }
-  node->named_parameters             = std::move(op.named_parameters);
+  node->named_parameters = std::move(op.named_parameters);
+  planned_scan_sources.insert_or_assign(node.get(), &op);
   node->read_views                   = read_views;
   node->scan_node_id                 = next_scan_node_id++;
   node->table_index                  = op.table_index.index;
@@ -1047,6 +1465,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   node->delete_preparation_time_us   = pre_capture.cost.delete_preparation_time_us;
   node->pre_declined                 = marked_decline;
   node->delete_inventory             = std::move(pre_capture.inventory);
+  node->row_lineage                  = std::move(pre_capture.row_lineage);
   if (filter) {
     filter->children.push_back(std::move(node));
     return filter;

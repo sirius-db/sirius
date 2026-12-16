@@ -20,6 +20,7 @@
 #include "log/logging.hpp"
 #include "op/scan/duckdb_native_metadata.hpp"
 #include "op/scan/dynamic_filter_merge.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_reference_cache.hpp"
 #include "planner/duckdb_host.hpp"
@@ -56,7 +57,9 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
+#include <typeinfo>
 #include <unordered_set>
 
 extern "C" int32_t duckdb_extension_parquet_describe(duckdb_extension_descriptor*);
@@ -133,6 +136,28 @@ op::scan::certification_result supported_parquet(op::scan::bound_table_scan cons
   return result;
 }
 
+// DuckDB's own Parquet functions. A schema given to the function that identifies its columns
+// by name maps each of them onto the file's column of that name, which need not be the name the
+// schema gives the column. The scan would read the files by the schema's own names, so it does
+// not take such a read.
+op::scan::certification_result supported_duckdb_parquet(op::scan::bound_table_scan const& contract,
+                                                        op::sirius_physical_table_scan const& scan,
+                                                        duckdb::ClientContext& context,
+                                                        scan_contract_provenance& provenance)
+{
+  if (auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(scan.bind_data.get());
+      bind && !bind->reader_bind.schema.empty() &&
+      bind->reader_bind.mapping == duckdb::MultiFileColumnMappingMode::BY_NAME) {
+    op::scan::certification_result result;
+    result.verdict = op::scan::eligibility_verdict::unsupported;
+    result.reason  = op::scan::verdict_reason::interface_unavailable;
+    result.reason_text =
+      "a Parquet scan with a schema that maps columns by name is not read on the GPU";
+    return result;
+  }
+  return supported_parquet(contract, scan, context, provenance);
+}
+
 op::scan::certification_result supported_iceberg(op::scan::bound_table_scan const& contract,
                                                  op::sirius_physical_table_scan const& scan,
                                                  duckdb::ClientContext& context,
@@ -150,6 +175,28 @@ op::scan::certification_result supported_iceberg(op::scan::bound_table_scan cons
   }
   result.later_checks |= op::scan::check_bit(op::scan::later_check::schema_per_file);
   return result;
+}
+
+// A path scan carries no function_info, like the registered function. A catalog table's scan
+// carries the extension's scan info: accept that type only, and only on a binding the extension
+// reports as a catalog table. Lookup calls this after the callbacks matched the reference
+// definition, so get_bind_info is the extension's.
+//
+// This is the whole guarantee (see connector::verify_binding): the info's type and the kind of
+// binding it sits on. Two catalog tables carry info of the same type, and nothing here tells
+// one from the other. That is sound because the GPU path takes nothing from the info: the
+// table, its UUID, snapshot, schema and files all come from the bind data, through
+// get_table_entry, get_bind_info and the delete inventory, none of which is handed the info.
+bool verify_iceberg_binding(duckdb::BaseTableFunction const& function,
+                            duckdb::FunctionData const* bind,
+                            duckdb::ClientContext& context)
+{
+  if (!function.function_info) return true;
+  if (!function.get_bind_info || !bind) return false;
+  auto const& info = *function.function_info;
+  if (std::string_view(typeid(info).name()) != "N6duckdb15IcebergScanInfoE") return false;
+  duckdb::TableFunctionGetBindInfoInput input(context, const_cast<duckdb::FunctionData*>(bind));
+  return function.get_bind_info(input).type == duckdb::ScanType::TABLE;
 }
 
 op::scan::certification_result supported_native(op::scan::bound_table_scan const&,
@@ -290,7 +337,7 @@ connector make_parquet_scan_connector()
           .selector_outside_bind_data = false,
           .decline_reason             = nullptr,
           .provider                   = std::nullopt,
-          .certify                    = supported_parquet};
+          .certify                    = supported_duckdb_parquet};
 }
 
 connector make_read_parquet_connector()
@@ -306,7 +353,7 @@ connector make_read_parquet_connector()
           .selector_outside_bind_data = false,
           .decline_reason             = nullptr,
           .provider                   = std::nullopt,
-          .certify                    = supported_parquet};
+          .certify                    = supported_duckdb_parquet};
 }
 
 connector make_sirius_read_parquet_connector()
@@ -338,7 +385,8 @@ connector make_iceberg_scan_connector()
           .selector_outside_bind_data = true,
           .decline_reason             = registered_iceberg_decline_reason,
           .provider                   = std::nullopt,
-          .certify                    = supported_iceberg};
+          .certify                    = supported_iceberg,
+          .verify_binding             = verify_iceberg_binding};
 }
 
 connector make_sirius_stream_source_connector()
@@ -357,12 +405,31 @@ connector make_sirius_stream_source_connector()
           .certify                    = nullptr};
 }
 
-std::array<connector, 6> const entries{make_seq_scan_connector(),
+// No bytes are read and the table function's CPU body only throws, so the generator shares the
+// stream source's byte class and replay veto.
+connector make_sirius_generate_connector()
+{
+  return {.function_name              = op::scan::generator::kGenerateFunctionName,
+          .kind                       = kind::generator,
+          .registry_profile           = "sirius.generate.v1",
+          .bind_data_matches          = matches_bind<op::scan::generator::GenerateFunctionData>,
+          .lower                      = nullptr,
+          .filter_mode                = mode::MEMBERSHIP_MASKS_ONLY,
+          .byte_source                = bytes::stream,
+          .permits_cpu_replay         = false,
+          .selector_outside_bind_data = false,
+          .decline_reason             = nullptr,
+          .provider                   = std::nullopt,
+          .certify                    = nullptr};
+}
+
+std::array<connector, 7> const entries{make_seq_scan_connector(),
                                        make_parquet_scan_connector(),
                                        make_read_parquet_connector(),
                                        make_sirius_read_parquet_connector(),
                                        make_iceberg_scan_connector(),
-                                       make_sirius_stream_source_connector()};
+                                       make_sirius_stream_source_connector(),
+                                       make_sirius_generate_connector()};
 
 duckdb::vector<duckdb::TableFunction> copy_functions(duckdb::TableFunctionSet const& functions)
 {
@@ -485,6 +552,8 @@ duckdb::vector<duckdb::TableFunction> reference_functions(std::string const& nam
   }
   if (name == "sirius_read_parquet") return {duckdb::GetSiriusReadParquetFunction()};
   if (name == "sirius_stream_source") return {exec::get_stream_source_function()};
+  if (name == op::scan::generator::kGenerateFunctionName)
+    return {op::scan::generator::get_generate_function()};
   // Iceberg is initialized at extension load, never during a planning lookup.
   return {};
 }
@@ -518,6 +587,7 @@ struct verified_callbacks {
                     reference.pushdown_expression,
                     reference.get_partition_data,
                     reference.get_bind_info,
+                    reference.get_table_entry,
                     reference.projection_expression_pushdown,
                     reference.get_multi_file_reader,
                     reference.supports_pushdown_type,
@@ -555,6 +625,7 @@ struct verified_callbacks {
                                                        candidate.pushdown_expression,
                                                        candidate.get_partition_data,
                                                        candidate.get_bind_info,
+                                                       candidate.get_table_entry,
                                                        candidate.projection_expression_pushdown,
                                                        candidate.get_multi_file_reader,
                                                        candidate.supports_pushdown_type,
@@ -812,13 +883,15 @@ lookup_outcome lookup_connector_classified_impl(Function const& function,
       }
       return {nullptr, lookup_decline::no_trusted_reference};
     }
-    if (entry.verify_binding && !entry.verify_binding(function, bind, context))
-      return {nullptr, lookup_decline::bind_data_mismatch};
     for (auto const& reference : references) {
       verified_callbacks const callbacks(reference);
       if (!callbacks.matches(function, 0, entry.verify_binding != nullptr)) continue;
       for (auto const& registered : catalog_entry->functions.functions) {
-        if (callbacks.matches(*registered)) return {&entry, lookup_decline::none};
+        if (!callbacks.matches(*registered)) continue;
+        // The hook may call the candidate's callbacks: they are the trusted ones by now.
+        if (entry.verify_binding && !entry.verify_binding(function, bind, context))
+          return {nullptr, lookup_decline::bind_data_mismatch};
+        return {&entry, lookup_decline::none};
       }
     }
     return {nullptr, lookup_decline::callback_mismatch};

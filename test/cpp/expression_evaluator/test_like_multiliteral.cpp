@@ -24,6 +24,7 @@
 //   4. the host launcher contract — only the classifier can construct a kernel pattern.
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 
 // sirius
 #include <expression_evaluator/like_multiliteral.hpp>
@@ -76,7 +77,7 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& rows,
     offsets[i + 1] = static_cast<int64_t>(chars.size());
   }
 
-  rmm::device_buffer chars_buf(chars.data(), chars.size(), stream, mr);
+  auto chars_buf = sirius::copy_column_data_buffer(chars.data(), chars.size(), stream, mr);
   std::unique_ptr<cudf::column> offsets_col;
   if (int64_offsets) {
     offsets_col = cudf::make_numeric_column(
@@ -119,8 +120,11 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& rows,
                     stream.get());
   }
 
-  auto col = cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), null_count, std::move(mask_buf));
+  auto col = cudf::make_strings_column(n,
+                                       std::move(offsets_col),
+                                       sirius::strings_data_buffer(std::move(chars_buf)),
+                                       null_count,
+                                       std::move(mask_buf));
   stream.sync();  // host vectors go out of scope
   return col;
 }

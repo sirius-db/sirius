@@ -71,8 +71,9 @@ file(GLOB LIB_FILES "${SOURCE_PATH}/lib/libnvrtc_static.a"
 file(INSTALL ${LIB_FILES} DESTINATION "${CURRENT_PACKAGES_DIR}/lib")
 
 # Custom config: expose nvrtc::nvrtc_static. Static NVRTC also requires
-# nvptxcompiler_static (from the CUDA toolkit, not this archive) plus system
-# libs; declare them as interface link dependencies so consumers link correctly.
+# nvptxcompiler_static (from the nvptxcompiler port, which says why not from the
+# CUDA toolkit) plus system libs; declare them as interface link dependencies so
+# consumers link correctly.
 file(
   WRITE "${CURRENT_PACKAGES_DIR}/share/nvrtc/nvrtc-config.cmake"
   "
@@ -88,6 +89,7 @@ endif()
 
 include(CMakeFindDependencyMacro)
 find_dependency(CUDAToolkit)
+find_dependency(nvptxcompiler CONFIG)
 
 if(NOT TARGET nvrtc::nvrtc_builtins_static)
     add_library(nvrtc::nvrtc_builtins_static STATIC IMPORTED)
@@ -100,10 +102,10 @@ if(NOT TARGET nvrtc::nvrtc_static)
     set_target_properties(nvrtc::nvrtc_static PROPERTIES
         IMPORTED_LOCATION \"\${nvrtc_LIBRARY_DIR}/libnvrtc_static.a\"
         INTERFACE_INCLUDE_DIRECTORIES \"\${nvrtc_INCLUDE_DIR}\")
-    # nvrtc_static -> nvrtc-builtins_static -> nvptxcompiler_static (toolkit).
+    # nvrtc_static -> nvrtc-builtins_static -> nvptxcompiler_static.
     set_property(TARGET nvrtc::nvrtc_static PROPERTY INTERFACE_LINK_LIBRARIES
         nvrtc::nvrtc_builtins_static
-        CUDA::nvptxcompiler_static
+        nvptxcompiler::nvptxcompiler_static
         \${CMAKE_DL_LIBS}
         Threads::Threads)
 endif()

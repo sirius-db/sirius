@@ -57,8 +57,9 @@ class gpu_partition_impl {
    * @param stream CUDA stream used for device memory operations and kernel launches.
    * @param memory_space The memory space used to allocate memory for the output data batch.
    * @param seed Murmur3 seed. Two partitionings applied in sequence (an exchange routing rows to
-   *        ranks, then PARTITION inside each rank) must use different seeds: with the same seed,
-   *        rows reaching one rank share their hash modulo the rank count, leaving buckets empty.
+   *        workers, then PARTITION inside each worker) must use different seeds: with the same
+   *        seed, rows reaching one worker share their hash modulo the worker count, leaving
+   *        buckets empty.
    * @param preserve_input_order Whether a batch whose single key is ascending keeps its row order
    * within each partition. Every key lands in the same partition either way.
    *

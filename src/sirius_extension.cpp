@@ -14,37 +14,18 @@
  * limitations under the License.
  */
 
-#include "config.hpp"
-#include "duckdb/common/file_system.hpp"
-#include "duckdb/common/open_file_info.hpp"
-#include "duckdb/main/database.hpp"
-#include "exchange/exchange_runtime.hpp"
-#include "expression_evaluator/expression_evaluator_strategy.hpp"
-#include "telemetry/nvtx.hpp"
-
-#include <rmm/cuda_device.hpp>
-#include <rmm/cuda_stream.hpp>
-
-#include <absl/cleanup/cleanup.h>
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
-#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
-
-// Forward-declare CUDA profiler API functions (linked via libcudart).
-extern "C" int cudaProfilerStart();
-extern "C" int cudaProfilerStop();
 #include "compression/plan_utils.hpp"
 #include "compression/spill_compression.hpp"
+#include "config.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/assert.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -55,6 +36,7 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
@@ -71,9 +53,14 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/storage/single_file_block_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "exchange/exchange_runtime.hpp"
+#include "exchange/worker_control.hpp"
+#include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
+#include "telemetry/nvtx.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
@@ -81,6 +68,17 @@ extern "C" int cudaProfilerStop();
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+
+#include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream.hpp>
+
+#include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/data_batch.hpp>
+#include <cucascade/memory/common.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
+#include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <array>
 #include <chrono>
@@ -90,24 +88,33 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "exec/stream_plan_bindings.hpp"
+#include "exec/thread_util.hpp"
 #include "helper/type_conversions.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "io/s3/sirius_httpfs.hpp"  // sirius::io::s3::sirius_httpfs
 #include "late_mat/column_origin.hpp"
 #include "late_mat/pin_uniqueness.hpp"
 #include "log/logging.hpp"
+#include "op/discard_copy_function.hpp"
 #include "op/result/host_table_chunk_reader.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "pin_table.hpp"
+#include "profiler_functions.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/duckdb.hpp"
+#include "sirius_config.hpp"
 #include "sirius_context.hpp"
 #include "sirius_interface.hpp"
 #include "sirius_registration.hpp"
 #include "sirius_sql_rewrite.hpp"
+
+#ifdef SIRIUS_WITH_MELD_UNITS
+#include "meld/meld_units_pass.hpp"
+#endif
 #include "util/segfault_backtrace.hpp"
 #include "vss/cuvs_index_cache.hpp"
 #include "vss/distance_metric.hpp"
@@ -145,7 +152,14 @@ bool test_options_enabled() noexcept
   return value != nullptr && std::string_view{value} == "1";
 }
 
-enum class option_visibility { user, internal };
+/// Whether this build registers the settings and functions of distributed execution. A released
+/// extension (SIRIUS_DISTRIBUTION_DEFAULTS) does not: distributed Sirius runs from a source build.
+bool distributed_options_enabled() noexcept
+{
+  return sirius::distributed_config::default_register_options;
+}
+
+enum class option_visibility { user, internal, distributed };
 
 template <typename... Args>
 void add_sirius_option(DBConfig& config,
@@ -155,6 +169,7 @@ void add_sirius_option(DBConfig& config,
                        Args&&... args)
 {
   if (visibility == option_visibility::internal && !test_options_enabled()) { return; }
+  if (visibility == option_visibility::distributed && !distributed_options_enabled()) { return; }
   if (visibility == option_visibility::internal) { description = "TEST ONLY: " + description; }
   config.AddExtensionOption(Identifier(name), description, std::forward<Args>(args)...);
 }
@@ -282,15 +297,21 @@ unique_ptr<FunctionData> SiriusReadParquetBind(ClientContext& context,
     sirius_ctx->throw_runtime_unavailable();
   }
 
+  std::optional<sirius::scan_manager::sirius_scan_manager::s3_config_snapshot> planned;
   if (sirius::io::s3::is_s3_path(uri)) {
     auto s3_config = sirius::io::s3::resolve_duckdb_s3_secret(
       context, uri, sirius_ctx->get_config().get_scan_manager_config().object_store);
-    sirius_ctx->get_scan_manager().install_s3_config(uri, std::move(s3_config));
+    planned = sirius_ctx->get_scan_manager().install_s3_config(uri, std::move(s3_config));
+  }
+  if (auto const counters = sirius_ctx->physical_counters();
+      counters->track_units && counters->s3_config_installed_for_testing) {
+    counters->s3_config_installed_for_testing(uri);
   }
 
-  auto bind_result = sirius_ctx->get_scan_manager().describe_parquet(uri);
-  return_types     = std::move(bind_result.return_types);
-  names            = StringsToIdentifiers(bind_result.names);
+  auto bind_result =
+    sirius_ctx->get_scan_manager().describe_parquet(uri, planned ? &*planned : nullptr);
+  return_types = std::move(bind_result.return_types);
+  names        = StringsToIdentifiers(bind_result.names);
   return make_uniq<SiriusReadParquetBindData>(
     uri, bind_result.total_num_rows, return_types, IdentifiersToStrings(names));
 }
@@ -574,7 +595,6 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
     sirius::transparent::late_failure_trace failure_trace;
     bool non_rollbackable_state = false;
     std::shared_ptr<sirius::op::scan::test_injections const> injections;
-    auto lease_release = duckdb::SiriusContext::StandaloneQueryScope::lease_release_result{};
 
     // The execution window: fresh plan extraction, Sirius physical plan
     // generation, execution and mandatory cleanup all happen inside one scope
@@ -635,23 +655,21 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       // exit may skip it; a non-std exception is handled by the window's
       // destructor backstop.
       if (window) {
-        injections = window->injections();
-        failure    = window->failure();
-        if (gpu_failed) failure_trace.cause = failure.cause;
+        injections             = window->injections();
         non_rollbackable_state = window->non_rollbackable_state();
-        if (gpu_failed && sirius_ctx) sirius_ctx->record_late_failure(failure.cause);
-        window->finish();
-        lease_release = window->lease_release();
+        if (gpu_failed) {
+          failure_trace.cause = window->failure().cause;
+          if (sirius_ctx) sirius_ctx->record_late_failure(*failure_trace.cause);
+        }
+        failure = std::move(*window).finish().failure().value_or(failure);
         window.reset();
+      } else if (gpu_failed && sirius_ctx) {
+        sirius_ctx->record_late_failure(failure.cause);
       }
     }
 
     if (gpu_failed) {
       failure_trace.cause = failure.cause;
-      if (lease_release.state ==
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered &&
-          sirius_ctx)
-        sirius_ctx->record_late_failure(failure.cause);
       // Cancellation is never a fallback candidate; a pre-existing-unavailable
       // error on an S3 query keeps its stable typed message (no CPU fallback
       // exists for S3, so the S3 rewrite inside the fallback helper must not
@@ -661,6 +679,11 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
           sirius::references_sirius_owned_s3_parquet(data.cpu_fallback_query)) {
         gpu_error.Throw();
       }
+      // A discard COPY measures or checks the GPU run. This function's only fallback reruns the
+      // SQL on DuckDB, so a statement that holds one is not answered that way, whether its plan
+      // or its run failed.
+      sirius::transparent::require_non_discard_cpu_replay(data.source_policy,
+                                                          gpu_error.RawMessage());
       if (!duckdb_fallback_enabled(context)) {
         // Match transparent execution: keep ordinary types, but do not let a GPU
         // INTERNAL/FATAL error invalidate the database.
@@ -674,17 +697,9 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       // retains its existing SQL-text check as an additional S3 signal.
       sirius::transparent::require_cpu_replay(data.source_policy, "", gpu_error.RawMessage());
       if (sirius_ctx) { sirius_ctx->before_cpu_replay_for_testing(context); }
-      if (lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::released &&
-          lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered) {
-        if (sirius_ctx) { sirius_ctx->record_lease_held_at_replay(); }
-        throw std::runtime_error(
-          "SiriusExecuteQuery error: checkpoint-lease cleanup did not complete before CPU replay");
-      }
       // The retained helper also vetoes S3 mentioned only in SQL text (for example
       // an unused CTE omitted from the bound plan). Count replay only after this
-      // final source guard; keep its existing position after the lease check.
+      // final source guard and successful retirement of any window opened for this attempt.
       sirius::transparent::require_s3_cpu_replay(
         data.source_policy, data.cpu_fallback_query, gpu_error.RawMessage());
       D_ASSERT(!gstate.res && !gstate.finished);
@@ -752,16 +767,6 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
   plan->ResolveOperatorTypes();
 
   return plan;
-}
-
-static unique_ptr<FunctionData> ProfilerBind(ClientContext& context,
-                                             TableFunctionBindInput& input,
-                                             vector<LogicalType>& return_types,
-                                             vector<Identifier>& names)
-{
-  return_types.push_back(LogicalType::BOOLEAN);
-  names.push_back("ok");
-  return nullptr;
 }
 
 struct PinTableArgs {
@@ -994,6 +999,45 @@ std::unique_ptr<sirius::op::scan::duckdb_native_ingestible_table_info> build_duc
 
 }  // namespace
 
+// DuckDB stores these settings in the client context; NULL leaves the engine's limit in force.
+static void SetParquetFooterStatisticsReadLimit(ClientContext& /*context*/,
+                                                SetScope /*scope*/,
+                                                Value& parameter)
+{
+  if (!parameter.IsNull() && parameter.GetValue<int64_t>() < -1) {
+    throw InvalidInputException(
+      "A footer-statistics read limit is -1 (no limit), 0 (cached statistics only) or the most "
+      "footers to read for one scan; got %s",
+      parameter.ToString());
+  }
+}
+
+// Session-only: a GLOBAL value could be reset away, and DuckDB then calls the option unrecognized.
+static void add_footer_read_limit_option(DBConfig& config, char const* name, char const* files)
+{
+  ExtensionOption option(
+    StringUtil::Format(
+      "The most footers of %s files parquet_footer_statistics reads for one scan; a scan that "
+      "needs more is planned without them. -1: no limit, 0: cached statistics only, NULL: "
+      "sirius.operator_params.%s",
+      files,
+      name),
+    LogicalType::BIGINT,
+    SetParquetFooterStatisticsReadLimit,
+    Value(LogicalType::BIGINT),
+    SetScope::SESSION,
+    /*is_debug=*/false,
+    /*is_deprecated=*/false);
+  option.supports_global = false;
+  config.AddExtensionOption(name, std::move(option));
+  // DuckDB keeps no value for a NULL default; reading the option then fails. Store the NULL.
+  optional_ptr<const ConfigurationOption> builtin;
+  auto const index = config.TryGetSettingIndex(name, builtin);
+  if (index.IsValid() && !config.user_settings.IsSet(index.GetIndex())) {
+    config.SetOption(index.GetIndex(), Value(LogicalType::BIGINT));
+  }
+}
+
 static bool parquet_footer_statistics_enabled(ClientContext& context)
 {
   Value setting;
@@ -1152,6 +1196,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
   // windows.
   duckdb::SiriusContext::StandaloneQueryScope window(
     *sirius_ctx, context, "pin_table", sirius::exec::query_admission::access::maintenance);
+  auto const query_id = window.query_id();
   try {
     // The read is driven by sirius::materialize_all_batches (pin_table.cpp), which
     // round-robins the materialized batches across GPU memory spaces. Host pins continue
@@ -1245,7 +1290,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         throw InvalidInputException("pin_table: DuckDB-native pins require a single-file database");
       }
       ingestible = sirius::op::scan::make_ingestible(std::move(info));
-      scan_mgr.acquire_checkpoint_key(window.query_id(), attached_database);
+      scan_mgr.acquire_checkpoint_key(query_id, attached_database);
       ingestible->ensure_metadata_prepared();
       sirius_ctx->observe_native_checkpoint_for_testing(
         context,
@@ -1294,7 +1339,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       // through it.
       if (data.args.tier == "parquet") {
         scan_mgr.pin_parquet_ranges(data.args.name, file_paths, data.args.cols);
-        window.finish();
+        std::move(window).finish();
         output.data[0].Append(Value::BOOLEAN(true));
         output.CheckCardinality(1);
         data.finished = true;
@@ -1594,10 +1639,10 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     output.data[0].Append(Value::BOOLEAN(true));
     output.CheckCardinality(1);
     data.finished = true;
-    window.finish();
+    std::move(window).finish();
   } catch (...) {
     auto error = std::current_exception();
-    sirius_ctx->get_query_lifecycle_registry().report_failure(error, window.query_id());
+    sirius_ctx->get_query_lifecycle_registry().report_failure(error, query_id);
     throw;
   }
 }
@@ -1688,40 +1733,6 @@ void SiriusRegistration::ResetSiriusCacheFunction(ClientContext& context,
     sirius_ctx->reset_caches();
   }
 
-  output.data[0].Append(Value::BOOLEAN(true));
-  output.CheckCardinality(1);
-  data.finished = true;
-}
-
-struct ProfilerFunctionData : public GlobalTableFunctionState {
-  bool finished = false;
-};
-
-static unique_ptr<GlobalTableFunctionState> ProfilerInit(ClientContext& context,
-                                                         TableFunctionInitInput& input)
-{
-  return make_uniq<ProfilerFunctionData>();
-}
-
-static void ProfilerStartFunction(ClientContext& context,
-                                  TableFunctionInput& data_p,
-                                  DataChunk& output)
-{
-  auto& data = data_p.global_state->Cast<ProfilerFunctionData>();
-  if (data.finished) return;
-  cudaProfilerStart();
-  output.data[0].Append(Value::BOOLEAN(true));
-  output.CheckCardinality(1);
-  data.finished = true;
-}
-
-static void ProfilerStopFunction(ClientContext& context,
-                                 TableFunctionInput& data_p,
-                                 DataChunk& output)
-{
-  auto& data = data_p.global_state->Cast<ProfilerFunctionData>();
-  if (data.finished) return;
-  cudaProfilerStop();
   output.data[0].Append(Value::BOOLEAN(true));
   output.CheckCardinality(1);
   data.finished = true;
@@ -2544,6 +2555,10 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   // it wherever Sirius is loaded, not just on the FFI's embedded DuckDB, so a fragment plan binds
   // on the transparent path too.
   sirius::exec::register_stream_source_function(instance);
+  // sirius_generate(...): synthetic data produced on the GPU by the GENERATOR source.
+  sirius::op::scan::generator::register_generate_function(instance);
+  // COPY ... (FORMAT sirius_discard): runs a query and drops its rows.
+  sirius::op::register_discard_copy_function(instance);
 
   auto transaction = CatalogTransaction::GetSystemTransaction(instance);
   auto& catalog    = Catalog::GetSystemCatalog(instance);
@@ -2591,16 +2606,12 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   CreateTableFunctionInfo set_session_label_info(set_session_label);
   catalog.CreateTableFunction(transaction, set_session_label_info);
 
-  // Profiler control functions for nsys --capture-range=cudaProfilerApi
-  TableFunction profiler_start(
-    "profiler_start", {}, ProfilerStartFunction, ProfilerBind, ProfilerInit);
-  CreateTableFunctionInfo profiler_start_info(profiler_start);
-  catalog.CreateTableFunction(transaction, profiler_start_info);
+  // Lets a distributed gateway restart this worker to join a new set of peers.
+  if (distributed_options_enabled()) {
+    sirius::exchange::register_worker_control_functions(instance);
+  }
 
-  TableFunction profiler_stop(
-    "profiler_stop", {}, ProfilerStopFunction, ProfilerBind, ProfilerInit);
-  CreateTableFunctionInfo profiler_stop_info(profiler_stop);
-  catalog.CreateTableFunction(transaction, profiler_stop_info);
+  sirius_duckdb::register_profiler_functions(catalog, transaction);
 
   // pin_table takes either a positional path (parquet) or no positional (duckdb,
   // where 'name' is the catalog table reference) — register both arities as a set.
@@ -2706,7 +2717,7 @@ static void ApplyExpressionEvaluatorStrategy(ClientContext& context,
   if (!sirius::string_to_strategy(value, parsed)) {
     throw InvalidInputException(
       "Invalid expression_evaluator_strategy '%s'. Valid values: materialize, ast_interpret, "
-      "ast_jit",
+      "ast_jit, nvrtc_jit",
       value);
   }
   if (scope == SetScope::GLOBAL)
@@ -2739,6 +2750,16 @@ static void SetEnableRegexJitImpl(ClientContext& context, SetScope scope, Value&
     throw InvalidInputException("enable_regex_jit_impl is a session setting");
   duckdb::session_operator_params(context).enable_regex_jit = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated session enable_regex_jit_impl to {}", BooleanValue::Get(parameter));
+}
+
+static void SetNvrtcJitFuseMultiplyAdd(ClientContext& context, SetScope scope, Value& parameter)
+{
+  if (scope == SetScope::GLOBAL)
+    throw InvalidInputException("nvrtc_jit_fuse_multiply_add is a session setting");
+  duckdb::session_operator_params(context).nvrtc_jit_fuse_multiply_add =
+    BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated session nvrtc_jit_fuse_multiply_add to {}",
+                   BooleanValue::Get(parameter));
 }
 
 static void SetEnableLikeSwarFastpath(ClientContext& /*context*/,
@@ -2809,30 +2830,103 @@ static void SetExchangePeers(ClientContext& context, SetScope scope, Value& para
   get_operator_params(context, scope)->exchange_peers = std::move(peers);
 }
 
+/// StringValue::Get of a NULL is an INTERNAL error, which invalidates the database, and
+/// UBigIntValue::Get of one reads a number that was never set.
+static void refuse_null(char const* name, Value const& parameter)
+{
+  if (parameter.IsNull()) { throw InvalidInputException("%s cannot be NULL: RESET it", name); }
+}
+
 static void SetExchangeHostStaging(ClientContext& context, SetScope scope, Value& parameter)
 {
+  refuse_null("sirius_exchange_host_staging", parameter);
   get_operator_params(context, scope)->exchange_host_staging =
     sirius::exchange::parse_host_staging(StringValue::Get(parameter));
 }
 
-static void SetExchangeRank(ClientContext& context, SetScope scope, Value& parameter)
+static void SetExchangeMnnvl(ClientContext& context, SetScope scope, Value& parameter)
 {
-  auto const rank = UBigIntValue::Get(parameter);
-  if (rank > std::numeric_limits<uint32_t>::max()) {
-    throw InvalidInputException("sirius_exchange_rank %llu does not fit 32 bits", rank);
+  refuse_null("sirius_exchange_mnnvl", parameter);
+  get_operator_params(context, scope)->exchange_mnnvl =
+    sirius::exchange::parse_mnnvl(StringValue::Get(parameter));
+}
+
+static void SetExchangeFrameBytes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_exchange_frame_bytes", parameter);
+  auto const bytes = UBigIntValue::Get(parameter);
+  if (bytes == 0 || bytes % 256 != 0 || bytes > sirius::exchange::max_frame_bytes) {
+    throw InvalidInputException(
+      "sirius_exchange_frame_bytes must be a positive multiple of 256 up to %llu, not %llu",
+      static_cast<unsigned long long>(sirius::exchange::max_frame_bytes),
+      bytes);
   }
-  auto* params       = get_operator_params(context, scope);
-  auto next          = *params;
-  next.exchange_rank = static_cast<uint32_t>(rank);
+  get_operator_params(context, scope)->exchange_frame_bytes = bytes;
+}
+
+/// Parses a frame count setting @p name: 1 to max_ring_frames.
+static uint32_t ring_frames(char const* name, Value& parameter)
+{
+  refuse_null(name, parameter);
+  auto const frames = UBigIntValue::Get(parameter);
+  if (frames == 0 || frames > sirius::exchange::max_ring_frames) {
+    throw InvalidInputException(
+      "%s must be 1 to %u, not %llu", name, sirius::exchange::max_ring_frames, frames);
+  }
+  return static_cast<uint32_t>(frames);
+}
+
+static void SetExchangeSendFrames(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->exchange_send_frames =
+    ring_frames("sirius_exchange_send_frames", parameter);
+}
+
+static void SetExchangeTcpLanes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_exchange_tcp_lanes", parameter);
+  auto const lanes = UBigIntValue::Get(parameter);
+  if (lanes > sirius::exchange::max_tcp_lanes) {
+    throw InvalidInputException("sirius_exchange_tcp_lanes must be 0 (automatic) to %u, not %llu",
+                                sirius::exchange::max_tcp_lanes,
+                                lanes);
+  }
+  get_operator_params(context, scope)->exchange_tcp_lanes = static_cast<uint32_t>(lanes);
+}
+
+static void SetExchangeRecvFramesPerPeer(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->exchange_recv_frames_per_peer =
+    ring_frames("sirius_exchange_recv_frames_per_peer", parameter);
+}
+
+static void SetExchangeWorker(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const worker = UBigIntValue::Get(parameter);
+  if (worker > std::numeric_limits<uint32_t>::max()) {
+    throw InvalidInputException("sirius_exchange_worker %llu does not fit 32 bits", worker);
+  }
+  auto* params         = get_operator_params(context, scope);
+  auto next            = *params;
+  next.exchange_worker = static_cast<uint32_t>(worker);
   // Peers set first: connect now, during session setup, rather than inside the first
-  // distributed query, which would otherwise wait for every peer's process to reach it. The rank
+  // distributed query, which would otherwise wait for every peer's process to reach it. The worker
   // is kept only once that succeeds.
   if (next.distributed()) {
     if (auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
       static_cast<void>(sirius_ctx->get_exchange_service(next));
     }
+  } else if (next.exchange_peers.size() == 1) {
+    // A gateway's only worker connects to no peer, but it has served that gateway: it restarts
+    // before it serves another set of workers, so that their DDL log replays into an empty catalog.
+    sirius::exchange::note_exchange_joined();
   }
-  params->exchange_rank = next.exchange_rank;
+  params->exchange_worker = next.exchange_worker;
+}
+
+static void SetDistributedQueryId(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->distributed_query_id = UBigIntValue::Get(parameter);
 }
 
 static void SetHashPartitionBytes(ClientContext& context, SetScope scope, Value& parameter)
@@ -3080,6 +3174,37 @@ static void SetPinTableUniqueExactMaxBytes(ClientContext& context, SetScope scop
                    params->unique_exact_max_bytes);
 }
 
+/// The value of one of the Iceberg key-bound limits, which have no NULL.
+static uint64_t iceberg_key_bound_limit(Value const& parameter, char const* name)
+{
+  if (parameter.IsNull()) { throw InvalidInputException(std::string(name) + " cannot be NULL"); }
+  return UBigIntValue::Get(parameter);
+}
+
+static void SetIcebergEqualityKeyBoundsMaxBytes(ClientContext& context,
+                                                SetScope scope,
+                                                Value& parameter)
+{
+  get_operator_params(context, scope)->iceberg_equality_key_bounds_max_bytes =
+    iceberg_key_bound_limit(parameter, "iceberg_equality_key_bounds_max_bytes");
+}
+
+static void SetIcebergEqualityKeyBoundsMaxComparisons(ClientContext& context,
+                                                      SetScope scope,
+                                                      Value& parameter)
+{
+  get_operator_params(context, scope)->iceberg_equality_key_bounds_max_comparisons =
+    iceberg_key_bound_limit(parameter, "iceberg_equality_key_bounds_max_comparisons");
+}
+
+static void SetIcebergEqualityKeyBoundMaxLength(ClientContext& context,
+                                                SetScope scope,
+                                                Value& parameter)
+{
+  get_operator_params(context, scope)->iceberg_equality_key_bound_max_length =
+    iceberg_key_bound_limit(parameter, "iceberg_equality_key_bound_max_length");
+}
+
 static void SetEnableRuntimeDistinctBuildProbe(ClientContext& context,
                                                SetScope scope,
                                                Value& parameter)
@@ -3105,6 +3230,24 @@ static void SetEnableDelimAggregateReuse(ClientContext& context, SetScope scope,
                    params->enable_delim_aggregate_reuse);
 }
 
+static void SetEnableEqualJoinSharing(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                      = get_operator_params(context, scope);
+  params->enable_equal_join_sharing = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_EQUAL_JOIN_SHARING to {}",
+                   params->enable_equal_join_sharing);
+}
+
+static void SetEnableSubqueryAggregateReuse(ClientContext& context,
+                                            SetScope scope,
+                                            Value& parameter)
+{
+  auto* params                            = get_operator_params(context, scope);
+  params->enable_subquery_aggregate_reuse = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_SUBQUERY_AGGREGATE_REUSE to {}",
+                   params->enable_subquery_aggregate_reuse);
+}
+
 static void SetEnableExistsMinmaxRewrite(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto* params                         = get_operator_params(context, scope);
@@ -3121,6 +3264,30 @@ static void SetEnablePartialAggregateBelowJoin(ClientContext& context,
   params->enable_partial_aggregate_below_join = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated config ENABLE_PARTIAL_AGGREGATE_BELOW_JOIN to {}",
                    params->enable_partial_aggregate_below_join);
+}
+
+static void SetPartialAggregateMinKeptShare(ClientContext& /*context*/,
+                                            SetScope /*scope*/,
+                                            Value& parameter)
+{
+  // DuckDB stores this setting in the client context.
+  auto const share = DoubleValue::Get(parameter);
+  if (!(share >= 0.0) || share > 1.0) {
+    throw InvalidInputException("partial_aggregate_min_kept_share must be in [0.0, 1.0], got %f",
+                                share);
+  }
+}
+
+static void SetPartialAggregateMinRowsPerKey(ClientContext& /*context*/,
+                                             SetScope /*scope*/,
+                                             Value& parameter)
+{
+  // DuckDB stores this setting in the client context.
+  auto const rows = DoubleValue::Get(parameter);
+  if (!(rows >= 0.0)) {
+    throw InvalidInputException("partial_aggregate_min_rows_per_key must be 0 or more, got %f",
+                                rows);
+  }
 }
 
 static void SetEnableSubqueryKeyCarry(ClientContext& context, SetScope scope, Value& parameter)
@@ -3177,6 +3344,16 @@ static void SetEnableDynamicZoneMapFilter(ClientContext& context, SetScope scope
   params->enable_dynamic_zone_map_filter = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_ZONE_MAP_FILTER to {}",
                    params->enable_dynamic_zone_map_filter);
+}
+
+static void SetEnableDynamicFilterRowGroupPruning(ClientContext& context,
+                                                  SetScope scope,
+                                                  Value& parameter)
+{
+  auto* params                                    = get_operator_params(context, scope);
+  params->enable_dynamic_filter_row_group_pruning = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_FILTER_ROW_GROUP_PRUNING to {}",
+                   params->enable_dynamic_filter_row_group_pruning);
 }
 
 static void SetEnableDynamicFilterMultiPartition(ClientContext& context,
@@ -3279,6 +3456,14 @@ static void SetEnableCompressedMaterialization(ClientContext& /*context*/,
   // compressed_materialization_enabled(). A copy kept in shared state would answer for every
   // connection, so one connection's SET would redirect another's scans while that connection's
   // current_setting still reported the old value.
+}
+
+static void SetEnableDictionaryCarrier(ClientContext& /*context*/,
+                                       SetScope /*scope*/,
+                                       Value& /*parameter*/)
+{
+  // Empty for the reason SetEnableCompressedMaterialization is: planning reads the connection's
+  // own value through dictionary_carrier_enabled().
 }
 
 static void SetEnableRuntimeSizeEstimation(ClientContext& context, SetScope scope, Value& parameter)
@@ -3444,11 +3629,18 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     });
   config.AddExtensionOption(
     "expression_evaluator_strategy",
-    "Strategy for the expression_evaluator: 'materialize', 'ast_interpret', or "
-    "'ast_jit'",
+    "Strategy for the expression_evaluator: 'materialize', 'ast_interpret', 'ast_jit', or "
+    "'nvrtc_jit'",
     LogicalType::VARCHAR,
     Value(std::string(sirius::strategy_to_string(operator_defaults.expression_strategy))),
     SetExpressionEvaluatorStrategy);
+
+  config.AddExtensionOption(
+    "sirius_s3_header_signing",
+    "Sign S3 requests made with a DuckDB secret in the Authorization header instead of a "
+    "presigned URL",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(false));
 
   add_sirius_option(
     config,
@@ -3708,6 +3900,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetEnableDynamicZoneMapFilter);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "enable_dynamic_filter_row_group_pruning",
+                    "skip Parquet row groups outside a dynamic filter's key range; false turns "
+                    "the skip off",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_dynamic_filter_row_group_pruning),
+                    SetEnableDynamicFilterRowGroupPruning);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "scan_task_batch_size",
                     "override the internally derived scan batch target",
                     LogicalType::UBIGINT,
@@ -3737,10 +3937,24 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_delim_aggregate_reuse",
-                    "compute decorrelated subquery aggregates from the delim join's outer rows",
+                    "compute decorrelated subquery aggregates from the delim CTE's outer rows",
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_delim_aggregate_reuse),
                     SetEnableDelimAggregateReuse);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_equal_join_sharing",
+                    "compute two equal joins under one operator once, as a materialized CTE",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_equal_join_sharing),
+                    SetEnableEqualJoinSharing);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_subquery_aggregate_reuse",
+                    "reuse an IN subquery's per-key aggregates instead of scanning its rows again",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_subquery_aggregate_reuse),
+                    SetEnableSubqueryAggregateReuse);
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_exists_minmax_rewrite",
@@ -3751,10 +3965,33 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_partial_aggregate_below_join",
-                    "aggregate below an inner join that only adds group-by payload",
+                    "aggregate below a join that only adds group-by payload",
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_partial_aggregate_below_join),
                     SetEnablePartialAggregateBelowJoin);
+  sirius::planner::partial_aggregate_pushdown_options const pushdown_defaults;
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "partial_aggregate_min_kept_share",
+                    "share of its rows a joined scan must keep for an aggregate to go below the "
+                    "join; 0 accepts any",
+                    LogicalType::DOUBLE,
+                    Value::DOUBLE(pushdown_defaults.min_kept_share),
+                    SetPartialAggregateMinKeptShare);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "partial_aggregate_max_extra_keys",
+                    "columns an aggregate below a join may group by beyond the join's keys",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(pushdown_defaults.max_extra_keys));
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "partial_aggregate_min_rows_per_key",
+                    "rows per group an aggregate below a join must be estimated to combine where "
+                    "the query does not group by its keys; 0 never trusts the estimate",
+                    LogicalType::DOUBLE,
+                    Value::DOUBLE(pushdown_defaults.min_rows_per_key),
+                    SetPartialAggregateMinRowsPerKey);
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_subquery_key_carry",
@@ -3808,6 +4045,19 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     Value::BOOLEAN(operator_defaults.enable_regex_jit),
                     SetEnableRegexJitImpl);
 
+  add_sirius_option(
+    config,
+    option_visibility::user,
+    "nvrtc_jit_fuse_multiply_add",
+    "Whether nvrtc_jit kernels may fuse a floating-point multiplication with an addition or "
+    "subtraction of its product. Multiply-add chains run faster. The product is no longer rounded "
+    "before the addition, so the sum can differ from DuckDB and from the other expression "
+    "evaluator strategies, and where its terms cancel so can its sign, whether it is zero, and "
+    "every comparison, cast or key computed from it",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.nvrtc_jit_fuse_multiply_add),
+    SetNvrtcJitFuseMultiplyAdd);
+
   // Add in config option for the multi-literal LIKE SWAR fast path
   config.AddExtensionOption(
     "like_swar_fastpath",
@@ -3819,10 +4069,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "parquet_footer_statistics",
-    "Whether a scan of several Parquet files gives DuckDB's optimizer the merged statistics of "
-    "all their footers, which DuckDB itself reads only with union_by_name",
+    "Whether the footer-statistics pass gives DuckDB's optimizer merged statistics for eligible "
+    "multi-file Parquet scans within their read limits",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(true));
+
+  add_footer_read_limit_option(config, "parquet_footer_statistics_max_remote_reads", "remote");
+  add_footer_read_limit_option(config, "parquet_footer_statistics_max_local_reads", "local");
 
   // Add in config option for sort partition size
   config.AddExtensionOption("max_sort_partition_bytes",
@@ -3860,25 +4113,93 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             Value::INTEGER(Config::LOG_FLUSH_SECONDS),
                             SetLogFlushSeconds);
 
-  config.AddExtensionOption("sirius_exchange_peers",
-                            "Distributed execution: host:port of every rank's exchange listener, "
-                            "comma-separated in rank order; empty runs in one process",
-                            LogicalType::VARCHAR,
-                            Value(""),
-                            SetExchangePeers);
-  config.AddExtensionOption("sirius_exchange_rank",
-                            "Distributed execution: this process's rank in sirius_exchange_peers",
-                            LogicalType::UBIGINT,
-                            Value::UBIGINT(0),
-                            SetExchangeRank);
-  config.AddExtensionOption(
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_exchange_peers",
+                    "Distributed execution: host:port of every worker's exchange listener, "
+                    "comma-separated in worker order; empty runs in one process",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetExchangePeers);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_exchange_worker",
+                    "Distributed execution: this process's position in sirius_exchange_peers",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0),
+                    SetExchangeWorker);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_host_staging",
-    "Distributed execution: auto, always or never send the exchange's writes to a peer through "
-    "its pinned host mirror instead of NIXL; auto does so where GPUs lack peer access. Set "
-    "before sirius_exchange_rank, which connects",
+    "Distributed execution: how the exchange's writes reach a peer; auto and never take the "
+    "NVLink fabric first where it reaches (sirius_exchange_mnnvl). auto: over TCP lanes to "
+    "workers on other hosts, and through a pinned shared-memory mirror to same-host GPUs without "
+    "peer access, or, from a GPU without NVLink on a host of more than two workers, to same-host "
+    "peers that keep a mirror; always: the mirror for every same-host peer; never: NIXL to "
+    "every peer; remote: TCP lanes to every peer. Same on every worker; set before "
+    "sirius_exchange_worker, which connects",
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
+    "sirius_exchange_mnnvl",
+    "Distributed execution: auto, require or off put the exchange's rings in fabric memory, so "
+    "that GPUs on other nodes of the NVLink domain write them over NVLink. auto falls back to "
+    "cudaMalloc with a warning; require fails instead. Same on every worker; set before "
+    "sirius_exchange_worker",
+    LogicalType::VARCHAR,
+    Value("auto"),
+    SetExchangeMnnvl);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
+    "sirius_exchange_frame_bytes",
+    "Distributed execution: the exchange's frame size in bytes; one write covers up to half of "
+    "the smaller of a peer's receive frames and the send frames (one frame over TCP lanes). Same "
+    "on every worker; set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(8ull << 20),
+    SetExchangeFrameBytes);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
+    "sirius_exchange_send_frames",
+    "Distributed execution: send frames, shared by all peers; they bound the bytes in flight. "
+    "Same on every worker; set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(16),
+    SetExchangeSendFrames);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
+    "sirius_exchange_tcp_lanes",
+    "Distributed execution: TCP lanes (connections, each with its own thread) per worker to "
+    "workers "
+    "on other hosts; 0 shares 16 among the workers on this host. Set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(0),
+    SetExchangeTcpLanes);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
+    "sirius_exchange_recv_frames_per_peer",
+    "Distributed execution: receive frames (credits) each peer may fill; GPU memory grows with "
+    "it times the peers, and a TCP lane carries one. Same on every worker; set before "
+    "sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(8),
+    SetExchangeRecvFramesPerPeer);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_distributed_query_id",
+                    "Distributed execution: number of the next distributed query, set by "
+                    "a gateway; must increase. 0 numbers queries per process",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0),
+                    SetDistributedQueryId);
 
   config.AddExtensionOption("hash_partition_bytes",
                             "Target size in bytes per hash partition",
@@ -3887,7 +4208,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             SetHashPartitionBytes);
 
   config.AddExtensionOption("sort_sample_bytes",
-                            "Target bytes to sample before computing sort partition boundaries",
+                            "Bytes of sorted input to see before choosing sort range boundaries "
+                            "(0 = all input; one scan batch for a sort whose rows are exchanged "
+                            "between workers)",
                             LogicalType::UBIGINT,
                             Value::UBIGINT(operator_defaults.sort_sample_bytes),
                             SetSortSampleBytes);
@@ -3932,6 +4255,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     Value::BOOLEAN(true),
     SetEnableGpuExecution);
 
+#ifdef SIRIUS_WITH_MELD_UNITS
+  sirius::meld::add_meld_units_option(config);
+#endif
   config.AddExtensionOption(
     "pin_table_compression",
     "Default for pin_table calls that omit the compression named "
@@ -4002,6 +4328,31 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     Value::UBIGINT(operator_defaults.unique_exact_max_bytes),
     SetPinTableUniqueExactMaxBytes);
 
+  config.AddExtensionOption(
+    "iceberg_equality_key_bounds_max_bytes",
+    "Host bytes of Iceberg equality-delete key bounds one scan's plan keeps; a plan that would "
+    "keep more prunes no delete file. 0 turns the pruning off",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_equality_key_bounds_max_bytes),
+    SetIcebergEqualityKeyBoundsMaxBytes);
+
+  config.AddExtensionOption(
+    "iceberg_equality_key_bounds_max_comparisons",
+    "Times one plan compares the bounds of a key between an Iceberg equality-delete file and a "
+    "data file; past it delete files stay on the lists they were not compared for. 0 turns the "
+    "pruning off",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_equality_key_bounds_max_comparisons),
+    SetIcebergEqualityKeyBoundsMaxComparisons);
+
+  config.AddExtensionOption(
+    "iceberg_equality_key_bound_max_length",
+    "Longest Iceberg equality-delete key bound, in bytes, a plan keeps and compares; a longer "
+    "one counts as not recorded. 0 turns the pruning off",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_equality_key_bound_max_length),
+    SetIcebergEqualityKeyBoundMaxLength);
+
   add_sirius_option(
     config,
     option_visibility::internal,
@@ -4049,8 +4400,17 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     SetEnableCompressedMaterialization);
 
   config.AddExtensionOption(
+    "enable_dictionary_carrier",
+    "Keep dictionary-encoded VARCHAR columns (Simpatico pins, DuckDB-native storage) as "
+    "DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes (off by "
+    "default)",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.enable_dictionary_carrier),
+    SetEnableDictionaryCarrier);
+
+  config.AddExtensionOption(
     "admission_bytes_per_gpu",
-    "Target projected scan-output bytes per GPU at admission; 0 disables the estimate and "
+    "Target projected input bytes per GPU at admission; 0 disables the estimate and "
     "leaves the allocation to topology.gpus_per_query",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.admission_bytes_per_gpu),
@@ -4058,8 +4418,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "avg_variable_column_bytes",
-    "Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT, ARRAY) when "
-    "estimating scan output at admission; must be greater than zero",
+    "Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT) when "
+    "estimating input bytes; must be greater than zero",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.avg_variable_column_bytes),
     SetAvgVariableColumnBytes);
@@ -4141,6 +4501,11 @@ static void LoadInternal(ExtensionLoader& loader)
 
   auto& db     = loader.GetDatabaseInstance();
   auto& config = DBConfig::GetConfig(db);
+
+  // DuckDB may run LOAD on a worker it pinned to one core. The configuration plans CPU
+  // placement from the calling thread's mask and every Sirius thread inherits it, so read the
+  // configuration and start the runtime with the process's affinity instead.
+  sirius::exec::scoped_process_affinity const process_affinity;
 
   // SIRIUS_DISABLE means: no Sirius runtime initialization and no mask
   // publication (the extension binary itself may still be loaded).

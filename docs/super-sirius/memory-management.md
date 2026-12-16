@@ -14,7 +14,7 @@ Super Sirius uses cuCascade for tiered memory management across three tiers:
 │  Host Pinned (Tier 1)    │  Medium speed, larger (>100GB)
 │  Pinned pools per NUMA   │  Used for caching, GPU↔CPU transfer
 ├──────────────────────────┤
-│  Disk (Tier 2)           │  Slow, unlimited (~1TB default)
+│  Disk (Tier 2)           │  Slow, limited by filesystem space
 │  Spill files on mount    │  Last resort for extreme pressure
 └──────────────────────────┘
 ```
@@ -66,8 +66,53 @@ initial_number_pools;           // auto: 10% of NUMA RAM, capped by host capacit
 ```cpp
 disk_id;
 mount_paths;                    // directories for spill files
-memory_capacity = 1TB;          // total spill capacity
+memory_capacity = 1TB;          // reservation / in-flight conversion bound, not a stored-file quota
 ```
+
+### DISK I/O and ownership
+
+Raw spills and compressed `.hpln` spills use the same per-space
+`std::shared_ptr<cucascade::io::ioctx>`. Unless a context is supplied through the C++ API,
+`cucascade::resolve_disk_io_context(space)` adopts a default on first conversion. That
+default is process-shared but cached only through a weak pointer: live
+spaces and in-flight conversions hold strong references, not a static owning singleton or
+a separate reactor pool per mount. An unused DISK space starts no I/O workers.
+
+The default is chosen per space from its mount: the process-shared **cuFile** context when
+the space allows GDS (`memory.disk.allow_gds`, default true) and the mount is on a
+filesystem the cuFile driver serves through GDS, else the process-shared **io_uring**
+context. A space with `allow_gds: false` never opens the cuFile driver. Both need a usable
+io_uring (the cuFile context serves host I/O through an io_uring reactor of its own), and
+the factory fails when the process cannot create a ring. cuFile compatibility
+mode alone is not real GDS. The cuCascade DISK factory supports `automatic`, `uring`, and
+`cufile`. These DISK contexts are independent of the scan backend; the removed kvikIO
+backend is not supported for reads or writes.
+
+A uring factory context owns private staging rather than borrowing Sirius's HOST allocator
+(64 MiB of portable pinned staging per reactor). A cuFile one stages device reads and writes
+in the lane slots of a registered GPU arena per GPU, which the default context takes when it
+starts at the first spill. A file cuFile cannot register is the exception: each lane that
+serves one allocates a 1 MiB pinned host bounce buffer on first use and keeps it (see
+[cuFile requirements and failures](configuration.md#scan_managercufile--local-cufile-reads-iocufileconfighpp)).
+On Sirius's GPUs, Sirius tries to
+reserve it at startup before the GPU memory pools when a space allows GDS on a GDS mount (a
+failure there only logs a warning); when the context cannot be built at the first spill,
+the space spills through io_uring instead (see
+[cuFile arena memory](configuration.md#scan_managercufile--local-cufile-reads-iocufileconfighpp)).
+Destruction stops/drains reactor
+workers before releasing their staging. The weak default cache does not prolong that
+lifetime; spill representations and contexts must still be released before CUDA/RMM global
+teardown, including in debug builds. Each conversion retains its context, file object and
+source/destination owners until all submitted work completes, draining futures on errors
+before buffers or partial-file guards can unwind.
+
+The raw HOST/GPU↔DISK converters use one file object and one vectored request per table,
+and remain synchronous to their callers. The raw file layout, mount paths, file-removal
+ownership and downgrade/reservation policy are unchanged. Spill reads use cache-unaware
+I/O; factory DISK contexts do not arm `fs_cache`. The scan manager's contexts, backend,
+reactor counts and cache configuration are independent and are not shared with DISK by
+default. No new YAML settings or backend registration are needed; see
+[Disk Memory](configuration.md#disk-memory-siriusmemorydisk).
 
 ## Parquet scan working sets
 
@@ -75,7 +120,9 @@ Index estimates use the input rows in selected row groups, before reader filteri
 
 Iceberg scans without virtual columns use interval deletion before query predicates when deletes are present. They add no internal row/source index workspace and have no alternative position peak selected at split emission.
 
-Virtual scans already budget their output columns, reader indices and selection/cast scratch; deletion adds only missing index allowances and delete storage. Source costs are conservative before coalescing, so virtual estimates may retain a source allowance for a single-file split. Filename estimates include characters, offsets and construction buffers. Arithmetic saturates on overflow. These are buffer estimates, not an exact bound on all cuDF decoder scratch.
+A data file with applicable Iceberg equality deletes adds the probe workspace to each selected row group: 9 B/row for the join indices, the compaction's gather map and the BOOL8 mask, plus one decoded copy for the compacted batch. Groups are probed one after another into one mask and the batch is compacted once, so the allowance does not grow with their number; virtual scans add only the per-row part because they already budget a filter copy. The delete tables themselves are not part of this estimate (see [Equality deletes](scan.md#equality-deletes)).
+
+Virtual scans already budget their output columns, reader indices and selection/cast scratch; deletion adds only missing index allowances and delete storage. Source costs are conservative before coalescing, so virtual estimates may retain a source allowance for a single-file split. Filename estimates include characters, offsets and construction buffers. An Iceberg row-lineage column is charged five times its 8 B/row output while it is assembled: the per-row file value, the INT64 positions, their sum and a stored column can coexist with it. Arithmetic saturates on overflow. These are buffer estimates, not an exact bound on all cuDF decoder scratch.
 
 File/split preparation charges retain the same additive row-group estimate from registration through consumption. Batch fill and execution omit the deletion-position allowance when the split's selected row groups contain no deletes. If groups with and without deletes share a filtered split, its position allowance covers every input row. Plain Parquet and Iceberg reader-mode virtual scans reserve one combined reader result rather than per-row-group table concatenation.
 
@@ -105,7 +152,7 @@ Pipeline tasks acquire memory reservations before execution to prevent GPU OOM:
 3. During execution, operators allocate within the reservation
 4. Reservations are released when the task completes
 
-Multi-partition dynamic filters allocate persistent per-GPU Bloom arrays under exact non-blocking initialization leases on an untracked creator thread. Publication runs inside the final PARTITION task: its bounded scratch uses that task's allocator, reservation accounting, and recorded peak. The existing ignore-limit policy can admit scratch beyond the reservation against global capacity; a safely recoverable refusal skips the optional filter. After build tasks and retries drain, the eligible build PARTITION finalizer closes accumulation before releasing retained arrays and completed wrappers without crediting a task tracker; hash-join finalization repeats this cleanup as a fallback. Input batches may spill and re-upgrade with stable original identity; the raw Bloom arrays cannot spill. See [Dynamic Filters](dynamic-filters.md#multi-partition-build-accumulation).
+Multi-partition dynamic filters allocate persistent per-GPU Bloom arrays under exact non-blocking initialization leases (`held_gpu_memory::try_charge_exact`, [below](#memory-an-operator-holds-across-tasks)) on an untracked creator thread. Publication runs inside the final PARTITION task: its bounded scratch uses that task's allocator, reservation accounting, and recorded peak. The existing ignore-limit policy can admit scratch beyond the reservation against global capacity; a safely recoverable refusal skips the optional filter. After build tasks and retries drain, the eligible build PARTITION finalizer closes accumulation before releasing retained arrays and completed wrappers without crediting a task tracker; hash-join finalization repeats this cleanup as a fallback. Input batches may spill and re-upgrade with stable original identity; the raw Bloom arrays cannot spill. See [Dynamic Filters](dynamic-filters.md#multi-partition-build-accumulation).
 
 ### `reservation_aware_resource_adaptor`
 
@@ -113,6 +160,24 @@ Wraps RMM device memory resource. On each allocation:
 - Checks if the reservation has sufficient capacity
 - If exhausted → fails gracefully, triggering `oom_reschedule_exception`
 - Enables predictable memory usage per task
+
+### Memory an operator holds across tasks
+
+**File:** `src/memory/held_gpu_memory.hpp`
+
+A task's reservation is released when the task ends. Memory a task leaves behind for later tasks, such as a join's hash table, would therefore be charged to the task that allocates it and counted in its recorded peak, which sizes later reservations. Freed inside a later task, it would be credited to that task's reservation, which never held it, so the space's total stays high until that task ends.
+
+`held_gpu_memory` gives such memory two kinds of scope, one to allocate under a lease and one to free, built on cuCascade's `override_reservation`:
+
+- `try_charge(space, bytes, stream)`: while the scope lives, the thread's allocations are charged to a lease of `bytes` taken from `space`, not to the running task. The lease is an estimate with a soft limit: allocations past it are still made and counted in the space's total. They come out of the space's free capacity, which the running task's unused reservation counts against, so they can fail where the same allocation charged to the task would not. When the scope ends, the unused part of the lease is released, and what is still allocated stays counted and is owned by no reservation. A refused lease returns no scope, and the caller allocates as before, charged to its task. A lease charges only what the space's allocator hands out, so the caller passes that allocator to calls that would otherwise take the current device resource.
+- `try_charge_exact(space, bytes, stream)`: the same scope for memory whose size is known before it is allocated and that the caller can do without. The lease is a hard limit: an allocation past it throws `rmm::out_of_memory`, and a failed allocation is not retried after defragmenting.
+- `uncharged(space, stream)`: while the scope lives, the thread's frees are credited to no reservation, so the bytes leave the total at once. This is right for memory allocated either way, once the task that allocated it has ended.
+
+The hash join is the first user. A BUILD_PROBE slot's table (`hash_join`, `distinct_hash_join` or `filtered_join`), a kept build's match flags and table, and the group filter a correlated MARK builds on first use are allocated under a lease of `config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW` bytes per build row, the size cuDF's tables were measured at, plus a byte per row for the match flags. They are allocated from the allocator of the build's space, whatever device resource is current. A correlated MARK's BUILD_PROBE slot also keeps a filter over the build rows with a NULL IN key, leased by their count, and a copy of their group keys, which is not sized. A build that runs out of memory under a granted lease runs once more charged to its task. The emit task and `on_finalize_operator` free them uncharged; a join that is destroyed without being finalized, as after a failed query, frees them as before. A refused or outgrown lease is logged at info level. A key column stored in a narrower type is copied in the join's key type for the build and kept with the table. The copies take a lease of their own, sized from the key types and the row count. It is asked for before the table is built, while the bytes of the table's lease are held, so a space with room for one of the two leases keeps it for the table and the build task is charged for the copies. A build that fails frees its copies at once, a leased copy uncharged and one the task was charged for credited to that task. Otherwise they are freed uncharged with the rest.
+
+Dynamic filters take exact leases: for the Bloom arrays a multi-partition build accumulates into, and for the copy of a published filter on each other GPU. A refused lease skips the optional filter or that copy. The Bloom arrays are freed `uncharged`, so a creation that fails part-way on a task's thread credits that task with nothing. For the rest the filter code guards where this memory is freed itself and does not use `uncharged` (see [Dynamic Filters](dynamic-filters.md#multi-partition-build-accumulation)).
+
+With the non-default `per_stream_reservation: true` the hash join does not use the scopes, so its kept memory is charged to the build task and credited to whichever reservation a free lands on. A scope there would follow one stream, which tasks can share, and a free is keyed by the stream the memory was allocated on.
 
 ### Caller reservations for HOST conversions
 
@@ -131,6 +196,8 @@ One `downgrade_executor` per memory space monitors pressure and moves data to lo
   - A configured DISK tier is always a viable target.
   - Without DISK, only a GPU source has a lower tier (HOST). Viability is confirmed by probing each HOST space with a chunk-sized `make_reservation_or_null` (released immediately) — the ground truth for whether downgraded data can actually land, since HOST capacity reflects both live reservations and already-stored downgraded data.
   - If no target is viable (e.g. idle GPU batches whose only lower tier is a full HOST with no DISK configured), the monitor **backs off** for that cycle without enqueuing, warning once per stall episode. The gate is re-evaluated every cycle with no latched state, so the monitor resumes automatically the instant HOST frees space or GPU pressure drops.
+  - On a GPU executor a monitor request spills only idle repository batches, never the inputs of queued tasks (see Tier 2 below). If that cannot reach the stop threshold, the remaining shortfall is left to demand requests.
+  - A HOST-source request that passes the gate but frees nothing (cache overflow pinned or loading, or pressure from memory no request can move, such as a reservation or IO staging, with or without DISK) delays the next one: the wait starts at `monitor_period` and doubles up to `max(monitor_period, 1 s)`, warning once per stall episode, and resets as soon as a request frees memory.
 - **Worker thread pool** (`exec::bounded_thread_pool`): executes actual data movement concurrently
 
 The monitor sleeps on an interruptible condition-variable wait rather than a plain sleep, so `stop()` wakes it immediately instead of blocking shutdown for up to a full `monitor_period`.
@@ -144,8 +211,8 @@ The downgrade executor uses a request-based model with tiered candidate fetching
 1. Caller invokes `request_downgrade(predicate)` which constructs a `downgrade_request` and pushes it onto the MPMC queue. Returns `std::future<size_t>`.
 2. The processing thread dequeues requests **sequentially** (to avoid contention between concurrent requests competing for the same batches).
 3. For each request, the processing loop fetches candidates lazily in tiered order:
-   - **Tier 1 (data repositories):** Creates a `convertible_data_batch_provider` per repository and fetches idle batches resident in the executor's source space one at a time
-   - **Tier 2 (task_scheduler queue):** Creates a `convertible_gpu_pipeline_task_provider` to extract tasks with convertible data batches from the pipeline-level task queue. Only the task's batches in the executor's source space are moved; inputs it holds in other spaces are left to that space's executor
+   - **Tier 1 (data repositories):** Creates a `convertible_data_batch_provider` per repository, visiting repositories in the query's spill order (see [Candidate Selection Strategy](#candidate-selection-strategy)), and fetches idle batches resident in the executor's source space one at a time
+   - **Tier 2 (task_scheduler queue):** Creates a `convertible_gpu_pipeline_task_provider` to extract tasks with convertible data batches from the pipeline-level task queue. Only the task's batches in the executor's source space are moved; inputs it holds in other spaces are left to that space's executor. A GPU executor skips this tier for monitor requests: a queued task runs next, so spilling its inputs to reach the monitor's stop threshold usually just brings them back a few milliseconds later. Demand requests, which a pipeline is blocked on, still use it
 4. Each candidate is dispatched to the `bounded_thread_pool` and converted via `convertible_data::convert()`. The `predicate` is evaluated both **before dispatching each candidate** (a request that is already satisfied — e.g. the caller's reservation landed, or the running query freed memory — spills nothing) and after each conversion. If it returns `true`, no new candidates are dispatched (in-flight conversions finish naturally). The promise resolves with total bytes freed.
 
 **Byte-targeted requests** (`downgrade_request::target_bytes`, set by monitor requests and `request_free_memory`) additionally stop dispatching once the *planned* bytes (freed + in-flight) cover the target, bounding overshoot to less than one batch regardless of pool width, and right-size the final pick per repository (`spill_policy.hpp`: smallest candidate that still covers the remaining deficit, ties in policy order). Together these keep a marginal overflow from evicting a whole extra multi-GB partition — the q9-class partition-spill cliff, where +0.1% of input rows doubled the spilled set and its host round-trips.
@@ -162,25 +229,92 @@ The builtin cucascade fast converter submits an entire batch's GPU→HOST copies
 
 ### Spill Compression
 
-**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`
+**Files:** `src/compression/spill_compression.hpp`, `src/compression/spill_compression.cpp`, `src/compression/compressed_disk_representation.hpp`, `src/compression/compression_converters.cpp`, `src/data/convertible_data_batch.hpp`, `src/data/spill_io_stats.hpp`
 
 With `compression.enable_spill_compression` on, `convertible_data_batch::convert` first offers a GPU batch of at least `spill_min_batch_bytes` to the Simpatico converters when it moves to the HOST or DISK tier, and falls back to the uncompressed converters when they decline or fail, so the feature can only change how a batch is stored, never whether it spills:
 
 | From | To | Converter |
 |------|----|-----------|
 | `gpu_table_representation` | `compressed_host_representation` | encode on the device, stage the payload in pinned host blocks |
-| `gpu_table_representation` | `compressed_disk_representation` | encode on the device, write an `.hpln` file under the disk space's mount path through its I/O backend |
-| `compressed_host_representation` | `compressed_disk_representation` | write the pinned header and payload as an `.hpln` file through the I/O backend (no decode) |
-| `compressed_disk_representation` | `gpu_table_representation` | read the header, then each compressed buffer straight into device memory, through the I/O backend; decode |
+| `gpu_table_representation` | `compressed_disk_representation` | encode on the device; one `mixed_writev_async` writes the host header and device payloads to `.hpln` through the target DISK space's ioctx |
+| `compressed_host_representation` | `compressed_disk_representation` | one `host_writev_async` writes the header and pinned payload blocks through the same per-space ioctx (no decode or device work) |
+| `compressed_disk_representation` | `gpu_table_representation` | open once through the source DISK space's ioctx; read the header with cache-unaware host I/O, then read each payload into device memory on the destination stream and decode |
+
+The `.hpln` header/payload byte layout is unchanged, including unaligned boundaries; no
+padding or relocation is introduced. Writers prepare all slices before submitting, await
+completion and validate the exact byte total. Readers validate header and payload read
+counts before decoding; device I/O honors the caller's stream and GPU binding. The
+context, file object and encoded/pinned/device buffers stay alive until submitted work
+drains, including on failure. Clones still share one immutable `.hpln` file, removed only
+after the last owner is destroyed. Compression gates, uncompressed fallback and retryable
+OOM decoding are unchanged.
 
 The compressed host representation decodes with the converter `pin_table` already uses. Each column's plan follows from its type and a prefix sample: fixed-width columns up to 8 GiB are bitpacked (bitpack's encode scratch holds a column at full width as 2^31 32-bit words at most; larger ones are stored as is). Integer-valued columns up to 64 bits (integers, decimals, chrono types) copy a 64K-row prefix to the host and estimate the size of bitpack, delta → bitpack and delta → rle → bitpack from per-1024-value-chunk bit widths; a delta plan is used when it is estimated at least 10% smaller, which is the case for sorted join and group keys, especially those with repeats. The choice is made per batch, not cached: it costs about a millisecond per column. Strings are dictionary-encoded when a sample has few distinct values and otherwise split into ans-coded chars and delta → bitpack offsets, anything else is stored as is. The encode allocates from the GPU pool the batch is being evicted from, so it runs under a reservation of `spill_encode_reserve_fraction` of the batch's size, attached to the allocation tracker for the encode's duration. Under per-thread tracking the reservation covers the column-parallel encode on the stream pool; under per-stream tracking it covers only the downgrade stream, so the encode runs on that stream alone. The batch spills uncompressed when the reservation is not grantable, when every column's plan stores it as is (the encode would only copy the batch), or when the compressed form exceeds `spill_max_compressed_fraction` of the batch. A spilled compressed batch reports its compressed size from `get_size_in_bytes()`, so code that sizes GPU work from waiting batches (the PARTITION operator's partition count, CONCAT's `concat_batch_bytes` grouping) uses `get_uncompressed_data_size_in_bytes()`, the size the task will decode to. Decoding back to the GPU reserves the batch's uncompressed size, and a decode that runs out of device memory or streams throws `rmm::out_of_memory`, which the executor reschedules like any other OOM.
+
+**Counters.** The downgrade executor's request lines count the bytes a downgrade frees in the
+tier it relieves, which for a batch stored compressed is not what reaches the host pool or the
+disk. `sirius::spill::io_stats` (`src/data/spill_io_stats.hpp`) counts both directions in
+stored bytes: batches moved to host and to disk (source and stored bytes, so a compressed file
+counts as its file size, and the time the stores took), GPU batches stored compressed (input
+and output bytes), attempts to fall back to an uncompressed write (no headroom, a busy
+allocation tracker, too small a saving, a failed encode, a failed store of the compressed
+form), what the encodes reserved and their peak demand, batches the exchange received
+into host memory, and whole batches converted back to the GPU from host and from disk (stored
+and decoded bytes). `SiriusContext` resets the counters at the end of each execution window
+(a query, a `pin_table`, a streaming fragment), even when cleanup fails. It formats and logs
+one `[spill_io]` line only when INFO is enabled and at least one counter is nonzero. The
+counters are process-wide. When queries overlap or database instances share a process, each
+line includes traffic from all of them since the previous window ended. The counters cover
+the conversions of `convertible_data_batch::convert`, the conversion to the GPU in
+`lock_and_prepare_batch`, the exchange's landings in host memory (`incoming_batch::seal`) and
+the copies to the GPU an all-gather makes of the tables it holds off the GPU
+(`pending_all_gather::tables`). A scan's decode of pinned data, the memory prefetcher and the
+conversion to a HOST space in `lock_and_prepare_batch` are not counted.
+
+What the fields of the line mean:
+
+- `to_host_*` and `to_disk_*` are the stores of the downgrade path. The executor's
+  `request done` lines count what a downgrade frees in the tier it relieves, so their byte
+  sums compare with `to_host_source_bytes` and `to_disk_source_bytes`, as long as every
+  conversion succeeded: a queued task whose conversion throws part-way is credited nothing by
+  the executor, and the batches it had already moved are counted here. The batch counts
+  compare only for batches spilled from a data repository. A queued pipeline task is one batch
+  per target tier in the executor's lines, however many of its batches moved, and one per batch
+  here.
+- `exchange_to_host_*` are the batches a distributed worker received into host memory because
+  no GPU reservation was free. No downgrade stored them.
+- `from_host_*` counts every host batch that `lock_and_prepare_batch` or an all-gather brings
+  to the GPU. That is the read-back of `to_host_*` and `exchange_to_host_*`, and also host
+  batches that nothing counted when they were made (a vector search result, a scan's batch
+  held in host memory, the conversion to a HOST space in `lock_and_prepare_batch`).
+  `from_host_batches` can therefore exceed `to_host_batches` plus `exchange_to_host_batches`.
+- `to_host_stored_bytes` is the data size of the stored representation. The host pool holds
+  more, because it rounds every batch up to whole blocks
+  (`fixed_size_host_memory_resource::get_block_size()`).
+- `to_host_micros` and `to_disk_micros` time every store, compressed or not, with an attempt at
+  compression that was given up. `compress_micros` is their part for batches stored compressed.
+- `uncompressed_fallback_bytes` counts the source bytes each time Sirius falls back to an
+  uncompressed write. If that write fails and the retry also falls back, the same batch
+  counts twice. Use `to_host_stored_bytes` and `to_disk_stored_bytes` for bytes successfully
+  stored in each tier.
+- `encode_failed` counts the attempts in which the encoder threw. `compressed_store_failed`
+  counts the batches that encoded and whose compressed form could not be stored: the host
+  blocks, the copy to them or the file write failed. Each is counted where it happens, and the
+  batch then takes the uncompressed path, like one the encoder declined.
+- `encodes` counts every attempt that got a reservation, including declines and failures.
+  `encode_reserved_bytes` sums the reservations. `encode_peak_demand_bytes` sums the peak
+  demand of each attempt. cuCascade measures live bytes plus the next allocation request
+  before it knows whether the request will succeed. A rejected request can therefore raise
+  the peak and count the attempt in `encodes_over_reservation` even if actual GPU usage
+  stayed within the reservation. Setting `compression.spill_encode_reserve_fraction` to
+  zero disables reservations and leaves these four counters at zero.
 
 ### Candidate Selection Strategy
 
 Candidates are fetched lazily via `convertible_data_provider` implementations:
 
-1. **Data repositories** are iterated in repository manager order. Within each repository, `convertible_data_batch_provider` iterates partitions back-to-front, then batches back-to-front, filtering for idle batches in the source memory space.
-2. **Pipeline task queue** is inspected via `convertible_gpu_pipeline_task_provider`, which uses `mutable_pop_if` to temporarily extract tasks with matching data batches. A queued task can hold inputs in several spaces (inputs that were only partly spilled, a build batch shared from another GPU); only the batches still in the source space are converted, and the request is credited with the bytes that actually moved. Tasks are returned to the queue via RAII on all code paths.
+1. **Data repositories** are iterated newest query first and, within a query, latest-needed first. When a query starts executing (after `task_creator::prepare_for_query` assigns the scheduler priorities, before the scheduler starts), `sirius_engine` installs a spill order (`pipeline::make_spill_order`, stored next to the query's manager in the `data_repository_manager_registry`). It ranks each repository by when its consumer pipeline runs. Once a consumer has created a task (queued or running), its inputs rank -1 (in use). A consumer without a task ranks at the latest scheduler priority among its unfinished producers behind FULL or PARTIAL barriers, or -1 if there are none: the planner feeds a join through PARTIAL CONCAT ports, so counting only FULL ports would rank most joins as in use. PIPELINE inputs, which are consumed as they arrive, and a UNION's PARTIAL arms, which it drains in turn, do not gate their consumer. A join whose inputs have not been produced yet therefore spills before the input of a pipeline whose only producer is about to finish, and a join with a task keeps its inputs. Consumers that wait on a partition exchange's other inputs (a probe partition sized by the build side, or a dense-count join) are not gated on those producers. The rank follows the dispatch order rather than task durations, so it only approximates when a consumer runs. Each sweep computes a consumer's rank once for all of its repositories. Ties go in descending `(operator_id, port_id)`; a query without a spill order keeps the repository manager's ascending order. Within each repository, `convertible_data_batch_provider` iterates partitions back-to-front, then batches back-to-front, filtering for idle batches in the source memory space.
+2. **Pipeline task queue** is inspected via `convertible_gpu_pipeline_task_provider`, which uses `mutable_pop_if` to temporarily extract tasks with matching data batches. A queued task can hold inputs in several spaces (inputs that were only partly spilled, a build batch shared from another GPU); only the batches still in the source space are converted, and the request is credited with the bytes that actually moved. Tasks are returned to the queue via RAII on all code paths. GPU executors inspect the queue only for demand requests; monitor requests stop after the repositories.
 
 Candidates are converted individually via `convertible_data::convert()`, which handles state locking, memory reservation, tier conversion, and failure rollback atomically per batch. A task is not a unit of rollback: its batches convert one at a time, and if a later batch throws, the ones already moved stay at the target but the request is credited nothing for the task, since the exception discards the running totals. Credited bytes are the batches' sizes in the source space, not what they occupy at the target (a batch spilled compressed is credited at its uncompressed GPU size).
 
@@ -201,6 +335,10 @@ Each GPU pipeline maintains a `pipeline_memory_history` — a thread-safe ring b
 ### Estimation
 
 `estimate_peak_memory(estimated_bytes)` computes a weighted average of historical `peak/estimated` ratios. Records with similar estimation bases are weighted higher using a log-ratio distance function: `weight = 1 / (1 + |log(rec_est / new_est)|)`.
+
+### Exclusion
+
+The history assumes a task's peak scales with the size of its input. A task for which that does not hold stays out of it: its input returns true from `operator_data::exclude_from_memory_history()`. Such a task is sized by its operators' `no_history_peak_memory_estimate()` each time it runs, its peak is recorded with `peak_eligible = false` and so is left out of later estimates, and a failed attempt records nothing (the retry floor still raises the next reservation). Its output still counts in the pipeline's totals. SORT_SAMPLE's boundary task is the one user: it holds the key rows of the whole input on the GPU while its input is one batch.
 
 ### Integration
 
@@ -276,4 +414,5 @@ SF1-sized pressure config.
 | `src/downgrade/downgrade_executor.cpp` | Processing loop, tiered candidate fetching |
 | `src/memory/defragmenter_oom_policy.hpp` | Pool defragmentation policy |
 | `src/memory/defragmenter_oom_policy.cpp` | Fragmentation detection and trimming |
+| `src/memory/held_gpu_memory.hpp` | Scopes for GPU memory an operator holds across tasks |
 | `src/pipeline/pipeline_memory_history.hpp` | Per-pipeline memory consumption history |

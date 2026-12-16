@@ -21,6 +21,8 @@
 
 #include <rmm/detail/error.hpp>
 
+#include <cuda.h>
+
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/stream_pool.hpp>
 
@@ -40,6 +42,8 @@ namespace {
 using status_fault = sirius::test::scoped_cuda_status_fault;
 
 std::atomic<cudaError_t> acquisition_status{cudaSuccess};
+// Acquisitions that still succeed before the armed acquisition fault fires
+std::atomic<std::size_t> acquisition_skip{0};
 
 struct submitted_stream {
   cudaStream_t stream = nullptr;
@@ -52,6 +56,7 @@ struct thread_fault {
   std::size_t skip;
   cudaStream_t matching_stream;
   std::chrono::milliseconds delay;
+  std::function<void()> on_match;
   bool consumed     = false;
   bool invalid_join = false;
   std::vector<submitted_stream> streams;
@@ -71,17 +76,22 @@ thread_fault const* calling_thread_fault() noexcept
   return armed_fault ? &*armed_fault : nullptr;
 }
 
+// Whether this thread's unconsumed fault selects @p operation on @p stream, including skipped calls
+bool pending(int operation, cudaStream_t stream) noexcept
+{
+  return armed_fault && !armed_fault->consumed && armed_fault->operation == operation &&
+         (armed_fault->matching_stream == nullptr || armed_fault->matching_stream == stream);
+}
+
 cudaError_t take_status(int operation, cudaStream_t stream = nullptr)
 {
-  if (!armed_fault || armed_fault->consumed || armed_fault->operation != operation ||
-      (armed_fault->matching_stream != nullptr && armed_fault->matching_stream != stream)) {
-    return cudaSuccess;
-  }
+  if (!pending(operation, stream)) { return cudaSuccess; }
   if (armed_fault->skip != 0) {
     --armed_fault->skip;
     return cudaSuccess;
   }
   armed_fault->consumed = true;
+  if (armed_fault->on_match) { armed_fault->on_match(); }
   if (armed_fault->delay.count() != 0 && stream != nullptr) {
     struct held_delay {
       std::chrono::milliseconds duration;
@@ -148,16 +158,23 @@ scoped_cuda_status_fault::scoped_cuda_status_fault(operation op,
                                                    cudaError_t status,
                                                    std::size_t skip,
                                                    cudaStream_t matching_stream,
-                                                   std::chrono::milliseconds delay)
+                                                   std::chrono::milliseconds delay,
+                                                   std::function<void()> on_match)
   : operation_(op)
 {
-  REQUIRE((status != cudaSuccess || delay.count() != 0));
+  if (status == cudaSuccess && delay.count() == 0 && !on_match) {
+    throw std::invalid_argument("CUDA fault must inject an error, delay, or callback");
+  }
   if (op == acquire_stream) {
-    REQUIRE(skip == 0);
-    REQUIRE(matching_stream == nullptr);
-    REQUIRE(delay.count() == 0);
+    if (matching_stream != nullptr || delay.count() != 0 || on_match) {
+      throw std::invalid_argument(
+        "CUDA stream acquisition fault only accepts an error and a skip count");
+    }
+    acquisition_skip.store(skip);
     auto expected = cudaSuccess;
-    REQUIRE(acquisition_status.compare_exchange_strong(expected, status));
+    if (!acquisition_status.compare_exchange_strong(expected, status)) {
+      throw std::logic_error("a CUDA stream acquisition fault is already armed");
+    }
     return;
   }
   if (armed_fault) { throw std::logic_error("a CUDA status fault is already armed"); }
@@ -165,7 +182,8 @@ scoped_cuda_status_fault::scoped_cuda_status_fault(operation op,
                                    .status          = status,
                                    .skip            = skip,
                                    .matching_stream = matching_stream,
-                                   .delay           = delay});
+                                   .delay           = delay,
+                                   .on_match        = std::move(on_match)});
 }
 scoped_cuda_status_fault::~scoped_cuda_status_fault()
 {
@@ -296,9 +314,58 @@ extern "C" cudaError_t __wrap_cudaMemPoolGetAccess(cudaMemAccessFlags* flags,
   return __real_cudaMemPoolGetAccess(flags, pool, location);
 }
 
+extern "C" CUresult __real_cuLaunchKernel(CUfunction,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          CUstream,
+                                          void**,
+                                          void**);
+
+extern "C" CUresult __wrap_cuLaunchKernel(CUfunction function,
+                                          unsigned int grid_x,
+                                          unsigned int grid_y,
+                                          unsigned int grid_z,
+                                          unsigned int block_x,
+                                          unsigned int block_y,
+                                          unsigned int block_z,
+                                          unsigned int shared_bytes,
+                                          CUstream stream,
+                                          void** parameters,
+                                          void** extra)
+{
+  if (auto const status = take_status(sirius::test::scoped_cuda_status_fault::launch_kernel,
+                                      reinterpret_cast<cudaStream_t>(stream));
+      status != cudaSuccess) {
+    return static_cast<CUresult>(status);
+  }
+  auto const observe = armed_fault && armed_fault->operation == status_fault::launch_kernel;
+  if (observe) { armed_fault->streams.reserve(armed_fault->streams.size() + 1); }
+  auto const result = __real_cuLaunchKernel(function,
+                                            grid_x,
+                                            grid_y,
+                                            grid_z,
+                                            block_x,
+                                            block_y,
+                                            block_z,
+                                            shared_bytes,
+                                            stream,
+                                            parameters,
+                                            extra);
+  if (result == CUDA_SUCCESS && observe) {
+    record_submission(reinterpret_cast<cudaStream_t>(stream));
+  }
+  return result;
+}
+
 extern "C" cudaError_t __real_cudaMemcpyAsync(
   void*, void const*, std::size_t, cudaMemcpyKind, cudaStream_t);
 extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
+extern "C" cudaError_t __real_cudaStreamQuery(cudaStream_t);
 extern "C" cudaError_t __real_cudaMemcpyPeerAsync(
   void*, int, void const*, int, std::size_t, cudaStream_t);
 extern "C" cudaError_t __real_cudaEventRecord(cudaEvent_t, cudaStream_t);
@@ -343,6 +410,17 @@ extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream)
   record_join(stream, real_status);
   if (real_status != cudaSuccess) { return real_status; }
   return take_status(sirius::test::scoped_cuda_status_fault::synchronize_stream, stream);
+}
+
+// A caller that waits only for a busy stream must still make every wait the fault counts.
+extern "C" cudaError_t __wrap_cudaStreamQuery(cudaStream_t stream)
+{
+  if (stream != nullptr &&
+      pending(sirius::test::scoped_cuda_status_fault::synchronize_stream, stream) &&
+      armed_fault->matching_stream == stream) {
+    return cudaErrorNotReady;
+  }
+  return __real_cudaStreamQuery(stream);
 }
 
 extern "C" cudaError_t __wrap_cudaMemcpyPeerAsync(void* dst,
@@ -480,7 +558,13 @@ wrap_stream_acquire(stream_pool*, stream_pool::stream_acquire_policy) asm(
 extern "C" cucascade::memory::borrowed_stream wrap_stream_acquire(
   stream_pool* pool, stream_pool::stream_acquire_policy policy)
 {
-  auto status = acquisition_status.exchange(cudaSuccess);
-  RMM_CUDA_TRY(status);
+  if (acquisition_status.load() != cudaSuccess) {
+    auto left = acquisition_skip.load();
+    while (left > 0 && !acquisition_skip.compare_exchange_weak(left, left - 1)) {}
+    if (left == 0) {
+      auto status = acquisition_status.exchange(cudaSuccess);
+      RMM_CUDA_TRY(status);
+    }
+  }
   return real_stream_acquire(pool, policy);
 }

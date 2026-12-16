@@ -46,6 +46,7 @@
 //                    device_read_ranges_async for the file, then
 //                    hybrid_scan_reader::materialize_all_columns over them.
 
+#include "cudf/parquet_metadata_compat.hpp"
 #include "exec/scoped_dispatcher.hpp"
 #include "exec/thread_pool.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
@@ -424,7 +425,7 @@ int main(int argc, char** argv)
     // Both the row groups and the parsed footer are kept on the file_info so
     // mode `p` can construct its reader straight from them.
     fi.row_groups = reader.all_row_groups(disc_opts);
-    fi.metadata   = reader.parquet_metadata();
+    fi.metadata   = sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
     fi.ranges     = reader.all_column_chunks_byte_ranges(
       cudf::host_span<cudf::size_type const>(fi.row_groups.data(), fi.row_groups.size()),
       disc_opts);

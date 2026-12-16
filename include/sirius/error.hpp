@@ -19,7 +19,6 @@
 #include <sirius-c/error.h>
 
 #include <memory>
-#include <new>
 #include <string>
 
 namespace sirius {
@@ -35,12 +34,18 @@ enum class ErrorCode {
   invalid_configuration,
   /// An allocation failed. The diagnostic may be empty.
   allocation_failure,
-  /// A supplied argument cannot be represented by the C interface.
+  /// A supplied argument is invalid for this operation.
   invalid_argument,
   /// An unexpected implementation failure or unknown status was reported.
   internal_error,
   /// Hardware resolution or engine initialization failed.
   context_initialization,
+  /// The engine or its devices cannot run the plan.
+  unsupported,
+  /// A plan resource could not be bound.
+  binding_mismatch,
+  /// A bound source is unreadable or mismatches the plan.
+  source_mismatch,
 };
 
 /// @brief A failure returned through std::expected by the public API.
@@ -62,7 +67,8 @@ struct Error {
   /// Category for programmatic error handling.
   ErrorCode code;
   /// Human-readable diagnostic, including file or setting context when available.
-  /// May be empty when diagnostic storage is unavailable.
+  /// May be empty when diagnostic storage is unavailable. If copying the diagnostic fails, code
+  /// keeps the category of the original failure rather than reporting allocation_failure.
   /// Its wording is not a stable interface and should not be parsed.
   std::string message;
 
@@ -79,19 +85,28 @@ struct Error {
       case SIRIUS_ALLOCATION_FAILURE: code = ErrorCode::allocation_failure; break;
       case SIRIUS_INVALID_ARGUMENT: code = ErrorCode::invalid_argument; break;
       case SIRIUS_CONTEXT_INITIALIZATION: code = ErrorCode::context_initialization; break;
+      case SIRIUS_UNSUPPORTED: code = ErrorCode::unsupported; break;
+      case SIRIUS_BINDING_MISMATCH: code = ErrorCode::binding_mismatch; break;
+      case SIRIUS_SOURCE_MISMATCH: code = ErrorCode::source_mismatch; break;
       default: break;
     }
     try {
       return {code,
               std::string(sirius_error_message(diagnostic), sirius_error_message_size(diagnostic))};
-    } catch (const std::bad_alloc&) {
-      return {ErrorCode::allocation_failure, {}};
     } catch (...) {
-      return {ErrorCode::internal_error, {}};
+      return {code, {}};
     }
   }
   friend class ContextConfigBuilder;
+  friend class Schema;
+  friend class Expression;
+  friend class PlanNode;
+  friend class Plan;
   friend class Context;
+  friend class PreparedPlan;
+  friend class Execution;
+  friend class ObjectStoreConfigBuilder;
+  friend class ObjectStoreRegistry;
 };
 
 }  // namespace sirius

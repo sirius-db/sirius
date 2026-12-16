@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "cudf/bitmask_buffer.hpp"
+
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/cudf_utils.hpp>
@@ -22,13 +24,10 @@
 #include <cudf/transform.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
-#include <cudf/version_config.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/error.hpp>
 
-#include <cuda/buffer>
 #include <cuda_runtime_api.h>
 
 #include <data/data_batch_utils.hpp>
@@ -194,7 +193,7 @@ struct application_result_state {
   std::unique_ptr<cudf::table> residual_result;
   std::unique_ptr<cudf::column> row_positions;
   bool like_swar_fastpath = false;
-  std::shared_ptr<const sirius::like_multiliteral_cache> like_cache;
+  std::shared_ptr<const sirius::expression_query_caches> expression_caches;
   expression_query_policy policy;
   cudf::size_type residual_rows = 0;
   std::unique_ptr<cudf::ast::tree> tree;
@@ -972,13 +971,13 @@ void apply_cached(application_result_state& result,
   auto const projected = input.select(program.projected_columns);
   if (program.residual) {
     result.evaluator = std::make_unique<sirius::expression_evaluator>(
-      program.residual.get(),
+      sirius::filter_set_predicate{program.residual.get()},
       mr,
       stream,
       result.policy,
       sirius::expression_evaluator::default_min_ast_size,
       result.like_swar_fastpath,
-      result.like_cache);
+      result.expression_caches);
     result.residual_result = result.evaluator->evaluate(input);
     detail::check_read_checkpoint(detail::read_checkpoint::RESIDUAL);
     // The result owns its column; the evaluator's temporaries are freed in stream order.
@@ -1037,11 +1036,7 @@ void apply_cached(application_result_state& result,
     // Both paths have resolved the residual's nulls into its values. The validity is freed in
     // stream order, after the work already submitted that reads it.
     if (result.conjunction->nullable()) {
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12)
-      result.conjunction->set_null_mask(::cuda::device_buffer<cudf::bitmask_type>{stream, mr}, 0);
-#else
-      result.conjunction->set_null_mask(rmm::device_buffer{}, 0);
-#endif
+      result.conjunction->set_null_mask(sirius::bitmask_buffer{stream, mr}, 0);
     }
     if (result.fused_rounds != 0) {
       // std::ranges::fill does not accept std::vector<bool>.
@@ -1415,7 +1410,7 @@ application_result dynamic_filter_consumer::apply(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   bool like_swar_fastpath,
-  std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+  std::shared_ptr<const sirius::expression_query_caches> expression_caches,
   expression_query_policy policy) const
 {
   if (!program._state || !program._state->cached) {
@@ -1424,7 +1419,7 @@ application_result dynamic_filter_consumer::apply(
   auto state                = std::make_unique<application_result_state>();
   state->cached_source      = std::move(source);
   state->like_swar_fastpath = like_swar_fastpath;
-  state->like_cache         = std::move(like_cache);
+  state->expression_caches  = std::move(expression_caches);
   state->policy             = policy;
   no_execution_faults faults;
   return run(std::move(program), std::move(state), std::nullopt, stream, mr, faults);

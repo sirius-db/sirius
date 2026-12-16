@@ -35,6 +35,7 @@
 
 // standard library
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -42,6 +43,24 @@
 
 namespace sirius {
 using evaluate_result = expression_evaluator::evaluate_result;
+
+std::exception_ptr expression_evaluator::row_dependent_error(
+  std::function<void()> const& evaluation)
+{
+  try {
+    evaluation();
+  } catch (invalid_input_exception const&) {
+    // A checked operation rejected a row, perhaps one its branch does not select.
+    return std::current_exception();
+  } catch (not_implemented_exception const&) {
+    // Unsupported shapes throw this too, and fail again in the selective pass.
+    return std::current_exception();
+  } catch (duckdb::InvalidInputException const&) {
+    // A type the GPU cannot map, such as a hand-written error()'s, fails only the branch it is in.
+    return std::current_exception();
+  }
+  return nullptr;
+}
 
 evaluate_result expression_evaluator::with_selective_retry(
   std::function<evaluate_result()> const& eager,
@@ -65,16 +84,12 @@ evaluate_result expression_evaluator::with_selective_retry(
   };
   auto const first_temp_scalar = _temp_scalars.size();
   auto const first_temp_column = _temp_columns.size();
-  try {
+  std::optional<evaluate_result> result;
+  auto const error = row_dependent_error([&] {
     eager_scope const scope(_in_eager_conditional);
-    return eager();
-  } catch (invalid_input_exception const&) {
-    // A checked operation rejected a row, perhaps one its branch does not select.
-  } catch (not_implemented_exception const&) {
-    // Unsupported shapes throw this too, and fail again in the selective pass.
-  } catch (duckdb::InvalidInputException const&) {
-    // A type the GPU cannot map, such as a hand-written error()'s, fails only the branch it is in.
-  }
+    result.emplace(eager());
+  });
+  if (!error) { return std::move(*result); }
 
   // Release what the failed pass left. AST nodes built before it address temporaries by index, so
   // the slots stay.
@@ -132,8 +147,9 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_on_selected_rows(
   // A child evaluator keeps this evaluator's AST tree, temporaries and caches, which describe the
   // full input, intact. Its evaluate() also restores the declared type of @p expr.
   expression_evaluator child(
-    &expr, _mr, _stream, _policy, _min_ast_size, _like_swar_fastpath, _like_cache);
+    &expr, _mr, _stream, _policy, _min_ast_size, _like_swar_fastpath, _expression_caches);
   child._in_selective_pass = true;
+  child._short_circuit     = predicate;
   // Fold the child's counters even when it raises, so tests also see the work of failed passes.
   struct fold_counters {
     expression_evaluator& parent;
@@ -145,9 +161,14 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_on_selected_rows(
       parent._selective_evaluation_count += child._selective_evaluation_count;
       parent._restored_reference_cast_count += child._restored_reference_cast_count;
       parent._narrow_domain_comparison_count += child._narrow_domain_comparison_count;
+      parent._materialization_boundary_count += child._materialization_boundary_count;
     }
   } const fold{*this, child};
-  return cast_to_type(std::move(child.evaluate_roots(input, predicate)->release()[0]), type);
+  // The child has no Poison Scope: every row it sees is one DuckDB evaluates, so Overflow Poison
+  // raises there.
+  auto const position =
+    predicate ? nvrtc::operand_position::condition : nvrtc::operand_position::value;
+  return cast_to_type(std::move(child.evaluate_roots(input, position)->release()[0]), type);
 }
 
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_mask_on_selected_rows(

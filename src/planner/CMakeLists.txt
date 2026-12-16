@@ -1,10 +1,12 @@
 target_sources(
   sirius_objects
   PRIVATE aggregate_binding.cpp
+          bound_parquet_scan.cpp
           connector_registry.cpp
           decimal_sum_input_bounds.cpp
           delim_cte_proof.cpp
           delim_cte_rewrites.cpp
+          equal_join_sharing.cpp
           late_mat_plan_pass.cpp
           dynamic_filter/build_filter_evidence.cpp
           dynamic_filter/build_key_domain.cpp
@@ -15,9 +17,12 @@ target_sources(
           join_implied_filters.cpp
           join_key_nullability.cpp
           mark_join_conversion.cpp
+          prepared_expression_lowering.cpp
+          prepared_plan_lowering.cpp
           query.cpp
           query_index.cpp
           scan_column_origin.cpp
+          subquery_aggregate_reuse.cpp
           sirius_physical_plan_generator.cpp
           substrait_scan_ranges.cpp
           sirius_plan_copy.cpp
@@ -27,9 +32,7 @@ target_sources(
           sirius_plan_compressed_schema.cpp
           sirius_plan_cross_product.cpp
           sirius_plan_cte.cpp
-          sirius_plan_delim_get.cpp
           sirius_plan_delim_aggregate_reuse.cpp
-          sirius_plan_delim_join.cpp
           sirius_plan_distinct.cpp
           sirius_plan_dummy_scan.cpp
           sirius_plan_empty_result.cpp
@@ -44,7 +47,8 @@ target_sources(
           sirius_plan_partial_aggregate_pushdown.cpp
           sirius_plan_projection.cpp
           sirius_plan_projection_utils.cpp
-          sirius_plan_recursive_cte.cpp
+          sirius_plan_cte_ref.cpp
           sirius_plan_set_operation.cpp
+          sirius_plan_sort_exchange.cpp
           sirius_plan_top_n.cpp
           sirius_plan_window.cpp)

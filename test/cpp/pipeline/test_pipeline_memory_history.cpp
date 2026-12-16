@@ -233,3 +233,26 @@ TEST_CASE("pipeline_memory_history excludes resumed tasks from the output/input 
   REQUIRE(history.totals().output_records == 2);
   REQUIRE(history.totals().output_bytes == 100);
 }
+
+TEST_CASE(
+  "pipeline_memory_history keeps a peak that does not scale with its input out of "
+  "estimates",
+  "[pipeline_memory_history]")
+{
+  pipeline_memory_history history;
+
+  history.record({100, 200, 50});
+  // A task whose input excludes it from the history: its peak says nothing about other tasks.
+  history.record({10, 5000, 50, /*ratio_eligible=*/true, /*peak_eligible=*/false});
+
+  REQUIRE(history.size() == 1);
+  auto estimate = history.estimate_peak_memory(10);
+  REQUIRE(estimate.has_value());
+  REQUIRE(*estimate == 20);
+
+  // Its input and output still count toward the pipeline totals.
+  REQUIRE(history.totals().output_records == 2);
+  REQUIRE(history.totals().output_bytes == 100);
+  REQUIRE(history.totals().ratio_records == 2);
+  REQUIRE(history.totals().ratio_input_bytes == 110);
+}

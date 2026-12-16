@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -31,8 +32,9 @@
  */
 namespace sirius::exchange {
 
-/// Rides with the write of one frame: the receive frame holds bytes [k * frame size, + bytes)
-/// of batch @p batch of @p stream. Frame 0 carries the batch's encoded header.
+/// Rides with the write of @p frames consecutive frames: receive frames [recv_frame, +frames)
+/// hold bytes [k * frame size, + bytes) of batch @p batch of @p stream, which are its frames
+/// [k, k + frames). Frame 0 carries the batch's encoded header.
 struct frame_message {
   std::uint64_t stream{0};
   std::uint64_t batch{0};
@@ -40,6 +42,9 @@ struct frame_message {
   std::uint32_t recv_frame{0};
   std::uint64_t bytes{0};
   std::vector<std::uint8_t> header;
+  /// One write covers several frames when the sender holds consecutive credits: fewer, larger
+  /// writes reach far more of NVLink's bandwidth.
+  std::uint32_t frames{1};
 
   bool operator==(frame_message const&) const = default;
 };
@@ -51,10 +56,45 @@ struct credit_message {
   bool operator==(credit_message const&) const = default;
 };
 
+/// Size of the input represented by a collective contribution.
+struct input_size {
+  std::uint64_t bytes                      = 0;
+  std::uint64_t rows                       = 0;
+  bool operator==(input_size const&) const = default;
+};
+
+/// What a sender knew of its input when it sent its estimate.
+enum class input_source : std::uint8_t {
+  measured,   ///< It had read all of its input, which local holds.
+  projected,  ///< It projected local from its own run and had read observed_rows of its rows.
+  planner     ///< It had read local, and planner is the planner's estimate for every worker.
+};
+
+/// local covers one sender. planner is a query-wide fallback and may be repeated on peers.
+struct input_estimate {
+  input_size local{};
+  input_size planner{};
+  /// For a local runtime projection, how many of local.rows the sender actually read.
+  /// Otherwise local already contains the observed counts.
+  std::optional<std::uint64_t> observed_rows{};
+
+  /// Which of the three this estimate is: the one place that tells them apart.
+  [[nodiscard]] input_source source() const noexcept
+  {
+    if (planner.rows > 0 || planner.bytes > 0) { return input_source::planner; }
+    return observed_rows ? input_source::projected : input_source::measured;
+  }
+  /// Whether the sender had not read all of its input.
+  [[nodiscard]] bool still_reading() const noexcept { return source() != input_source::measured; }
+
+  bool operator==(input_estimate const&) const = default;
+};
+
 /// The sender sent @p batches batches of @p stream in all, and will send no more.
 struct end_message {
   std::uint64_t stream{0};
   std::uint64_t batches{0};
+  input_estimate input{};
 
   bool operator==(end_message const&) const = default;
 };
@@ -66,7 +106,7 @@ struct error_message {
   bool operator==(error_message const&) const = default;
 };
 
-/// The sender's run of query @p query failed: every stream of that query is over, on every rank.
+/// The sender's run of query @p query failed: every stream of that query is over, on every worker.
 struct abort_message {
   std::uint64_t query{0};
   std::string what;

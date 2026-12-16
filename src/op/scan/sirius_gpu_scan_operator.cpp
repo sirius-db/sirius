@@ -15,6 +15,7 @@
  */
 
 // sirius
+#include "compression/compressed_representation.hpp"
 #include "op/scan/table_scan/split_validation.hpp"
 #include "sirius_config.hpp"
 
@@ -278,11 +279,15 @@ std::vector<carrier_conversion_plan> preflight_physical_schema(
     auto const& column = table.column(column_idx);
     auto const actual  = column.type();
     auto const target  = targets[column_idx];
-    if (actual == target) {
+    // A chunk that decoded to strings (stored without a dictionary root, decoded on a route that
+    // cannot return one, or with keys over the carrier cap) stays STRING, which every consumer of a
+    // carrier accepts. A carrier the decode returned is within the cap.
+    if (actual == target ||
+        (has_explicit_physical_schema && is_dictionary_carrier_of(target, actual))) {
       plan.push_back({actual, target, carrier_conversion_kind::NONE});
       continue;
     }
-    if (can_restore_to(actual, target)) {
+    if (can_restore_to(actual, target) || is_dictionary_carrier_of(actual, target)) {
       plan.push_back({actual, target, carrier_conversion_kind::RESTORE});
       continue;
     }
@@ -337,9 +342,16 @@ scan_operator_input::converted_column_replacements build_carrier_replacements(
 void record_carrier_conversions(const std::vector<carrier_conversion_plan>& plan,
                                 duckdb::SiriusContext* observer)
 {
+  std::uint64_t dictionary_carriers = 0;
   for (std::size_t column_idx = 0; column_idx < plan.size(); ++column_idx) {
     auto const& conversion = plan[column_idx];
-    if (conversion.kind == carrier_conversion_kind::NONE) { continue; }
+    if (conversion.kind == carrier_conversion_kind::NONE) {
+      if (conversion.actual.id() == cudf::type_id::DICTIONARY32 &&
+          conversion.target.id() == cudf::type_id::DICTIONARY32) {
+        ++dictionary_carriers;
+      }
+      continue;
+    }
     auto const narrowing = conversion.kind == carrier_conversion_kind::NARROW;
     if (observer != nullptr) {
       if (narrowing) {
@@ -355,6 +367,11 @@ void record_carrier_conversions(const std::vector<carrier_conversion_plan>& plan
                      narrowing ? "narrowed" : "restored",
                      cudf::type_to_name(conversion.actual),
                      cudf::type_to_name(conversion.target));
+  }
+  if (dictionary_carriers > 0 && observer != nullptr) {
+    observer->get_event_publisher().publish_compressed_materialization(
+      sirius::event::compressed_materialization_activity::scan_dictionary_carriers,
+      dictionary_carriers);
   }
 }
 
@@ -461,7 +478,7 @@ filtered_table materialize_source(sirius_gpu_scan_operator const& scan,
   auto source = scan.get_ingestible().materialize_table(input,
                                                         stream,
                                                         scan.like_swar_fastpath_enabled(),
-                                                        scan.like_cache(),
+                                                        scan.expression_caches(),
                                                         scan.expression_policy(),
                                                         validation);
   if (scan.deferred_output().empty()) { return source; }
@@ -555,7 +572,7 @@ row_selection run_cached_checkpoint(sirius_gpu_scan_operator const& scan,
                                                          stream,
                                                          space->get_default_allocator(),
                                                          scan.like_swar_fastpath_enabled(),
-                                                         scan.like_cache(),
+                                                         scan.expression_caches(),
                                                          scan.expression_policy()));
   assembly.output       = result.take_output();
   assembly.survivors    = result.take_row_positions();
@@ -627,7 +644,7 @@ row_selection select_rows(sirius_gpu_scan_operator const& scan,
                                                   space,
                                                   stream,
                                                   scan.like_swar_fastpath_enabled(),
-                                                  scan.like_cache(),
+                                                  scan.expression_caches(),
                                                   deferred.empty() ? nullptr : &assembly.survivors,
                                                   deferred.output_positions,
                                                   scan.expression_policy());
@@ -786,6 +803,7 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::get_next_task_input
     scan_input->enable_fused_scan_filter        = operator_options().enable_fused_scan_filter;
     scan_input->fused_scan                      = operator_options().fused_scan;
     scan_input->cached_view_possible            = cached_view_possible();
+    scan_input->keep_compressed                 = passes_compressed_batches();
     // Only this side knows a deferral is installed, and only a decode told before it runs can
     // report which rows it kept.
     scan_input->late_mat_wants_survivors = !deferred_output().empty();
@@ -798,6 +816,14 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::get_next_task_input
     scan_input->update(cucascade::io::cache::scan_stage::queued);
   }
   return std::move(*next);
+}
+
+bool sirius_gpu_scan_operator::passes_compressed_batches() const
+{
+  return _passes_compressed_batches && !_dynamic_filter_consumer && deferred_output().empty() &&
+         !has_physical_overrides() && _ingestible && !_ingestible->has_row_filter() &&
+         _ingestible->output_assembly_is_leading_identity() &&
+         _ingestible->materialized_column_order().size() == types.size();
 }
 
 bool sirius_gpu_scan_operator::cached_view_possible() const noexcept
@@ -901,6 +927,28 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
         "scan input is assigned to GPU " + std::to_string(space->get_device_id()) +
           " but the scan executes on GPU " + std::to_string(current));
     }
+  }
+
+  if (scan_input->compressed_passthrough) {
+    std::unique_ptr<::cucascade::idata_representation> compressed;
+    std::size_t emitted_rows = 0;
+    {
+      auto ro = scan_input->get_cached_batch()->to_read_only();
+      auto const& rep =
+        dynamic_cast<sirius::compressed_device_representation const&>(*ro.get_data());
+      emitted_rows = static_cast<std::size_t>(rep.num_rows());
+      compressed   = rep.clone(stream);
+    }
+    auto const emitted_bytes = compressed->get_size_in_bytes();
+    auto const batch_id      = ::sirius::get_next_batch_id();
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches{
+      ::cucascade::data_batch::make(batch_id, std::move(compressed))};
+    {
+      std::lock_guard<std::mutex> guard(_emitted_mutex);
+      _emitted_rows += emitted_rows;
+      _emitted_bytes += emitted_bytes;
+    }
+    return std::make_unique<pipelineable_operator_data>(std::move(batches));
   }
 
   auto receipt        = decode_receipt(*this, *scan_input);

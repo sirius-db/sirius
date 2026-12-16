@@ -18,8 +18,6 @@
 
 #include "common/optional_ptr.hpp"
 #include "common/reference_map.hpp"
-#include "duckdb/parallel/pipeline.hpp"
-#include "duckdb/parallel/task_scheduler.hpp"
 #include "exec/queue_priority.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_operator_type.hpp"
@@ -30,8 +28,11 @@
 #include "telemetry/nvtx.hpp"
 
 #include <atomic>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,10 @@ class sirius_engine;
 namespace creator {
 class task_creator;
 }  // namespace creator
+
+namespace exec {
+class query_lifecycle_registry;
+}  // namespace exec
 
 namespace telemetry {
 class telemetry_context;
@@ -58,10 +63,6 @@ class sirius_pipeline_build_state {
   constexpr static std::size_t BATCH_INCREMENT = 10000000000000;
 
  public:
-  //! Duplicate eliminated join scan dependencies
-  sirius::reference_map_t<const op::sirius_physical_operator,
-                          std::reference_wrapper<sirius_pipeline>>
-    delim_join_dependencies;
   //! Materialized CTE scan dependencies
   sirius::reference_map_t<const op::sirius_physical_operator,
                           std::reference_wrapper<sirius_pipeline>>
@@ -109,9 +110,7 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   void is_ready();
   void reset();
   void reset_sink();
-  void reset_source(bool force);
   void clear_source();
-  void schedule(std::shared_ptr<duckdb::Event>& event);
 
   //! Returns a list of all operators (including source and sink) involved in this pipeline
   std::vector<std::reference_wrapper<op::sirius_physical_operator>> get_operators();
@@ -146,8 +145,8 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
             src->type};
   }
 
-  // Returns the next ports of the pipeline's sink operator, handling special-cased composite
-  // operators like left and right delim joins. Returns an empty vector if the sink is not set.
+  // Returns the next ports of the pipeline's sink operator, or an empty vector if the sink is
+  // not set.
   [[nodiscard]] std::vector<op::sirius_physical_operator::next_port_info>
   get_next_ports_after_sink() const;
 
@@ -208,13 +207,20 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   //! update_pipeline_status. If it is, we dont want to schedule tasks for its consumers, that will
   //! be done later.
   void update_pipeline_status(bool original_pipeline = true);
-  //! Checks if the pipeline has been finished
+  //! True once the pipeline's work is done and its operators have been finalized. Stays false if
+  //! finalizing them threw.
   virtual bool is_pipeline_finished() const;
+
+  //! The exception finalize_operator() threw during the finish transition, or null. The caller
+  //! of the transition reports it, but a query that has already succeeded drops that report (an
+  //! exhausted LIMIT finishes the query without waiting for upstream pipelines), so the query
+  //! thread reads it here after retiring the query's work.
+  [[nodiscard]] std::exception_ptr finalize_error() const;
 
   //! True once any inline LIMIT has claimed its quota; in-flight tasks must still finish.
   [[nodiscard]] bool is_limit_exhausted() const;
 
-  //! Query-terminal sink (RESULT_COLLECTOR, STREAMING_SINK, or COPY_TO_FILE): no downstream
+  //! Query-terminal sink: no downstream
   //! schedule/wiring; completion signals execute().
   [[nodiscard]] bool is_query_terminal() const;
 
@@ -280,10 +286,10 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
     return build_ctx_.get_operator_params();
   }
 
-  [[nodiscard]] const std::shared_ptr<const sirius::like_multiliteral_cache>&
-  get_like_multiliteral_cache() const noexcept
+  [[nodiscard]] const std::shared_ptr<const sirius::expression_query_caches>&
+  get_expression_query_caches() const noexcept
   {
-    return build_ctx_.get_like_multiliteral_cache();
+    return build_ctx_.get_expression_query_caches();
   }
 
  private:
@@ -298,8 +304,6 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   //! The sink (i.e. destination) for data; this is e.g. a hash table to-be-built
   sirius::optional_ptr<op::sirius_physical_operator> sink;
 
-  //! The global source state
-  duckdb::unique_ptr<duckdb::GlobalSourceState> source_state;
   //! The parent pipelines (i.e. pipelines that are dependent on this pipeline to finish)
   std::vector<std::weak_ptr<sirius_pipeline>> parents;
 
@@ -312,11 +316,6 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   //! The reason is that when we start a new pipeline we insert the current minimum batch index as a
   //! placeholder Which leads to duplicate entries in the set of active batch indexes
   std::multiset<std::size_t> batch_indexes;
-
-  void schedule_sequential_task(std::shared_ptr<duckdb::Event>& event);
-  bool launch_scan_tasks(std::shared_ptr<duckdb::Event>& event, std::size_t max_threads);
-
-  bool schedule_parallel(std::shared_ptr<duckdb::Event>& event);
 
   //! Task creator pointer for scheduling downstream consumers when this pipeline finishes. Set
   //! last by prepare_for_query, so a caller on another thread that sees it sees the query's state.
@@ -340,8 +339,11 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   mutable std::mutex _status_mutex;
   std::mutex _task_creation_mutex;
   bool _task_creation_active = false;
+  //! What finalize_operator() threw during the finish transition; the pipeline then never
+  //! finishes. Guarded by _status_mutex.
+  std::exception_ptr _finalize_error;
 
-  //! Whether the pipeline has been finished
+  //! Whether the pipeline has been finished. Set after its operators are finalized.
   std::atomic<bool> pipeline_finished = false;
 
   std::atomic<std::size_t> tasks_created   = 0;
@@ -356,6 +358,17 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
 
   quent::Uuid _pipeline_uuid{quent::now_v7()};
 };
+
+//! Rethrows the first finalize failure recorded by @p pipelines, if any. Call once no finish
+//! transition can still be running.
+void rethrow_finalize_failure(const std::vector<std::shared_ptr<sirius_pipeline>>& pipelines);
+
+//! Reports every finalize failure recorded by @p pipelines to @p lifecycle. A query that had
+//! already completed dropped the report, so without this a fatal device error among them would
+//! not mark the runtime unavailable. Call once no finish transition can still be running.
+void report_finalize_failures(const std::vector<std::shared_ptr<sirius_pipeline>>& pipelines,
+                              exec::query_lifecycle_registry& lifecycle,
+                              query_id_t query_id);
 
 }  // namespace pipeline
 }  // namespace sirius

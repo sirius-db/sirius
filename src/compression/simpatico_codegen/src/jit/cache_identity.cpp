@@ -59,11 +59,11 @@ Digest request_identity(const RequestView& request)
 {
   Encoder hash("simpatico-request-");
   hash.field(request.source);
-  hash.field(request.entry);
   hash.field(request.program);
   hash.number(request.options.size());
   for (const auto option : request.options)
     hash.field(option);
+  hash.number(request.embedded_headers ? 1 : 0);
   return hash.finish();
 }
 
@@ -74,6 +74,15 @@ Digest environment_identity(const EnvironmentView& environment)
   hash.field(environment.cccl_headers);
   hash.number(environment.nvrtc_major);
   hash.number(environment.nvrtc_minor);
+  return hash.finish();
+}
+
+Digest framed_identity(std::string_view domain, std::span<const std::string_view> fields)
+{
+  Encoder hash(domain);
+  hash.number(fields.size());
+  for (const auto field : fields)
+    hash.field(field);
   return hash.finish();
 }
 

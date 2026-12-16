@@ -47,7 +47,7 @@
 
 namespace sirius {
 
-class like_multiliteral_cache;
+struct expression_query_caches;
 struct operator_params;
 
 namespace telemetry {
@@ -56,7 +56,6 @@ struct batch_telemetry_info;
 
 namespace op {
 class sirius_physical_operator;
-class sirius_physical_delim_join;
 }  // namespace op
 
 namespace pipeline {
@@ -231,6 +230,16 @@ class operator_data {
   }
 
   /**
+   * @brief Whether a task on this data stays out of the pipeline's memory history.
+   *
+   * The history predicts a task's peak memory from the size of its input. A task whose peak is
+   * set by something else says true: its operators size it with
+   * no_history_peak_memory_estimate() each time it runs, and its peak is not recorded for the
+   * tasks that follow. Its output still counts toward the pipeline's totals.
+   */
+  [[nodiscard]] virtual bool exclude_from_memory_history() const noexcept { return false; }
+
+  /**
    * @brief Record the GPU this data should be processed on.
    *
    * Set upstream of task creation when the producer of this data has already
@@ -347,6 +356,17 @@ class pipelineable_operator_data : public operator_data {
     std::optional<std::size_t> position) const;
 
   /**
+   * @brief Output of @p batches, some of which this payload forwards, holding a read handle for
+   * each.
+   *
+   * A forwarded batch keeps this payload's handle, as in the overload above; any other batch (one
+   * the operator just produced) gets a new handle.
+   */
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> forward_with_read_only_locks(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+    std::optional<std::size_t> position) const;
+
+  /**
    * @brief Release all read-only locks by resetting _read_only_data_batches.
    */
   void remove_read_only_lock()
@@ -423,8 +443,10 @@ class pipelineable_operator_data : public operator_data {
 class routed_operator_data : public pipelineable_operator_data {
  public:
   routed_operator_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
-                       std::vector<std::size_t> destinations)
-    : pipelineable_operator_data(std::move(batches)), _destinations(std::move(destinations))
+                       std::vector<std::size_t> destinations,
+                       std::optional<std::size_t> position = std::nullopt)
+    : pipelineable_operator_data(std::move(batches), position),
+      _destinations(std::move(destinations))
   {
     if (get_data_batches().size() != _destinations.size()) {
       throw std::invalid_argument("routed_operator_data: destination/batch count mismatch");
@@ -555,7 +577,7 @@ class sirius_physical_operator {
   virtual ~sirius_physical_operator() {}
 
   //! The physical operator type. Default-initialized to INVALID for the test-only default
-  //! ctor — type-dispatch sites (e.g. the wiring materializer's delim-join routing) read it
+  //! ctor — type-dispatch sites (e.g. the pipeline converter's CTE fan-out check) read it
   //! on default-constructed operators, so it must not be indeterminate.
   SiriusPhysicalOperatorType type = SiriusPhysicalOperatorType::INVALID;
   //! The set of children of the operator (operators that feed data _into_ the current operator)
@@ -576,6 +598,13 @@ class sirius_physical_operator {
   virtual std::string get_name() const;
 
   virtual std::string params_to_string() const { return ""; }
+
+  //! What the operator adds to its pipeline's Quent declaration, under its name and id there;
+  //! nullopt for nothing.
+  [[nodiscard]] virtual std::optional<quent::DynamicAttributes> telemetry_attributes() const
+  {
+    return std::nullopt;
+  }
 
   virtual std::string to_string() const;
 
@@ -610,7 +639,7 @@ class sirius_physical_operator {
 
   [[nodiscard]] bool like_swar_fastpath_enabled() const noexcept;
 
-  [[nodiscard]] std::shared_ptr<like_multiliteral_cache const> like_cache() const noexcept;
+  [[nodiscard]] std::shared_ptr<expression_query_caches const> expression_caches() const noexcept;
 
   //! Install a complete physical output schema. Callers must supply one entry per logical column;
   //! keeping this invariant local prevents a partial sidecar from silently shifting columns.
@@ -632,10 +661,16 @@ class sirius_physical_operator {
     return _alternate_physical_types;
   }
 
-  //! Whether @p type is the alternate carrier recorded for output column @p column.
+  //! Whether @p type is the alternate carrier recorded for output column @p column. STRING is the
+  //! alternate of every DICTIONARY32 carrier without a record: a dictionary carrier is a hint.
   [[nodiscard]] bool is_alternate_physical_type(std::size_t column,
                                                 cudf::data_type type) const noexcept
   {
+    if (column < _physical_types.size() &&
+        _physical_types[column].id() == cudf::type_id::DICTIONARY32 &&
+        type.id() == cudf::type_id::STRING) {
+      return true;
+    }
     return column < _alternate_physical_types.size() && _alternate_physical_types[column] == type;
   }
 
@@ -695,19 +730,6 @@ class sirius_physical_operator {
   //! `sirius_physical_plan_generator::set_parent_ops` after plan generation completes.
   [[nodiscard]] sirius_physical_operator* get_parent_op() const noexcept { return _parent_op; }
 
-  //! Non-owning pointer to the DELIM_JOIN that owns this operator's execution (nullptr if
-  //! none). Set on the distinct chain top by `wrap_delim_distinct`; the tree-based wiring
-  //! uses it to route the merge-top into each delim_scan's consumer pipeline.
-  [[nodiscard]] sirius_physical_delim_join* owning_delim_join() const noexcept
-  {
-    return _owning_delim_join;
-  }
-  //! Set by `wrap_delim_distinct` at plan-gen time; not intended to be mutated post-plan-gen.
-  void set_owning_delim_join(sirius_physical_delim_join* delim) noexcept
-  {
-    _owning_delim_join = delim;
-  }
-
   virtual bool equals(const sirius_physical_operator& other) const { return false; }
 
   virtual void verify();
@@ -715,7 +737,10 @@ class sirius_physical_operator {
   [[nodiscard]] virtual std::string_view input_port_for(
     sirius_physical_operator const& producer) const;
 
-  /** @brief Return the input barrier; the default is FULL except for ORDER_BY producers. */
+  /**
+   * @brief Return the input barrier; the default is FULL except for ORDER_BY and SORT_KEY_SAMPLE
+   * producers.
+   */
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
@@ -791,18 +816,16 @@ class sirius_physical_operator {
   // Sink interface
   virtual void sink(const operator_data& input_data, ::cuda::stream_ref stream);
 
-  //! An operator is a pipeline sink iff its tree parent is a PARTITION, BUILD_FILTER,
-  //! RIGHT_DELIM_JOIN, or DENSE_COUNT_JOIN — computed from `_parent_op` from the final tree. Those
-  //! parents consume a child's output through a repository, so the child terminates its own
-  //! pipeline. Unconditional sinks (e.g. HGB, ORDER_BY, MERGE ops, CONCAT, PARTITION,
-  //! DENSE_COUNT_JOIN) override to `true`; SORT_SAMPLE and the `delim.join` of a RIGHT_DELIM_JOIN
-  //! override to `false`.
+  //! An operator is a pipeline sink iff its tree parent is a PARTITION, BUILD_FILTER, or
+  //! DENSE_COUNT_JOIN — computed from `_parent_op` from the final tree. Those parents consume a
+  //! child's output through a repository, so the child terminates its own pipeline. Unconditional
+  //! sinks (e.g. HGB, SORT_KEY_SAMPLE, MERGE ops, CONCAT, PARTITION, DENSE_COUNT_JOIN) override
+  //! to `true`; SORT_SAMPLE and an ORDER_BY under a SORT_KEY_SAMPLE override to `false`.
   virtual bool is_sink() const
   {
     return _parent_op != nullptr &&
            (_parent_op->type == SiriusPhysicalOperatorType::PARTITION ||
             _parent_op->type == SiriusPhysicalOperatorType::BUILD_FILTER ||
-            _parent_op->type == SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN ||
             _parent_op->type == SiriusPhysicalOperatorType::DENSE_COUNT_JOIN);
   }
 
@@ -905,7 +928,8 @@ class sirius_physical_operator {
 
   void push_data_batch_at_position(std::string_view port_id,
                                    std::shared_ptr<::cucascade::data_batch> batch,
-                                   std::size_t position);
+                                   std::size_t position,
+                                   std::size_t partition_idx = 0);
 
   /// Publish to destination zero after on_input_batch_pushed observes the batch.
   void push_data_batch(std::string_view port_id, std::shared_ptr<::cucascade::data_batch> batch);
@@ -956,9 +980,6 @@ class sirius_physical_operator {
   //! Check if all ports are empty
   [[nodiscard]] virtual bool all_ports_empty();
 
-  //! Whether the task creator may hand this operator a task with no input batches. A distributed
-  //! collective needs one on a rank whose input is empty, since the other ranks wait for it.
-  [[nodiscard]] virtual bool runs_without_input() const { return false; }
   //! Check if the pipeline is finished
   bool check_pipeline_finished();
 
@@ -990,8 +1011,6 @@ class sirius_physical_operator {
   //! The parent of this operator in the plan tree; nullptr at the root or before linking.
   //! Set only by the plan generator via the private `set_parent_op()` (friend access).
   sirius_physical_operator* _parent_op = nullptr;
-  //! The DELIM_JOIN that logically owns this operator, or nullptr. See `owning_delim_join()`.
-  sirius_physical_delim_join* _owning_delim_join = nullptr;
 
  private:
   //! Optional physical cuDF carrier schema for this operator's output. SQL semantics always use

@@ -12,6 +12,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -184,6 +185,15 @@ std::unique_ptr<cudf::column> decompress_column(PlanTree const& tree,
                                                 decode_predicate const* pred = nullptr,
                                                 decode_selection const* sel  = nullptr);
 
+/// Most bytes (offsets plus chars) the keys of a DICTIONARY32 output may take. A chunk whose
+/// dictionary is larger decodes to its strings instead: every later copy of a dictionary column,
+/// by a gather, a mask, or a split, copies its keys whole.
+inline constexpr std::size_t dictionary_output_max_keys_bytes = std::size_t{512} * 1024;
+
+/// The bytes allocated to the STRING keys of DICTIONARY32 @p dictionary, known on the host without
+/// waiting on a stream; zero for one without a keys child, as a zero-row dictionary may be.
+std::size_t dictionary_keys_bytes(cudf::column const& dictionary);
+
 /// What one plan can do for a decode beyond reconstructing its column.
 ///
 /// One probe, so a capability and the route that implements it cannot drift
@@ -214,9 +224,15 @@ struct column_decode_caps {
 
   /// The plan resolves a set-membership predicate WITHOUT materialising the
   /// column — its root value is produced by a `dictionary` node, so the
-  /// predicate is answered against the keys. Pushing a predicate into any other
-  /// plan is correct but pointless: it only moves the comparison.
+  /// predicate is answered against the keys, or by a `str_split` whose chars are
+  /// an `onpair_strings` leaf, so it is answered by comparing codes. Pushing a
+  /// predicate into any other plan is correct but pointless: it only moves the
+  /// comparison.
   bool can_answer_equality = false;
+
+  /// The bytes of the keys of the `dictionary` value root, when the compress walk recorded them;
+  /// see PlanNode::dictionary_keys_bytes.
+  std::optional<std::size_t> dictionary_keys_bytes;
 
   /// The root decodes into a lane of at most 64 bits. The range ballot compares in int64, so a
   /// wider lane (DECIMAL128) can decode compacted but cannot ballot a range.
@@ -232,6 +248,33 @@ struct column_decode_caps {
 
 /// Probe @p tree once for everything a decode needs to know about it.
 column_decode_caps probe_column(PlanTree const& tree);
+
+/// A column whose plan a reader can decode as it reads each row, as Meld's units do: what the
+/// reader binds in place of the decoded column.
+struct fused_column_encoding {
+  /// The text of the `codec.scheme` that decodes it (codegen/bridge/meld_backend.hpp). Its element
+  /// type is @c type's storage, a float's being the integer of its width.
+  std::string scheme;
+  /// The type the plan decodes to.
+  cudf::data_type type{};
+  std::int64_t num_rows = 0;
+  struct buffer {
+    void const* data  = nullptr;
+    std::size_t bytes = 0;
+  };
+  /// Device buffers, one per channel in the order the scheme binds them.
+  std::vector<buffer> channels;
+  /// The rows' validity bitmask; absent when no row is NULL.
+  buffer validity;
+  std::int64_t null_count = 0;
+};
+
+/// The encoding of @p tree's column, or nothing unless its value is one fused region of the codecs
+/// Meld decodes (bitpack, FOR, zigzag, raw) with every channel stored as it is, each bitpack with
+/// the word offsets its rep keeps, of a signed integer or float type, and not all NULL. Every
+/// buffer is the plan tree's, which must outlive every read.
+std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
+                                                       ::cuda::stream_ref stream);
 
 /// Wave 1: decode @p tree's root bitpack region fused with the inclusive
 /// decoded-domain range @p pred, writing selection-mask words into

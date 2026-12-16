@@ -19,6 +19,7 @@
 #include "compressed_disk_representation.hpp"
 #include "compressed_representation.hpp"
 #include "sirius_config.hpp"
+#include "spill_io.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/copying.hpp>
@@ -26,6 +27,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <absl/cleanup/cleanup.h>
@@ -33,7 +35,7 @@
 #include <api/simpatico_codegen.hpp>
 #include <codegen/util/stream_pool.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/data/disk_io_backend.hpp>
+#include <cucascade/error.hpp>
 #include <cucascade/memory/disk_table.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
@@ -46,6 +48,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -421,22 +424,29 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   // The encoder allocates from the same GPU pool the batch is being evicted from, so
   // it runs only under a reservation of its headroom, which keeps it from taking
   // memory that other tasks are about to reserve.
-  bool reserved = false;
+  bool reserved              = false;
+  std::size_t reserved_bytes = 0;
   if (settings.encode_reserve_fraction > 0.0) {
     auto const bytes = static_cast<std::size_t>(settings.encode_reserve_fraction *
                                                 static_cast<double>(out.uncompressed_bytes));
     auto reservation = space.make_reservation_or_null(bytes);
     if (!reservation) {
-      throw spill_compression_declined("no GPU headroom for a " + std::to_string(bytes) +
-                                       " byte encode");
+      throw spill_compression_declined(
+        "no GPU headroom for a " + std::to_string(bytes) + " byte encode",
+        spill::encode_outcome::no_headroom);
     }
     if (!gpu_mr->attach_reservation_to_tracker(stream, std::move(reservation))) {
-      throw spill_compression_declined("the allocation tracker already holds a reservation");
+      throw spill_compression_declined("the allocation tracker already holds a reservation",
+                                       spill::encode_outcome::tracker_busy);
     }
-    reserved = true;
+    reserved       = true;
+    reserved_bytes = bytes;
   }
   absl::Cleanup detach = [&] {
-    if (reserved) { gpu_mr->reset_stream_reservation(stream); }
+    if (!reserved) { return; }
+    // cuCascade updates the peak before allocation. A rejected request still contributes to it.
+    spill::io_stats::get().record_encode(reserved_bytes, gpu_mr->get_peak_allocated_bytes(stream));
+    gpu_mr->reset_stream_reservation(stream);
   };
 
   std::string plan;
@@ -448,7 +458,10 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
     plan += column_plan;
   }
   // Storing every column as is saves nothing, and the encode would still copy the batch.
-  if (all_stored) { throw spill_compression_declined("no column of the batch compresses"); }
+  if (all_stored) {
+    throw spill_compression_declined("no column of the batch compresses",
+                                     spill::encode_outcome::small_saving);
+  }
 
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
   if (per_thread) {
@@ -469,7 +482,8 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   if (static_cast<double>(compressed_bytes) >
       settings.max_compressed_fraction * static_cast<double>(out.uncompressed_bytes)) {
     throw spill_compression_declined("compressed " + std::to_string(compressed_bytes) +
-                                     " bytes of " + std::to_string(out.uncompressed_bytes));
+                                       " bytes of " + std::to_string(out.uncompressed_bytes),
+                                     spill::encode_outcome::small_saving);
   }
   SIRIUS_LOG_DEBUG("[spill_compression] compressed {} bytes to {} ({} rows, {} columns)",
                    out.uncompressed_bytes,
@@ -478,6 +492,39 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
                    view.num_columns());
   return out;
 }
+
+/// Runs @p encode, the part of a conversion up to the encoded batch, and counts a throw of it as
+/// a failure of the encoder. A decline is not one: whoever falls back counts it, with its reason.
+template <typename Encode>
+encoded_batch counting_encode_failure(Encode&& encode)
+{
+  try {
+    return std::forward<Encode>(encode)();
+  } catch (spill_compression_declined const&) {
+    throw;
+  } catch (...) {
+    spill::io_stats::get().record_encode_failure();
+    throw;
+  }
+}
+
+/// Counts a failed store of an encoded batch. Constructed once the batch is encoded, it records
+/// the failure when its scope is left by an exception.
+class store_failure_scope {
+ public:
+  store_failure_scope() = default;
+  ~store_failure_scope()
+  {
+    if (std::uncaught_exceptions() > _exceptions) {
+      spill::io_stats::get().record_compressed_store_failure();
+    }
+  }
+  store_failure_scope(const store_failure_scope&)            = delete;
+  store_failure_scope& operator=(const store_failure_scope&) = delete;
+
+ private:
+  int _exceptions{std::uncaught_exceptions()};
+};
 
 /// A file under the disk space's mount directory, deleted unless released.
 class spill_file {
@@ -512,8 +559,9 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
   cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::gpu_to_compressed_host"};
-  auto const& gpu  = source.cast<cucascade::gpu_table_representation>();
-  auto encoded     = encode_for_spill(gpu, stream);
+  auto const& gpu = source.cast<cucascade::gpu_table_representation>();
+  auto encoded    = counting_encode_failure([&] { return encode_for_spill(gpu, stream); });
+  store_failure_scope const store_failure;
   auto* host_space = const_cast<cucascade::memory::memory_space*>(target_memory_space);
   auto* host_mr    = host_space->get_memory_resource_of<cucascade::memory::Tier::HOST>();
   if (host_mr == nullptr) {
@@ -547,7 +595,7 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
 }
 
 /// gpu_table to compressed_disk: encode on the device, write the .hpln file through the
-/// disk space's I/O backend.
+/// disk space's I/O context.
 std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   const cucascade::idata_representation& source,
   const cucascade::memory::memory_space* target_memory_space,
@@ -555,37 +603,55 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   [[maybe_unused]] cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::gpu_to_compressed_disk"};
-  auto const& gpu   = source.cast<cucascade::gpu_table_representation>();
-  auto encoded      = encode_for_spill(gpu, stream);
-  auto& backend     = target_memory_space->get_io_backend();
+  auto const& gpu          = source.cast<cucascade::gpu_table_representation>();
+  auto const source_device = gpu.get_memory_space().get_device_id();
+  rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{source_device}};
+  auto encoded = counting_encode_failure([&] {
+    int stream_device = -1;
+    CUCASCADE_CUDA_TRY(cudaStreamGetDevice(stream.get(), &stream_device));
+    if (stream_device != source_device) {
+      throw std::invalid_argument("compressed spill: stream belongs to a different GPU");
+    }
+    return encode_for_spill(gpu, stream);
+  });
+  store_failure_scope const store_failure;
+  auto ctx = compression::detail::spill_context(*target_memory_space);
+  if (!ctx->supports_write() || !ctx->supports_device_write()) {
+    throw std::logic_error("compressed spill: DISK context cannot write host and device memory");
+  }
   auto const header = encoded.header.size();
-  spill_file file(*target_memory_space);
-
-  backend.write(file.path(), encoded.header.data(), header, 0);
-  std::vector<cucascade::io_batch_entry> entries;
-  entries.reserve(encoded.buffers.size());
+  auto const bytes  = header + static_cast<std::size_t>(encoded.payload_bytes);
+  std::vector<cucascade::io::write_slice> host_slices{{0, header, encoded.header.data()}};
+  std::vector<cucascade::io::write_slice> device_slices;
+  device_slices.reserve(encoded.buffers.size());
   for (auto const& buffer : encoded.buffers) {
     if (buffer.size_bytes > 0 && buffer.device_ptr != nullptr) {
-      entries.push_back({.ptr         = buffer.device_ptr,
-                         .size        = static_cast<std::size_t>(buffer.size_bytes),
-                         .file_offset = header + static_cast<std::size_t>(buffer.offset)});
+      device_slices.emplace_back(header + static_cast<std::size_t>(buffer.offset),
+                                 static_cast<std::size_t>(buffer.size_bytes),
+                                 static_cast<std::uint8_t const*>(buffer.device_ptr));
     }
   }
-  backend.write_batch(file.path(), entries, stream);
-  // The device buffers go with `encoded` at return.
-  stream.sync();
+  spill_file file(*target_memory_space);
+  auto object =
+    ctx->open_io_object_for_write(file.path(), compression::detail::spill_open_options(bytes));
+  compression::detail::spill_request request{
+    ctx->mixed_writev_async(*object, host_slices, device_slices, stream)};
+  compression::detail::check_spill_bytes(request.get(), bytes);
+  // Completion is host-observed and drains device transfers before encoded buffers die.
 
-  return std::make_unique<compressed_disk_representation>(
+  auto result = std::make_unique<compressed_disk_representation>(
     *const_cast<cucascade::memory::memory_space*>(target_memory_space),
-    file.release(),
+    file.path(),
     header,
-    header + static_cast<std::size_t>(encoded.payload_bytes),
+    bytes,
     encoded.uncompressed_bytes,
     encoded.num_rows);
+  (void)file.release();
+  return result;
 }
 
-/// compressed_host to compressed_disk: write the pinned header and payload as an .hpln
-/// file through the disk space's I/O backend, with no decode and no device work.
+/// compressed_host to compressed_disk: write the header and pinned payload as an .hpln
+/// file through the disk space's I/O context, with no decode and no device work.
 std::unique_ptr<cucascade::idata_representation> flush_host_to_disk(
   const cucascade::idata_representation& source,
   const cucascade::memory::memory_space* target_memory_space,
@@ -603,24 +669,33 @@ std::unique_ptr<cucascade::idata_representation> flush_host_to_disk(
   auto const& payload      = host.payload();
   auto const payload_bytes = host.get_size_in_bytes();
   auto const block_size    = payload.block_size();
-  auto& backend            = target_memory_space->get_io_backend();
-
-  spill_file file(*target_memory_space);
-  backend.write(file.path(), header.data(), header.size(), 0);
+  auto ctx                 = compression::detail::spill_context(*target_memory_space);
+  if (!ctx->supports_write()) {
+    throw std::logic_error("compressed spill: DISK context cannot write host memory");
+  }
+  std::vector<cucascade::io::write_slice> slices{{0, header.size(), header.data()}};
   std::size_t written = 0;
   for (std::size_t block = 0; written < payload_bytes; ++block) {
     auto const n = std::min(block_size, payload_bytes - written);
-    backend.write(file.path(), payload.at(block).data(), n, header.size() + written);
+    slices.emplace_back(
+      header.size() + written, n, reinterpret_cast<std::uint8_t const*>(payload.at(block).data()));
     written += n;
   }
+  spill_file file(*target_memory_space);
+  auto object = ctx->open_io_object_for_write(
+    file.path(), compression::detail::spill_open_options(header.size() + payload_bytes));
+  compression::detail::spill_request request{ctx->host_writev_async(*object, slices)};
+  compression::detail::check_spill_bytes(request.get(), header.size() + payload_bytes);
 
-  return std::make_unique<compressed_disk_representation>(
+  auto result = std::make_unique<compressed_disk_representation>(
     *const_cast<cucascade::memory::memory_space*>(target_memory_space),
-    file.release(),
+    file.path(),
     header.size(),
     header.size() + payload_bytes,
     host.get_uncompressed_data_size_in_bytes(),
     host.num_rows());
+  (void)file.release();
+  return result;
 }
 
 }  // namespace

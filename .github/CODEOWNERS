@@ -65,6 +65,7 @@ src/**/telemetry/                   @sirius-db/sirius-telemetry
 
 # ── Build ─────────────────────────────────────────────────────────────────────
 /.github                            @sirius-db/sirius-build
+/conda.recipe/                      @sirius-db/sirius-build
 /Makefile                           @sirius-db/sirius-build
 /pixi.*                             @sirius-db/sirius-build
 /scripts/pixi*                      @sirius-db/sirius-build

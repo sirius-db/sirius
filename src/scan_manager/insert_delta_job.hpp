@@ -126,10 +126,8 @@ struct insert_delta_workset {
  * back in row-group order. The fill tasks themselves are not dispatched here.
  *
  * A bundle closes when the next row group would exceed the
- * approximate_batch_size byte budget, push a varchar column past the cudf
- * int32 chars threshold, or leave the cumulative row count off a byte
- * boundary. Staged validity needs byte-aligned row offsets, so a row group
- * with row_count % 8 != 0 always ends its bundle.
+ * approximate_batch_size byte budget or push a varchar column past the cudf
+ * int32 chars threshold.
  *
  * Each bundle gets one pinned staging block on its GPU's NUMA node when the
  * bytes fit, else pageable memory. Mask words start zeroed; fill tasks set

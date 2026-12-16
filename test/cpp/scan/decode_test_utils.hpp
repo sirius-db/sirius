@@ -21,6 +21,8 @@
 // on device via rmm::device_buffer.
 //===----------------------------------------------------------------------===//
 
+#include <cudf/column/column.hpp>
+
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
@@ -69,6 +71,50 @@ inline ::sirius::cuda::scan::gpu_segment_desc segment(rmm::device_buffer const& 
                                                 static_cast<uint32_t>(buf.size()),
                                                 row_offset,
                                                 row_count};
+}
+
+/// UNCOMPRESSED validity for rows `[bounds.front(), bounds.back())` of @p valid, one
+/// segment per `[bounds[i], bounds[i + 1])`, each packed from bit 0 of its own bytes.
+/// The unused bits of a segment's last byte are 0 (null), so a decoder that copies
+/// whole bytes marks the next segment's first rows null.
+struct staged_validity {
+  std::vector<rmm::device_buffer> buffers;
+  ::sirius::cuda::scan::gpu_codec_run run{duckdb::CompressionType::COMPRESSION_UNCOMPRESSED, {}};
+
+  staged_validity(std::vector<bool> const& valid,
+                  std::vector<uint32_t> const& bounds,
+                  ::cuda::stream_ref stream)
+  {
+    buffers.reserve(bounds.size());
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+      auto const rows = bounds[i + 1] - bounds[i];
+      std::vector<uint8_t> bytes((rows + 7) / 8, 0);
+      for (uint32_t r = 0; r < rows; ++r) {
+        if (valid[bounds[i] + r]) bytes[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
+      }
+      buffers.emplace_back(bytes.data(), bytes.size(), stream);
+      run.segments.push_back(segment(buffers.back(), bounds[i], rows));
+      // The copy from pageable `bytes` may still be in flight when it is freed.
+      stream.wait();
+    }
+  }
+};
+
+/// REQUIRE @p column's null mask to mark exactly the rows @p valid says are valid.
+inline void require_validity(cudf::column const& column,
+                             std::vector<bool> const& valid,
+                             cudaStream_t stream)
+{
+  auto const rows = valid.size();
+  REQUIRE(column.size() == static_cast<cudf::size_type>(rows));
+  auto words   = download<uint32_t>(column.view().null_mask(), (rows + 31) / 32, stream);
+  size_t nulls = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    bool const got = (words[i / 32] >> (i % 32)) & 1u;
+    if (got != valid[i]) FAIL("row=" << i << " expected valid=" << valid[i]);
+    nulls += valid[i] ? 0 : 1;
+  }
+  REQUIRE(column.null_count() == static_cast<cudf::size_type>(nulls));
 }
 
 /// Builds a `gpu_column_decode_input` with one codec_run on `data`.

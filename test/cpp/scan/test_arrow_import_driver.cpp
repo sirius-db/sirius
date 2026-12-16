@@ -1943,11 +1943,17 @@ struct arrow_engine_fixture {
     local->set_preferred_device_id(0);
     scheduler->schedule(
       std::make_unique<observed_arrow_task>(1, std::move(local), global, retries));
+    // A retried attempt counts as completed when it is destroyed, before its retry runs; the
+    // retry is created first, so all tasks are done only when the two counts meet. Read
+    // completed before created, or a retry created between the reads goes unnoticed.
+    auto done = [&] {
+      auto const completed = pipeline->get_tasks_completed();
+      return completed == pipeline->get_tasks_created() || completion->has_error();
+    };
     auto deadline = std::chrono::steady_clock::now() + 10s;
-    while (!pipeline->get_tasks_completed() && !completion->has_error() &&
-           std::chrono::steady_clock::now() < deadline)
+    while (!done() && std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(1ms);
-    bool finished = pipeline->get_tasks_completed() || completion->has_error();
+    bool finished = done();
     sirius::test::retire_scheduler_query(
       lifecycle, *scheduler, pipeline->get_query_id(), false, creator.get());
     REQUIRE(finished);
@@ -2536,7 +2542,9 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
       std::lock_guard lock(reading.mutex);
       entered = reading.entered;
     }
-    if (entered || completion.has_error()) break;
+    // The second read can start before the first batch is published, and
+    // request_stop closes publication.
+    if ((entered && publications == 1) || completion.has_error()) break;
   }
   if (reason == sm::stop_reason::failure_induced)
     completion.report_error(std::make_exception_ptr(std::runtime_error("original failure")));
@@ -2716,7 +2724,9 @@ TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinato
       std::lock_guard lock(reading.mutex);
       entered = reading.entered;
     }
-    if (entered || completion.has_error()) break;
+    // The second read can start before the first batch is published, and
+    // request_stop closes publication.
+    if ((entered && publications == 1) || completion.has_error()) break;
   }
   // The producer is inside next(), before its own stop check: the stop is observed by the
   // producer, not by the driver's bracketing checks.

@@ -2,15 +2,24 @@ target_sources(
   sirius_objects
   PRIVATE aggregate/aggregate_op_util.cpp
           aggregate/stddev.cpp
-          aggregate/group_key_labels.cpp
           aggregate/carried_columns.cpp
           aggregate/gpu_aggregate_impl.cpp
+          window/aggregate_plan.cpp
           window/aggregate_types.cpp
           window/cumulative.cpp
           window/float_extremum.cpp
+          window/framed.cpp
+          window/key_value.cpp
+          window/range_index.cpp
           window/ranking.cpp
           window/whole_partition.cpp
           merge/gpu_merge_impl.cpp
+          merge/bounded_kway_merge.cu
+          merge/detail/kway_comparator.cu
+          merge/detail/kway_corank.cu
+          merge/detail/kway_tile_merge.cu
+          merge/detail/kway_gather.cu
+          discard_copy_function.cpp
           order/gpu_order_impl.cpp
           partition/gpu_partition_impl.cpp
           partition/partition_exchange.cpp
@@ -26,6 +35,7 @@ target_sources(
           scan/dynamic_filter_merge.cpp
           scan/sirius_physical_dynamic_filter.cpp
           scan/host_keep_mask.cpp
+          scan/key_range_pruning.cpp
           scan/owning_table_view.cpp
           scan/parquet_batch_layout.cpp
           scan/parquet_byte_range.cpp
@@ -47,6 +57,9 @@ target_sources(
           scan/row_lineage.cu
           scan/positional_visibility.cpp
           scan/positional_visibility.cu
+          scan/generator/generator_batch.cu
+          scan/generator/generator_strings.cu
+          scan/generator/generate_function.cpp
           scan/field_id_mapping.cpp
           scan/arrow_materializer.cpp
           scan/parquet_materialize.cpp
@@ -61,7 +74,6 @@ target_sources(
           scan/puffin_reader.cpp
           scan/positional_delete_filter.cpp
           scan/equality_delete_filter.cpp
-          scan/iceberg_delete_pipeline.cpp
           scan/iceberg_gpu_ingestible.cpp
           scan/iceberg_dv_preparation.cpp
           dynamic_filter/dynamic_filter_key_domain.cpp
@@ -77,15 +89,16 @@ target_sources(
           sirius_physical_streaming_source.cpp
           sirius_physical_concat.cpp
           sirius_physical_cte.cpp
-          sirius_physical_delim_join.cpp
           sirius_physical_dense_count_join.cpp
-          sirius_physical_dummy_scan.cpp
           sirius_physical_empty_result.cpp
           sirius_physical_filter.cpp
+          sirius_physical_generator.cpp
           sirius_physical_gpu_values.cpp
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp
           join_cross_schedule.cpp
+          plan_snapshot.cpp
+          plan_walk.cpp
           sirius_physical_hash_join.cpp
           sirius_physical_limit.cpp
           sirius_physical_merge_sort.cpp
@@ -96,12 +109,16 @@ target_sources(
           sirius_physical_partition.cpp
           sirius_physical_partition_consumer_operator.cpp
           sirius_physical_passthrough_sink.cpp
+          sirius_physical_discard_sink.cpp
           sirius_physical_projection.cpp
           sirius_physical_replicate.cpp
           sirius_physical_parquet_sink.cpp
           sirius_physical_result_collector.cpp
+          sirius_physical_sort_key_sample.cpp
           sirius_physical_sort_partition.cpp
           sirius_physical_sort_sample.cpp
+          sort_key_sample.cpp
+          pipeline_wake.cpp
           distributed/sample_all_gather_boundaries.cpp
           distributed/bloom_all_gather_merge.cpp
           sirius_physical_table_scan.cpp
@@ -109,9 +126,12 @@ target_sources(
           sirius_physical_ungrouped_aggregate.cpp
           sirius_physical_union.cpp
           sirius_physical_window.cpp
+          sirius_physical_window_ghost_slice.cpp
+          sirius_physical_window_index.cpp
           aggregate/average.cu
           aggregate/wide_integer_sum.cu
           join/kept_build_marks.cu
+          join/output_slices.cu
           partition/crc32_partition_hash.cu
           replicate/gpu_replicate_impl.cu
           scan/equality_delete_mask.cu)

@@ -17,7 +17,6 @@
 #pragma once
 
 #include <duckdb/main/client_context.hpp>
-#include <duckdb/main/connection.hpp>
 #include <sirius_context.hpp>
 
 #include <string>
@@ -28,12 +27,10 @@ namespace sirius::op::scan {
  * @brief The one place Sirius opens a DuckDB connection to read Iceberg metadata while planning.
  *
  * Iceberg's bind callback identifies the selected snapshot. The separate metadata
- * query reads its manifests by that ID, using the same table path. If the snapshot
+ * query reads its manifests by that ID, using the same table path or catalog name. If the snapshot
  * was expired before the metadata query, Iceberg reports the missing ID.
- * The path must keep identifying the same table during the query. When the loaded
- * extension accepts expected_table_uuid, the query passes the bound table UUID and
- * iceberg_metadata() rejects another table. Otherwise replacement by another table
- * with the same snapshot ID is not detected.
+ * iceberg_metadata() also checks the bound table UUID in the same call that lists
+ * the entries. A replacement at the same location fails even if the snapshot IDs match.
  *
  * ## What it deliberately does NOT do
  *

@@ -17,6 +17,7 @@
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/scan/generator/generate_function.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_streaming_source.hpp"
@@ -118,6 +119,8 @@ duckdb::unique_ptr<duckdb::FunctionData> replacement_bind(
     return duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
   if (name == "sirius_stream_source")
     return duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
+  if (name == "sirius_generate")
+    return duckdb::make_uniq<sirius::op::scan::generator::GenerateFunctionData>();
   return duckdb::make_uniq<duckdb::MultiFileBindData>();
 }
 
@@ -448,7 +451,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("ROLLBACK");
 }
 
-TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts][shared_context]")
+TEST_CASE("Scan registry verifies all seven catalog functions", "[scan][contracts][shared_context]")
 {
   REQUIRE(sirius::test::g_shared_env);
   auto con = sirius::test::g_shared_env->make_connection();
@@ -463,7 +466,7 @@ TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts]
   std::set<std::string> names;
   for (auto const& entry : sirius::planner::registered_connectors()) {
     names.insert(entry.function_name);
-    if (entry.function_name == "sirius_stream_source") {
+    if (entry.function_name == "sirius_stream_source" || entry.function_name == "sirius_generate") {
       CHECK(entry.certify == nullptr);
     } else {
       CHECK(entry.certify != nullptr);
@@ -474,7 +477,8 @@ TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts]
                                          "read_parquet",
                                          "sirius_read_parquet",
                                          "iceberg_scan",
-                                         "sirius_stream_source"});
+                                         "sirius_stream_source",
+                                         "sirius_generate"});
   for (auto const& name : names) {
     auto& catalog_entry = duckdb::Catalog::GetSystemCatalog(*con.context)
                             .GetEntry<duckdb::TableFunctionCatalogEntry>(
@@ -488,6 +492,8 @@ TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts]
         bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
       } else if (name == "sirius_stream_source") {
         bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
+      } else if (name == "sirius_generate") {
+        bind = duckdb::make_uniq<sirius::op::scan::generator::GenerateFunctionData>();
       } else {
         bind = duckdb::make_uniq<duckdb::MultiFileBindData>();
       }
@@ -577,6 +583,48 @@ TEST_CASE("Parquet plan copies preserve the pruned bound file inventory",
   CHECK(copied_bind.file_list->GetTotalFileCount() == 1);
   CHECK(canonical_read_view_text(capture_bound_read_view(original, *con.context)) ==
         canonical_read_view_text(capture_bound_read_view(copied, *con.context)));
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
+// A copy binds the scan to the first file it was bound to, not to its wildcard again: the
+// directory is not listed a second time, so a file that appeared in it since is not seen.
+TEST_CASE("Parquet plan copies bind the scan's first file in place of its wildcard",
+          "[scan][contracts][shared_context]")
+{
+  REQUIRE(sirius::test::g_shared_env);
+  auto con = sirius::test::g_shared_env->make_connection();
+  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
+  sirius::test::scratch_dir files("wildcard_plan_copy");
+  for (auto const* name : {"b.parquet", "c.parquet", "d.parquet"}) {
+    auto const path = sirius::test::sql_literal((files.path() / name).string());
+    REQUIRE_FALSE(
+      con.Query("COPY (SELECT 1::INTEGER AS id) TO " + path + " (FORMAT PARQUET)")->HasError());
+  }
+  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
+  auto const wildcard = (files.path() / "*.parquet").string();
+  auto plan           = con.ExtractPlan("SELECT sum(id) FROM read_parquet(" +
+                              sirius::test::sql_literal(wildcard) + ")");
+  auto& original      = first_get(*plan);
+  auto& original_bind = original.bind_data->Cast<duckdb::MultiFileBindData>();
+  REQUIRE(original_bind.file_list->GetTotalFileCount() == 3);
+
+  // Sorts before the bound files and has another type for the column: a bind of the wildcard
+  // would read the schema here and refuse the copy.
+  auto other      = sirius::test::g_shared_env->make_connection();
+  auto const late = sirius::test::sql_literal((files.path() / "a.parquet").string());
+  REQUIRE_FALSE(
+    other.Query("COPY (SELECT 'x'::VARCHAR AS id) TO " + late + " (FORMAT PARQUET)")->HasError());
+
+  auto copy         = sirius::transparent::copy_logical_plan(*plan, *con.context);
+  auto& copied      = first_get(*copy);
+  auto& copied_bind = copied.bind_data->Cast<duckdb::MultiFileBindData>();
+  CHECK(copied_bind.file_list->GetTotalFileCount() == 3);
+  CHECK(copied.returned_types == original.returned_types);
+  // Both plans still name the wildcard.
+  REQUIRE(original.parameters.size() == 1);
+  REQUIRE(copied.parameters.size() == 1);
+  CHECK(original.parameters[0].ToString() == wildcard);
+  CHECK(copied.parameters[0].ToString() == wildcard);
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
@@ -1241,6 +1289,8 @@ TEST_CASE("Scan registry first lookup child", "[.][registry_trust_child][shared_
       bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
     else if (source.function_name == "sirius_stream_source")
       bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
+    else if (source.function_name == "sirius_generate")
+      bind = duckdb::make_uniq<sirius::op::scan::generator::GenerateFunctionData>();
     else
       bind = duckdb::make_uniq<duckdb::MultiFileBindData>();
     bool const nested = std::string_view(phase).find("nested_") != std::string_view::npos;

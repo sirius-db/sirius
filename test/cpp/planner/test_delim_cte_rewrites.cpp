@@ -19,6 +19,7 @@
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/scoped_sirius_setting.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/table_filter_test_utils.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -32,9 +33,11 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <vector>
 
 using namespace duckdb;
 
@@ -74,7 +77,8 @@ void count_operators(LogicalOperator const& op, plan_stats& stats)
 struct rules {
   bool exists = false;
   bool carry  = false;
-  int repeat  = 1;  ///< Times each chosen rule is applied
+  int repeat  = 1;                                ///< Times each chosen rule is applied
+  std::function<void(LogicalOperator&)> prepare;  ///< Edits the bound plan before the rules
 };
 
 /// The plan as the binder leaves it, with the chosen rules applied to it directly: what the
@@ -89,6 +93,7 @@ plan_stats bound(Connection& con, std::string const& sql, rules const& apply)
     Planner planner(*con.context);
     planner.CreatePlan(std::move(parser.statements[0]));
     REQUIRE(planner.plan);
+    if (apply.prepare) { apply.prepare(*planner.plan); }
     for (int i = 0; i < apply.repeat; ++i) {
       if (apply.exists) {
         stats.exists_answered +=
@@ -142,8 +147,7 @@ struct delim_rewrites_fixture {
     db  = sirius::test::open_sirius_db(db_dir.file("delim_rewrites.db").c_str(), cfg);
     con = std::make_unique<Connection>(*db);
     for (char const* sql :
-         {"SET delim_join_as_cte = true",
-          "CREATE TABLE nations (nk INTEGER, region VARCHAR)",
+         {"CREATE TABLE nations (nk INTEGER, region VARCHAR)",
           "INSERT INTO nations SELECT range, 'R' || (range % 5) FROM range(25)",
           // More rows than a quarter of `sales`.
           "CREATE TABLE many_nations (nk INTEGER, region VARCHAR)",
@@ -187,6 +191,56 @@ std::string twin_query(std::string const& subquery  = "(SELECT sum(sa.amount)" +
                        std::string const& outer     = selective_outer)
 {
   return scalar_query(subquery, outer) + " AND " + predicate;
+}
+
+void collect_sales_scans(LogicalOperator& op, std::vector<LogicalGet*>& found)
+{
+  if (op.type == LogicalOperatorType::LOGICAL_GET) {
+    auto& get = op.Cast<LogicalGet>();
+    if (auto const table = get.GetTable(); table && table->name == "sales") {
+      found.push_back(&get);
+    }
+  }
+  for (auto& child : op.children) {
+    collect_sales_scans(*child, found);
+  }
+}
+
+LogicalComparisonJoin* find_mark_join(LogicalOperator& op)
+{
+  if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+      op.Cast<LogicalComparisonJoin>().join_type == JoinType::MARK) {
+    return &op.Cast<LogicalComparisonJoin>();
+  }
+  for (auto& child : op.children) {
+    if (auto* found = find_mark_join(*child)) { return found; }
+  }
+  return nullptr;
+}
+
+/// The two `sales` scans of a `twin_query` plan.
+struct sales_scans {
+  LogicalGet* aggregate;  ///< Under the join-back: the scalar subquery's
+  LogicalGet* exists;     ///< Under the MARK join: the EXISTS's
+};
+
+sales_scans find_sales_scans(LogicalOperator& plan)
+{
+  auto* const mark = find_mark_join(plan);
+  REQUIRE(mark != nullptr);
+  std::vector<LogicalGet*> all;
+  std::vector<LogicalGet*> exists;
+  collect_sales_scans(plan, all);
+  collect_sales_scans(*mark->children[1], exists);
+  REQUIRE(all.size() == 2);
+  REQUIRE(exists.size() == 1);
+  return {all[0] == exists[0] ? all[1] : all[0], exists[0]};
+}
+
+/// The optional filter `s_sk IN (1, 2)`, as DuckDB adds one to prune a scan.
+void add_optional_supplier_filter(LogicalGet& get)
+{
+  sirius::test::add_optional_in_filter(get, "s_sk", {Value::INTEGER(1), Value::INTEGER(2)});
 }
 
 }  // namespace
@@ -285,6 +339,34 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
 }
 
 TEST_CASE_METHOD(delim_rewrites_fixture,
+                 "delim rewrites - an outer side without a row estimate keeps its EXISTS",
+                 "[delim_cte_rewrites][plan]")
+{
+  std::string const subquery = "(SELECT sum(sa.amount)" + rows() + ")";
+  std::string const exists   = "EXISTS (SELECT 1" + rows() + ")";
+
+  // Control: the outer rows behind a projection, read from a table, whose row count is known.
+  auto const counted =
+    bound(*con,
+          twin_query(subquery, exists, "(SELECT nk, region FROM nations) n WHERE n.region = 'R1'"),
+          {.exists = true});
+  INFO(counted.text);
+  CHECK(counted.exists_answered == 1);
+
+  // The same shape over a table function that estimates nothing. DuckDB reports such a scan as
+  // one row, which would pass for the smallest of tables.
+  auto const uncounted = bound(*con,
+                               twin_query(subquery,
+                                          exists,
+                                          "(SELECT \"int\" AS nk, \"varchar\" AS region "
+                                          "FROM test_all_types()) n WHERE n.region = 'R1'"),
+                               {.exists = true});
+  INFO(uncounted.text);
+  CHECK(uncounted.exists_answered == 0);
+  CHECK(uncounted.mark_joins == 1);
+}
+
+TEST_CASE_METHOD(delim_rewrites_fixture,
                  "delim rewrites - a subquery's keys reach the table an equality ties to them",
                  "[delim_cte_rewrites][plan]")
 {
@@ -345,15 +427,15 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
 }
 
 TEST_CASE_METHOD(delim_rewrites_fixture,
-                 "delim rewrites - both rules are off by default",
+                 "delim rewrites - both rules are on by default",
                  "[delim_cte_rewrites][plan]")
 {
   auto const plan = optimized(*con, twin_query());
   INFO(plan.text);
-  // DuckDB's plan: the subquery's tables are joined twice, the keys restrict `suppliers` only,
-  // and the EXISTS is kept.
-  CHECK(plan.sales_scans == 2);
-  CHECK(plan.outer_joins == 1);
+  // The subquery's tables are joined once, the keys restrict `suppliers` and `customers`, and the
+  // EXISTS is gone.
+  CHECK(plan.sales_scans == 1);
+  CHECK(plan.outer_joins == 0);
   CHECK(plan.semi_joins + plan.mark_joins == 2);
 }
 
@@ -364,8 +446,64 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   // Both rules on, so that only the query's destination keeps them from the plan.
   sirius::test::scoped_sirius_setting exists_switch(*con, "enable_exists_from_aggregate", true);
   sirius::test::scoped_sirius_setting carry_switch(*con, "enable_subquery_key_carry", true);
-  sirius::test::scoped_sirius_setting cpu(*con, "gpu_execution", false);
-  auto const plan = optimized(*con, twin_query());
-  INFO(plan.text);
-  CHECK(plan.sales_scans == 2);
+
+  SECTION("GPU execution is off")
+  {
+    sirius::test::scoped_sirius_setting cpu(*con, "gpu_execution", false);
+    auto const plan = optimized(*con, twin_query());
+    INFO(plan.text);
+    CHECK(plan.sales_scans == 2);
+  }
+  SECTION("the statement returns no rows, so Sirius never runs it")
+  {
+    auto const plan = optimized(*con, "CREATE TABLE revenue_copy AS " + twin_query());
+    INFO(plan.text);
+    CHECK(plan.sales_scans == 2);
+  }
+}
+
+TEST_CASE_METHOD(delim_rewrites_fixture,
+                 "delim rewrites - an EXISTS is kept when the aggregate's scan has an optional "
+                 "filter it lacks",
+                 "[delim_cte_rewrites][plan]")
+{
+  // The aggregate's rows answer the EXISTS. An optional filter on the aggregate's scan may have
+  // removed rows its own branch does not need but the EXISTS does.
+  SECTION("only the aggregate's scan carries it")
+  {
+    auto const after =
+      bound(*con, twin_query(), {.exists = true, .prepare = [](LogicalOperator& plan) {
+                                   auto const scans = find_sales_scans(plan);
+                                   add_optional_supplier_filter(*scans.aggregate);
+                                   REQUIRE(sirius::test::has_optional_filter(*scans.aggregate));
+                                   REQUIRE_FALSE(sirius::test::has_optional_filter(*scans.exists));
+                                 }});
+    INFO(after.text);
+    CHECK(after.exists_answered == 0);
+    CHECK(after.mark_joins == 1);
+  }
+  // Rows the EXISTS's own optional filter may remove are rows it does not need.
+  SECTION("only the EXISTS's scan carries it")
+  {
+    auto const after = bound(
+      *con, twin_query(), {.exists = true, .prepare = [](LogicalOperator& plan) {
+                             auto const scans = find_sales_scans(plan);
+                             add_optional_supplier_filter(*scans.exists);
+                             REQUIRE_FALSE(sirius::test::has_optional_filter(*scans.aggregate));
+                             REQUIRE(sirius::test::has_optional_filter(*scans.exists));
+                           }});
+    INFO(after.text);
+    CHECK(after.exists_answered == 1);
+  }
+  SECTION("both scans carry it")
+  {
+    auto const after =
+      bound(*con, twin_query(), {.exists = true, .prepare = [](LogicalOperator& plan) {
+                                   auto const scans = find_sales_scans(plan);
+                                   add_optional_supplier_filter(*scans.aggregate);
+                                   add_optional_supplier_filter(*scans.exists);
+                                 }});
+    INFO(after.text);
+    CHECK(after.exists_answered == 1);
+  }
 }

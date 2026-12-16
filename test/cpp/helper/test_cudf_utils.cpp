@@ -23,6 +23,7 @@
 // sentinel pointers. The make_empty_table tests build real zero-row cuDF columns.
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "helper/logical_type.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
@@ -31,6 +32,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
@@ -327,6 +329,31 @@ TEST_CASE("shared column comparison ignores unused storage and checks row validi
     REQUIRE_FALSE(columns_logically_equal(lhs->view(), rhs->view(), stream));
   }
 
+  SECTION("validity and values are compared past the first mask words")
+  {
+    std::vector<int32_t> values(300);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      values[i] = static_cast<int32_t>(i);
+    }
+    auto lhs = make_column(values);
+    null_at(*lhs, 7);
+    values[250] = -1;
+    auto rhs    = make_column(values);
+    null_at(*rhs, 7);
+    REQUIRE_FALSE(columns_logically_equal(lhs->view(), rhs->view(), stream));
+
+    null_at(*rhs, 250);
+    REQUIRE_FALSE(columns_logically_equal(lhs->view(), rhs->view(), stream));
+    null_at(*lhs, 250);
+    REQUIRE(columns_logically_equal(lhs->view(), rhs->view(), stream));
+    auto const tail = [stream](cudf::column const& column) {
+      return cudf::slice(column.view(), {37, 300}, stream).front();
+    };
+    REQUIRE(columns_logically_equal(tail(*lhs), tail(*rhs), stream));
+    null_at(*rhs, 251);
+    REQUIRE_FALSE(columns_logically_equal(tail(*lhs), tail(*rhs), stream));
+  }
+
   SECTION("all-valid masks are optional and mask padding is ignored")
   {
     auto lhs  = make_column({10, 20, 30});
@@ -371,7 +398,8 @@ TEST_CASE("shared column comparison ignores unused storage and checks row validi
   SECTION("string values are checked and sliced views compare against compact storage")
   {
     auto const make_strings = [stream, &make_column](std::string const& text) {
-      rmm::device_buffer chars(text.size(), stream);
+      auto chars = sirius::make_column_data_buffer(
+        text.size(), stream, cudf::get_current_device_resource_ref());
       REQUIRE(cudaMemcpyAsync(
                 chars.data(), text.data(), text.size(), cudaMemcpyHostToDevice, stream.get()) ==
               cudaSuccess);
@@ -379,7 +407,7 @@ TEST_CASE("shared column comparison ignores unused storage and checks row validi
       return cudf::make_strings_column(
         3,
         make_column({0, 1, 2, 3}),
-        std::move(chars),
+        sirius::strings_data_buffer(std::move(chars)),
         0,
         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
     };

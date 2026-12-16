@@ -8,7 +8,10 @@ The public C API provides a C ABI for embedding Sirius. Include the headers unde
 - `<sirius-c/export.h>` defines visibility and C/C++ declaration helpers.
 - `<sirius-c/context/config_builder.h>` builds immutable context configurations.
 - `<sirius-c/object_store/config_builder.h>` builds immutable object-store configurations.
+- `<sirius-c/object_store/registry.h>` maps URI prefixes to object-store configurations.
 - `<sirius-c/context/context.h>` creates and owns an engine context.
+- `<sirius-c/plan/prepare.h>` binds, inspects, and starts plans.
+- `<sirius-c/execution/execution.h>` waits for or releases a running plan.
 - `<sirius-c/schema.h>` constructs and inspects immutable typed schemas.
 - `<sirius-c/plan/plan.h>` constructs and inspects immutable physical plans.
 - `<sirius-c/error.h>` defines fixed-width status codes and owned diagnostics.
@@ -96,7 +99,33 @@ diagnostic for SIRIUS_INVALID_CONFIGURATION names the field and the reason. No f
 returns a field. See the
 [complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/object_store.c).
 
-Nothing in the engine consumes these configurations yet.
+## Object-store registry
+
+A registry lists the stores a caller may read from: each store is a URI prefix and the
+configuration that serves the URIs under it. Registries are immutable.
+sirius_object_store_registry_with_store() returns a new registry with one store added, or
+replaced when the prefix is already present; release the input once the result replaces it.
+One configuration can serve several prefixes.
+
+Register an empty prefix for the S3 fallback, or a prefix such as `s3://bucket/` or
+`s3://bucket/data/`. Write the scheme in lowercase. The bucket may contain ASCII letters,
+digits, `.`, `_` and `-`; it must not be empty, `.` or `..`. End each prefix component with `/`;
+components after the bucket must not be empty, equal `.` or `..`, or contain `%`. A prefix
+cannot contain `?` or `#`.
+
+Matching compares the lookup scheme without regard to ASCII case and compares bucket and key
+bytes exactly. A nonempty registry refuses an empty key after the bucket/key separator, an
+empty, `.` or `..` key segment, a trailing slash, or a literal `%` in the key before selecting
+any store, even if only the fallback is registered. For example, plan construction keeps `%2F`
+as written; the matcher refuses that key rather than treating it as `/`. Otherwise the longest
+matching prefix wins. If no nonempty prefix matches, the fallback can serve only a URI beginning
+with `s3://` in either ASCII case.
+
+A NULL prefix pointer with a nonzero size or a NUL byte in the supplied range gives
+`SIRIUS_INVALID_ARGUMENT`. A prefix that fails the grammar checks gives
+`SIRIUS_INVALID_CONFIGURATION`; an available diagnostic names `uri_prefix` and the reason, not
+the supplied value. Building a registry reads no file and consults no I/O backend. No engine API
+consumes a registry yet.
 
 ## Engine context
 
@@ -108,15 +137,16 @@ lifetime constraints.
 
 ## Physical plan construction
 
-Construct plans without a context, GPU, or file access. The initial subset supports
-Boolean and Int64 fields, a local Parquet scan with an explicit schema, typed column
-references and literals, comparisons, and filters. Each factory returns a complete
-immutable object or an error. Schema names and column types are checked during
-construction. Field names are case-sensitive; file schemas and engine support
-belong to future preparation.
+Construct plans without a context, a GPU, or any file or network access. The initial subset
+supports Boolean and Int64 fields, a Parquet scan of a local file or an S3 object with an
+explicit schema, typed column references and literals, comparisons, and filters. Each factory
+returns a complete immutable object or an error. Schema names and column types are checked
+during construction. Field names are case-sensitive. Preparation checks engine
+support. The scan verifies each file's schema at open. An opt-in mode also
+verifies it during preparation.
 
 ```text
-ParquetScan(schema, path) → Filter(predicate) → Plan
+ParquetScan(schema, location) → Filter(predicate) → Plan
 predicate = comparison(column, literal)
 ```
 
@@ -125,6 +155,13 @@ sirius_expression_literal_int64(), sirius_expression_compare(), sirius_plan_filt
 and sirius_plan_from_root() to build a scan with an integer predicate. See the
 [complete C example](https://github.com/sirius-db/sirius/blob/main/test/cmake/installed_consumer/plan.c)
 for error handling and ownership cleanup.
+
+Use sirius_plan_from_substrait() to construct the same owned plan handle from
+serialized Substrait protobuf bytes. It accepts a single local Parquet scan with
+nullable i64 columns and optional column-to-literal comparison filters. Set both
+byte-range fields (`start` and `length`) to zero for a whole-file scan. The
+caller can release the input buffer when the call returns. Release a successful
+result with sirius_plan_release().
 
 Nodes retain their inputs and expressions. Releasing temporary handles does not
 invalidate the finished plan. Column references belong to one exact input node;
@@ -137,16 +174,56 @@ These functions expose node kinds, input links, and schemas; construction neithe
 filters nor changes the chosen operators. sirius_plan_describe() provides a readable
 explanation with shared expression definitions. Its text is diagnostic, not a
 serialization format. Full expression-tree accessors are a separate addition.
-Borrowed inspection handles may be retained independently. Relative source paths
-are resolved using the working directory at future preparation time; the same
-relative description can therefore refer to different files in different directories.
-Paths identify a single literal filename; glob characters are never expanded.
+Borrowed inspection handles may be retained independently.
+
+A scan source is a nonempty byte string without NUL, denoting a local path or an S3
+location. Its bytes are stored as given and identify a single literal file or object; glob
+characters are never expanded. Relative local paths are resolved using the working
+directory at preparation time; the same relative description can therefore refer to
+different files in different directories.
+
+For example, `s3//b/k`, a name consisting of a space followed by `s3://b/k`, and `"s3://b/k"`
+with the quote bytes included are local paths. Their escaped names appear in the description.
+By contrast, `s3:/b/k` has a URI scheme but is not a valid S3 location, so construction
+refuses it.
+
+An S3 location is `s3://bucket/key`, with the scheme in either ASCII case. The bucket is one
+or more ASCII letters, digits, `.`, `_` or `-`, other than `.` or `..`. User-info and a port
+cannot be written, and a host name there is a bucket name, not an endpoint. The key is not
+empty: `@`, `:` and `%` are ordinary bytes in it and percent sequences are not decoded. `?`
+and `#` are rejected anywhere in the location, so a key that contains one cannot be
+expressed. Any other URI scheme or malformed S3 location returns SIRIUS_INVALID_ARGUMENT; its
+diagnostic does not repeat the input.
+
+A scan takes no credentials or object-store configuration, and construction does not select
+a store. Preparation currently refuses S3 sources. Once it supports them, it can still refuse
+a location that construction accepts: object-store prefix matching cannot serve a key that
+contains `%`, an empty, `.` or `..` segment, or a trailing slash. For the scan source,
+`sirius_plan_describe()` shows `s3://<redacted>` only for a location accepted as S3; it does
+not print that location's bucket or key.
 
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported
-construction operations return SIRIUS_INVALID_ARGUMENT. Plans do not yet have a
-public preparation or execution operation. C++ builders and Rust wrappers can use
-these same C primitives in subsequent additions.
+construction operations return SIRIUS_INVALID_ARGUMENT.
+
+## Prepare a plan
+
+sirius_context_prepare() checks that a context can run a plan and binds it, using
+bindings from sirius_bindings_local(). The local runtime selects GPUs when execution starts.
+Preparation opens no files unless sirius_context_prepare_with() asks for an early source check.
+`<sirius-c/plan/prepare.h>` documents each function.
+
+## Starting a prepared plan
+
+`sirius_prepared_plan_start()` consumes a prepared plan, lowers it and dispatches a native
+execution. A lowering or dispatch failure is returned by start. Admission, file-open and
+query failures are returned by `sirius_execution_wait()`, which consumes the execution and
+returns row and batch counts on success. The execution retains the engine after its context
+handle is destroyed.
+
+The reader output is NULL in this version. The query runs and releases each output batch
+after counting it. To abandon an execution, call `sirius_execution_destroy()` to request
+cancellation and wait for retirement.
 
 ## Ownership and errors
 
@@ -157,6 +234,8 @@ Status values 1–3 report configuration errors.
   release each owning reference exactly once. Inspection returns borrowed handles unless
   documented otherwise; retain one before using it independently of its owner.
 - Destroy engine context handles with sirius_context_destroy().
+- Destroy preparation handles with sirius_bindings_destroy(),
+  sirius_prepare_options_destroy(), and sirius_prepared_plan_destroy().
 - Destroy error diagnostics with sirius_error_destroy(). Never use `free()` on Sirius handles.
 - Fallible operations return a status, clear their output slots, and optionally provide
   an owned diagnostic. Release previous results before reusing their output slots.

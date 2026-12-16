@@ -212,7 +212,6 @@ std::vector<descent_step> descent_steps(sirius::op::sirius_physical_operator con
     case SiriusPhysicalOperatorType::RECURSIVE_CTE_SCAN:
     case SiriusPhysicalOperatorType::RECURSIVE_RECURRING_CTE_SCAN:
     case SiriusPhysicalOperatorType::CTE_SCAN:
-    case SiriusPhysicalOperatorType::DELIM_SCAN:
     case SiriusPhysicalOperatorType::EXPRESSION_SCAN:
     case SiriusPhysicalOperatorType::POSITIONAL_SCAN:
     case SiriusPhysicalOperatorType::BLOCKWISE_NL_JOIN:
@@ -220,8 +219,6 @@ std::vector<descent_step> descent_steps(sirius::op::sirius_physical_operator con
     case SiriusPhysicalOperatorType::CROSS_PRODUCT:
     case SiriusPhysicalOperatorType::PIECEWISE_MERGE_JOIN:
     case SiriusPhysicalOperatorType::IE_JOIN:
-    case SiriusPhysicalOperatorType::LEFT_DELIM_JOIN:
-    case SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN:
     case SiriusPhysicalOperatorType::POSITIONAL_JOIN:
     case SiriusPhysicalOperatorType::ASOF_JOIN:
     case SiriusPhysicalOperatorType::RECURSIVE_CTE:
@@ -271,18 +268,24 @@ std::vector<descent_step> descent_steps(sirius::op::sirius_physical_operator con
     case SiriusPhysicalOperatorType::CONCAT:
     case SiriusPhysicalOperatorType::BUILD_FILTER:
     case SiriusPhysicalOperatorType::PASSTHROUGH_SINK:
+    case SiriusPhysicalOperatorType::DISCARD_SINK:
+    case SiriusPhysicalOperatorType::C_API_DISCARD_SINK:
     case SiriusPhysicalOperatorType::MERGE_SORT:
     case SiriusPhysicalOperatorType::MERGE_GROUP_BY:
     case SiriusPhysicalOperatorType::MERGE_TOP_N:
     case SiriusPhysicalOperatorType::MERGE_AGGREGATE:
     case SiriusPhysicalOperatorType::SORT_PARTITION:
     case SiriusPhysicalOperatorType::SORT_SAMPLE:
+    case SiriusPhysicalOperatorType::SORT_KEY_SAMPLE:
+    case SiriusPhysicalOperatorType::WINDOW_INDEX:
+    case SiriusPhysicalOperatorType::WINDOW_GHOST_SLICE:
     case SiriusPhysicalOperatorType::GPU_VALUES:
+    case SiriusPhysicalOperatorType::GENERATOR:
     case SiriusPhysicalOperatorType::GPU_SCAN:
     case SiriusPhysicalOperatorType::STREAMING_SOURCE:
     case SiriusPhysicalOperatorType::STREAMING_SINK:
-    // Below a hash or range exchange, this rank's build holds only its share of the keys: a filter
-    // there would drop rows other ranks' builds match.
+    // Below a hash or range exchange, this worker's build holds only its share of the keys: a
+    // filter there would drop rows other workers' builds match.
     case SiriusPhysicalOperatorType::EXCHANGE_SINK:
     case SiriusPhysicalOperatorType::EXCHANGE_SOURCE: return {};
   }
