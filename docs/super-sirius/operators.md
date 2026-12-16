@@ -653,6 +653,29 @@ Complex join keys are materialized into columns before this description is const
 - **Order-preserving hash partition:** a `HASH` partition whose single fixed-width, non-floating-point key is ascending uses a stable partition (`src/op/partition/gpu_partition_impl.cpp`), so rows keep their input order within each partition and sorted partials stay sorted for the merge; any other input uses `cudf::hash_partition`. Both assign rows by MurmurHash3 row hash modulo the partition count, so a key lands in one partition whichever path a batch takes. See [Order-Preserving Partition and Sorted Merge](optimizations.md#order-preserving-partition-and-sorted-merge).
 - **Fixed layout:** `set_fixed_layout()` supplies the destination count/placement without a sizing
   consumer. Conflicting changes to an installed layout are rejected.
+- **Hash partition memory:** the reordered temporary is cloned one column at a time into all
+  destination partitions. Each temporary column is released after its copies are submitted on
+  the same CUDA stream. The original input remains read-only and available for an ordinary
+  operator retry if allocation fails. For size-preserving columns, the cloning phase needs
+  approximately `2N + L` live payload bytes including the input, where `N` is the input size and
+  `L` is its largest column, instead of `3N`. Hashing workspace, casts, dictionary decoding,
+  output representation changes, and allocation overhead can raise the overall peak.
+- **Cold reservation estimate:** for fixed-width columns with a known hash layout, no actual
+  key casts, no alternate carriers, and no order-preservation request, reserve the larger of
+  the cloning peak (approximately `N + L`, capped at `2N`) and the hashing peak (the reordered
+  table plus cuDF's row-index arrays and partition histograms). Allow a third row-index array
+  for nullable/wide-column gathering or fallback scatter. Infer row count and the largest column
+  from input bytes and physical column widths, allowing for a validity mask and buffer alignment.
+  Hashing workspace uses the full partition count and is not capped at `2N`, since row indices
+  can exceed the payload for narrow schemas. Match cuDF's dispatch using the execution GPU's
+  shared-memory limit: when the partition count is at least that limit divided by the row-index
+  width, omit the two per-block histograms used only by the shared-memory path. If the device
+  limit cannot be queried, retain the larger estimate. Variable-width columns, representation
+  changes, unresolved layouts, and the order-preserving path retain the `2N` fallback.
+  Forwarding layouts need no partition workspace.
+  Resident input is already accounted for; the executor adds input materialization separately
+  when needed. This is a cold-start payload heuristic, not an upper bound on cuDF scratch;
+  measured execution history and allocation-failure retry floors still apply.
 - **Adaptive layout:** explicitly bound input policies resolve count, placement, and consumer
   execution requirements once through `partition_exchange`, before any input claim. PARTITION
   contains no join/groupby type dispatch or sibling-role discovery. A bound input that is not the
