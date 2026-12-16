@@ -19,10 +19,17 @@
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
+#include "operator/operator_test_utils.hpp"
 #include "operator/operator_type_traits.hpp"
 #include "scan/test_utils.hpp"
 #include "utils/data_utils.hpp"
+#include "utils/scan_resource_test_utils.hpp"
 #include "utils/utils.hpp"
+
+#include <cudf/null_mask.hpp>
+#include <cudf/partitioning.hpp>
+#include <cudf/unary.hpp>
+#include <cudf/version_config.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
 
@@ -523,3 +530,129 @@ TEST_CASE("Hash partition after a partitioning with the same seed leaves buckets
   CHECK(count_empty_buckets(cudf::DEFAULT_HASH_SEED) == 2);
   CHECK(count_empty_buckets(sirius::op::exchange_spec::default_hash_seed) == 0);
 }
+
+TEST_CASE("Hash partition preserves nulls, strings, cast-key routing, and empty partitions",
+          "[operator][hash_partition]")
+{
+  using namespace sirius::test::operator_utils;
+  auto* space       = get_shared_mem_space();
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = space->get_default_allocator();
+  std::vector<int32_t> keys{1, 1, 2, 3, 2, 1, 3};
+  std::vector<std::string> strings{"a", "", "b", "cccc", "e", "f", "gg"};
+  std::vector<int64_t> ids{0, 1, 2, 3, 4, 5, 6};
+  auto key  = sirius::test::vector_to_cudf_column<gpu_type_traits<int32_t>>(keys, stream, mr);
+  auto text = sirius::test::vector_to_cudf_column<gpu_type_traits<string_tag>>(strings, stream, mr);
+  auto add_nulls = [&](cudf::column& column, cudf::bitmask_type bits) {
+    auto mask = cudf::create_null_mask(column.size(), cudf::mask_state::ALL_VALID, stream, mr);
+    REQUIRE(
+      cudaMemcpyAsync(mask.data(), &bits, sizeof(bits), cudaMemcpyHostToDevice, stream.get()) ==
+      cudaSuccess);
+    stream.sync();
+    column.set_null_mask(std::move(mask), 2);
+  };
+  add_nulls(*key, 0b1011011);
+  add_nulls(*text, 0b1101101);
+  auto const key_valid  = copy_validity_to_host(key->view());
+  auto const text_valid = copy_validity_to_host(text->view());
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(std::move(key));
+  columns.push_back(std::move(text));
+  columns.push_back(sirius::test::vector_to_cudf_column<gpu_type_traits<int64_t>>(ids, stream, mr));
+  auto batch =
+    make_data_batch(std::make_unique<cudf::table>(std::move(columns)), *space, stream, {});
+  auto ro          = batch->to_read_only();
+  auto const input = get_cudf_table_view(ro);
+  auto cast        = cudf::cast(input.column(0), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+  constexpr int partitions = 16;
+  auto reference           = cudf::hash_partition(
+    cudf::table_view{{input.column(0), input.column(1), input.column(2), cast->view()}},
+    {3, 1},
+    partitions,
+    cudf::hash_id::HASH_MURMUR3,
+    cudf::DEFAULT_HASH_SEED,
+    stream,
+    mr);
+  auto const reference_ids = copy_column_to_host<int64_t>(reference.first->view().column(2));
+  auto outputs             = gpu_partition_impl::hash_partition(
+    ro,
+    {0, 1},
+    {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::EMPTY}},
+    partitions,
+    stream,
+    *space);
+  REQUIRE(outputs.size() == partitions);
+  for (int p = 0; p < partitions; ++p) {
+    auto const output = get_cudf_table_view(*outputs[p]);
+    REQUIRE(output.num_columns() == 3);
+    REQUIRE(output.column(0).type() == input.column(0).type());
+    auto actual_ids        = copy_column_to_host<int64_t>(output.column(2));
+    auto actual_keys       = copy_column_to_host<int32_t>(output.column(0));
+    auto actual_text       = copy_column_to_host<std::string>(output.column(1));
+    auto actual_key_valid  = copy_validity_to_host(output.column(0));
+    auto actual_text_valid = copy_validity_to_host(output.column(1));
+    for (std::size_t row = 0; row < actual_ids.size(); ++row) {
+      auto const id = actual_ids[row];
+      REQUIRE(id >= 0);
+      REQUIRE(id < static_cast<int64_t>(ids.size()));
+      CHECK(actual_key_valid[row] == key_valid[id]);
+      CHECK(actual_text_valid[row] == text_valid[id]);
+      if (key_valid[id]) { CHECK(actual_keys[row] == keys[id]); }
+      if (text_valid[id]) { CHECK(actual_text[row] == strings[id]); }
+    }
+    auto const end = p + 1 == partitions ? ids.size() : reference.second[p + 1];
+    std::vector<int64_t> expected(reference_ids.begin() + reference.second[p],
+                                  reference_ids.begin() + end);
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual_ids.begin(), actual_ids.end());
+    CHECK(actual_ids == expected);
+  }
+}
+
+#if !CUDF_VERSION_LT(27, 2, 0)
+TEST_CASE("Hash partition avoids materializing a full-width reordered intermediate table",
+          "[operator][hash_partition][partition_memory]")
+{
+  auto const column_count = GENERATE(1, 4);
+  auto const preserve     = GENERATE(false, true);
+  auto const stream       = cudf::get_default_stream();
+  sirius::test::tracked_scan_resource tracked{get_shared_mem_space()->get_default_allocator(),
+                                              stream};
+  memory_space space{gpu_memory_space_config{
+    .device_id       = 0,
+    .memory_capacity = std::size_t{1} << 30,
+    .mr_factory_fn   = [tracked](int, std::size_t) {
+      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{tracked};
+    }}};
+  constexpr int rows       = 65536;
+  constexpr int partitions = 8;
+  std::vector<int64_t> keys(rows);
+  for (int i = 0; i < rows; ++i) {
+    keys[i] = i / 5;
+  }
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  for (int c = 0; c < column_count; ++c) {
+    cols.push_back(sirius::test::vector_to_cudf_column<gpu_type_traits<int64_t>>(
+      keys, stream, space.get_default_allocator()));
+  }
+  auto batch = make_data_batch(std::make_unique<cudf::table>(std::move(cols)), space, stream, {});
+  auto ro    = batch->to_read_only();
+  auto const input_bytes = tracked.state->live;
+  tracked.state->peak    = input_bytes;
+  {
+    auto outputs =
+      gpu_partition_impl::hash_partition(ro, {0}, partitions, stream, space, {}, preserve);
+    auto const peak_extra = tracked.state->peak - input_bytes;
+    // Output partitions (input_bytes) + INT32 gather map (rows * 4) + alignment slack; no 2x
+    // full-width reordered intermediate table.
+    auto const bound =
+      input_bytes + static_cast<std::size_t>(rows) * sizeof(cudf::size_type) + std::size_t{65536};
+    INFO("columns=" << column_count << " preserve=" << preserve << " input=" << input_bytes
+                    << " peak_extra=" << peak_extra << " bound=" << bound);
+    CHECK(peak_extra <= bound);
+    validate_hash_partition(*batch, outputs, partitions);
+  }
+  CHECK(tracked.state->live == input_bytes);
+  CHECK_FALSE(tracked.state->wrong_stream);
+}
+#endif
